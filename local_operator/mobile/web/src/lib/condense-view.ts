@@ -9,7 +9,7 @@
  * of putting the same interaction behind a second bar.
  */
 import type { TranscriptEntry } from "../types";
-import { rowKey, toCondenseRecords } from "./condense-records";
+import { isInternalMcpNotice, rowKey, toCondenseRecords } from "./condense-records";
 import { buildRows, type Row } from "./condense-rows";
 import { contextualQuietGroupsOf } from "./peer-cycles";
 import type { QuietGroup } from "./quiet-groups";
@@ -31,8 +31,10 @@ export function canonicalQuietGroupsOf(
 	pid: string,
 	peerCycles: boolean,
 ): { groups: QuietGroup[]; quietRowIds: ReadonlySet<string> } {
-	const canonicalIds = new Map(entries.map((entry) => [entry.id, rowKey(entry)]));
-	const groups = contextualQuietGroupsOf(entries, pid, peerCycles).map((group) => ({
+	// Keep wire rows available for paging, but out of both display folds.
+	const visible = entries.filter((entry) => !isInternalMcpNotice(entry));
+	const canonicalIds = new Map(visible.map((entry) => [entry.id, rowKey(entry)]));
+	const groups = contextualQuietGroupsOf(visible, pid, peerCycles).map((group) => ({
 		...group,
 		rowIds: group.rowIds.map((id) => canonicalIds.get(id) ?? id),
 	}));

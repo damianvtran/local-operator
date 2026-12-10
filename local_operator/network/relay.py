@@ -13459,7 +13459,10 @@ class RelayServer:
         with self._page_loop_lock:
             loop = self._page_loop_locked()
             future = asyncio.run_coroutine_threadsafe(
-                load_transcript_page(str(directory), before_id=before_id, limit=limit), loop
+                load_transcript_page(
+                    str(directory), before_id=before_id, limit=limit, visible_only=True
+                ),
+                loop,
             )
         return future.result(timeout=SESSION_HISTORY_PAGE_READ_BOUND_S)
 

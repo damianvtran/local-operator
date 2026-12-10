@@ -3432,12 +3432,12 @@ def _is_ask_gate_divert_details(details: Any) -> bool:
     return isinstance(gate, Mapping) and bool(gate.get("hidden"))
 
 
-_HARNESS_ROWS_FUNCS: tuple[Any, Any, Any, Any] | None = None
+_HARNESS_ROWS_FUNCS: tuple[Any, Any, Any, Any, Any] | None = None
 _HUB_RECEIPT_FUNC: Any = None
 _SANITIZE_INTENT_FUNC: Callable[[Any], str | None] | None = None
 
 
-def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
+def _harness_row_funcs() -> tuple[Any, Any, Any, Any, Any]:
     global _HARNESS_ROWS_FUNCS
     if _HARNESS_ROWS_FUNCS is None:
         from local_operator.harness.rows import (
@@ -3445,6 +3445,7 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
             is_harness_chrome,
             is_harness_injection,
             is_hidden_tool_row,
+            is_internal_mcp_notice_row,
         )
 
         _HARNESS_ROWS_FUNCS = (
@@ -3452,6 +3453,7 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
             is_hidden_tool_row,
             is_harness_chrome,
             is_harness_injection,
+            is_internal_mcp_notice_row,
         )
     return _HARNESS_ROWS_FUNCS
 
@@ -3459,12 +3461,12 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
 def _is_harness_chrome_text(text: str) -> bool:
     if not text:
         return False
-    _, _, is_harness_chrome, _ = _harness_row_funcs()
+    _, _, is_harness_chrome, _, _ = _harness_row_funcs()
     return bool(is_harness_chrome(text))
 
 
 def _is_harness_injected_payload(payload: Mapping[str, Any]) -> bool:
-    _, _, _, is_harness_injection = _harness_row_funcs()
+    _, _, _, is_harness_injection, _ = _harness_row_funcs()
     return bool(is_harness_injection(payload))
 
 
@@ -3568,8 +3570,14 @@ def _durable_record_body_from_entry(
     supplements: bool = True,
     diff_bindings: bool = False,
 ) -> CondenseRecord | None:
-    is_binding_notice_row, is_hidden_tool_row, _, _ = _harness_row_funcs()
-    if is_binding_notice_row(entry) or is_hidden_tool_row(entry):
+    is_binding_notice_row, is_hidden_tool_row, _, _, is_internal_mcp_notice_row = (
+        _harness_row_funcs()
+    )
+    if (
+        is_binding_notice_row(entry)
+        or is_hidden_tool_row(entry)
+        or is_internal_mcp_notice_row(entry)
+    ):
         return None
 
     etype = str(entry.get("type") or "")

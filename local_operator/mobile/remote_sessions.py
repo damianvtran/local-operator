@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from local_operator.mobile.types import SessionProjection
     from local_operator.notification_claims import TeamRestoreSource
     from local_operator.resume import SessionRow
 
@@ -438,6 +439,199 @@ async def async_mesh_read(
     return _read_detail(reply, session_id=row.id, journal=purpose == JOURNAL_HISTORY)
 
 
+def _visible_mobile_rows(rows: list[Any]) -> list[Any]:
+    from local_operator.mobile.projection import is_mcp_guidance_notice
+
+    return [
+        row
+        for row in rows
+        if not isinstance(row, dict)
+        or not is_mcp_guidance_notice(row.get("kind"), row.get("custom_type"), row.get("details"))
+    ]
+
+
+class _UnprovenSeedCursor(Exception):
+    """Legacy backward history cannot distinguish a missing cursor from EOF."""
+
+
+async def visible_mesh_history(
+    root: Path,
+    row: SessionRow,
+    *,
+    journal: bool,
+    before_id: str | None,
+    after_id: str | None,
+    limit: int,
+    receipt_source: TeamRestoreSource | None = None,
+    require_raw_rows: bool = False,
+) -> dict[str, Any]:
+    """Adapt an authenticated OWNER page before body hashing or HTTP caching."""
+    from local_operator.network.projection import HiddenHistoryWalk
+
+    forward = bool(after_id)
+    walk = HiddenHistoryWalk(after_id if forward else before_id)
+    while True:
+        # Every hop repeats the owner VIEW check and the receipt's exact issuer
+        # link check, even if the preceding page contained only hidden rows.
+        page = await asyncio.to_thread(
+            mesh_read,
+            root,
+            row,
+            JOURNAL_HISTORY if journal else "history",
+            before_id=before_id,
+            limit=limit,
+            receipt_source=receipt_source,
+            **({} if journal else {"after_id": after_id}),
+        )
+        entries = page.get("entries")
+        if not isinstance(entries, list) or page.get("reset") or page.get("unavailable"):
+            return page
+        visible = _visible_mobile_rows(entries)
+        if visible or not page.get("has_more"):
+            if require_raw_rows and not entries:
+                raise _UnprovenSeedCursor
+            return {**page, "entries": visible}
+        cursor = walk.advance(entries, forward=forward)
+        if cursor is None:
+            raise RemoteSessionError("remote_unreachable")
+        if forward:
+            after_id = cursor
+        else:
+            before_id = cursor
+
+
+def _seed_cursor(row: Any) -> str | None:
+    # Same eligibility as mobile web's history-cursor.ts. A live-only control
+    # row must still paint, but it cannot replace a removed journal cursor.
+    if not isinstance(row, dict) or row.get("kind") == "reasoning":
+        return None
+    cursor = row.get("id")
+    if (
+        not isinstance(cursor, str)
+        or not cursor
+        or cursor.startswith(
+            ("rz-", "tc-", "nt-", "rt-", "err-", "rej-", "cx-", "peer-", "nonpeer-", "prompt:")
+        )
+    ):
+        return None
+    return cursor
+
+
+@dataclass(frozen=True)
+class _SeedAnchor:
+    before: str
+    limit: int
+    pinned: bool
+    # Ordered journal IDs, including the pin, prove the same raw window across
+    # a durable read and a live welcome. Runtime status/version is not that proof.
+    cursors: tuple[str | None, ...]
+
+
+def _legacy_seed_anchor(
+    rows: list[Any], visible: list[Any], *, head_pinned: Any
+) -> _SeedAnchor | None:
+    from local_operator.mobile.types import PROJECTION_TRANSCRIPT_LIMIT
+
+    pinned = bool(head_pinned and rows and visible[:1] == rows[:1])
+    skip = int(pinned)
+    limit = min(len(rows) - len(visible), PROJECTION_TRANSCRIPT_LIMIT - len(visible))
+    if limit <= 0 or any(map(_seed_cursor, visible[skip:])):
+        return None
+    cursors = tuple(map(_seed_cursor, rows))
+    before = next(filter(None, cursors[skip:]), None)
+    if before is None:
+        return None
+    return _SeedAnchor(before, limit, pinned, cursors)
+
+
+async def _seed_history(
+    root: Path, row: SessionRow, before: str, limit: int
+) -> dict[str, Any] | None:
+    from local_operator.network.relay import session_history_client_bound_s
+
+    # The normal backward read can anchor on a *raw* row even if its fold no
+    # longer renders that row. journal=1 verifies a *rendered* anchor instead.
+    # This is the generic SSE route's VIEW read, not receipt-based admission.
+    try:
+        async with asyncio.timeout(session_history_client_bound_s()):
+            return await visible_mesh_history(
+                root,
+                row,
+                journal=False,
+                before_id=before,
+                after_id=None,
+                limit=limit,
+                require_raw_rows=True,
+            )
+    except _UnprovenSeedCursor:
+        return None
+
+
+def _splice_seed_history(
+    frame: dict[str, Any], page: dict[str, Any] | None, *, pinned: bool, limit: int
+) -> dict[str, Any]:
+    from local_operator.mobile.projection import (
+        PROJECTION_FRAME_SOFT_CAP_BYTES,
+        _frame_bytes,
+        _subtree_bytes,
+    )
+
+    if page is None or page.get("reset") or page.get("unavailable"):
+        # No proof of exhaustion. Preserve the real rows and owner's cap facts.
+        return frame
+    entries, more = page.get("entries"), page.get("has_more")
+    if not isinstance(entries, list) or type(more) is not bool:
+        return frame
+
+    rows = frame["transcript"]
+    head, tail = (rows[:1], rows[1:]) if pinned else ([], rows)
+    opener = _seed_cursor(head[0]) if head else None
+    existing = set(filter(None, map(_seed_cursor, rows)))
+    # The history reply has its own larger budget. Keep only a contiguous suffix
+    # that fits the projection's budget; these rows now participate in SSE hashes.
+    out = {**frame, "transcript_has_older": False, "transcript_head_pinned": False}
+    room = PROJECTION_FRAME_SOFT_CAP_BYTES - _frame_bytes(out)
+    if room < 0:
+        return frame
+    filled: list[dict[str, Any]] = []
+    opener_slot: int | None = None
+    trimmed = False
+    for entry in reversed(entries):
+        entry_id = _seed_cursor(entry)
+        if entry_id is None:
+            continue
+        if entry_id == opener:
+            opener_slot = len(filled)
+        if entry_id in existing:
+            continue
+        if len(filled) == limit:
+            trimmed = True
+            break
+        size = _subtree_bytes(entry) + 2  # list delimiter
+        if size > room and not filled and room > 2:
+            entry = _bound_history_entry(entry, room - 2)
+            size = _subtree_bytes(entry) + 2
+        if size > room:
+            trimmed = True
+            break
+        existing.add(entry_id)
+        filled.append(entry)
+        room -= size
+
+    more = more or trimmed
+    # If the page reached the opener, put its existing paint at its actual
+    # chronological slot. Otherwise the pin stays detached while a gap remains.
+    if opener_slot is not None:
+        filled[opener_slot:opener_slot] = head
+        head = []
+    out.update(
+        transcript=[*head, *reversed(filled), *tail],
+        transcript_has_older=more,
+        transcript_head_pinned=bool(head and more),
+    )
+    return out
+
+
 def _read_detail(
     reply: dict[str, Any] | None, *, session_id: str, journal: bool = False
 ) -> dict[str, Any]:
@@ -511,6 +705,12 @@ def _read_detail(
     return detail
 
 
+@dataclass
+class _PendingSeed:
+    anchor: _SeedAnchor
+    frame: dict[str, Any]
+
+
 class RemoteView:
     """One upstream mobile projection stream, shared by HTTP viewers only."""
 
@@ -520,22 +720,67 @@ class RemoteView:
         self.queues: set[asyncio.Queue[dict[str, Any]]] = set()
         self.client: Any = None
         self.frame: dict[str, Any] | None = None
+        self._seed_page: tuple[_SeedAnchor, dict[str, Any] | None] | None = None
+        self._seed_task: asyncio.Task[None] | None = None
         self.lock = asyncio.Lock()
         self.readers = 0
 
     def publish(self, frame: dict[str, Any]) -> None:
         if not frame.get("remote"):
+            self._seed_page = None
+            rows = frame.get("transcript")
+            if isinstance(rows, list):
+                visible = _visible_mobile_rows(rows)
+                if len(visible) != len(rows):
+                    # An older owner's serialized seed bypasses the local
+                    # serializer. Filter before sharing it with either SSE
+                    # adapter so hidden rows affect neither hashes nor diffs.
+                    frame = {**frame, "transcript": visible}
             self.frame = frame
         for queue in self.queues:
             if queue.full():
                 queue.get_nowait()
             queue.put_nowait(frame)
 
-    async def connect(self) -> None:
-        async with self.lock:
-            await self._connect()
+    def _publish_recovered(
+        self, frame: dict[str, Any], anchor: _SeedAnchor, page: dict[str, Any] | None
+    ) -> None:
+        from local_operator.mobile.types import PROJECTION_TRANSCRIPT_LIMIT
 
-    async def _connect(self) -> None:
+        # Refit the authorized history into THIS envelope: a live repaint may
+        # have a different byte budget, opener paint or transient status rows.
+        limit = min(anchor.limit, PROJECTION_TRANSCRIPT_LIMIT - len(frame["transcript"]))
+        if limit > 0:
+            frame = _splice_seed_history(frame, page, pinned=anchor.pinned, limit=limit)
+        if frame != self.frame:
+            self.publish(frame)
+        self._seed_page = (anchor, page)
+
+    async def _publish_seed(self, frame: dict[str, Any], *, keepalive: bool) -> None:
+        rows = frame.get("transcript")
+        if isinstance(rows, list) and frame.get("transcript_has_older"):
+            visible = _visible_mobile_rows(rows)
+            anchor = _legacy_seed_anchor(
+                rows, visible, head_pinned=frame.get("transcript_head_pinned")
+            )
+            if anchor is not None:
+                # A pin isn't a tail cursor. Recheck VIEW through projection on
+                # each acquire/keepalive, but don't rewalk the same raw window.
+                cached = self._seed_page
+                page = (
+                    cached[1]
+                    if keepalive and cached is not None and cached[0] == anchor
+                    else await _seed_history(self.root, self.row, anchor.before, anchor.limit)
+                )
+                self._publish_recovered({**frame, "transcript": visible}, anchor, page)
+                return
+        self.publish(frame)
+
+    async def connect(self, *, keepalive: bool = False) -> None:
+        async with self.lock:
+            await self._connect(keepalive=keepalive)
+
+    async def _connect(self, *, keepalive: bool) -> None:
         # Each newly admitted HTTP reader must cross owner authorization before
         # it can receive a cached frame. A shared live connection proves only
         # that an earlier reader was admitted, not that view is still granted.
@@ -551,7 +796,7 @@ class RemoteView:
         # Negotiate the complete owner-side mobile schema even for a LIVE
         # runtime. Otherwise an old peer could appear to open successfully but
         # fail history/media only after the user scrolls or opens an attachment.
-        self.publish(result["projection"])
+        await self._publish_seed(result["projection"], keepalive=keepalive)
         owner = await asyncio.to_thread(
             remote_owner_for,
             self.row.id,
@@ -569,19 +814,90 @@ class RemoteView:
             # locate never engages: keep the durable owner frame already read.
             return
 
-        def repaint(projection: Any) -> None:
+        from local_operator.mobile.projection import is_mcp_guidance_notice
+        from local_operator.network.relay import session_history_client_bound_s
+        from local_operator.network.types import MeshRefusal
+
+        pending: _PendingSeed | None = None
+        opening = True
+
+        async def recover_live() -> None:
+            nonlocal pending
+            try:
+                # One bounded walk at a time. A newer live paint can supersede
+                # it, but cannot pile up tasks or extend the startup budget.
+                async with asyncio.timeout(session_history_client_bound_s()):
+                    while pending is not None and self.client is client and client.connected:
+                        request = pending
+                        anchor = request.anchor
+                        try:
+                            page = await _seed_history(
+                                self.root, self.row, anchor.before, anchor.limit
+                            )
+                        except (RemoteSessionError, MeshRefusal, TimeoutError):
+                            if pending is request:
+                                raise
+                            continue
+                        if pending is request and self.client is client and client.connected:
+                            pending = None
+                            self._publish_recovered(request.frame, anchor, page)
+            except (RemoteSessionError, MeshRefusal, TimeoutError) as exc:
+                if pending is None or self.client is not client:
+                    return
+                pending = None
+                if opening:
+                    raise
+                self._seed_task = None
+                self.close()
+                self.publish(public_error(exc).payload())
+
+        def repaint(projection: SessionProjection) -> None:
+            nonlocal pending
             if self.client is not client:
                 return
             if projection.session_id != self.row.id:
                 self.close()
                 self.publish(RemoteSessionError("remote_session_missing", 404).payload())
                 return
+            # The normal serializer strips warnings. Recognize a starved raw
+            # cursor before that boundary, then publish only the live envelope
+            # and visible rows plus any proven retained history.
+            anchor = None
+            if projection.transcript_has_older and any(
+                is_mcp_guidance_notice(row.kind, row.custom_type, row.details)
+                for row in projection.transcript
+            ):
+                raw = [row.to_json() for row in projection.transcript]
+                anchor = _legacy_seed_anchor(
+                    raw, _visible_mobile_rows(raw), head_pinned=projection.transcript_head_pinned
+                )
             projection.pid = record.pid
-            self.publish(_projection_frame(projection))
+            frame = _projection_frame(projection)
+            if anchor is None:
+                pending = None
+                self.publish(frame)
+            elif self._seed_page is not None and self._seed_page[0] == anchor:
+                pending = None
+                self._publish_recovered(frame, anchor, self._seed_page[1])
+            elif pending is not None and pending.anchor == anchor:
+                pending.frame = frame
+            else:
+                # A different raw window cannot vouch for the cached EOF or
+                # tail. Don't hand it to newly joining readers during the walk.
+                self._seed_page = None
+                self.frame = None
+                pending = _PendingSeed(anchor, frame)
+                if self._seed_task is None or self._seed_task.done():
+                    self._seed_task = asyncio.create_task(recover_live())
 
         def disconnected(_reason: str) -> None:
+            nonlocal pending
             if self.client is not client:
                 return
+            pending = None
+            self._seed_page = None
+            if not opening and self._seed_task is not None:
+                self._seed_task.cancel()
             # The loaded frame remains with the phone. This is a typed event,
             # never an empty replacement projection or a login failure.
             self.publish(RemoteSessionError("remote_unreachable").payload())
@@ -590,13 +906,24 @@ class RemoteView:
         self.client = client
         try:
             await client.connect(record, self.row.id)
+            if self._seed_task is not None:
+                await self._seed_task
+            if self.client is not client or not client.connected:
+                raise RemoteSessionError("remote_unreachable")
+            opening = False
         except BaseException:
             self.close()
             raise
 
     def close(self) -> None:
+        task, self._seed_task = self._seed_task, None
+        if task is not None:
+            task.cancel()
         client, self.client = self.client, None
         if client is not None:
+            # Live recovery is scoped to this attachment; a successor must
+            # start from a new authenticated durable read, not this memo.
+            self._seed_page = None
             client.close()
 
 

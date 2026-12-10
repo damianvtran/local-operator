@@ -1486,6 +1486,53 @@ def test_previous_history_pages_full_durable_transcript_once(tmp_path, monkeypat
     assert len(recovered) == len(set(recovered))
 
 
+@pytest.mark.parametrize("journal", [False, True], ids=["legacy", "canonical"])
+def test_mobile_history_skips_internal_mcp_notice_without_losing_cursor(
+    tmp_path, monkeypatch, journal
+) -> None:
+    from local_operator.harness.message_types import (
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+    )
+    from local_operator.harness.types import CustomMessage, Message
+    from local_operator.session.transcript import Transcript
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    sid = "phone-mcp-fixture"
+    transcript = Transcript(tmp_path / "sessions" / sid)
+    text = "[session warning] MCP server 'fixture' is unavailable"
+
+    async def seed():
+        await transcript.append_message(Message.user(f"I saw {text}", id="operator-message"))
+        await transcript.append_message(
+            CustomMessage(
+                id="warning",
+                custom_type=SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+                attribution="system",
+                details={"text": text},
+            )
+        )
+        await transcript.append_message(Message.assistant("answer", id="answer"))
+
+    asyncio.run(seed())
+    before = transcript.path.read_bytes()
+    params = {"limit": 1, **({"journal": 1} if journal else {})}
+    path = f"/api/sessions/{sid}/history"
+    daemon = MobileDaemon(port=0, password="pw123", dial_registrants=False)
+    with TestClient(build_app(daemon)) as client:
+        assert client.get(path, params=params).status_code == 401
+        client.post("/login", data={"password": "pw123"})
+        latest = client.get(path, params=params)
+        assert latest.status_code == 200, latest.text
+        assert [row["id"] for row in latest.json()["entries"]] == ["answer"]
+        assert latest.json()["has_more"] is True
+        older = client.get(path, params={**params, "before": "answer"})
+        assert older.status_code == 200, older.text
+        assert [row["id"] for row in older.json()["entries"]] == ["operator-message"]
+        assert text in older.json()["entries"][0]["text"]
+        assert older.json()["has_more"] is False
+    assert transcript.path.read_bytes() == before
+
+
 def test_previous_history_rejects_unknown_traversal_and_subagent(tmp_path, monkeypatch) -> None:
     """Durability does not broaden the route beyond human-owned sessions."""
     import asyncio as _asyncio

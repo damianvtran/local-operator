@@ -49,6 +49,7 @@ from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
 # every existing caller and test stays put; there is ONE definition, in the
 # host-free module (see its docstring).
 from local_operator.harness.rows import visible_transcript_rows  # noqa: F401
+from local_operator.harness.rows import is_internal_mcp_notice
 from local_operator.harness.types import (
     HistoryDeltaEvent,
     ModelSpec,
@@ -3994,10 +3995,29 @@ class DesktopSessionBridge:
             # The facade can synthesize a catch-up delta from the journal in
             # this process, bypassing the owner's already projected event relay.
             payload = InlineUiEvents(sidecars=True).dump(event)
-            if invocation_start_ids:
-                raw_msgs = payload.get("messages")
-                if isinstance(raw_msgs, list):
-                    for msg_row in raw_msgs:
+            raw_msgs = payload.get("messages")
+            if isinstance(raw_msgs, list):
+                # Catch-up can come from an older owner. Filter only the human
+                # wire copy, before observers can count or paint the warning.
+                kept: list[Any] = []
+                hidden_ids: set[str] = set()
+                for row in raw_msgs:
+                    if isinstance(row, dict) and is_internal_mcp_notice(row.get("custom_type")):
+                        hidden_ids.add(str(row.get("id", "")))
+                    else:
+                        kept.append(row)
+                if hidden_ids:
+                    if not kept and not event.reset:
+                        return
+                    payload["messages"] = kept
+                    for fact_name in ("journal_ordinals", "entry_times"):
+                        facts = payload.get(fact_name)
+                        if isinstance(facts, dict):
+                            payload[fact_name] = {
+                                key: val for key, val in facts.items() if key not in hidden_ids
+                            }
+                if invocation_start_ids:
+                    for msg_row in kept:
                         if isinstance(msg_row, dict) and msg_row.get("id") in invocation_start_ids:
                             msg_row["invocation_start"] = True
         else:
@@ -6017,6 +6037,7 @@ class DesktopSessionBridge:
                 before=before,
                 after=after,
                 limit=eff_raw_limit,
+                visible_only=True,
             )
         except FileNotFoundError:
             return {
@@ -6164,7 +6185,12 @@ class DesktopSessionBridge:
         if around_id is not None:
             try:
                 page = await load_transcript_page(
-                    directory, around_id=around_id, before=before, after=after, limit=limit
+                    directory,
+                    around_id=around_id,
+                    before=before,
+                    after=after,
+                    limit=limit,
+                    visible_only=True,
                 )
             except FileNotFoundError:
                 return {
@@ -6284,6 +6310,7 @@ class DesktopSessionBridge:
                     # still serves ``limit`` rows) and makes the bound the same
                     # number the hunt is allowed to spend.
                     limit=limit + OPEN_FRAME_MAX_EXTRA_ROWS,
+                    visible_only=True,
                 )
             except FileNotFoundError:
                 if collected:
@@ -7604,8 +7631,21 @@ class DesktopSessionBridge:
                 # a LIVE window in hand, and a stored page would drop the live rows
                 # the window already contributed.
                 if older is not None:
-                    page, has_more = _remote_page(older, limit=limit)
+                    rows = older
+                    page, has_more = _remote_page(rows, limit=limit)
                     has_more = has_more or remote.history_before_token is not None
+        if not page and rows and remote.history_before_token:
+            # The live window from an old owner contained only typed guidance.
+            # No painted live row is displaced by asking the stored source for
+            # a usable page instead of reporting more with no client cursor.
+            return await self._peer_stored_history(
+                before_id=before_id,
+                through_id=through_id,
+                limit=limit,
+                open_frame=open_frame,
+                **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
+                peer_journal_source=peer_journal_source,
+            )
         stamp = time.time()
         # THE OWNER'S OWN CLOCK WHERE IT SHIPPED IT, this device's clock only as a
         # legacy fallback. ``history_entry_times`` is the ``{entry id: ts}`` join
@@ -7752,18 +7792,23 @@ class DesktopSessionBridge:
         SESSION, which is a different and worse claim: the session exists, the row
         resolved, and the reader is merely unable to fetch its rows right now.
         """
-        from local_operator.network.projection import peer_stored_history_page
+        from local_operator.network.projection import (
+            HiddenHistoryWalk,
+            peer_stored_history_page,
+        )
 
         device_id = str(getattr(self.remote_row, "owner_device", "") or "")
         witness = self._source_witness() if journal_order and peer_journal_source else None
-        if device_id:
+        cursor = before_id
+        walk = HiddenHistoryWalk(cursor)
+        while device_id:
             ask_at = time.monotonic()
             page = await asyncio.to_thread(
                 peer_stored_history_page,
                 self.root,
                 device_id=device_id,
                 session_id=self.session_id,
-                before_id=before_id,
+                before_id=cursor,
                 limit=limit,
                 open_frame=open_frame,
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
@@ -7783,48 +7828,57 @@ class DesktopSessionBridge:
                     open_frame=open_frame,
                     served=page is not None,
                 )
-            if witness is not None and not self._source_witness_current(witness):
-                page = None
-            if page is not None:
-                cut = self._cut_stored_page(page, before_id=before_id, through_id=through_id)
-                # ``ts_source: "entry"`` IS THIS SOURCE'S OWN FACT, and it is
-                # stamped at the door rather than inside the cut so the cut stays
-                # a pure bound (its own contract, and its own tests, are about
-                # ``through_id``). These are JOURNAL ROWS: ``ts`` is the time the
-                # entry was written, never the time it was served. Both answers
-                # this door returns carry it, so a reader that pages back does not
-                # see the same rows change vocabulary.
-                answer = {
-                    **cut,
-                    "entries": [
-                        {**row, "ts_source": "entry"} if isinstance(row, dict) else row
-                        for row in cut.get("entries") or []
-                    ],
-                }
-                if open_frame:
-                    # THE OWNER'S FACTS, CARRIED UNCHANGED WHEN THEY EXIST — and
-                    # the contract's documented default when they do not (see
-                    # the method paragraph above). Per key, so a present-but-
-                    # falsy value (``head_cut: false``, an empty ``runs``) is
-                    # carried rather than dropped by a truthiness test.
-                    answer.setdefault("runs", [])
-                    answer.setdefault("runs_state", "unsupported")
-                    answer.setdefault("head_cut", False)
-                if journal_order:
-                    # TWO NEGOTIATIONS, EACH WITH ITS OWN WHOLE ANSWER (see the
-                    # projection's own note). COMPLETE: the owner's state rides
-                    # through — ready / building / unavailable + the ACK — and a
-                    # building answer arms the ONE coalesced availability flight,
-                    # the wake that settles it; a ready answer stands the wave
-                    # down. LEGACY: unsupported, byte-identically to before this
-                    # change, so the installed UI's peer pages are untouched.
-                    if witness is not None and answer.get("peer_journal_source") is True:
-                        answer = self._source_answer(answer, witness)
-                    else:
-                        if witness is not None and self._source_witness_current(witness):
-                            self._note_source_availability("unsupported")
-                        answer["journal_order_state"] = "unsupported"
-                return answer
+            if page is None or (witness is not None and not self._source_witness_current(witness)):
+                break
+            cut = self._cut_stored_page(page, before_id=cursor, through_id=through_id)
+            raw = cut["entries"]
+            visible = visible_transcript_rows(raw)
+            if not visible and cut.get("has_more"):
+                # A legacy owner's page can contain nothing the client will
+                # see. Advance on the OWNER'S raw edge, never on a hidden ID
+                # handed to the client or on the tail of a reconciled miss.
+                cursor = None if cut.get("cursor_missing") else walk.advance(raw)
+                if cursor is None:
+                    break
+                continue
+            # ``ts_source: "entry"`` IS THIS SOURCE'S OWN FACT, and it is
+            # stamped at the door rather than inside the cut so the cut stays
+            # a pure bound (its own contract, and its own tests, are about
+            # ``through_id``). These are JOURNAL ROWS: ``ts`` is the time the
+            # entry was written, never the time it was served. Both answers
+            # this door returns carry it, so a reader that pages back does not
+            # see the same rows change vocabulary.
+            answer = {
+                **cut,
+                "entries": [
+                    {**row, "ts_source": "entry"} if isinstance(row, dict) else row
+                    for row in visible
+                ],
+            }
+            if open_frame:
+                # THE OWNER'S FACTS, CARRIED UNCHANGED WHEN THEY EXIST — and
+                # the contract's documented default when they do not (see
+                # the method paragraph above). Per key, so a present-but-
+                # falsy value (``head_cut: false``, an empty ``runs``) is
+                # carried rather than dropped by a truthiness test.
+                answer.setdefault("runs", [])
+                answer.setdefault("runs_state", "unsupported")
+                answer.setdefault("head_cut", False)
+            if journal_order:
+                # TWO NEGOTIATIONS, EACH WITH ITS OWN WHOLE ANSWER (see the
+                # projection's own note). COMPLETE: the owner's state rides
+                # through — ready / building / unavailable + the ACK — and a
+                # building answer arms the ONE coalesced availability flight,
+                # the wake that settles it; a ready answer stands the wave
+                # down. LEGACY: unsupported, byte-identically to before this
+                # change, so the installed UI's peer pages are untouched.
+                if witness is not None and answer.get("peer_journal_source") is True:
+                    answer = self._source_answer(answer, witness)
+                else:
+                    if witness is not None and self._source_witness_current(witness):
+                        self._note_source_availability("unsupported")
+                    answer["journal_order_state"] = "unsupported"
+            return answer
         if witness is not None and self._source_witness_current(witness):
             self._note_source_availability("unsupported")
         answer = {
@@ -9243,8 +9297,11 @@ def _remote_page(rows: list[Any], *, limit: int) -> tuple[list[Any], bool]:
     rows: a page is the TAIL of what the caller may see, and ``has_more`` means
     "rows older than this page exist", never "this page is partial".
     """
-    page = rows[-limit:] if len(rows) > limit else list(rows)
-    return page, len(rows) > len(page)
+    # The caller already resolved the raw cursor; typed guidance must not
+    # consume slots in the now-bounded display window from a legacy runtime.
+    visible = [row for row in rows if not is_internal_mcp_notice(getattr(row, "custom_type", None))]
+    page = visible[-limit:]
+    return page, len(visible) > len(page)
 
 
 def _wire_row_payload(row: Any) -> dict[str, Any]:

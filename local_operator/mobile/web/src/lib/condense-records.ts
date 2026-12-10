@@ -39,6 +39,12 @@
  */
 import type { TranscriptEntry } from "../types";
 
+/** Keep the render fallback compatible with pre-filter relay frames/pages. */
+export function isInternalMcpNotice(entry: TranscriptEntry): boolean {
+	return entry.kind === "notice" &&
+		(entry.custom_type || entry.details?.custom_kind) === "session_mcp_unavailable";
+}
+
 /**
  * The record's discriminant, in the desktop's vocabulary.
  *
@@ -251,11 +257,9 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 				details: entry.details as Record<string, unknown> | undefined,
 			};
 		case "notice": {
-			/* Bookkeeping customs can project a text-less notice. It has no
-			   renderable content, so it must not enter buildRows as a blank row;
-			   importantly this guard is text-based, NOT a custom_type blocklist:
-			   session_state and MCP warnings with real text stay visible. */
-			if (!entry.text.trim()) return null;
+			// Empty bookkeeping notices have no renderable content; the MCP
+			// exception is typed, so genuine warnings with the same text stay.
+			if (isInternalMcpNotice(entry) || !entry.text.trim()) return null;
 			const severity = String(entry.details?.severity ?? "info");
 			const customType = entry.custom_type || (typeof entry.details?.custom_kind === "string" ? entry.details.custom_kind : "");
 			// Durable music snapshots are observer bookkeeping, not result receipts.
@@ -514,6 +518,7 @@ export function toCondenseRecords(entries: readonly TranscriptEntry[]): Condense
 	 */
 	let carryInvocationStart = false;
 	for (const entry of entries) {
+		if (isInternalMcpNotice(entry)) continue;
 		if (entry.invocation_start === true) carryInvocationStart = true;
 		let record = toCondenseRecord(entry);
 		if (record === null) continue;

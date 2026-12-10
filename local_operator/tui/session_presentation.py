@@ -18,6 +18,7 @@ from textual import events
 from textual.binding import Binding
 from textual.message import Message
 
+from local_operator.harness.rows import is_internal_mcp_notice
 from local_operator.harness.types import ImageContent
 from local_operator.i18n.keys import tui_small as copy
 from local_operator.i18n.text import tr
@@ -816,6 +817,7 @@ class PreparedReplay(ReplayState):
         self._projection_live_call_ids = set(live_call_ids or ())
         self._projection_skipped_live = []
         self._block_sink = self.blocks
+        history = visible_settled_history(history)
         anchor = (
             next(
                 (
@@ -1057,6 +1059,15 @@ class SessionPresentation:
         return True
 
 
+def visible_settled_history(history: list[Any]) -> list[Any]:
+    """MCP guidance spends no visible row or paging budget; keep replay intact."""
+    return [
+        message
+        for message in history
+        if not is_internal_mcp_notice(getattr(message, "custom_type", None))
+    ]
+
+
 def project_settled_rows(
     self: ReplayTarget,
     history: list[Any],
@@ -1173,7 +1184,6 @@ def project_settled_rows(
         SESSION_BINDING_NOTICE_MESSAGE_TYPE,
         SESSION_CREDENTIAL_REDACTION_MESSAGE_TYPE,
         SESSION_INCIDENT_MESSAGE_TYPE,
-        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
         SESSION_SEND_NOTICE_MESSAGE_TYPE,
         TEAM_BRIDGE_MESSAGE_TYPE,
     )
@@ -1435,7 +1445,8 @@ def project_settled_rows(
     last_binding_notice: tuple[tuple[Any, ...], Any, int, set[Any]] | None = None
     with batch:
         for message in history:
-            if getattr(message, "custom_type", None) != SESSION_BINDING_NOTICE_MESSAGE_TYPE:
+            custom_type = getattr(message, "custom_type", None)
+            if custom_type != SESSION_BINDING_NOTICE_MESSAGE_TYPE:
                 last_binding_notice = None
             # A mounted replay consumes the actual quiet result at its original
             # ordered seat. Collected pages carry metadata to the list planner.
@@ -1730,45 +1741,10 @@ def project_settled_rows(
                     self._append_block(NoticeBlock(text, kind="warning", fold_width=fold_width))
                     appended = True
                 continue
-            # An MCP server's tools going away (its grant expired, its
-            # reconnect breaker suspended). Its own branch because the RECORD
-            # is its own type — nothing FAILED, the session's inventory shrank,
-            # and the incident branch's three-line shape (a failure category,
-            # a ``suggested action:`` line, and the false "this is why the
-            # previous turn ended" tail) was wrong for it. Measured live on
-            # 2026-09-20, where an expired grant painted all three.
-            #
-            # `warning`, by the role table in ``tui/widgets/transcript.py``
-            # (``NoticeBlock._KIND_TOKENS``): "a state they must act on or know
-            # about". This row is that state, and the action is the
-            # operator's — ``/mcp reauth <server>`` is theirs to run, and the
-            # Reason line names it. An earlier revision painted it `note` (the
-            # answer to something the user just did), which shares its ink with
-            # the receipts a reader is trained to skim and left the one
-            # actionable row in the frame looking like bookkeeping (design
-            # review round 1, D1). `note` is the tier for a receipt; a lost
-            # capability whose fix only the operator can run is the tier above
-            # it. Do not move this back down without taking D1's argument apart
-            # first.
-            if getattr(message, "custom_type", None) == SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE:
-                details = getattr(message, "details", None) or {}
-                text = str(details.get("text", "")).strip()
-                if text:
-                    self._append_block(NoticeBlock(text, kind="warning", fold_width=fold_width))
-                    appended = True
-                continue
-            # An ACCOUNT CHANGE: the account serving this session moved to a
-            # different one (mesh credential binding, slice B). Its own branch
-            # for the MCP warning's reason — the record is its own type,
-            # nothing FAILED, and the incident branch's failure shape would be
-            # a lie. `warning`, not `note`: it is a state the operator must
-            # know about and may have to act on (the session is now spending a
-            # different login, possibly someone else's quota), which is the
-            # tier the MCP branch above reserved for exactly this shape of
-            # row. The text is rendered at the writer
-            # (``network/credentials/messages.py``) and replayed verbatim, so
-            # live and replay read the same sentence.
-            if getattr(message, "custom_type", None) == SESSION_BINDING_NOTICE_MESSAGE_TYPE:
+            # An ACCOUNT CHANGE still paints as a warning, not an incident:
+            # the session is now spending a different login's quota, but
+            # nothing failed. Live and replay use the writer's own sentence.
+            if custom_type == SESSION_BINDING_NOTICE_MESSAGE_TYPE:
                 details = getattr(message, "details", None) or {}
                 text = str(details.get("text", "")).strip()
                 identity = (text, details.get("provider"), details.get("owner_device"))

@@ -1688,6 +1688,32 @@ class RemoteSessionClient(AttachClient):
         self._on_projection(projection)
 
 
+class HiddenHistoryWalk:
+    """Follow an older owner's raw cursor only when it served no display rows.
+
+    An old owner can spend a whole page on a now-hidden row type. The client
+    was never given that row's ID, so it cannot make the next request itself.
+    Use the same READ-sized relay budget for the compatibility walk and reject
+    repeated or missing cursors rather than claiming that history ended.
+    """
+
+    def __init__(self, cursor: str | None) -> None:
+        from local_operator.network.relay import session_history_client_bound_s
+
+        self._deadline = time.monotonic() + session_history_client_bound_s()
+        self._seen = {cursor}
+
+    def advance(self, entries: list[Any], *, forward: bool = False) -> str | None:
+        if not entries or time.monotonic() >= self._deadline:
+            return None
+        edge = entries[-1] if forward else entries[0]
+        cursor = edge.get("id") if isinstance(edge, dict) else None
+        if not isinstance(cursor, str) or not cursor or cursor in self._seen:
+            return None
+        self._seen.add(cursor)
+        return cursor
+
+
 def peer_stored_history_page(
     root: Path | None,
     *,

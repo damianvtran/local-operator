@@ -5493,7 +5493,7 @@ def is_peek_step_entry(entry: Any) -> bool:
     definition of "what is a step" is how a window's cursor and the steps under
     it drift apart.
 
-    Two classes are NOT steps:
+    The following are NOT steps:
 
     * anything that is not a ``message`` row — compaction markers and host
       bookkeeping (wake schedules, checkpoints);
@@ -5507,12 +5507,19 @@ def is_peek_step_entry(entry: Any) -> bool:
       "account change" step; a parent that peeked its child got the child's
       account label (an email) back as model text, which is exactly the
       exclusion that type promises.
+    * MCP availability guidance, which is for the affected session's own prompt,
+      not the conversation read by a terminal or parent.
     """
+    from local_operator.harness.rows import is_internal_mcp_notice
+
     if getattr(entry, "type", "") != "message":
         return False
     payload = getattr(entry, "payload", None) or {}
     if payload.get("kind") == "custom":
-        return payload.get("custom_type") != SESSION_BINDING_NOTICE_MESSAGE_TYPE
+        custom_type = payload.get("custom_type")
+        return custom_type != SESSION_BINDING_NOTICE_MESSAGE_TYPE and not is_internal_mcp_notice(
+            custom_type
+        )
     return True
 
 

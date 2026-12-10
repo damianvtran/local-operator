@@ -16540,8 +16540,17 @@ class OperatorApp(App[None]):
         start: int | None = None,
         follow: bool = True,
     ) -> bool:
-        from local_operator.tui.session_presentation import project_settled_rows
+        from local_operator.tui.session_presentation import (
+            project_settled_rows,
+            visible_settled_history,
+        )
 
+        # Explicit cuts refer to the caller's unsliced history. Rebase the cut
+        # if a hidden notice was above it; normal resume bounds count only the
+        # filtered rows. The MCP band and toast use their own status feed.
+        if start is not None:
+            start = len(visible_settled_history(history[:start]))
+        history = visible_settled_history(history)
         session = self._session
         # The width every block this pass builds is about to be GIVEN, asked of
         # the view they are about to be mounted into.

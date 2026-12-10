@@ -245,20 +245,14 @@ SESSION_MCP_RECOVERY_MESSAGE_TYPE = "session_mcp_recovery"
 #: re-acquired ANY future MCP-mentioning failure and stamped it with the same
 #: false tail.
 #:
-#: Persisted, unlike the recovery: the row is a historical fact every surface
-#: already renders, and the failure direction of a stale claim is the safe one
-#: — a resumed session that reconnects has a tool inventory that contradicts
-#: "unavailable" (recoverable, and the recovery record clears it), where a
-#: stale "available" would send the model at tools that are not there.
+#: Persisted for prompt replay, unlike recovery: a resumed session's live tool
+#: inventory can contradict a stale "unavailable" warning, whereas a stale
+#: "available" would send the model at tools that are not there. Human-facing
+#: transcripts omit this marker; MCP status and recovery are shown separately.
 #:
-#: DEDUPED at the journal write: identical cards (same server, byte-identical
-#: rendered text) do not re-append while outstanding, and the guard re-arms on
-#: a changed reason, a live recovery, or the 24 h staleness reminder — so
-#: surfaces render ONE row per state change rather than one per boot/resume
-#: (measured: 96 identical rows for one expired grant over ~29 h,
-#: ``session/notice_guard.py``). The TYPE's contract is unchanged; only the
-#: repetition is, and the rule lives with the writer in
-#: ``Session.journal_mcp_unavailable``.
+#: DEDUPED at the journal write. Identical cards do not re-append while
+#: outstanding; a changed reason, recovery or the 24 h reminder re-arms the
+#: guard. That rule still lives with ``Session.journal_mcp_unavailable``.
 SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE = "session_mcp_unavailable"
 
 #: Custom-message type journaled by the session when the account SERVING it
