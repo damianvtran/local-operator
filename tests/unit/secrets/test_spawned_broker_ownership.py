@@ -28,13 +28,14 @@ from unittest.mock import Mock
 import pytest
 
 from local_operator.secrets import client
+from tests.unit.secrets.conftest import owned_broker_children
 
 FAKE_BROKER_PID = 424242
 
 # The autouse ``refuse_real_secret_broker_spawn`` guard replaces
 # ``ensure_broker`` wholesale, and ``ensure_broker`` recording its spawn is the
 # subject here. Ownership tests use fakes; startup race tests use isolated
-# subprocess groups and reap them in finally.
+# subprocess groups and reap the exact children they started.
 pytestmark = pytest.mark.allow_secret_broker
 
 
@@ -392,24 +393,42 @@ def test_failed_child_does_not_swallow_a_protocol_or_policy_refusal(
 def test_ensure_broker_reaps_failed_child_and_waits_only_for_possible_starter(
     base: Path, monkeypatch: pytest.MonkeyPatch, overlap: bool
 ) -> None:
-    children: list[subprocess.Popen[bytes]] = []
     monkeypatch.setattr(client, "_SPAWNED_BROKERS", {})
 
-    def spawn(base: Path) -> subprocess.Popen[bytes]:
-        code = f"raise SystemExit({client.BROKER_BIND_REFUSED_EXIT_CODE})"
-        if overlap:
-            code = (
-                "import time; time.sleep(0.6); from local_operator.secrets.brokerd import main; "
-                "raise SystemExit(main([]))"
-                if not children
-                else "raise SystemExit(1)"
+    with owned_broker_children() as children:
+        def spawn(base: Path) -> subprocess.Popen[bytes]:
+            del base
+            earlier = overlap and not children
+            if earlier:
+                code = (
+                    "import sys; sys.stdin.buffer.read(1); "
+                    "from local_operator.secrets.brokerd import main; raise SystemExit(main([]))"
+                )
+            else:
+                status = 1 if overlap else client.BROKER_BIND_REFUSED_EXIT_CODE
+                code = f"raise SystemExit({status})"
+            child = subprocess.Popen(
+                [sys.executable, "-c", code],
+                stdin=subprocess.PIPE if earlier else subprocess.DEVNULL,
+                start_new_session=True,
             )
-        child = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
-        children.append(child)
-        return child
+            children.append(child)
+            if overlap and not earlier:
+                gate = children[0].stdin
+                assert gate is not None
+                wait = child.wait
 
-    monkeypatch.setattr(client, "_spawn_broker", spawn)
-    try:
+                def release_earlier_after_exit(timeout: float | None = None) -> int:
+                    status = wait(timeout=timeout)
+                    # The first starter cannot win before ensure_broker reaps
+                    # the second. An elapsed sleep cannot order those events.
+                    gate.close()
+                    return status
+
+                monkeypatch.setattr(child, "wait", release_earlier_after_exit)
+            return child
+
+        monkeypatch.setattr(client, "_spawn_broker", spawn)
         if overlap:
             assert not client.ensure_broker(base, timeout=0.08)
             assert children[0].poll() is None
@@ -421,11 +440,14 @@ def test_ensure_broker_reaps_failed_child_and_waits_only_for_possible_starter(
         assert failed.returncode == (1 if overlap else client.BROKER_BIND_REFUSED_EXIT_CODE)
         with pytest.raises(ChildProcessError):
             os.waitpid(failed.pid, os.WNOHANG)
-    finally:
-        for child in children:
-            if child.poll() is None:
-                os.killpg(child.pid, signal.SIGTERM)
-            child.wait(timeout=5)
+        if overlap:
+            status = client.broker_status(base)
+            assert status is not None and status["pid"] == children[0].pid
+
+    assert not client.is_running(base)
+    for child in children:
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")

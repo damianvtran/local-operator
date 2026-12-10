@@ -6,7 +6,7 @@ The security-relevant cases here deliberately spawn REAL subprocesses rather
 than faking a peer identity. A mocked pid proves nothing about a boundary whose
 entire mechanism is what the kernel reports about the process on the other end
 of a socket — the two cases from spike 9 (an agent's genuine ``bash``
-grandchild ALLOWED, a detached ``setsid`` script DENIED) are only meaningful
+grandchild ALLOWED, a reparented script DENIED) are only meaningful
 when the processes are real.
 """
 
@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import logging
 import os
-import signal
 import socket
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -46,6 +46,7 @@ from local_operator.secrets.protocol import (
     socket_path,
 )
 from local_operator.secrets.store import SecretStore
+from tests.unit.secrets.conftest import owned_broker_children
 
 _SUPPORTED = sys.platform == "darwin" or sys.platform.startswith("linux")
 pytestmark = [
@@ -330,41 +331,60 @@ def test_agent_bash_grandchild_is_allowed(
     assert SECRET_VALUE.decode() in result.stdout
 
 
-def test_detached_setsid_script_is_denied(
+_REPARENTED_PROBE = textwrap.dedent("""
+    import os, time
+    launcher = os.getpid()
+    if os.fork():
+        os._exit(0)
+    # The broker checks parentage, not the OS session ID. Stay in the test's
+    # process group and wait for the launcher itself to go away; a supervisor
+    # can adopt the child instead of PID 1.
+    deadline = time.monotonic() + 20
+    while (parent := os.getppid()) == launcher:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("probe did not lose its launcher")
+        time.sleep(0.01)
+    print(f"parents {launcher} {parent} {os.getpgrp()}")
+    """)
+
+
+def _run_reparented_probe(tmp_path: Path, probe: str) -> str:
+    script = tmp_path / "reparented_probe.py"
+    script.write_text(_REPARENTED_PROBE + probe)
+    # The probe inherits stdout. EOF means it has finished, not merely that
+    # subprocess.run reaped its original launcher or a result file appeared.
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, "probe launcher failed"
+    header, _, text = result.stdout.partition("\n")
+    parts = header.split()
+    if len(parts) != 4 or parts[0] != "parents" or not all(x.isdecimal() for x in parts[1:]):
+        pytest.fail("probe did not report its reparenting", pytrace=False)
+    launcher, observed, group = map(int, parts[1:])
+    assert launcher > 0 and observed != launcher
+    assert group == os.getpgrp(), "the probe must stay in the test process group"
+    if "LEAKED" in text or SECRET_VALUE.decode() in text:
+        pytest.fail("the reparented probe received credential material", pytrace=False)
+    return text
+
+
+def test_reparented_script_is_denied(
     broker: SecretBroker, session: list[tuple[str, bytes]], config_root: Path, tmp_path: Path
 ) -> None:
-    """(b) The threat-model script: double-forked, setsid, reparented to launchd.
-
-    This is the case the whole ancestry design exists to stop, and the shape a
-    script dropped by a bad link actually has.
-    """
-    output = tmp_path / "attacker.out"
-    script = tmp_path / "attacker.py"
-    script.write_text(textwrap.dedent(f"""
-            import os, sys, time
-            if os.fork():
-                os._exit(0)
-            os.setsid()
-            time.sleep(0.8)
-            sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r})
-            from pathlib import Path
-            from local_operator.secrets import client
-            try:
-                value = client.retrieve("DEMO_TOKEN", Path({str(config_root)!r}))
-                line = f"LEAKED {{value.decode()}} ppid={{os.getppid()}}"
-            except Exception as exc:
-                line = f"DENIED {{type(exc).__name__}} ppid={{os.getppid()}}"
-            open({str(output)!r}, "w").write(line)
-            """))
-    subprocess.run([sys.executable, str(script)], capture_output=True, timeout=60)
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline and not output.exists():
-        time.sleep(0.1)
-    assert output.exists(), "the detached attacker never reported back"
-    text = output.read_text()
-    assert "DENIED" in text, text
-    assert SECRET_VALUE.decode() not in text
-    assert "ppid=1" in text, f"the attacker was not actually detached: {text}"
+    """(b) Losing the registered ancestry must revoke access for a real peer."""
+    text = _run_reparented_probe(tmp_path, textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r})
+        from pathlib import Path
+        from local_operator.secrets import client
+        try:
+            value = client.retrieve("DEMO_TOKEN", Path({str(config_root)!r}))
+            print(f"LEAKED {{value.decode()}}")
+        except client.BrokerDenied:
+            print("DENIED BrokerDenied")
+        """))
+    assert text.strip() == "DENIED BrokerDenied"
 
 
 def test_nothing_is_served_without_a_registered_session(
@@ -731,7 +751,7 @@ def test_an_oversized_frame_is_refused(broker: SecretBroker) -> None:
 
 
 def test_concurrent_lazy_starts_produce_one_broker(
-    config_root: Path, broker_store: SecretStore
+    config_root: Path, broker_store: SecretStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Ten sessions racing must produce ONE broker, none blocking on the lock.
 
@@ -739,33 +759,36 @@ def test_concurrent_lazy_starts_produce_one_broker(
     this runs on the session's thread. The lock is ``LOCK_NB``; losers poll for
     the winner's socket instead of waiting.
     """
-    results: list[bool] = []
-    durations: list[float] = []
-    lock = threading.Lock()
+    spawn = client._spawn_broker
 
-    def race() -> None:
+    def race() -> tuple[bool, float]:
         started = time.monotonic()
-        ok = client.ensure_broker(config_root)
-        with lock:
-            results.append(ok)
-            durations.append(time.monotonic() - started)
+        return client.ensure_broker(config_root), time.monotonic() - started
 
-    threads = [threading.Thread(target=race) for _ in range(10)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
+    with owned_broker_children() as children:
+        def spawn_owned(base: Path | None) -> subprocess.Popen[bytes]:
+            child = spawn(base)
+            children.append(child)
+            return child
 
-    try:
-        assert all(results) and len(results) == 10, results
-        assert max(durations) < 20, f"a racer blocked for {max(durations):.1f}s"
+        monkeypatch.setattr(client, "_spawn_broker", spawn_owned)
+        monkeypatch.setattr(client, "_SPAWNED_BROKERS", {})
+        # Join every contender before reaping: none can start another daemon
+        # after the owning scope has stopped its children.
+        with ThreadPoolExecutor(max_workers=10) as worker:
+            results = [worker.submit(race) for _ in range(10)]
+            observed = [result.result() for result in results]
+
+        assert all(ok for ok, _ in observed), observed
+        longest = max(duration for _, duration in observed)
+        assert longest < 20, f"a racer blocked for {longest:.1f}s"
+        [owned] = children
         status = client.broker_status(config_root)
-        assert status is not None
-    finally:
-        status = client.broker_status(config_root) or {}
-        pid = status.get("pid")
-        if isinstance(pid, int):
-            os.kill(pid, signal.SIGTERM)
+        assert status is not None and status["pid"] == owned.pid
+
+    assert not client.is_running(config_root)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(owned.pid, os.WNOHANG)
 
 
 # --- socket path length (sun_path) ------------------------------------------
@@ -865,31 +888,23 @@ def hardened_broker(config_root: Path, master_key: bytes, broker_store: SecretSt
         instance.stop(timeout=5)
 
 
-def _self_register_exploit(config_root: Path, socket_file: Path, output: Path) -> str:
-    """The reviewer's exploit: double-fork + setsid, then talk raw frames.
+def _untrusted_client_probe(config_root: Path, socket_file: Path) -> str:
+    """Send the existing denial probes over the wire, not via the trusted client.
 
-    Reparented to launchd (ppid 1) — the exact shape §8's table calls a
-    "Detached script" — and it speaks the protocol directly rather than going
-    through the client, because the client is ours and an attacker's would not
-    be. It presents the registration ticket too: an attacker that can reach the
-    socket can read that file, so a fix that relied on the ticket alone in this
-    tier would be no fix at all.
+    The reparented process has no authorized ancestor. Give it the fixture's
+    registration ticket as before: the hardened tier must not trust that alone.
     """
     from local_operator.secrets.keys import registration_ticket
     from local_operator.secrets.protocol import encode_bytes
 
     ticket = encode_bytes(registration_ticket(config_root))
     return textwrap.dedent(f"""
-        import os, sys, socket, time
-        if os.fork():
-            os._exit(0)
-        os.setsid()
-        time.sleep(0.5)
+        import socket, sys
         sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r})
         from local_operator.secrets.protocol import (
             PROTOCOL_VERSION, recv_frame, send_frame, decode_bytes,
         )
-        lines = [f"ppid={{os.getppid()}}"]
+        lines = []
 
         def call(**fields):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -908,8 +923,14 @@ def _self_register_exploit(config_root: Path, socket_file: Path, output: Path) -
                 lines.append(f"denied {{op}}: {{reply.get('code')}}")
             s.close()
         held.close()
-        open({str(output)!r}, "w").write("\\n".join(lines))
+        print("\\n".join(lines))
         """)
+
+
+def _assert_untrusted_client_refused(tmp_path: Path, config_root: Path, socket_file: Path) -> None:
+    text = _run_reparented_probe(tmp_path, _untrusted_client_probe(config_root, socket_file))
+    assert "register_ok=False" in text, "the reparented peer could register itself"
+    assert "denied retrieve:" in text and "denied key:" in text
 
 
 def test_self_registration_cannot_buy_the_master_key(
@@ -926,21 +947,7 @@ def test_self_registration_cannot_buy_the_master_key(
     Asserts BOTH halves: the registration is refused, and neither the value nor
     the key is ever served.
     """
-    output = tmp_path / "exploit.out"
-    script = tmp_path / "exploit.py"
-    script.write_text(_self_register_exploit(config_root, hardened_broker.path, output))
-    subprocess.run([sys.executable, str(script)], capture_output=True, timeout=60)
-
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and not output.exists():
-        time.sleep(0.1)
-    assert output.exists(), "the detached attacker never reported back"
-    text = output.read_text()
-
-    assert "ppid=1" in text, f"the attacker was not actually detached: {text}"
-    assert "register_ok=False" in text, f"self-registration was allowed: {text}"
-    assert "LEAKED" not in text, text
-    assert SECRET_VALUE.decode() not in text, text
+    _assert_untrusted_client_refused(tmp_path, config_root, hardened_broker.path)
 
 
 def test_the_operator_terminal_works_after_unlock_but_a_detached_script_does_not(
@@ -988,20 +995,8 @@ def test_the_operator_terminal_works_after_unlock_but_a_detached_script_does_not
     assert "TERMINAL" in shell.stdout, f"{shell.stdout}{shell.stderr}"
     assert SECRET_VALUE.decode() in shell.stdout, "the unlocking terminal was denied its own store"
 
-    # Same broker, now unlocked: the detached attacker still gets nothing.
-    output = tmp_path / "after-unlock.out"
-    script = tmp_path / "after-unlock.py"
-    script.write_text(_self_register_exploit(config_root, hardened_broker.path, output))
-    subprocess.run([sys.executable, str(script)], capture_output=True, timeout=60)
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and not output.exists():
-        time.sleep(0.1)
-    assert output.exists(), "the detached attacker never reported back"
-    text = output.read_text()
-    assert "ppid=1" in text, text
-    assert "register_ok=False" in text, f"self-registration was allowed post-unlock: {text}"
-    assert "LEAKED" not in text, text
-    assert SECRET_VALUE.decode() not in text, text
+    # Same broker, now unlocked: the reparented peer still gets nothing.
+    _assert_untrusted_client_refused(tmp_path, config_root, hardened_broker.path)
 
 
 def test_a_planted_plaintext_key_cannot_switch_off_the_ancestry_gate(
@@ -1038,22 +1033,7 @@ def test_a_planted_plaintext_key_cannot_switch_off_the_ancestry_gate(
     key_path(config_root).write_bytes(generate_master_key())
     os.chmod(key_path(config_root), 0o600)
 
-    output = tmp_path / "planted.out"
-    script = tmp_path / "planted.py"
-    script.write_text(_self_register_exploit(config_root, hardened_broker.path, output))
-    subprocess.run([sys.executable, str(script)], capture_output=True, timeout=60)
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and not output.exists():
-        time.sleep(0.1)
-    assert output.exists(), "the detached attacker never reported back"
-    text = output.read_text()
-
-    assert "ppid=1" in text, f"the attacker was not actually detached: {text}"
-    assert (
-        "register_ok=False" in text
-    ), f"planting a junk master.key switched off the hardened tier's ancestry gate: {text}"
-    assert "LEAKED" not in text, text
-    assert SECRET_VALUE.decode() not in text, text
+    _assert_untrusted_client_refused(tmp_path, config_root, hardened_broker.path)
 
 
 def test_a_session_registered_on_a_terminal_grant_dies_with_that_terminal(

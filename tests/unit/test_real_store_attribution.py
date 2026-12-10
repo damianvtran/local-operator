@@ -346,3 +346,29 @@ def test_wrapped_remover_still_refuses_the_protected_store(
     with pytest.raises(module.RealStoreTouched):
         guarded(store / "s1")
     assert (store / "s1").is_dir()
+
+
+@pytest.mark.parametrize("operation", ["unlink", "rmdir"])
+@pytest.mark.parametrize("supported", [True, False], ids=["native-dir-fd", "unsupported"])
+def test_wrapped_os_remover_preserves_capability_and_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, supported: bool
+) -> None:
+    store = _store(tmp_path / "s")
+    module = _conftest_copy(monkeypatch, store)
+    current = getattr(os, operation)
+    original = getattr(current, "__wrapped__", current)
+    # Exercise both capability states on every host, without changing the
+    # caller's process-wide platform metadata past this test.
+    native = {original} if supported else set()
+    monkeypatch.setattr(os, "supports_dir_fd", native.copy())
+    guarded = module._guarded(original, positions=(0,))
+    assert os.supports_dir_fd == (native | {guarded} if supported else native)
+
+    protected = store / "disposable"
+    if operation == "unlink":
+        protected.write_text("sentinel")
+    else:
+        protected.mkdir()
+    with pytest.raises(module.RealStoreTouched):
+        guarded(protected)
+    assert protected.exists()

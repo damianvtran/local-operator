@@ -348,6 +348,12 @@ def _guarded(original, *, positions: tuple[int, ...]):
         return original(*args, **kwargs)
 
     setattr(wrapper, _GUARD_MARKER, True)
+    # os.supports_dir_fd is keyed by callable identity. Preserve the native
+    # capability for a forwarding wrapper, or arming the test guard alone
+    # makes callers refuse their secure descriptor-relative paths. Keep the
+    # native entry for callers that already hold it; never invent support.
+    if original in os.supports_dir_fd:
+        os.supports_dir_fd.add(wrapper)
     return wrapper
 
 
