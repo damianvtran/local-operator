@@ -76,6 +76,8 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # The phone relay does not expose `POST /v1/desktop/attachments`, so
         # digest-staged image uploads on `PromptImage` are desktop-only.
         "image_refs",
+        # Team auto-import is a local preference on the desktop Radient route.
+        "org_team_subscription",
     }
 )
 
@@ -109,6 +111,7 @@ def static_feature_flags() -> dict[str, Any]:
     """
     return {
         "auth": 1,
+        "org_team_subscription": 1,
         # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)
         # paired with digest-only `PromptImage` references on `POST /messages`.
         "image_refs": 1,

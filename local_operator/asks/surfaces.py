@@ -80,6 +80,11 @@ MIRROR = "mirror"
 #: behaviour (the agent's ``ask_withdraw answered_in_chat``) and out of scope here.
 PROFILE_CONSENT_SURFACES = frozenset({"tui", "desktop", "chat"})
 
+#: Private Hub writes require a local human, including the in-process terminal
+#: callback. Neither the agent's chat settlement nor a per-question mirror
+#: carries that authority. Keep this independent of the legacy readers.
+HUB_CONSENT_SURFACES = frozenset({"terminal", "tui", "desktop"})
+
 
 #: Labels the dangerous-delete checkpoint trusts. A MIRROR of
 #: ``guardrails.provenance.TRUSTED_ASK_SURFACES`` (that module is too heavy to
@@ -91,21 +96,20 @@ GUARD_TRUSTED_SURFACES = frozenset({"terminal", "tui", "desktop", "mirror"})
 def weakest_surface(*surfaces: str) -> str:
     """The least-trusted label among the writes that shaped one answer.
 
-    WHY A LATTICE, NOT A RANK. The two consent readers trust DIFFERENT sets —
-    the guard :data:`GUARD_TRUSTED_SURFACES`, the profile classifier
-    :data:`PROFILE_CONSENT_SURFACES` — so the result must be trusted by a reader
+    WHY A LATTICE, NOT A RANK. The guard, profile and private Hub consent
+    readers trust DIFFERENT sets, so the result must be trusted by a reader
     only when EVERY input is trusted by that reader. An input that already has
     exactly that membership is returned as-is (an untrusted input is always one,
     so ``remote``/``unverified`` survive verbatim); when no single input does
-    (``chat`` + ``terminal``: each trusted by one reader only) the answer is
-    :data:`UNVERIFIED`, which neither reader trusts. Fail-closed by construction:
+    (``chat`` + ``terminal``), the answer is :data:`UNVERIFIED`, which no reader
+    trusts. Fail-closed by construction:
     no combination can produce a label more trusted than any of its parts.
     An empty call (nothing recorded who wrote) reads :data:`UNVERIFIED` too.
     """
     labels = [str(s or "") for s in surfaces]
     if not labels:
         return UNVERIFIED
-    readers = (GUARD_TRUSTED_SURFACES, PROFILE_CONSENT_SURFACES)
+    readers = (GUARD_TRUSTED_SURFACES, PROFILE_CONSENT_SURFACES, HUB_CONSENT_SURFACES)
     wanted = tuple(all(label in reader for label in labels) for reader in readers)
     for label in labels:
         if tuple(label in reader for reader in readers) == wanted:

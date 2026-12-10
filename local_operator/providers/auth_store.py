@@ -6971,6 +6971,32 @@ class AuthStore:
             )
         return identities
 
+    def current_local_oauth_account(self, provider: str) -> str | None:
+        """Prove the selected account from freshly read local state, without refresh.
+
+        Unlike the advisory resolver, this must not skip a candidate just
+        because it needs refresh: it could win over the next account. Missing
+        proof (including a mesh-only login) cannot authorize a local commit.
+        Call with a fresh read-only store, as the org resolver starts unpinned.
+        """
+        if self.read_only_sidecar_present() or self.override_keys(provider):
+            return None
+        rows = self._usable_key_rows(provider, "oauth", source=None)
+        for row in self._selection_order(rows, provider, None, read_only=True):
+            if self.get_credential(row.id) != row:
+                return None  # the candidate changed during selection
+            creds = row.data
+            if self._grant_dead_at(creds) is not None or self._family_moved_at(creds) is not None:
+                continue  # the normal resolver cannot serve this row, even with network
+            if self._needs_refresh(creds):
+                return None
+            key_fn = self._oauth_key_fn(provider)
+            key = key_fn(creds) if key_fn else creds.get("access")
+            if key:
+                account = creds.get("account_id")
+                return account if isinstance(account, str) and account else None
+        return None
+
     def _fresh_local_oauth(
         self,
         provider: str,

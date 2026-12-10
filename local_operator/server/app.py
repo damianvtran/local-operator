@@ -753,6 +753,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ``never raises`` is the runner's contract, but the START is wrapped anyway:
     # a broken hub module must cost the user auto-update, never the daemon.
     hub_sync_task: asyncio.Task[None] | None = None
+    org_team_check_task: asyncio.Task[None] | None = None
     try:
         from local_operator.hub_sync.runner import HubSyncRunner
 
@@ -769,6 +770,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             env_config=app.state.env_config,
         )
         hub_sync_task = asyncio.create_task(app.state.hub_sync.run_forever())
+        org_team_check_task = asyncio.create_task(app.state.hub_sync.run_org_team_checks())
     except Exception:  # noqa: BLE001 - auto-update is optional; the daemon is not
         logger.warning("hub update runner could not start", exc_info=True)
         app.state.hub_sync = None
@@ -988,6 +990,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.hub_sync.stop()
             hub_sync_task.cancel()
             await asyncio.gather(hub_sync_task, return_exceptions=True)
+        if org_team_check_task is not None:
+            org_team_check_task.cancel()
+            await asyncio.gather(org_team_check_task, return_exceptions=True)
         app.state.hub_sync = None
         # Remote onboarding keeps SSH workers/target leases across UI close.
         await desktop_approvals.drain(app)

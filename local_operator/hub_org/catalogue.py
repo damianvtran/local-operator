@@ -191,7 +191,11 @@ class _LocalIndex:
 
 
 def local_index(
-    config_dir: Path, *, agent_registry: Any = None, team_registry: Any = None
+    config_dir: Path,
+    *,
+    agent_registry: Any = None,
+    team_registry: Any = None,
+    kinds: Sequence[str] = KINDS,
 ) -> _LocalIndex:
     """Index existing links (baselines) and local names, with no network.
 
@@ -207,7 +211,7 @@ def local_index(
     # (kind, local id or skill alias) -> the hub id that row already follows.
     followed: dict[tuple[str, str], str] = {}
     for record in prov.iter_baselines(config_dir):
-        if not record.hub_id:
+        if record.kind not in kinds or not record.hub_id:
             continue
         key = (record.kind, record.hub_id)
         linked[key] = record.local_alias or record.local_id
@@ -227,43 +231,48 @@ def local_index(
         else:
             names.setdefault(key, (name, row_id))
 
-    if agent_registry is None:
-        from local_operator.agents import AgentRegistry
+    if "agent" in kinds:
+        from local_operator.agents import AgentRegistry, hub_origin
 
-        agent_registry = AgentRegistry(config_dir)
-    from local_operator.agents import hub_origin
-
-    for agent in agent_registry.list_agents():
-        # A row pulled before baselines existed still carries its ``hub:`` tag,
-        # and ``agents sync`` already tracks it, so it is linked, not a conflict.
-        origin = hub_origin(agent)
-        if origin and ("agent", origin) not in linked_ids:
-            linked_ids[("agent", origin)] = agent.id
-        index_name(
-            "agent", str(agent.name or ""), agent.id, followed.get(("agent", agent.id)) or origin
-        )
-    if team_registry is None:
+        agent_registry = agent_registry if agent_registry is not None else AgentRegistry(config_dir)
+        for agent in agent_registry.list_agents():
+            # Old links can have a hub tag but no baseline.
+            origin = hub_origin(agent)
+            if origin and ("agent", origin) not in linked_ids:
+                linked_ids[("agent", origin)] = agent.id
+            index_name(
+                "agent",
+                str(agent.name or ""),
+                agent.id,
+                followed.get(("agent", agent.id)) or origin,
+            )
+    if "team" in kinds:
         from local_operator.teams import TeamRegistry
 
-        team_registry = TeamRegistry(config_dir)
-    for team in team_registry.list_teams():
-        index_name("team", team.name, team.id, followed.get(("team", team.id)))
-    skills_root = config_dir / "skills"
-    try:
-        entries = list(skills_root.iterdir()) if skills_root.is_dir() else []
-    except OSError:
-        entries = []
-    for entry in entries:
-        # Dot entries are staging/aside folders, never skills (discovery skips them too).
-        if entry.name.startswith(".") or not entry.is_dir():
-            continue
-        index_name("skill", entry.name, entry.name, followed.get(("skill", entry.name.casefold())))
+        team_registry = team_registry if team_registry is not None else TeamRegistry(config_dir)
+        for team in team_registry.list_teams():
+            origin = followed.get(("team", team.id))
+            for name in (team.name, *team.aliases):
+                index_name("team", name, team.id, origin)
+    if "skill" in kinds:
+        skills_root = config_dir / "skills"
+        try:
+            entries = list(skills_root.iterdir()) if skills_root.is_dir() else []
+        except OSError:
+            entries = []
+        for entry in entries:
+            # Dot entries are staging/aside folders, never skills.
+            if entry.name.startswith(".") or not entry.is_dir():
+                continue
+            index_name(
+                "skill", entry.name, entry.name, followed.get(("skill", entry.name.casefold()))
+            )
     # Linked local ids resolve to their display name for the agent/team arms.
-    by_row = {
-        (kind, row[1]): row[0]
-        for table in (names, elsewhere)
-        for (kind, _folded), row in table.items()
-    }
+    by_row: dict[tuple[str, str], str] = {}
+    for table in (names, elsewhere):
+        for (kind, _folded), row in table.items():
+            # Primary names are indexed before aliases.
+            by_row.setdefault((kind, row[1]), row[0])
     for (kind, hub_id), local_id in list(linked_ids.items()):
         if kind != "skill" and (kind, local_id) in by_row:
             linked[(kind, hub_id)] = by_row[(kind, local_id)]
@@ -357,7 +366,7 @@ def catalogue_result(
 
         config_dir = _active()
     index = local_index(
-        Path(config_dir), agent_registry=agent_registry, team_registry=team_registry
+        Path(config_dir), agent_registry=agent_registry, team_registry=team_registry, kinds=kinds
     )
     items: list[CatalogueItem] = []
     errors: dict[str, str] = {}

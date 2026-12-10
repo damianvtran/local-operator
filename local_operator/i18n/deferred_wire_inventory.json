@@ -668,6 +668,34 @@
         "team_bridge/integrations.py": 2
       }
     },
+    "wire.hub_pull": {
+      "reason": "Hub pull and Team subscription consent copy rendered in-process by hub_org/consent.py; the queued questions, option labels and descriptions carry finished strings, never catalogue keys",
+      "render_points": [
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "_names",
+          "note": "tr renders the overflow phrase into the plain item-name preview used by plan_lines"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "plan_lines",
+          "note": "tr renders the title and preview lines before ask_question joins them into the pull question"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "ask_question",
+          "note": "tr renders the option labels and descriptions before the host queues the pull question and stores its answer labels as text"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "team_subscription_question",
+          "note": "tr renders the question and option labels/descriptions before the host queues the subscription question and stores its answer labels as text"
+        }
+      ],
+      "references": {
+        "hub_org/consent.py": 8
+      }
+    },
     "wire.runtime_memory": {
       "reason": "per-runtime memory guard settings rows rendered by settings_io._t, and the sessions tool's force-stop hint and approval prompt rendered in-process as plain strings",
       "render_points": [

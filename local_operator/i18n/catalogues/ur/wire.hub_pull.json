@@ -8,5 +8,8 @@
   "wire.hub_pull.ask.option.update.description": "نئے آئٹمز شامل کریں اور جو پہلے سے آپ کے پاس ہیں انہیں اپ ڈیٹ کریں۔ آپ کی اپنی تبدیلیاں برقرار رہیں گی۔",
   "wire.hub_pull.ask.resubscribe": "{count, plural, one {# آئٹم دوبارہ اپ ڈیٹ ہوتا رہے گا} other {# آئٹمز دوبارہ اپ ڈیٹ ہوتے رہیں گے}}: {names}",
   "wire.hub_pull.ask.title": "کیا اپنی تنظیم کے ہب سے اپنے {org} آئٹمز اپ ڈیٹ کریں؟",
-  "wire.hub_pull.ask.updates": "{count, plural, one {# اپ ڈیٹ} other {# اپ ڈیٹس}}: {names}"
+  "wire.hub_pull.ask.updates": "{count, plural, one {# اپ ڈیٹ} other {# اپ ڈیٹس}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: نئی ٹیمیں خود بخود شامل کریں؟",
+  "wire.hub_pull.team_subscription.ask.enable": "خودکار درآمد فعال کریں",
+  "wire.hub_pull.team_subscription.ask.enable.description": "اس تنظیم کی طرف سے شیئر کی گئی نئی ٹیمیں دستیاب ہوتے ہی اس ڈیوائس پر شامل ہو جائیں گی۔"
 }

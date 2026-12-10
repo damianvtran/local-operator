@@ -2478,7 +2478,7 @@ QueuedProfileWrite = ProposedProfileWrite
 
 @dataclass(frozen=True)
 class QueuedHubPull:
-    """The host filed a hub-pull consent ask: explicitly NOT a grant or a denial.
+    """The host filed a private Hub consent ask: NOT a grant or a denial.
 
     WHY a separate outcome. An org-hub pull is most often requested from a turn
     with nobody attached to answer a card (a Team Bridge message, a peer, a
@@ -2543,6 +2543,7 @@ class DurableWriteIntent:
         "promote",
         "revert",
         "hub_pull",
+        "org_subscribe",
     ]
     name: str
     #: Usually global. Conversation-local routing choices also need the
@@ -2877,7 +2878,8 @@ class ToolContext(BaseModel):
         default=None, exclude=True
     )
     authorize_durable_write: (
-        Callable[[DurableWriteIntent], Awaitable[str | ProposedProfileWrite | None]] | None
+        Callable[[DurableWriteIntent], Awaitable[str | ProposedProfileWrite | QueuedHubPull | None]]
+        | None
     ) = Field(default=None, exclude=True, repr=False)
     #: Host-held consent decision, never a model-supplied permission flag.
     decide_profile_proposal: Callable[[str, str], Awaitable[str]] | None = Field(

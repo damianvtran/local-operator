@@ -155,6 +155,19 @@ class HubSyncContext:
     resolver: Resolver | None = None
     agent_registry: Any = None
     team_registry: Any = None
+    # Only private team plans supply this. Ordinary linked updates have their
+    # own policy and never depend on the new-team subscription.
+    admit: Callable[[], bool] | None = None
+    # A policy commit holds the config writer lock: no OAuth refresh or broker
+    # calls are allowed. Bound callers must supply a local-only check for it.
+    policy_commit_admit: Callable[[], bool] | None = None
+
+    def require_admission(self, *, policy_commit: bool = False) -> None:
+        if self.admit is None:
+            return
+        check = self.policy_commit_admit if policy_commit else self.admit
+        if check is None or not check():
+            raise PermissionError("the signed-in Team account or subscription changed")
 
     def agents(self) -> Any:
         if self.agent_registry is not None:
@@ -1409,6 +1422,7 @@ def _write_agent(ctx: HubSyncContext, c: chk.ItemCheck, merged: Mapping[str, Any
     if prov.fingerprint_agent(current["instructions"], current["description"]) != c.local_fp:
         raise ConcurrentEdit("the agent changed while the merge was being computed")
     remote = c.remote or {}
+    ctx.require_admission()
     _apply_hub_update(
         registry,
         agent,
@@ -1460,6 +1474,7 @@ def _write_team(ctx: HubSyncContext, c: chk.ItemCheck, report: ItemMergeReport) 
     fields = TeamEditFields(**payload)
 
     def precondition(current: Any) -> None:
+        ctx.require_admission()
         now_fp = prov.fingerprint_team(chk.team_fields_of(current))
         if now_fp != c.local_fp:
             raise ConcurrentEdit("the team changed while the merge was being computed")
@@ -1504,6 +1519,7 @@ def _advance_baseline(ctx: HubSyncContext, c: chk.ItemCheck, recorded_by: str) -
 
     if c.remote is None:
         return
+    ctx.require_admission()
     record = prov.make_record(c.kind, c.local_id, c.hub_id, c.tenant_id, c.remote, recorded_by)
     if c.remote_revision:
         record = replace(record, remote_revision=c.remote_revision)
@@ -1854,6 +1870,7 @@ def _apply_skill(
     )
     storage = ManagedSkillStorage(ctx.config_dir)
     try:
+        ctx.require_admission()
         storage.apply(
             record.identity,
             alias,
@@ -2074,6 +2091,7 @@ def _apply_skill_bundle(
             manifest,
             bearer=record.identity.visibility == "org",
         )
+        ctx.require_admission()
         storage.apply(
             record.identity,
             alias,
@@ -2366,6 +2384,8 @@ def _apply_items_locked(
     reports: list[ItemMergeReport] = []
     stopped: str | None = None
     for c in todo:
+        if ctx.admit is not None and not ctx.admit():
+            break
         if kind and c.kind != kind:
             continue
         if all_available and c.verdict != "available":
@@ -4235,6 +4255,7 @@ def install_skill(
     adoption_receipt: str | None = None,
     adoption_strategy: Literal["merge", "keep-local", "take-hub"] = "merge",
     allow_llm: bool = True,
+    expected_remote_revision: str | None = None,
 ) -> dict[str, Any]:
     """Install ONE remote skill as a new local link (UI ``hub.skillPull``).
 
@@ -4294,6 +4315,8 @@ def install_skill(
     identity = resolved.identity
     canonical = resolved.canonical
     revision = resolved.revision
+    if expected_remote_revision is not None and expected_remote_revision != revision:
+        raise ValueError("skill revision changed after planning; retry with a fresh plan")
     local_id = identity.local_id
     bundle = resolved.bundle
     if form is not None:
@@ -4314,6 +4337,7 @@ def install_skill(
     #    is an interactive surface, the refusal is the 409 whose hint names the
     #    wait, and a 30-second poll here would just hold the desktop request.
     with exclusive(ctx, wait_s=0.0):
+        ctx.require_admission()  # The remote detail was resolved before the lease.
         # 7a. Settle a crashed earlier attempt BEFORE deciding fresh-vs-completed
         #     (Q4): recovery finalizes its journal, so a content-committed crash
         #     becomes a visible completed baseline and the retry below returns
@@ -4617,6 +4641,7 @@ def install_skill(
             bundle_confirmation=pinned,
         )
 
+        ctx.require_admission()
         values = read_config_values(ctx.config_dir)
         if values is None and (ctx.config_dir / "config.yml").exists():
             raise LinkError("invalid-link-policy", "configuration is unreadable")
@@ -4791,13 +4816,14 @@ def install_skill(
                 # must leave the operator's folder exactly where it was.
                 aside: Path | None = None
                 occupying_path: Path | None = None
-                if bundle_adoption is not None:
-                    occupying_path = Path(bundle_adoption["occupying"])
-                    aside = occupying_path.with_name(
-                        f"{_ADOPT_ASIDE_PREFIX}{alias}-{secrets.token_hex(6)}"
-                    )
-                    os.replace(occupying_path, aside)
                 try:
+                    ctx.require_admission()
+                    if bundle_adoption is not None:
+                        occupying_path = Path(bundle_adoption["occupying"])
+                        aside = occupying_path.with_name(
+                            f"{_ADOPT_ASIDE_PREFIX}{alias}-{secrets.token_hex(6)}"
+                        )
+                        os.replace(occupying_path, aside)
                     transaction = ManagedBundleStorage(ctx.config_dir).apply(
                         identity,
                         alias,
@@ -4826,6 +4852,7 @@ def install_skill(
                     shutil.rmtree(aside, ignore_errors=True)
             else:
                 assert local_write is not None
+                ctx.require_admission()
                 transaction = storage.apply(
                     identity,
                     alias,

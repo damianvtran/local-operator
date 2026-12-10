@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "wire.hub_pull",
-  "history_sha256": "885118e993be4410747d53d470463c74dfff9ea65e0d9b8c05449bbfd364aed2",
+  "history_sha256": "d4a7d98047b5b13f8a6685eed8401c817a58d4fdc400910c5d61ef80b200bc33",
   "entries": [
     {
       "locale": "es",
@@ -75,6 +75,55 @@
         "unresolved_blocker_major": 0,
         "first_audit_session": "9ad76a20d5e8",
         "note": "0 blocker/0 major. Checked safety meaning: approve adds new items and updates existing ones while own edits are kept or merged, never overwritten; decline changes nothing; no string implies local edits are discarded or that anything happens without consent. Placeholder/ICU parity ({org},{names},{count},#), CLDR plural arms, leading '* ' kept, no Cf/bidi controls, copy_scan 0 findings. Same model family as translator and first auditor (claude-opus-5-5): disclosed."
+      }
+    },
+    {
+      "locale": "es",
+      "namespace": "wire.hub_pull",
+      "source_sha256": "1d0b5af1a4d8dde721153136ec14170f9937f2f088eb37dc57d3b74d5993daed",
+      "context_sha256": "3c58cf3afda2f7e1449d9f7cb282c4c7772e421afb5319718c523148df241555",
+      "target_sha256": "bfb809428bbb4e3dd1f7a90c8e8ce3a0b0986238ef6cbd3bff189633c76d657e",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "session": "2aaf5caf4cdd",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "session": "d0ae2b92110f",
+        "date": "2026-12-10",
+        "fallback": "none",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "finding_detail": "0 blocker, 0 major, 0 minor, 0 nit; applicable Wave 1 findings resolved",
+        "finding_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "translator_session": "2aaf5caf4cdd",
+        "scope": "First independent safety-copy auditor, Wave 2 delta: wire.hub_pull.team_subscription.ask.title. Retained Wave 1 for byte-identical text. Not the second independent safety audit."
+      },
+      "status": "passed",
+      "note": "First auditor verified the corrected TUI at 40×24 with Radient visible. Separate safety auditor passed these exact bytes. Arbitrary-length names and native RTL shaping were not verified.",
+      "findings": [],
+      "second_audit": {
+        "agent": "i18n-auditor",
+        "session": "679d766e6038",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "fallback": "none",
+        "status": "passed",
+        "scope": "Three subscription consent keys and the unchanged decline pair on the final catalogue hashes.",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "first_audit_session": "d0ae2b92110f",
+        "note": "Organization first; assent covers only auto-adding newly shared teams here; decline makes no change. Semantic and formatter checks, not a second visual capture."
       }
     }
   ]
