@@ -275,10 +275,13 @@ def without_quoted_heredoc_data(command: str) -> str:
     resolver's write-then-run gap; it belongs to the general walk).
 
     Boundaries and owners come from the shared structural lexer, not a regex.
+    A command the lexer marks ``open`` is returned unchanged: there (#5079) an
+    unclosed ``((``, ``name=(`` or ``[`` may make bash read ``<<`` as a shift,
+    so the "body" can be lines bash runs, not inert heredoc data.
     """
     lexed = lex(command)
     spans = lexed.quoted_body_spans
-    if not spans:
+    if not spans or lexed.open:
         return command
     outside = _without(command, spans)
     if not _shell_consumes(outside):

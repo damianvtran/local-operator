@@ -181,6 +181,7 @@ from local_operator.mcp.verbs import _home_relative
 from local_operator.model.effort import (
     configured_effort,
     next_effort,
+    resolve_configured_effort_in,
     resolve_effort_in,
 )
 from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
@@ -49866,6 +49867,11 @@ class OperatorApp(App[None]):
         NEAREST rung (ties downward) instead of being discarded, and a target
         with no ladder at all leaves the spec unchanged.
 
+        The STANDING-level rule applies (``resolve_configured_effort_in``): a
+        route whose own seed is a sentinel (Radient ``auto``) keeps it, so
+        ``/model saved`` and ``/model default radient/auto`` land where a fresh
+        boot of the same config lands (PR #5048 round 2, MINOR-a).
+
         ``requested=None`` is a no-op in practice: on every route that reaches
         this with no value, ``reasoning_default_effort == reasoning_effort`` at
         build time, so the resolver returns the level the spec already carries
@@ -49873,7 +49879,7 @@ class OperatorApp(App[None]):
         the resolver's own answer is the correct one when a caller does pass a
         ``None`` onto a spec whose two fields disagree.
         """
-        resolved = resolve_effort_in(
+        resolved = resolve_configured_effort_in(
             tuple(getattr(spec, "reasoning_efforts", ()) or ()),
             getattr(spec, "reasoning_default_effort", None),
             requested,

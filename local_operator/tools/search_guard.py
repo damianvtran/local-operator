@@ -427,6 +427,23 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
       from the segment text (data is never read as commands), the opener kept.
       An opener with no delimiter line leaves the text in place and marks the
       result ``open`` (fail closed).
+
+    Design rule for ``<<`` inside an arithmetic COMMAND ``((…`` or a
+    subscript ``name[…`` (PR #5079): bash may read it as a shift there, and
+    then the lines this reader takes as heredoc data are commands bash runs.
+    The lexer does NOT try to prove arithmetic in those places: deciding it
+    needs bash's word-position rules (assignment position, ``((`` versus two
+    subshells, substitutions inside subscripts), and each attempt to model
+    them misread some genuine heredoc and lowered a verdict. So the heredoc
+    reading above stays exactly as it is, and a heredoc opener seen while an
+    unquoted ``((``, ``name=(`` (a compound assignment, whose ``[k]=v`` words
+    are subscripts) or ``[`` is still unclosed marks the result ``open``.
+    That only ever adds scrutiny: segments, bodies and spans are unchanged.
+    The detector is deliberately loose (any such unclosed ``(`` or ``[``,
+    never reset by a separator), because a false positive costs one review
+    and a false negative hides a line. ``open`` is honoured by the delete check's
+    delete-word test (``resolve.py``) and by the callers that require a
+    complete line; other detectors do not read it (declared in PR #5079).
     """
     segments: list[tuple[str, bool, str]] = []
     # Bodies keyed by the index of the segment holding their ``<<`` opener.
@@ -443,6 +460,17 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     piped = False
     word_start = True
     unterminated_heredoc = False
+    # The arithmetic-context detector (design rule above). It only ever sets
+    # ``arith_heredoc``; it never changes how the line is read. ``pdepth``
+    # counts unquoted parentheses this loop sees (not the ones that open or
+    # close a ``$(``/``$((``), ``arith_marks`` the depth at which each
+    # unclosed ``((`` or ``name=(`` started, ``brackets`` the frame-stack depth
+    # of each unclosed unquoted ``[`` (a ``]`` inside a ``$(…)`` opened after
+    # it, as in ``a[$(: ])1<<E]``, does not close it).
+    arith_heredoc = False
+    pdepth = 0
+    arith_marks: list[int] = []
+    brackets: list[int] = []
     i = 0
     n = len(command)
 
@@ -555,6 +583,25 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
             buf.append(ch)
             i += 1
             continue
+        if ch == "(":
+            # ``((`` may be the arithmetic command; ``name=(``/``name+=(``
+            # starts a compound assignment whose ``[k]=v`` words are
+            # subscripts. Both are marks until their paren closes.
+            before = command[i - 1 : i]
+            if before == "=" or (command.startswith("((", i) and before != "("):
+                arith_marks.append(pdepth)
+            pdepth += 1
+        elif ch == ")" and top != "$(" and not brackets:
+            # Inside an unclosed ``[`` a ``)`` closes nothing for the
+            # detector: in ``a=([1<<\E)`` bash's subscript runs on to the
+            # ``]`` on a later line and the compound assignment stays open.
+            pdepth = max(pdepth - 1, 0)
+            while arith_marks and arith_marks[-1] >= pdepth:
+                arith_marks.pop()
+        elif ch == "[":
+            brackets.append(len(stack))
+        elif ch == "]" and brackets and brackets[-1] == len(stack):
+            brackets.pop()
         if ch == "(" and stack:
             stack.append("(")
         elif ch == ")" and top in ("$(", "("):
@@ -571,6 +618,9 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
                 # skipped (its lines stay commands) and the line is open.
                 unterminated_heredoc = True
             elif opener is not None:
+                if arith_marks or brackets:
+                    # Bash may read this ``<<`` as a shift: fail toward review.
+                    arith_heredoc = True
                 delim, end = opener
                 sub_owner = stack.sub_owners[0] if stack.sub_owners else None
                 pending.append((delim, len(segments), stack.subs > 0, not quoted(), sub_owner))
@@ -684,7 +734,7 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     return Lexed(
         segments=segments,
         bodies=[owned.get(k, []) for k in range(len(segments))],
-        open=bool(stack) or bool(pending) or unterminated_heredoc,
+        open=bool(stack) or bool(pending) or unterminated_heredoc or arith_heredoc,
         quoted_body_spans=quoted_spans,
         nested_bodies=[
             [

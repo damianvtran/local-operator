@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from local_operator.model.effort import EFFORT_ORDER
+from local_operator.model.effort import TIER_EFFORTS
 
 RECEIPTS_NAME = "mobile-start-receipts.sqlite3"
 RECEIPT_CAPACITY = 4096
@@ -190,9 +190,19 @@ def start_target(body: dict[str, Any]) -> tuple[str, str] | None:
 def start_effort(value: object) -> str | None:
     """A Start request's ``effort``, normalised; ``None`` means "the configured default".
 
-    The vocabulary is :data:`~local_operator.model.effort.EFFORT_ORDER` -- the
-    shared word set every per-model ladder (``/effort``, the desktop chip, the
-    TUI's shift+tab) is a subset of. Deliberately NOT the chosen model's own
+    The vocabulary is :data:`~local_operator.model.effort.TIER_EFFORTS` --
+    every :data:`~local_operator.model.effort.EFFORT_ORDER` rung plus the
+    ``auto`` sentinel, i.e. the word set every per-model ladder (``/effort``,
+    the desktop chip, the TUI's shift+tab, ``GET /api/models`` ``efforts``) is a
+    subset of. ``auto`` MUST be in it: the Radient router's ladder leads with
+    ``auto`` (``model.configure.ROUTER_EFFORT_LADDERS``; the server resolves it,
+    to ``max`` by default), ``/api/models`` publishes that ladder, and the phone
+    offers each published rung -- so an ``EFFORT_ORDER``-only check refused the
+    one rung the router seeds, failing every phone start at Auto effort with
+    ``invalid_start_effort`` before a session existed. On a model whose ladder
+    lacks ``auto`` the child's clamp (``resolve_effort_in``) treats it as
+    "no rankable level" and lands on the model's own default, the same meaning
+    ``auto`` has on a tier mapping or a fallback hop. Deliberately NOT the chosen model's own
     ladder: the child CLAMPS an off-ladder level to the nearest rung it has
     (``LOP_MOBILE_CHILD_EFFORT`` in ``session.runtime.process``), because a
     stored choice can outlive the ladder that offered it, and resolving the
@@ -209,7 +219,7 @@ def start_effort(value: object) -> str | None:
     word = value.strip().lower()
     if not word:
         return None
-    if word not in EFFORT_ORDER:
+    if word not in TIER_EFFORTS:
         raise StartRefusal("invalid_start_effort", 400)
     return word
 
