@@ -21453,8 +21453,15 @@ async def _sessions_list_query(
     from local_operator.session import session_search
     from local_operator.session.runtime import registry
 
+    # Sessions the search could not read (one raising row): named in the
+    # result below instead of failing the whole query, as ``list`` does.
+    skipped: list[str] = []
     matches = await asyncio.to_thread(
-        session_search.search_store, config_dir(), params.query or "", limit=params.limit
+        session_search.search_store,
+        config_dir(),
+        params.query or "",
+        limit=params.limit,
+        skipped=skipped,
     )
     scanned = await asyncio.to_thread(registry.scan)
     live = {rec.session_id: (rec, state) for rec, state in scanned if state in ("live", "wedged")}
@@ -21560,6 +21567,12 @@ async def _sessions_list_query(
     }
     if team_attachment:
         details["team_attachment"] = team_attachment
+    if skipped:
+        # Same English, model-facing note and ``details`` key as ``list``.
+        from local_operator.info.collect import skipped_sessions_note
+
+        notes = notes + [skipped_sessions_note(skipped)]
+        details["skipped"] = list(skipped)
     if notes:
         details["notes"] = notes
     if not lines:
@@ -23439,11 +23452,20 @@ def _sessions_disk_facts(session_id: str) -> _SessionsDiskFacts:
     except OSError:
         return facts
     origin = session_origin(directory)
+    # The NAME read is the per-row read a listing guards (``recent_session_rows``
+    # ``skipped=``): a session whose name cannot be read must still be
+    # describable, so ``info`` answers with no name (and, when the listing
+    # skipped it, the "could not be read" wording) instead of raising.
+    try:
+        name = session_name(directory)
+    except Exception:  # noqa: BLE001 — an unreadable name is no name, not a failed info
+        logger.debug("sessions info: unreadable name for %s", session_id, exc_info=True)
+        name = ""
     return _SessionsDiskFacts(
         origin or None,
         "listed" if is_user_session(directory) else "hidden",
         workstream_opened_by(directory),
-        session_name(directory),
+        name,
     )
 
 

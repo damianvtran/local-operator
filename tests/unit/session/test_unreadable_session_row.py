@@ -53,6 +53,20 @@ from local_operator.resume import (
 from local_operator.tools.builtin import execute_sessions
 
 NESTED = "[" * 200_000
+#: Every per-session sidecar a listing reads, nested. ``temporary.json`` is read
+#: INSIDE the store-wide scan and ``mesh.json`` per row by ``session_rows`` and
+#: the relay (round-1 review MAJOR-1); the run records are the exit/run pair
+#: ``_stored_line`` reads (MINOR-1: the row lists with an unknown stop).
+#: ``created_at.json`` is read for every candidate by the catalogue's ranking.
+SIDECARS = [
+    TITLE_SIDECAR_NAME,
+    ORIGIN_NAME,
+    "temporary.json",
+    "mesh.json",
+    "created_at.json",
+    "runtime-exit.json",
+    "runtime-run.json",
+]
 HEALTHY = [f"5e55{i:08x}" for i in range(50)]
 BAD = "bad0bad0bad0"
 CALLER = "ca11e4000001"
@@ -71,6 +85,10 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             monkeypatch.delenv(name, raising=False)
     # Every relay listing below must be built, not served from the 2 s cache.
     monkeypatch.setattr(relay, "CATALOG_CACHE_S", 0)
+    # The warn-once memo is process-wide; each case starts from an empty one.
+    from local_operator.session import unreadable_rows
+
+    monkeypatch.setattr(unreadable_rows, "_WARNED", set())
     return store
 
 
@@ -174,7 +192,7 @@ def _relay_ids(root: Path) -> set[str]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", [TITLE_SIDECAR_NAME, ORIGIN_NAME])
+@pytest.mark.parametrize("bad", SIDECARS)
 async def test_tool_list_keeps_every_row_beside_a_nested_sidecar(root: Path, bad: str) -> None:
     _store(root, bad)
     text, details = await _list(root)
@@ -192,7 +210,7 @@ async def test_tool_list_query_survives_a_nested_transcript_line(root: Path) -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", [TITLE_SIDECAR_NAME, ORIGIN_NAME])
+@pytest.mark.parametrize("bad", SIDECARS)
 async def test_tool_list_query_survives_a_nested_sidecar(root: Path, bad: str) -> None:
     _store(root, bad)
     text, _ = await _tool(root, {"op": "list", "query": "needle", "limit": 100})
@@ -200,7 +218,7 @@ async def test_tool_list_query_survives_a_nested_sidecar(root: Path, bad: str) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", [TITLE_SIDECAR_NAME, ORIGIN_NAME])
+@pytest.mark.parametrize("bad", SIDECARS)
 async def test_tool_info_answers_for_healthy_and_bad_ids(root: Path, bad: str) -> None:
     _store(root, bad)
     healthy, _ = await _tool(root, {"op": "info", "session": HEALTHY[1]})
@@ -208,19 +226,27 @@ async def test_tool_info_answers_for_healthy_and_bad_ids(root: Path, bad: str) -
     assert healthy.startswith('"healthy 1" — stored, session ' + HEALTHY[1]), healthy
     crafted, details = await _tool(root, {"op": "info", "session": BAD})
     assert BAD in crafted and details.get("session_id") == BAD
+    # Tolerant readers, so the crafted row is LISTED, not skipped.
+    assert "could not be read" not in crafted, crafted
 
 
-def test_cli_sessions_all_keeps_every_row_beside_a_nested_title(
-    root: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("bad", SIDECARS)
+@pytest.mark.parametrize("as_json", [True, False])
+def test_cli_sessions_all_keeps_every_row_beside_a_nested_sidecar(
+    root: Path, capsys: pytest.CaptureFixture[str], bad: str, as_json: bool
 ) -> None:
-    _store(root, TITLE_SIDECAR_NAME)
-    code, out, err = _cli(["sessions", "--all", "--json", "--limit", "100"], capsys)
-    assert code == 0
-    assert {row["session_id"] for row in json.loads(out)} == {*HEALTHY, BAD}
+    _store(root, bad)
+    argv = ["sessions", "--all", "--limit", "100"] + (["--json"] if as_json else [])
+    code, out, err = _cli(argv, capsys)
+    assert code == 0, err
+    if as_json:
+        assert {row["session_id"] for row in json.loads(out)} == {*HEALTHY, BAD}
+    else:
+        assert sum(1 for line in out.splitlines() if line.startswith("stored")) == 51, out
     assert "skipped" not in err
 
 
-@pytest.mark.parametrize("bad", [TITLE_SIDECAR_NAME, ORIGIN_NAME])
+@pytest.mark.parametrize("bad", SIDECARS)
 def test_relay_keeps_every_row_beside_a_nested_sidecar(root: Path, bad: str) -> None:
     _store(root, bad)
     assert _relay_ids(root) == {*HEALTHY, BAD}
@@ -277,16 +303,10 @@ async def test_tool_info_names_a_skipped_row_as_unreadable(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _store(root, None)
-    # Raised only from the LISTING's row build, so the disk-only info body can
-    # still describe the session and must not call it "past the window".
-    real = resume._session_row
-
-    def session_row(session_id: str, *args: Any) -> Any:
-        if session_id == BAD:
-            raise RecursionError("maximum recursion depth exceeded while decoding")
-        return real(session_id, *args)
-
-    monkeypatch.setattr(resume, "_session_row", session_row)
+    # ``session_name`` itself raises (review round 1, MINOR-3): the listing
+    # skips the row AND the disk-only info body reads the same name, so both
+    # must survive it and info must not call the row "past the window".
+    _raise_for_bad(monkeypatch)
     text, details = await _tool(root, {"op": "info", "session": BAD})
     assert details["listed"] is False
     assert "skipped by the listing because one of its files could not be read" in text, text
@@ -524,3 +544,67 @@ def test_the_cli_note_is_keyed_with_english_plural_forms() -> None:
     assert (
         _cli_skip_note([BAD, HEALTHY[0]]) == f"skipped 2 unreadable sessions: {BAD}, {HEALTHY[0]}"
     )
+
+
+# -- round-1 remediation: query, the catalogue's warn-once, the archive level --
+
+
+@pytest.mark.asyncio
+async def test_tool_list_query_skips_and_names_a_row_that_still_raises(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1, MINOR-3: ``list query=`` used to raise for the whole store."""
+    _store(root, None)
+    _raise_for_bad(monkeypatch)
+    text, details = await _tool(root, {"op": "list", "query": "needle", "limit": 100})
+    assert _listed_ids(text) == set(HEALTHY), text
+    assert f"skipped 1 unreadable session: {BAD}" in text.splitlines(), text
+    assert details["skipped"] == [BAD]
+
+
+def test_the_catalogue_warns_once_per_row_and_exception_type(
+    root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review round 1, MINOR-2: a row that keeps raising re-logged on every poll."""
+    from local_operator.session.catalog import load_catalog
+
+    _store(root, None)
+    _raise_for_bad(monkeypatch)
+    with caplog.at_level("DEBUG", logger="local_operator.session.catalog"):
+        for _ in range(3):
+            ids = {entry.row.id for entry in load_catalog(root)}
+            assert ids == {*HEALTHY, BAD}
+    about_bad = [record for record in caplog.records if BAD in record.getMessage()]
+    warnings = [record for record in about_bad if record.levelname == "WARNING"]
+    assert len(warnings) == 1, [record.getMessage() for record in about_bad]
+    assert warnings[0].exc_info is not None, "the first occurrence keeps its traceback"
+    assert len(about_bad) == 3, "repeats are still recorded, at DEBUG"
+
+
+def test_ordinary_invalid_archive_json_stays_at_debug(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review round 1, NIT-2: only the nested case WARNS; invalid JSON is DEBUG as before."""
+    from local_operator.session.archived import ARCHIVED_FILE, read_archived
+
+    _session(root, BAD, "bad one")
+    (root / ARCHIVED_FILE).write_text('["bad0bad0bad0"', encoding="utf-8")
+    with caplog.at_level("DEBUG", logger="local_operator.session.archived"):
+        assert read_archived(root) == []
+    levels = [record.levelname for record in caplog.records]
+    assert "WARNING" not in levels and "DEBUG" in levels, levels
+
+
+@pytest.mark.parametrize("record", ["runtime-exit.json", "runtime-run.json"])
+def test_a_nested_run_record_lists_the_row_with_an_unknown_stop(root: Path, record: str) -> None:
+    """Review round 1, MINOR-1: the row LISTS (stop unknown) instead of being skipped."""
+    from local_operator.info.collect import session_rows
+
+    _store(root, record)
+    skipped: list[str] = []
+    rows = {
+        row["session_id"]: row
+        for row in session_rows(root, include_stored=True, stored_limit=100, skipped=skipped)
+    }
+    assert set(rows) == {*HEALTHY, BAD} and skipped == []
+    assert rows[BAD]["stop_reason"] in ("", None)

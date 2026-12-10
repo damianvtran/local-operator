@@ -1097,7 +1097,20 @@ def _stamps(lines: Sequence[Any], root: Path | None) -> list[Any]:
 
     if root is None:
         return [None for _ in lines]
-    return [read_stamp(root, str(getattr(line, "session_id", "") or "")) for line in lines]
+
+    def _one(session_id: str) -> Any:
+        # ONE ROW'S STAMP COSTS ONLY THAT ROW'S PLACEMENT. ``read_stamp`` is
+        # tolerant, but this list is built for EVERY row of the listing after
+        # the per-row guards, so a raise here (a nested ``mesh.json`` once did)
+        # failed the whole ``lop sessions`` / ``sessions`` answer. ``None`` is
+        # the reader's own "no stamp to trust": the row lists as a local one.
+        try:
+            return read_stamp(root, session_id)
+        except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+            logger.debug("sessions listing: unreadable stamp for %s", session_id, exc_info=True)
+            return None
+
+    return [_one(str(getattr(line, "session_id", "") or "")) for line in lines]
 
 
 def build_subagent_tree(

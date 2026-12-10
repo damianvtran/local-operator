@@ -23,6 +23,7 @@ from typing import Any
 
 from local_operator.i18n.duration_message import format_duration as _format_duration
 from local_operator.i18n.messages import Msg
+from local_operator.json_tolerant import JSON_UNREADABLE
 from local_operator.resume import UNTITLED_CONVERSATION, SessionRow
 from local_operator.session import temporary
 from local_operator.session.archived import archived_ids
@@ -32,6 +33,7 @@ from local_operator.session.creation import (
     session_category,
     session_created_at,
 )
+from local_operator.session.unreadable_rows import warn_unreadable_row
 
 logger = logging.getLogger(__name__)
 
@@ -2151,12 +2153,13 @@ def cached_session_rows(
                 # meant to be tolerant, and one that was not (``json`` raising
                 # ``RecursionError`` on a crafted, deeply nested ``title.json``)
                 # made ``load_catalog`` raise for the WHOLE store: the relay then
-                # served zero stored rows. The row is left out and named in the
-                # log; nothing is cached for it, so a repaired file lists on the
-                # next poll. The store-wide scan above stays strict.
-                logger.warning(
-                    "session catalog: skipped unreadable session %s", session_id, exc_info=True
-                )
+                # served zero stored rows. The row is NOT hydrated here and is
+                # named in the log (once per id and exception type: it re-raises
+                # on every poll, see ``unreadable_rows``); ``_hydrate`` then keeps
+                # the scan's own entry for it, so it still LISTS, unnamed, rather
+                # than disappearing. Nothing is cached for it, so a repaired file
+                # is named on the next poll. The store-wide scan stays strict.
+                warn_unreadable_row(logger, "session catalog", session_id)
                 continue
         rows.append(row)
         if key is not None:
@@ -2182,7 +2185,7 @@ def _subagent_marker(session_dir: Path) -> tuple[str, str]:
     """
     try:
         payload = json.loads((session_dir / "origin.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, *JSON_UNREADABLE):
         return ("", "")
     if not isinstance(payload, dict):
         return ("", "")

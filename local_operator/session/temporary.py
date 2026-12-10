@@ -48,6 +48,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from local_operator.json_tolerant import load_json_tolerant
+
 logger = logging.getLogger(__name__)
 
 #: The per-session sidecar. Registered as bookkeeping in ``retention``, as part
@@ -170,10 +172,10 @@ def read_mark(session_dir: Path, *, now: float | None = None) -> Mark | None:
         raw = (session_dir / MARK_NAME).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return None
+    # Tolerant of deep nesting too: this runs once per row INSIDE the
+    # store-wide scan (``resume._temporary_mark_present``), so a
+    # ``RecursionError`` here emptied every listing of the store.
+    payload = load_json_tolerant(raw)
     if not isinstance(payload, dict):
         return None
     if payload.get("v") != MARK_VERSION or payload.get("temporary") is not True:
@@ -534,10 +536,7 @@ def _read_json(path: Path) -> Any:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return None
+    return load_json_tolerant(raw)
 
 
 def read_tombstones(config_dir: Path, *, now: float | None = None) -> list[dict[str, Any]]:

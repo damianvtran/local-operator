@@ -29,6 +29,15 @@ from typing import Any, NamedTuple
 
 from local_operator.atomic_files import atomic_write_text
 
+# The shared tolerant JSON parse lives in a stdlib-only leaf module so the
+# session-store readers that ``resume`` itself imports (``session.archived``,
+# ``session.temporary``, ``session.placement``) can use it without an import
+# cycle; re-exported here, where the listing readers and their tests name it.
+from local_operator.json_tolerant import (  # noqa: F401
+    JSON_UNREADABLE,
+    load_json_tolerant,
+)
+
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
 # every listing reader below: a compressed transcript is still a transcript, and
 # a plain-name probe or open would report it as absent or empty.
@@ -54,38 +63,6 @@ from local_operator.session_lease import LEASE_NAME, _read_claim
 from local_operator.stat_cache import StatFileCache
 
 logger = logging.getLogger(__name__)
-
-#: Everything ``json.loads`` raises for a document that cannot be read as JSON.
-#:
-#: ``ValueError`` alone was the spelling every sidecar reader here used, and it
-#: is incomplete: ``RecursionError`` is a ``RuntimeError``, and a crafted file
-#: of deeply nested ``[`` (200,000 is plenty) overflows the decoder with it. One
-#: such ``title.json`` or ``origin.json`` escaped every tolerant reader and took
-#: the whole ``sessions`` listing down (it read as "no sessions to list"), the
-#: relay's row listing down to zero rows, and ``list query=`` with it. Named
-#: ONCE so a strict reader that must re-raise as its own typed refusal (and
-#: keep the cause chained) catches exactly the tolerant readers' set.
-JSON_UNREADABLE: tuple[type[Exception], ...] = (ValueError, RecursionError)
-
-
-def load_json_tolerant(raw: str | bytes) -> Any | None:
-    """``json.loads(raw)``, or ``None`` when ``raw`` is not readable JSON.
-
-    The ONE parse every tolerant session-sidecar and transcript-line reader
-    shares, so "unreadable" means the same thing everywhere a listing reads:
-    a half-written file, a hand edit and a deeply nested document
-    (:data:`JSON_UNREADABLE`) all cost the record they are in, never the
-    listing that reads it.
-
-    A literal ``null`` document also answers ``None``. That is deliberate and
-    harmless: every caller rejects any non-object payload right after, so the
-    two cases already lead to the same verdict.
-    """
-    try:
-        return json.loads(raw)
-    except JSON_UNREADABLE:
-        return None
-
 
 #: ``--resume`` with no id. A sentinel rather than a second boolean flag so the
 #: whole "which session" decision stays ONE value threaded through one parameter.
@@ -2514,6 +2491,34 @@ def _scanned_entries(scan: Iterable[os.DirEntry[str]]) -> Iterator[os.DirEntry[s
         yield entry
 
 
+# THE SCAN'S PER-ENTRY READS HAVE NO ROW GUARD ABOVE THEM. They run inside the
+# store-wide walk, so an exception from ONE entry's marker reaches every
+# listing's store-wide catch and empties the whole store (a nested
+# ``temporary.json`` did exactly that). Each read is tolerant on its own; these
+# wrappers are the backstop for the one that is not, and each degrades in the
+# direction the reader's own contract already takes for an unreadable file:
+# origin "" (the user's own, not cached) and "not temporary" (retained).
+
+
+def _scan_origin_read(path: str) -> tuple[str, bool]:
+    """:func:`_session_origin_read` for the scan; never raises past one entry."""
+    try:
+        return _session_origin_read(Path(path))
+    except Exception:  # noqa: BLE001 — one entry costs itself, never the store
+        logger.debug("session scan: unreadable origin marker in %s", path, exc_info=True)
+        # ``readable=False`` so the verdict is not memoised in the origin cache.
+        return "", False
+
+
+def _scan_temporary_mark(path: str) -> bool:
+    """:func:`_temporary_mark_present` for the scan; never raises past one entry."""
+    try:
+        return _temporary_mark_present(path)
+    except Exception:  # noqa: BLE001 — one entry costs itself, never the store
+        logger.debug("session scan: unreadable temporary mark in %s", path, exc_info=True)
+        return False
+
+
 def _temporary_mark_present(path: str) -> bool:
     """``session.temporary.is_marked_path``, imported lazily (stdlib-only module)."""
     from local_operator.session.temporary import is_marked_path
@@ -2843,7 +2848,7 @@ def _scan_sessions_with_unlisted(
                     # reads as the user's own session rather than vanishing from
                     # the picker. Treating "file exists" as "subagent" would
                     # invert that fail-safe and hide real work.
-                    origin, readable = _session_origin_read(Path(entry.path))
+                    origin, readable = _scan_origin_read(entry.path)
                     # Only a verdict PARSED off a marker that was actually read
                     # is memoised. A read failure yields the same "" as a
                     # corrupt payload — safe for the listing, which shows the
@@ -2909,7 +2914,7 @@ def _scan_sessions_with_unlisted(
             # A TEMPORARY CHAT IS NOT OFFERED either, unless asked for: one
             # failed ``stat`` per user row in the common case, and the mark is
             # parsed only when the file exists (``temporary.is_marked_path``).
-            is_temporary = _temporary_mark_present(entry.path)
+            is_temporary = _scan_temporary_mark(entry.path)
             if is_temporary and not include_temporary:
                 continue
             activity = session_activity_path(entry.path)

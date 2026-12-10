@@ -43,6 +43,7 @@ from secrets import token_hex
 from typing import Any, Literal
 
 from local_operator.atomic_files import atomic_write_bytes
+from local_operator.json_tolerant import JSON_UNREADABLE, load_json_tolerant
 from local_operator.stat_cache import StatFileCache, clone_json
 
 #: The sidecar's name inside a session directory. A WIRE-ADJACENT CONSTANT:
@@ -241,9 +242,11 @@ def _load_stamp_file(path: Path) -> MeshStamp | None:
         raw = path.read_text(encoding="utf-8")
     except (OSError, ValueError):
         return None
-    try:
-        data = json.loads(raw)
-    except ValueError:
+    # Tolerant of deep nesting: the stamp is read per row by every listing
+    # (``collect._stamps``, the relay's ``_mesh_hosted_rows``), and a
+    # ``RecursionError`` raised past ``except ValueError`` crashed them all.
+    data = load_json_tolerant(raw)
+    if data is None:
         return None
     return MeshStamp.from_json(data)
 
@@ -412,7 +415,9 @@ def read_handoff_journal(config_dir: Path) -> dict[str, dict[str, Any]]:
         raise HandoffJournalUnreadable(path, str(exc)) from exc
     try:
         payload = json.loads(raw)
-    except ValueError as exc:
+    except JSON_UNREADABLE as exc:
+        # Strict reader: a deeply nested document is the same typed refusal
+        # as any invalid one, never a bare ``RecursionError``.
         raise HandoffJournalUnreadable(path, "not valid JSON") from exc
     entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(entries, dict):

@@ -181,6 +181,7 @@ from local_operator.session.runtime.types import (
     PEER_JOURNAL_SOURCE_FLAG,
     PROTOCOL_VERSION,
 )
+from local_operator.session.unreadable_rows import warn_unreadable_row
 
 logger = logging.getLogger(__name__)
 
@@ -11168,7 +11169,6 @@ class RelayServer:
         did not rank, and it never dials.
         """
         from local_operator.session.catalog import session_directory_name
-        from local_operator.session.placement import read_stamp
 
         rows: list[dict[str, Any]] = []
         try:
@@ -11183,44 +11183,59 @@ class RelayServer:
         for entry in entries:
             if entry.name in seen or not session_directory_name(entry.name):
                 continue
-            stamp = read_stamp(self.root, entry.name)
-            if stamp is None or stamp.placement.mode == "local":
+            # ONE ENTRY COSTS ONLY ITSELF, the rule ``_stored_rows`` applies:
+            # this walk reads each candidate's ``mesh.json`` (and its row's
+            # sidecars) outside that guard, and one raising read here used to
+            # fail the WHOLE ``local_session_rows`` answer.
+            try:
+                row = self._mesh_hosted_row(entry.name)
+            except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+                warn_unreadable_row(logger, "relay mesh listing", entry.name)
+                continue
+            if row is None:
                 continue
             seen.add(entry.name)
-            rows.append(
-                {
-                    "session_id": entry.name,
-                    "conversation_name": self._stored_name(entry.name),
-                    "cwd": "",
-                    "model_label": "",
-                    "busy": False,
-                    "pending": None,
-                    "detached": True,
-                    # The stamp's own creation time, because there is no
-                    # transcript to date the row from: the activity clock this
-                    # listing normally ranks on is exactly what this session has
-                    # not written yet.
-                    "started": float(stamp.created_at or 0.0),
-                    # No turn yet and no runtime behind the row, so there is
-                    # nothing this clock would order — the same rule and
-                    # spelling as the two halves above (``None`` = no claim).
-                    "last_user_at": None,
-                    "pid": 0,
-                    "kind": "daemon",
-                    "capabilities": [],
-                    "state": "stored",
-                    "age_s": 0.0,
-                    "placement": stamp.placement.to_json(),
-                    "origin": dict(stamp.origin) if stamp.origin else None,
-                    "archived": None,
-                    "binding": self._row_binding(entry.name),
-                    **self._row_avatar(entry.name),
-                    # A mesh-created session is the commonest cold boot (the
-                    # first ``--send`` engages it), so this half asks too.
-                    **self._boot_row_state(entry.name),
-                }
-            )
+            rows.append(row)
         return rows
+
+    def _mesh_hosted_row(self, session_id: str) -> dict[str, Any] | None:
+        """One :meth:`_mesh_hosted_rows` row, or ``None`` for a local/unstamped session."""
+        from local_operator.session.placement import read_stamp
+
+        stamp = read_stamp(self.root, session_id)
+        if stamp is None or stamp.placement.mode == "local":
+            return None
+        return {
+            "session_id": session_id,
+            "conversation_name": self._stored_name(session_id),
+            "cwd": "",
+            "model_label": "",
+            "busy": False,
+            "pending": None,
+            "detached": True,
+            # The stamp's own creation time, because there is no
+            # transcript to date the row from: the activity clock this
+            # listing normally ranks on is exactly what this session has
+            # not written yet.
+            "started": float(stamp.created_at or 0.0),
+            # No turn yet and no runtime behind the row, so there is
+            # nothing this clock would order — the same rule and
+            # spelling as the two halves above (``None`` = no claim).
+            "last_user_at": None,
+            "pid": 0,
+            "kind": "daemon",
+            "capabilities": [],
+            "state": "stored",
+            "age_s": 0.0,
+            "placement": stamp.placement.to_json(),
+            "origin": dict(stamp.origin) if stamp.origin else None,
+            "archived": None,
+            "binding": self._row_binding(session_id),
+            **self._row_avatar(session_id),
+            # A mesh-created session is the commonest cold boot (the
+            # first ``--send`` engages it), so this half asks too.
+            **self._boot_row_state(session_id),
+        }
 
     def _stored_name(self, session_id: str) -> str:
         """A name for a session the catalogue has not ranked, or ``''``.
@@ -11283,9 +11298,7 @@ class RelayServer:
             try:
                 rows.append(self._stored_row(entry, session_id))
             except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
-                logger.warning(
-                    "relay listing: skipped unreadable session %s", session_id, exc_info=True
-                )
+                warn_unreadable_row(logger, "relay listing", session_id)
         return rows
 
     def _stored_row(self, entry: Any, session_id: str) -> dict[str, Any]:

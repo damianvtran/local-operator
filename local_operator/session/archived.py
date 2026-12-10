@@ -116,17 +116,20 @@ def read_archived(config_dir: Path) -> list[str]:
     except (OSError, ValueError):
         logger.debug("archived sessions unreadable; continuing without them", exc_info=True)
         return []
-    # The shared tolerant parse (``resume.load_json_tolerant``), imported here
-    # because ``resume`` imports this module. A plain ``json.loads`` raised
-    # ``RecursionError`` (not a ``ValueError``) on a crafted, deeply nested
-    # index, and this runs inside the STORE-WIDE walk: one such file emptied
-    # every listing ("no sessions to list", zero relay rows). Unreadable is
-    # "nothing is archived", like every other failure here.
-    from local_operator.resume import load_json_tolerant
-
-    raw = load_json_tolerant(text)
-    if raw is None and text.strip() != "null":
+    # ``RecursionError`` is caught beside ``ValueError``: a plain ``except
+    # ValueError`` let a crafted, deeply nested index escape, and this runs
+    # inside the STORE-WIDE walk, so one such file emptied every listing ("no
+    # sessions to list", zero relay rows). Unreadable is "nothing is archived",
+    # like every other failure here. Only the nested case WARNS (once per file
+    # state): ordinary invalid JSON keeps its long-standing DEBUG, because a
+    # WARNING reaches the operator's terminal under the CLI's log handler.
+    try:
+        raw = json.loads(text)
+    except RecursionError:
         _warn_unreadable_index(path)
+        return []
+    except ValueError:
+        logger.debug("archived sessions unreadable; continuing without them", exc_info=True)
         return []
     if not isinstance(raw, list):
         return []
@@ -165,7 +168,7 @@ _WARNED_UNREADABLE_MAX = 64
 
 
 def _warn_unreadable_index(path: Path) -> None:
-    """WARN once per file state that the archive index could not be parsed."""
+    """WARN once per file state that the archive index is too deeply nested to parse."""
     try:
         stat = path.stat()
         key = (str(path), stat.st_mtime_ns, stat.st_size)
@@ -177,7 +180,8 @@ def _warn_unreadable_index(path: Path) -> None:
         _WARNED_UNREADABLE.clear()
     _WARNED_UNREADABLE.add(key)
     logger.warning(
-        "archived sessions index %s is not readable JSON; listing as if nothing is archived",
+        "archived sessions index %s is nested too deeply to parse; "
+        "listing as if nothing is archived",
         path,
     )
 

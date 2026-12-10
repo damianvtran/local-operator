@@ -74,6 +74,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from local_operator.helpers import retention_label
+from local_operator.json_tolerant import JSON_UNREADABLE
 from local_operator.paths import config_dir
 from local_operator.session.runtime import registry
 from local_operator.session.runtime.types import HOST_RUN_DIRNAME
@@ -864,7 +865,9 @@ def read_exit_record(conversation_dir: Path | None) -> "ExitRecord | None":
     directory = Path(conversation_dir)
     try:
         data = json.loads(exit_record_path(directory).read_text())
-    except (OSError, ValueError):
+    except (OSError, *JSON_UNREADABLE):
+        # Deep nesting included, so a crafted record lists its row with an
+        # UNKNOWN stop (as a missing one does) instead of costing the row.
         return None
     record = ExitRecord.from_json(data)
     if record is None:
@@ -1175,7 +1178,7 @@ def read_run_record(conversation_dir: Path | None) -> "RunRecord | None":
     directory = Path(conversation_dir)
     try:
         data = json.loads(run_record_path(directory).read_text())
-    except (OSError, ValueError):
+    except (OSError, *JSON_UNREADABLE):
         return None
     record = RunRecord.from_json(data)
     if record is None:
