@@ -231,9 +231,7 @@ def _plant_listing(tmp_path: Path, provider: str, ids: list[str]) -> None:
                 "fetched_at": time.time(),
                 "payload": {
                     "capture": discovery.listing_capture_version(provider),
-                    "models": [
-                        {"id": model_id, "context_window": 1_000_000} for model_id in ids
-                    ],
+                    "models": [{"id": model_id, "context_window": 1_000_000} for model_id in ids],
                 },
             }
         ),
@@ -311,9 +309,7 @@ async def test_only_openrouter_credentialed_hides_radient_auto_under_usable(
     client, _ = catalogue
     # Credentials first, listings second — saving a key invalidates the
     # provider's cached listing, which would delete a pre-planted document.
-    put = await client.put(
-        "/v1/auth/providers/openrouter/key", json={"value": "sk-test-not-real"}
-    )
+    put = await client.put("/v1/auth/providers/openrouter/key", json={"value": "sk-test-not-real"})
     assert put.status_code == 200, put.text
     _plant_listing(tmp_path, "openrouter", ["openrouter/auto", "openrouter/auto-beta"])
     _plant_listing(tmp_path, "radient", ["auto"])
@@ -327,6 +323,6 @@ async def test_only_openrouter_credentialed_hides_radient_auto_under_usable(
     pos = _positions(everything["models"])
     assert "radient/auto" in pos
     assert "openrouter/openrouter/auto" in pos
-    assert pos["openrouter/openrouter/auto"] < pos["radient/auto"], (
-        "connected OpenRouter row must outrank the unconnected Radient row"
-    )
+    assert (
+        pos["openrouter/openrouter/auto"] < pos["radient/auto"]
+    ), "connected OpenRouter row must outrank the unconnected Radient row"

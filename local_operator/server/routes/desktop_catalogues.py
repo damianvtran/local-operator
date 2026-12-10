@@ -208,10 +208,13 @@ def _rank_catalogue_entries(entries: list[Any]) -> list[Any]:
     with a per-selector queue so a duplicated selector keeps every copy.
 
     MEMBERSHIP INVARIANT: the result holds exactly the input entries.
-    ``split_by_access`` runs BEFORE this in both scopes (filter preserves
-    order), so ``scope=all`` and ``scope=usable`` can never disagree on
-    relative order. ``rank_rows`` drops decision/speech/media-only providers,
-    but every builder feeding this route already excludes them
+    Ranking runs after the ``split_by_access`` filter on the live path and
+    before it on the initial path (inside ``_assemble_initial_catalogue_offloop``).
+    The two agree because ``rank_rows("")`` sort keys are per-row: filtering a
+    ranked list preserves relative order, so ``scope=all`` and
+    ``scope=usable`` can never disagree on relative order.
+    ``rank_rows`` drops decision/speech/media-only providers, but every
+    builder feeding this route already excludes them
     (``_chat_providers``); if a future row somehow mapped to a dropped
     provider it is re-appended in input order below rather than silently
     lost — the route's membership is this function's contract, not the
@@ -254,9 +257,7 @@ def _rank_catalogue_entries(entries: list[Any]) -> list[Any]:
         # builders let through but the ranker refuses). Preserve membership:
         # append whatever remains queued, in input order, after the ranked
         # prefix. This branch is the fail-safe the docstring promises.
-        remaining = {
-            id(entry) for queue in queues.values() for entry in queue
-        }
+        remaining = {id(entry) for queue in queues.values() for entry in queue}
         ordered.extend(entry for entry in entries if id(entry) in remaining)
     return ordered
 
