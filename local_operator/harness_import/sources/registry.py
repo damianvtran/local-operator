@@ -4,19 +4,25 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from local_operator.harness_import.sources.antigravity import AntigravityAdapter
 from local_operator.harness_import.sources.base import SourceAdapter
+from local_operator.harness_import.sources.chatgpt import ChatGPTAdapter
 from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.codex import CodexAdapter
 from local_operator.harness_import.sources.omp import OmpAdapter
+from local_operator.harness_import.sources.opencode import OpenCodeAdapter
 from local_operator.harness_import.sources.pi import PiAdapter
 
 
 def build_adapters(config: Path) -> dict[str, SourceAdapter]:
-    """Codex needs the config root for its private SQLite snapshot; others do not."""
+    """The config root anchors Codex's private snapshot and both export inboxes."""
     adapters: list[SourceAdapter] = [
         ClaudeAdapter(),
         CodexAdapter(config),
         OmpAdapter(),
+        OpenCodeAdapter(config),
         PiAdapter(),
+        AntigravityAdapter(),
+        ChatGPTAdapter(config),
     ]
     return {adapter.source: adapter for adapter in adapters}

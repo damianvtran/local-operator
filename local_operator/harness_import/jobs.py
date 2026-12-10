@@ -130,14 +130,14 @@ class ImportJobRegistry:
         while len(self.jobs) > self.max_jobs:
             self.jobs.popitem(last=False)
 
-    def payload(self, job: ImportJob) -> dict[str, Any]:
-        payload = job.progress.to_dict()
+    def payload(self, job: ImportJob, *, localized: bool = False) -> dict[str, Any]:
+        payload = job.progress.to_dict(localized=localized)
         # The registry key is the public identity; the service mints its own
         # result id internally, and a client polling by the id it was given must
         # see that same id in the payload.
         payload["job_id"] = job.job_id
         if job.result is not None:
-            payload["result"] = job.result.to_dict()
+            payload["result"] = job.result.to_dict(localized=localized)
         return payload
 
     def cancel(
