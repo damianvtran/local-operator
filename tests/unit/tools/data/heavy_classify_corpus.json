@@ -4660,5 +4660,239 @@
   "command": "cat <<'EOF' | xargs -0 bash -c\npytest tests/\nEOF",
   "main": "heavy",
   "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3a-hook-commit",
+  "command": "cat 1<>.git/hooks/pre-commit <<'EOF'\n#!/bin/sh\ntouch HOOK_RAN\ntrue || pytest tests/\nEOF\ngit commit -q --allow-empty -m x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3a-husky-commit",
+  "command": "cat 1<>.husky/pre-commit <<'EOF'\ntrue || pytest tests/\nEOF\ngit commit -q --allow-empty -m x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3a-tee-commit",
+  "command": "tee 1<>.git/hooks/pre-commit <<'EOF'\ntrue || pytest tests/\nEOF\ngit commit -q --allow-empty -m x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3a-gh-create",
+  "command": "cat 1<>.git/hooks/pre-push <<'EOF'; gh pr create --fill\ntrue || pytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3a-lone",
+  "command": "cat 1<>.git/hooks/pre-commit <<'EOF'\ntrue || pytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S17a-husky",
+  "command": "cat <<'EOF' 1<>.husky/pre-commit\npytest tests/\nEOF\ngit commit -qm x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S17a-hook",
+  "command": "cat <<'EOF' 1<>.git/hooks/pre-commit\npytest tests/\nEOF\ngit commit -qm x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3b-mailinfo-commit",
+  "command": "git mailinfo .git/hooks/pre-commit /dev/null <<'EOF'\nSubject: x\n\n#!/bin/sh\ntouch MI_RAN\ntrue || pytest tests/\nEOF\ngit commit -q --allow-empty -m x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S17b-mailinfo-husky-commit-F",
+  "command": "git mailinfo .husky/pre-commit /dev/null <<'EOF' && git commit -F - <<'M'\nSubject: x\n\npytest tests/\nEOF\nmsg\nM",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3b-mailinfo-lone",
+  "command": "git mailinfo .git/hooks/pre-commit /dev/null <<'EOF'\nSubject: x\n\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3b-mailsplit",
+  "command": "git mailsplit -o. <<'EOF'\nFrom x\n\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-checkout-index",
+  "command": "git checkout-index --stdin <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-B3c-make-n",
+  "command": "printf 'test:\\n\\t+touch MAKE_N_RAN\\n' 1<>Makefile; make -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w3r-B3c-make-n-echo",
+  "command": "echo -e 'test:\\n\\t+touch MAKE_N_RAN' 1<>Makefile && make -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w3r-B3c-make-n-gnumakefile",
+  "command": "printf 'test:\\n\\t+touch MAKE_N_RAN\\n' 1<>GNUmakefile; make -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w3r-S16-printf-v-heredoc",
+  "command": "printf -v 'a[$(bash)]' %s x <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S16-pipe-printf-v",
+  "command": "cat <<'EOF' | printf -v 'a[$(bash)]' x\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S16-indirect",
+  "command": "printf -v x %s 'a[$(bash)]'; cat <<'EOF' | : ${!x}\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S16-prompt",
+  "command": "printf -v v %s '$(bash)'; cat <<'EOF' | : ${v@P}\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S16-commit-then-printf-v",
+  "command": "git commit -F - <<'EOF'; printf -v 'a[$(sh)]' x <<'E2'\nmsg\nEOF\npytest tests/\nE2",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S16-make-n",
+  "command": "printf -v 'a[$(pytest tests/)]' x; make -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w3r-S18-git-am",
+  "command": "git am <<'EOF'\nFrom: a <a@b>\nSubject: x\n\npytest tests/\n---\ndiff --git a/.husky/pre-applypatch b/.husky/pre-applypatch\nnew file mode 100755\n--- /dev/null\n+++ b/.husky/pre-applypatch\n@@ -0,0 +1 @@\n+pnpm test\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S19-split-var",
+  "command": "printf -v y %s 'x -c core.fsmonitor=sh'; git -C $y commit -F - <<EOF\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-S19-lone-var",
+  "command": "git -C $y commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-brace-expansion",
+  "command": "git -C {a,-ccore.fsmonitor=sh} commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-glob",
+  "command": "git -C * commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-quoted-indirect",
+  "command": "gh pr comment \"${!x}\" --body-file - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-quoted-var-data",
+  "command": "cat \"$f\" <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-body-prompt-expansion",
+  "command": "git commit -F - <<EOF\n${v@P}\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-body-arithmetic",
+  "command": "git commit -F - <<EOF\n$[a[$i]]\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-trailing-operator",
+  "command": "gh pr comment 1 --body-file - <<'EOF' &\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-comment",
+  "command": "gh pr comment 1 --body-file - <<'EOF' # note\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-input-redirect",
+  "command": "git commit -F - <<'EOF' <msg.txt\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3r-heredoc-fd3",
+  "command": "gh pr comment 1 --body-file - 3<<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3l-gh-null-dup",
+  "command": "gh pr comment 1 --body-file - >/dev/null 2>&1 <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3l-gh-quoted-var",
+  "command": "gh pr comment \"$PR\" --body-file - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3l-git-unquoted-plain-vars",
+  "command": "git commit -F - <<EOF\nby $USER in ${HOME}\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w3l-make-n-null-dup",
+  "command": "make -n test >/dev/null 2>&1",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w3l-make-n-stderr-null",
+  "command": "make -n test 2>/dev/null",
+  "main": "heavy",
+  "main_reason": "make test"
  }
 ]

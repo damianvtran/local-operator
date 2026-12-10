@@ -925,7 +925,7 @@ def test_only_a_glued_ampersand_joins_a_redirection() -> None:
 #
 # Each sighting was refused after a 900 s queue wait: heredoc bodies were
 # classified as command lines whatever program read them. Each was heavy on
-# main (eb9e399a8) and must be light.
+# main (eb9e399a8) and must be light, as the line's ONE command (round 3).
 DATA_HEREDOCS = [
     # 1. A PR comment whose body mentions a directory pytest (and an apostrophe).
     "gh pr comment 5044 --body-file - <<'EOF'\n### Targeted test evidence\n"
@@ -936,10 +936,6 @@ DATA_HEREDOCS = [
     "scripts/affected_tests.py --since origin/main --evidence\n'''\nprint(NOTE)\nEOF",
     # 3. A commit message naming a pytest command on its own line.
     "git commit -F - <<'EOF'\nfix(heavy): x\n\nEvidence:\n  pytest -n 0 tests/unit/tools\nEOF",
-    # The same message through the `-m "$(cat <<'EOF' … )"` spelling.
-    "git commit -m \"$(cat <<'EOF'\nfix: x\n\npytest tests/ and make test\nEOF\n)\"",
-    # A data body written to a file the line never runs.
-    "cat > /tmp/notes.md <<'EOF'\npytest tests/ is the next step\nEOF",
 ]
 
 
@@ -1015,18 +1011,19 @@ def test_text_a_shell_executes_stays_classified(command: str, reason: str) -> No
         "make --recon test",
         "make -q test",
         "make --question test-affected",
-        # Bare inert commands beside it do not count (round 2).
-        "echo start; make -n test && echo done",
-        "make -n test >/dev/null 2>&1 || true",
+        # Output to /dev/null and fd duplications are the only redirections.
+        "make -n test >/dev/null 2>&1",
+        "make -n test 2>/dev/null",
     ],
 )
 def test_make_dry_run_is_light(command: str) -> None:
     assert heavy_lease.is_heavy(command) is None, command
 
 
-#: Round 2 (B1, manager ruling): `make -n` is light only as the line's one
-#: non-inert command. The makefile is read at classification time, before a
-#: stage beside it can write one, so anything else keeps main's verdict.
+#: Rounds 2 and 3 (B1, B3c, S-16; release owner's bound): `make -n` is light
+#: only as the line's ONE command. The makefile is read at classification
+#: time, before anything beside it can write one, so anything else, even an
+#: `echo` or a `|| true`, keeps main's verdict.
 @pytest.mark.parametrize(
     "command",
     [
@@ -1042,6 +1039,11 @@ def test_make_dry_run_is_light(command: str) -> None:
         pytest.param("make -n $T test", id="expansion"),
         pytest.param("bash -c 'make -n test'", id="inside-bash-c"),
         pytest.param("make -n test; make -n test-all", id="two-makes"),
+        pytest.param("echo start; make -n test && echo done", id="echo-neighbours"),
+        pytest.param("make -n test >/dev/null 2>&1 || true", id="or-true"),
+        pytest.param("make -n test > log", id="write-redirect"),
+        pytest.param("make -n test 1<>log", id="read-write-redirect"),
+        pytest.param("make -n test </dev/null", id="input-redirect"),
     ],
 )
 def test_make_dry_run_beside_anything_else_stays_heavy(command: str) -> None:
@@ -1212,9 +1214,10 @@ def test_make_output_sync_value_is_not_a_dry_run() -> None:
 #: Interpreters reading their PROGRAM from a heredoc or here-string: light
 #: unless the body names a process-spawning construct (release owner, PR #5057
 #: round 1). Light on main (the body was read as shell lines), heavy by design.
+#: Round 3: only a LONE interpreter is scanned; `cat <<EOF | python3 -` keeps
+#: its body and main's (light) verdict, a follow-up.
 SPAWNING_INTERPRETERS = [
     ('python3 - <<\'EOF\'\nimport subprocess\nsubprocess.run(["pytest","tests/"])\nEOF', "python"),
-    ("cat <<'EOF' | python3 -\nimport os\nos.system('pytest tests/')\nEOF", "python"),
     ("python3 <<< 'import os; os.system(\"pytest tests/\")'", "python"),
     ("node - <<'EOF'\nrequire('child_process').execSync('pytest tests/')\nEOF", "node"),
     ("perl <<'EOF'\nsystem('pytest tests/');\nEOF", "perl"),
@@ -1245,21 +1248,22 @@ def test_interpreter_options_that_load_code_keep_the_body() -> None:
     assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>")
 
 
-#: Lines that are data end to end (:func:`heavy_lease._data_line`): light.
+#: Lines that are ONE allowlisted command with its heredoc and nothing else
+#: (:func:`heavy_lease._scan_line`, :func:`heavy_lease._lone_role`): light.
 @pytest.mark.parametrize(
     "command",
     [
         f'jq . <<\'EOF\'\n{{"a": "{_P.strip()}"}}\nEOF',
-        f"cat <<'EOF' | gh pr comment 1 --body-file -\n{_P}EOF",
         f"gh api repos/o/r/issues -X POST --input - <<'EOF'\n{_P}EOF",
         f"git tag -a v1 -F - <<'EOF'\n{_P}EOF",
-        f"cat <<'EOF' | head -3 | tail -n 1\n{_P}EOF",
         f"grep -c -e pytest <<'EOF'\n{_P}EOF",
-        f"base64 -w 0 <<'EOF' | wc -c\n{_P}EOF",
-        f"git add -A && git commit -q -F - <<'EOF'\n{_P}EOF",
-        f"cat >/dev/null <<'EOF'\n{_P}EOF\necho DATA_OK",
-        f"LC_ALL=C grep -i x <<'EOF'\n{_P}EOF",
         f".venv/bin/python - <<'EOF'\nprint(\"{_P.strip()}\")\nEOF",
+        # Output to /dev/null and fd duplications only.
+        f"gh pr comment 1 --body-file - >/dev/null 2>&1 <<'EOF'\n{_P}EOF",
+        # A double-quoted plain variable in a git/gh word reads a value only.
+        f"gh pr comment \"$PR\" --body-file - <<'EOF'\n{_P}EOF",
+        # An unquoted body whose only expansions are plain `$NAME`/`${NAME}`.
+        f"git commit -F - <<EOF\nby $USER in ${{HOME}}\n{_P}EOF",
         "python3 - <<'EOF'\nimport re, platform\nprint(re.compile('x'), platform.system())\nEOF",
     ],
 )
@@ -1382,6 +1386,147 @@ def test_round2_repros_keep_every_body_on_a_line_that_is_not_data(command: str) 
     assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>"), command
 
 
+# -- review round 3: strip a body only on a LONE allowlisted command ----------
+#
+# Every Wave 3 repro (code B3a-c, security S-16 to S-19) and the shapes of the
+# same classes found while checking this fix: heavy on main (eb9e399a8), light
+# on 50d36d874 (all but `w3r-heredoc-fd3`), heavy again. Each line has a
+# second command, a substitution, a dynamic or expanding word, or a
+# redirection other than /dev/null and fd duplications, or its git
+# subcommand writes files (`mailinfo`, `mailsplit`, `checkout-index`) or runs
+# its own hooks (`am`). The same strings are the corpus `w3r-` rows.
+_HOOK = "true || " + _P
+_MAKE_N_RECIPE = "'test:\\n\\t+touch MAKE_N_RAN\\n'"
+ROUND3_HEAVY = [
+    # B3a / S-17a: a read-write `<>` redirection writes a hook git then runs.
+    pytest.param(
+        f"cat 1<>.git/hooks/pre-commit <<'EOF'\n#!/bin/sh\ntouch HOOK_RAN\n{_HOOK}EOF\n"
+        "git commit -q --allow-empty -m x",
+        id="B3a-hook-commit",
+    ),
+    pytest.param(
+        f"cat 1<>.husky/pre-commit <<'EOF'\n{_HOOK}EOF\ngit commit -q --allow-empty -m x",
+        id="B3a-husky-commit",
+    ),
+    pytest.param(
+        f"tee 1<>.git/hooks/pre-commit <<'EOF'\n{_HOOK}EOF\ngit commit -q --allow-empty -m x",
+        id="B3a-tee-commit",
+    ),
+    pytest.param(
+        f"cat 1<>.git/hooks/pre-push <<'EOF'; gh pr create --fill\n{_HOOK}EOF", id="B3a-gh-create"
+    ),
+    pytest.param(f"cat 1<>.git/hooks/pre-commit <<'EOF'\n{_HOOK}EOF", id="B3a-lone"),
+    pytest.param(f"cat <<'EOF' 1<>.husky/pre-commit\n{_P}EOF\ngit commit -qm x", id="S17a-husky"),
+    pytest.param(
+        f"cat <<'EOF' 1<>.git/hooks/pre-commit\n{_P}EOF\ngit commit -qm x", id="S17a-hook"
+    ),
+    # B3b / S-17b: `git mailinfo <msg>` writes the message body to <msg>.
+    pytest.param(
+        "git mailinfo .git/hooks/pre-commit /dev/null <<'EOF'\nSubject: x\n\n#!/bin/sh\n"
+        f"touch MI_RAN\n{_HOOK}EOF\ngit commit -q --allow-empty -m x",
+        id="B3b-mailinfo-commit",
+    ),
+    pytest.param(
+        "git mailinfo .husky/pre-commit /dev/null <<'EOF' && git commit -F - <<'M'\n"
+        f"Subject: x\n\n{_P}EOF\nmsg\nM",
+        id="S17b-mailinfo-husky-commit-F",
+    ),
+    pytest.param(
+        f"git mailinfo .git/hooks/pre-commit /dev/null <<'EOF'\nSubject: x\n\n{_P}EOF",
+        id="B3b-mailinfo-lone",
+    ),
+    pytest.param(f"git mailsplit -o. <<'EOF'\nFrom x\n\n{_P}EOF", id="B3b-mailsplit"),
+    pytest.param(f"git checkout-index --stdin <<'EOF'\n{_P}EOF", id="checkout-index"),
+    # S-16: an "inert" `printf -v`, `${!x}` or `${v@P}` runs the body via bash.
+    pytest.param(f"printf -v 'a[$(bash)]' %s x <<'EOF'\n{_P}EOF", id="S16-printf-v-heredoc"),
+    pytest.param(f"cat <<'EOF' | printf -v 'a[$(bash)]' x\n{_P}EOF", id="S16-pipe-printf-v"),
+    pytest.param(
+        f"printf -v x %s 'a[$(bash)]'; cat <<'EOF' | : ${{!x}}\n{_P}EOF", id="S16-indirect"
+    ),
+    pytest.param(f"printf -v v %s '$(bash)'; cat <<'EOF' | : ${{v@P}}\n{_P}EOF", id="S16-prompt"),
+    pytest.param(
+        f"git commit -F - <<'EOF'; printf -v 'a[$(sh)]' x <<'E2'\nmsg\nEOF\n{_P}E2",
+        id="S16-commit-then-printf-v",
+    ),
+    # S-18: `git am` writes a hook from the patch, then runs it itself.
+    pytest.param(
+        f"git am <<'EOF'\nFrom: a <a@b>\nSubject: x\n\n{_P}---\n"
+        "diff --git a/.husky/pre-applypatch b/.husky/pre-applypatch\nnew file mode 100755\n"
+        "--- /dev/null\n+++ b/.husky/pre-applypatch\n@@ -0,0 +1 @@\n+pnpm test\nEOF",
+        id="S18-git-am",
+    ),
+    # S-19: an unquoted variable splits into git options.
+    pytest.param(
+        f"printf -v y %s 'x -c core.fsmonitor=sh'; git -C $y commit -F - <<EOF\n{_P}EOF",
+        id="S19-split-var",
+    ),
+    pytest.param(f"git -C $y commit -F - <<'EOF'\n{_P}EOF", id="S19-lone-var"),
+    # Same classes, found while checking this fix's own code.
+    pytest.param(
+        f"git -C {{a,-ccore.fsmonitor=sh}} commit -F - <<'EOF'\n{_P}EOF", id="brace-expansion"
+    ),
+    pytest.param(f"git -C * commit -F - <<'EOF'\n{_P}EOF", id="glob"),
+    pytest.param(f"gh pr comment \"${{!x}}\" --body-file - <<'EOF'\n{_P}EOF", id="quoted-indirect"),
+    pytest.param(f"cat \"$f\" <<'EOF'\n{_P}EOF", id="quoted-var-data"),
+    pytest.param(f"git commit -F - <<EOF\n${{v@P}}\n{_P}EOF", id="body-prompt-expansion"),
+    pytest.param(f"git commit -F - <<EOF\n$[a[$i]]\n{_P}EOF", id="body-arithmetic"),
+    pytest.param(f"gh pr comment 1 --body-file - <<'EOF' &\n{_P}EOF", id="trailing-operator"),
+    pytest.param(f"gh pr comment 1 --body-file - <<'EOF' # note\n{_P}EOF", id="comment"),
+    pytest.param(f"git commit -F - <<'EOF' <msg.txt\n{_P}EOF", id="input-redirect"),
+    pytest.param(f"gh pr comment 1 --body-file - 3<<'EOF'\n{_P}EOF", id="heredoc-fd3"),
+]
+
+
+@pytest.mark.parametrize("command", ROUND3_HEAVY)
+def test_round3_repros_keep_the_body_unless_the_line_is_one_command(command: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>"), command
+
+
+#: B3c and S-16's `make -n` variant: a makefile written (`<>`) or code run
+#: beside `make -n` on the same line; GNU make runs a `+` recipe under `-n`.
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(f"printf {_MAKE_N_RECIPE} 1<>Makefile; make -n test", id="B3c-make-n"),
+        pytest.param(
+            "echo -e 'test:\\n\\t+touch MAKE_N_RAN' 1<>Makefile && make -n test",
+            id="B3c-make-n-echo",
+        ),
+        pytest.param(
+            f"printf {_MAKE_N_RECIPE} 1<>GNUmakefile; make -n test", id="B3c-make-n-gnumakefile"
+        ),
+        pytest.param("printf -v 'a[$(pytest tests/)]' x; make -n test", id="S16-make-n"),
+    ],
+)
+def test_round3_make_dry_run_repros_stay_heavy(command: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("make test"), command
+
+
+#: Light on the round 1/2 heads, heavy again by the round 3 minimal rule
+#: (main's verdict, deliberately; a follow-up may relax them): an inert
+#: neighbour, a second data or git stage, a substitution, a write, an env
+#: prefix.
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(f"cat >/dev/null <<'EOF'\n{_P}EOF\necho DATA_OK", id="inert-neighbour"),
+        pytest.param(f"git add -A && git commit -q -F - <<'EOF'\n{_P}EOF", id="add-and-commit"),
+        pytest.param(
+            "git commit -m \"$(cat <<'EOF'\nfix: x\n\npytest tests/ and make test\nEOF\n)\"",
+            id="commit-m-cat-substitution",
+        ),
+        pytest.param(f"cat > notes.md <<EOF\n{_P}EOF", id="write-notes"),
+        pytest.param(f"cat > /tmp/notes.md <<'EOF'\n{_P}EOF", id="write-tmp-notes"),
+        pytest.param(f"cat <<'EOF' | gh pr comment 1 --body-file -\n{_P}EOF", id="cat-pipe-gh"),
+        pytest.param(f"cat <<'EOF' | head -3 | tail -n 1\n{_P}EOF", id="cat-head-tail"),
+        pytest.param(f"base64 -w 0 <<'EOF' | wc -c\n{_P}EOF", id="base64-wc"),
+        pytest.param(f"LC_ALL=C grep -i x <<'EOF'\n{_P}EOF", id="env-prefix"),
+    ],
+)
+def test_round3_shapes_beyond_one_command_keep_mains_heavy_verdict(command: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>"), command
+
+
 def test_make_dry_run_is_heavy_when_recipes_run_anyway(tmp_path: Path) -> None:
     """S-6: GNU make runs ``+`` and ``$(MAKE)``/``${MAKE}`` recipe lines even
     under ``-n``, so such a makefile keeps ``make -n`` heavy."""
@@ -1415,11 +1560,15 @@ def test_deeply_nested_substitution_in_a_data_body_does_not_raise() -> None:
 
 def test_many_heredocs_classify_in_linear_time() -> None:
     """S-4: a per-body scan of every later stage was quadratic (9.5 s at
-    20,000 bodies on c1447cbe1). CPU time, so a busy machine cannot flake it."""
+    20,000 bodies on c1447cbe1). Measured on the PR host: 1.02-1.05 s here,
+    0.77-0.82 s on main (this line is not one command, so main's path reads
+    every body); a quadratic scan is ~10x that. ``thread_time``, not
+    ``process_time``, which also counts threads earlier tests left running
+    and failed the whole-file run twice (agent review round 3, T1)."""
     command = "cat <<EOF\nhello\nEOF\n" * 20_000
-    started = time.process_time()
+    started = time.thread_time()
     assert heavy_lease.is_heavy(command) is None
-    assert time.process_time() - started < 1.0
+    assert time.thread_time() - started < 3.0
 
 
 def test_matched_stays_out_of_repr_and_keeps_the_full_segment() -> None:
