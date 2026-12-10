@@ -961,14 +961,42 @@ class Probe:
     ``nested`` means this process already runs inside a ``lop-heavy-*``
     scope: the outer one contains the run, and a second scope would move the
     payload out from under the outer ceiling, so none is created.
+
+    ``systemd_version`` is ``systemd-run --version``'s major number, read once
+    here so :func:`scope_argv` can decide ``--expand-environment=`` without a
+    subprocess per run. An AVAILABLE probe always carries it: an unknown
+    version is reported as not capable (:data:`VERSION_UNKNOWN`), because the
+    flag can neither be guessed (pre-254 rejects it) nor left out (254+ then
+    rewrites the payload's argv).
     """
 
     available: bool
     reason: str = ""
     nested: bool = False
+    systemd_version: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.available and self.systemd_version is None:
+            raise ValueError("an available scope probe must carry the systemd-run version")
 
 
 _PROBE_CACHE: list[Probe] = []
+
+#: The first systemd whose ``systemd-run`` has ``--expand-environment=``, ON by
+#: default: with ``--scope`` it expands ``$VAR``/``${VAR}`` and ``$$`` -> ``$``
+#: in the command argv before the payload runs. Earlier versions neither
+#: expand nor accept the flag.
+EXPAND_ENVIRONMENT_SINCE = 254
+#: Probe reason when ``systemd-run --version`` fails or does not parse.
+VERSION_UNKNOWN = "systemd-run-version-unknown"
+_VERSION_LINE = re.compile(r"systemd (\d+)\b")
+
+
+def parse_systemd_version(text: str) -> int | None:
+    """The major number from ``systemd-run --version`` (``systemd 252 (252.23-…)``), else None."""
+    lines = text.splitlines()
+    found = _VERSION_LINE.match(lines[0].strip()) if lines else None
+    return int(found.group(1)) if found else None
 
 
 def _own_cgroup(path: Path = Path("/proc/self/cgroup")) -> str:
@@ -1040,6 +1068,13 @@ def _probe() -> Probe:
         return Probe(False, "no-systemd-run")
     if system_binary("systemctl") is None:
         return Probe(False, "no-systemctl")
+    # Read once per process, here, so scope_argv knows whether this systemd-run
+    # rewrites argv ($VAR, $$) and must be told not to. Unknown fails closed:
+    # the existing disclosed no-scope path, never a guessed flag.
+    code, text = _run_quiet(["systemd-run", "--version"], timeout=2.0)
+    version = parse_systemd_version(text) if code == 0 else None
+    if version is None:
+        return Probe(False, VERSION_UNKNOWN)
     code, state = _run_quiet(["systemctl", "--user", "is-system-running"], timeout=2.0)
     if state.strip() not in ("running", "degraded"):
         return Probe(False, f"user-session-{state.strip() or 'unreachable'}")
@@ -1074,7 +1109,7 @@ def _probe() -> Probe:
     )
     if code != 0:
         return Probe(False, "scope-trial-failed")
-    return Probe(True)
+    return Probe(True, systemd_version=version)
 
 
 def mode(environ: Mapping[str, str] | None = None) -> str:
@@ -1098,7 +1133,14 @@ def unit_name(slot: int | None, pid: int, now: float) -> str:
     return f"{UNIT_PREFIX}{slot_part}-{int(pid)}-{int(now * 1000)}.scope"
 
 
-def scope_argv(unit: str, limits: Limits, report_fd: int, argv: Sequence[str]) -> list[str]:
+def scope_argv(
+    unit: str,
+    limits: Limits,
+    report_fd: int,
+    argv: Sequence[str],
+    *,
+    systemd_version: int | None,
+) -> list[str]:
     """The ``systemd-run`` command line; ``argv`` only ever follows ``--``.
 
     MemorySwapMax=0 always: this host's swap is zram (RAM-backed, ~7.7 GiB),
@@ -1106,13 +1148,27 @@ def scope_argv(unit: str, limits: Limits, report_fd: int, argv: Sequence[str]) -
     (compressed) and pushes the rest of the machine toward a global OOM while
     hiding the payload's real footprint from MemoryMax. The ceiling must mean
     RAM, so the scope may not swap at all.
+
+    ``--expand-environment=no`` on systemd >= 254 (``systemd_version``, from
+    the probe): from 254 ``systemd-run --scope`` expands ``$VAR``, ``${VAR}``
+    and ``$$`` in the command argv by default, on systemd's side before the
+    payload starts, so ``sh -c 'echo $$'`` ran as ``sh -c 'echo $'`` (hosted
+    gate 48581746478). A heavy payload's ``$VAR`` must come from its own shell
+    and env, not from systemd, so the argv stays literal.
+    Older versions do not expand and reject the flag, so it is never passed
+    there. An unknown version raises rather than guess: the probe already
+    reports such a host as not capable, so this is a programming error.
     """
+    if systemd_version is None:
+        raise ValueError("systemd-run version unknown: --expand-environment= cannot be decided")
+    literal = ["--expand-environment=no"] if systemd_version >= EXPAND_ENVIRONMENT_SINCE else []
     memory = "infinity" if limits.memory_max_mb is None else f"{int(limits.memory_max_mb)}M"
     return [
         "systemd-run",
         "--user",
         "--scope",
         "--quiet",
+        *literal,
         f"--unit={unit}",
         "-p",
         f"MemoryMax={memory}",
@@ -2305,6 +2361,7 @@ def _run_guarded(
             on_spawn=on_spawn,
             out=out,
             limits=limits,
+            systemd_version=found.systemd_version,
             clock=clock,
             sleep=sleep,
             guardian=guardian,
@@ -2470,6 +2527,7 @@ def _run_scoped(
     on_spawn: Callable[[subprocess.Popen[bytes]], None],
     out: IO[str],
     limits: Limits,
+    systemd_version: int | None,
     clock: Callable[[], float],
     sleep: Callable[[float], Any],
     guardian: _Guardian | None = None,
@@ -2484,7 +2542,7 @@ def _run_scoped(
     try:
         try:
             proc = subprocess.Popen(
-                scope_argv(unit, limits, write_fd, argv),
+                scope_argv(unit, limits, write_fd, argv, systemd_version=systemd_version),
                 stdin=stdin,
                 pass_fds=(*pass_fds, write_fd),
                 start_new_session=True,

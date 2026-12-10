@@ -140,7 +140,9 @@ def fake(env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeSyst
     monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={tmp_path}/xdg/bus")
     monkeypatch.setenv("PATH", f"{fake.root}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(builtin, "_bash_scope_platform", lambda: True)
-    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: heavy_scope.Probe(True))
+    monkeypatch.setattr(
+        heavy_scope, "probe", lambda refresh=False: heavy_scope.Probe(True, systemd_version=252)
+    )
     monkeypatch.setattr(heavy_scope, "SCOPE_START_TIMEOUT_S", 2.0)
     # S-5: the launcher comes from fixed system dirs; the fake's dir is one here.
     monkeypatch.setattr(

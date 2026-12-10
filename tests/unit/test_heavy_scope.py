@@ -45,6 +45,9 @@ _SCOPE = heavy_outer_scope.fresh_probe()
 needs_scope = pytest.mark.skipif(
     not _SCOPE.available, reason=f"no systemd user scope here ({_SCOPE.reason})"
 )
+#: A probe that promises a scope, for cells whose scope_argv is replaced by a
+#: fake launcher (an available probe must name a systemd-run version).
+_FAKE_AVAILABLE = heavy_scope.Probe(True, systemd_version=252)
 
 
 @pytest.fixture(autouse=True)
@@ -287,7 +290,9 @@ def test_unit_name_is_built_from_integers_only() -> None:
 def test_caller_strings_only_ever_follow_the_separator() -> None:
     # A hostile payload shaped like systemd-run options must stay payload.
     hostile = ["--unit=evil.scope", "-p", "MemoryMax=infinity", "--", "$(reboot)"]
-    argv = heavy_scope.scope_argv("lop-heavy-0-1-2.scope", _limits(6800, 3600), 9, hostile)
+    argv = heavy_scope.scope_argv(
+        "lop-heavy-0-1-2.scope", _limits(6800, 3600), 9, hostile, systemd_version=252
+    )
     separator = argv.index("--")
     options = argv[:separator]
     assert options == [
@@ -312,8 +317,106 @@ def test_caller_strings_only_ever_follow_the_separator() -> None:
 
 
 def test_unlimited_memory_is_infinity_and_swap_is_still_zero() -> None:
-    argv = heavy_scope.scope_argv("u.scope", _limits(None), 3, ["true"])
+    argv = heavy_scope.scope_argv("u.scope", _limits(None), 3, ["true"], systemd_version=252)
     assert "MemoryMax=infinity" in argv and "MemorySwapMax=0" in argv
+
+
+@pytest.mark.parametrize(
+    ("version", "literal"), [(252, False), (253, False), (254, True), (259, True)]
+)
+def test_systemd_254_plus_is_told_to_keep_the_payload_argv_literal(
+    version: int, literal: bool
+) -> None:
+    """Hosted gate 48581746478 (systemd >= 254): ``sh -c "echo $$ > pid"`` wrote ``$``.
+
+    systemd-run 254+ expands ``$VAR``/``$$`` in a scope's argv unless told not
+    to; older ones do not expand and reject the flag, so it is never passed.
+    """
+    payload = ["sh", "-c", 'echo "$$ ${HOME} $X" > pid']
+    argv = heavy_scope.scope_argv("u.scope", _limits(), 3, payload, systemd_version=version)
+    separator = argv.index("--")
+    assert ("--expand-environment=no" in argv[:separator]) is literal
+    assert not any(a.startswith("--expand-environment") for a in argv[separator:])
+    assert argv[separator + 7 :] == payload
+
+
+def test_scope_argv_never_guesses_the_flag_for_an_unknown_version() -> None:
+    with pytest.raises(ValueError, match="version unknown"):
+        heavy_scope.scope_argv("u.scope", _limits(), 3, ["true"], systemd_version=None)
+
+
+def test_an_available_probe_must_carry_the_systemd_run_version() -> None:
+    with pytest.raises(ValueError):
+        heavy_scope.Probe(True)
+    assert heavy_scope.Probe(False, heavy_scope.VERSION_UNKNOWN).systemd_version is None
+
+
+@pytest.mark.parametrize(
+    ("text", "version"),
+    [
+        ("systemd 252 (252.23-15.amzn2023)\n+PAM +AUDIT\n", 252),
+        ("systemd 259 (259.1-1-arch)\n", 259),
+        ("systemd 256~rc3 (256~rc3-1)\n", 256),
+        ("", None),
+        ("systemd (unknown)\n", None),
+        ("systemd-run 254\n", None),
+        ("garbage\nsystemd 254 (254)\n", None),
+    ],
+)
+def test_parse_systemd_version_reads_only_the_first_line(text: str, version: int | None) -> None:
+    assert heavy_scope.parse_systemd_version(text) == version
+
+
+def _fake_capable_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: tuple[int, str]
+) -> list[list[str]]:
+    """Every probe check passes (no real systemd); ``--version`` answers ``version``."""
+    root = tmp_path / "cgroup"
+    uid = os.getuid()
+    user = root / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service"
+    user.mkdir(parents=True)
+    (root / "cgroup.controllers").write_text("cpu memory\n")
+    (user / "cgroup.subtree_control").write_text("cpu memory\n")
+    monkeypatch.setattr(heavy_scope, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(heavy_scope, "_own_cgroup", lambda: "/user.slice/session-1.scope")
+    monkeypatch.setattr(heavy_scope, "system_binary", lambda name: f"/usr/bin/{name}")
+    calls: list[list[str]] = []
+
+    def run_quiet(argv: list[str], timeout: float = 5.0) -> tuple[int, str]:
+        calls.append(list(argv))
+        if argv[:2] == ["systemd-run", "--version"]:
+            return version
+        if argv[:2] == ["systemctl", "--user"]:
+            return 0, "running\n"
+        return 0, ""
+
+    monkeypatch.setattr(heavy_scope, "_run_quiet", run_quiet)
+    return calls
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the probe is Linux-only")
+@pytest.mark.parametrize(
+    "answer",
+    [(0, "garbage\n"), (0, ""), (1, "systemd 259 (259)\n"), (-1, "")],
+    ids=["unparseable", "empty", "failed", "unrunnable"],
+)
+def test_an_unknown_systemd_run_version_fails_the_probe_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: tuple[int, str]
+) -> None:
+    """Unknown version: not capable, named reason, and no trial scope is even tried."""
+    calls = _fake_capable_host(tmp_path, monkeypatch, answer)
+    assert heavy_scope._probe() == heavy_scope.Probe(False, heavy_scope.VERSION_UNKNOWN)
+    assert not any("--scope" in call for call in calls), calls
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the probe is Linux-only")
+def test_a_capable_probe_carries_the_systemd_run_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_capable_host(tmp_path, monkeypatch, (0, "systemd 259 (259.1-1)\n+PAM\n"))
+    assert heavy_scope._probe() == heavy_scope.Probe(True, systemd_version=259)
+    # Read once, in the probe; the trial scope itself needs no flag (/bin/true).
+    assert sum(call[:2] == ["systemd-run", "--version"] for call in calls) == 1
 
 
 # Each row: (budget, memory_source, headroom). Headroom only where run_bounded's
@@ -928,7 +1031,9 @@ def test_runtime_max_flag_wins_over_default_and_run_bounded(explicit: int) -> No
     argv = ["python", RUN_BOUNDED, "--timeout", "600", "--", "x"]
     limits = heavy_scope.resolve_limits(argv, {}, runtime_max=explicit)
     assert limits.runtime_max_s == explicit
-    assert f"RuntimeMaxSec={explicit}" in heavy_scope.scope_argv("u.scope", limits, 3, ["x"])
+    assert f"RuntimeMaxSec={explicit}" in heavy_scope.scope_argv(
+        "u.scope", limits, 3, ["x"], systemd_version=252
+    )
 
 
 def _main_exit(monkeypatch: pytest.MonkeyPatch, *args: str) -> tuple[int, list[list[str]]]:
@@ -1491,12 +1596,12 @@ def test_a_scope_that_fails_to_start_degrades_and_runs_the_payload_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # systemd-run exiting 1 before the trampoline ran: the payload never ran.
-    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a: ["sh", "-c", "exit 1"])
+    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a, **k: ["sh", "-c", "exit 1"])
     marker = tmp_path / "ran"
     outcome, _, err = _run(
         ["sh", "-c", f"echo x >> {marker}"],
         slot=0,
-        scope_probe=heavy_scope.Probe(True),
+        scope_probe=_FAKE_AVAILABLE,
         limits=_limits(),
     )
     assert outcome.returncode == 0
@@ -1508,10 +1613,10 @@ def test_a_scope_that_fails_to_start_degrades_and_runs_the_payload_once(
 def test_a_scope_that_fails_to_start_under_require_refuses_without_running(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a: ["sh", "-c", "exit 1"])
+    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a, **k: ["sh", "-c", "exit 1"])
     marker = tmp_path / "ran"
     outcome, _, err = _run(
-        ["touch", str(marker)], scope_probe=heavy_scope.Probe(True), limits=_limits(), require=True
+        ["touch", str(marker)], scope_probe=_FAKE_AVAILABLE, limits=_limits(), require=True
     )
     assert outcome.returncode == heavy_scope.EXIT_NO_SCOPE and not outcome.ran
     assert not marker.exists()
@@ -1745,6 +1850,36 @@ def test_real_scope_happy_path_records_its_evidence(env: dict[str, str]) -> None
     _assert_peak_evidence(row, nulls_dropped=True)
     assert "uncontained" not in err
     assert _slot_free()
+
+
+@needs_scope
+def test_real_scope_the_payload_argv_reaches_its_shell_literally(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    """Gate 48581746478: systemd-run >= 254 rewrote ``$$`` to ``$`` in a scope's argv.
+
+    ``LOP_SENTINEL_X`` is set only in the payload's environment (never in the
+    user manager's), and its value itself holds ``$$``: the payload's shell
+    expands ``"$LOP_SENTINEL_X"`` once and prints the value verbatim, while a
+    systemd-side expansion would leave field 1 as ``$`` and let the shell
+    expand the ``$$`` inside field 2 into a pid. Either change fails here.
+    """
+    out = tmp_path / "f"
+    sentinel = "sentinel-$$-x"
+    proc = _lop(
+        {**env, "LOP_SENTINEL_X": sentinel},
+        "--",
+        "sh",
+        "-c",
+        f'printf "%s|%s\\n" "$$" "$LOP_SENTINEL_X" > {out}',
+    )
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    assert _events("release")[-1]["contained"] == "scope"
+    pid, value = out.read_text().rstrip("\n").split("|")
+    assert pid.isdigit(), out.read_text()
+    assert value == sentinel, out.read_text()
+    assert "uncontained" not in err
 
 
 @needs_scope
@@ -2030,7 +2165,9 @@ def test_a_signal_during_a_failed_scope_start_never_spawns_the_payload(
     # F2a (injected start failure): SIGTERM lands while systemd-run starts and
     # the scope never starts. It used to fall back and run the cancelled
     # payload uncontained.
-    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a: ["sh", "-c", "sleep 0.2; exit 1"])
+    monkeypatch.setattr(
+        heavy_scope, "scope_argv", lambda *a, **k: ["sh", "-c", "sleep 0.2; exit 1"]
+    )
     marker = tmp_path / "ran"
     received: list[int] = []
     outcome, _, err = _run(
@@ -2038,7 +2175,7 @@ def test_a_signal_during_a_failed_scope_start_never_spawns_the_payload(
         slot=0,
         received=received,
         on_spawn=lambda proc: received.append(signal.SIGTERM),
-        scope_probe=heavy_scope.Probe(True),
+        scope_probe=_FAKE_AVAILABLE,
         limits=_limits(),
     )
     assert outcome.returncode == 128 + signal.SIGTERM and not outcome.ran
@@ -2089,9 +2226,11 @@ def test_real_scope_a_failed_start_leaves_no_failed_unit_loaded(
     units: list[str] = []
     real_argv = heavy_scope.scope_argv
 
-    def oom_before_report(unit: str, limits: heavy_scope.Limits, fd: int, argv: Any) -> list[str]:
+    def oom_before_report(
+        unit: str, limits: heavy_scope.Limits, fd: int, argv: Any, **kw: Any
+    ) -> list[str]:
         units.append(unit)
-        full = real_argv(unit, limits, fd, argv)
+        full = real_argv(unit, limits, fd, argv, **kw)
         return full[: full.index("--") + 1] + [
             "python3",
             "-c",
@@ -2101,7 +2240,7 @@ def test_real_scope_a_failed_start_leaves_no_failed_unit_loaded(
     monkeypatch.setattr(heavy_scope, "scope_argv", oom_before_report)
     outcome, _, err = _run(
         ["true"],
-        scope_probe=heavy_scope.Probe(True),
+        scope_probe=_SCOPE,
         limits=_limits(memory_mb=8),
         require=True,
     )
@@ -2604,6 +2743,7 @@ def test_a_scope_that_started_where_asked_never_arms_its_group(env: dict[str, st
         on_spawn=lambda proc: None,
         out=io.StringIO(),
         limits=_limits(),
+        systemd_version=_SCOPE.systemd_version,
         clock=time.monotonic,
         sleep=time.sleep,
         guardian=guardian,  # type: ignore[arg-type]

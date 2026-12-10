@@ -5904,9 +5904,22 @@ async def execute_bash(
             # Removed between the plan and now: still never fall back to PATH.
             missing = "systemd-run" if launcher is None else "env"
             return None, plan.fell_back(f"{missing}-not-in-system-dirs"), None
+        # The plan's probe answer (cached: no subprocess here) decides whether
+        # this systemd-run needs --expand-environment=no to keep argv literal.
+        # No version (only if the cache was refreshed to a failing probe since
+        # the plan): never guess the flag, take the same fallback as above.
+        found = await asyncio.to_thread(heavy_scope.probe)
+        if found.systemd_version is None:
+            return None, plan.fell_back(heavy_scope.VERSION_UNKNOWN), None
         payload = heavy_scope.restore_env_prefix(env, env_path)
         read_fd, write_fd = os.pipe()
-        argv = heavy_scope.scope_argv(unit, limits, write_fd, [*payload, *shell_argv])
+        argv = heavy_scope.scope_argv(
+            unit,
+            limits,
+            write_fd,
+            [*payload, *shell_argv],
+            systemd_version=found.systemd_version,
+        )
         argv[0] = launcher
         # A fixed description: systemd-run's default is the full command line,
         # which a failed unit would keep in `systemctl --user status` (and a
