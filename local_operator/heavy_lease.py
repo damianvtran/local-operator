@@ -1587,16 +1587,71 @@ def _fd_holds_lock(pid: int, fd_name: str) -> bool:
         return True
 
 
-def lock_sharers(fd: int, path: Path, exclude: Iterable[int] = ()) -> set[int] | None:
+def _boot_seconds() -> float | None:
+    """Seconds since boot on ``CLOCK_BOOTTIME`` (the clock ``/proc/<pid>/stat``
+    start times count on); None where there is no such clock (macOS)."""
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock is None:
+        return None
+    try:
+        return time.clock_gettime(clock)
+    except OSError:
+        return None
+
+
+def _unseen_may_hold(pid: int, euid: int, since_boot: float | None) -> bool:
+    """Whether an fd-unreadable ``pid`` must be assumed to hold the lock.
+
+    Only this user's processes (another user's cannot have been passed this
+    user's descriptor), never a zombie (it closed every fd as it exited, and
+    its fd dir reads EACCES too: 282 of them on one host), and, given
+    ``since_boot`` (when the lock was taken, on :func:`_boot_seconds`), never a
+    process started before then: a passed-down descriptor reaches only
+    processes forked after the take, and without this filter a long-lived
+    non-dumpable process of the user's own (systemd's ``(sd-pam)``) would read
+    as a sharer on every release. Unreadable facts answer True (fail closed).
+    """
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != euid:
+            return False
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            fields = fh.read().rsplit(b")", 1)[1].split()
+    except FileNotFoundError:
+        return False  # gone: holds nothing
+    except (OSError, IndexError):
+        return True
+    if fields[:1] in ([b"Z"], [b"X"]):
+        return False
+    if since_boot is None:
+        return True
+    try:
+        started = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    except (IndexError, ValueError, OSError):
+        return True
+    # A second of slack, on the side of counting it: tick rounding, and the
+    # Lease is built just after the flock it records.
+    return started >= since_boot - 1.0
+
+
+def lock_sharers(
+    fd: int, path: Path, exclude: Iterable[int] = (), since_boot: float | None = None
+) -> set[int] | None:
     """Pids OTHER than ``exclude`` holding the lock ``fd`` holds on ``path``; None if unknowable.
 
     Linux: every ``/proc/<pid>/fd`` entry on the same (device, inode) whose
     fdinfo shows the lock (:func:`_fd_holds_lock`); a name filter on the link
     target first, so the scan stats only candidate entries, not every fd on
-    the host. Processes this user cannot inspect are skipped (they cannot hold
-    a descriptor this user's lease passed down). macOS: ``lsof -t <path>``,
-    which lists any opener (a waiter's brief probe included), so the answer
-    there can only over-count. None when neither is available.
+    the host. Another user's processes are skipped: a descriptor this user's
+    lease passed down stays with this user's processes (a setuid exec is the
+    exception, and is not a heavy payload). A live process of THIS user whose
+    fd directory cannot be read (non-dumpable: ``prctl(PR_SET_DUMPABLE, 0)``
+    or a setgid exec makes it root-owned), started at or after ``since_boot``
+    (the take, see :func:`_unseen_may_hold`), counts as a sharer, unseen: it
+    may hold the lock, so the answer fails closed and a release waits out its
+    bound rather than free the slot under it (PR #5071 S2-2). macOS:
+    ``lsof -t <path>``, which lists any opener (a waiter's brief probe
+    included), so the answer there can only over-count. None when neither is
+    available.
     """
     skip = set(exclude)
     try:
@@ -1607,6 +1662,7 @@ def lock_sharers(fd: int, path: Path, exclude: Iterable[int] = ()) -> set[int] |
     proc = Path("/proc")
     if (proc / "self" / "fd").is_dir():
         found: set[int] = set()
+        euid = os.geteuid()
         try:
             entries = list(os.scandir(proc))
         except OSError:
@@ -1618,6 +1674,11 @@ def lock_sharers(fd: int, path: Path, exclude: Iterable[int] = ()) -> set[int] |
             base = f"/proc/{pid}/fd"
             try:
                 names = os.listdir(base)
+            except PermissionError:
+                # Unreadable: ours, alive and new enough means assume it holds.
+                if _unseen_may_hold(pid, euid, since_boot):
+                    found.add(pid)
+                continue
             except OSError:
                 continue
             for name in names:
@@ -1634,7 +1695,12 @@ def lock_sharers(fd: int, path: Path, exclude: Iterable[int] = ()) -> set[int] |
     import shutil
     import subprocess
 
-    lsof = shutil.which("lsof")
+    # /usr/sbin is often off a launchd/agent PATH; the guardian looks there
+    # too. Without lsof the answer is None, which holds the slot to the
+    # bound (fail closed, but every stop then waits it out: PR #5071 S2-5).
+    lsof = shutil.which("lsof") or (
+        "/usr/sbin/lsof" if os.access("/usr/sbin/lsof", os.X_OK) else None
+    )
     if lsof is None:
         return None
     try:
@@ -1675,6 +1741,10 @@ class Lease:
         # ``held_s``. None for a Lease built without auditing (tests).
         self._audit = audit
         self._taken = time.monotonic()
+        #: The take on the clock process start times use: only a process
+        #: started after it can hold a descriptor this lease passed down
+        #: (:func:`lock_sharers`' ``since_boot``).
+        self.taken_boot = _boot_seconds()
 
     @property
     def held(self) -> bool:
@@ -1721,7 +1791,7 @@ class Lease:
         path = self._record_path.with_name(f"slot-{self.slot}.lock")
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
-            sharers = lock_sharers(fd, path, exclude=(os.getpid(),))
+            sharers = lock_sharers(fd, path, exclude=(os.getpid(),), since_boot=self.taken_boot)
             if sharers is not None and not sharers:
                 return True
             if time.monotonic() >= deadline:

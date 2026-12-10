@@ -290,6 +290,39 @@ _TRAMPOLINE = (
     "    os._exit(127 if isinstance(e,FileNotFoundError) else 126)\n"
 )
 
+#: How long the guardian sleeps between checks: while it waits on the pipe
+#: (each armed group's ``killpg(g, 0)``, see :data:`_GUARDIAN`) and while it
+#: waits out the grace. A reused group id is only possible after a gap of this
+#: length in which the run's group was entirely gone.
+_GUARDIAN_POLL_S = 0.2
+
+#: A process's start time, as SOURCE: ``heavy run`` execs it to arm the
+#: guardian (:meth:`_Guardian.arm_group`) and the guardian embeds the same
+#: bytes to compare, so both readings come from one reader and only ever
+#: compare like with like. Linux: ``/proc/<pid>/stat`` field 22 (clock ticks
+#: since boot, never repeated for a pid within one boot). Elsewhere (macOS):
+#: ``ps -o lstart=``, one-second resolution, which is enough here: it only
+#: backs up the continuity check. ``''`` means unknown or gone, which never
+#: matches.
+_START_TIME = (
+    "def start_time(pid):\n"
+    "    try:\n"
+    "        with open('/proc/%d/stat'%pid,'rb') as f:\n"
+    "            return f.read().rsplit(b')',1)[1].split()[19].decode()\n"
+    "    except (OSError,IndexError):\n"
+    "        if os.path.isdir('/proc/self'):\n"
+    "            return ''\n"
+    "    try:\n"
+    "        out=subprocess.run(['/bin/ps','-o','lstart=','-p',str(pid)],"
+    "stdin=subprocess.DEVNULL,capture_output=True,timeout=5).stdout\n"
+    "    except Exception:\n"
+    "        return ''\n"
+    "    return ' '.join(out.decode(errors='replace').split())\n"
+)
+_start_time_ns: dict[str, Any] = {"os": os, "subprocess": subprocess}
+exec(_START_TIME, _start_time_ns)  # fixed source above; see _START_TIME
+_start_time: Callable[[int], str] = _start_time_ns["start_time"]
+
 #: The guardian: a tiny process OUTSIDE the run (its own session, not in the
 #: scope, no lock descriptor) that stops the run if ``heavy run`` dies without
 #: saying it is done.
@@ -303,96 +336,90 @@ _TRAMPOLINE = (
 #: ran its whole 38 s on after ``heavy run`` was SIGKILLed).
 #:
 #: PROTOCOL on the pipe from ``heavy run`` (whose write end only ``heavy run``
-#: holds, close-on-exec): ``u<unit>`` / ``g<pgid>`` name what to stop,
-#: ``d<pgid>`` disarms a group again (``_hold`` saw it empty: the number may
-#: now be reused by an unrelated process group), ``l<dev>:<ino>:<path>`` names
-#: the slot's lock file, and ``x`` stands the guardian down (the run is over).
-#: EOF without ``x`` means the holder died: SIGTERM the run (``systemctl
-#: --user kill`` for a scope, so setsid'd children are reached; ``killpg`` for
-#: a group), wait up to the grace for it to go, then SIGKILL. It never touches
-#: the lease: the payload's own lock descriptor frees the slot when its last
-#: holder exits, so the slot is released only once the run is gone. Fixed
-#: code, argv-only input.
+#: holds, close-on-exec): ``u<unit>`` / ``g<pgid>:<leader start time>`` name
+#: what to stop, ``d<pgid>`` disarms a group again (``_hold`` saw it empty),
+#: and ``x`` stands the guardian down (the run is over). EOF without ``x``
+#: means the holder died: SIGTERM the run (``systemctl --user kill`` for a
+#: scope, so setsid'd children are reached; ``killpg`` for a group), wait up
+#: to the grace for it to go, then SIGKILL. It never touches the lease: the
+#: payload's own lock descriptor frees the slot when its last holder exits, so
+#: the slot is released only once the run is gone. Fixed code, argv-only input.
 #:
-#: A GROUP is signalled only while the guardian can confirm it is still the
-#: run's (PR #5071 S-2): some member must hold a descriptor on the slot's lock
-#: inode (a ``/proc/<pid>/fd`` scan; ``lsof -t <path>`` where there is no
-#: /proc). A bare ``killpg`` on a number the guardian was told long ago could
-#: hit whoever was later given that pgid; with no lock named, or nothing
-#: confirmed, the group is left alone. A unit name is unique per run, so a
+#: A GROUP is the run's by CONTINUITY (PR #5071 S-2, W2-1/S2-1). A process
+#: group's id is never handed out again while any member of it lives (the
+#: kernel keeps the number in use), so a group the guardian has seen alive
+#: without a break since ``heavy run`` armed it is still the run's. The
+#: guardian polls ``killpg(g, 0)`` every :data:`_GUARDIAN_POLL_S` while it
+#: waits on the pipe and drops a group for good on its first ESRCH: once gone,
+#: the number may go to anyone. At EOF a group is confirmed if it is still
+#: alive AND its leader is either gone (a live group with a dead leader still
+#: holds the number) or the same process (its start time matches the one
+#: armed); a group confirmed for the SIGTERM stays confirmed for the SIGKILL,
+#: still dropped on ESRCH. The residual: the run's group vanishes, its number
+#: is reused as a new group's id, and that group's leader dies, all inside one
+#: poll interval. An earlier check (a member must hold the slot's lock fd)
+#: spared the run's own members that do not visibly hold it (``close_fds``
+#: children, non-dumpable processes, the queue off) without limit, so lock
+#: possession is not the run's identity. A unit name is unique per run, so a
 #: scope needs no such check.
 _GUARDIAN = (
-    "import os,signal,subprocess,sys,time\n"
+    "import os,select,signal,subprocess,sys,time\n"
     "for s in (signal.SIGINT,signal.SIGHUP):\n"
     "    signal.signal(s,signal.SIG_IGN)\n"
-    "fd,grace,ctl=int(sys.argv[1]),float(sys.argv[2]),sys.argv[3]\n"
-    "data=b''\n"
+    "fd,grace,ctl,poll=int(sys.argv[1]),float(sys.argv[2]),sys.argv[3],float(sys.argv[4])\n"
+    + _START_TIME
+    + "units=[]\n"
+    "armed={}\n"
+    "def gone(g):\n"
+    "    try:\n"
+    "        os.killpg(g,0)\n"
+    "    except ProcessLookupError:\n"
+    "        return True\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    return False\n"
+    "def take(l):\n"
+    "    if l=='x':\n"
+    "        sys.exit(0)\n"
+    "    k,v=l[:1],l[1:]\n"
+    "    if k=='u' and v:\n"
+    "        units.append(v)\n"
+    "    elif k in ('g','d'):\n"
+    "        p=v.split(':',1)\n"
+    "        if p[0].isdigit():\n"
+    "            g=int(p[0])\n"
+    "            armed.pop(g,None)\n"
+    "            if k=='g' and g>1 and not gone(g):\n"
+    "                armed[g]=p[1] if len(p)>1 else ''\n"
+    "buf=b''\n"
     "while True:\n"
     "    try:\n"
-    "        c=os.read(fd,4096)\n"
+    "        ready=select.select([fd],[],[],poll)[0]\n"
+    "        c=os.read(fd,4096) if ready else None\n"
     "    except InterruptedError:\n"
     "        continue\n"
-    "    if not c:\n"
+    "    if c==b'':\n"
     "        break\n"
-    "    data+=c\n"
-    "lines=data.decode(errors='replace').split('\\n')\n"
-    "if 'x' in lines:\n"
-    "    sys.exit(0)\n"
-    "units=[l[1:] for l in lines if l.startswith('u') and l[1:]]\n"
-    "armed=[]\n"
-    "lock=None\n"
-    "for l in lines:\n"
-    "    if l[:1] in ('g','d') and l[1:].isdigit():\n"
-    "        g=int(l[1:])\n"
-    "        if g in armed:\n"
-    "            armed.remove(g)\n"
-    "        if l[0]=='g' and g>1:\n"
-    "            armed.append(g)\n"
-    "    elif l.startswith('l'):\n"
-    "        p=l[1:].split(':',2)\n"
-    "        if len(p)==3 and p[0].isdigit() and p[1].isdigit():\n"
-    "            lock=(int(p[0]),int(p[1]),p[2])\n"
-    "def owns(g):\n"
-    "    if lock is None:\n"
+    "    if c:\n"
+    "        buf+=c\n"
+    "        *done,buf=buf.split(b'\\n')\n"
+    "        for l in done:\n"
+    "            take(l.decode(errors='replace'))\n"
+    "    for g in [g for g in armed if gone(g)]:\n"
+    "        del armed[g]\n"
+    "if buf:\n"
+    "    take(buf.decode(errors='replace'))\n"
+    "def ours(g,s):\n"
+    "    if gone(g):\n"
     "        return False\n"
-    "    dev,ino,path=lock\n"
-    "    if os.path.isdir('/proc/self/fd'):\n"
-    "        try:\n"
-    "            pids=[p for p in os.listdir('/proc') if p.isdigit()]\n"
-    "        except OSError:\n"
-    "            return False\n"
-    "        for p in pids:\n"
-    "            try:\n"
-    "                with open('/proc/%s/stat'%p) as f:\n"
-    "                    st=f.read().rsplit(')',1)[1].split()\n"
-    "                if len(st)<3 or st[2]!=str(g):\n"
-    "                    continue\n"
-    "                fds=os.listdir('/proc/%s/fd'%p)\n"
-    "            except (OSError,IndexError):\n"
-    "                continue\n"
-    "            for d in fds:\n"
-    "                try:\n"
-    "                    s=os.stat('/proc/%s/fd/%s'%(p,d))\n"
-    "                except OSError:\n"
-    "                    continue\n"
-    "                if s.st_dev==dev and s.st_ino==ino:\n"
-    "                    return True\n"
+    "    try:\n"
+    "        os.kill(g,0)\n"
+    "    except ProcessLookupError:\n"
+    "        return True\n"
+    "    except OSError:\n"
     "        return False\n"
-    "    for exe in ('lsof','/usr/sbin/lsof'):\n"
-    "        try:\n"
-    "            out=subprocess.run([exe,'-t',path],stdin=subprocess.DEVNULL,"
-    "capture_output=True,timeout=5).stdout.split()\n"
-    "        except Exception:\n"
-    "            continue\n"
-    "        for w in out:\n"
-    "            try:\n"
-    "                if os.getpgid(int(w))==g:\n"
-    "                    return True\n"
-    "            except (OSError,ValueError):\n"
-    "                pass\n"
-    "        return False\n"
-    "    return False\n"
-    "groups=[]\n"
+    "    return bool(s) and start_time(g)==s\n"
+    "groups=[g for g,s in armed.items() if ours(g,s)]\n"
     "def q(*a):\n"
     "    try:\n"
     "        return subprocess.run([ctl,'--user',*a],stdin=subprocess.DEVNULL,"
@@ -402,10 +429,7 @@ _GUARDIAN = (
     "def hit(sig):\n"
     "    for u in units:\n"
     "        q('kill','--signal=%d'%sig,u)\n"
-    "    for g in list(groups):\n"
-    "        if not owns(g):\n"
-    "            groups.remove(g)\n"
-    "            continue\n"
+    "    for g in groups:\n"
     "        try:\n"
     "            os.killpg(g,sig)\n"
     "        except OSError:\n"
@@ -414,20 +438,20 @@ _GUARDIAN = (
     "    for u in units:\n"
     "        if ctl and q('is-active','--quiet',u)==0:\n"
     "            return True\n"
-    "    for g in groups:\n"
+    "    for g in list(groups):\n"
     "        try:\n"
     "            os.killpg(g,0)\n"
-    "            return True\n"
     "        except ProcessLookupError:\n"
-    "            pass\n"
+    "            groups.remove(g)\n"
+    "            continue\n"
     "        except OSError:\n"
-    "            return True\n"
+    "            pass\n"
+    "        return True\n"
     "    return False\n"
-    "groups.extend(armed)\n"
     "hit(signal.SIGTERM)\n"
     "end=time.monotonic()+grace\n"
     "while alive() and time.monotonic()<end:\n"
-    "    time.sleep(0.2)\n"
+    "    time.sleep(poll)\n"
     "if alive():\n"
     "    hit(signal.SIGKILL)\n"
     "for u in units:\n"
@@ -463,6 +487,7 @@ class _Guardian:
                     str(read_fd),
                     f"{SIGNAL_GRACE_S:g}",
                     system_binary("systemctl") or "",
+                    f"{_GUARDIAN_POLL_S:g}",
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -489,26 +514,25 @@ class _Guardian:
     def arm_unit(self, unit: str) -> None:
         self._say("u" + unit)
 
-    def arm_group(self, pgid: int) -> None:
-        self._say(f"g{int(pgid)}")
+    def arm_group(self, pgid: int, start: str | None = None) -> None:
+        """Name the run's process group, with its leader's start time.
+
+        Called right after the spawn, while the leader is still this
+        process's unreaped child (so its pid, and the group's, cannot have
+        been reused yet). ``start`` overrides the reading, for tests.
+        """
+        if self._fd is None:
+            return  # no guardian: skip the start-time read (a ps call on macOS)
+        pgid = int(pgid)
+        self._say(f"g{pgid}:{_start_time(pgid) if start is None else start}")
 
     def disarm_group(self, pgid: int) -> None:
-        """The group is empty: its number may be reused, so never signal it now."""
-        self._say(f"d{int(pgid)}")
+        """The group is empty: its number may be reused, so never signal it now.
 
-    def arm_lock(self, fd: int, path: str | os.PathLike[str]) -> None:
-        """Name the slot's lock (``fd`` open on ``path``).
-
-        The guardian then signals a group only while a member holds that lock.
+        The guardian also notices on its own (its poll sees ESRCH); this says
+        so at once, without waiting for the next poll.
         """
-        text = os.fspath(path)
-        if "\n" in text:
-            return  # cannot travel on the line protocol; groups stay unconfirmed
-        try:
-            info = os.fstat(fd)
-        except OSError:
-            return
-        self._say(f"l{info.st_dev}:{info.st_ino}:{text}")
+        self._say(f"d{int(pgid)}")
 
     def stand_down(self) -> None:
         """The run is over: tell the guardian so, close the pipe and reap it."""
@@ -2184,7 +2208,6 @@ def run(
     require: bool = False,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
-    lock: tuple[int, str | os.PathLike[str]] | None = None,
 ) -> Outcome:
     """Run ``argv`` contained when possible; return once the run is provably over.
 
@@ -2200,10 +2223,6 @@ def run(
     The caller is expected to have refused ``require`` already (before taking
     a slot); here ``require`` only covers a scope that passed the probe but
     then failed to start, which returns :data:`EXIT_NO_SCOPE` without running.
-    ``lock`` is the slot's lock descriptor and its path (the one passed down
-    in ``pass_fds``), named to the guardian so it only ever signals a process
-    group that still holds it (see :data:`_GUARDIAN`); without it the guardian
-    can stop a scope but never a bare group.
     """
     limits = limits if limits is not None else resolve_limits(argv, env)
     found = scope_probe if scope_probe is not None else probe()
@@ -2219,8 +2238,6 @@ def run(
     # provably over (see _GUARDIAN): a SIGKILL to this process anywhere in
     # between leaves the guardian to stop the payload, never an orphan.
     guardian = _Guardian()
-    if lock is not None:
-        guardian.arm_lock(*lock)
     try:
         return _run_guarded(
             argv,

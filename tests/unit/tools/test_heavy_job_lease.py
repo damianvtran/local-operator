@@ -1607,7 +1607,10 @@ def test_wait_unshared_counts_only_processes_holding_the_lock(tmp_path: Path) ->
     try:
         time.sleep(0.3)
         lock = directory / "slot-0.lock"
-        assert heavy_lease.lock_sharers(fd, lock, exclude=(os.getpid(),)) == {sharer.pid}
+        found = heavy_lease.lock_sharers(
+            fd, lock, exclude=(os.getpid(),), since_boot=lease.taken_boot
+        )
+        assert found == {sharer.pid}
         assert lease.wait_unshared(0.3) is False
         _reap(sharer)
         assert lease.wait_unshared(2.0) is True
@@ -1615,6 +1618,129 @@ def test_wait_unshared_counts_only_processes_holding_the_lock(tmp_path: Path) ->
         _reap(sharer)
         _reap(waiter)
         lease.release()
+
+
+#: A payload that makes itself non-dumpable (``prctl(PR_SET_DUMPABLE, 0)``):
+#: its ``/proc/<pid>/fd`` turns root-owned, so this user can no longer list it.
+_NON_DUMPABLE = (
+    "import ctypes,signal,sys,time\n"
+    "assert ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) == 0\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "open(sys.argv[1], 'w').close()\n"
+    "time.sleep(60)\n"
+)
+
+
+@pytest.mark.skipif(
+    not Path("/proc/self/fd").is_dir() or os.geteuid() == 0,
+    reason="the sharer scan reads /proc; root can read any fd dir",
+)
+def test_a_non_dumpable_holder_is_a_sharer_not_invisible(tmp_path: Path) -> None:
+    """PR #5071 S2-2: ``listdir`` on its fd dir raised EACCES and the scan
+    skipped it, so ``wait_unshared`` said "nobody" in 5 ms while the holder
+    lived and the release freed the slot under it. Ours and unreadable now
+    counts as holding: the release waits (fails closed)."""
+    directory = tmp_path / "heavy-jobs"
+    lease = heavy_lease.try_acquire(directory, 1, command="pnpm build")
+    assert lease is not None
+    fd = lease.fileno()
+    assert fd is not None
+    ready = tmp_path / "ready"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _NON_DUMPABLE, str(ready)], pass_fds=(fd,), start_new_session=True
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            assert time.monotonic() < deadline and holder.poll() is None
+            time.sleep(0.02)
+        with pytest.raises(PermissionError):
+            os.listdir(f"/proc/{holder.pid}/fd")  # the shape under test
+        lock = directory / "slot-0.lock"
+        found = heavy_lease.lock_sharers(
+            fd, lock, exclude=(os.getpid(),), since_boot=lease.taken_boot
+        )
+        assert found == {holder.pid}
+        assert lease.wait_unshared(0.3) is False
+        _reap(holder)
+        assert lease.wait_unshared(2.0) is True
+    finally:
+        _reap(holder)
+        lease.release()
+
+
+@pytest.mark.skipif(
+    not Path("/proc/self/fd").is_dir() or os.geteuid() == 0,
+    reason="the sharer scan reads /proc; root can read any fd dir",
+)
+def test_unreadable_processes_that_cannot_hold_the_lock_are_not_sharers(tmp_path: Path) -> None:
+    """S2-2's bound: counting every unreadable process of this user made every
+    release wait its full bound on a systemd host, where ``(sd-pam)`` is a
+    permanent non-dumpable process and zombies read EACCES too. One started
+    before the take, or a zombie, cannot hold a descriptor this lease passed."""
+    ready = tmp_path / "ready"
+    older = subprocess.Popen(
+        [sys.executable, "-c", _NON_DUMPABLE, str(ready)], start_new_session=True
+    )
+    zombie: subprocess.Popen[bytes] | None = None
+    lease = None
+    try:
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            assert time.monotonic() < deadline and older.poll() is None
+            time.sleep(0.02)
+        time.sleep(1.3)  # past lock_sharers' one-second slack
+        directory = tmp_path / "heavy-jobs"
+        lease = heavy_lease.try_acquire(directory, 1, command="pnpm build")
+        assert lease is not None and lease.taken_boot is not None
+        fd = lease.fileno()
+        assert fd is not None
+        zombie = subprocess.Popen(["true"], start_new_session=True)
+        deadline = time.monotonic() + 15
+        while Path(f"/proc/{zombie.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z":
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        lock = directory / "slot-0.lock"
+        found = heavy_lease.lock_sharers(
+            fd, lock, exclude=(os.getpid(),), since_boot=lease.taken_boot
+        )
+        assert found is not None and older.pid not in found and zombie.pid not in found
+        assert lease.wait_unshared(2.0) is True
+    finally:
+        _reap(older)
+        if zombie is not None:
+            zombie.wait()
+        if lease is not None:
+            lease.release()
+
+
+def test_lock_sharers_finds_lsof_in_usr_sbin_off_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """PR #5071 S2-5: macOS took ``which lsof`` only; with /usr/sbin off PATH
+    the answer was None and every stopped call held the slot to its bound."""
+    import shutil
+
+    real_isdir = Path.is_dir
+    monkeypatch.setattr(
+        Path, "is_dir", lambda self: False if str(self) == "/proc/self/fd" else real_isdir(self)
+    )
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
+    monkeypatch.setattr(
+        os, "access", lambda path, mode: path == "/usr/sbin/lsof" or os.path.exists(path)
+    )
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="4242\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    lock = tmp_path / "slot-0.lock"
+    lock.write_text("")
+    with open(lock) as fh:
+        assert heavy_lease.lock_sharers(fh.fileno(), lock) == {4242}
+    assert seen == [["/usr/sbin/lsof", "-t", str(lock)]]
 
 
 def test_a_stopped_unscoped_call_keeps_the_slot_while_a_nested_payload_lives(

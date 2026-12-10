@@ -2631,19 +2631,38 @@ def held_lock(tmp_path: Path):  # type: ignore[no-untyped-def]
     lease.release()
 
 
-@pytest.mark.parametrize("name_the_lock", [True, False])
-def test_the_guardian_never_signals_a_group_that_does_not_hold_the_slot(
-    monkeypatch: pytest.MonkeyPatch, held_lock: tuple[int, Path], name_the_lock: bool
-) -> None:
-    """S-2: a bare ``killpg`` with no identity check. An unrelated ``setsid
-    sleep`` given the armed pgid must survive the guardian."""
+def _gone(pid: int) -> bool:
+    """Exited (or a zombie): portable, unlike :func:`_dead`'s /proc read."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return _dead(pid) if Path("/proc/self").is_dir() else False
+
+
+def _pid_from(path: Path) -> int:
+    _wait_for(lambda: path.exists() and path.read_text().strip() != "")
+    return int(path.read_text())
+
+
+def _kill_quietly(*pids: int) -> None:
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_the_guardian_never_signals_a_stranger_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S-2: a bare ``killpg`` on a number armed long ago could hit whoever got
+    that pgid later. A live group whose leader is not the process armed (its
+    start time differs) is a stranger, and survives the guardian."""
     monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.5)
     stranger = subprocess.Popen(["sleep", "60"], start_new_session=True)
     try:
+        assert heavy_scope._start_time(stranger.pid) not in ("", "1")
         guardian = heavy_scope._Guardian()
-        if name_the_lock:
-            guardian.arm_lock(*held_lock)
-        guardian.arm_group(stranger.pid)
+        guardian.arm_group(stranger.pid, start="1")
         _orphan(guardian)
         time.sleep(0.2)
         assert stranger.poll() is None, "the guardian killed an unrelated process group"
@@ -2651,21 +2670,21 @@ def test_the_guardian_never_signals_a_group_that_does_not_hold_the_slot(
         _reap(stranger)
 
 
-def test_the_guardian_stops_a_group_that_holds_the_slot_unless_disarmed(
-    monkeypatch: pytest.MonkeyPatch, held_lock: tuple[int, Path]
+def test_the_guardian_stops_its_group_with_no_lock_unless_disarmed(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """W2-1 (c): with the queue off no lock is passed down, and 8c0a84950's
+    lock veto left a plain ``sleep 60`` running after ``heavy run`` died. The
+    group is the run's by continuity, lock or not; ``d<pgid>`` still spares."""
     monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.5)
-    fd, path = held_lock
-    payload = subprocess.Popen(["sleep", "60"], pass_fds=(fd,), start_new_session=True)
-    spared = subprocess.Popen(["sleep", "60"], pass_fds=(fd,), start_new_session=True)
+    payload = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    spared = subprocess.Popen(["sleep", "60"], start_new_session=True)
     try:
         guardian = heavy_scope._Guardian()
-        guardian.arm_lock(fd, path)
         guardian.arm_group(payload.pid)
         _orphan(guardian)
         payload.wait(timeout=10)
         disarmed = heavy_scope._Guardian()
-        disarmed.arm_lock(fd, path)
         disarmed.arm_group(spared.pid)
         disarmed.disarm_group(spared.pid)
         _orphan(disarmed)
@@ -2674,6 +2693,164 @@ def test_the_guardian_stops_a_group_that_holds_the_slot_unless_disarmed(
     finally:
         _reap(payload)
         _reap(spared)
+
+
+#: A group leader that dies on SIGTERM, with a ``subprocess`` child (default
+#: ``close_fds``: no lock descriptor) that ignores it.
+_TERM_IGNORING_CHILD = (
+    "import subprocess,sys,time\n"
+    "child = ('import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+    "         'open(%r, \"w\").write(str(os.getpid())); time.sleep(60)' % sys.argv[1])\n"
+    "subprocess.Popen([sys.executable, '-c', child])\n"
+    "time.sleep(60)\n"
+)
+
+
+def test_the_guardian_kills_a_term_ignoring_child_without_the_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """W2-1 (a) / S2-1: the leader dies on the SIGTERM and its close_fds
+    child, which holds no lock fd, ignores it. 8c0a84950 re-checked lock
+    possession before the SIGKILL, found none, and let the child run on
+    without limit; the group confirmed at SIGTERM stays confirmed."""
+    monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.5)
+    child_file = tmp_path / "child.pid"
+    leader = subprocess.Popen(
+        [sys.executable, "-c", _TERM_IGNORING_CHILD, str(child_file)], start_new_session=True
+    )
+    child = 0
+    try:
+        child = _pid_from(child_file)
+        guardian = heavy_scope._Guardian()
+        guardian.arm_group(leader.pid)
+        _orphan(guardian)
+        _wait_for(lambda: _gone(child), timeout=10)
+        assert leader.wait(timeout=10) == -signal.SIGTERM
+    finally:
+        _reap(leader)
+        _kill_quietly(child)
+
+
+def test_the_guardian_kills_what_a_dead_leader_left_behind(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """W2-1 (b): ``heavy run`` SIGKILLed during the leftovers linger. The
+    leader has exited (and been reaped); an ordinary close_fds child remains.
+    A live group whose leader is gone still holds its number, so it is ours."""
+    monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.5)
+    child_file = tmp_path / "child.pid"
+    script = (
+        "import subprocess,sys\n"
+        "child = 'import os,time; open(%r, \"w\").write(str(os.getpid())); time.sleep(60)'\n"
+        "subprocess.Popen([sys.executable, '-c', child % sys.argv[1]])\n"
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-c", script, str(child_file)], start_new_session=True
+    )
+    child = 0
+    try:
+        child = _pid_from(child_file)
+        guardian = heavy_scope._Guardian()
+        guardian.arm_group(leader.pid)  # armed while the leader lived, as heavy run does
+        assert leader.wait(timeout=10) == 0
+        assert not _gone(child)
+        _orphan(guardian)
+        _wait_for(lambda: _gone(child), timeout=10)
+    finally:
+        _reap(leader)
+        _kill_quietly(child)
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or os.geteuid() == 0,
+    reason="prctl(PR_SET_DUMPABLE) is Linux; root can read any fd dir",
+)
+def test_the_guardian_kills_a_non_dumpable_lock_holder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, held_lock: tuple[int, Path]
+) -> None:
+    """S2-1 (d): the leader holds the slot's lock but is non-dumpable, so its
+    fd dir is unreadable and 8c0a84950's lock check never saw it; it also
+    ignores SIGTERM. It is the run's group: SIGKILLed after the grace."""
+    monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.5)
+    fd, _path = held_lock
+    ready = tmp_path / "ready"
+    script = (
+        "import ctypes,signal,sys,time\n"
+        "assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open(sys.argv[1], 'w').close()\n"
+        "time.sleep(60)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", script, str(ready)], pass_fds=(fd,), start_new_session=True
+    )
+    try:
+        _wait_for(ready.exists)
+        guardian = heavy_scope._Guardian()
+        guardian.arm_group(holder.pid)
+        _orphan(guardian)
+        assert holder.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        _reap(holder)
+
+
+def test_start_time_reads_the_same_process_alike_and_a_dead_one_as_unknown() -> None:
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        first = heavy_scope._start_time(proc.pid)
+        assert first and heavy_scope._start_time(proc.pid) == first
+        assert heavy_scope._start_time(os.getpid()) != first or sys.platform == "darwin"
+    finally:
+        _reap(proc)
+    assert heavy_scope._start_time(proc.pid) == ""
+
+
+@pytest.mark.parametrize("shape", ["queue-off", "leftover-in-linger"])
+def test_a_sigkilled_group_path_heavy_run_stops_payloads_without_the_lock(
+    env: dict[str, str], tmp_path: Path, shape: str
+) -> None:
+    """W2-1 (c) and (b) on the real path, ``heavy run`` with the scope off.
+
+    queue-off: ``bash.heavy_jobs.enabled=false`` passes no lock, and on
+    8c0a84950 a plain ``sleep 60`` outlived the SIGKILLed ``heavy run``.
+    leftover-in-linger: the leader has exited and ``heavy run`` is SIGKILLed
+    while it lingers for a close_fds child, which then ran on unbounded.
+    """
+    env = {**env, heavy_scope.SCOPE_ENV: "off"}
+    pid_file = tmp_path / "payload.pid"
+    if shape == "queue-off":
+        from local_operator import settings_io
+        from local_operator.config import ConfigManager
+        from local_operator.paths import config_dir
+
+        settings_io.write_setting(
+            ConfigManager(config_dir()), settings_io.BY_KEY["bash.heavy_jobs.enabled"], False
+        )
+        payload = ["sh", "-c", f"echo $$ > {pid_file}; exec sleep 60"]
+    else:
+        child = (
+            f"import os,time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+        )
+        payload = [
+            sys.executable,
+            "-c",
+            f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {child!r}])",
+        ]
+    proc = _lop(env, "--", *payload)
+    target = 0
+    try:
+        target = _pid_from(pid_file)
+        if shape == "leftover-in-linger":
+            time.sleep(0.5)  # the leader has exited; heavy run is lingering
+        os.kill(proc.pid, signal.SIGKILL)  # the lop process only, not its payload
+        proc.wait(timeout=10)
+        _wait_for(lambda: _gone(target), timeout=5)
+    finally:
+        _reap(proc)
+        _kill_quietly(target)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 @pytest.mark.parametrize(
