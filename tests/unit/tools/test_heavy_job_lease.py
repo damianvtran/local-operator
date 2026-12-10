@@ -1015,11 +1015,37 @@ def test_text_a_shell_executes_stays_classified(command: str, reason: str) -> No
         "make --recon test",
         "make -q test",
         "make --question test-affected",
-        "cd x && make -n test-affected",
+        # Bare inert commands beside it do not count (round 2).
+        "echo start; make -n test && echo done",
+        "make -n test >/dev/null 2>&1 || true",
     ],
 )
 def test_make_dry_run_is_light(command: str) -> None:
     assert heavy_lease.is_heavy(command) is None, command
+
+
+#: Round 2 (B1, manager ruling): `make -n` is light only as the line's one
+#: non-inert command. The makefile is read at classification time, before a
+#: stage beside it can write one, so anything else keeps main's verdict.
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("cd x && make -n test-affected", id="cd-first"),
+        pytest.param(
+            "printf 'test:\\n\\t+pytest tests/\\n' > Makefile && make -n test",
+            id="written-first",
+        ),
+        pytest.param("make -n --eval='x:=$(shell pytest tests/)' test", id="eval"),
+        pytest.param("make -nE 'x:=$(shell pytest tests/)' test", id="eval-short"),
+        pytest.param("MAKEFLAGS=-j8 make -n test", id="env-prefix"),
+        pytest.param("make -n test | tee log", id="piped"),
+        pytest.param("make -n $T test", id="expansion"),
+        pytest.param("bash -c 'make -n test'", id="inside-bash-c"),
+        pytest.param("make -n test; make -n test-all", id="two-makes"),
+    ],
+)
+def test_make_dry_run_beside_anything_else_stays_heavy(command: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("make test"), command
 
 
 @pytest.mark.parametrize(
@@ -1198,6 +1224,11 @@ SPAWNING_INTERPRETERS = [
     # Unreadable (unterminated): the body cannot be isolated, so a spawn
     # anywhere on an interpreter-heredoc line is heavy.
     ("python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['pytest'])", "python"),
+    # S-12: the node pattern's trailing `\b` never matched `eval("…")`,
+    # `new Function("…")` or `cluster.fork()`.
+    ("node - <<'EOF'\neval(\"require('child_' + 'process')\")\nEOF", "node"),
+    ("node - <<'EOF'\nnew Function(\"return 1\")()\nEOF", "node"),
+    ("node - <<'EOF'\nconst c = require('cluster'); c.fork()\nEOF", "node"),
 ]
 
 
@@ -1214,23 +1245,141 @@ def test_interpreter_options_that_load_code_keep_the_body() -> None:
     assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>")
 
 
-#: Allowlisted data consumers (:data:`heavy_lease._DATA_PROGRAMS`): light.
+#: Lines that are data end to end (:func:`heavy_lease._data_line`): light.
 @pytest.mark.parametrize(
     "command",
     [
         f'jq . <<\'EOF\'\n{{"a": "{_P.strip()}"}}\nEOF',
-        f"curl -s --data @- https://example.invalid <<'EOF'\n{_P}EOF",
-        f"cat > notes.md <<'EOF'\n{_P}EOF\ngit add notes.md",
         f"cat <<'EOF' | gh pr comment 1 --body-file -\n{_P}EOF",
         f"gh api repos/o/r/issues -X POST --input - <<'EOF'\n{_P}EOF",
         f"git tag -a v1 -F - <<'EOF'\n{_P}EOF",
-        f"sed -n 1p <<'EOF'\n{_P}EOF",
-        f"cat <<'EOF' | sort | head -3\n{_P}EOF",
+        f"cat <<'EOF' | head -3 | tail -n 1\n{_P}EOF",
+        f"grep -c -e pytest <<'EOF'\n{_P}EOF",
+        f"base64 -w 0 <<'EOF' | wc -c\n{_P}EOF",
+        f"git add -A && git commit -q -F - <<'EOF'\n{_P}EOF",
+        f"cat >/dev/null <<'EOF'\n{_P}EOF\necho DATA_OK",
+        f"LC_ALL=C grep -i x <<'EOF'\n{_P}EOF",
+        f".venv/bin/python - <<'EOF'\nprint(\"{_P.strip()}\")\nEOF",
         "python3 - <<'EOF'\nimport re, platform\nprint(re.compile('x'), platform.system())\nEOF",
     ],
 )
-def test_allowlisted_data_consumers_stay_light(command: str) -> None:
+def test_data_lines_stay_light(command: str) -> None:
     assert heavy_lease.is_heavy(command) is None, command
+
+
+# -- review round 2: strip a body only when the WHOLE line is data -----------
+#
+# Every Wave 2 repro (code B1/B2, security B1/B2 extensions, S-8, S-9), each
+# heavy on main (eb9e399a8) and light on 137c1f6a6, plus rows found while
+# checking this fix. Each must be heavy: some stage on the line is not data.
+ROUND2_HEAVY = [
+    # B1: a written file that a non-shell program runs by convention.
+    pytest.param(f"cat > Makefile <<'EOF'\nall:\n\t{_P}EOF\nmake all", id="B1-makefile"),
+    pytest.param(f"tee Makefile <<'EOF'\nall:\n\t{_P}EOF\nmake all", id="B1-tee-makefile"),
+    pytest.param(f"cat > sub/Makefile <<'EOF'\nall:\n\t{_P}EOF\nmake -C sub", id="B1-sub-makefile"),
+    pytest.param(f"cat > local.mk <<'EOF'\nx:\n\t{_P}EOF\nmake x", id="B1-included-mk"),
+    pytest.param(f"cat > GNUmakefile <<'EOF'\nall:\n\t{_P}EOF\ngmake", id="B1-gnumakefile"),
+    pytest.param(f"cat > justfile <<'EOF'\nt:\n    {_P}EOF\njust t", id="B1-justfile"),
+    pytest.param(
+        f"cat > .git/hooks/pre-commit <<'EOF'\n{_P}EOF\ngit commit -m x", id="B1-git-hook"
+    ),
+    pytest.param(
+        f"cat > h/pre-commit <<'EOF'\n{_P}EOF\ngit -c core.hooksPath=h commit", id="B1-hookspath"
+    ),
+    pytest.param(
+        f"cat > Makefile <<'EOF'\nall:\n\t$(MAKE) x; {_P}EOF\nmake -n all", id="B1-make-n"
+    ),
+    pytest.param(f"cat > .husky/pre-commit <<'EOF'\n{_P}EOF\ngit commit -qm x", id="B1-husky"),
+    pytest.param(
+        f"cat > .git/hooks/reference-transaction <<'EOF'\n{_P}EOF\n"
+        "git update-ref refs/heads/x HEAD",
+        id="B1-reference-transaction",
+    ),
+    pytest.param(
+        f"cat > ed.sh <<'EOF'\n{_P}EOF\nGIT_EDITOR='sh ed.sh' git commit", id="B1-git-editor"
+    ),
+    # B2: sed, sort, mail and mailx are off the allowlist (main's verdict).
+    pytest.param(_hd("sed -n --expression=e"), id="B2-sed-expression"),
+    pytest.param(_hd("sed --quiet --expression=1e"), id="B2-sed-quiet-expression"),
+    pytest.param(_hd("sed -n --exp=e"), id="B2-sed-exp"),
+    pytest.param(_hd("sed -n --expr=e"), id="B2-sed-expr"),
+    pytest.param(_hd("sed -n -es/^//e"), id="B2-sed-attached-e"),
+    pytest.param(_hd("sed -nf x"), id="B2-sed-f"),
+    pytest.param(_hd("sort -S 1 --compress-prog=sh"), id="B2-sort-compress-prog"),
+    pytest.param(_hd("sort --com=sh"), id="B2-sort-com"),
+    pytest.param(_hd("sort --compress=bash"), id="B2-sort-compress"),
+    pytest.param(_hd("mail -E '!bash' u@h"), id="B2-mail-E"),
+    pytest.param(_hd("mail --exec='!sh' u@h"), id="B2-mail-exec"),
+    pytest.param(_hd("mailx -S sendmail=/bin/sh u@h"), id="B2-mailx-sendmail"),
+    pytest.param(_hd("mail -f mbox"), id="S10-mail-receive"),
+    # S-8: a file written later in the pipeline, through an option, or by `exec`.
+    pytest.param(f"cat <<'EOF' | tee s.sh\n{_P}EOF\nbash s.sh", id="S8-tee-then-bash"),
+    pytest.param(
+        f"cat <<'EOF' | tee s.sh >/dev/null\n{_P}EOF\nbash s.sh", id="S8-tee-null-then-bash"
+    ),
+    pytest.param(f"cat <<'EOF' | tee s.sh && sh s.sh\n{_P}EOF", id="S8-tee-and-sh"),
+    pytest.param(
+        f"cat <<'EOF' | tee s.sh\n{_P}EOF\nchmod +x s.sh && ./s.sh", id="S8-tee-chmod-run"
+    ),
+    pytest.param(f"cat <<'EOF' | tee -a ~/.bashrc\n{_P}EOF\nbash -ic true", id="S8-tee-bashrc"),
+    pytest.param(f"cat <<'EOF' | cat > s.sh\n{_P}EOF\nbash s.sh", id="S8-cat-pipe-cat"),
+    pytest.param(f"cat <<'EOF' | head -n 99 > s.sh\n{_P}EOF\nsh s.sh", id="S8-head-write"),
+    pytest.param(f"sort -o s.sh <<'EOF'\n{_P}EOF\nbash s.sh", id="S8-sort-o"),
+    pytest.param(f"sort --output=s.sh <<'EOF'\n{_P}EOF\nbash s.sh", id="S8-sort-output"),
+    pytest.param(f"curl -T - file:///tmp/s.sh <<'EOF'\n{_P}EOF\nbash /tmp/s.sh", id="S8-curl-file"),
+    pytest.param(
+        f"exec 4>&1 >s.sh\ncat <<'EOF'\n{_P}EOF\nexec >&4\nbash s.sh", id="S8-exec-descriptor"
+    ),
+    pytest.param(f"exec >s.sh\ncat <<'EOF'\n{_P}EOF", id="S8-exec-redirect"),
+    # S-9: a heredoc captured into a variable, then run.
+    pytest.param(f"x=$(cat <<'EOF'\n{_P}EOF\n)\n/bin/bash <<< \"$x\"", id="S9-herestring-variable"),
+    pytest.param(
+        f"x=$(cat <<'EOF'\n{_P}EOF\n)\necho \"$x\" > s.sh; bash s.sh", id="S9-echo-to-script"
+    ),
+    pytest.param(
+        f"x=$(cat <<'EOF'\n{_P}EOF\n)\ndocker run --rm img sh -c \"$x\"", id="S9-docker-variable"
+    ),
+    pytest.param(f"x=$(cat <<'EOF'\n{_P}EOF\n)\ncat <<< \"$x\"", id="S9-herestring-to-cat"),
+    # Found while checking this fix: a `bash -c`/`eval` string judged alone,
+    # a module the interpreter imports, a patch then a hook, option gates.
+    pytest.param(f"bash -c \"cat > s.sh <<'EOF'\n{_P}EOF\" && bash s.sh", id="R2-bash-c-write-run"),
+    pytest.param(f"eval \"cat > s.sh <<'EOF'\n{_P}EOF\"\nbash s.sh", id="R2-eval-write-run"),
+    pytest.param(
+        f"cat > s.py <<'EOF'\n{_P}EOF\npython3 - <<'EOF'\nimport s\nEOF", id="R2-python-import"
+    ),
+    pytest.param(f"git apply <<'EOF'\n {_P}EOF\ngit commit -m x", id="R2-git-apply-commit"),
+    pytest.param(
+        f"GIT_CONFIG_PARAMETERS=\"'alias.x=!sh'\" git commit -F - <<'EOF'\n{_P}EOF",
+        id="R2-git-env-prefix",
+    ),
+    pytest.param(_hd("PYTHONPATH=. python3 -"), id="R2-python-env-prefix"),
+    pytest.param(_hd("git --exec-path=. commit -F -"), id="R2-git-exec-path"),
+    pytest.param(
+        f"gh repo clone o/r -- --upload-pack='sh x' <<'EOF'\n{_P}EOF", id="R2-gh-passthrough"
+    ),
+    pytest.param(_hd("timeout 5 cat"), id="R2-wrapper-prefix"),
+    pytest.param(_hd("PATH=. cat"), id="R2-path-prefix"),
+    pytest.param(_hd("./cat"), id="R2-local-cat"),
+    pytest.param(_hd("head --foo"), id="R2-unknown-long-option"),
+    pytest.param(_hd("grep --exp=x"), id="R2-abbreviated-option"),
+    pytest.param(_hd("cat -Z"), id="R2-unknown-short-option"),
+    pytest.param(f"echo $(date) && cat <<'EOF'\n{_P}EOF", id="R2-echo-substitution"),
+    pytest.param(f"echo x > s.sh && cat <<'EOF'\n{_P}EOF", id="R2-echo-write"),
+    pytest.param(
+        f"cat <<'EOF' > s.sh\n{_P}EOF\npython3 - <<'X'\nprint(1)\nX", id="R2-write-python"
+    ),
+    pytest.param(f"cat <<'EOF' | python3 - | node -\n{_P}EOF", id="R2-two-interpreters"),
+    # Dropped from the allowlist, so main's verdict again (light on 137c1f6a6).
+    pytest.param(f"curl -s --data @- https://example.invalid <<'EOF'\n{_P}EOF", id="R2-curl"),
+    pytest.param(f"cat > notes.md <<'EOF'\n{_P}EOF\ngit add notes.md", id="R2-write-then-git"),
+    pytest.param(f"sed -n 1p <<'EOF'\n{_P}EOF", id="R2-sed-plain"),
+    pytest.param(f"cat <<'EOF' | sort | head -3\n{_P}EOF", id="R2-sort-plain"),
+]
+
+
+@pytest.mark.parametrize("command", ROUND2_HEAVY)
+def test_round2_repros_keep_every_body_on_a_line_that_is_not_data(command: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>"), command
 
 
 def test_make_dry_run_is_heavy_when_recipes_run_anyway(tmp_path: Path) -> None:
@@ -1241,7 +1390,11 @@ def test_make_dry_run_is_heavy_when_recipes_run_anyway(tmp_path: Path) -> None:
     (plain / "Makefile").write_text("test:\n\tpytest tests/\n")
     assert heavy_lease.is_heavy("make -n test", cwd=str(plain)) is None
     for number, recipe in enumerate(
-        ("\t$(MAKE) -C sub && pytest tests/\n", "\t${MAKE} x\n", "\t@+pytest tests/\n")
+        (
+            "\t$(MAKE) -C sub && pytest tests/\n",
+            "\t${MAKE} x\n",
+            "\t@+pytest tests/\n",
+        )
     ):
         recursive = tmp_path / f"recursive{number}"
         recursive.mkdir()

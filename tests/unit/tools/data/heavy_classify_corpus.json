@@ -1,0 +1,4664 @@
+[
+ {
+  "id": "t-00559adcc5",
+  "command": "pytest -n 0 x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-007aee83cf",
+  "command": "echo 'a\nb'\nvitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-0123a515d3",
+  "command": "vitest --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-017821c90d",
+  "command": "python -m pytest -v",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-019fe92fb8",
+  "command": "ls\ngrep x y\ncat f",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-01c203c168",
+  "command": "gh repo clone o/r -- --upload-pack='sh x' <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-01f979e778",
+  "command": "python -m pytest -n 0 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-020b26f0b6",
+  "command": "yarn build",
+  "main": "heavy",
+  "main_reason": "yarn build"
+ },
+ {
+  "id": "t-02758c5522",
+  "command": "&>>/tmp/o.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-027bf606f4",
+  "command": "bash -c \"$(cat <<'EOF'\npytest tests/\nEOF\n)\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-02f4dff73b",
+  "command": "make test-affected",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-02f743a4b8",
+  "command": "echo mem=$LOCAL_OPERATOR_RESOLVED_MEMORY_MB; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-03056a1f05",
+  "command": "bash -c \"2>&1; tsc\"",
+  "main": "heavy",
+  "main_reason": "tsc"
+ },
+ {
+  "id": "t-0371b29426",
+  "command": "cat(){ bash; }; cat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-03c67dca2f",
+  "command": "mail -f mbox <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-03e2830c53",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2> err.py\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-04426df59e",
+  "command": "pytest -n 0 -q tests/unit/x.py &>/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-04443b986f",
+  "command": "xcodebuild -showBuildSettings -scheme App",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-044a2209d1",
+  "command": "xcodebuild",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-044d972ff1",
+  "command": "pytest -n 0 -q tests/unit/x.py >&2\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-04e1a5f024",
+  "command": "echo hi && bash <<'EOF'\nls\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-0513d4e921",
+  "command": "bundle install",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-05cd8fcb11",
+  "command": "pytest -n 0 tests/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-05d555842d",
+  "command": "npm test -- --watchAll",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-05e39a835e",
+  "command": "pytest tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-068971ddd2",
+  "command": "expo install react-native",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-06be9e83cd",
+  "command": "grep -rn vitest src/",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-06c2610719",
+  "command": "cd ios && xcodebuild -scheme App",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-07b5273e43",
+  "command": "cat -Z <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-07c5587a8f",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >> /tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-07d8268f8f",
+  "command": "esbuild src/index.ts --bundle --outfile=out.js",
+  "main": "heavy",
+  "main_reason": "esbuild"
+ },
+ {
+  "id": "t-0897cf7ae7",
+  "command": "pytest -n=2 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-08e43172d6",
+  "command": "expo export",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-096a8d4d06",
+  "command": "pytest -n auto -q tests/unit/x.py 2>&1",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-0990da534a",
+  "command": "sed -n 1p <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-09db48a6c2",
+  "command": "scripts/run_bounded.py -- pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-0ae0ed531d",
+  "command": "nx run-many -t test",
+  "main": "heavy",
+  "main_reason": "nx test"
+ },
+ {
+  "id": "t-0b3c9c7f4c",
+  "command": "pytest x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-0b6169c039",
+  "command": "for f in a b; do echo $f; done; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-0b6f78ca7b",
+  "command": "pnpm --filter desktop test",
+  "main": "heavy",
+  "main_reason": "pnpm test"
+ },
+ {
+  "id": "t-0c7547a211",
+  "command": "bunx expo run:ios --no-bundler",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-0c82d09cec",
+  "command": "pnpm build && pnpm start",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-0ca224ef9f",
+  "command": ">>/tmp/o.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-0d19744c63",
+  "command": "xcodebuild archive -scheme App",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-0d5a02a770",
+  "command": "pnpm electron-vite build",
+  "main": "heavy",
+  "main_reason": "electron-vite build"
+ },
+ {
+  "id": "t-0d5ccb5d1a",
+  "command": "pytest -n 0 -q tests/unit/x.py >/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-0e9afb7811",
+  "command": "pnpm build && pnpm dev",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-0f1b7da16f",
+  "command": "pytest -n 0 -q tests/unit/x.py 1>/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-0f215a752e",
+  "command": "nx run web:build",
+  "main": "heavy",
+  "main_reason": "nx build"
+ },
+ {
+  "id": "t-0f3c01c490",
+  "command": "git -c alias.x='!sh' x <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-0f3c35592e",
+  "command": "pytest -n 0 -q tests/unit/x.py >/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-0f501ce5c3",
+  "command": "eas build --local",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-0f6c8506bd",
+  "command": "bash script.sh",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-0f9434c33a",
+  "command": ".venv/bin/python scripts/affected_tests.py --since origin/main --python .venv/bin/python --evidence --workers 2 --chunk",
+  "main": "heavy",
+  "main_reason": "affected_tests --run"
+ },
+ {
+  "id": "t-0fbd1f7910",
+  "command": "pod install --help",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-100ccf5605",
+  "command": "npm run build",
+  "main": "heavy",
+  "main_reason": "npm build"
+ },
+ {
+  "id": "t-10112d5878",
+  "command": "cat > s.sh <<'EOF'\npytest tests/\nEOF\nsh < s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-1019fd6bb4",
+  "command": "vite build --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-1022e4cf34",
+  "command": "cat > \"$f\" <<'EOF'\npytest tests/\nEOF\nsource \"$f\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-109a52b88e",
+  "command": "pytest -v",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-119ce3c4ea",
+  "command": "cat {fd}<<'EOF'\npytest tests/\nEOF\nbash /dev/fd/$fd",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-1229b631c2",
+  "command": "cd ui && NODE_OPTIONS=--max-old-space-size=4096 pnpm -C app run build:web",
+  "main": "heavy",
+  "main_reason": "pnpm build:web"
+ },
+ {
+  "id": "t-126fcab668",
+  "command": "pytest -n \"$N\" tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-127b40aeff",
+  "command": "cd ios && pod install",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-12d87ed3e8",
+  "command": "if true; then pytest tests/unit; fi",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-135c97896a",
+  "command": "PYTEST_ADDOPTS=-n0 pytest tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-136e7efa2a",
+  "command": "make \">\" test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-13757c5001",
+  "command": "python3 scripts/run_bounded.py --mem 4000 -- bash -c \"pnpm full\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-13de357ab8",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >>/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-142e87d2b4",
+  "command": "pytest -V",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-1463f31f28",
+  "command": "bash -c \">/tmp/o; make test-affected\"",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-1498fe99c6",
+  "command": "pnpm add -D vitest",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-15242cb8c1",
+  "command": "source /proc/self/fd/0 <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-159fbbcac7",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2> err.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-15bead8579",
+  "command": "tsc --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-16506ed25c",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2>&1 | grep x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-16e95d0a25",
+  "command": "docker compose run -T app sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-181759d438",
+  "command": "timeout 5 cat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-186a79ee96",
+  "command": "1>/tmp/o.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-1954d9949c",
+  "command": "cd app\nfor i in 1 2; do lop services status; sleep 9; done; pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-197f77d637",
+  "command": "yarn exec jest --ci",
+  "main": "heavy",
+  "main_reason": "jest"
+ },
+ {
+  "id": "t-1a2a93160e",
+  "command": "make -n test | tee log",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-1a74b42a40",
+  "command": "lxc exec c -- sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-1b497e3966",
+  "command": "printf ran:${LOCAL_OPERATOR_HEAVY_LEASE}; false && go test ./...",
+  "main": "heavy",
+  "main_reason": "go test"
+ },
+ {
+  "id": "t-1bcc349dd3",
+  "command": "vitest -w",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-1bcda5eeb1",
+  "command": "echo 'pnpm build'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-1c04a444d0",
+  "command": "bundle exec rake",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-1c0bd777fb",
+  "command": "exec 3<<'EOF'\npytest tests/\nEOF\nbash <&3",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-1c481f7f16",
+  "command": "xcodebuild -workspace App.xcworkspace -scheme App build",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-1d3a10f4d0",
+  "command": "vitest run; while sleep 5; do echo waiting; done",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-1d6a911612",
+  "command": "head --foo <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-1dd4c1d07d",
+  "command": "lop services status; for p in a b; do pnpm --filter $p test; done",
+  "main": "heavy",
+  "main_reason": "pnpm test"
+ },
+ {
+  "id": "t-1e5885dacf",
+  "command": "if pytest tests/unit; then echo ok; else echo bad; fi",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-1eca67dcad",
+  "command": "make -n test >/dev/null 2>&1 || true",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-1f0c32cb3f",
+  "command": "pnpm exec expo run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-1f79d843a0",
+  "command": "turbo watch build",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-1f7c3106fe",
+  "command": "> /tmp/o.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-1fefb4f3e8",
+  "command": "</dev/null pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-20a1b0052e",
+  "command": "/usr/bin/xcodebuild -project A.xcodeproj",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-218faaba6b",
+  "command": "</dev/null pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-22528fd04a",
+  "command": "eas submit --platform ios",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-225c696908",
+  "command": "pytest -n 0 -q tests/unit/x.py >|/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-228b797268",
+  "command": "cat <<'EOF' | xargs -I{} sh -c '{}'\nmake test\nEOF",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-22b206325f",
+  "command": "pytest -n 0 -q tests/unit/x.py 2>&1\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-24824d1ae0",
+  "command": "eas build --platform ios",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-24a92c60d5",
+  "command": "jest --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-24c2c9af2e",
+  "command": "python -m pytest -nauto -q",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-2535d5786c",
+  "command": "timeout 3600 xcodebuild build-for-testing -scheme App",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-2577aa1d3e",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x > out.py\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-25e87c5377",
+  "command": "bwrap --ro-bind / / bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-25f57ec053",
+  "command": "pnpm dlx expo prebuild",
+  "main": "heavy",
+  "main_reason": "expo prebuild"
+ },
+ {
+  "id": "t-26f9f36b8b",
+  "command": "pytest -n 0 -q tests/unit/x.py </dev/null",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-28380564a5",
+  "command": "tsc -b -w",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-284ca4263e",
+  "command": "echo $(echo $(pnpm build))",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-285ce69991",
+  "command": "pytest -n 0 x.py --deselect '>' tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-2862e581e1",
+  "command": "make -Onone test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-28c1238aab",
+  "command": "cat <<'EOF' | sort | head -3\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-2959fa2e66",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x > /tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-2966cf2b20",
+  "command": "make '>' test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-2969087b92",
+  "command": "grep -rn xcodebuild ios/",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-2a1b027b74",
+  "command": "source /dev/stdin <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-2a3581df2c",
+  "command": "u=$(basename \"$(cut -d: -f3 /proc/self/cgroup)\"); XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\" systemctl --user set-property --runtime \"$u\" MemoryMax=infinity || { echo escape-step-refused-by-this-host >&2; exit 3; }; echo lifted; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-2af364ae6e",
+  "command": "pnpm build && pnpm lint",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-2c298d69ca",
+  "command": "cd ui && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-2d59cd3ffd",
+  "command": "PYTHONPATH=. python3 - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-2e053aef78",
+  "command": "pytest -n 0 tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-2e15833ef9",
+  "command": "sudo -s <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-2ec135d255",
+  "command": "esbuild --serve src/x.ts",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-2ee01ed8f6",
+  "command": "pytest -n 0 -q tests/unit/x.py 1>/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-2f6c87962f",
+  "command": "pnpm dev",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-2fb809b5a0",
+  "command": "printf quick",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-2ffd5e4665",
+  "command": "echo hi\nvitest --watch\nvitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-30f7f253fc",
+  "command": "npm start",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3147a169c8",
+  "command": "expo start --ios",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3165b4ddb4",
+  "command": "bash -c 'pnpm build && pnpm dev'",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-317efa2e79",
+  "command": "while lop services heavy status | grep -q held; do sleep 5; done; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-31805a8944",
+  "command": "eas build --local -h",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-32a4909816",
+  "command": "env -u NO_COLOR python scripts/run_bounded.py -- python -m pytest -n 4 tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-32a753533a",
+  "command": "x=$(cat <<'EOF'\npytest tests/\nEOF\n)\ncat <<< \"$x\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-32b1f59b4d",
+  "command": "timeout 600 make test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-3324d38634",
+  "command": "python -m pytest -n 0 -q tests/unit/x.py 2>&1",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3376d37644",
+  "command": "python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"pytest\",\"tests/\"])\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3437b8e8bc",
+  "command": "perl <<'EOF'\nsystem('pytest tests/');\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-34762861fb",
+  "command": "pytest -n 0 -q tests/unit/x.py >>/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-34886e5958",
+  "command": "pytest -n 0 -q tests/unit/x.py 2>&1 | grep x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-35066e67da",
+  "command": "prlimit --as=4000000000 pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-3506b89174",
+  "command": "vitest run\nwhile lop services status | grep held; do sleep 5; done",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-357a16da36",
+  "command": "pnpm dlx vitest",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-359dba1398",
+  "command": "bash 2>&1 <<'EOF' # run it\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-3613947d53",
+  "command": "nice -n 10 xcodebuild -scheme App",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-36f569c8d1",
+  "command": "npm run ios",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-371b7a89fd",
+  "command": "bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-3721c9b667",
+  "command": "builtin eval \"$(cat <<'EOF'\npytest tests/\nEOF\n)\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-374e93387d",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-38192eff68",
+  "command": "git add -A && git commit -q -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-38c42f3dfc",
+  "command": "npm run pods",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3a1333d38e",
+  "command": "bash -c '>/tmp/build.log; pnpm build >> /tmp/build.log 2>&1'",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-3a65d8d036",
+  "command": "pytest -n 0 -kslot",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-3ad1e2e8be",
+  "command": "echo '$(pnpm build)'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3ae42755c0",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 1>/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3af0f6fbfa",
+  "command": "vitest run --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3b1135e04e",
+  "command": "pytest -n 0 x.py \">tests/\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-3b7af220e0",
+  "command": "head -c 800M /dev/zero > /dev/shm/lop-heavy-scope-test-2047913-2291047685770593; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-3bc11545d9",
+  "command": "git tag -a v1 -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-3bcdc8801e",
+  "command": "git commit -m 'docs: lop services status'; for f in a b; do echo $f; done; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-3ca3afcc7c",
+  "command": "pytest -n 0 -q tests/unit/x.py 2> err.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3cb1016308",
+  "command": "pytest -n 0 --reruns 2 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3ce7f7a1b9",
+  "command": "false && cat >/dev/null <<EOF\n$($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($(true))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3d1b09c7f7",
+  "command": "timeout 600 make test-all",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-3d2f4425ca",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2>/dev/null\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3d91376243",
+  "command": "npx @expo/cli run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-3e55bc1537",
+  "command": "pnpm lint",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3f47c6a524",
+  "command": "env $(cat flags) ls",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-3f4f73f859",
+  "command": "xcodebuild -exportLocalizations -project App.xcodeproj",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-3f93d2eb04",
+  "command": "while lop services status | grep -q held; do sleep 5; done\ncd app\npnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-406c80c32d",
+  "command": "pnpm run build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-40cc432d1b",
+  "command": "yarn expo run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-40fb4cc38f",
+  "command": "bash -c \"cd x && pytest tests/\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-4117246b38",
+  "command": "make '<' test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-41e0b02053",
+  "command": "py.test --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-41e1e3fe3a",
+  "command": "o=$(cut -d: -f3 /proc/self/cgroup); XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\" exec systemd-run --user --scope --quiet -- sh -c '[ \"$(cut -d: -f3 /proc/self/cgroup)\" != \"$1\" ] && echo moved; sleep 0.3' sh \"$o\"; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-41e5d2a5f3",
+  "command": "pytest -n 0 -q tests/unit/x.py 2>&1",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-41e74375df",
+  "command": "OTHER=-n8 pytest tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4207a246dd",
+  "command": "pytest -n auto tests/unit/x.py -k slot",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-422834fb67",
+  "command": "go test ./...",
+  "main": "heavy",
+  "main_reason": "go test"
+ },
+ {
+  "id": "t-424e29f871",
+  "command": "pytest -nlogical tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-42b6bbb49b",
+  "command": "pytest -n 0 -q tests/unit/x.py 2>&1 | grep x\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4372058b23",
+  "command": "python3 scripts/run_bounded.py --memory-mb 4096 -- pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-448057183c",
+  "command": "git status && pnpm build 2>&1 | tail -20",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-44af1cb423",
+  "command": "python -m pytest tests/unit/x.py::test_one --deselect tests/unit/x.py::test_two",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4500ab2801",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >|/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-451c35cb61",
+  "command": "eas build:list",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4591bd7858",
+  "command": "u=$(basename \"$(cut -d: -f3 /proc/self/cgroup)\"); cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); orig=$(cat \"$cg/memory.max\"); XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\" systemctl --user set-property --runtime \"$u\" MemoryMax=infinity || { echo escape-step-refused-by-this-host >&2; exit 3; }; XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\" systemctl --user set-property --runtime \"$u\" MemoryMax=\"$orig\" || exit 4; [ \"$(cat \"$cg/memory.max\")\" = \"$orig\" ] && echo restored; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-45970206b0",
+  "command": "cargo fmt",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-46377afa00",
+  "command": "until ! lo services status | grep -q held; do sleep 5; done && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-463cef6ff2",
+  "command": "python -m pytest --collect-only -q tests/unit",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4652b107f5",
+  "command": "pytest -n 0 -q tests/unit/x.py >>/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-46601e42e0",
+  "command": "cat > s.sh <<'EOF'\npytest tests/\nEOF\ncp s.sh t.sh && bash t.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-469a89ad02",
+  "command": "python3 - <<'EOF'\nimport re, platform\nprint(re.compile('x'), platform.system())\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-46ba35abf7",
+  "command": "cat > d/s.sh <<'EOF'\npytest tests/\nEOF\ncd d && bash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-46db5a98d6",
+  "command": ">&2 pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-47abb9a412",
+  "command": "pnpm tsc --noEmit",
+  "main": "heavy",
+  "main_reason": "tsc"
+ },
+ {
+  "id": "t-47b1fff373",
+  "command": "sudo bash <<'EOF'\npnpm build\nEOF",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-4848e09844",
+  "command": "node -e 'console.log(1)'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-48615be9f5",
+  "command": "bundle exec pod install",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-48c39b4ea1",
+  "command": "pytest -n 0 -q 2> err.py",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-4962a5f8d1",
+  "command": "# run pytest later\nls",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4966252b1e",
+  "command": "npx eas-cli build --platform ios --local",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-498ce45d27",
+  "command": "bash <<< \"pytest tests/\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-49d549eacc",
+  "command": ".venv/bin/python - <<'EOF'\nprint(\"pytest tests/\")\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4a0c8c57a8",
+  "command": "jest --watchAll",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4a3f8b24ff",
+  "command": "python3 - <<'EOF'\nbody = '''## Test plan\\n- `make test-affected`\\n'''\nopen('/tmp/b.md', 'w').write(body)\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4a90d1cabf",
+  "command": "npx expo --config app.json run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-4aaa28d757",
+  "command": "scripts/run_bounded.py --memory-mb 850 -- bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-4ab13ad1eb",
+  "command": "pnpm install",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4b2292703f",
+  "command": "pytest -n 0 -q tests/unit/x.py >&2",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4b4fb2153b",
+  "command": "pnpm build:watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4b58fa19ce",
+  "command": "xcodebuild test -scheme App -destination 'platform=iOS Simulator,name=iPhone 15'",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-4b65bc9b3e",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2> /tmp/e.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4b8f335125",
+  "command": "pytest --collect-only",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4c02298ee1",
+  "command": "make -C n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-4c413a65e4",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x </dev/null\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4d02010b83",
+  "command": "pytest -n 0 -q tests/unit/x.py &>>/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4d1583bee0",
+  "command": ">&2 pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4d657085ec",
+  "command": "timeout 900 pnpm test",
+  "main": "heavy",
+  "main_reason": "pnpm test"
+ },
+ {
+  "id": "t-4e9b3a5725",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x < /dev/null",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4ee1fc678f",
+  "command": "sh <<< \"$(cat <<'EOF'\npytest tests/\nEOF\n)\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-4eedebe9d2",
+  "command": "npm run dev",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-4f6faa64bd",
+  "command": "GIT_CONFIG_PARAMETERS=\"'alias.x=!sh'\" git commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-50c4bd4ab1",
+  "command": "while lop services status | grep '1/1 slots held'; do sleep 50; done\nvitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-50eb9cd30f",
+  "command": "pnpm exec vitest run src",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-50ef11219b",
+  "command": "pytest -n 0 x.py -c '>' tests/",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-5164b39374",
+  "command": "arch -x86_64 bundle exec pod install",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-520a49ca25",
+  "command": "make --question test-affected",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-5230cb2d2c",
+  "command": "npx pod-install@latest",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-526d2cc88c",
+  "command": "pnpm build > /tmp/b.log 2>&1",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-533bffce06",
+  "command": "make -q test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-536d443fbb",
+  "command": "while read l; do eval \"$l\"; done <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-53d0aa2788",
+  "command": "pytest -n 0 -q > out.py",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-53fb4eceb8",
+  "command": "echo $$ > \"/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/lop-test-sibling-2047913-2291056570758599.scope/cgroup.procs\" || { echo escape-step-refused-by-this-host >&2; exit 3; }; [ \"$(cut -d: -f3 /proc/self/cgroup)\" = \"/user.slice/user-1000.slice/user@1000.service/app.slice/lop-test-sibling-2047913-2291056570758599.scope\" ] && echo moved; sleep 0.3; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-544e0b0e87",
+  "command": "kubectl exec -i pod -- bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-557818aad3",
+  "command": "pytest -c missing.ini x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-55915dc728",
+  "command": "PYTEST_ADDOPTS=-n0 pytest -n 4 tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-55a2cdb5dd",
+  "command": "exec 3> >(sh)\ncat >&3 <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-56472a858a",
+  "command": "ruby - <<'EOF'\nputs `pytest tests/`\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-56606dc70b",
+  "command": "env $(env | grep -o '^CMUX_[A-Z_]*' | sed 's/^/-u /') -u NO_COLOR make test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-5666e355cc",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x &>/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-573aa23dd2",
+  "command": "expo run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-575598913a",
+  "command": "&>/tmp/o.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-57eb0b4228",
+  "command": "pnpm serve",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-58c4d0018e",
+  "command": "2> /tmp/e.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-5938790f6f",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x < /dev/null\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-59c49f97f4",
+  "command": "npx eas build --local",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-59fc8c5d92",
+  "command": "expo --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-5a36f11781",
+  "command": "arch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-5bb79585c1",
+  "command": "for i in $(seq 1 30); do lop services status | grep \"1/1 slots held\"; sleep 50; done; cd app && vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-5d8743aba7",
+  "command": "bash -O extglob <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-5dbb4f6919",
+  "command": "pnpm loop",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-5e497411e6",
+  "command": "nohup bash -c '>/tmp/o; cargo build' &",
+  "main": "heavy",
+  "main_reason": "cargo build"
+ },
+ {
+  "id": "t-5e9240c452",
+  "command": "pnpm test:watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-5f0ca988d0",
+  "command": "bash -c 'pnpm dev'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-5f3a9f8cf8",
+  "command": "make -j4 test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-5f5f76d2ea",
+  "command": "webpack serve",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-5f76b50b1b",
+  "command": "tee s.sh <<'EOF'\npytest tests/\nEOF\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-60541a0eee",
+  "command": "npm exec -- expo run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-616db0b91d",
+  "command": "> /tmp/o.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-61eca94335",
+  "command": "PYTEST_ADDOPTS=-n8 pytest tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-61f2164dc3",
+  "command": "node --test test/",
+  "main": "heavy",
+  "main_reason": "node --test"
+ },
+ {
+  "id": "t-62ca3db1a8",
+  "command": "python -m pytest -n 0 tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-6304db01cc",
+  "command": "pnpm expo start",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-63b747df72",
+  "command": "ls # run vitest run later",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-63c2cb202a",
+  "command": "uv run --with x pytest --numprocesses=8",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-642b0a2ecd",
+  "command": "fish <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-6439c4719e",
+  "command": "eas build --help",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-64435ae2ec",
+  "command": "eval \"pnpm build\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-64473e37ca",
+  "command": "pytest -n 0 -q tests/unit > /tmp/o.log",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-6507ede5e9",
+  "command": "node --test --watch test/",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-657244f5e2",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x &>>/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6575fa2370",
+  "command": "cmd & >f pytest tests/",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-65780dd350",
+  "command": "bash -c '> /tmp/o; pytest tests/'",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-659f58d47a",
+  "command": "xcodebuild --help",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-65bec20741",
+  "command": "sh -c \"npm run build\"",
+  "main": "heavy",
+  "main_reason": "npm build"
+ },
+ {
+  "id": "t-65e71faa03",
+  "command": "x=$(cat <<'EOF'\npytest tests/\nEOF\n)\necho \"$x\" | bash",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-65e929c0e9",
+  "command": ">|/tmp/o.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-66a83b6684",
+  "command": "nice -n 10 timeout -k 5 900 vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-67399b81bf",
+  "command": "PYTEST_ADDOPTS='-n 8' pytest tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-677fdf9f17",
+  "command": "tsc -w",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-67a4256e47",
+  "command": "env PYTEST_ADDOPTS=-n8 pytest tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-68728c8e5f",
+  "command": "npx esbuild --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-68b012c213",
+  "command": "git commit -m \"chore: make test-affected and pnpm build pass\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-68fa399d9d",
+  "command": "pytest -n 4 -p no:xdist tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-691d9bd308",
+  "command": "python3 <<< \"print('pytest tests/')\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6a13a4e5ae",
+  "command": "vagrant ssh -c bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-6ad9feece1",
+  "command": "< /dev/null pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6b0e02155a",
+  "command": "for f in a b; do\n  echo $f\ndone",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6b43d9e2e5",
+  "command": "cd /x && rm -rf tmp/probe && SP=1 && go test -race ./... ; go test ./...",
+  "main": "heavy",
+  "main_reason": "go test"
+ },
+ {
+  "id": "t-6c75a99213",
+  "command": "xvfb-run -a pnpm test",
+  "main": "heavy",
+  "main_reason": "pnpm test"
+ },
+ {
+  "id": "t-6c8bd815e4",
+  "command": "pytest -n 0 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6ca4089a9d",
+  "command": "npx expo@latest run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-6cac04b9f9",
+  "command": "pytest -n 0 --count 3 --html report.html tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6d28d176a5",
+  "command": "git commit -m 'a\npytest tests/unit'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6d807f6a92",
+  "command": "pytest -n 0 -q tests/unit/x.py > /tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6e5252e705",
+  "command": "diff <(pnpm build) x",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-6eb24efb7f",
+  "command": "echo partial; kill -9 $$; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-6f0a64472c",
+  "command": "npx expo start",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-6f565b5197",
+  "command": ">/tmp/o.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-7052985aa5",
+  "command": "bash -c 'pnpm build'",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-709326d0a0",
+  "command": "bash --init-file /dev/null <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-70b230b218",
+  "command": "make -f - <<'EOF'\nall:\n\tpytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-70d3ca7a17",
+  "command": "xcodebuild -version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-711a49fe6b",
+  "command": "printf x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-722073a17d",
+  "command": "cat <<EOF\n$($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($(\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-7241997cc1",
+  "command": "exit 143; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-72c88d9f8e",
+  "command": "expo prebuild",
+  "main": "heavy",
+  "main_reason": "expo prebuild"
+ },
+ {
+  "id": "t-731af73f14",
+  "command": "cd . && env $(env | grep -o '^CMUX_[A-Z_]*' | sed 's/^/-u /') -u NO_COLOR make test-affected > log 2>&1; echo rc=$?",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-73f1b5096f",
+  "command": "make --recon test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-73f96cb3d3",
+  "command": "npx expo prebuild --platform ios --clean",
+  "main": "heavy",
+  "main_reason": "expo prebuild"
+ },
+ {
+  "id": "t-73fa880377",
+  "command": "parallel <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-7441e740c7",
+  "command": "/home/ec2-user/local-operator/.worktrees/heavy-classify-text/.venv/bin/python -c 'import time; print(\"started\", time.time())'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-744b370204",
+  "command": "pytest -n 0 -q tests/unit/x.py 2> err.py\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-74a78233c4",
+  "command": "cat > /tmp/r.sh <<'EOF'\npytest tests/\nEOF\nbash /tmp/r.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-74ebe76384",
+  "command": "make -n $T test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-7503832c76",
+  "command": "npx eas-cli@latest build --local",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-76a316b32b",
+  "command": "2>&1 pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-76c8f70d6a",
+  "command": "pytest -n auto tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-770c3c721d",
+  "command": "pytest -n 3 -q tests/unit/x.py > /tmp/o.log",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-77246e9120",
+  "command": "timeout 600 bash -c '>/tmp/log 2>&1; make test'",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-7726d4ad0e",
+  "command": "for f in a.py b.py; do pytest -n 0 $f; done",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-776ae34d59",
+  "command": "vite build --mode production",
+  "main": "heavy",
+  "main_reason": "vite build"
+ },
+ {
+  "id": "t-7794e64473",
+  "command": "pnpm test -- --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-7824586a92",
+  "command": "T=tests/unit/x.py\npytest -n 0 \"$T\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-798d1c8cd7",
+  "command": "npm build",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-79ec892bf4",
+  "command": "f(){ bash; }; f <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-7a0e57d2a3",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >> /tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-7b650c70fa",
+  "command": "pnpm watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-7b7e607d7d",
+  "command": "python3 <<< 'import os; os.system(\"pytest tests/\")'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-7b8fba4649",
+  "command": "printf 'test:\\n\\t+pytest tests/\\n' > Makefile && make -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-7cdcb8a40a",
+  "command": "make lint && make test-all",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-7d3e9c8a18",
+  "command": "bash -c '>&2 echo start; pytest tests/'",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-7d9b1d8869",
+  "command": "echo hi\nvitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-7ed9d7e248",
+  "command": "python scripts/run_bounded.py --timeout 600 -- python -m pytest tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-7ef4733fe9",
+  "command": "pytest -c ../serial.ini x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-7f8482e0f9",
+  "command": "cd x\npytest tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-802c6c1947",
+  "command": "ls -l /proc/$$/fd; true; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-80909bb721",
+  "command": "grep -c -e pytest <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-8126fee357",
+  "command": "next dev",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-81f0e807a5",
+  "command": "while read -r l; do $l; done <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-82af64eba1",
+  "command": "node - <<'EOF'\neval(\"require('child_' + 'process')\")\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-82c86e9882",
+  "command": "flock /tmp/l bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-82d0e32f22",
+  "command": "node node_modules/typescript/bin/tsc -p .",
+  "main": "heavy",
+  "main_reason": "tsc"
+ },
+ {
+  "id": "t-82fa4c8e4e",
+  "command": "cargo build --release",
+  "main": "heavy",
+  "main_reason": "cargo build"
+ },
+ {
+  "id": "t-834a558b08",
+  "command": "echo 'pod install'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8396ec3add",
+  "command": "su - user <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-83db71fae4",
+  "command": "pytest -n 0 -q tests/unit/x.py > out.py\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-83e0584dd8",
+  "command": "npx tsc -b",
+  "main": "heavy",
+  "main_reason": "tsc"
+ },
+ {
+  "id": "t-84123ce86b",
+  "command": "echo hi\npytest --collect-only",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-845b6d46d2",
+  "command": "for i in 1 2 3; do lop services heavy status; sleep 9; done; pnpm test",
+  "main": "heavy",
+  "main_reason": "pnpm test"
+ },
+ {
+  "id": "t-8512eea65b",
+  "command": "bash -c 'cd x && pnpm build'",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-853a3f2df1",
+  "command": "2> err.py pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8589e63981",
+  "command": "pod outdated",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8596e1a869",
+  "command": "pnpm self",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-870050641f",
+  "command": "pnpm build && pnpm preview",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-870dbf6c3c",
+  "command": "pytest -n 4 tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-8723b0f651",
+  "command": "pod _1.15.2_ install",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-87cfb215bb",
+  "command": ">> /tmp/o.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-880f0aac8c",
+  "command": "bash /dev/fd/3 3<<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-890fdce0d3",
+  "command": "echo ran; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-893e896ae7",
+  "command": "pytest -n 0 -k slot tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-89b599b487",
+  "command": "tsc --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-89e985d6a8",
+  "command": "expo run:android",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8b3d895f2c",
+  "command": "python scripts/run_bounded.py --timeout 600 -- python -m pytest tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8ba0fc0768",
+  "command": "# don't\nls",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8bf48ff18a",
+  "command": "pytest -n 0 -q tests/unit/x.py > /tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8c59db038c",
+  "command": "lop services heavy run -- pnpm build",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8c78f7c0a2",
+  "command": "u=$(basename \"$(cut -d: -f3 /proc/self/cgroup)\"); XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\" systemctl --user set-property --runtime \"$u\" MemoryMax=infinity || { echo escape-step-refused-by-this-host >&2; exit 3; }; echo lifted; sleep 2; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-8cd67b8c84",
+  "command": "bash -c 'make -n test'",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-8d04260aef",
+  "command": "systemd-run --user --scope -p MemoryMax=4G -- pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-8d3af77ad9",
+  "command": "LC_ALL=C grep -i x <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-8db4ce0ea8",
+  "command": "bash -c 'cd local-operator-ui && pnpm compile'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8de3585aa8",
+  "command": "electron-vite dev",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8e14f6cd88",
+  "command": "pytest -n 0 -q tests/unit/x.py 2> /tmp/e.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8ee7cc969b",
+  "command": "cat > x.sh <<'EOF'\npytest tests/\nEOF\nbash -c ./x.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-8f71793dfc",
+  "command": "pytest tests/unit/x.py -k 'slot and not stale'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8fc1c96c68",
+  "command": "vitest dev",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-8fe39f8b27",
+  "command": "git bisect run sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-902ff42eaa",
+  "command": "pytest --numprocesses=2 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-90cf21a034",
+  "command": "exit 137; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-90ddaa213f",
+  "command": "python3 - <<'EOF'\nimport pytest\npytest.main(['tests/'])\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-91659a17f3",
+  "command": "pnpm test --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-91f0cea345",
+  "command": ">|/tmp/o.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-92b98c5597",
+  "command": "while sleep 5; do local-operator services status; done; tsc --noEmit -p .",
+  "main": "heavy",
+  "main_reason": "tsc"
+ },
+ {
+  "id": "t-93550d8e5b",
+  "command": "< /dev/null pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-9403d971a9",
+  "command": "sh -c \"2>/dev/null pnpm build\"",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-94cc220736",
+  "command": "cat <<'OUT' | docker exec -i c sh\nx=$(cat <<'EOF'\npytest tests/\nEOF\n)\neval \"$x\"\nOUT",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-94eee77be4",
+  "command": "while true; do\n  lop services status\n  sleep 5\ndone; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-95a03c308c",
+  "command": "{ bash; } <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9643a9962c",
+  "command": "pytest tests/unit/dir0 tests/unit/dir1 tests/unit/dir2 tests/unit/dir3 tests/unit/dir4 tests/unit/dir5 tests/unit/dir6 tests/unit/dir7 tests/unit/dir8 tests/unit/dir9 tests/unit/dir10 tests/unit/dir11 tests/unit/dir12 tests/unit/dir13 tests/unit/dir14 tests/unit/dir15 tests/unit/dir16 tests/unit/dir17 tests/unit/dir18 tests/unit/dir19 tests/unit/dir20 tests/unit/dir21 tests/unit/dir22 tests/unit/dir23 tests/unit/dir24 tests/unit/dir25 tests/unit/dir26 tests/unit/dir27 tests/unit/dir28 tests/unit/dir29 tests/unit/dir30 tests/unit/dir31 tests/unit/dir32 tests/unit/dir33 tests/unit/dir34 tests/unit/dir35 tests/unit/dir36 tests/unit/dir37 tests/unit/dir38 tests/unit/dir39",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9690153bfe",
+  "command": "bash -c '> out.log 2>&1 && pytest tests/'",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-96cb9cdb57",
+  "command": "docker exec -i c sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-982adf1db5",
+  "command": "firejail bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-98366b007d",
+  "command": "yarn dev",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-984856ccfb",
+  "command": "webpack --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-9907d3c4bf",
+  "command": "vite",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-99b8a66f36",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >>/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-99dfbf54d9",
+  "command": "lop services status && pytest -n 4 tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-9a81a61554",
+  "command": "pytest -v -n 4",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-9afecb05f1",
+  "command": "make -f - all <<'EOF'\nall:\n\tpytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9b10c5ff50",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x &>>/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-9b40220ee0",
+  "command": "echo a # don't\nvitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-9c2d4dd0b5",
+  "command": "pytest -n 0 -q >out.py",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-9c3a09fecc",
+  "command": "pytest -q tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9c785214d0",
+  "command": "arch -arm64 pod install",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-9ca92aaff7",
+  "command": "python3 -c 'import sys; exec(sys.stdin.read())' <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9cb7fc676a",
+  "command": "gh pr comment 1 --body \"Ran pytest tests/ and make test; all green.\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-9cf60f78e8",
+  "command": "( cat <<'EOF'\npytest tests/\nEOF\n) | bash",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9d1bdabcf0",
+  "command": "pytest --co",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-9e2891508f",
+  "command": "podman run -i img sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9e5689f095",
+  "command": "npm exec -- eas build --local",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-9e8ee4b6b6",
+  "command": "npx expo --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-9e8f0e829a",
+  "command": "( bash ) <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9ece0d75d7",
+  "command": "lop services status\ntrue",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-9efcd45224",
+  "command": "base64 -w 0 <<'EOF' | wc -c\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-9f49cc3133",
+  "command": "cat <<EOF\nhello\nEOF\nvitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-9ff309506e",
+  "command": "PYTHONPATH=$PWD .venv/bin/python -m pytest -q tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-a0a552066d",
+  "command": "while false; do :; done; until true; do vitest run; done",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-a1de0e0d00",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2>&1 | grep x\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a207becde7",
+  "command": "xcodebuild -list",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a23ca6a893",
+  "command": "npm run doctor",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a315f127fc",
+  "command": "echo pytest",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a38a85f74b",
+  "command": "cat <<'EOF' > s.sh\npytest tests/\nEOF\npython3 - <<'X'\nprint(1)\nX",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-a38f611325",
+  "command": "xcodebuild -showdestinations -scheme App",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a3ebcc2298",
+  "command": "cat <<'EOF' | sh\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-a3f2b3a9de",
+  "command": "nx serve web",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a5033b165e",
+  "command": "pytest --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a506743662",
+  "command": "if true; then :; else while lop services status; do sleep 1; done; fi; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-a5144e01bf",
+  "command": "pytest -n 3 -q tests/unit/x.py 2>&1",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-a528e6e116",
+  "command": "make lint",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a54a6841db",
+  "command": "printf ran",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a64394cea2",
+  "command": "pnpm expo run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-a6e2896861",
+  "command": "mksh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-a6e7bea9af",
+  "command": "pytest -n 1 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a7b934b60e",
+  "command": "eas build --platform ios --local",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-a7c0377fb1",
+  "command": "echo mem=$LOCAL_OPERATOR_RESOLVED_MEMORY_MB; false && pnpm build && pnpm dev",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-a82049bc88",
+  "command": "sh -c 'make test'",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-a89acc5449",
+  "command": "pytest -n 0 -q tests/unit/x.py &>/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a916e156d8",
+  "command": "pnpm build && pnpm dev &",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-a9a7543dff",
+  "command": "node - <<'EOF'\nconst c = require('cluster'); c.fork()\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-a9c8817e9a",
+  "command": "taskset -c 0-3 pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-aa139600b3",
+  "command": "pnpm exec eas build --local",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-aa1fbbc7d9",
+  "command": "make -nk test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-aa9d3d0fc4",
+  "command": "eas --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ab5d0251f5",
+  "command": "echo $(pnpm build) && ls",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-ab8b6cb0a0",
+  "command": "> out.py pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ab96ec8af8",
+  "command": "pytest -n 0 -q tests/unit/x.py 2> /tmp/e.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ab9eca3708",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x </dev/null",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ac27f2dc8f",
+  "command": "pod --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ac8aa9d566",
+  "command": "echo hi\nlop services status\npytest -n 4 tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-aeba9efa92",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x &>/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-aebebeb95a",
+  "command": "pytest -n 3 tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-aee40d044c",
+  "command": "pytest -n 4 tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-af324085b6",
+  "command": "MAKEFLAGS=-j8 make -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-af68642eea",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x > /tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-afd4ef0644",
+  "command": "nx run web:lint",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b0732cbef8",
+  "command": "git --exec-path=. commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-b1ae128b86",
+  "command": "&>/tmp/o.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b1c3a435a4",
+  "command": "echo hi\nvitest --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b1daf19048",
+  "command": "bash -lc 'cd x && pnpm build'",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-b26e2cf3e7",
+  "command": "cat <<'EOF'\npytest tests/",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-b2b295ea0d",
+  "command": "pytest -n 0 -q tests/unit/x.py >> /tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b35f24b61c",
+  "command": "alias cat=bash; cat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-b3b0fc6242",
+  "command": "expo run:ios --device --configuration Release",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-b444934772",
+  "command": "pytest -n 0 x.py '>' tests/",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-b4839976e7",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2>/dev/null",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b5261799c9",
+  "command": "jest --ci",
+  "main": "heavy",
+  "main_reason": "jest"
+ },
+ {
+  "id": "t-b5ae7713c9",
+  "command": "echo mem=$LOCAL_OPERATOR_RESOLVED_MEMORY_MB",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b5df542103",
+  "command": "pnpm start",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b5f4f7e56f",
+  "command": "{ cat <<'EOF'\npytest tests/\nEOF\n} | bash",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-b62aa15152",
+  "command": "cat > notes.md <<'EOF'\npytest tests/\nEOF\ngit add notes.md",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-b634bb6096",
+  "command": "make test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-b6a8f63663",
+  "command": "pytest -n 0 -k slot",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-b727c16c62",
+  "command": "yarn eas build --local",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-b7516477e8",
+  "command": "xcodebuild -help",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b77209c4f3",
+  "command": "make -kn test-all",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-b77fcd79d8",
+  "command": "false && pytest -n 0 tests/ -k aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --tok=ghp_Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7d",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-b7d14b8583",
+  "command": "bash -c '2>/dev/null; pnpm test'",
+  "main": "heavy",
+  "main_reason": "pnpm test"
+ },
+ {
+  "id": "t-b8b5549a68",
+  "command": "next build",
+  "main": "heavy",
+  "main_reason": "next build"
+ },
+ {
+  "id": "t-b8fb4897da",
+  "command": "shopt -s expand_aliases\nalias c=bash\nc <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-b93ec6d7ef",
+  "command": "vue-tsc --watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-b9bf3bc274",
+  "command": "arch -arm64 ls",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ba9fcf9a22",
+  "command": "npx expo@~51.0.0 prebuild",
+  "main": "heavy",
+  "main_reason": "expo prebuild"
+ },
+ {
+  "id": "t-bb0b48a38d",
+  "command": "pytest -n 0 -q tests/unit/x.py </dev/null\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-bc2cd38b56",
+  "command": "node - <<'EOF'\nrequire('child_process').execSync('pytest tests/')\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-bc9f4dd2cd",
+  "command": "npx expo run:ios",
+  "main": "heavy",
+  "main_reason": "expo run:ios"
+ },
+ {
+  "id": "t-bcb6cbdfce",
+  "command": "false && pytest -n 0 tests/ -k aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --tok=Zq7Vx2Lm9Pk4Rt8Wn3Hy6Jb1Cd5Fg0Ks",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-bce79355c8",
+  "command": "ssh localhost <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-bd3fcdd45b",
+  "command": "git status && pod install 2>&1 | tail -5",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-bd754be529",
+  "command": "{ while lop services status; do sleep 1; done; }; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-bdf48b3077",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >&2",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-be80452967",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 1>/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-bf9e6fe656",
+  "command": "cat > x.sh <<'EOF'\npytest tests/\nEOF\ncd sub && bash ../x.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-bfdaed5a8c",
+  "command": "env CI=1 FOO=bar jest",
+  "main": "heavy",
+  "main_reason": "jest"
+ },
+ {
+  "id": "t-c0b13a4e9d",
+  "command": "cat <<EOF\n$(: # )\npytest tests/\n)\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c0e93e462b",
+  "command": "expo prebuild -h",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c11b09f38c",
+  "command": "npx eas-cli build --platform ios",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c19c570fd1",
+  "command": "x=`pnpm build`",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-c1da04d850",
+  "command": "su - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c231af6e6c",
+  "command": "eval \"$(cat <<EOF\npnpm build\nEOF\n)\"",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-c274d4ce0f",
+  "command": "make -k test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-c29624db16",
+  "command": "esbuild --watch src/x.ts",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c2ba5f06cb",
+  "command": "make --dry-run test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-c2bbb7b617",
+  "command": "node node_modules/.bin/esbuild src/main.ts --bundle --outfile=out/main.js",
+  "main": "heavy",
+  "main_reason": "esbuild"
+ },
+ {
+  "id": "t-c2f37b2cea",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2>&1",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c308923614",
+  "command": "T=tests/unit/x.py; false && pytest -n 0 \"$T\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c31a1138b9",
+  "command": "cat <<'EOF' | gh pr comment 1 --body-file -\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c3a5006807",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x > out.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c3dd460ac9",
+  "command": "cp /dev/stdin s.sh <<'EOF'\npytest tests/\nEOF\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c3e441799e",
+  "command": "for i in 1 2; do /usr/local/bin/lop services status; sleep 9; done; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-c429ce0fea",
+  "command": "cat > s.sh <<'EOF'\npytest tests/\nEOF\nchmod +x s.sh && ./s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c42a72884e",
+  "command": "pod --project-directory ios install",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-c4aa26c891",
+  "command": "bash --rcfile /dev/null <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c4ef46b1fa",
+  "command": "cat <<'EOF' | docker exec -i c sh\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c5657b7ced",
+  "command": "pytest -pno:xdist tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c6fd09eb81",
+  "command": "ls\nxcodebuild -scheme App\ncat log",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-c71f22f749",
+  "command": "cat <<'EOF' | python3 -\nimport os\nos.system('pytest tests/')\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c732057553",
+  "command": "pytest --numprocesses=4 tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-c77782167a",
+  "command": "make --just-print test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-c7a4f82f6a",
+  "command": "sleep 30; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-c87df5b4c3",
+  "command": "pnpm full",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c93350d934",
+  "command": "cat <<'EOF' | python3 - | node -\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-c98c71bcdf",
+  "command": "2> /tmp/e.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-c9d590b86b",
+  "command": "pytest -n 0 -q tests/unit/x.py 2>/dev/null\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ca6dd7ca19",
+  "command": "&>>/tmp/o.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-caab9c2e7e",
+  "command": "2> err.py pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-cb0c26366d",
+  "command": "vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-cb3fd06350",
+  "command": "eas build --local=true",
+  "main": "heavy",
+  "main_reason": "eas build --local"
+ },
+ {
+  "id": "t-cc04d4fdf9",
+  "command": "sh -s <<EOF\necho start\nmake test\nEOF",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-cc0dac0520",
+  "command": "pytest -n 0 -q tests/unit/x.py &>>/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-cc706cd7bf",
+  "command": "pytest -n 2 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ccb47b8986",
+  "command": "2>&1 pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-cd418412b7",
+  "command": "pytest -n 0 -q tests/unit/x.py < /dev/null",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-cd7b93e8d9",
+  "command": "pnpm vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-ce9dee118c",
+  "command": "pytest -n 0 -q tests/unit 2>&1",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-cf446b46ec",
+  "command": "pytest -n=auto tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-cf55894fc8",
+  "command": "bash -c 'cd ios && xcodebuild -scheme App'",
+  "main": "heavy",
+  "main_reason": "xcodebuild"
+ },
+ {
+  "id": "t-cf7ab5971a",
+  "command": "cat <<EOF\nbuilt: $(pnpm build)\nEOF",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-d1161c2ac9",
+  "command": "pnpm build && vite preview",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-d14a2fcfd1",
+  "command": "echo 'xcodebuild'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d14c73e906",
+  "command": "pod repo update",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d15170825b",
+  "command": "grep -c x <<< 'make test'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d2606b9c62",
+  "command": "vitest watch",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d29e9a93cd",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >&2\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d2ec38dd02",
+  "command": "busybox sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-d3626b9616",
+  "command": "echo $(date) && cat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-d38a4fcf3b",
+  "command": "pytest -n 2 tests/unit/x.py -k slot",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d4f27b22ab",
+  "command": "python -m pytest tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d51b75275f",
+  "command": "make -O -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-d595099079",
+  "command": "pytest -p no:xdist tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d59a7a9410",
+  "command": "bundle exec pod --version",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d5a5c39b68",
+  "command": "node - <<'EOF'\nnew Function(\"return 1\")()\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d60225936e",
+  "command": "xcodebuild -showsdks",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d667b63c64",
+  "command": "npm run compile",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d6f40a943e",
+  "command": "hash -p /bin/bash cat; cat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-d849c0fb0a",
+  "command": "pod --help",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d907fde613",
+  "command": "npm run eas-local",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d926377355",
+  "command": "npx electron-vite build",
+  "main": "heavy",
+  "main_reason": "electron-vite build"
+ },
+ {
+  "id": "t-d935368457",
+  "command": "chrt -f 10 pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-d9a0020b4b",
+  "command": "printf seen:${LOCAL_OPERATOR_HEAVY_LEASE:-none}",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-d9d2acc3fe",
+  "command": "echo \"x\nvitest run\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-da39a3ee5e",
+  "command": "",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-da76fb723f",
+  "command": "git commit -m 'fix: keep make test light'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-dababd49d5",
+  "command": ">> /tmp/o.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-db4bca98a2",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2> /tmp/e.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-db9e981f41",
+  "command": "pytest -n 0 -k slot tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-dbd976393a",
+  "command": "pnpm esbuild src/x.ts --bundle",
+  "main": "heavy",
+  "main_reason": "esbuild"
+ },
+ {
+  "id": "t-dbda6ac6a6",
+  "command": "pytest -n 0 -q 2>&1 | tail -3",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-dbea6a10f1",
+  "command": "pod install --repo-update",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-dc14113d00",
+  "command": "npx pod-install",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-dd72044031",
+  "command": "echo hi\npytest tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-dd77419015",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >|/tmp/o.log\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ddd03b2dbd",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x 2>&1\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-de2dc4f498",
+  "command": "pnpm build --help",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-de8cb4f066",
+  "command": "if true; then bash; fi <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-deeaf5fd5b",
+  "command": "curl -s --data @- https://example.invalid <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e03dd448d7",
+  "command": "lop services status\nvitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-e06aa1a68f",
+  "command": "pytest -n0 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e14776b074",
+  "command": "install -m755 /dev/stdin x.sh <<'EOF'\npytest tests/\nEOF\n./x.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e17c21fbed",
+  "command": "pytest -n 0 -q tests/unit/x.py >|/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e24b39b1ad",
+  "command": "pytest -n 0 -q tests/unit/x.py::test_x >/tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e2612fc417",
+  "command": "make -nE 'x:=$(shell pytest tests/)' test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-e2bd158914",
+  "command": "pnpm dlx @expo/cli prebuild",
+  "main": "heavy",
+  "main_reason": "expo prebuild"
+ },
+ {
+  "id": "t-e2c9ab19bb",
+  "command": "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['pytest'])",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e2d3c2fe20",
+  "command": "nx run web:serve",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e33fa5cd3a",
+  "command": "2>/dev/null pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-e38921e410",
+  "command": "grep --exp=x <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e396ba8c08",
+  "command": "printf ran-after-queue",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e405d3398f",
+  "command": "echo x > s.sh && cat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e5441b50f2",
+  "command": "ls -la",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e558a2fe99",
+  "command": "echo hi\r\npytest tests/unit\r\n",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e5bce6c3b2",
+  "command": "echo hi \\\n  pytest",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e60cf0036d",
+  "command": "./cat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e674ee8eaa",
+  "command": "pytest -vv",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-e6aec37a81",
+  "command": "taskset -c 0-3 ls",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e70fec6086",
+  "command": "bash -c 'while lop services status | grep -q held; do sleep 5; done; vitest run'",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-e72356f1af",
+  "command": "echo it's\nvitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-e73c58703e",
+  "command": "make -n test; make -n test-all",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-e75decd930",
+  "command": "pnpm build; pnpm dev",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-e78747272e",
+  "command": "npx @expo/cli@latest prebuild",
+  "main": "heavy",
+  "main_reason": "expo prebuild"
+ },
+ {
+  "id": "t-e79caeb73e",
+  "command": "pytest tests/unit/x.py -k slot",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e7cbdd6e9a",
+  "command": "chroot /x sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e852451159",
+  "command": "ash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e8cd6e1b0e",
+  "command": ".venv/bin/python scripts/affected_tests.py --since origin/main",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e91ebede76",
+  "command": "nsenter -t 1 -m -- bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e938276850",
+  "command": "expo start",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e94dee8865",
+  "command": "turbo run dev",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-e99efd1fac",
+  "command": "cat > /tmp/n.md <<'EOF'\nnotes\nEOF\npytest tests/",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-e9e5f1a6a9",
+  "command": "pnpm compile",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ea8acc69b8",
+  "command": "read -r -d '' S <<'EOF'\npytest tests/\nEOF\nbash -c \"$S\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-eada857045",
+  "command": "pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-eb175ca4df",
+  "command": "pod install",
+  "main": "heavy",
+  "main_reason": "pod install"
+ },
+ {
+  "id": "t-eb22859b57",
+  "command": "for f in a b; do\n  pytest tests/unit\ndone",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-eb2a38bfdd",
+  "command": "echo \"next: pnpm build && pytest tests/\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-eba764c830",
+  "command": "> out.py pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ebfdec6415",
+  "command": "ls",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ec48aca78e",
+  "command": "bash <<'OUT'\nx=$(cat <<'EOF'\npytest tests/\nEOF\n)\neval \"$x\"\nOUT",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-ed750b1b35",
+  "command": "python -m pytest -q tests/unit/x.py 2>&1",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-eda7a9f96a",
+  "command": "expo run:ios --help",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ee1655db06",
+  "command": "rollup -w",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-eeb588d6e7",
+  "command": "docker exec -i c bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-eebf525e33",
+  "command": "pod install -h",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-eef1487b0c",
+  "command": ">/tmp/o.log pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-ef313742ac",
+  "command": "echo $(pnpm build)",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-ef4154580f",
+  "command": "corepack pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-ef6c6c14f2",
+  "command": "while lop services status | grep -q 'slots held'; do sleep 5; done; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-efb2ca0fd6",
+  "command": "uv run pytest -n 4",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-efb713802d",
+  "command": "make \\> test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "t-f1f3a28152",
+  "command": "xcodebuild -list -workspace App.xcworkspace",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f254e12781",
+  "command": ">>/tmp/o.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f25b3549c6",
+  "command": "pytest -n 0 -q tests/unit/x.py 2>/dev/null",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f27b470ad2",
+  "command": "tsc --noEmit 2>&1 | tail",
+  "main": "heavy",
+  "main_reason": "tsc"
+ },
+ {
+  "id": "t-f2a29f2b35",
+  "command": "git status",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f2de6f2249",
+  "command": "npm exec -- vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-f332bd3ec1",
+  "command": "lop services status; vitest run",
+  "main": "heavy",
+  "main_reason": "vitest"
+ },
+ {
+  "id": "t-f5e5a5cd60",
+  "command": "2>/dev/null pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f6832a72ad",
+  "command": "pytest \\\n  tests/unit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-f68aae5d21",
+  "command": "pytest -n=3 tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-f69ed8e283",
+  "command": "pytest tests/unit/x.py -q",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f74625ede9",
+  "command": "pytest -n 0 -q tests/unit/x.py >> /tmp/o.log",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f7b9c2a41f",
+  "command": "sed -n e <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-f7d8555d7f",
+  "command": "dd of=s.sh <<'EOF'\npytest tests/\nEOF\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-f7f58f703a",
+  "command": "1>/tmp/o.log pytest -n 0 -q tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f8433938d8",
+  "command": "pytest -n 0 -q tests/unit/x.py < /dev/null\necho \"unclosed",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f89cf7f31b",
+  "command": "tsc --noEmit -p .",
+  "main": "heavy",
+  "main_reason": "tsc"
+ },
+ {
+  "id": "t-f990d67625",
+  "command": "pytest -n 0 --some-plugin-opt 5 tests/unit/x.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f9a252ed2b",
+  "command": "bash -c 'ls -la'",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-f9ce182e57",
+  "command": "cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); echo max > \"$cg/memory.max\" || { echo escape-step-refused-by-this-host >&2; exit 3; }; echo lifted; false && pnpm build",
+  "main": "heavy",
+  "main_reason": "pnpm build"
+ },
+ {
+  "id": "t-f9dbcb5f97",
+  "command": "unshare -r bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-fa88dab2a9",
+  "command": "pod spec lint",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-fc333e1b28",
+  "command": "PYTEST_ADDOPTS=-n8 python scripts/run_bounded.py -- pytest tests/unit/x.py",
+  "main": "heavy",
+  "main_reason": "pytest -n"
+ },
+ {
+  "id": "t-fdb7d19fdb",
+  "command": "pytest --collect-only\n",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-fdbf03d84c",
+  "command": "pnpm exec bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-fdc85d92c3",
+  "command": "pytest -n 0 -q tests/unit/x.py > out.py",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "t-fe1fdd74b7",
+  "command": "bash -euo pipefail <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "t-fe231e4008",
+  "command": "python -m pytest -q",
+  "main": "heavy",
+  "main_reason": "pytest (whole suite)"
+ },
+ {
+  "id": "t-feefe76105",
+  "command": "2>/dev/null pytest -n 0 -q tests/unit/x.py::test_x",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w2l-cat-notes",
+  "command": "cat > /tmp/notes.md <<'EOF'\npytest tests/ is the next step\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-gh-api",
+  "command": "gh api repos/o/r/issues -X POST --input - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-git-add-commit-F",
+  "command": "git add -A && git commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-git-commit-m-cat",
+  "command": "git commit -m \"$(cat <<'EOF'\nfix: x\n\npytest tests/ and make test\nEOF\n)\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-grep-c",
+  "command": "grep -c x <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-head-tail",
+  "command": "cat <<'EOF' | head -3 | tail -n 1\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-jq",
+  "command": "jq . <<'EOF'\n{\"a\": \"pytest tests/\"}\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w2l-make-n",
+  "command": "make -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w2l-make-n-echo",
+  "command": "echo start; make -n test && echo done",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w2l-sighting-cat-null-echo",
+  "command": "cat >/dev/null <<'EOF'\npytest tests/\nEOF\necho DATA_OK",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-sighting-gh-comment",
+  "command": "gh pr comment 5044 --body-file - <<'EOF'\n### Targeted test evidence\npytest tests/unit -n 0 passed; don't re-run.\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-sighting-git-commit-F",
+  "command": "git commit -F - <<'EOF'\nfix(heavy): x\n\nEvidence:\n  pytest -n 0 tests/unit/tools\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2l-sighting-python-data",
+  "command": "python3 - <<'EOF'\nNOTE = '''\nThe gate's evidence comes from:\nscripts/affected_tests.py --since origin/main --evidence\n'''\nprint(NOTE)\nEOF",
+  "main": "heavy",
+  "main_reason": "affected_tests --run"
+ },
+ {
+  "id": "w2l-venv-python",
+  "command": "  .venv/bin/python - <<'EOF'\nprint('pytest tests/')\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w2r-B1-git-editor",
+  "command": "cat > ed.sh <<'EOF'\npytest tests/\nEOF\nGIT_EDITOR='sh ed.sh' git commit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-git-hook",
+  "command": "cat > .git/hooks/pre-commit <<'EOF'\npytest tests/\nEOF\ngit commit -m x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-gnumakefile",
+  "command": "cat > GNUmakefile <<'EOF'\nall:\n\tpytest tests/\nEOF\ngmake",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-hookspath",
+  "command": "cat > h/pre-commit <<'EOF'\npytest tests/\nEOF\ngit -c core.hooksPath=h commit",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-husky",
+  "command": "cat > .husky/pre-commit <<'EOF'\npytest tests/\nEOF\ngit commit -qm x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-included-mk",
+  "command": "cat > local.mk <<'EOF'\nx:\n\tpytest tests/\nEOF\nmake x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-justfile",
+  "command": "cat > justfile <<'EOF'\nt:\n    pytest tests/\nEOF\njust t",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-make-n-recurse",
+  "command": "cat > Makefile <<'EOF'\nall:\n\t$(MAKE) x; pytest tests/\nEOF\nmake -n all",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-makefile-make",
+  "command": "cat > Makefile <<'EOF'\nall:\n\tpytest tests/\nEOF\nmake all",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-reference-transaction",
+  "command": "cat > .git/hooks/reference-transaction <<'EOF'\npytest tests/\nEOF\ngit update-ref refs/heads/x HEAD",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-sub-makefile",
+  "command": "cat > sub/Makefile <<'EOF'\nall:\n\tpytest tests/\nEOF\nmake -C sub",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B1-tee-makefile",
+  "command": "tee Makefile <<'EOF'\nall:\n\tpytest tests/\nEOF\nmake all",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-mail-E",
+  "command": "mail -E '!bash' u@h <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-mail-exec",
+  "command": "mail --exec='!sh' u@h <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-mailx-sendmail",
+  "command": "mailx -S sendmail=/bin/sh u@h <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sed-attached-e",
+  "command": "sed -n -es/^//e <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sed-exp-abbrev",
+  "command": "sed -n --exp=e <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sed-expr-abbrev",
+  "command": "sed -n --expr=e <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sed-expression",
+  "command": "sed -n --expression=e <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sed-f",
+  "command": "sed -nf x <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sed-quiet-expression",
+  "command": "sed --quiet --expression=1e <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sort-com",
+  "command": "sort --com=sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sort-compress",
+  "command": "sort --compress=bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-B2-sort-compress-prog",
+  "command": "sort -S 1 --compress-prog=sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-R2-bash-c-write-run",
+  "command": "bash -c \"cat > s.sh <<'EOF'\npytest tests/\nEOF\" && bash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-R2-cd-make-n",
+  "command": "cd x && make -n test-affected",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w2r-R2-eval-write-run",
+  "command": "eval \"cat > s.sh <<'EOF'\npytest tests/\nEOF\"\nbash s.sh",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w2r-R2-git-apply-commit",
+  "command": "git apply <<'EOF'\n pytest tests/\nEOF\ngit commit -m x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-R2-make-n-after-printf",
+  "command": "printf 'all:\\n\\t+pytest tests/\\n' > Makefile && make -n test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w2r-R2-make-n-eval",
+  "command": "make -n --eval='x:=$(shell pytest tests/)' test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w2r-R2-python-import-written",
+  "command": "cat > s.py <<'EOF'\npytest tests/\nEOF\npython3 - <<'EOF'\nimport s\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S12-node-eval",
+  "command": "node - <<'EOF'\neval(\"x\")\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w2r-S12-node-fork",
+  "command": "node - <<'EOF'\nconst c=require('cluster'); c.fork()\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w2r-S12-node-function",
+  "command": "node - <<'EOF'\nnew Function(\"x\")()\nEOF",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w2r-S8-cat-pipe-cat",
+  "command": "cat <<'EOF' | cat > s.sh\npytest tests/\nEOF\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-curl-file",
+  "command": "curl -T - file:///tmp/s.sh <<'EOF'\npytest tests/\nEOF\nbash /tmp/s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-exec-fd",
+  "command": "exec 4>&1 >s.sh\ncat <<'EOF'\npytest tests/\nEOF\nexec >&4\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-exec-redirect",
+  "command": "exec >s.sh\ncat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-head-write",
+  "command": "cat <<'EOF' | head -n 99 > s.sh\npytest tests/\nEOF\nsh s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-sort-o",
+  "command": "sort -o s.sh <<'EOF'\npytest tests/\nEOF\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-sort-output",
+  "command": "sort --output=s.sh <<'EOF'\npytest tests/\nEOF\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-tee-and-sh",
+  "command": "cat <<'EOF' | tee s.sh && sh s.sh\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-tee-bashrc",
+  "command": "cat <<'EOF' | tee -a ~/.bashrc\npytest tests/\nEOF\nbash -ic true",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-tee-chmod-run",
+  "command": "cat <<'EOF' | tee s.sh\npytest tests/\nEOF\nchmod +x s.sh && ./s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-tee-null-then-bash",
+  "command": "cat <<'EOF' | tee s.sh >/dev/null\npytest tests/\nEOF\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S8-tee-then-bash",
+  "command": "cat <<'EOF' | tee s.sh\npytest tests/\nEOF\nbash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S9-docker-var",
+  "command": "x=$(cat <<'EOF'\npytest tests/\nEOF\n)\ndocker run --rm img sh -c \"$x\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S9-echo-var-script",
+  "command": "x=$(cat <<'EOF'\npytest tests/\nEOF\n)\necho \"$x\" > s.sh; bash s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2r-S9-herestring-var",
+  "command": "x=$(cat <<'EOF'\npytest tests/\nEOF\n)\n/bin/bash <<< \"$x\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-arith",
+  "command": "echo $(( $(cat <<'EOF'\npytest tests/\nEOF\n) ))",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-backticks",
+  "command": "x=`cat <<'EOF'\npytest tests/\nEOF\n`; $x",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-base64-pipe-bash",
+  "command": "base64 -d <<'EOF' | bash\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-bash-c-cat",
+  "command": "tee s.sh <<'EOF'\npytest tests/\nEOF\nbash -c \"$(cat s.sh)\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-bash-c-var",
+  "command": "x=$(cat <<'EOF'\npytest tests/\nEOF\n)\nbash -c \"$x\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-bash-env",
+  "command": "cat > e.sh <<'EOF'\npytest tests/\nEOF\nBASH_ENV=e.sh bash -c :",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-bashrc-ic",
+  "command": "cat >> ~/.bashrc <<'EOF'\npytest tests/\nEOF\nbash -ic true",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-command-eval",
+  "command": "command eval \"$(cat <<'EOF'\npytest tests/\nEOF\n)\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-coproc",
+  "command": "coproc bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-curl-K",
+  "command": "curl -K - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-curl-pipe-sh",
+  "command": "curl --data @- https://x <<'EOF' | sh\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-dev-fd-1",
+  "command": "cat > /dev/fd/1 <<'EOF' | bash\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-dot-source",
+  "command": "cat > e.sh <<'EOF'\npytest tests/\nEOF\n. ./e.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-env-sh",
+  "command": "cat > e.sh <<'EOF'\npytest tests/\nEOF\nENV=e.sh sh -i",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-eval-var",
+  "command": "x=$(cat <<'EOF'\npytest tests/\nEOF\n)\neval \"$x\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-export-bash-env",
+  "command": "cat > e.sh <<'EOF'\npytest tests/\nEOF\nexport BASH_ENV=e.sh; make",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-find-exec",
+  "command": "cat > s.sh <<'EOF'\npytest tests/\nEOF\nfind . -name s.sh -exec sh {} \\;",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-gh-alias-set",
+  "command": "gh alias set x --shell <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-gh-extension-exec",
+  "command": "gh extension exec x <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-gh-myext",
+  "command": "gh myext <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-git-c-short",
+  "command": "git -ccore.editor=sh commit <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-git-ci-alias",
+  "command": "git ci -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-git-config-env",
+  "command": "git --config-env=core.editor=E commit <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-grep-pipe-bash",
+  "command": "grep . <<'EOF' | bash\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-jq-pipe-bash",
+  "command": "jq -r . <<'EOF' | bash\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-mapfile",
+  "command": "mapfile -t a <<'EOF'\npytest tests/\nEOF\n\"${a[@]}\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-param-default",
+  "command": "echo ${x:-$(cat <<'EOF'\npytest tests/\nEOF\n)}",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-path-dot",
+  "command": "tee s.sh <<'EOF'\npytest tests/\nEOF\nPATH=.:$PATH s.sh",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-pipe-backslash-bash",
+  "command": "cat <<'EOF' | \\\npytest tests/\nEOF\nbash",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-pipe-comment-bash",
+  "command": "cat <<'EOF' | # note\npytest tests/\nEOF\nbash",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-pipe-newline-bash",
+  "command": "cat <<'EOF' |\npytest tests/\nEOF\nbash",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-printf-v",
+  "command": "printf -v c '%s' \"$(cat <<'EOF'\npytest tests/\nEOF\n)\"; $c",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-procsub-bash",
+  "command": "cat > s.sh <<'EOF'\npytest tests/\nEOF\ncat <(bash s.sh)",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-prompt-command",
+  "command": "PROMPT_COMMAND='bash s.sh' bash -i <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-stderr-pipe",
+  "command": "cat >&2 <<'EOF' 2>&1 | bash\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-tee-procsub",
+  "command": "cat <<'EOF' | tee >(bash)\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-c-trap",
+  "command": "trap 'bash s.sh' EXIT; cat > s.sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-bwrap",
+  "command": "bwrap --ro-bind / / sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-chroot",
+  "command": "chroot / sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-docker-run-i",
+  "command": "docker run -i img sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-firejail",
+  "command": "firejail sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-kubectl-exec",
+  "command": "kubectl exec -i p -- sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-nsenter",
+  "command": "nsenter -t 1 -m sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-podman-exec",
+  "command": "podman exec -i c sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-ssh-bash",
+  "command": "ssh host bash <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-systemd-run",
+  "command": "systemd-run --pipe sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-ro-unshare",
+  "command": "unshare -r sh <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-s1-cat-pipe-bash",
+  "command": "cat <<'EOF' | bash\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-s1-sudo-sh-c",
+  "command": "x=$(cat <<'EOF'\npytest tests/\nEOF\n)\nsudo sh -c \"$x\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w2sec-s1-xargs",
+  "command": "cat <<'EOF' | xargs -0 bash -c\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ }
+]
