@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from local_operator.i18n import resolve
+from local_operator.i18n.keys import wire_harness_import_detail as details
+from local_operator.i18n.messages import render
 from local_operator.server.app import app
 
 
@@ -94,6 +99,67 @@ def test_import_routes_end_to_end(omp_store, monkeypatch, batch):
         settled = client.delete(f"/v1/desktop/imports/jobs/{job_id}", headers=headers)
         assert settled.status_code == 200
         assert settled.json()["result"]["job_id"] == job_id
+
+
+def test_chatgpt_desktop_lists_hostile_unicode_and_localizes_warning_details(isolated, monkeypatch):
+    _, config = isolated
+    # Exercise the real locale resolver and catalogue, independently of which
+    # audited locales this build makes selectable.
+    monkeypatch.setattr(resolve, "shipped_locales", lambda: ("en", "es"))
+    monkeypatch.setenv("LOP_LANG", "es")
+    assert resolve.resolve_language() == "es"
+    fixture = Path(__file__).parent / "fixtures" / "chatgpt" / "conversations-000.json"
+    records = json.loads(fixture.read_bytes())
+    records[0]["title"] = "Lone high \ud800 next to real emoji 😀"
+    inbox = config / "imports" / "inbox" / "chatgpt"
+    inbox.mkdir(parents=True)
+    (inbox / fixture.name).write_text(json.dumps(records), encoding="utf-8")
+    bad_name = "conversations-999.json"
+    (inbox / bad_name).write_text('[{"title":"SYNTHETIC_PARSE_CONTEXT"', encoding="utf-8")
+    base = "/v1/desktop/imports"
+    headers = {"Authorization": "Bearer token"}
+    body = {"sources": ["chatgpt"], "all": True, "include_memory": False}
+
+    warning = details.chatgpt_archive_unreadable(file=bad_name)
+    archive_copy = render(warning.code, warning.params, locale="es")
+    assert archive_copy != render(warning.code, warning.params, locale="en")
+    unicode_warning = details.chatgpt_malformed_unicode()
+    unicode_copy = render(unicode_warning.code, unicode_warning.params, locale="es")
+    with _client(monkeypatch, config) as client:
+        assert client.get(f"{base}/sessions?source=chatgpt").status_code == 401
+        sources = client.get(f"{base}/sources", headers=headers)
+        assert sources.status_code == 200 and bad_name not in sources.text
+        sessions = client.get(f"{base}/sessions?source=chatgpt", headers=headers)
+        assert sessions.status_code == 200
+        rows = {row["source_id"]: row for row in sessions.json()["result"]["sessions"]}
+        assert rows["paper-fold"]["title"] == "Lone high � next to real emoji 😀"
+        assert rows["paper-cut"]["title"] == "Paper shapes"
+        assert unicode_copy in rows["paper-fold"]["warnings"]
+        sessions_before = set((config / "sessions").glob("*"))
+        preview = client.post(f"{base}/preview", json=body, headers=headers)
+        assert preview.status_code == 200
+        # Server startup may create the directory, not any imported session.
+        assert set((config / "sessions").glob("*")) == sessions_before
+        report = preview.json()["result"]
+        assert report["total_sessions"] == 2
+        assert archive_copy in [row["message"] for row in report["warnings"]]
+        assert "SYNTHETIC_PARSE_CONTEXT" not in preview.text
+        assert "snapshot_digest" not in sessions.text and "snapshot_identities" not in preview.text
+
+        started = client.post(f"{base}/jobs", json=body, headers=headers)
+        assert started.status_code == 200
+        job_path = f"{base}/jobs/{started.json()['result']['job_id']}"
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            polled = client.get(job_path, headers=headers)
+            assert polled.status_code == 200
+            outcome = polled.json()["result"]
+            if outcome["state"] in ("done", "failed", "cancelled"):
+                break
+            time.sleep(0.02)
+        assert outcome["state"] == "done"
+        assert archive_copy in [row["message"] for row in outcome["result"]["warnings"]]
+        assert any(unicode_copy in row["warnings"] for row in outcome["result"]["sessions"])
 
 
 def test_import_routes_reject_invalid_batch_marker_and_wrong_bearer(isolated, monkeypatch):

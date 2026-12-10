@@ -23,11 +23,13 @@ from local_operator.harness.types import (
     ToolExecutionEndEvent,
     ToolResult,
 )
+from local_operator.harness_import import manifest
 from local_operator.harness_import.jobs import JOBS
 from local_operator.harness_import.service import (
     HarnessImportService,
     target_session_id,
 )
+from local_operator.harness_import.sources.chatgpt import ChatGPTAdapter
 from local_operator.harness_import.sources.omp import OmpAdapter, encode_cwd
 from local_operator.harness_import.types import ImportResult, SourceSession
 from local_operator.memory import MemoryIdentity, MemoryStore
@@ -83,6 +85,8 @@ async def _agent_wire(
     args: dict[str, Any],
     *,
     follow: Callable[[str], dict[str, Any] | None] | None = None,
+    history: list[Message | CustomMessage] | None = None,
+    provider_inputs: list[dict[str, Any]] | None = None,
 ) -> tuple[list[ToolResult], dict[str, str]]:
     # Stub the provider, not the path to it: only the actual Responses wire
     # text can drive the next call. ToolResult.details is host-only.
@@ -91,7 +95,10 @@ async def _agent_wire(
     wire: dict[str, str] = {}
 
     async def stream(request: ChatRequest, _signal):
-        for item in _messages_to_openai_responses(request.messages, request.model, request=request):
+        payload = _messages_to_openai_responses(request.messages, request.model, request=request)
+        if provider_inputs is not None:
+            provider_inputs.extend(payload)
+        for item in payload:
             if item.get("type") == "function_call_output":
                 output = item["output"]
                 assert isinstance(output, str)
@@ -114,7 +121,7 @@ async def _agent_wire(
     variables = VariableStore(env={})
     results: list[ToolResult] = []
     async for event in AgentLoop().run(
-        [Message.user("Import the requested conversations")],
+        [*(history or ()), Message.user("Import the requested conversations")],
         LoopContext(tools=[tool], tool_context=context),
         make_config(
             stream,
@@ -520,6 +527,165 @@ async def test_agent_loop_one_chatgpt_approval_imports_only_previewed_ids(import
         "Fold **once** (`a < b`).",
     ]
     assert shard.read_bytes() == fixture.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_binds_staged_content_but_imports_unchanged_sibling(
+    import_home, monkeypatch
+):
+    home, config = import_home
+    inbox = config / "imports" / "inbox" / "chatgpt"
+    inbox.mkdir(parents=True)
+    shard = inbox / "conversations.json"
+    fold, cut = json.loads((FIXTURES / "chatgpt" / "conversations-000.json").read_bytes())
+    promoted = {**cut, "conversation_id": "promoted", "current_node": "missing"}
+    unchanged = {**cut, "conversation_id": "unchanged"}
+    records = [fold, promoted, unchanged]
+    shard.write_text(json.dumps(records), encoding="utf-8")
+    initial_digests = {hashlib.sha256(json.dumps(row).encode()).hexdigest() for row in records}
+    selector = {"source": "chatgpt", "all": True, "include_memory": True}
+    memory_cohorts: list[set[str]] = []
+    real_read_memory = ChatGPTAdapter.read_memory
+
+    def observe_memory(adapter, sessions):
+        memory_cohorts.append({row.source_id for row in sessions})
+        return real_read_memory(adapter, sessions)
+
+    monkeypatch.setattr(ChatGPTAdapter, "read_memory", observe_memory)
+    restaged_marker = "SYNTHETIC_UNAPPROVED_REPLAY"
+    approvals: list[str] = []
+
+    async def approve(_name: str, summary: str) -> bool:
+        assert not JOBS.jobs and not (config / "sessions").exists()
+        approvals.append(summary)
+        # A same-ID rewrite AND an unsupported -> full change while the card
+        # is open must both fail, without pinning the whole shard's identity.
+        fold["mapping"]["active-answer"]["message"]["metadata"]["model_dil_v2"][
+            "fallbackMarkdown"
+        ] = restaged_marker
+        promoted["current_node"] = cut["current_node"]
+        shard.write_text(json.dumps(list(reversed(records))), encoding="utf-8")
+        return True
+
+    def follow(preview: str) -> dict[str, Any]:
+        token = _WIRE_HANDLE.search(preview)
+        assert token and "3 matched session(s)" in preview and "1 matched without" in preview
+        assert not approvals and not (config / "sessions").exists()
+        return dict(op="import", confirm=True, preview_token=token[1], **selector)
+
+    owner = ToolContext(cwd=str(home), session_id="restaging-wire", request_approval=approve)
+    results, wire = await _agent_wire(owner, {"op": "preview", **selector}, follow=follow)
+    assert len(results) == 2 and len(approvals) == 1 and "3 selected: ChatGPT" in approvals[0]
+    job_id = await _wait_for_job(results[1])
+    status_results, status_wire = await _agent_wire(owner, {"op": "status", "job_id": job_id})
+    (status,) = status_results
+    reported = _details(status)["result"]
+    assert memory_cohorts == [{"paper-fold", "promoted", "unchanged"}, {"unchanged"}]
+    assert {row["source_id"]: row["outcome"] for row in reported["sessions"]} == {
+        "paper-fold": "failed",
+        "promoted": "failed",
+        "unchanged": "imported",
+    }
+    assert {
+        row["session_id"] for row in reported["warnings"]
+        if row["code"] == "snapshot_changed_since_preview"
+    } == {"paper-fold", "promoted"}
+    assert {p.name for p in (config / "sessions").iterdir()} == {
+        target_session_id("chatgpt", "unchanged")
+    }
+    public = json.dumps([_details(results[0]), wire, status_wire, reported])
+    assert restaged_marker not in public
+    final_digests = {hashlib.sha256(json.dumps(row).encode()).hexdigest() for row in records}
+    assert all(digest not in public for digest in initial_digests | final_digests)
+    assert "snapshot_digest" not in public and "snapshot_identities" not in public
+    assert json.loads(shard.read_bytes()) == list(reversed(records))
+
+
+@pytest.mark.asyncio
+async def test_agent_import_replays_only_visible_redacted_chatgpt_text(import_home):
+    home, config = import_home
+    inbox = config / "imports" / "inbox" / "chatgpt"
+    inbox.mkdir(parents=True)
+    shard = inbox / "conversations.json"
+    raw = json.loads((FIXTURES / "chatgpt" / "conversations-000.json").read_bytes())[0]
+    nodes = raw["mapping"]
+    assignment_value = "Z" * 40  # Synthetic shape, not a real credential.
+    nodes["prompt"]["message"]["content"]["parts"] = [
+        "Line one.\nLine two.\nOPENAI_API_",
+        {"content_type": "text", "text": "KEY=" + assignment_value[:19]},
+        assignment_value[19:] + "\n\nOrdinary ",
+        "multipart text.",
+    ]
+    answer = nodes["active-answer"]["message"]
+    answer["channel"] = "final"
+    answer["metadata"]["model_dil_v2"]["fallbackMarkdown"] = " \n "
+    answer["content"]["parts"] = ["Plain answer.\n", "Emoji: \ud83d", "\ude00; lone: \ud800"]
+    private_markers = ("SYNTH_PRIVATE_ANALYSIS", "SYNTH_AMBIGUOUS_CHANNEL")
+    for node, parent, channel, text in (
+        ("commentary", "active-answer", "commentary", "Visible commentary."),
+        ("ambiguous", "commentary", "scratchpad", private_markers[1]),
+        ("analysis-leaf", "ambiguous", "analysis", private_markers[0]),
+    ):
+        nodes[node] = {
+            "id": node,
+            "parent": parent,
+            "message": {
+                "author": {"role": "assistant"},
+                "recipient": "all",
+                "channel": channel,
+                "content": {"content_type": "text", "parts": [text]},
+            },
+        }
+    raw["current_node"] = "analysis-leaf"
+    shard.write_text(json.dumps([raw]), encoding="utf-8")
+    before = _sha(shard)
+    selector = {"source": "chatgpt", "all": True, "include_memory": False}
+    approvals: list[str] = []
+
+    async def approve(_name: str, summary: str) -> bool:
+        assert not JOBS.jobs and not (config / "sessions").exists()
+        approvals.append(summary)
+        return True
+
+    def follow(preview: str) -> dict[str, Any]:
+        token = _WIRE_HANDLE.search(preview)
+        assert token and not approvals
+        return dict(op="import", confirm=True, preview_token=token[1], **selector)
+
+    owner = ToolContext(cwd=str(home), session_id="visible-replay", request_approval=approve)
+    results, wire = await _agent_wire(owner, {"op": "preview", **selector}, follow=follow)
+    assert len(results) == 2 and len(approvals) == 1
+    job_id = await _wait_for_job(results[1])
+    target = config / "sessions" / target_session_id("chatgpt", "paper-fold")
+    history = Transcript(target).build_llm_history()
+    turns = [(message.role, message.text) for message in history if isinstance(message, Message)]
+    assert turns == [
+        (
+            "user",
+            f"Line one.\nLine two.\nOPENAI_API_KEY={REDACTION_MARKER}\n\nOrdinary multipart text.",
+        ),
+        ("assistant", "Plain answer.\nEmoji: 😀; lone: �"),
+        ("assistant", "Visible commentary."),
+    ]
+    receipt = manifest.read_manifest(target)
+    assert receipt is not None and receipt["active_leaf_source_id"] == "analysis-leaf"
+    assert receipt["active_branch_source_ids"][:4] == [
+        "analysis-leaf", "ambiguous", "commentary", "active-answer"
+    ]
+    # Exercise actual provider serialization of the imported native history,
+    # not only the masked report returned by the tool.
+    provider_inputs: list[dict[str, Any]] = []
+    status_results, status_wire = await _agent_wire(
+        owner, {"op": "status", "job_id": job_id}, history=history, provider_inputs=provider_inputs
+    )
+    assert _details(status_results[0])["result"]["redactions"] == 1
+    native = b"".join(path.read_bytes() for path in target.iterdir() if path.is_file())
+    wire_text = json.dumps([wire, status_wire, provider_inputs], ensure_ascii=False)
+    assert "Visible commentary." in wire_text and "Emoji: 😀; lone: �" in wire_text
+    assert REDACTION_MARKER in wire_text
+    for marker in (*private_markers, assignment_value[:19], assignment_value[19:]):
+        assert marker not in wire_text and marker.encode() not in native
+    assert _sha(shard) == before
 
 
 @pytest.mark.asyncio

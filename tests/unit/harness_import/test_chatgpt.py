@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +128,117 @@ async def test_bulk_snapshot_import_and_native_reopen(staged, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_scans_bounded_chunks_and_seeks_only_one_record_per_mapped_row(staged, monkeypatch):
+    config, archive, records = staged
+    # Force every lexer state across chunks, including a multibyte character,
+    # escaped quote/backslash, nested arrays, and harmless non-object records.
+    records[0]["title"] = 'Astral 😀 "quote" and \\ [braces]'
+    records[0]["extra"] = {"nested": [1, [False, {"end": "]} ]"}]]}
+    payloads = [
+        json.dumps(record, ensure_ascii=False).encode() for record in (True, *records, [1, "["], 3)
+    ]
+    payload = b"\xef\xbb\xbf \r\n [ \n " + b", \r\n ".join(payloads) + b"\n ] \r\n"
+    archive.write_bytes(payload)
+    monkeypatch.setattr(chatgpt, "_SCAN_CHUNK_BYTES", 1)
+    real_open = chatgpt._open_archive
+    scans: list[list[tuple[int, int]]] = []
+    seeks: list[list[tuple[int, int]]] = []
+
+    @contextmanager
+    def observe(inbox, name, expected=None):
+        with real_open(inbox, name, expected) as (handle, stamp):
+            reads: list[tuple[int, int]] = []
+            (seeks if expected is not None else scans).append(reads)
+
+            class ObservedFile:
+                def read(self, count):
+                    reads.append((handle.tell(), count))
+                    return handle.read(count)
+
+                def seek(self, offset):
+                    return handle.seek(offset)
+
+            yield ObservedFile(), stamp
+
+    monkeypatch.setattr(chatgpt, "_open_archive", observe)
+    importer = HarnessImportService(config)
+    listed = await importer.list_sessions("chatgpt")
+    assert [row.source_id for row in listed] == ["paper-cut", "paper-fold"]
+    assert listed[1].title == records[0]["title"] and not seeks and len(scans) == 1
+    for record, row in zip(reversed(payloads[1:3]), listed, strict=True):
+        assert isinstance(row, chatgpt._ChatGPTSession)
+        assert not getattr(row, "events", None) and not row.snapshot_sha256
+        assert (row.record_offset, row.record_length) == (payload.index(record), len(record))
+
+    preview = await importer.preview(_REQUEST)
+    assert not seeks and len(scans) == 2 and preview.total_messages == 4
+    assert len(preview.snapshot_identities) == 2 and "snapshot_identities" not in preview.to_dict()
+    result = await importer.import_sessions(_REQUEST)
+    assert result.messages == 4 and len(scans) == 3
+    expected_seeks = [[(payload.index(record), len(record))] for record in payloads[1:3]]
+    assert sorted(seeks) == sorted(expected_seeks)
+    for reads in scans:
+        assert reads[0] == (0, 3)  # optional UTF-8 BOM
+        assert reads[1:] == [(offset, 1) for offset in range(3, len(payload))]
+    assert archive.read_bytes() == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_tail", [b",]", b"] trailing", b', {"broken":[1}}]', b", NaN]", None]
+)
+async def test_bad_stream_never_shadows_healthy_duplicate(staged, monkeypatch, bad_tail):
+    config, archive, records = staged
+    _write(archive, records)
+    bad = copy.deepcopy(records[0])
+    bad["update_time"] += 1
+    _answer(bad)["fallbackMarkdown"] = "UNVALIDATED_NEWER_BODY"
+    sibling = archive.with_name("conversations-001.json")
+    if bad_tail is None:
+        limit = max(len(json.dumps(record).encode()) for record in records)
+        monkeypatch.setattr(store, "MAX_LINE_BYTES", limit)
+        malformed = b'{"padding":"' + b"x" * limit + b'","mismatched":[1}}'
+        sibling.write_bytes(b"[" + json.dumps(bad).encode() + b", " + malformed + b"]")
+    else:
+        sibling.write_bytes(b"[" + json.dumps(bad).encode() + bad_tail)
+
+    result = await HarnessImportService(config).import_sessions(_REQUEST)
+    assert result.messages == 4
+    (warning,) = [warning for warning in result.warnings if warning.code == "archive_unreadable"]
+    assert "UNVALIDATED_NEWER_BODY" not in warning.message
+    assert "Unreadable conversation JSON" in warning.message
+    fold = next(row for row in result.sessions if row.source_id == "paper-fold")
+    assert not any("Duplicate" in warning for warning in fold.warnings)
+    target = config / "sessions" / fold.target_session_id
+    assert _history(target)[-1] == ("assistant", "Fold **once** (`a < b`).")
+
+
+@pytest.mark.asyncio
+async def test_framed_oversized_record_only_skips_itself(staged, monkeypatch):
+    config, archive, records = staged
+    limit = max(len(json.dumps(record).encode()) for record in records)
+    monkeypatch.setattr(store, "MAX_LINE_BYTES", limit)
+    monkeypatch.setattr(chatgpt, "_SCAN_CHUNK_BYTES", 113)
+    too_large = {
+        **records[0],
+        "id": "oversized",
+        "padding": {'quoted delimiters': '\\"]}' * limit, 'nested': [True, {}]},
+    }
+    _write(archive, [records[0], too_large, records[1]])
+    before = archive.read_bytes()
+    importer = HarnessImportService(config)
+    preview = await importer.preview(_REQUEST)
+    assert preview.total_sessions == 2 and preview.total_messages == 4
+    result = await importer.import_sessions(_REQUEST)
+    assert result.messages == 4 and {row.source_id for row in result.sessions} == {
+        "paper-fold", "paper-cut"
+    }
+    (warning,) = result.warnings
+    assert warning.code == "archive_record_oversized" and f"{limit} byte" in warning.message
+    assert archive.read_bytes() == before
+
+
+@pytest.mark.asyncio
 async def test_unreadable_and_oversized_shards_do_not_hide_other_chats(staged, monkeypatch):
     config, archive, _ = staged
     unreadable = archive.with_name("conversations-001.json")
@@ -236,6 +348,34 @@ async def test_changed_snapshot_cannot_resume_a_partial_target(staged, monkeypat
         "assistant",
         "Revised after cancellation.",
     )
+
+
+@pytest.mark.asyncio
+async def test_replaced_archive_after_fingerprint_cannot_replay_new_bytes(staged, monkeypatch):
+    config, archive, records = staged
+    _write(archive, records[:1])
+    _write(archive.with_name("conversations-001.json"), records[1:])
+    original_fingerprint = chatgpt.ChatGPTAdapter.snapshot_fingerprint
+
+    def replace_after_fingerprint(adapter, session):
+        fingerprint = original_fingerprint(adapter, session)
+        if session.source_id == "paper-fold":
+            _answer(records[0])["fallbackMarkdown"] = "SYNTHETIC_BYTES_NOT_IN_SELECTED_RANGE"
+            restaged = archive.with_suffix(".restaged")
+            _write(restaged, records[:1])
+            restaged.replace(archive)
+        return fingerprint
+
+    monkeypatch.setattr(chatgpt.ChatGPTAdapter, "snapshot_fingerprint", replace_after_fingerprint)
+    result = await HarnessImportService(config).import_sessions(_REQUEST)
+    assert {row.source_id: row.outcome for row in result.sessions} == {
+        "paper-fold": "failed", "paper-cut": "imported"
+    }
+    (warning,) = result.warnings
+    assert warning.code == "import_failed" and "changed" in warning.message
+    assert {p.name for p in (config / "sessions").iterdir()} == {
+        target_session_id("chatgpt", "paper-cut")
+    }
 
 
 @pytest.mark.asyncio

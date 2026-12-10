@@ -91,7 +91,11 @@ class SnapshotSourceAdapter(SourceAdapter, Protocol):
     """A shared archive is a set of conversation snapshots, not appendable logs."""
 
     def scan(self, *, snapshot_ids: Set[str] | None) -> ArchiveScan:
-        """Read archives once; retain bodies for those IDs only (None means all)."""
+        """Read archives once; prepare selected snapshots (``None`` means all).
+
+        Preparation need not keep bodies: an adapter may retain verified byte
+        ranges and fetch one record on demand. Discovery still lists all metadata.
+        """
         ...
 
     def snapshot_fingerprint(self, session: SourceSession) -> dict[str, Any]:

@@ -1,5 +1,20 @@
 {
   "wire.harness_import_detail.omp_missing": "no se encontró ningún directorio de agentes de omp",
   "wire.harness_import_detail.claude_missing": "no hay ningún almacén de Claude en {path}",
-  "wire.harness_import_detail.codex_missing": "no hay ningún almacén de Codex en {path}"
+  "wire.harness_import_detail.codex_missing": "no hay ningún almacén de Codex en {path}",
+  "wire.harness_import_detail.chatgpt_attachments_omitted": "Adjuntos omitidos.",
+  "wire.harness_import_detail.chatgpt_references_omitted": "Se omitieron los metadatos de citas y las referencias estructuradas.",
+  "wire.harness_import_detail.chatgpt_unsupported_content": "Se omitió contenido no compatible o un resumen.",
+  "wire.harness_import_detail.chatgpt_interactive_reply": "El contenido interactivo se muestra como texto si hay texto disponible.",
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": "Se omitieron mensajes ocultos, no conversacionales o de herramientas.",
+  "wire.harness_import_detail.chatgpt_malformed_unicode": "Caracteres no válidos reemplazados.",
+  "wire.harness_import_detail.chatgpt_alternate_branches": "{count, plural, one {Se omitió # nodo} many {Se omitieron # de nodos} other {Se omitieron # nodos}} fuera de esta rama.",
+  "wire.harness_import_detail.chatgpt_no_supported_text": "No hay texto de chat compatible en esta rama.",
+  "wire.harness_import_detail.chatgpt_duplicate_id": "ID de conversación duplicado; se conservó una sola copia.",
+  "wire.harness_import_detail.chatgpt_malformed_path": "La rama activa de la conversación no es válida.",
+  "wire.harness_import_detail.chatgpt_archive_unreadable": "No se pudo leer {file}.",
+  "wire.harness_import_detail.chatgpt_archive_oversized": "{file} supera el límite de {limit, number} bytes por archivo.",
+  "wire.harness_import_detail.chatgpt_record_oversized": "Una conversación de {file} supera el límite de {limit, number} bytes por registro.",
+  "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {Se omitió # conversación no válida} many {Se omitieron # de conversaciones no válidas} other {Se omitieron # conversaciones no válidas}} en {file}.",
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} cambió. Vuelve a generar la vista previa."
 }

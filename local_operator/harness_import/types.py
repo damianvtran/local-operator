@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from local_operator.i18n.keys import wire_harness_import_detail as _detail_keys
-from local_operator.i18n.messages import render_resolved
+from local_operator.i18n.messages import Msg, render, render_resolved
 
 SourceKind = Literal["claude", "codex", "omp", "pi", "chatgpt"]
 
@@ -29,6 +29,8 @@ IMAGE_BLOB_MISSING = "image_blob_missing"
 
 Availability = Literal["full", "metadata_only", "unsupported"]
 SessionKind = Literal["conversation", "subagent"]
+# Private approval state, not part of any tool or desktop request schema.
+SnapshotIdentity = tuple[Availability, str]
 EventKind = Literal[
     "user",
     "assistant",
@@ -41,6 +43,41 @@ EventKind = Literal[
     "source_provenance",
     "unknown",
 ]
+
+
+class ImportDiagnostic(str):
+    """English diagnostic retaining its display key until the human boundary.
+
+    Warning strings already reach the model and the manifest. Keep those
+    contracts and the public JSON shape; only human caller projections render
+    the key in the current locale.
+    """
+
+    display: Msg | None
+
+    def __new__(cls, text: str, display: Msg | None = None) -> ImportDiagnostic:
+        value = super().__new__(cls, text)
+        value.display = display
+        return value
+
+    @classmethod
+    def from_message(cls, display: Msg) -> ImportDiagnostic:
+        return cls(render(display.code, display.params, locale="en"), display)
+
+
+def display_warning(warning: str) -> str:
+    if isinstance(warning, ImportDiagnostic) and warning.display is not None:
+        return render_resolved(warning.display)
+    return warning
+
+
+def _localized_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {**row, "warnings": [display_warning(message) for message in row["warnings"]]}
+        if "warnings" in row
+        else row
+        for row in rows
+    ]
 
 
 @dataclass(slots=True)
@@ -117,8 +154,11 @@ class SourceSession:
     availability: Availability = "full"
     warnings: list[str] = field(default_factory=list)
     model: str | None = None
+    #: Private content identity for staged archives; appendable journals leave
+    #: this unset. Do not serialize it in listings, previews, or results.
+    snapshot_digest: str | None = field(default=None, repr=False)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
             "source": self.source,
             "source_id": self.source_id,
@@ -134,7 +174,7 @@ class SourceSession:
             "parent_source_id": self.parent_source_id,
             "kind": self.kind,
             "availability": self.availability,
-            "warnings": list(self.warnings),
+            "warnings": [display_warning(w) if localized else w for w in self.warnings],
             "model": self.model,
         }
 
@@ -225,6 +265,11 @@ class ImportRequest:
     #: ``candidate`` only for explicit instruction-derived session facts.
     memory_status: Literal["active", "candidate"] = "active"
     max_sessions: int | None = None
+    #: Captured only by the session-bound native approval path. An immutable
+    #: copy ties staged IDs to what was present when the cohort was previewed.
+    snapshot_identities: tuple[tuple[tuple[str, str], SnapshotIdentity], ...] = field(
+        default=(), repr=False
+    )
 
 
 @dataclass(slots=True)
@@ -234,12 +279,12 @@ class ImportWarning:
     code: str
     message: str
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, str]:
         return {
             "source": self.source,
             "session_id": self.session_id,
             "code": self.code,
-            "message": self.message,
+            "message": display_warning(self.message) if localized else self.message,
         }
 
 
@@ -260,10 +305,13 @@ class ImportPreview:
     projected_global_tokens: int = 0
     warnings: list[ImportWarning] = field(default_factory=list)
     instruction_review_paths: list[str] = field(default_factory=list)
+    snapshot_identities: dict[tuple[str, str], SnapshotIdentity] = field(
+        default_factory=dict, repr=False
+    )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
-            "sessions": self.sessions,
+            "sessions": _localized_rows(self.sessions) if localized else self.sessions,
             "sources": self.sources,
             "total_sessions": self.total_sessions,
             "total_messages": self.total_messages,
@@ -272,7 +320,7 @@ class ImportPreview:
             "total_memory_records": self.total_memory_records,
             "projected_memory_tokens": self.projected_memory_tokens,
             "projected_global_tokens": self.projected_global_tokens,
-            "warnings": [warning.to_dict() for warning in self.warnings],
+            "warnings": [warning.to_dict(localized=localized) for warning in self.warnings],
             "instruction_review_paths": self.instruction_review_paths,
         }
 
@@ -294,7 +342,7 @@ class ImportProgress:
     started_at: float = 0.0
     updated_at: float = 0.0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
             "state": self.state,
@@ -303,7 +351,7 @@ class ImportProgress:
             "session_id": self.session_id,
             "completed": self.completed,
             "total": self.total,
-            "results": self.results,
+            "results": _localized_rows(self.results) if localized else self.results,
             "warnings": self.warnings,
             "error": self.error,
             "started_at": self.started_at,
@@ -327,7 +375,7 @@ class SessionResult:
     skipped: int = 0
     warnings: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
             "source": self.source,
             "source_id": self.source_id,
@@ -339,7 +387,7 @@ class SessionResult:
             "compactions": self.compactions,
             "redactions": self.redactions,
             "skipped": self.skipped,
-            "warnings": list(self.warnings),
+            "warnings": [display_warning(w) if localized else w for w in self.warnings],
         }
 
 
@@ -362,11 +410,11 @@ class ImportResult:
     warnings: list[ImportWarning] = field(default_factory=list)
     error: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
             "state": self.state,
-            "sessions": [row.to_dict() for row in self.sessions],
+            "sessions": [row.to_dict(localized=localized) for row in self.sessions],
             "messages": self.messages,
             "compactions": self.compactions,
             "memory_imported": self.memory_imported,
@@ -376,6 +424,6 @@ class ImportResult:
             "memory_review_paths": dict(self.memory_review_paths),
             "instruction_review_paths": dict(self.instruction_review_paths),
             "redactions": self.redactions,
-            "warnings": [warning.to_dict() for warning in self.warnings],
+            "warnings": [warning.to_dict(localized=localized) for warning in self.warnings],
             "error": self.error,
         }

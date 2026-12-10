@@ -11,10 +11,14 @@ import pytest
 from rich.cells import cell_len
 from rich.text import Text
 
+from local_operator.harness_import import store
 from local_operator.harness_import.jobs import JOBS
-from local_operator.i18n import catalogues
+from local_operator.i18n import catalogues, resolve
+from local_operator.i18n.text import active_locale, set_active_locale
+from local_operator.paths import config_dir
 from local_operator.slash_commands import SLASH_COMMANDS, slash_command_for
 from local_operator.tui.app import OperatorApp
+from local_operator.tui.i18n_status import strip_display_controls
 from local_operator.tui.widgets.harness_import_view import HarnessImportView
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 from tests.unit.tui.waiting import settle
@@ -88,6 +92,63 @@ async def test_import_command_opens_the_page_and_esc_restores_the_conversation()
         assert not app.screen.has_class("settings")
         assert app._transcript_view().display
         assert app._editor().text == "half-typed prompt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locale", "grouped"),
+    [("fr", "1\u202f234\u202f567"), ("ru", "1\u00a0234\u00a0567"), ("ur", "1,234,567")],
+)
+async def test_chatgpt_preview_fits_localized_details_without_splitting_digits(
+    monkeypatch, locale, grouped
+) -> None:
+    root = config_dir() / "imports" / "inbox" / "chatgpt"
+    root.mkdir(parents=True)
+    shutil.copyfile(
+        FIXTURES / "chatgpt" / "conversations-000.json", root / "conversations-000.json"
+    )
+    wide_name = "conversations-" + "1234567890" * 8 + ".json"
+    (root / wide_name).write_text("[", encoding="utf-8")
+    limit = 1_234_567
+    limited_name = "conversations-001.json"
+    with (root / limited_name).open("wb") as handle:
+        handle.truncate(limit + 1)
+    monkeypatch.setattr(store, "MAX_SOURCE_BYTES", limit)
+    monkeypatch.setattr(resolve, "shipped_locales", lambda: ("en", locale))
+    monkeypatch.setenv("LOP_LANG", locale)
+    before = active_locale()
+    try:
+        set_active_locale(locale)
+        app = OperatorApp(lambda: _factory(FakeSession()))
+        async with app.run_test(size=(60, 28)) as pilot:
+            await pilot.pause()
+            app._run_slash_command("/import preview chatgpt all")
+            await pilot.pause()
+            view = app.query_one(HarnessImportView)
+            await settle(
+                pilot, lambda: view._state == "preview", what="ChatGPT preview with details",
+                workers=("harness-import",),
+            )
+            await pilot.pause()
+            plain = _plain(view._body_text)
+            assert view._line_width() <= 54
+            assert grouped in plain
+            assert wide_name in "".join(strip_display_controls(plain).split())
+            rendered = [row.text for row in app.screen._compositor.render_strips()]
+            if locale == "ur":
+                assert "· \u2067" in plain and f"\u2066{limited_name}\u2069" in plain
+                assert any("\u2067" in row for row in rendered)
+                for line in [*plain.splitlines(), *rendered]:
+                    depth = 0
+                    for char in line:
+                        depth += int(char in "\u2066\u2067") - int(char == "\u2069")
+                        assert depth >= 0, repr(line)
+                    assert depth == 0, repr(line)
+            else:
+                assert grouped in "\n".join(rendered)
+            assert not list((config_dir() / "sessions").glob("*/transcript.jsonl"))
+    finally:
+        set_active_locale(before)
 
 
 @pytest.mark.asyncio

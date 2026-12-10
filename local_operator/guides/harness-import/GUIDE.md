@@ -40,7 +40,8 @@ source names and source session IDs are the whole addressing surface.
    outcome counts and warnings, following any next-page instructions, and
    share the paths of any instruction or memory review artifacts. Only IDs
    actually seen in the preview are eligible: later arrivals are not picked
-   up, and approved IDs that go missing are reported.
+   up, and approved IDs that go missing are reported. If a staged conversation
+   changes after that preview, preview it again before importing it.
 6. Re-run is safe with a fresh preview; each token admits at most one job. An
    unchanged transcript is a no-op, a grown source can resume, and a rewritten
    source creates a new target instead of splicing histories. Restoring a missing
@@ -81,14 +82,20 @@ version (ties keep the first in filename/file order). Re-importing an unchanged
 conversation is a no-op even if another chat in the JSON changed. Changes to an
 imported conversation's snapshot create a separate native target.
 
-The import keeps the exported active branch's user and assistant text,
-including text alongside unsupported content and provided Markdown for some
-interactive replies. It reports skipped branches, malformed graphs, and
-unsupported content rather than guessing the conversation path. It does not
-restore attachments, citation widgets, summaries, reasoning panels, tools,
-account data, or memory, and never opens archives, `chat.html`, asset paths, or
-URLs. An unreadable shard is reported and does not prevent other shards from
-being read. Each JSON file uses the same byte cap as other source bodies.
+The import keeps the exported active branch's user text and visible assistant
+text, including visible final and commentary messages, text alongside
+unsupported content, and supplied Markdown for some interactive replies.
+Private channels are not replayed, but still preserve the active path. The
+import reports skipped branches, malformed graphs, and unsupported content
+rather than guessing the conversation path. It does not restore attachments,
+citation widgets, summaries, reasoning panels, tools, account data, or memory,
+and never opens archives, `chat.html`, asset paths, or URLs.
+
+Shards are scanned as UTF-8 JSON arrays, and only the selected records are
+read back for mapping. Each file uses the shared source byte cap; each
+conversation uses the shared record cap. A framed oversized record can be
+skipped without discarding its siblings. A malformed shard is reported and
+never supplies partial results or hides readable shards.
 
 Format evidence: [OpenAI's export naming](https://help.openai.com/en/articles/9106926-transfer-exported-conversations-between-chatgpt-accounts),
 chatgpt-exporter's pinned [synthetic graph](https://github.com/pionxzh/chatgpt-exporter/blob/8a79b8509a157a28fc7094cd3400de62ba5658ac/tests/process-conversation.test.ts)

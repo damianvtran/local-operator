@@ -37,13 +37,20 @@ from textual.widgets import Static
 
 from local_operator.harness_import.jobs import JOBS, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService, normalise_title
-from local_operator.harness_import.types import ImportRequest
+from local_operator.harness_import.types import ImportDiagnostic, ImportRequest
 from local_operator.i18n import keys as i18n_keys
-from local_operator.i18n.text import tr
+from local_operator.i18n.messages import render_record
+from local_operator.i18n.text import active_locale, tr
 from local_operator.paths import config_dir
 from local_operator.tui import theme as theme_mod
+from local_operator.tui.i18n_status import (
+    technical_literal_spans,
+    technical_parameter_spans,
+    wrapped_display_rows,
+)
 from local_operator.tui.widgets.subagent_view import HintButton
 from local_operator.tui.widgets.tool_card import truncate_cells
+from local_operator.tui.widgets.transcript import wrap_cells
 
 _t = tr("tui.import")
 _kt = i18n_keys.tui_import
@@ -686,10 +693,29 @@ class HarnessImportView(Vertical):
         selected = [row for row in self._sessions if row.source_id in self._selected]
         return bool(selected) and all(row.availability != "full" for row in selected)
 
-    def _append_warning(self, text: Text, message: Any, width: int, *, prefix: str = "· ") -> None:
+    def _append_warning(self, text: Text, message: str, width: int, *, prefix: str = "· ") -> None:
+        width = max(10, width)
+        if isinstance(message, ImportDiagnostic) and message.display is not None:
+            copy = message.display
+            record = render_record(copy.code, copy.params, locale=active_locale())
+            # Preserve ICU's no-break grouping spaces. Fit the raw sentence
+            # first, then isolate each painted line and filename fragment.
+            if width - cell_len(prefix) < 10:
+                for line in wrap_cells(prefix.rstrip(), width):
+                    text.append(line + "\n", style="yellow")
+                prefix = ""
+            cells = width - cell_len(prefix)
+            if record.source_locale == "ur":
+                spans = technical_parameter_spans(record, copy.params, ("file",))
+                spans += technical_literal_spans(record, ("ID",))
+                lines = wrapped_display_rows(record, cells, spans)
+            else:
+                lines = wrap_cells(record.text, cells)
+            for index, line in enumerate(lines):
+                text.append((prefix if index == 0 else "") + line + "\n", style="yellow")
+            return
         body = " ".join(str(message).split())
-        lines = _wrap_words(prefix + body, max(10, width)).splitlines() or [prefix]
-        for line in lines:
+        for line in _wrap_words(prefix + body, width).splitlines() or [prefix]:
             text.append(line + "\n", style="yellow")
 
     def _append_result_row(self, text: Text, row: dict[str, Any], width: int) -> None:
@@ -995,20 +1021,18 @@ def _result_warning_entries(result: Any) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for warning in result.warnings:
-        message = " ".join(str(warning.message).split())
-        key = (str(warning.session_id), message)
+        key = (str(warning.session_id), " ".join(str(warning.message).split()))
         if key in seen:
             continue
         seen.add(key)
-        entries.append(("· ", message))
+        entries.append(("· ", warning.message))
     for session in result.sessions:
         for warning in session.warnings:
-            message = " ".join(str(warning).split())
-            key = (str(session.source_id), message)
+            key = (str(session.source_id), " ".join(str(warning).split()))
             if key in seen:
                 continue
             seen.add(key)
-            entries.append((f"{session.source_id}: ", message))
+            entries.append((f"{session.source_id}: ", warning))
     return entries
 
 

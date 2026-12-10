@@ -82,7 +82,7 @@ def _job_or_404(job_id: str) -> ImportJob:
 
 
 def _job_payload(job: ImportJob) -> dict[str, Any]:
-    return JOBS.payload(job)
+    return JOBS.payload(job, localized=True)
 
 
 def service_for(request: Request) -> HarnessImportService:
@@ -124,7 +124,7 @@ async def import_sessions(
     return CRUDResponse(
         status=200,
         message="Import sessions.",
-        result={"sessions": [session.to_dict() for session in sessions]},
+        result={"sessions": [session.to_dict(localized=True) for session in sessions]},
     )
 
 
@@ -132,7 +132,9 @@ async def import_sessions(
 async def import_preview(body: ImportBody, request: Request) -> CRUDResponse[Any]:
     service = service_for(request)
     preview = await service.preview(body.request())
-    return CRUDResponse(status=200, message="Import preview.", result=preview.to_dict())
+    return CRUDResponse(
+        status=200, message="Import preview.", result=preview.to_dict(localized=True)
+    )
 
 
 @router.post("/jobs")

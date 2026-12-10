@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from collections.abc import Iterator, Sequence, Set
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from local_operator.harness_import import store
 from local_operator.harness_import.sources.base import (
@@ -27,23 +28,53 @@ from local_operator.harness_import.sources.base import (
     parse_ts,
 )
 from local_operator.harness_import.types import (
+    ImportDiagnostic,
     ImportWarning,
     MemoryRecord,
     SourceEvent,
     SourceInfo,
     SourceSession,
 )
+from local_operator.i18n.keys import wire_harness_import_detail as _copy
 
 _INBOX = ("imports", "inbox", "chatgpt")
 _ARCHIVE = re.compile(r"conversations(?:-[0-9]+)?\.json")
 _ID = re.compile(r"[A-Za-z0-9_-]+")
-_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_SURROGATE = re.compile(r"[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]")
 _WIDGET_ESCAPE = re.compile(r"<escape>(.)</escape>", re.DOTALL)
-_DUPLICATE = "Duplicate conversation ID; only the newest export entry was selected."
+_JSON_SPACE = re.compile(rb"[\t\n\r ]*")
+_JSON_SCALAR_END = re.compile(rb"[\t\n\r ,\]]")
+_JSON_STRUCTURE = re.compile(rb'["\\{}\[\]]')
+_SCAN_CHUNK_BYTES = io.DEFAULT_BUFFER_SIZE
+
+
+def _safe_unicode(text: str) -> tuple[str, bool]:
+    replaced = False
+
+    def scalar(match: re.Match[str]) -> str:
+        nonlocal replaced
+        units = match[0]
+        if len(units) == 2:
+            # A pair split across adjacent fragments is still one character.
+            return chr(0x10000 + ((ord(units[0]) - 0xD800) << 10) + ord(units[1]) - 0xDC00)
+        replaced = True
+        return "\ufffd"
+
+    return _SURROGATE.sub(scalar, text), replaced
+
+
+def _bad_unicode() -> ImportDiagnostic:
+    return ImportDiagnostic(
+        "Malformed Unicode in imported text was replaced.", _copy.chatgpt_malformed_unicode()
+    )
 
 
 def _identifier(value: object) -> str | None:
     return value if isinstance(value, str) and _ID.fullmatch(value) else None
+
+
+def _source_id(raw: dict[str, Any]) -> str | None:
+    return _identifier(raw.get("id")) or _identifier(raw.get("conversation_id"))
 
 
 def _epoch(value: object) -> float:
@@ -54,6 +85,34 @@ def _epoch(value: object) -> float:
         return seconds
     except (ValueError, OverflowError, OSError):
         return 0.0
+
+
+class _ArchiveIssue(UnsupportedBody):
+    def __init__(
+        self,
+        diagnostic: str,
+        *,
+        kind: Literal["changed", "file_size"],
+        limit: int = 0,
+    ):
+        super().__init__(diagnostic)
+        self.kind = kind
+        self.limit = limit
+
+    def warning(self, name: str) -> ImportDiagnostic:
+        if self.kind == "file_size":
+            display = _copy.chatgpt_archive_oversized(file=name, limit=self.limit)
+        else:
+            display = _copy.chatgpt_archive_changed(file=name)
+        return ImportDiagnostic(f"{name}: {self}", display)
+
+
+def _archive_warning(name: str, exc: OSError | UnsupportedBody) -> ImportDiagnostic:
+    if isinstance(exc, _ArchiveIssue):
+        return exc.warning(name)
+    # Never put parser context, filesystem diagnostics or raw text on the wire.
+    reason = str(exc) if isinstance(exc, UnsupportedBody) else type(exc).__name__
+    return ImportDiagnostic(f"{name}: {reason}", _copy.chatgpt_archive_unreadable(file=name))
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,8 +130,10 @@ class _ArchiveStamp:
                 "Expected a regular conversation JSON file, not a link or device."
             )
         if value.st_size > store.MAX_SOURCE_BYTES:
-            raise UnsupportedBody(
-                f"JSON file exceeds the {store.MAX_SOURCE_BYTES} byte import cap."
+            raise _ArchiveIssue(
+                f"JSON file exceeds the {store.MAX_SOURCE_BYTES} byte import cap.",
+                kind="file_size",
+                limit=store.MAX_SOURCE_BYTES,
             )
         return cls(value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
 
@@ -80,7 +141,9 @@ class _ArchiveStamp:
 @dataclass(slots=True)
 class _ChatGPTSession(SourceSession):
     archive_stamp: _ArchiveStamp | None = None
-    events: tuple[SourceEvent, ...] = ()
+    record_offset: int = 0
+    record_length: int = 0
+    snapshot_sha256: str = ""
 
 
 def _archive_stamp(inbox: int, name: str) -> _ArchiveStamp:
@@ -89,29 +152,183 @@ def _archive_stamp(inbox: int, name: str) -> _ArchiveStamp:
     return _ArchiveStamp.from_stat(os.stat(name, dir_fd=inbox, follow_symlinks=False))
 
 
-def _read_archive(inbox: int, name: str) -> tuple[_ArchiveStamp, list[Any]]:
+@contextmanager
+def _open_archive(
+    inbox: int, name: str, expected: _ArchiveStamp | None = None
+) -> Iterator[tuple[BinaryIO, _ArchiveStamp]]:
     stamp = _archive_stamp(inbox, name)
+    if expected is not None and stamp != expected:
+        raise _ArchiveIssue(
+            "Selected conversation JSON changed or is unavailable; retry the import.",
+            kind="changed",
+        )
     # Pin the actual inode via the inbox fd. NONBLOCK also prevents a regular
     # file replaced by a FIFO after stat() from blocking the import worker.
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=inbox)
     with os.fdopen(fd, "rb") as handle:
         if _ArchiveStamp.from_stat(os.fstat(fd)) != stamp:
-            raise UnsupportedBody("Conversation JSON changed while opening it; retry the import.")
-        body = handle.read(stamp.size + 1)
-        if (
-            len(body) != stamp.size
-            or _ArchiveStamp.from_stat(os.fstat(fd)) != stamp
-            or _archive_stamp(inbox, name) != stamp
-        ):
-            raise UnsupportedBody("Conversation JSON changed while reading it; retry the import.")
+            raise _ArchiveIssue(
+                "Conversation JSON changed while opening it; retry the import.", kind="changed"
+            )
+        yield handle, stamp
+        if _ArchiveStamp.from_stat(os.fstat(fd)) != stamp or _archive_stamp(inbox, name) != stamp:
+            raise _ArchiveIssue(
+                "Conversation JSON changed while reading it; retry the import.", kind="changed"
+            )
+
+
+class _ArrayFramer:
+    """Find byte ranges in a UTF-8 outer array, not a second JSON decoder.
+
+    ASCII structural bytes cannot occur inside a UTF-8 code point. Track
+    escaped strings and matching delimiters, then let stdlib json validate
+    each bounded record. Oversized framed values are skipped, never decoded.
+    The batch never retains serialized or decoded records after cataloguing them.
+    """
+
+    def __init__(self, handle: BinaryIO, size: int):
+        self.handle = handle
+        self.size = size
+        # Preserve the stdlib's UTF-8 BOM support. Export shards are UTF-8.
+        prefix = handle.read(min(3, size))
+        self.chunk = prefix
+        self.pos = 3 if prefix == b"\xef\xbb\xbf" else 0
+        self.end = len(prefix)
+
+    @property
+    def offset(self) -> int:
+        return self.end - len(self.chunk) + self.pos
+
+    def _available(self) -> bool:
+        if self.pos == len(self.chunk):
+            remaining = self.size - self.end
+            if not remaining:
+                return False
+            self.chunk = self.handle.read(min(_SCAN_CHUNK_BYTES, remaining))
+            self.pos = 0
+            if not self.chunk:
+                raise _ArchiveIssue(
+                    "Conversation JSON changed while reading it; retry the import.", kind="changed"
+                )
+            self.end += len(self.chunk)
+        return True
+
+    def _space(self) -> int | None:
+        while self._available():
+            match = _JSON_SPACE.match(self.chunk, self.pos)
+            assert match is not None  # zero or more ASCII JSON whitespace bytes
+            self.pos = match.end()
+            if self.pos < len(self.chunk):
+                return self.chunk[self.pos]
+        return None
+
+    def _value(self, first: int) -> bytearray | None:
+        record: bytearray | None = bytearray()
+        limit = store.MAX_LINE_BYTES
+
+        def take(end: int) -> None:
+            nonlocal record
+            if record is not None:
+                if len(record) + end - self.pos > limit:
+                    # Stop buffering this value, but don't lose its neighbours
+                    # when its closing delimiter can still be proved.
+                    record = None
+                else:
+                    record.extend(self.chunk[self.pos : end])
+            self.pos = end
+
+        if first not in b'"{[':
+            while self._available():
+                end = _JSON_SCALAR_END.search(self.chunk, self.pos)
+                take(end.start() if end else len(self.chunk))
+                if end:
+                    break
+            if record is None:
+                # An overlong bare token has no structural end we can validate
+                # without parsing its contents. Never guess its next record.
+                raise UnsupportedBody("Unreadable conversation JSON.")
+            return record
+
+        closing = bytearray()  # one byte per delimiter, including for skipped values
+        quoted = False
+        escaped_at = -1
+        while self._available():
+            base = self.end - len(self.chunk)
+            for match in _JSON_STRUCTURE.finditer(self.chunk, self.pos):
+                symbol = match[0]
+                if quoted:
+                    if base + match.start() == escaped_at:
+                        continue
+                    if symbol == b"\\":
+                        escaped_at = base + match.end()
+                    elif symbol == b'"':
+                        quoted = False
+                elif symbol == b'"':
+                    quoted = True
+                elif symbol in (b"{", b"["):
+                    # Even delimiter tracking is bounded; a readable record
+                    # cannot contain more nesting than its entire byte budget.
+                    if len(closing) == limit:
+                        raise UnsupportedBody("Unreadable conversation JSON.")
+                    closing.append(ord("}") if symbol == b"{" else ord("]"))
+                elif symbol in (b"}", b"]"):
+                    if not closing or closing.pop() != symbol[0]:
+                        raise UnsupportedBody("Unreadable conversation JSON.")
+                if not closing and not quoted:
+                    take(match.end())
+                    return record
+            take(len(self.chunk))
+        raise UnsupportedBody("Unreadable conversation JSON.")
+
+    def records(self) -> Iterator[tuple[int, bytearray | None]]:
+        if self._space() != ord("["):
+            raise UnsupportedBody("Expected a JSON array of exported conversations.")
+        self.pos += 1
+        first = self._space()
+        if first != ord("]"):
+            while first is not None and first not in b",]":
+                start = self.offset
+                yield start, self._value(first)
+                separator = self._space()
+                if separator == ord("]"):
+                    break
+                if separator != ord(","):
+                    raise UnsupportedBody("Unreadable conversation JSON.")
+                self.pos += 1
+                first = self._space()
+            else:
+                raise UnsupportedBody("Unreadable conversation JSON.")
+        self.pos += 1
+        if self._space() is not None:
+            raise UnsupportedBody("Unreadable conversation JSON.")
+
+
+def _decode_record(body: bytes | bytearray) -> Any:
+    def reject_non_json_number(_: str) -> None:
+        raise ValueError("Non-JSON numeric constant")
+
     try:
-        records = json.loads(body)
+        return json.loads(
+            body.decode("utf-8", "surrogatepass"), parse_constant=reject_non_json_number
+        )
     except (ValueError, RecursionError) as exc:
         # Parser errors can contain arbitrary source data. Report only the kind.
         raise UnsupportedBody("Unreadable conversation JSON.") from exc
-    if not isinstance(records, list):
-        raise UnsupportedBody("Expected a JSON array of exported conversations.")
-    return stamp, records
+
+
+def _read_archive(
+    inbox: int, name: str
+) -> Iterator[tuple[_ArchiveStamp, int, int, str | None, Any]]:
+    with _open_archive(inbox, name) as (handle, stamp):
+        framer = _ArrayFramer(handle, stamp.size)
+        for offset, body in framer.records():
+            if body is None:
+                yield stamp, offset, framer.offset - offset, None, None
+            else:
+                # This digest binds the approved record bytes, not the shard's
+                # layout or path. The separate replay hash defines idempotency.
+                digest = hashlib.sha256(body).hexdigest()
+                yield stamp, offset, len(body), digest, _decode_record(body)
 
 
 def _active_lineage(raw: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -141,39 +358,51 @@ def _active_lineage(raw: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     return lineage
 
 
-def _render_text(message: dict[str, Any], warnings: set[str]) -> list[str]:
+def _render_text(message: dict[str, Any], warnings: set[str]) -> str:
     content = json_object(message.get("content"))
     metadata = json_object(message.get("metadata"))
     if metadata.get("attachments"):
-        warnings.add("Attachments omitted; only their accompanying text can be imported.")
+        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_attachments_omitted()))
     if metadata.get("citations") or metadata.get("content_references"):
-        warnings.add("Rich references and citation metadata omitted.")
+        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_references_omitted()))
+    unsupported = ImportDiagnostic(
+        "Unsupported message content or summary omitted.", _copy.chatgpt_unsupported_content()
+    )
     if content.get("content_type") not in ("text", "multimodal_text"):
-        warnings.add("Unsupported message content or summary omitted.")
-        return []
+        warnings.add(unsupported)
+        return ""
     if metadata.get("model_dil_v2"):
         fallback = json_object(metadata["model_dil_v2"]).get("fallbackMarkdown")
-        warnings.add("Interactive reply omitted or represented by its exported Markdown only.")
-        return [_WIDGET_ESCAPE.sub(r"\1", fallback)] if isinstance(fallback, str) else []
+        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_interactive_reply()))
+        if isinstance(fallback, str) and fallback.strip():
+            return _WIDGET_ESCAPE.sub(r"\1", fallback)
+        # An unhydrated widget is not evidence that its ordinary text is absent.
     parts = content.get("parts")
     if not isinstance(parts, list):
-        warnings.add("Unsupported message content or summary omitted.")
-        return []
-    text: list[str] = []
+        warnings.add(unsupported)
+        return ""
+    # As in the pinned renderer, adjacent text fragments are seamless; only
+    # an intervening omitted block breaks a run. Preserve whitespace verbatim.
+    runs: list[str] = []
+    fragments: list[str] = []
     for part in parts:
         if isinstance(part, str):
-            text.append(part)
+            fragments.append(part)
         elif (
             isinstance(part, dict)
             and part.get("content_type") == "text"
             and isinstance(part.get("text"), str)
         ):
-            text.append(part["text"])
-        elif isinstance(part, dict) and "asset_pointer" in part:
-            warnings.add("Attachments omitted; only their accompanying text can be imported.")
+            fragments.append(part["text"])
         else:
-            warnings.add("Unsupported message content or summary omitted.")
-    return text
+            runs.append("".join(fragments))
+            fragments.clear()
+            if isinstance(part, dict) and "asset_pointer" in part:
+                warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_attachments_omitted()))
+            else:
+                warnings.add(unsupported)
+    runs.append("".join(fragments))
+    return "\n".join(filter(None, runs))
 
 
 def _events(lineage: list[tuple[str, dict[str, Any]]], warnings: set[str]) -> Iterator[SourceEvent]:
@@ -186,62 +415,117 @@ def _events(lineage: list[tuple[str, dict[str, Any]]], warnings: set[str]) -> It
         hidden = metadata.get("is_visually_hidden_from_conversation") or metadata.get(
             "is_thinking_preamble_message"
         )
-        text: list[str] = []
-        if renderable_role and not hidden and message.get("recipient") in (None, "all"):
+        text = ""
+        # Newer exports omit channel. When present, admit only documented
+        # display channels: "all" is a recipient, not a visibility marker.
+        channel = message.get("channel")
+        if (
+            renderable_role
+            and not hidden
+            and channel in (None, "final", "commentary")
+            and message.get("recipient") in (None, "all")
+        ):
             text = _render_text(message, warnings)
         elif node.get("message") is not None:
-            warnings.add("Hidden, non-chat, or tool messages omitted.")
-        # Preserve whitespace parts in an otherwise non-empty user turn.
-        if not any(part.strip() for part in text):
-            text = []
-        if any(_SURROGATE.search(part) for part in text):
-            warnings.add("Malformed Unicode in message text was replaced.")
-            text = [_SURROGATE.sub("\ufffd", part) for part in text]
-        if text:
+            warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_non_chat_omitted()))
+        # Native mapping owns redaction and counts. Pass one message boundary
+        # so credentials split across fragments are not missed or pre-scrubbed.
+        if text.strip():
+            clean, replaced = _safe_unicode(text)
+            if replaced:
+                warnings.add(_bad_unicode())
             kind: Literal["user", "assistant"] = "user" if role == "user" else "assistant"
-            yield SourceEvent(node_id, kind, parent, _epoch(message.get("create_time")), text)
+            event = SourceEvent(node_id, kind, parent, _epoch(message.get("create_time")), [clean])
         else:
             # A silent node carries parent/leaf identity only, not its hidden text.
-            yield SourceEvent(node_id, "unknown", parent, raw_flags={"silent": True})
+            event = SourceEvent(node_id, "unknown", parent, raw_flags={"silent": True})
+        event.active_leaf = node_id == lineage[-1][0]
+        yield event
         parent = node_id
 
 
+def _snapshot_sha256(row: _ChatGPTSession, events: Iterator[SourceEvent]) -> str:
+    # Hash what can reach the native session, not shard order, ignored fields,
+    # mtimes, or another conversation that happened to share the file.
+    digest = hashlib.sha256()
+
+    def add(value: object) -> None:
+        digest.update(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
+        digest.update(b"\n")
+
+    add((row.title, row.created_ts, row.updated_ts))
+    for event in events:
+        add((event.source_event_id, event.parent_source_event_id, event.kind, event.ts, event.text))
+    return digest.hexdigest()
+
+
 def _conversation(
-    raw: dict[str, Any], source_id: str, path: Path, stamp: _ArchiveStamp, *, keep_body: bool
+    raw: dict[str, Any],
+    source_id: str,
+    path: Path,
+    stamp: _ArchiveStamp,
+    offset: int,
+    length: int,
+    digest: str,
+    *,
+    fingerprint: bool,
 ) -> _ChatGPTSession:
     title = raw.get("title")
+    safe_title, replaced = _safe_unicode(title) if isinstance(title, str) else (None, False)
+    warnings: set[str] = set()
+    if replaced:
+        warnings.add(_bad_unicode())
     created = _epoch(raw.get("create_time"))
     session = _ChatGPTSession(
         source="chatgpt",
         source_id=source_id,
         path=path,
-        title=title if isinstance(title, str) else None,
+        # Discovery titles go straight to desktop JSON, before native title
+        # normalization. json.loads accepts escaped unpaired UTF-16 surrogates.
+        title=safe_title,
         created_ts=created,
         updated_ts=_epoch(raw.get("update_time")) or created,
         archive_stamp=stamp,
+        record_offset=offset,
+        record_length=length,
+        snapshot_digest=digest,
     )
     try:
         lineage = _active_lineage(raw)
     except UnsupportedBody as exc:
         session.availability = "unsupported"
-        session.warnings.append(str(exc))
+        warnings.add(ImportDiagnostic(str(exc), _copy.chatgpt_malformed_path()))
+        session.warnings = sorted(warnings)
         return session
 
-    warnings: set[str] = set()
     omitted = len(raw["mapping"]) - len(lineage)
     if omitted:
-        warnings.add(f"Alternate branches omitted ({omitted} off-path node(s)).")
-    events = tuple(_events(lineage, warnings))
-    # The validated current_node may be silent, but it is still the leaf.
-    # Use the same canonical event marker that Pi and omp use for metadata leaves.
-    events[-1].active_leaf = True
-    session.message_count = sum(event.kind != "unknown" for event in events)
-    if not session.message_count:
+        warnings.add(
+            ImportDiagnostic(
+                f"Alternate branches omitted ({omitted} off-path node(s)).",
+                _copy.chatgpt_alternate_branches(count=omitted),
+            )
+        )
+    count = 0
+
+    def count_events() -> Iterator[SourceEvent]:
+        nonlocal count
+        for event in _events(lineage, warnings):
+            count += event.kind != "unknown"
+            yield event
+
+    if fingerprint:
+        # The job can later verify the stamp and skip an unchanged import
+        # without seeking its record. Keep only the digest, never the events.
+        session.snapshot_sha256 = _snapshot_sha256(session, count_events())
+    else:
+        for _ in count_events():
+            pass
+    session.message_count = count
+    if not count:
         session.availability = "unsupported"
-        warnings.add("No supported user or assistant text on the active path.")
+        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_no_supported_text()))
     session.warnings = sorted(warnings)
-    if keep_body and session.availability == "full":
-        session.events = events
     return session
 
 
@@ -269,7 +553,7 @@ class ChatGPTAdapter:
         return self.scan(snapshot_ids=set()).info
 
     def list_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
-        return self.scan(snapshot_ids=None).sessions
+        return self.scan(snapshot_ids=set()).sessions
 
     def scan(self, *, snapshot_ids: Set[str] | None) -> ArchiveScan:
         by_id: dict[str, SourceSession] = {}
@@ -282,64 +566,99 @@ class ChatGPTAdapter:
                     if not _ARCHIVE.fullmatch(name):
                         continue
                     found = True
+                    path = self.root / name
+                    # Publish a shard's rows and duplicate decisions only after
+                    # validating the closing delimiter, EOF and file identity.
+                    # A malformed tail cannot make a partial shard authoritative.
+                    rows: list[_ChatGPTSession] = []
+                    invalid = 0
+                    oversized = 0
                     try:
-                        stamp, records = _read_archive(inbox, name)
+                        for stamp, offset, length, digest, record in _read_archive(inbox, name):
+                            if digest is None:
+                                oversized += 1
+                                continue
+                            raw = json_object(record)
+                            source_id = _source_id(raw)
+                            if source_id is None or not isinstance(raw.get("mapping"), dict):
+                                invalid += 1
+                            else:
+                                rows.append(
+                                    _conversation(
+                                        raw,
+                                        source_id,
+                                        path,
+                                        stamp,
+                                        offset,
+                                        length,
+                                        digest,
+                                        fingerprint=(
+                                            snapshot_ids is None or source_id in snapshot_ids
+                                        ),
+                                    )
+                                )
+                            # Drop the graph before decoding the next record.
+                            del record, raw
                     except (OSError, UnsupportedBody) as exc:
-                        reason = (
-                            str(exc) if isinstance(exc, UnsupportedBody) else type(exc).__name__
-                        )
                         warnings.append(
                             ImportWarning(
-                                self.source, "", "archive_unreadable", f"{name}: {reason}"
+                                self.source, "", "archive_unreadable", _archive_warning(name, exc)
                             )
                         )
                         continue
-                    invalid = 0
-                    for record in records:
-                        raw = json_object(record)
-                        source_id = _identifier(raw.get("id")) or _identifier(
-                            raw.get("conversation_id")
-                        )
-                        if source_id is None or not isinstance(raw.get("mapping"), dict):
-                            invalid += 1
-                            continue
-                        row = _conversation(
-                            raw,
-                            source_id,
-                            self.root / name,
-                            stamp,
-                            keep_body=snapshot_ids is None or source_id in snapshot_ids,
-                        )
+                    for row in rows:
+                        source_id = row.source_id
                         prior = by_id.get(source_id)
                         if prior is not None:
                             duplicates.add(source_id)
                             if prior.updated_ts >= row.updated_ts:
                                 continue
                         by_id[source_id] = row
+                    if oversized:
+                        limit = store.MAX_LINE_BYTES
+                        warnings.append(
+                            ImportWarning(
+                                self.source,
+                                "",
+                                "archive_record_oversized",
+                                ImportDiagnostic(
+                                    f"{name}: {oversized} conversation record(s) exceeded the "
+                                    f"{limit} byte import cap.",
+                                    _copy.chatgpt_record_oversized(file=name, limit=limit),
+                                ),
+                            )
+                        )
                     if invalid:
                         warnings.append(
                             ImportWarning(
                                 self.source,
                                 "",
                                 "invalid_conversation",
-                                f"{name}: {invalid} record(s) lacked a conversation ID or mapping.",
+                                ImportDiagnostic(
+                                    f"{name}: {invalid} record(s) lacked a conversation ID "
+                                    "or mapping.",
+                                    _copy.chatgpt_invalid_records(file=name, count=invalid),
+                                ),
                             )
                         )
-                    # Do not hold decoded shards across the job; only requested
-                    # text/lineage snapshots survive this catalog pass.
-                    del records
+                    del rows
         except FileNotFoundError:
             pass  # No staged export is normal; named file failures are handled above.
         except OSError as exc:
             found = True
             warnings.append(
                 ImportWarning(
-                    self.source, "", "archive_unreadable", f"ChatGPT inbox: {type(exc).__name__}"
+                    self.source, "", "archive_unreadable", _archive_warning("ChatGPT", exc)
                 )
             )
 
         for source_id in duplicates:
-            by_id[source_id].warnings.append(_DUPLICATE)
+            by_id[source_id].warnings.append(
+                ImportDiagnostic(
+                    "Duplicate conversation ID; only the newest export entry was selected.",
+                    _copy.chatgpt_duplicate_id(),
+                )
+            )
         sessions = sorted(by_id.values(), key=lambda row: (-row.updated_ts, row.source_id))
         info = SourceInfo(
             source="chatgpt",
@@ -352,54 +671,69 @@ class ChatGPTAdapter:
                 if any(row.availability == "full" for row in sessions) or not (sessions or warnings)
                 else "unsupported"
             ),
-            detail=warnings[0].message if warnings else "",
+            # Filenames belong in Preview/Result Details, not source browsing.
         )
         return ArchiveScan(info, sessions, warnings)
 
-    def _checked_snapshot(self, session: SourceSession) -> _ChatGPTSession:
+    def _locator(self, session: SourceSession) -> tuple[_ChatGPTSession, _ArchiveStamp]:
         if (
             not isinstance(session, _ChatGPTSession)
-            or not session.events
+            or session.archive_stamp is None
+            or session.availability != "full"
             or session.path.parent != self.root
+            or not 0 < session.record_length <= store.MAX_LINE_BYTES
+            or not 0 < session.record_offset <= session.archive_stamp.size - session.record_length
         ):
-            raise UnsupportedBody("No readable ChatGPT snapshot was selected.")
-        # Disk bytes were read under the confined fds during selection. Recheck
-        # the named file before using the snapshot, including idempotent skips.
-        try:
-            with self._open_inbox() as inbox:
-                if _archive_stamp(inbox, session.path.name) == session.archive_stamp:
-                    return session
-        except (OSError, UnsupportedBody):
-            pass
-        raise UnsupportedBody(
-            "Selected conversation JSON changed or is unavailable; retry the import."
-        )
-
-    def snapshot_fingerprint(self, session: SourceSession) -> dict[str, Any]:
-        row = self._checked_snapshot(session)
-        # Hash what can reach the native session, not shard order, ignored fields,
-        # mtimes, or another conversation that happened to share the file.
-        digest = hashlib.sha256()
-
-        def add(value: object) -> None:
-            digest.update(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
-            digest.update(b"\n")
-
-        add((row.title, row.created_ts, row.updated_ts))
-        for event in row.events:
-            add(
-                (
-                    event.source_event_id,
-                    event.parent_source_event_id,
-                    event.kind,
-                    event.ts,
-                    event.text,
+            raise UnsupportedBody(
+                ImportDiagnostic(
+                    "No readable ChatGPT snapshot was selected.",
+                    _copy.chatgpt_archive_changed(file=session.path.name),
                 )
             )
-        return {"kind": "chatgpt-conversation-v1", "sha256": digest.hexdigest()}
+        return session, session.archive_stamp
+
+    def snapshot_fingerprint(self, session: SourceSession) -> dict[str, Any]:
+        row, stamp = self._locator(session)
+        try:
+            with self._open_inbox() as inbox:
+                if _archive_stamp(inbox, row.path.name) == stamp:
+                    sha = row.snapshot_sha256 or _snapshot_sha256(row, self.read_session(row))
+                    return {"kind": "chatgpt-conversation-v1", "sha256": sha}
+        except (OSError, UnsupportedBody):
+            pass
+        raise self._changed_snapshot(row)
 
     def read_session(self, session: SourceSession) -> Iterator[SourceEvent]:
-        yield from self._checked_snapshot(session).events
+        row, stamp = self._locator(session)
+        try:
+            with (
+                self._open_inbox() as inbox,
+                _open_archive(inbox, row.path.name, stamp) as (handle, _),
+            ):
+                handle.seek(row.record_offset)
+                body = handle.read(row.record_length)
+            if (
+                len(body) == row.record_length
+                and hashlib.sha256(body).hexdigest() == row.snapshot_digest
+            ):
+                raw = json_object(_decode_record(body))
+                if _source_id(raw) == row.source_id:
+                    lineage = _active_lineage(raw)
+                    del body, raw
+                    yield from _events(lineage, set())
+                    return
+        except (OSError, UnsupportedBody):
+            pass
+        raise self._changed_snapshot(row)
+
+    @staticmethod
+    def _changed_snapshot(row: _ChatGPTSession) -> UnsupportedBody:
+        return UnsupportedBody(
+            ImportDiagnostic(
+                "Selected conversation JSON changed or is unavailable; retry the import.",
+                _copy.chatgpt_archive_changed(file=row.path.name),
+            )
+        )
 
     def read_memory(self, sessions: Sequence[SourceSession] = ()) -> list[MemoryRecord]:
         return []

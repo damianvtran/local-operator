@@ -1,5 +1,20 @@
 {
   "wire.harness_import_detail.omp_missing": "không tìm thấy thư mục tác nhân omp",
   "wire.harness_import_detail.claude_missing": "không tìm thấy kho Claude tại {path}",
-  "wire.harness_import_detail.codex_missing": "không tìm thấy kho Codex tại {path}"
+  "wire.harness_import_detail.codex_missing": "không tìm thấy kho Codex tại {path}",
+  "wire.harness_import_detail.chatgpt_attachments_omitted": "Đã bỏ qua tệp đính kèm.",
+  "wire.harness_import_detail.chatgpt_references_omitted": "Đã bỏ qua siêu dữ liệu trích dẫn và tham chiếu có cấu trúc.",
+  "wire.harness_import_detail.chatgpt_unsupported_content": "Đã bỏ qua nội dung không được hỗ trợ hoặc bản tóm tắt.",
+  "wire.harness_import_detail.chatgpt_interactive_reply": "Nội dung tương tác hiển thị dạng văn bản nếu có.",
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": "Đã bỏ qua tin nhắn ẩn, tin ngoài phần trò chuyện hoặc tin do công cụ tạo.",
+  "wire.harness_import_detail.chatgpt_malformed_unicode": "Đã thay ký tự không hợp lệ.",
+  "wire.harness_import_detail.chatgpt_alternate_branches": "Đã bỏ qua {count, plural, other {# nút}} ngoài nhánh này.",
+  "wire.harness_import_detail.chatgpt_no_supported_text": "Nhánh này không có văn bản trò chuyện được hỗ trợ.",
+  "wire.harness_import_detail.chatgpt_duplicate_id": "Trùng ID cuộc trò chuyện; chỉ giữ một bản.",
+  "wire.harness_import_detail.chatgpt_malformed_path": "Nhánh đang dùng của cuộc trò chuyện không hợp lệ.",
+  "wire.harness_import_detail.chatgpt_archive_unreadable": "Không đọc được {file}.",
+  "wire.harness_import_detail.chatgpt_archive_oversized": "{file} vượt giới hạn {limit, number} byte mỗi tệp.",
+  "wire.harness_import_detail.chatgpt_record_oversized": "Một cuộc trò chuyện trong {file} vượt giới hạn {limit, number} byte mỗi bản ghi.",
+  "wire.harness_import_detail.chatgpt_invalid_records": "Đã bỏ qua {count, plural, other {# cuộc trò chuyện không hợp lệ}} trong {file}.",
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} đã thay đổi. Tạo lại bản xem trước."
 }
