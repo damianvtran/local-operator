@@ -221,6 +221,25 @@ _LINK_MAKERS = frozenset(
     {"ln", "gln", "link", "mv", "gmv", "cp", "gcp", "install", "ginstall", "rsync"}
     | {"tar", "gtar", "bsdtar", "unzip", "ditto", "cpio", "pax"}
 )
+#: Multi-call binaries: any applet may be ``ln``/``cp``/``mv``, and ``busybox
+#: --install -s`` makes links itself (PR #5068 round 3, R3-2).
+_MULTICALL_PROGRAMS = frozenset({"busybox", "toybox"})
+#: A program handed this text as an argument may make a link the walker never
+#: sees: ``find … -exec ln``, ``xargs sh -c 'ln …'``, ``python3 -c
+#: 'os.symlink(…)'``, ``perl -e 'symlink …'``, ``awk '{system("ln …")}'``
+#: (PR #5068 round 3, R3-2). The words mirror ``_LINK_MAKERS`` plus the library
+#: spellings of the same effects (link, rename/replace/move, copy, archive
+#: extraction). Deliberately broad: a false match only withholds a display
+#: label, never changes a rank.
+_LINK_CODE_RE = re.compile(
+    r"(?i)link|rename|replace|move|copy|extract|unpack"
+    r"|(?<![\w.-])(?:g?ln|g?mv|g?cp|g?install|rsync|g?tar|bsdtar|unzip|ditto|cpio|pax"
+    r"|busybox|toybox)(?![\w-])"
+)
+#: Programs whose arguments are never run as code or as another program, so
+#: ``_LINK_CODE_RE`` text in them (``printf 'copy done'``, ``tee "$r/move.log"``)
+#: cannot make a link.
+_INERT_ARGV_PROGRAMS = frozenset({":", "true", "false", "echo", "printf", "pwd", "tee"})
 #: ``<(`` or ``>(`` anywhere: see ``_Walker.walk``'s ``weak_command``.
 _PROCESS_SUBSTITUTION_RE = re.compile(r"[<>]\(")
 #: printf conversions that only format an argument. Anything else (``%n`` with
@@ -4696,6 +4715,11 @@ class _Walker:
         #: (``_note_scratch_link``); ``scratch_linked_all``: possibly any.
         self.scratch_linked: set[str] = set()
         self.scratch_linked_all = False
+        #: The piece being dispatched continues a ``[[ … ]]`` that
+        #: ``_walk_pieces`` already judged as a whole (``_dbl_bracket_span``),
+        #: so ``_scratch_level``'s fallback for unclaimed ``]]`` pieces does
+        #: not apply to it.
+        self.dbl_span_claimed = False
         self.scratch_parent = env.get("LOCAL_OPERATOR_SCRATCHPAD", "")
         self.result = Resolution()
         #: Non-read-only programs an earlier part of THIS command runs (each
@@ -4968,6 +4992,11 @@ class _Walker:
         # "$cmd" )`` splits into a ``"$cmd" )`` piece) it is a command.
         pattern_position = _case_pattern_positions(pieces)
         weak_prefix = _errexit_prefix(pieces) if depth == 0 and self.weak_command else 0
+        # PR #5068 round 3 (R3-1): ``&&``/``||`` inside ONE ``[[ … ]]`` split
+        # it into several pieces. Its words are collected here up to the
+        # matching ``]]`` and judged together (``_dbl_bracket_span``).
+        dbl_span: list[str] | None = None
+        outer_claim = self.dbl_span_claimed
         for index, (text, _flag, op) in enumerate(pieces):
             # Before any ``continue``: a stale True must never reach a later piece.
             self.weak_scope = index < weak_prefix
@@ -5011,6 +5040,10 @@ class _Walker:
                 for later in range(index + 1, len(pieces)):
                     if later in definitions:
                         self._register_function(definitions[later], certain=False)
+            # Before the subshell/pipeline snapshots below, so a drop it makes
+            # holds for the live shell (``( 'r=0' -gt 0 ) ]]`` is grouping
+            # inside ``[[``, which the subshell tracking would otherwise save).
+            dbl_span, self.dbl_span_claimed = self._dbl_bracket_span(dbl_span, text)
             piped = piped_in[index]
             if not piped:
                 # A new pipeline starts: earlier pipelines have ENDED, so their
@@ -5100,6 +5133,9 @@ class _Walker:
         # A subshell left open by this text (a parse this walker cannot
         # close) must not leak its depth into the caller's walk.
         self.subshell_depth -= len(groups)
+        # A nested walk (a substitution inside a piece) must not change the
+        # caller's claim for the piece it is still dispatching.
+        self.dbl_span_claimed = outer_claim
 
     # -- shell functions (inline pass only) -----------------------------------
     def _register_function(self, definition: _FunctionDef, *, certain: bool) -> None:
@@ -5765,7 +5801,7 @@ class _Walker:
         name = os.path.basename(words[0].text)
         args = words[1:]
         self._note_opaque_link(name, args)
-        self._note_scratch_link(name, args)
+        self._note_scratch_link(name, args, stdin_fed=stdin_fed)
         # An inline assignment of a pager/git variable can run a program even
         # under a read-only subcommand (``GIT_PAGER=sh git log``).
         assigned = [a.split("=", 1)[0] for a in raw_assigns]
@@ -6144,6 +6180,45 @@ class _Walker:
             elif scratch == "drop" and isinstance(value, _ScratchMktempValue):
                 self.state.env[key] = OPAQUE_MARK
 
+    def _dbl_bracket_span(self, span: list[str] | None, text: str) -> tuple[list[str] | None, bool]:
+        """Track a ``[[ … ]]`` the lexer split at ``&&``/``||``; ``(span, claimed)``.
+
+        PR #5068 round 3, R3-1: in ``[[ C && 'r=0' -eq 0 ]]`` the lexer cuts
+        after ``&&``, so the second piece starts with a quoted word that the
+        walker treats as an external program (a ``"keep"``), and
+        ``_test_may_assign`` never sees the ``-eq`` that makes bash evaluate
+        ``r=0`` as arithmetic and rebind ``$r``. The same holds for ``||``, a
+        line break after ``&&``, ``-v 'a[…]'`` and a ``( … )`` group.
+
+        So the words of every piece from the opening ``[[`` (after reserved
+        words such as ``if``/``!``/``{``) up to the piece holding ``]]`` are
+        collected, and ``_test_may_assign`` runs on all collected so far
+        before each piece is dispatched; a possible assignment drops every
+        scratch binding (labels only; ranks never move). ``claimed`` is
+        True for each piece of a multi-piece span, the opener included: the
+        span verdict replaces ``_scratch_level``'s per-piece fallback.
+        Raw words are used as written, quotes removed, so a quoted ``'-eq'``
+        also counts: over-matching only withholds a label.
+        """
+        words = ["".join(p.text for p in w.parts) for w in scan(text)[0]]
+        if span is None:
+            lead = 0
+            while lead < len(words) and words[lead] in _PREFIX_WORDS | {"time"}:
+                lead += 1
+            if lead >= len(words) or words[lead] != "[[" or "]]" in words[lead + 1 :]:
+                # No ``[[`` here, or one that closes in this same piece and is
+                # judged whole by ``_scratch_level``.
+                return None, False
+            span = words[lead:]
+        else:
+            span = span + words
+        # Judged on every piece, not only at ``]]``: a substitution in a later
+        # piece of the span (``… && -n $(…) && …``) runs after an earlier
+        # operand's arithmetic, so the drop must precede its dispatch.
+        if _test_may_assign("[[", [Expanded(text=t) for t in span]):
+            self._drop_scratch_bindings()
+        return (None if "]]" in words else span), True
+
     def _drop_scratch_bindings(self) -> None:
         """Withhold every ``_ScratchMktempValue`` label; ranks are untouched.
 
@@ -6171,6 +6246,18 @@ class _Walker:
         if words[0].opaque or _SUBSCRIPT_ASSIGN_RE.match(words[0].text):
             # ``a[r=0]=1`` is not a program but an assignment whose subscript
             # bash evaluates as arithmetic (the walker never stores it).
+            return "drop"
+        texts = [w.text for w in words]
+        if not self.dbl_span_claimed and (
+            (texts[0] not in ("[", "[[") and ("=" in texts[0] or "[" in texts[0]))
+            or (name != "[[" and "]]" in texts)
+            or (name == "[[" and texts[-1] != "]]")
+        ):
+            # PR #5068 round 3 (R3-1) fallback, for a split ``[[ … ]]`` that
+            # ``_walk_pieces``' span tracking did not claim: a program word
+            # holding ``=``/``[`` (``'r=0' -eq 0 ]]``), a ``]]`` outside a
+            # ``[[`` command, or a ``[[`` that does not close in its piece may
+            # be part of one whose operands bash evaluates as arithmetic.
             return "drop"
         if "/" in words[0].text or name not in _SHELL_BUILTINS:
             return "keep"
@@ -7996,7 +8083,9 @@ class _Walker:
             if spelled:
                 self._name(spelled)
 
-    def _note_scratch_link(self, name: str, args: list[Expanded]) -> None:
+    def _note_scratch_link(
+        self, name: str, args: list[Expanded], *, stdin_fed: bool = False
+    ) -> None:
         """Record which ``_ScratchMktempValue`` directories a link-maker may reach.
 
         Explicit, so ``_own_scratch_write`` never labels a write whose leaf
@@ -8007,7 +8096,25 @@ class _Walker:
         An argument that could name the directory without a recorded
         reference (an opaque or glob word, or any word from a cwd the walker
         cannot place) voids every binding.
+
+        PR #5068 round 3 (R3-2): a link-maker reached through a wrapper the
+        walker does not unfold voids every binding too, because its operands
+        are not these words: one fed by ``xargs`` (``stdin_fed``), a
+        multi-call binary (``busybox ln``), or any other program handed
+        link-making text (``find -exec ln``, an interpreter's ``-c``/``-e``
+        code calling ``symlink``; ``_LINK_CODE_RE``).
         """
+        if (
+            (name in _LINK_MAKERS and stdin_fed)
+            or name in _MULTICALL_PROGRAMS
+            or (
+                name not in _LINK_MAKERS
+                and name not in _INERT_ARGV_PROGRAMS
+                and any(_LINK_CODE_RE.search(w.text) for w in args)
+            )
+        ):
+            self.scratch_linked_all = True
+            return
         if name not in _LINK_MAKERS:
             return
         parents = {

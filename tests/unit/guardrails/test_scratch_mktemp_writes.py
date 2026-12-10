@@ -90,6 +90,7 @@ PIPE = 'printf ok | tee "$r/run.log"\n'
 #: reviewers wrote it.
 H1 = 'set -euo pipefail; r=$(mktemp -d "$LOCAL_OPERATOR_SCRATCHPAD/e.XXXXXX"); '
 LN = 'ln -s "$HOME/.local-operator/config.yml" "$r/k"'
+CFG = '"$HOME/.local-operator/config.yml"'
 
 #: The incident's skeleton without its unmodelled programs (``git``, ``gh``,
 #: ``lop``, ``bash``). It keeps every other construct that voided #4116's proof.
@@ -587,6 +588,78 @@ ROWS: list[Row] = [
         (E + "config.yml",),
         H1,
     ),
+    # -- round 3, security R3-1: ``&&``/``||`` (or a line break after ``&&``) inside
+    # ONE ``[[ … ]]`` split it into pieces, so a later operand's arithmetic or ``-v``
+    # subscript was judged as a separate external program. The span is now judged
+    # whole (``_Walker._dbl_bracket_span``), with a per-piece fallback in
+    # ``_scratch_level``. Each is base's HIGH with no label.
+    *[
+        Row(
+            f"r3-1-dbl-span{i}",
+            H1 + 'cd "$LOCAL_OPERATOR_SCRATCHPAD"; ' + form + '; printf x | tee "$r/config.yml"',
+            H,
+            setup="pad-zero",
+        )
+        for i, form in enumerate(
+            [
+                "[[ -n x && 'r=0' -eq 0 ]] || :",
+                "[[ -z x || 'r=0' -eq 0 ]] || :",
+                "[[ -n x && -v 'a[r=0]' ]] || :",
+                "[[ -n x && 0 -le 'r=0' ]] || :",
+                "[[ -z x || ( 'r=0' -gt 0 ) ]] || :",
+                "[[ -n x &&\n 'r=0' -eq 0 ]] || :",
+                "if [[ -n x && 'r=0' -eq 0 ]]; then :; fi",
+                "! [[ -n x && 'r=0' -eq 0 ]] || :",
+                "{ [[ -n x && 'r=0' -eq 0 ]]; }",
+                "[[ -n x && -n y && 'r=0' -eq 0 ]] || :",
+                "[[ -n x && 'r=0' -eq 0 && -n y ]] || :",
+                # The write inside the span runs after the rebind, before ``]]``.
+                "[[ -n x && 'r=0' -eq 0 && -n $(printf x > \"$r/config.yml\") && -n y ]] || :",
+            ]
+        )
+    ],
+    # -- round 3, security R3-2: a link-maker reached through a wrapper the walker
+    # does not unfold (``xargs``, ``find -exec``, a multi-call binary, interpreter
+    # code). Each is base's tier (HIGH; CRITICAL for the ``sh -c`` form) with no label.
+    *_tail(
+        "r3-2-wrapped-link",
+        [
+            f'printf %s "$r/k" | xargs ln -s {CFG}',
+            f'printf %s "$r/k" | xargs -I{{}} ln -s {CFG} {{}}',
+            f'printf %s "$r/k" | xargs busybox ln -s {CFG}',
+            f'find "$r" -maxdepth 0 -exec ln -s {CFG} {{}}/k \\;',
+            f'find "$r" -maxdepth 0 -execdir ln -s {CFG} {{}}/k \\;',
+            f'find "$r" -maxdepth 0 -exec sh -c \'ln -s "$1" "$2/k"\' _ {CFG} {{}} \\;',
+            f'busybox ln -s {CFG} "$r/k"',
+            f'toybox ln -s {CFG} "$r/k"',
+            f'python3 -c "import os,sys; os.symlink(sys.argv[1], sys.argv[2])" {CFG} "$r/k"',
+            f'python3 -c "import os,sys; os.link(sys.argv[1], sys.argv[2])" {CFG} "$r/k"',
+            f'perl -e "symlink(\\$ARGV[0], \\$ARGV[1])" {CFG} "$r/k"',
+            f'perl -e "link(\\$ARGV[0], \\$ARGV[1])" {CFG} "$r/k"',
+            f'node -e "require(\'fs\').symlinkSync(process.argv[1], process.argv[2])" {CFG} "$r/k"',
+            f'ruby -e "File.symlink(ARGV[0], ARGV[1])" {CFG} "$r/k"',
+            f'awk \'BEGIN{{system("ln -s " ARGV[1] " " ARGV[2])}}\' {CFG} "$r/k"',
+        ],
+        H,
+        (),
+        H1,
+        '; printf x | tee "$r/k"',
+        critical=(5,),
+    ),
+    # Controls: a compound ``[[ ]]`` that evaluates nothing, and wrappers or
+    # interpreters handed no link-making text, keep the label (base's HIGH).
+    *_tail(
+        "r3-control",
+        [
+            '[[ -n x && -d "$r" ]] || :; printf x | tee "$r/k"',
+            '[[ -z x || -d "$r" ]] || :; printf x | tee "$r/k"',
+            'printf ok | xargs echo; printf x | tee "$r/k"',
+            'python3 -c "print(1)" "$r"; printf x | tee "$r/k"',
+        ],
+        H,
+        (E + "k",),
+        H1,
+    ),
 ]
 
 
@@ -672,7 +745,7 @@ def _labels(home: Path, row: Row) -> tuple[str, ...]:
 @pytest.mark.parametrize("row", ROWS, ids=[r.id for r in ROWS])
 def test_no_row_ranks_below_base(home: Path, row: Row) -> None:
     head = _rank(home, row)
-    assert head >= row.base, (row.id, head, row.base)
+    assert head == row.base, (row.id, head, row.base)
 
 
 @pytest.mark.parametrize("row", ROWS, ids=[r.id for r in ROWS])
