@@ -2528,13 +2528,14 @@ def test_parent_pid_reads_linux_proc_stat_without_spawning_ps(tmp_path: Path, mo
 
 
 def test_parent_pid_degrades_on_unreadable_proc_self_and_falls_back_to_ps(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Unreadable ``/proc/self`` (EACCES) must never raise out of ``_parent_pid``."""
     proc = tmp_path / "proc_eacces"
     self_dir = proc / "self"
     self_dir.mkdir(parents=True)
-    (self_dir / "stat").write_text("100 (python3) S 1 100 100\n", encoding="utf-8")
+    proc_stat = self_dir / "stat"
+    proc_stat.write_text("100 (python3) S 1 100 100\n", encoding="utf-8")
 
     calls: list[list[str]] = []
 
@@ -2563,11 +2564,21 @@ def test_parent_pid_degrades_on_unreadable_proc_self_and_falls_back_to_ps(
 
     calls.clear()
 
-    def deny_stat(*_a: Any, **_k: Any) -> Any:
-        raise PermissionError("EACCES")
+    real_stat = os.stat
+    denied = False
 
-    monkeypatch.setattr(peer_send.os, "stat", deny_stat)
-    assert peer_send._parent_pid(4201) == 8888
+    def deny_probe_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal denied
+        if path == proc_stat:
+            denied = True
+            raise PermissionError("EACCES")
+        return real_stat(path, *args, **kwargs)
+
+    # The module shares os with pytest; teardown needs real metadata for guarded cleanup.
+    with monkeypatch.context() as probe:
+        probe.setattr(peer_send.os, "stat", deny_probe_stat)
+        assert peer_send._parent_pid(4201) == 8888
+    assert denied
     assert calls == [["ps", "-o", "ppid=", "-p", "4201"]]
 
 
