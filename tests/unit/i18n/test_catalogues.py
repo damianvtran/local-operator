@@ -132,6 +132,9 @@ def test_shipped_wire_namespaces_exist() -> None:
         # Only the two new relay controls are here; existing settings copy
         # keeps the audited parent catalogue and its own message IDs.
         "wire.settings.network_preauth",
+        # The heavy-job memory scope switch (PR #5026): a child so the audited
+        # parent stays byte-identical and hi stays under its size ceiling.
+        "wire.settings.heavy_jobs_scope",
         "wire.slash",
         # The Library slice's two slash doors (`/library`, `/librarian`)
         # resolve through this English-only CHILD of `wire.slash`, the
@@ -259,6 +262,7 @@ def test_shipped_wire_namespaces_exist() -> None:
     assert catalogues.load_catalogue("en", "wire.settings.hub_defaults") != {}
     assert catalogues.load_catalogue("en", "wire.settings.account_policy") != {}
     assert catalogues.load_catalogue("en", "wire.settings.network_preauth") != {}
+    assert catalogues.load_catalogue("en", "wire.settings.heavy_jobs_scope") != {}
     assert catalogues.load_catalogue("en", "wire.teams.effective") != {}
     assert catalogues.load_catalogue("en", "wire.slash") != {}
     assert catalogues.load_catalogue("en", "wire.slash.library") != {}

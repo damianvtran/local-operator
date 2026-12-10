@@ -371,6 +371,27 @@ async def _heavy_job_slot(_session: Session, _watcher: ConfigWatcher) -> bool:
         result.release()
 
 
+async def _heavy_bash_scope(_session: Session, _watcher: ConfigWatcher) -> bool:
+    """Observe the bash tool's per-call scope decision, not just the stored boolean.
+
+    ``bash.heavy_jobs.scope`` is the node-wide no-restart off switch, so a
+    write must change the NEXT heavy call's decision in this same process. On
+    Linux the real predicate is asked (off must read ``off-by-config``); on
+    other hosts no scope is ever planned, so the reader is the contract there.
+    """
+    from local_operator import heavy_lease, heavy_scope, memory_guard
+    from local_operator.tools.builtin import _bash_scope_platform, _plan_bash_scope
+
+    enabled = heavy_scope.bash_scope_enabled()
+    if _bash_scope_platform():
+        _limits, scope = await _plan_bash_scope(
+            heavy_lease.HeavyClass(reason="pnpm build"), memory_guard.compute_budget(override_mb=64)
+        )
+        off = scope is not None and scope.uncontained_reason == heavy_scope.OFF_BY_CONFIG
+        assert off is (not enabled), (enabled, scope and scope.uncontained_reason)
+    return enabled
+
+
 def _query_budget(watcher: ConfigWatcher) -> Budget:
     """The query budget as the tool reads it, through its own reader.
 
@@ -662,6 +683,7 @@ def _librarian_name(watcher: Any) -> str:
 #: consumers are being pointed at.
 LIVE_KEY_PROBES: dict[str, tuple[Any, Any]] = {
     "bash.heavy_jobs.enabled": (False, _heavy_job_slot),
+    "bash.heavy_jobs.scope": (False, _heavy_bash_scope),
     # -- notification sound: re-read from config.yml on every notification -----
     # Not a session attribute: `notifications.sound.configured()` (which
     # `resolve()` builds the plan from) reads `config_dir()`'s config.yml per
