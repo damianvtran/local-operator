@@ -167,11 +167,15 @@ def test_a_remote_id_on_two_devices_refuses_instead_of_picking_first(
     assert catalog.calls == 1
 
 
-def test_seeded_rows_do_not_confuse_memberships_with_devices(tmp_path: Path) -> None:
-    # The snapshots below merge authoritative create rows into a fresh listing.
-    peer_rows_mod.read_listing(
-        tmp_path, catalog=_Catalog([_Facts("d_aa", "laptop", reachable=True)], [])
+def test_seeded_rows_do_not_confuse_memberships_with_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A successful, empty listing can back a handout; a failed read cannot.
+    monkeypatch.setattr(store, "find_own_relay", lambda root=None: object())
+    monkeypatch.setattr(
+        projection.RelayPeerCatalog, "_call", lambda *_: _catalogue_reply((), d_aa=("laptop", True))
     )
+    assert peer_rows_mod.read_listing(tmp_path) == ((), ())
     row = SessionRow("shared-id", 0, "private title", locality="remote", owner_device="d_aa")
     peer_rows_mod.seed_peer_row(tmp_path, row)
     peer_rows_mod.seed_peer_row(tmp_path, row._replace(owner_network_name="other network"))
@@ -269,6 +273,39 @@ def _catalogue_reply(holders: tuple[str, ...], **visibility: tuple[str, bool]) -
         "peers": peers,
         "sessions": [{"session_id": "shared", "peer": {"device_id": dev}} for dev in holders],
     }
+
+
+def test_a_failed_catalogue_cannot_make_a_create_handout_unique(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A failed poll still starts the sidebar TTL. That stamp cannot authorize
+    # a bare-id open when the only positive fact is the owner's create reply.
+    reply: dict[str, Any] | None = None
+    reads = 0
+
+    def call(*_: object) -> dict[str, Any] | None:
+        nonlocal reads
+        reads += 1
+        return reply
+
+    monkeypatch.setattr(store, "find_own_relay", lambda root=None: object())
+    monkeypatch.setattr(projection.RelayPeerCatalog, "_call", call)
+    monkeypatch.setattr(peer_rows_mod, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    assert peer_rows_mod.read_listing(tmp_path) == ((), ())
+
+    row = SessionRow("shared", 0, "claimed", locality="remote", owner_device="d_a")
+    peer_rows_mod.seed_peer_row(tmp_path, row)
+    reply = _catalogue_reply(("d_a", "d_b"), d_a=("laptop", True), d_b=("build box", True))
+    assert remote_row_and_silence(row.id, tmp_path, owner_device="d_a") == (row, ())
+    assert reads == 1, "an owner-bound handout does not poll again"
+
+    with pytest.raises(PeerSessionAmbiguous) as collision:
+        remote_row_for(row.id, tmp_path)
+    assert collision.value.candidates == (
+        PeerOwnerCandidate("d_a", "laptop"),
+        PeerOwnerCandidate("d_b", "build box"),
+    )
+    assert reads == 2, "the bare id must obtain genuine current evidence"
 
 
 @pytest.mark.parametrize("all_visibility_lost", [False, True])

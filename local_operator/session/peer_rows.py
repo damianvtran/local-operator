@@ -86,6 +86,9 @@ class ListingSnapshot:
     # or old labels ride here: this can veto an ID-only selection, never grant it.
     unconfirmed: Mapping[str, frozenset[str]] = dataclass_field(default_factory=dict)
     read_order: int = 0
+    # Failed polls still start the TTL. A later create can add a row, but
+    # only a catalogue answer can back that row's bare-id uniqueness.
+    has_catalogue: bool = False
 
 
 # Keyed by config root; a poll and Open share one publication, never a second
@@ -996,6 +999,9 @@ def _read_all(
             read_at_ms,
             _carry_unconfirmed(cached, unanswered, has_reply=replied is not None),
             order,
+            # An injected catalogue can also provide rows/silence, without
+            # the real relay's visibility witness used to clear old vetoes.
+            has_catalogue=replied is not None or bool(rows or unanswered),
         )
         _CACHE[key] = snapshot
         previous = _TYPED_PULLS.get(key)

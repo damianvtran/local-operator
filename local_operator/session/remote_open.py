@@ -238,7 +238,9 @@ def _unique_holder(
             PeerOwnerCandidate(row.owner_device, row.owner_device_name) for row in holders
         ]
         raise PeerSessionAmbiguous(session_id, candidates)
-    return holders[0] if holders else None
+    # A handout merged after an unsuccessful poll still has no evidence of
+    # uniqueness, even if the poll's timestamp is fresh.
+    return holders[0] if holders and listing.has_catalogue else None
 
 
 def remote_row_and_silence(
@@ -344,12 +346,9 @@ async def open_remote_viewer(
     whose first write would engage a runtime HERE under somebody else's id (the
     two-writer case INV-1 forbids) — so the two answers must not be collapsed.
 
-    FOUR OF THE FIVE PRODUCTION CALLERS PASS ``row=`` (agent review round 1,
-    R-4 — the earlier claim here that all five did was false): the TUI's pick
-    (``tui/app.py``), the desktop pool, the shared session factory and the shell's
-    ``--resume``. ``_pilot_act`` (``network/cli.py``) does not, so it is the one
-    caller that can reach this raise — which is why the exception rides
-    ``MeshRefusal`` rather than being a bare ``Exception``.
+    Callers that have already selected a row pass it through, including the
+    network pilot verbs: resolving a bare id again would discard the selected
+    owner and could refuse an explicitly addressed conversation.
 
     Cold on purpose, exactly like a local ``lop`` boot: the first act that needs
     the runtime binds it through ``RemoteOwner.engage``/``locate``, so opening a
