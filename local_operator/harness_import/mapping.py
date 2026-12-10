@@ -134,6 +134,9 @@ def build_mapped_session(
     all_parents = {event.source_event_id: event.parent_source_event_id for event in events}
     emissions: list[_Emission] = []
     for event in events:
+        if event.active_leaf:
+            mapped.active_leaf_source_id = event.source_event_id
+        mapped.warnings.extend(event.warnings)
         ts = float(event.ts or 0.0)
         if ts <= 0:
             ts = last_ts + 0.001
@@ -219,16 +222,17 @@ def build_mapped_session(
                 )
                 continue
             seen_tool_results.add(call_id)
-            tool_text: list[str] = []
+            tool_content: list[Content] = []
             for block in result.get("content") or []:
                 clean, count = redact_text(str(block))
                 stats["redactions"] += count
-                tool_text.append(clean)
+                tool_content.append(TextContent(text=clean))
+            tool_content.extend(_clean_images(event.images, mapped.warnings))
             entry_id = stable_entry_id(source, source_session_id, event.source_event_id, ordinal)
             ordinal += 1
             message = Message(
                 role="tool",
-                content=[TextContent(text=block) for block in tool_text],
+                content=tool_content,
                 tool_call_id=call_id,
                 tool_name=str(result.get("tool_name") or ""),
                 is_error=bool(result.get("is_error")),
@@ -266,16 +270,19 @@ def build_mapped_session(
             emissions.append(_Emission(event, row_id, row, None))
             stats["compactions"] += 1
             continue
-        if event.kind in ("model_change", "title", "branch_summary"):
+        if event.kind in ("model_change", "title", "branch_summary", "source_provenance"):
             details: dict[str, Any] = {"source_event_id": event.source_event_id}
             custom_type = {
                 "model_change": "import_model_change",
                 "title": "import_title",
                 "branch_summary": "import_branch_summary",
+                "source_provenance": "import_source_provenance",
             }[event.kind]
             if event.model:
-                details["model"] = event.model
-                mapped.model_history.append({"ts": ts, "model": event.model})
+                model, count = redact_text(event.model)
+                stats["redactions"] += count
+                details["model"] = model
+                mapped.model_history.append({"ts": ts, "model": model})
             if event.text:
                 text, count = redact_text(event.text[0])
                 stats["redactions"] += count
@@ -283,9 +290,13 @@ def build_mapped_session(
                 if event.kind == "title":
                     mapped.title = text
                     mapped.title_user_set = bool(event.raw_flags.get("user_set"))
-            details.update(
-                {key: value for key, value in event.raw_flags.items() if key != "user_set"}
+            flags, count = redact_value(
+                {key: value for key, value in event.raw_flags.items() if key != "user_set"},
+                provenance=True,
             )
+            stats["redactions"] += count
+            if isinstance(flags, dict):
+                details.update(flags)
             entry_id = stable_entry_id(source, source_session_id, event.source_event_id, ordinal)
             ordinal += 1
             row = TranscriptEntry(
@@ -312,20 +323,42 @@ def build_mapped_session(
         seen.add(cursor)
         mapped.active_branch_source_ids.append(cursor)
         cursor = parents.get(cursor)
-    _resolve_compactions(emissions, mapped, source=source, source_session_id=source_session_id)
+    _resolve_compactions(events, emissions, mapped, source=source)
     return mapped
 
 
 def _resolve_compactions(
+    events: list[SourceEvent],
     emissions: list[_Emission],
     mapped: MappedSession,
     *,
     source: str,
-    source_session_id: str,
 ) -> None:
-    del source_session_id
+    if not mapped.stats["compactions"]:
+        return
     row_index = {row.id: index for index, row in enumerate(mapped.rows)}
     source_to_row = {emission.event.source_event_id: emission.row.id for emission in emissions}
+    pi_family = source in ("pi", "omp")
+    pi_source_index = (
+        {event.source_event_id: index for index, event in enumerate(events)}
+        if source == "pi"
+        else {}
+    )
+    if pi_family:
+        # The keep point can be a source-only row (e.g. a Pi system patch).
+        # Use the first native conversation row or compaction at/after that
+        # point in the selected branch, not the first message after the cut.
+        replay_rows = {
+            emission.event.source_event_id: emission.row.id
+            for emission in emissions
+            if emission.message is not None or emission.event.kind == "compaction"
+        }
+        source_to_row = {}
+        next_row: str | None = None
+        for event in reversed(events):
+            next_row = replay_rows.get(event.source_event_id, next_row)
+            if next_row is not None:
+                source_to_row[event.source_event_id] = next_row
     message_indexes = [
         index
         for index, emission in enumerate(emissions)
@@ -346,8 +379,22 @@ def _resolve_compactions(
     for emit_index, emission in compaction_emissions:
         info = emission.event.compaction or CompactionInfo(summary="")
         anchor: str | None = None
-        if info.first_kept_source_id:
-            anchor = source_to_row.get(info.first_kept_source_id)
+        first_kept = info.first_kept_source_id
+        # Pi searches only the path before the compaction itself. A forward
+        # id is not a keep point, even if it maps to a native row.
+        if info.retain_none:
+            anchor = emission.row.id
+        elif first_kept and (
+            source != "pi"
+            or pi_source_index.get(first_kept, len(events))
+            < pi_source_index[emission.event.source_event_id]
+        ):
+            anchor = source_to_row.get(first_kept)
+        if not anchor and pi_family:
+            # Never guess a different keep point if a Pi-family journal's
+            # source anchor cannot be followed on the selected branch.
+            anchor = emission.row.id
+            mapped.warnings.append("compaction_source_anchor_unresolved")
         if not anchor:
             for index in message_indexes:
                 if index > emit_index:
@@ -357,6 +404,11 @@ def _resolve_compactions(
             anchor = emission.row.id
             mapped.warnings.append("compaction has no retained message; replay is summary-only")
         anchor = _snap_anchor(anchor, mapped, row_index)
+        if source == "pi" and anchor is not None and row_index[anchor] > emit_index:
+            # An orphan tool-result anchor can snap forward. Do not skip the
+            # post-cut tail even when the source anchor itself was pre-cut.
+            anchor = emission.row.id
+            mapped.warnings.append("compaction_source_anchor_unresolved")
         payload = emission.row.payload
         if anchor is not None:
             payload["first_kept_entry_id"] = anchor
@@ -365,12 +417,16 @@ def _resolve_compactions(
             mapped.warnings.append(
                 "compaction anchor could not be placed safely; replay is summary-only"
             )
-        info.details.setdefault("source", source or "")
-        snapshot = {
-            **{key: value for key, value in info.details.items() if key != "source"},
-            **info.preserve_data,
-        }
+        snapshot, count = redact_value(
+            {
+                **{key: value for key, value in info.details.items() if key != "source"},
+                **info.preserve_data,
+            },
+            provenance=True,
+        )
+        mapped.stats["redactions"] += count
         if snapshot:
+            # Foreign state is provenance only, not a native provider payload.
             payload["preserve_data"] = {"source_snapshot": snapshot}
         payload["tokens_before"] = int(
             info.tokens_before or _estimate_before(emissions, emit_index)
@@ -379,6 +435,11 @@ def _resolve_compactions(
         latest_compaction = (emit_index, emission)
 
     if latest_compaction is None:
+        return
+    latest_info = latest_compaction[1].event.compaction
+    # Pi does not replay the archived user-turn prefix. Keep its actual cut;
+    # an explicit retain-none from either format also overrides lop reinjection.
+    if source == "pi" or (latest_info is not None and latest_info.retain_none):
         return
     anchor_id = str(latest_compaction[1].row.payload.get("first_kept_entry_id") or "")
     anchor_index = row_index.get(anchor_id, len(mapped.rows))

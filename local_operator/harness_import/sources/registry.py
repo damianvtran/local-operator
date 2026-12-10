@@ -8,6 +8,7 @@ from local_operator.harness_import.sources.base import SourceAdapter
 from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.codex import CodexAdapter
 from local_operator.harness_import.sources.omp import OmpAdapter
+from local_operator.harness_import.sources.pi import PiAdapter
 
 
 def build_adapters(config: Path) -> dict[str, SourceAdapter]:
@@ -16,5 +17,6 @@ def build_adapters(config: Path) -> dict[str, SourceAdapter]:
         ClaudeAdapter(),
         CodexAdapter(config),
         OmpAdapter(),
+        PiAdapter(),
     ]
     return {adapter.source: adapter for adapter in adapters}

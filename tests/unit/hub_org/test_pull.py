@@ -103,7 +103,7 @@ class FakeOrgHub:
                 "description": spec["description"],
                 "created_date": "2026-01-01T00:00:00Z",
                 "version": "1.0.0",
-                "tags": [],
+                "tags": spec.get("tags", []),
                 "categories": [],
             }
         )
@@ -235,6 +235,60 @@ def test_new_items_are_pulled_and_subscribed_and_a_rerun_mints_no_duplicates(rig
     assert set(_outcomes(second).values()) == {"already-linked"}, second.to_json()
     assert [a.name for a in rig["agents"].list_agents() if a.name.startswith("coder")] == ["coder"]
     assert [t.name for t in rig["teams"].list_teams()] == ["lopdev"]
+
+
+def test_exact_team_pulls_only_missing_named_dependencies(rig, monkeypatch) -> None:
+    from local_operator.agent_profiles import resolve_profile
+    from local_operator.hub_org.catalogue import list_catalogue
+    from local_operator.hub_org.team_dependencies import prepare_teams
+
+    root, hub = rig["root"], rig["hub"]
+    role_id = "12345678-1234-4234-8234-123456789012"
+    nested_id = "87654321-4321-4321-8321-210987654321"
+    hub.agents[role_id] = {
+        "name": "release-specialist",
+        "description": "d",
+        "text": "Review.",
+        "tags": ["role"],
+    }
+    hub.agents[AGENT_ID] = {"name": "unrelated", "description": "d", "text": "Unrelated."}
+    hub.teams[nested_id] = {
+        "id": nested_id,
+        "tenant_id": TENANT,
+        "name": "release-pod",
+        "manager": "release-specialist",
+        "description": "Nested",
+        "instructions": "Pod brief",
+        "members": [],
+    }
+    hub.teams[TEAM_ID] = {
+        "id": TEAM_ID,
+        "tenant_id": TENANT,
+        "name": "release-top",
+        "manager": "manager",
+        "description": "Parent",
+        "instructions": "Authored brief",
+        "members": [{"kind": "team", "role": "release-pod", "count": 1}],
+    }
+    details: list[str] = []
+    get = hub.get_team
+
+    def observe(hub_id, **kw):
+        details.append(hub_id)
+        return get(hub_id, **kw)
+
+    monkeypatch.setattr(hub, "get_team", observe)
+    catalogue = list_catalogue(hub, TENANT, ("team",), config_dir=root)
+    top = next(i for i in catalogue if i.hub_id == TEAM_ID)
+    batch = prepare_teams(root, TENANT, hub, [top], catalogue)
+    assert not batch.errors
+    assert [i.hub_id for i in batch.items] == [role_id, nested_id, TEAM_ID]
+    report = rig["run"](prepared_teams=batch, allow_llm=False)
+    assert [i.outcome for i in report.items] == ["pulled", "pulled", "pulled"]
+    assert hub.downloads == [role_id] and details == [TEAM_ID, nested_id]
+    assert resolve_profile("release-specialist", registry=rig["agents"]) is not None
+    assert rig["teams"].get_team_by_name("release-top").instructions == "Authored brief"
+    assert rig["teams"].get_team_by_name("release-pod").manager == "release-specialist"
 
 
 def test_names_filter_accepts_ids_and_names(rig) -> None:

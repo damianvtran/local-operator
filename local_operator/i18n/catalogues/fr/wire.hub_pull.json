@@ -8,5 +8,8 @@
   "wire.hub_pull.ask.option.update.description": "Ajouter les nouveaux éléments et mettre à jour ceux que vous avez déjà. Vos modifications sont conservées.",
   "wire.hub_pull.ask.resubscribe": "{count, plural, one {# élément à nouveau tenu à jour} many {# d’éléments à nouveau tenus à jour} other {# éléments à nouveau tenus à jour}} : {names}",
   "wire.hub_pull.ask.title": "Mettre à jour vos éléments {org} depuis le hub de votre organisation ?",
-  "wire.hub_pull.ask.updates": "{count, plural, one {# mise à jour} many {# de mises à jour} other {# mises à jour}} : {names}"
+  "wire.hub_pull.ask.updates": "{count, plural, one {# mise à jour} many {# de mises à jour} other {# mises à jour}} : {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org} : Ajout auto des nouvelles équipes ?",
+  "wire.hub_pull.team_subscription.ask.enable": "Activer l’import automatique",
+  "wire.hub_pull.team_subscription.ask.enable.description": "Les nouvelles équipes que cette organisation partage seront ajoutées à cet appareil dès qu’elles seront disponibles."
 }

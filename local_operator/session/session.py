@@ -12225,9 +12225,14 @@ class Session:
         # profile; neither writes it back to the row, so the stored text stays
         # the operator's (see ``with_delivery_pointer``).
         if kind == "role" and profile is not None:
-            from local_operator.agent_profiles import with_delivery_pointer
+            from local_operator.agent_profiles import (
+                with_delivery_pointer,
+                with_stock_aida_prompt,
+            )
 
             profile = with_delivery_pointer(profile)
+            if name.strip().casefold() == "aida" and self._aida_is_hers():
+                profile = with_stock_aida_prompt(profile, self.agent_registry)
         return kind, profile, prompt, display
 
     def attach_agent_profile(
@@ -19376,6 +19381,8 @@ class Session:
         # Team Bridge recommendation probe: same attach point, same reason
         # (session-owned state; the answer moves as admission settles).
         hooks.team_bridge_available = self._team_bridge_available
+        if hooks.org_hub_available:
+            hooks.aida_team_routing = self._aida_is_hers()
 
     def _team_bridge_available(self) -> bool:
         """Whether this session can message teammates over Team Bridge — no network.
@@ -20452,6 +20459,8 @@ class Session:
             profile_field_label,
         )
 
+        if intent.operation == "org_subscribe":
+            return self._authorize_org_subscribe(intent)
         if intent.operation == "hub_pull":
             # Its own ladder (below): a hub_pull grant can never fall through to,
             # or be reached from, the profile-edit paths, and no other operation
@@ -20902,6 +20911,49 @@ class Session:
         _, operator_opened = session_lineage(self._session_id, state_root=self._config_dir)
         return "allowed" if operator_opened else "not_requested"
 
+    def _gcloud_setup_requested(self, newest: Message) -> bool:
+        """Recommend setup only on the current local owner row, never from history."""
+        if (
+            not self._local_plugin_setup_host
+            or not self._owner_prompt_consent
+            or self._run_input_surface not in {"desktop", "tui"}
+            or not self._profile_owner_consent()
+            or not self._has_local_foreground_approval_input()
+            or self._run_last_trigger != TRIGGER_TYPED
+            or self._run_owner_turn_admission is None
+            or self._run_owner_turn_admission != self._owner_turn_admission
+            or self._job_id is not None
+            or self._confinement_root is not None
+            or self._shell_write_root is not None
+            or not self._run_owner_texts
+            or not self._run_owner_entry_ids
+            or not newest.id
+            or self._run_owner_entry_ids[-1] != newest.id
+            or _input_surface_of(newest) not in {"desktop", "tui"}
+            or self._delegated_input_of(newest) is not None
+        ):
+            return False
+        from local_operator.classification.gcloud_setup import requested_gcloud_setup
+        from local_operator.guardrails.provenance import session_lineage
+
+        if not requested_gcloud_setup(self._run_owner_texts[-1]) or any(
+            os.environ.get(name) for name in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+        ):
+            return False
+        # A seemingly local typed row in an agent-opened workstream is not
+        # consent to start a sign-in. A damaged registry must not look absent.
+        try:
+            _, operator_opened = session_lineage(
+                self._session_id,
+                self._ancestor_session_ids(),
+                state_root=self._config_dir,
+                strict=True,
+            )
+        except Exception:  # noqa: BLE001 — fail closed without breaking an unrelated guide render
+            logger.debug("Cloud CLI setup: lineage unreadable", exc_info=True)
+            return False
+        return operator_opened
+
     def _native_plugin_mount(self, plugin_id: str, activate: bool) -> str:
         manager = self.mcp_manager
         if manager is not None:
@@ -21140,7 +21192,11 @@ class Session:
         plan = dict(intent.plan or {})
         tenant = str(plan.get("tenant") or "")
         kinds = {str(k) for k in (plan.get("kinds") or ())}
+        binding = str(plan.get("binding") or "")
         items = set(consent_items(plan))
+        local_hub = "team" in kinds
+        if local_hub and not binding:
+            return None  # a private team plan must identify the live account and policy
         if not tenant or not kinds or not items:
             # No host plan, or a plan that writes nothing: there is nothing a
             # grant could be bound to, so there is no grant (fail closed). The
@@ -21153,20 +21209,33 @@ class Session:
             raise ApprovalUnavailableError(ACCOUNT_PROFILE_GATE, "no ask queue to ask the user")
 
         def covers(consent: Mapping[str, Any]) -> bool:
-            return kinds <= {str(k) for k in (consent.get("kinds") or ())} and items <= {
-                str(k) for k in (consent.get("items") or ())
-            }
+            if str(consent.get("binding") or "") != binding:
+                return False
+            asked_kinds = {str(k) for k in (consent.get("kinds") or ())}
+            asked_items = {str(k) for k in (consent.get("items") or ())}
+            if local_hub:
+                return kinds == asked_kinds and items == asked_items
+            return kinds <= asked_kinds and items <= asked_items
 
         for ask_id in sorted(self._run_answered_ask_ids):
             record = queue.find(ask_id)
             consent = (record or {}).get("consent")
             if not isinstance(consent, Mapping) or consent.get("op") != "hub_pull":
                 continue
-            if str(consent.get("tenant") or "") != tenant:
+            if (
+                str(consent.get("tenant") or "") != tenant
+                or str(consent.get("binding") or "") != binding
+            ):
                 continue
             if record.get("relay") or self._is_bridge_ask_record(record):
                 continue
             if record.get("status") != "answered" or record.get("consent_used"):
+                continue
+            if local_hub and (
+                self._parent_session_id
+                or not covers(consent)
+                or not queue.has_hub_consent_answer(record)
+            ):
                 continue
             picks = [str(v) for v in (record.get("answers") or {}).get("hub_pull") or ()]
             decline = str(consent.get("decline") or "")
@@ -21182,6 +21251,10 @@ class Session:
             if not queue.mark_consent_used(ask_id):
                 return None  # an unrecorded spend could be spent twice
             return f"ask:{ask_id}"
+        # A standing policy can run unattended; a private team consent prompt
+        # needs a clean direct-user turn, not an idle, peer or agent run.
+        if local_hub and not (self._run_owner_texts and self._profile_owner_consent()):
+            return None
         for record in queue.open_records():
             consent = record.get("consent")
             if (
@@ -21192,6 +21265,7 @@ class Session:
                 # or changed pull files its own question rather than relying on
                 # an answer to something else.
                 and covers(consent)
+                and (not local_hub or queue.owns_hub_consent_ask(record))
             ):
                 return QueuedHubPull(ask_id=str(record["ask_id"]), tenant=tenant, reused=True)
         question, affirm = ask_question(plan)
@@ -21204,6 +21278,8 @@ class Session:
                 "tenant": tenant,
                 "kinds": sorted(kinds),
                 "items": sorted(items),
+                "binding": binding,
+                "local_hub": local_hub,
                 "affirm": affirm,
                 # The persisted labels, never re-rendered strings: a language
                 # change between asking and answering cannot flip an answer.
@@ -21215,36 +21291,82 @@ class Session:
             return None
         return QueuedHubPull(ask_id=str(receipt["details"]["ask_id"]), tenant=tenant)
 
+    def _authorize_org_subscribe(self, intent: "DurableWriteIntent") -> Any:
+        """Changing standing consent needs a verified local person's one-use answer."""
+        from local_operator.harness.approval import (
+            ACCOUNT_PROFILE_GATE,
+            ApprovalUnavailableError,
+        )
+        from local_operator.harness.types import QueuedHubPull
+        from local_operator.hub_org.consent import team_subscription_question
+
+        unavailable = ApprovalUnavailableError(
+            ACCOUNT_PROFILE_GATE, "no verified local Hub consent"
+        )
+        if self._parent_session_id:
+            raise unavailable
+        plan = dict(intent.plan or {})
+        tenant, binding = plan.get("tenant"), plan.get("binding")
+        if not isinstance(tenant, str) or not tenant or not isinstance(binding, str) or not binding:
+            raise unavailable
+        queue = self.ask_queue()
+        if queue is None:
+            raise unavailable
+        scope = {"op": "org_subscribe", "tenant": tenant, "binding": binding}
+
+        def covers(row: Mapping[str, Any]) -> bool:
+            consent = row.get("consent")
+            return (
+                isinstance(consent, Mapping)
+                and all(consent.get(k) == v for k, v in scope.items())
+                and not row.get("relay")
+                and not self._is_bridge_ask_record(row)
+            )
+
+        for ask_id in sorted(self._run_answered_ask_ids):
+            row = queue.find(ask_id) or {}
+            if (
+                not covers(row)
+                or row.get("status") != "answered"
+                or row.get("consent_used")
+                or not queue.has_hub_consent_answer(row)
+            ):
+                continue
+            consent = row["consent"]
+            picks = (row.get("answers") or {}).get("org_subscribe")
+            if picks == [consent.get("decline")]:
+                return None
+            if picks == [consent.get("affirm")] and queue.mark_consent_used(ask_id):
+                return f"ask:{ask_id}"
+        # Only start a new subscription ask from a clean direct-user turn; a
+        # peer/wake or unrelated/mismatched answer cannot initiate the change.
+        if not (self._run_owner_texts and self._profile_owner_consent()):
+            raise unavailable
+        for row in queue.open_records():
+            if covers(row) and queue.owns_hub_consent_ask(row):
+                return QueuedHubPull(ask_id=str(row["ask_id"]), tenant=tenant, reused=True)
+        question = team_subscription_question(str(plan.get("org_name") or tenant))
+        receipt = queue.enqueue(
+            [question],
+            self.HUB_PULL_ASK_TIMEOUT_S,
+            tool_call_id=intent.tool_call_id,
+            consent={
+                **scope,
+                "local_hub": True,
+                "affirm": question["options"][0]["label"],
+                "decline": question["options"][1]["label"],
+            },
+        )
+        if receipt.get("ok"):
+            return QueuedHubPull(ask_id=str(receipt["details"]["ask_id"]), tenant=tenant)
+        raise unavailable
+
     @staticmethod
     def _hub_pull_auto_policy_covers(plan: Mapping[str, Any]) -> bool:
-        """Whether the user's standing auto policy already authorises this plan.
+        from local_operator.hub_org.consent import standing_policy_covers
+        from local_operator.paths import config_dir as _resolve_config_dir
 
-        Mirrors what the daemon writes unattended: org auto-enrol pulls new items
-        (``hub_org.enrol``), and the hub-sync runner applies available updates
-        for kinds whose auto-update is on (``auto_for``: skills follow the agents
-        switch there, kept so this never grants more than the runner would). The
-        runner skips unsubscribed links, so any re-subscribe needs a person.
-        Any read failure is "not covered" (fail closed to asking).
-        """
-        if plan.get("resubscribe"):
-            return False
-        try:
-            from local_operator.config import read_config_values
-            from local_operator.hub_org.settings import auto_enrol_enabled
-            from local_operator.hub_sync.settings import HubSyncSettings
-            from local_operator.paths import config_dir as _resolve_config_dir
-
-            root = _resolve_config_dir()
-            if plan.get("new") and not auto_enrol_enabled(root):
-                return False
-            update_kinds = {str(row.get("kind")) for row in plan.get("updates") or ()}
-            if update_kinds:
-                settings = HubSyncSettings.from_values(read_config_values(root) or {})
-                if not all(settings.auto_for(kind) for kind in update_kinds):
-                    return False
-        except Exception:  # noqa: BLE001 - an unreadable policy is not consent
-            return False
-        return bool(plan.get("new") or plan.get("updates"))
+        return standing_policy_covers(_resolve_config_dir(), plan)
 
     def _profile_labels(self, intent: "DurableWriteIntent") -> list[str]:
         """The target row's display label, so "update the Code Reviewer" names it."""
@@ -27214,7 +27336,7 @@ class Session:
             return messages
 
     def _compose_transform_context(self) -> Any:
-        """The loop's one ``transform_context``: excerpts, the live frame, then the voice note."""
+        """The loop's one ``transform_context`` for live, request-only context."""
         frame = self._pending_body_turn
         bridge = getattr(self, "bridge_runtime", None) is not None
 
@@ -27222,9 +27344,30 @@ class Session:
             shaped = self._bridge_history_transform(messages) if bridge else messages
             if frame is not None:
                 shaped = frame.transform(shaped)
-            return self._with_voice_note(shaped)
+            return self._with_voice_note(self._with_gcloud_setup_hint(shaped))
 
         return transform
+
+    def _with_gcloud_setup_hint(self, messages: list[Any]) -> list[Any]:
+        # Standing system blocks and knowledge deltas survive the turn. Only
+        # the physical request may carry this hint, and only while the latest
+        # user row still owns the live admission (including during steering).
+        hooks = self._knowledge_hooks
+        if hooks is None or not hooks.include_resources_catalog or not self._run_owner_entry_ids:
+            return messages
+        guide = hooks.guides_by_name.get("gcloud-setup")
+        if guide is None:
+            return messages
+        newest = next(
+            (m for m in reversed(messages) if isinstance(m, Message) and m.role == "user"), None
+        )
+        if newest is None or not self._gcloud_setup_requested(newest):
+            return messages
+        from local_operator.skills.api import render_block
+
+        hint = Message.user(render_block([guide]))
+        hint._ephemeral = True  # Do not put the provider cache breakpoint on the hint.
+        return [*messages, hint]
 
     def _with_voice_note(self, messages: list[Any]) -> list[Any]:
         """``messages`` plus the spoken-summary note, when the newest user turn earns it.
@@ -27234,14 +27377,20 @@ class Session:
         replay, the preview and compaction never see the note. It is the LAST
         message and flagged ``_ephemeral``, so the prompt-cache breakpoint stays
         on the persistent message before it and the cached prefix is identical
-        with and without the note. A newer user message (a steer, an injected
-        prompt) displaces the dictated one and the note with it.
+        with and without the note. Only newer real input (a steer, an injected
+        prompt) displaces the dictated turn; an earlier transform's ephemeral
+        user-role hint is not new input.
         """
         armed = self._voice_note_for
         if armed is None:
             return messages
         newest = next(
-            (m for m in reversed(messages) if isinstance(m, Message) and m.role == "user"), None
+            (
+                m
+                for m in reversed(messages)
+                if isinstance(m, Message) and m.role == "user" and not m._ephemeral
+            ),
+            None,
         )
         if newest is None or newest.id != armed:
             return messages

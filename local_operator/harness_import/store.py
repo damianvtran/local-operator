@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 from collections.abc import Iterator
@@ -58,6 +59,47 @@ def is_confined(root: Path, candidate: Path) -> bool:
     except OSError:
         return False
     return candidate_real == root_real or root_real in candidate_real.parents
+
+
+class AgentFileTooLarge(ValueError):
+    """A confined auxiliary file exceeds its caller's byte limit."""
+
+
+def read_agent_file(
+    agent_dir: Path, name: str, *, subdirectory: str | None = None, limit: int
+) -> bytes:
+    """Read one regular file below a chosen source root, without following links.
+
+    Resolve-then-open alone leaves a swap window. Pin the directory descriptors
+    and refuse symlinks at both the subdirectory and file components. Fail closed
+    where those primitives are unavailable rather than using an unsafe fallback.
+    """
+    components = (name,) if subdirectory is None else (subdirectory, name)
+    if any(part in ("", ".", "..") or "/" in part or "\\" in part for part in components):
+        raise ValueError("agent file components must be single names")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    if not (nofollow and directory and os.open in os.supports_dir_fd):
+        raise OSError("confined agent-file reads are unavailable")
+    with contextlib.ExitStack() as stack:
+        dir_flags = os.O_RDONLY | nofollow | directory
+        parent = os.open(agent_dir, dir_flags)
+        stack.callback(os.close, parent)
+        if subdirectory is not None:
+            parent = os.open(subdirectory, dir_flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(name, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=parent)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("agent file is not a regular file")
+        if info.st_size > limit:
+            raise AgentFileTooLarge
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            raise AgentFileTooLarge
+        return data
 
 
 def fingerprint(path: Path) -> dict[str, Any]:

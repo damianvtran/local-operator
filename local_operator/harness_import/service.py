@@ -10,7 +10,9 @@ rows whose deterministic ids are missing, but ONLY while the target's byte
 prefix still matches the manifest: if the user edited/compacted the target, the
 service imports a fresh copy with a deterministic suffix instead of appending to
 their work. A rotated source (shorter file or a changed prefix) likewise gets a
-new copy, never a splice.
+new copy, never a splice. A restored external blob does not change an existing
+message: the journal fingerprint ignores blob files, and append-only resume
+leaves committed rows and their missing-blob diagnostic intact.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.sources.base import SourceAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
+    IMAGE_BLOB_MISSING,
     ImportPreview,
     ImportProgress,
     ImportRequest,
@@ -111,20 +114,32 @@ class HarnessImportService:
             raise ValueError(f"unknown import source: {source}")
         return await asyncio.to_thread(adapter.list_sessions, include_subagents=include_subagents)
 
-    def _select(self, request: ImportRequest) -> list[tuple[SourceAdapter, SourceSession]]:
+    def _select(
+        self, request: ImportRequest, *, warnings: list[ImportWarning]
+    ) -> list[tuple[SourceAdapter, SourceSession]]:
         selected: list[tuple[SourceAdapter, SourceSession]] = []
-        names = request.sources or list(self.adapters)
+        names = request.sources or list(self.adapters if request.all else request.session_ids)
         for name in names:
+            wanted = request.session_ids.get(name, [])
+            if not request.all and not wanted:
+                continue
             adapter = self.adapters.get(name)
             if adapter is None:
                 continue
-            wanted = request.session_ids.get(name, [])
             sessions = adapter.list_sessions(include_subagents=request.include_subagents)
-            if not request.all and wanted:
+            if not request.all:
+                # An explicit selection may have become stale since preview.
+                # Missing IDs are outcomes to report, never a fallback to all.
                 by_id = {session.source_id: session for session in sessions}
-                sessions = [by_id[sid] for sid in wanted if sid in by_id]
-            elif not request.all:
                 sessions = []
+                for sid in dict.fromkeys(wanted):
+                    if sid in by_id:
+                        sessions.append(by_id[sid])
+                    else:
+                        # Both the structured warning and its diagnostic keep
+                        # the source: two adapters can report the same ID.
+                        code = "session_not_found"
+                        warnings.append(ImportWarning(name, sid, code, f"{name}:{sid} ({code})"))
             selected.extend((adapter, session) for session in sessions)
         # Same source session selected twice in one job: one target, one row set.
         deduped: dict[tuple[str, str], tuple[SourceAdapter, SourceSession]] = {}
@@ -144,7 +159,7 @@ class HarnessImportService:
 
     def _preview_sync(self, request: ImportRequest) -> ImportPreview:
         preview = ImportPreview()
-        selected = self._select(request)
+        selected = self._select(request, warnings=preview.warnings)
         preview.warnings.extend(self._option_warnings(request, selected))
         for adapter, session in selected:
             row = session.to_dict()
@@ -216,7 +231,9 @@ class HarnessImportService:
                 preview.total_memory_records += len(records)
                 preview.projected_memory_tokens += total
                 preview.projected_global_tokens += global_tokens
-                if any(row.scope_hint == "instruction" for row in records):
+                if request.include_instructions and any(
+                    row.scope_hint == "instruction" for row in records
+                ):
                     preview.instruction_review_paths.append(
                         str(memory_import.instruction_path(self.config, source))
                     )
@@ -256,11 +273,11 @@ class HarnessImportService:
                 progress(state)
 
         try:
-            selected = await asyncio.to_thread(self._select, request)
+            selected = await asyncio.to_thread(self._select, request, warnings=result.warnings)
             result.warnings.extend(self._option_warnings(request, selected))
             emit("importing", total=len(selected))
-            imported_by_thread: dict[str, str] = {}
-            imported_by_cwd: dict[str, list[str]] = {}
+            imported_by_thread: dict[str, dict[str, str]] = {}
+            imported_by_cwd: dict[str, dict[str, list[str]]] = {}
             session_dirs: dict[str, Path] = {}
             for index, (adapter, session) in enumerate(selected):
                 if self._cancel.is_set():
@@ -279,15 +296,23 @@ class HarnessImportService:
                     self._import_one, adapter, session, request, result
                 )
                 result.sessions.append(outcome)
-                if outcome.target_session_id and outcome.outcome in ("imported", "resumed"):
-                    imported_by_thread[session.source_id] = outcome.target_session_id
+                if outcome.target_session_id and outcome.outcome in (
+                    "imported",
+                    "resumed",
+                    "skipped_already_imported",
+                ):
+                    # Foreign IDs and CWDs are only meaningful within one source.
+                    # A verified existing target is safe to attach memory to on a rerun.
+                    imported_by_thread.setdefault(adapter.source, {})[
+                        session.source_id
+                    ] = outcome.target_session_id
                     session_dirs[outcome.target_session_id] = (
                         self.config / "sessions" / outcome.target_session_id
                     )
                     if session.cwd:
-                        imported_by_cwd.setdefault(session.cwd, []).append(
-                            outcome.target_session_id
-                        )
+                        imported_by_cwd.setdefault(adapter.source, {}).setdefault(
+                            session.cwd, []
+                        ).append(outcome.target_session_id)
                 emit(
                     "session",
                     source=adapter.source,
@@ -390,6 +415,8 @@ class HarnessImportService:
                             latest,
                             mapped,
                         )
+                    if committed:
+                        self._carry_missing_blob_warning(latest, mapped.warnings)
                     return self._create(
                         adapter,
                         session,
@@ -402,6 +429,7 @@ class HarnessImportService:
                 if prefix_ok and same_source:
                     outcome.outcome = "skipped_already_imported"
                     outcome.target_session_id = str(latest.get("target_session_id") or "")
+                    self._carry_missing_blob_warning(latest, outcome.warnings)
                     return outcome
                 if prefix_ok and self._source_grew(latest, session):
                     mapped = self._map(adapter, session)
@@ -574,6 +602,8 @@ class HarnessImportService:
         target_id = directory.name
         committed = Transcript(directory).entry_ids()
         new_rows = [row for row in mapped.rows if row.id not in committed]
+        if committed:
+            self._carry_missing_blob_warning(existing, mapped.warnings)
         outcome.target_session_id = target_id
         if not new_rows:
             manifest_store.write_manifest(
@@ -636,6 +666,17 @@ class HarnessImportService:
                 # A directory we did not create is not ours to resume.
                 continue
         raise RuntimeError("could not allocate a target session directory")
+
+    @staticmethod
+    def _carry_missing_blob_warning(existing: dict[str, Any], warnings: list[str]) -> None:
+        # Manifest warnings are session-level. Even if re-reading the source
+        # now finds the blob, we cannot clear the warning when a committed
+        # message may still lack that attachment. A fresh target remaps it.
+        if (
+            IMAGE_BLOB_MISSING in (existing.get("warnings") or ())
+            and IMAGE_BLOB_MISSING not in warnings
+        ):
+            warnings.append(IMAGE_BLOB_MISSING)
 
     @staticmethod
     def _carried_predecessor(existing: dict[str, Any]) -> dict[str, Any] | None:
@@ -875,8 +916,8 @@ class HarnessImportService:
         self,
         request: ImportRequest,
         selected: Sequence[tuple[SourceAdapter, SourceSession]],
-        imported_by_thread: dict[str, str],
-        imported_by_cwd: dict[str, list[str]],
+        imported_by_thread: dict[str, dict[str, str]],
+        imported_by_cwd: dict[str, dict[str, list[str]]],
         session_dirs: dict[str, Path],
         result: ImportResult,
     ) -> None:
@@ -888,8 +929,8 @@ class HarnessImportService:
                     self.config,
                     source,
                     records,
-                    target_by_thread=imported_by_thread,
-                    target_by_cwd=imported_by_cwd,
+                    target_by_thread=imported_by_thread.get(source, {}),
+                    target_by_cwd=imported_by_cwd.get(source, {}),
                     session_dirs=session_dirs,
                     importing_session_id=self.importing_session_id,
                     include_instructions=request.include_instructions,
@@ -909,8 +950,11 @@ class HarnessImportService:
             result.memory_skipped += outcome.skipped
             if outcome.review_path:
                 result.memory_review_path = outcome.review_path
-            if outcome.instruction_path and not result.instruction_review_path:
-                result.instruction_review_path = outcome.instruction_path
+                result.memory_review_paths[source] = outcome.review_path
+            if outcome.instruction_path:
+                if not result.instruction_review_path:
+                    result.instruction_review_path = outcome.instruction_path
+                result.instruction_review_paths[source] = outcome.instruction_path
             for warning in outcome.warnings:
                 result.warnings.append(
                     ImportWarning(

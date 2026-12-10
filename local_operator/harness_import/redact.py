@@ -16,7 +16,11 @@ from __future__ import annotations
 
 import re
 
-from local_operator.redaction_shapes import REDACTION_MARKER, scrub_shapes_with_hits
+from local_operator.redaction_shapes import (
+    REDACTION_MARKER,
+    is_credential_name,
+    scrub_shapes_with_hits,
+)
 
 #: ``Authorization: Bearer <token>`` with a token long enough to be a credential
 #: (a short word after "bearer" is prose, not a secret).
@@ -83,24 +87,57 @@ def redact_text(text: str) -> tuple[str, int]:
     return cleaned, len(shape_hits) + bearer_hits + env_hits
 
 
-def redact_value(value: object) -> tuple[object, int]:
-    """Recursively redact strings inside JSON-ish tool arguments/results."""
+# Foreign provider state is not a native resume checkpoint. Do not retain
+# opaque credential-like values even if the shared text matcher cannot see them.
+_OPAQUE_FIELDS = {
+    "encryptedcontent",
+    "signature",
+    "textsignature",
+    "thinkingsignature",
+    "thoughtsignature",
+    "toolchanges",  # signed Anthropic replay records
+}
+_OPAQUE_BLOCKS = {
+    "redactedthinking",
+    "encryptedreasoning",
+    "anthropicservertool",
+    "cursorhistory",
+    "gemininativecontent",
+}
+
+
+def _provenance_key(value: object) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def redact_value(value: object, *, provenance: bool = False) -> tuple[object, int]:
+    """Recursively redact JSON strings; foreign provenance also masks typed secrets."""
     if isinstance(value, str):
         return redact_text(value)
     if isinstance(value, list):
         total = 0
         out: list[object] = []
         for item in value:
-            clean, count = redact_value(item)
+            clean, count = redact_value(item, provenance=provenance)
             out.append(clean)
             total += count
         return out, total
     if isinstance(value, dict):
+        if provenance and _provenance_key(value.get("type")) in _OPAQUE_BLOCKS:
+            return REDACTION_MARKER, 1
         total = 0
         out_dict: dict[str, object] = {}
         for key, item in value.items():
             clean_key, key_count = redact_text(key) if isinstance(key, str) else (key, 0)
-            clean_item, item_count = redact_value(item)
+            if (
+                provenance
+                and isinstance(key, str)
+                and item is not None
+                and (_provenance_key(key) in _OPAQUE_FIELDS or is_credential_name(key))
+            ):
+                clean_item, item_count = REDACTION_MARKER, 1
+            else:
+                clean_item, item_count = redact_value(item, provenance=provenance)
             out_dict[clean_key] = clean_item
             total += key_count + item_count
         return out_dict, total

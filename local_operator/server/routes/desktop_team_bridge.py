@@ -108,6 +108,7 @@ from local_operator.server.models.desktop_team_bridge_owner_audit import (
     owner_audit_projection,
 )
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.routes import vault_onboarding
 from local_operator.server.routes.desktop_sessions import reply
 from local_operator.team_bridge.emoji_names import (
     ACCEPTED_FORMS_HINT,
@@ -203,6 +204,7 @@ _VAULT_ITEM_ID = re.compile(VAULT_ITEM_ID_PATTERN)
 _VAULT_TENANT_UUID = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+_VAULT_ONBOARDING_PATH = "/v1/desktop/vault/onboarding"
 _VAULT_CURSOR = re.compile(r"^[A-Za-z0-9._~:/+=-]{1,256}$")
 _VAULT_ITEMS = Field(default=None, min_length=1, max_length=VAULT_ITEMS_MAX_PER_MESSAGE)
 
@@ -266,8 +268,8 @@ def _template_attachment_path(path: str) -> str:
     return f"{match['prefix']}:conversationid{middle}{tail}{match['slash']}{query}"
 
 
-class _AttachmentPathRedaction(logging.Filter):
-    """Template the attachment routes' ids out of uvicorn access records.
+class _ScopedPathRedaction(logging.Filter):
+    """Keep private identifiers out of uvicorn access records for these routes.
 
     uvicorn logs ``'%s - "%s %s HTTP/%s" %d'`` with the path as ``args[2]``;
     only that argument is rewritten so the line keeps its format. A filter
@@ -279,7 +281,14 @@ class _AttachmentPathRedaction(logging.Filter):
         try:
             args = record.args
             if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
-                templated = _template_attachment_path(args[2])
+                path = args[2].partition("?")[0]
+                # Onboarding needs caller and tenant ids on the wire but not in
+                # logs. Strip even rejected query input, before validation.
+                templated = (
+                    path
+                    if path.rstrip("/") == _VAULT_ONBOARDING_PATH
+                    else _template_attachment_path(args[2])
+                )
                 if templated != args[2]:
                     record.args = (*args[:2], templated, *args[3:])
         except Exception:  # noqa: BLE001 — never break the caller's logging
@@ -287,7 +296,7 @@ class _AttachmentPathRedaction(logging.Filter):
         return True
 
 
-_ACCESS_LOG_REDACTION = _AttachmentPathRedaction()
+_ACCESS_LOG_REDACTION = _ScopedPathRedaction()
 
 
 def install_access_log_redaction() -> None:
@@ -5671,6 +5680,63 @@ async def desktop_vault_status(
         _vault_bad_request("tenant_id must be a valid UUID")
     tenant_id = tenants[0]
     result = await _desktop_vault_call(config_manager, lambda client: client.status(tenant_id))
+    return reply(result)
+
+
+@router.get(
+    _VAULT_ONBOARDING_PATH,
+    response_model=CRUDResponse[vault_onboarding.VaultOnboardingResult],
+    dependencies=[Depends(require_desktop)],
+    # Inspect the raw multimap rather than allowing scalar query coercion to
+    # discard a conflicting account or workspace before validation.
+    openapi_extra={
+        "parameters": [
+            {
+                "name": "expected_account_id",
+                "in": "query",
+                "required": True,
+                "description": "The captured Radient account ID (UUID or legacy acc_ ID).",
+                "schema": {"type": "string"},
+            },
+            {
+                "name": "tenant_id",
+                "in": "query",
+                "required": False,
+                "schema": {"type": "string", "pattern": _VAULT_TENANT_UUID.pattern},
+            },
+        ],
+    },
+    responses={
+        200: {
+            "headers": {"Cache-Control": {"schema": {"type": "string", "const": "no-store"}}},
+        },
+        401: {"description": "Sign-in required"},
+        404: {"description": "Workspace not found"},
+        409: {"description": "Signed-in account changed"},
+        422: {"description": "Invalid or ambiguous query"},
+        502: {"description": "Could not verify Radient identity and memberships"},
+    },
+)
+async def desktop_vault_onboarding(
+    request: Request,
+    response: Response,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[vault_onboarding.VaultOnboardingResult]:
+    """Read Vault discovery for the captured person and a verified Team; never start setup."""
+    query = request.query_params
+    accounts, tenants = query.getlist("expected_account_id"), query.getlist("tenant_id")
+    if (
+        set(query) - {"expected_account_id", "tenant_id"}
+        or len(accounts) != 1
+        or not is_account_id(accounts[0])
+        or len(tenants) > 1
+        or (tenants and _VAULT_TENANT_UUID.fullmatch(tenants[0]) is None)
+    ):
+        vault_onboarding.refuse(422, "invalid_request", "Invalid Vault onboarding query")
+    result = await vault_onboarding.read_onboarding(
+        config_manager.config_dir, accounts[0], tenants[0] if tenants else None
+    )
+    response.headers.update(vault_onboarding.NO_STORE)
     return reply(result)
 
 

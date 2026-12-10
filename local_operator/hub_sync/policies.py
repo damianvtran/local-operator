@@ -11,7 +11,7 @@ entering the bounded config transaction, then fresh eligibility at dispatch.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from local_operator.config_writer import config_write_lock
 from local_operator.hub_sync.identity import (
@@ -141,6 +141,7 @@ def update_policy(
     confirm_public_egress: bool = False,
     can_enable_auto_push: bool = False,
     ineligible_reason: str = "unsupported-precondition",
+    commit_precondition: Callable[[], None] | None = None,
 ) -> PolicySnapshot:
     """Compare validated fresh policy/grant identity, then update one config subtree.
 
@@ -154,6 +155,11 @@ def update_policy(
     from :func:`hub_sync.service._eligibility`. Existing ON may remain paused when
     eligibility changes; turning it OFF or changing Subscribe does not require a
     working hub/model connection.
+
+    ``commit_precondition`` is a host-only, local check that raises on refusal.
+    The link revision does not cover changes to the authority behind a bound
+    pull while it waits for this lock. Never refresh credentials, call the hub,
+    or acquire an outer transaction lock from this check.
     """
     from local_operator import settings_io
 
@@ -218,6 +224,8 @@ def update_policy(
             grants[identity.link_id] = grant.to_json()
         if grants:
             hub["public_egress_grants"] = grants
+        if commit_precondition is not None:
+            commit_precondition()
         manager.set_config_value("hub", hub)
         return PolicySnapshot(chosen, chosen.revision(identity, grant), grant)
 

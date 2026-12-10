@@ -1,7 +1,7 @@
 """Canonical import model shared by every source adapter and the mapper.
 
 WHY a separate model instead of mapping each harness directly to ``Message``:
-the three stores disagree about roles, block shapes, tool pairing, compaction
+the source stores disagree about roles, block shapes, tool pairing, compaction
 and branch semantics. Normalising ONCE here keeps ``mapping.py`` the single
 place that knows lop's target row format, so a future adapter (or a fix to one
 source) cannot fork the target contract.
@@ -19,10 +19,13 @@ from typing import Any, Literal
 from local_operator.i18n.keys import wire_harness_import_detail as _detail_keys
 from local_operator.i18n.messages import render_resolved
 
-SourceKind = Literal["claude", "codex", "omp"]
+SourceKind = Literal["claude", "codex", "omp", "pi"]
 
 #: Stable order used by listings, previews and result summaries.
-SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp")
+SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp", "pi")
+
+#: An omitted attachment may still be missing from an already committed row.
+IMAGE_BLOB_MISSING = "image_blob_missing"
 
 Availability = Literal["full", "metadata_only", "unsupported"]
 SessionKind = Literal["conversation", "subagent"]
@@ -35,6 +38,7 @@ EventKind = Literal[
     "title",
     "reset",
     "branch_summary",
+    "source_provenance",
     "unknown",
 ]
 
@@ -154,6 +158,9 @@ class CompactionInfo:
     #: Source id of the summary/boundary row itself; becomes the target
     #: compaction row id and is never used as the kept-window anchor.
     summary_source_id: str | None = None
+    #: An explicit retain-none boundary is not an unknown anchor. Its archived
+    #: user turns also must not be re-injected into the resumed context.
+    retain_none: bool = False
 
 
 @dataclass(slots=True)
@@ -175,6 +182,10 @@ class SourceEvent:
     #: Codex replacement history rows are emitted AFTER the compaction marker
     #: but must never be anchor candidates before it.
     synthetic: str | None = None
+    #: The persisted leaf can be metadata-only. Do not infer it from the last
+    #: successfully converted conversation row when an adapter knows the leaf.
+    active_leaf: bool = False
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -204,7 +215,7 @@ class ImportRequest:
     """What to import. There is deliberately no arbitrary filesystem path."""
 
     sources: list[str] | None = None
-    #: ``{source: [source_session_id, ...]}``; empty/None means every session.
+    #: ``{source: [source_session_id, ...]}``; empty selects nothing unless `all` is true.
     session_ids: dict[str, list[str]] = field(default_factory=dict)
     all: bool = False
     include_subagents: bool = False
@@ -343,6 +354,10 @@ class ImportResult:
     memory_skipped: int = 0
     memory_review_path: str = ""
     instruction_review_path: str = ""
+    #: Keep the singular fields for existing clients; a bulk result can name
+    #: every artifact without choosing one source's file over another's.
+    memory_review_paths: dict[str, str] = field(default_factory=dict)
+    instruction_review_paths: dict[str, str] = field(default_factory=dict)
     redactions: int = 0
     warnings: list[ImportWarning] = field(default_factory=list)
     error: str = ""
@@ -358,6 +373,8 @@ class ImportResult:
             "memory_skipped": self.memory_skipped,
             "memory_review_path": self.memory_review_path,
             "instruction_review_path": self.instruction_review_path,
+            "memory_review_paths": dict(self.memory_review_paths),
+            "instruction_review_paths": dict(self.instruction_review_paths),
             "redactions": self.redactions,
             "warnings": [warning.to_dict() for warning in self.warnings],
             "error": self.error,

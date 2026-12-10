@@ -748,7 +748,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
     # remediation trimmed the wire schema descriptions: 297 -> 182.
-    "harness_import": 182,
+    # Bulk selection re-measured at 217; read pagination adds two fields and
+    # concise help (217 -> 261). No other canonical count moved.
+    "harness_import": 261,
     # 675 -> 673 (child-attribution v1): the ``message`` field description was
     # rewritten to say that pause/cancel RECORD it as the stop reason. The new
     # wording is SHORTER than the old ("Body. Required for send/ask/steer/resume;

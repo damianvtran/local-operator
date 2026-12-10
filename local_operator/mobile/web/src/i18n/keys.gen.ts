@@ -1060,6 +1060,9 @@ export type MessageParams = {
   "wire.hub_pull.ask.resubscribe": { "count": number; "names": string };
   "wire.hub_pull.ask.title": { "org": string };
   "wire.hub_pull.ask.updates": { "count": number; "names": string };
+  "wire.hub_pull.team_subscription.ask.enable": undefined;
+  "wire.hub_pull.team_subscription.ask.enable.description": undefined;
+  "wire.hub_pull.team_subscription.ask.title": { "org": string };
   "wire.language_receipts.already": { "key": string; "tag": string; "name": string };
   "wire.language_receipts.save_failed": { "key": string; "error": string };
   "wire.language_receipts.saved": { "key": string; "tag": string; "name": string };

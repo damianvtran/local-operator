@@ -139,6 +139,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.errors.sdk_spec",
         "wire.team_integrations",
         "wire.credential_delete",
+        "wire.hub_pull",
     }, (
         "The deferred set is a reviewed policy, not a place to park a large "
         "namespace. Adding one requires updating this assertion, recording its "

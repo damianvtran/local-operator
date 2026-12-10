@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.hub_pull",
-  "history_sha256": "a9bcea8d7b5aa5b7c630673f0b564c14d6b004fcfb8d4096c3b0eba429fe80ca",
+  "history_sha256": "15151953998b34b0e18e3ed1c997cda12e5bced25ed788ca935aadc5be784963",
   "entries": [
     {
       "locale": "ru",
@@ -75,6 +75,102 @@
         "unresolved_blocker_major": 0,
         "first_audit_session": "9ad76a20d5e8",
         "note": "0 blocker/0 major. 1 nit deferred: ask.local_edits 'проходят через merge' reads slightly mechanical; suggested 'объединяются через merge'; meaning correct. Checked safety meaning: approve adds new items and updates existing ones while own edits are kept or merged, never overwritten; decline changes nothing; no string implies local edits are discarded or that anything happens without consent. Placeholder/ICU parity ({org},{names},{count},#), CLDR plural arms, leading '* ' kept, no Cf/bidi controls, copy_scan 0 findings. Same model family as translator and first auditor (claude-opus-5-5): disclosed."
+      }
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.hub_pull",
+      "source_sha256": "8207eb79f49802286670451f0f9980f464983d52068fca0c92ae1ffefbe04d50",
+      "context_sha256": "fb75f1c51bde0f2137e2e7ab313b90353acf20796007b2cb2d9de27969a8d578",
+      "target_sha256": "ae1ee94614fcff4353f626d1880383ca404287ff5e89e1734348d1c48fc59576",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "lane_job": "b70c84b73144",
+        "date": "2026-12-10",
+        "session": "2aaf5caf4cdd"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "d0ae2b92110f",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "fallback": "none",
+        "result": "changes_requested",
+        "findings": 1,
+        "unresolved_blocker_major": 1,
+        "finding_detail": "0 blocker, 1 major, 0 minor, 0 nit",
+        "finding_counts": {
+          "blocker": 0,
+          "major": 1,
+          "minor": 0,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "translator_lane_job": "b70c84b73144",
+        "scope": "First independent safety-copy pass: all three added wire.hub_pull.team_subscription.ask.* keys only; frozen catalogue bytes. No second audit.",
+        "translator_session": "2aaf5caf4cdd"
+      },
+      "status": "changes_requested",
+      "note": "First safety-copy pass only. Reviewed new-team-only automation, local device scope, and ICU {org}; no second audit implied. Translator lane job b70c84b73144 (same served model, distinct agent/run).",
+      "findings": [
+        {
+          "severity": "MAJOR",
+          "locale": "ru",
+          "key": "wire.hub_pull.team_subscription.ask.title",
+          "current": "Автоматически импортировать новые команды из организации {org}?",
+          "problem": "The 65-cell question hides the organization at 60×24 until Ctrl+E; at 40×24 reveal is not offered. Lead with the organization and use the same concise auto-import term as the affirmative action.",
+          "replacement": "«{org}»: автоимпорт новых команд?"
+        }
+      ]
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.hub_pull",
+      "source_sha256": "1d0b5af1a4d8dde721153136ec14170f9937f2f088eb37dc57d3b74d5993daed",
+      "context_sha256": "3c58cf3afda2f7e1449d9f7cb282c4c7772e421afb5319718c523148df241555",
+      "target_sha256": "3874b8e1742a08ae6b09705bc3037c3bc50a5c8c56edbbda8b6a1f63296e743b",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "session": "2aaf5caf4cdd",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "session": "d0ae2b92110f",
+        "date": "2026-12-10",
+        "fallback": "none",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "finding_detail": "0 blocker, 0 major, 0 minor, 0 nit; applicable Wave 1 findings resolved",
+        "finding_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "translator_session": "2aaf5caf4cdd",
+        "scope": "First independent safety-copy auditor, Wave 2 delta: wire.hub_pull.team_subscription.ask.title. Retained Wave 1 for byte-identical text. Not the second independent safety audit."
+      },
+      "status": "passed",
+      "note": "First auditor verified the corrected TUI at 40×24 with Radient visible. Separate safety auditor passed these exact bytes. Arbitrary-length names and native RTL shaping were not verified.",
+      "findings": [],
+      "second_audit": {
+        "agent": "i18n-auditor",
+        "session": "679d766e6038",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "fallback": "none",
+        "status": "passed",
+        "scope": "Three subscription consent keys and the unchanged decline pair on the final catalogue hashes.",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "first_audit_session": "d0ae2b92110f",
+        "note": "Organization first; assent covers only auto-adding newly shared teams here; decline makes no change. Semantic and formatter checks, not a second visual capture."
       }
     }
   ]

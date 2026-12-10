@@ -166,16 +166,24 @@ async def test_plugins_shelf_is_fixed_read_only_metadata(app_env) -> None:
     response = await app_env.client.get(PLUGINS)
     assert response.status_code == 200, response.text
     items = _data(response)["items"]
-    assert [(row["id"], row["setup_action"]) for row in items] == [
-        ("google-workspace", "native_google"),
-        ("microsoft-365", "native_microsoft"),
-        ("slack", "provider_setup"),
-        ("linear", "oauth"),
-        ("github", "token"),
-        ("gitlab", "oauth"),
-        ("posthog", "oauth"),
-        ("hubspot", "provider_setup"),
-        ("minerva", "oauth"),
+    assert [(row["id"], row["setup_action"], row["category"]) for row in items] == [
+        ("google-workspace", "native_google", "productivity"),
+        ("microsoft-365", "native_microsoft", "productivity"),
+        ("slack", "provider_setup", "communication"),
+        ("linear", "oauth", "productivity"),
+        ("github", "token", "developer"),
+        ("gitlab", "oauth", "developer"),
+        ("posthog", "oauth", "data_analytics"),
+        ("hubspot", "provider_setup", "crm_commerce"),
+        ("minerva", "oauth", "research_legal"),
+        ("notion", "oauth", "productivity"),
+        ("atlassian", "oauth", "productivity"),
+        ("sentry", "oauth", "developer"),
+        ("stripe", "oauth", "crm_commerce"),
+        ("supabase", "provider_setup", "developer"),
+        ("vercel", "provider_setup", "cloud_hosting"),
+        ("figma", "provider_setup", "design_media"),
+        ("google-developer-knowledge", "provider_setup", "developer"),
     ]
     for row in items:
         assert set(row) == {
@@ -183,6 +191,7 @@ async def test_plugins_shelf_is_fixed_read_only_metadata(app_env) -> None:
             "name",
             "kind",
             "description",
+            "category",
             "installed",
             "enabled",
             "server_name",
@@ -224,6 +233,35 @@ async def test_plugin_installs_are_global_idempotent_and_share_mcp_controls(app_
     assert set(json.loads(before[1])["mcp_provenance"]) == {"linear", "minerva"}
     assert _plugin(await app_env.client.post(INSTALL_PLUGIN, json=body), "linear") == row
     assert (mcp_path.read_bytes(), state_path.read_bytes()) == before
+
+
+@pytest.mark.parametrize(
+    "plugin_id, url",
+    [
+        ("notion", "https://mcp.notion.com/mcp"),
+        ("atlassian", "https://mcp.atlassian.com/v2/mcp"),
+        ("sentry", "https://mcp.sentry.dev/mcp"),
+        ("stripe", "https://mcp.stripe.com"),
+    ],
+)
+async def test_shelf_installs_only_the_packaged_oauth_endpoint(app_env, plugin_id, url) -> None:
+    # Even on a listed ID, the caller may not supply a transport or URL.
+    rejected = await app_env.client.post(
+        INSTALL_PLUGIN, json={"id": plugin_id, "url": "https://elsewhere.invalid/mcp"}
+    )
+    assert rejected.status_code == 422
+    assert not app_env.config.exists()
+
+    before = _plugin(await app_env.client.get(PLUGINS), plugin_id)
+    installed = await app_env.client.post(INSTALL_PLUGIN, json={"id": plugin_id})
+    assert _plugin(installed, plugin_id) == dict(
+        before, installed=True, enabled=True, server_name=plugin_id
+    )
+    assert _data(installed) == _data(await app_env.client.get(PLUGINS))
+    assert json.loads((app_env.config / "mcp.json").read_bytes())["mcpServers"] == {
+        plugin_id: {"type": "http", "url": url, "auth": {"type": "oauth"}}
+    }
+    assert not (app_env.config / "auth.db").exists()
 
 
 @pytest.mark.parametrize("legacy_grant", [False, True])
@@ -383,6 +421,31 @@ async def test_plugins_reject_install_for_native_and_provider_setup(app_env, plu
     assert not app_env.config.exists()
 
 
+@pytest.mark.parametrize("plugin_id", ["supabase", "vercel", "figma", "google-developer-knowledge"])
+async def test_docs_only_plugin_does_not_adopt_a_legacy_install(app_env, plugin_id) -> None:
+    from local_operator.plugins.store import PluginStore
+
+    row = _plugin(await app_env.client.get(PLUGINS), plugin_id)
+    assert row["setup_action"] == "provider_setup" and row["docs_url"]
+    assert (row["installed"], row["enabled"], row["server_name"]) == (False, False, None)
+    response = await app_env.client.post(INSTALL_PLUGIN, json={"id": plugin_id})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "operation_unavailable"
+    assert not app_env.config.exists()
+
+    # A real legacy catalogue install has not just the name but also matching
+    # provenance. It still belongs in Integrations, not this docs-only entry.
+    store = PluginStore(app_env.config)
+    store.install_catalog_plugin(plugin_id, cwd=app_env.home)
+    paths = (app_env.config / "mcp.json", store.state_path)
+    before = [path.read_bytes() for path in paths]
+    assert _plugin(await app_env.client.get(PLUGINS), plugin_id) == row
+    response = await app_env.client.post(INSTALL_PLUGIN, json={"id": plugin_id})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "operation_unavailable"
+    assert [path.read_bytes() for path in paths] == before
+
+
 @pytest.mark.parametrize("location", [".mcp.json", ".local-operator/mcp.json", "home-import"])
 async def test_plugin_install_refuses_same_name_even_if_suppressed(app_env, location) -> None:
     project = app_env.tmp / "project"
@@ -400,6 +463,25 @@ async def test_plugin_install_refuses_same_name_even_if_suppressed(app_env, loca
     assert path.read_bytes() == original
     assert not (app_env.config / "mcp.json").exists()
     assert not (app_env.config / "plugins.json").exists()
+
+
+async def test_shelf_does_not_migrate_a_legacy_atlassian_endpoint(app_env) -> None:
+    from local_operator.plugins.catalog import get_curated_plugin
+    from local_operator.plugins.store import PluginStore
+
+    current = get_curated_plugin("atlassian")
+    assert current is not None and current.mcp is not None
+    old_spec = current.mcp.model_copy(update={"url": "https://mcp.atlassian.com/v1/mcp/authv2"})
+    old = current.model_copy(update={"mcp": old_spec})
+    store = PluginStore(app_env.config)
+    store.install_catalog_plugin("atlassian", manifest=old, cwd=app_env.home)
+    paths = (app_env.config / "mcp.json", store.state_path)
+    before = [path.read_bytes() for path in paths]
+    row = _plugin(await app_env.client.get(PLUGINS), "atlassian")
+    assert (row["installed"], row["enabled"], row["server_name"]) == (False, False, None)
+    response = await app_env.client.post(INSTALL_PLUGIN, json={"id": "atlassian"})
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "exists"
+    assert [path.read_bytes() for path in paths] == before
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -491,8 +573,10 @@ async def test_plugin_install_refuses_bad_input_and_retirement(app_env) -> None:
     )
     assert invalid_folder.status_code == 422
     assert invalid_folder.json()["detail"]["code"] == "invalid_cwd"
-    unlisted = await app_env.client.post(INSTALL_PLUGIN, json={"id": "notion"})
-    assert unlisted.status_code == 404 and unlisted.json()["detail"]["code"] == "unknown_plugin"
+    # A packaged but unlisted manifest and a caller-invented ID are equally refused.
+    for plugin_id in ("canva", "untrusted-server"):
+        unlisted = await app_env.client.post(INSTALL_PLUGIN, json={"id": plugin_id})
+        assert unlisted.status_code == 404 and unlisted.json()["detail"]["code"] == "unknown_plugin"
     unsupported_field = await app_env.client.post(
         INSTALL_PLUGIN, json={"id": "linear", "scope": "project"}
     )
