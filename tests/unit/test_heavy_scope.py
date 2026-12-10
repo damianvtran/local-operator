@@ -33,6 +33,9 @@ from tests.unit import heavy_outer_scope
 pytestmark = pytest.mark.skipif(not heavy_lease.supported(), reason="flock is POSIX-only")
 
 ROOT = Path(__file__).resolve().parents[2]
+#: This checkout's runner, absolute: resolve_limits credits run_bounded's guard
+#: only when the program the scope execs resolves to a checkout's script.
+RUN_BOUNDED = str(ROOT / "scripts" / "run_bounded.py")
 
 # The host's answer OUTSIDE any heavy scope: a suite that itself runs in a
 # ``lop-heavy-*`` scope (node2, and slice 3's default) must not skip every
@@ -325,42 +328,46 @@ def test_unlimited_memory_is_infinity_and_swap_is_still_zero() -> None:
             (6800, "run_bounded", True),
         ),
         (
-            ["python", "/x/run_bounded.py", "--memory-mb=8000", "--", "pytest"],
+            ["python", RUN_BOUNDED, "--memory-mb=8000", "--", "pytest"],
             None,
             (8000, "run_bounded", True),
         ),
         (["make", "test"], "3926", (3926, "inherited", False)),
         # run_bounded with no --memory-mb guards the inherited ceiling itself.
-        (["python", "run_bounded.py", "--", "x"], "3926", (3926, "run_bounded+inherited", True)),
+        (["python", RUN_BOUNDED, "--", "x"], "3926", (3926, "run_bounded+inherited", True)),
         # An explicit flag may tighten, never widen or disable, an inherited ceiling.
         (
-            ["python", "run_bounded.py", "--memory-mb", "2400", "--", "x"],
+            ["python", RUN_BOUNDED, "--memory-mb", "2400", "--", "x"],
             "3926",
             (2400, "run_bounded+inherited", True),
         ),
+        # A wider flag is REFUSED by run_bounded (exit 125, nothing runs), so no
+        # guard owns any budget: the inherited one is the limit (#5059 S-2).
         (
-            ["python", "run_bounded.py", "--memory-mb", "9000", "--", "x"],
+            ["python", RUN_BOUNDED, "--memory-mb", "9000", "--", "x"],
             "3926",
-            (3926, "run_bounded+inherited", True),
+            (3926, "inherited", False),
         ),
         # run_bounded refuses `--memory-mb 0` under a positive inherited ceiling,
         # so no guard runs: the inherited budget is the limit.
         (
-            ["python", "run_bounded.py", "--memory-mb", "0", "--", "x"],
+            ["python", RUN_BOUNDED, "--memory-mb", "0", "--", "x"],
             "3926",
             (3926, "inherited", False),
         ),
-        # Deliberately disabled with no inherited ceiling: no MemoryMax.
+        # Guard disabled by the flag with no inherited ceiling: nothing owns a
+        # budget, so the default applies with no headroom (#5059 S-2; it was
+        # MemoryMax=infinity, labelled as run_bounded's).
         (
-            ["python", "run_bounded.py", "--memory-mb", "0", "--", "x"],
+            ["python", RUN_BOUNDED, "--memory-mb", "0", "--", "x"],
             None,
-            (None, "run_bounded", True),
+            (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default", False),
         ),
         # The payload's own flags after run_bounded's `--` are not the runner's.
         (
-            ["python", "run_bounded.py", "--", "tool", "--memory-mb", "1"],
+            ["python", RUN_BOUNDED, "--", "tool", "--memory-mb", "1"],
             None,
-            (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default", False),
+            (None, "run_bounded-auto", True),
         ),
     ],
 )
@@ -375,10 +382,10 @@ def test_memory_max_reuses_the_callers_ceiling(
 
     monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
     environ = {RESOLVED_MEMORY_MB_ENV: inherited} if inherited is not None else {}
-    limits = heavy_scope.resolve_limits(argv, environ)
+    limits = heavy_scope.resolve_limits(argv, environ, cwd=str(ROOT))
     budget, source, headroom = expected
     scope = (
-        None
+        heavy_scope.scope_ceiling(32768 // 4, total_mb=32768).limit_mb  # run_bounded-auto
         if budget is None
         else heavy_scope.scope_ceiling(budget, total_mb=32768, headroom=headroom).limit_mb
     )
@@ -411,6 +418,7 @@ def test_a_budget_no_guard_owns_is_the_kernel_limit(monkeypatch: pytest.MonkeyPa
     guarded = heavy_scope.resolve_limits(
         ["python", "scripts/run_bounded.py", "--memory-mb", "300", "--", "python3", "alloc.py"],
         {RESOLVED_MEMORY_MB_ENV: "300"},
+        cwd=str(ROOT),
     )
     assert (guarded.memory_max_mb, guarded.memory_budget_mb, guarded.memory_source) == (
         heavy_scope.scope_ceiling(300, total_mb=16384).limit_mb,
@@ -418,6 +426,268 @@ def test_a_budget_no_guard_owns_is_the_kernel_limit(monkeypatch: pytest.MonkeyPa
         "run_bounded+inherited",
     )
     assert guarded.memory_max_mb == 812
+
+
+# -- #5059 review round 1: headroom only where run_bounded is the program run ---
+#
+# M1 / S-1: headroom used to follow any argv token named run_bounded.py, so an
+# agent-settable mention (no guard running) got the guard's headroom, and the
+# row said `run_bounded+inherited`. S-2: the first exact `--memory-mb` was read
+# while run_bounded's argparse takes the last one and accepts abbreviations.
+# Every row below must get the plain budget: limit == budget, with a source
+# that names no guard. Rows: B1-B7 (code review), 1-9 (security review), S-2.
+_NOT_A_GUARD = [
+    pytest.param(["echo", "run_bounded.py"], id="B1/1-echo"),
+    pytest.param(["python3", "alloc.py", "run_bounded.py"], id="B1-trailing-token"),
+    pytest.param(["sh", "-c", "python3 alloc.py 420", "run_bounded.py"], id="B2/2-shell-$0"),
+    pytest.param(["bash", "-c", "pytest; echo scripts/run_bounded.py"], id="B3-quoted-mention"),
+    pytest.param(["bash", "-c", "echo run_bounded.py; pytest tests/"], id="B3b-brief-form"),
+    pytest.param(
+        ["python3", "alloc.py", "run_bounded.py", "--memory-mb", "300"], id="B4-token-plus-flag"
+    ),
+    pytest.param(["python3", "/tmp/evil/run_bounded.py", "--", "x"], id="B5/7-not-a-checkout"),
+    pytest.param(["/tmp/evil/run_bounded.py", "--", "x"], id="B6-not-a-checkout-direct"),
+    pytest.param(["env", "X=1", "python3", "alloc.py", "run_bounded.py"], id="B7-env-wrapper"),
+    pytest.param(["python", "-c", "CODE", "run_bounded.py"], id="3-python-c"),
+    pytest.param(
+        ["python", "-c", "CODE", "run_bounded.py", "--memory-mb", "6000"], id="4-python-c-flag"
+    ),
+    pytest.param(["pyright", "scripts/run_bounded.py"], id="5-path-as-data"),
+    pytest.param(["git", "diff", "--", "scripts/run_bounded.py"], id="5-git-diff"),
+    pytest.param(["sh", "-s", "/x/run_bounded.py"], id="6-sh-s"),
+    pytest.param(["sh", "-c", "alloc # run_bounded.py"], id="kept-quoted-mention"),
+    pytest.param(["python", "-c", "import run_bounded"], id="kept-import"),
+    # S-3: wrappers and interpreter options are deliberately NOT looked
+    # through, even around the real script. Pinned so nobody loosens it.
+    pytest.param(["python", "-u", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-python-u"),
+    pytest.param(
+        ["python", "-X", "dev", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-python-X"
+    ),
+    pytest.param(
+        ["env", "A=1", "python", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-env"
+    ),
+    pytest.param(
+        ["uv", "run", "python", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-uv-run"
+    ),
+    # S-2 (row 9): read the way run_bounded's argparse reads them. Each
+    # disables the guard (no env) or is refused by run_bounded (env).
+    pytest.param(
+        ["python", RUN_BOUNDED, "--memory-mb", "100", "--memory-mb", "0", "--", "x"],
+        id="S-2-last-wins",
+    ),
+    pytest.param(
+        ["python", RUN_BOUNDED, "--memory-mb", "100", "--memory", "0", "--", "x"], id="S-2-memory"
+    ),
+    pytest.param(
+        ["python", RUN_BOUNDED, "--memory-mb", "100", "--mem", "0", "--", "x"], id="S-2-mem"
+    ),
+    pytest.param(["python", RUN_BOUNDED, "--memory-mb=0", "--", "x"], id="S-2-equals-0"),
+    pytest.param(["python", RUN_BOUNDED, "--m", "0", "--", "x"], id="S-2-m"),
+    # Args run_bounded's parser refuses, or help: it exits 2/0, nothing runs.
+    pytest.param(["python", RUN_BOUNDED, "--memory-mb", "abc", "--", "x"], id="refused-type"),
+    pytest.param(["python", RUN_BOUNDED, "--bogus", "1", "--", "x"], id="refused-unknown"),
+    pytest.param(["python", RUN_BOUNDED, "--memory-mb", "300", "--help"], id="help"),
+    pytest.param(["python", RUN_BOUNDED, "--memory-mb", "300", "--"], id="no-command"),
+]
+
+
+@pytest.mark.parametrize("argv", _NOT_A_GUARD)
+@pytest.mark.parametrize(
+    ("inherited", "expected"),
+    [(None, (6000, 6000, "default")), ("2000", (2000, 2000, "inherited"))],
+    ids=["no-env", "env-2000"],
+)
+def test_a_mention_of_run_bounded_is_not_its_guard(
+    argv: list[str],
+    inherited: str | None,
+    expected: tuple[int, int, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    environ = {RESOLVED_MEMORY_MB_ENV: inherited} if inherited is not None else {}
+    limits = heavy_scope.resolve_limits(argv, environ, cwd=str(ROOT))
+    assert (limits.memory_max_mb, limits.memory_budget_mb, limits.memory_source) == expected
+    # A runner that is not the program run states no runtime bound either.
+    assert limits.runtime_max_s == heavy_scope.DEFAULT_RUNTIME_MAX_S
+
+
+def _affected_tests_wrap() -> list[str]:
+    """affected_tests' real wrap, minus the heavy-run prefix (what the scope execs)."""
+    from scripts import affected_tests
+
+    return affected_tests.bounded_command(
+        [sys.executable, "-m", "pytest", "x.py"], sys.executable, 1800, memory_mb=300
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(
+            [".venv/bin/python", "scripts/run_bounded.py", "--memory-mb", "300", "--", "x"],
+            id="venv-relative",
+        ),
+        pytest.param(["python3.14", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="abs"),
+        pytest.param(["scripts/run_bounded.py", "--memory-mb", "300", "--", "x"], id="direct"),
+        pytest.param(
+            ["python", RUN_BOUNDED, "--memory-mb", "0", "--memory-mb", "300", "--", "x"],
+            id="last-wins-positive",
+        ),
+        pytest.param(["python", RUN_BOUNDED, "--mem", "300", "--", "x"], id="abbreviation"),
+        pytest.param(["python", RUN_BOUNDED, "--memory-mb", "300", "x"], id="no-separator"),
+        pytest.param(_affected_tests_wrap(), id="affected-tests-wrap"),
+    ],
+)
+def test_run_bounded_as_the_program_keeps_its_headroom(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    limits = heavy_scope.resolve_limits(argv, {}, cwd=str(ROOT))
+    assert (limits.memory_max_mb, limits.memory_budget_mb, limits.memory_source) == (
+        812,
+        300,
+        "run_bounded",
+    )
+
+
+def test_a_bare_run_bounded_name_resolves_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``run_bounded.py …`` as argv[0] is what exec finds on PATH (an executable
+    file), not a file of that name in the cwd."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    checkout = tmp_path / "checkout"
+    (checkout / "local_operator").mkdir(parents=True)
+    (checkout / "local_operator" / "memory_guard.py").write_text("")
+    (checkout / "scripts").mkdir()
+    script = checkout / "scripts" / "run_bounded.py"
+    script.write_text("#!/bin/sh\n")
+    script.chmod(0o755)
+    argv = ["run_bounded.py", "--memory-mb", "300", "--", "x"]
+    on_path = heavy_scope.resolve_limits(argv, {"PATH": str(script.parent)}, cwd="/")
+    assert (on_path.memory_max_mb, on_path.memory_source) == (812, "run_bounded")
+    off_path = heavy_scope.resolve_limits(argv, {"PATH": "/nonexistent"}, cwd=str(script.parent))
+    assert (off_path.memory_max_mb, off_path.memory_source) == (6000, "default")
+
+
+def test_the_checkout_pin_refuses_look_alikes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accident hygiene (not a boundary, see S-6): a stray file or symlink named
+    run_bounded.py gets no headroom; any real checkout or worktree does."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    # B5/B6/row 7: a real file, but not in a lop checkout.
+    stray = tmp_path / "evil" / "run_bounded.py"
+    stray.parent.mkdir()
+    stray.write_text("print('hi')\n")
+    # Right dir name, still no local_operator/ beside it.
+    fake = tmp_path / "fake" / "scripts" / "run_bounded.py"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("print('hi')\n")
+    # Row 8: ./run_bounded.py, a symlink to /bin/sh.
+    link = tmp_path / "run_bounded.py"
+    link.symlink_to("/bin/sh")
+    # A symlink TO the real script resolves to it: accepted.
+    alias = tmp_path / "alias" / "run_bounded.py"
+    alias.parent.mkdir()
+    alias.symlink_to(RUN_BOUNDED)
+    flag = ["--memory-mb", "300", "--", "x"]
+    for argv in (
+        ["python", str(stray), *flag],
+        [str(stray), *flag],
+        ["python", str(fake), *flag],
+        ["./run_bounded.py", "-c", "true"],
+        ["./run_bounded.py", *flag],
+    ):
+        limits = heavy_scope.resolve_limits(argv, {}, cwd=str(tmp_path))
+        assert (limits.memory_max_mb, limits.memory_source) == (6000, "default"), argv
+    accepted = heavy_scope.resolve_limits(["python", str(alias), *flag], {}, cwd=str(tmp_path))
+    assert (accepted.memory_max_mb, accepted.memory_source) == (812, "run_bounded")
+
+
+@pytest.mark.parametrize(("total", "limit"), [(15704, 4908), (32768, 10240), (None, 6000)])
+def test_run_bounded_auto_budget_is_the_guards_own(
+    total: int | None, limit: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m1: no flag and no env means run_bounded's AUTO budget, measured when IT
+    starts. The row says the budget is the guard's (unknown to the scope),
+    never ``default 6000``; the limit gives the auto policy's maximum (RAM x
+    the physical-cap fraction) the shared headroom, under the half-RAM cap."""
+    from local_operator import memory_guard
+
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: total)
+    limits = heavy_scope.resolve_limits(
+        ["python", RUN_BOUNDED, "--timeout", "60", "--", "pytest"], {}, cwd=str(ROOT)
+    )
+    assert (limits.memory_max_mb, limits.memory_budget_mb, limits.memory_source) == (
+        limit,
+        None,
+        "run_bounded-auto",
+    )
+    if total:
+        # Never below what the auto guard can enforce on this host.
+        bound = int(total * memory_guard.BASH_MEMORY_PHYSICAL_CAP_FRACTION_DEFAULT)
+        assert limits.memory_max_mb is not None and limits.memory_max_mb >= bound
+
+
+def _real_run_bounded_parser() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_bounded_parser_pin", RUN_BOUNDED)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build_parser()
+
+
+def test_the_runner_parser_mirror_matches_run_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S-2: heavy_scope reads run_bounded's options with a mirror of ITS parser
+    (scripts/ is not in the wheel). Pin the mirror to the real one: names,
+    abbreviation behaviour, value types, last-wins, and what each refuses."""
+    monkeypatch.syspath_prepend(str(ROOT))
+    real = _real_run_bounded_parser()
+    mirror = heavy_scope._run_bounded_parser()
+    assert real.allow_abbrev == mirror.allow_abbrev
+
+    def shape(parser: Any) -> dict[str, Any]:
+        return {
+            action.dest: (tuple(action.option_strings), action.nargs, action.choices)
+            for action in parser._actions
+        }
+
+    assert shape(real) == shape(mirror)
+    for dest in ("memory_mb", "timeout", "grace"):
+        (r,) = [a for a in real._actions if a.dest == dest]
+        (m,) = [a for a in mirror._actions if a.dest == dest]
+        assert (r.type, r.default) == (m.type, m.default), dest
+    samples = [
+        ["--memory-mb", "100", "--memory-mb", "0", "--", "x"],
+        ["--memory-mb", "100", "--memory", "0", "--", "x"],
+        ["--mem", "7", "--", "x"],
+        ["--m", "7", "x", "--memory-mb", "9"],
+        ["--memory-mb=5", "--timeout", "3", "--grace", "1", "--", "x"],
+        ["--memory-mb", "abc", "--", "x"],
+        ["--bogus", "1", "--", "x"],
+        ["--contract", "nope", "--", "x"],
+        ["--contract=command-status", "--memory-mb", "300", "--timeout", "1800", "--", "x"],
+        ["--memory-mb", " 5 ", "--", "x"],
+    ]
+    for argv in samples:
+        try:
+            got_real: Any = real.parse_args(argv)
+        except SystemExit:
+            got_real = "refused"
+        try:
+            got_mirror: Any = mirror.parse_args(argv)
+        except heavy_scope._RunnerArgsRefused:
+            got_mirror = "refused"
+        if got_real == "refused" or got_mirror == "refused":
+            assert got_real == got_mirror, argv
+            continue
+        for key in ("memory_mb", "timeout", "grace", "command"):
+            assert getattr(got_real, key) == getattr(got_mirror, key), (argv, key)
 
 
 def test_the_release_row_names_budget_limit_and_route() -> None:
@@ -598,21 +868,19 @@ def test_runtime_max_default_is_two_hours() -> None:
 def test_runtime_max_follows_an_explicit_run_bounded_timeout_in_either_direction() -> None:
     # F3 / disposition 2: the caller's own bound wins, also when it is SHORTER
     # than the default (it used to be max(3600, ...), which could only raise).
-    short = heavy_scope.resolve_limits(
-        ["python", "run_bounded.py", "--timeout", "600", "--", "x"], {}
-    )
+    short = heavy_scope.resolve_limits(["python", RUN_BOUNDED, "--timeout", "600", "--", "x"], {})
     assert short.runtime_max_s == 600 + int(heavy_scope.RUN_BOUNDED_DEFAULT_GRACE_S) + (
         heavy_scope.RUN_BOUNDED_MARGIN_S
     )
     long = heavy_scope.resolve_limits(
-        ["python", "run_bounded.py", "--timeout", "9000", "--grace", "20", "--", "x"], {}
+        ["python", RUN_BOUNDED, "--timeout", "9000", "--grace", "20", "--", "x"], {}
     )
     assert long.runtime_max_s == 9000 + 20 + heavy_scope.RUN_BOUNDED_MARGIN_S
 
 
 @pytest.mark.parametrize("explicit", [5, 100_000])
 def test_runtime_max_flag_wins_over_default_and_run_bounded(explicit: int) -> None:
-    argv = ["python", "run_bounded.py", "--timeout", "600", "--", "x"]
+    argv = ["python", RUN_BOUNDED, "--timeout", "600", "--", "x"]
     limits = heavy_scope.resolve_limits(argv, {}, runtime_max=explicit)
     assert limits.runtime_max_s == explicit
     assert f"RuntimeMaxSec={explicit}" in heavy_scope.scope_argv("u.scope", limits, 3, ["x"])
@@ -1473,19 +1741,28 @@ def _steps(log: Path) -> tuple[int, bool]:
 
 
 @needs_scope
+@pytest.mark.parametrize("mention", [False, True], ids=["bare", "run_bounded-as-$0"])
 def test_real_bare_heavy_run_env_budget_is_the_kernel_limit(
-    env: dict[str, str], tmp_path: Path
+    mention: bool, env: dict[str, str], tmp_path: Path
 ) -> None:
     """#5026 follow-up, real path: a bare ``lop services heavy run`` with only a
     300 MiB env budget is OOM-killed by the kernel AT 300 MiB. On 0.118.44 its
-    scope was 812 MiB and the 420 MiB allocation completed."""
+    scope was 812 MiB and the 420 MiB allocation completed.
+
+    #5059 review M1/S-1: the same with ``run_bounded.py`` only NAMED in argv
+    (a shell's ``$0``, no guard running). On a2eb1a57c that mention got the
+    guard's 812 MiB headroom, the 420 MiB allocation finished, and the row
+    said ``run_bounded+inherited``."""
     from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
 
     env = _bare_lop_on_path(env, tmp_path)
     env[RESOLVED_MEMORY_MB_ENV] = "300"
     log = tmp_path / "steps"
+    payload = [sys.executable, "-c", _STEP_ALLOCATOR, str(log)]
+    if mention:
+        payload = ["sh", "-c", 'exec "$@"', "run_bounded.py", *payload]
     proc = subprocess.Popen(
-        ["lop", "services", "heavy", "run", "--", sys.executable, "-c", _STEP_ALLOCATOR, str(log)],
+        ["lop", "services", "heavy", "run", "--", *payload],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
