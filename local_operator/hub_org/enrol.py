@@ -5,13 +5,13 @@ skills and subscribe automatically to stay up to date". Updates to items this
 machine already links are the existing hub runner's job (its subscription
 policy, ``hub.auto_update.*``); what nothing did before is notice an item the
 organization ADDED. This module is that one missing step, and nothing else —
-there is deliberately no second update path and no new poller.
+there is deliberately no second linked-update path.
 
 WHEN. :func:`on_boundary` runs at the boundaries the eligibility gate already
 uses — sign-in, daemon start and the hub runner's tick — and only for a
-Radient Team member (:mod:`.eligibility`). Per organization the catalogue is
-listed at most once per :data:`CATALOGUE_FLOOR_SECONDS` (three list GETs; the
-list routes carry no ETag, so the floor is the cost bound). A machine with zero
+Radient Team member (:mod:`.eligibility`). Agents/skills retain the hourly
+per-org floor. The active daemon also checks only Team summaries at the shorter
+:mod:`.team_catalogue` cadence. No linked content is checked here. A machine with zero
 links still enrols: the runner calls this BEFORE its ``no-linked-items`` early
 return.
 
@@ -45,14 +45,14 @@ from typing import Any, Iterable
 from local_operator.hub_org import eligibility as el
 from local_operator.hub_org.catalogue import list_catalogue
 from local_operator.hub_org.pull import pull_all
-from local_operator.hub_org.settings import auto_enrol_enabled
+from local_operator.hub_org.settings import TeamSubscription, auto_enrol_enabled
 
 logger = logging.getLogger(__name__)
 
 #: The per-organization catalogue listing floor.
 CATALOGUE_FLOOR_SECONDS = 60 * 60
-#: Order matters to the pull layer (team rosters name agents); listed as such.
-KINDS: tuple[str, ...] = ("agent", "skill", "team")
+#: The legacy hour-floor scan; Teams have their own summary cache and schedule.
+KINDS: tuple[str, ...] = ("agent", "skill")
 #: Outcomes that must NOT mark an item seen, so the next floor retries it.
 _RETRY_OUTCOMES = frozenset({"failed"})
 
@@ -161,8 +161,10 @@ def run_boundary(
         # itself: with no Team org it touches nothing unless a consent store
         # already exists, so a never-Team install still makes zero calls.
         _guard_check_point(Path(config_dir), boundary)
-        if orgs and auto_enrol_enabled(Path(config_dir)):
-            sync_new_items(Path(config_dir), orgs)
+        if orgs:
+            sync_new_teams(Path(config_dir))
+            if auto_enrol_enabled(Path(config_dir)):
+                sync_new_items(Path(config_dir), orgs)
     except Exception:  # noqa: BLE001 - see module docstring
         logger.debug("org hub enrol failed (%s)", boundary, exc_info=True)
 
@@ -233,7 +235,7 @@ def _enrol_org(
     if resolved is None:
         return
     client, _account = resolved
-    items = list(list_catalogue(client, org.tenant_id, KINDS))
+    items = list(list_catalogue(client, org.tenant_id, KINDS, config_dir=config_dir))
     seen_all = record.get("seen")
     seen = seen_all.get(org.tenant_id) if isinstance(seen_all, dict) else None
     seen = seen if isinstance(seen, dict) else {}
@@ -262,6 +264,7 @@ def _enrol_org(
             on_conflict="adopt-link",
             # Unattended: no model call, no tokens spent without consent (R4).
             allow_llm=False,
+            client=client,
         )
         for outcome in getattr(report, "items", None) or []:
             if _field(outcome, "outcome") in _RETRY_OUTCOMES:
@@ -296,3 +299,157 @@ def _enrol_org(
         logger.info(
             "org hub: enrolled %d new item(s) from %s", len(wanted) - len(retry), org.tenant_name
         )
+
+
+def sync_new_teams(config_dir: Path) -> float:
+    """One fast pass; return seconds until the next local check. Never raises."""
+    from local_operator.hub_org import team_catalogue as cat
+
+    delay = cat.POLL_SECONDS
+    try:
+        orgs = el.eligible_orgs(config_dir)
+        if not orgs:
+            return delay
+        record = el.read_record(config_dir) or {}
+        base, account = record.get("base_url"), record.get("account_id")
+        if not base or not account:
+            return delay
+        enabled = [
+            ref
+            for org in orgs
+            if (ref := TeamSubscription(base, account, org.tenant_id)).enabled(config_dir)
+        ]
+        if not enabled:
+            return delay  # even a token refresh is unnecessary for an opted-out member
+        with el.refresh_lock(config_dir) as held:
+            if not held:
+                return delay
+            resolved = el.person_client(config_dir, base)
+            if resolved is None or resolved[1] != account:
+                return delay
+            for ref in enabled:
+                try:
+                    next_at = _enrol_teams(config_dir, ref, resolved[0])
+                    if next_at:
+                        delay = min(delay, max(0.0, next_at - time.time()))
+                except Exception:  # noqa: BLE001 - a failed tenant never stops the others
+                    logger.debug("org team enrol failed for %s", ref.tenant_id, exc_info=True)
+    except Exception:  # noqa: BLE001 - fast checks must never fail a boundary or daemon
+        logger.debug("org team enrol skipped", exc_info=True)
+    return delay
+
+
+def _enrol_teams(config_dir: Path, ref: TeamSubscription, client: Any) -> float:
+    from local_operator.config import ConfigManager
+    from local_operator.hub_org import team_catalogue as cat
+    from local_operator.hub_org.team_dependencies import prepare_teams
+
+    tenant = ref.tenant_id
+
+    def admitted() -> bool:
+        return (
+            ref.enabled(config_dir)
+            and cat.current_subscription(config_dir, tenant, ref.account_id) == ref
+        )
+
+    if not admitted():
+        return 0.0
+    state = cat.rows_locked(config_dir, ref, client)
+    next_at = cat.next_check(state)
+    rows = state.get("rows") or []
+    record = el.read_record(config_dir) or {}
+    seen_all = (record.get("seen") or {}).get(tenant) or {}
+    seen = set(seen_all.get("team") or ())
+    retries = (record.get("team_pull_retries") or {}).get(tenant) or {}
+    now = time.time()
+    due_ids = {
+        row["id"]
+        for row in rows
+        if row["id"] not in seen and now >= (retries.get(row["id"]) or {}).get("after", 0)
+    }
+    if not due_ids or not admitted():
+        return next_at
+
+    catalogue = cat.team_items(config_dir, rows)
+    due = [item for item in catalogue if item.hub_id in due_ids]
+    wanted = [item for item in due if item.local in ("absent", "conflict")]
+    # Linked revisions have their own runner. A previously opted-out link or
+    # a link to a different hub never becomes a candidate to (re)subscribe here.
+    outcomes = {item.hub_id: item.local for item in due if item not in wanted}
+    adopted: list[dict[str, Any]] = []
+    if wanted:
+        prepared = prepare_teams(config_dir, tenant, client, wanted, catalogue, admit=admitted)
+        report = pull_all(
+            ConfigManager(config_dir),
+            tenant,
+            client=client,
+            allow_llm=False,
+            on_conflict="adopt-link",
+            subscribe=True,
+            auto_push=False,
+            prepared_teams=prepared,
+            admit=admitted,
+        )
+        outcomes.update({hub_id: "failed" for hub_id in prepared.errors})
+        outcomes.update((item.hub_id, item.outcome) for item in report.items if item.kind == "team")
+        adopted = _adopted_rows(report)
+    for hub_id, outcome in outcomes.items():
+        if outcome == "failed":
+            failures = (retries.get(hub_id) or {}).get("failures", 0) + 1
+            retries[hub_id] = {
+                "after": time.time() + cat.retry_delay(failures),
+                "failures": failures,
+            }
+        else:
+            seen.add(hub_id)
+            retries.pop(hub_id, None)
+
+    def write(data: dict[str, Any]) -> None:
+        data.setdefault("seen", {}).setdefault(tenant, {})["team"] = sorted(seen)
+        listed = {row["id"] for row in rows}
+        data.setdefault("team_pull_retries", {})[tenant] = {
+            k: v for k, v in retries.items() if k in listed
+        }
+        if wanted and outcomes:
+            data.setdefault("last_enrol", {})[tenant] = {
+                "at": time.time(),
+                "pulled": sum(v == "pulled" for v in outcomes.values()),
+                "adopted": adopted,
+            }
+
+    el.update_record(config_dir, write, guard=admitted)
+    return next_at
+
+
+def refresh_team_gate(config_dir: Path, ref: TeamSubscription) -> bool:
+    """A freshly verified desktop enable may precede the next eligibility refresh.
+
+    True means no further prompt refresh is needed; a lock loser retries on
+    the daemon's next pass. Never pull from a base other than the configured hub.
+    """
+    from local_operator.hub_org.team_catalogue import current_subscription
+
+    if not ref.enabled(config_dir) or el._configured_base_url(config_dir) != ref.base_url:
+        return True
+    if current_subscription(config_dir, ref.tenant_id, ref.account_id) == ref:
+        return True
+    with el.refresh_lock(config_dir) as held:
+        if not held:
+            return False
+        if current_subscription(config_dir, ref.tenant_id, ref.account_id) != ref:
+            el._refresh_locked(config_dir, boundary="team-subscription")
+    return True
+
+
+def prompt_team_sync(config_dir: Path, refresh: TeamSubscription | None = None) -> None:
+    """An agent runtime may be separate from the daemon; queue the same locked pass."""
+
+    def run() -> None:
+        try:
+            if refresh is not None:
+                refresh_team_gate(config_dir, refresh)
+            sync_new_teams(config_dir)
+        except Exception:  # noqa: BLE001 - priming must not fail the subscription
+            logger.debug("could not prime the team enrol gate", exc_info=True)
+
+    threading.Thread(target=run, name="hub-org-team-enabled", daemon=True).start()

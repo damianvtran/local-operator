@@ -103,6 +103,66 @@ def _new_run(session, *inputs: Any) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["desktop", "remote"])
+async def test_new_team_subscription_needs_one_local_bound_affirmative_answer(stores, surface):
+    session = _session(stores, gate=None)
+    queue = _with_queue(session)
+    plan = {"tenant": TENANT, "org_name": "Minerva", "binding": "account-A-key"}
+    intent = _intent(plan, operation="org_subscribe")
+    try:
+        _new_run(session, CustomMessage(custom_type=TEAM_BRIDGE_MESSAGE_TYPE, attribution="user"))
+        assert await session._authorize_account_profile_write(intent) is None
+        assert not queue.open_records()
+        _new_run(session, Message.user("Please subscribe to Minerva's new teams."))
+        issued = await session._authorize_account_profile_write(intent)
+        assert isinstance(issued, QueuedHubPull)
+        again = await session._authorize_account_profile_write(intent)
+        assert again.ask_id == issued.ask_id and again.reused
+        row = queue.find(issued.ask_id)
+        assert "Minerva: auto-add new teams?" in row["questions"][0]["question"]
+        pick = row["consent"]["affirm"]
+        assert queue.respond(issued.ask_id, {"org_subscribe": [pick]}, by=surface)["ok"]
+        record = queue.find(issued.ask_id)
+        answer = CustomMessage(
+            custom_type=ASK_RESPONSE_MESSAGE_TYPE,
+            attribution="user",
+            details={
+                "ask_id": issued.ask_id,
+                "status": "answered",
+                "answered_by": record["answered_by"],
+            },
+        )
+        _new_run(session, answer)
+        other = _intent({**plan, "binding": "account-B-key"}, operation="org_subscribe")
+        assert await session._authorize_account_profile_write(other) is None
+        grant = await session._authorize_account_profile_write(intent)
+        assert grant == (f"ask:{issued.ask_id}" if surface == "desktop" else None)
+        assert await session._authorize_account_profile_write(intent) is None
+    finally:
+        await session.dispose()
+
+
+def test_team_pull_standing_policy_uses_the_selected_tenant_override(tmp_path) -> None:
+    from local_operator.hub_org import eligibility
+    from local_operator.hub_org.settings import TeamSubscription
+    from local_operator.session.session import Session
+
+    root = tmp_path / "config"
+    base = "https://example.test/v1"
+    eligibility.update_record(root, lambda r: r.update(base_url=base, account_id="acct"))
+    p = {"tenant": TENANT, "exact_team": True, "new": [{"kind": "team"}, {"kind": "agent"}]}
+    pref = TeamSubscription(base, "acct", TENANT)
+    ConfigManager(root).set_config_value("hub", {"org": {"auto_enrol": True}})
+    assert Session._hub_pull_auto_policy_covers(p)
+    pref.set_enabled(root, False)
+    assert not Session._hub_pull_auto_policy_covers(p)
+    ConfigManager(root).set_config_value("hub", {"org": {"auto_enrol": False}})
+    pref.set_enabled(root, True)
+    assert Session._hub_pull_auto_policy_covers(p)
+    assert not Session._hub_pull_auto_policy_covers({**p, "tenant": "other"})
+
+
+@pytest.mark.asyncio
 async def test_auto_policy_grants_silently(stores, tmp_path) -> None:
     ConfigManager(tmp_path / "config").set_config_value(
         "hub", {"auto_update": {"agents": True, "teams": True}, "org": {"auto_enrol": True}}

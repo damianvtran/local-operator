@@ -45,16 +45,20 @@ the batch.
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Sequence
 
 from local_operator.hub_org.catalogue import (
     KINDS,
     CatalogueItem,
+    classify,
     item_from_row,
     local_index,
 )
+
+if TYPE_CHECKING:
+    from local_operator.hub_org.team_dependencies import PreparedTeams
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +130,7 @@ class _Run:
         self.tenant = tenant
         self.client = client
         self.allow_llm = allow_llm
+        self.prepared_teams: PreparedTeams | None = None
         if agent_registry is None:
             from local_operator.agents import AgentRegistry
 
@@ -156,14 +161,26 @@ class _Run:
 
 
 def _pull_agent(run: _Run, item: CatalogueItem) -> PullOutcome:
+    extra: dict[str, Any] = {}
+    if run.prepared_teams is not None:
+        from local_operator.hub_org.team_dependencies import REQUEST_TIMEOUT
+
+        extra["timeout"] = REQUEST_TIMEOUT
     outcome = run.agents.download_agent_from_radient(
-        run.client, item.hub_id, with_credential=True, tenant_id=run.tenant
+        run.client, item.hub_id, with_credential=True, tenant_id=run.tenant, **extra
     )
     return PullOutcome("agent", item.hub_id, item.name, "pulled", f"stored as {outcome.agent.name}")
 
 
 def _fetch_team(run: _Run, hub_id: str) -> dict[str, Any]:
-    document = run.client.get_team(hub_id)
+    if run.prepared_teams is None:
+        document = run.client.get_team(hub_id)
+    elif hub_id in run.prepared_teams.documents:
+        document = run.prepared_teams.documents[hub_id]
+    else:
+        from local_operator.hub_org.team_dependencies import REQUEST_TIMEOUT
+
+        document = run.client.get_team(hub_id, timeout=REQUEST_TIMEOUT)
     owner = str(document.get("tenant_id") or "")
     if owner and owner != run.tenant:
         # The list said this org; the row says another. Refuse rather than link
@@ -176,6 +193,14 @@ def _pull_team(run: _Run, item: CatalogueItem) -> PullOutcome:
     from local_operator.hub_sync.provenance import record_team_pull
 
     document = _fetch_team(run, item.hub_id)
+    if run.prepared_teams is not None:
+        from local_operator.hub_org.team_dependencies import present, requirements
+
+        # A dependency's planned import may have failed or an operator may
+        # have renamed it after planning. Do not save a knowingly broken team.
+        for kind, name in requirements(document):
+            if not present(kind, name, run.agents, run.teams):
+                raise ValueError(f"missing {kind} dependency {name!r}")
     imported = run.teams.import_hub_team(document)
     record_team_pull(
         run.config_dir,
@@ -613,12 +638,16 @@ def pull_all(
     client: Any = None,
     agent_registry: Any = None,
     team_registry: Any = None,
+    prepared_teams: PreparedTeams | None = None,
+    admit: Callable[[], bool] | None = None,
 ) -> OrgPullReport:
     """Pull every org item of ``kinds`` (or the ``names``: hub ids or names).
 
     ``client`` defaults to :func:`hub_org.client.build_org_client`; tests and
     the tool may pass one. Returns a report and never raises for an item's
     failure; a missing client or a failed list is an ``errors`` entry.
+    ``prepared_teams`` pins execution to the host-selected items and their roster
+    dependencies (already listed/resolved, in dependency order). No relisting.
     """
 
     from local_operator.hub_org.catalogue import _remote_rows
@@ -644,48 +673,64 @@ def pull_all(
         team_registry=team_registry,
         allow_llm=allow_llm,
     )
-    _settle_interrupted_adoptions(run)
+    run.prepared_teams = prepared_teams
+    if prepared_teams is None and "skill" in kinds:
+        _settle_interrupted_adoptions(run)
     items: list[PullOutcome] = []
     adopted: list[dict[str, Any]] = []
-    errors: dict[str, str] = {}
-    for kind in KINDS:
-        if kind not in kinds:
-            continue
-        try:
-            rows = _remote_rows(client, tenant, kind)
-        except Exception as error:  # noqa: BLE001 - one kind's failure never stops the rest
-            errors[kind] = str(error)[:300]
-            continue
-        for row in sorted(rows, key=lambda r: str(r.get("name") or "").casefold()):
-            # Re-index per item: an agent pulled a moment ago must read as
-            # linked/present to the team that names it, and a re-run must see
-            # the links this run wrote (no ``-2`` rows).
-            index = local_index(config_dir, agent_registry=run.agents, team_registry=run.teams)
-            item = item_from_row(index, kind, row)  # type: ignore[arg-type]
-            if item is None or not _wanted(item, names):
+    errors: dict[str, str] = dict(prepared_teams.errors) if prepared_teams is not None else {}
+
+    def index_for(kind: str) -> Any:
+        # Re-read standing for each writer: do not act on a stale local name or
+        # overwrite a newly installed link just because a plan said absent.
+        return local_index(
+            config_dir, agent_registry=run.agents, team_registry=run.teams, kinds=(kind,)
+        )
+
+    def candidates() -> Iterator[CatalogueItem]:
+        if prepared_teams is not None:
+            for item in prepared_teams.items:
+                local, name, local_id = classify(
+                    index_for(item.kind), item.kind, item.hub_id, item.name
+                )
+                yield replace(item, local=local, local_name=name, local_id=local_id)
+            return
+        for kind in KINDS:
+            if kind not in kinds:
                 continue
-            outcome, adoption = _one(run, item, on_conflict=on_conflict, subscribe=subscribe)
-            if outcome.outcome not in (
-                "already-linked",
-                "conflict-skipped",
-                "linked-elsewhere",
-                "failed",
-                "needs-review",
-            ):
-                try:
-                    note = _apply_policy(
-                        run, item, subscribe=subscribe, auto_push=auto_push, role=role
-                    )
-                except Exception as error:  # noqa: BLE001 - the pull itself succeeded
-                    note = f"policy not written: {error}"
-                if note:
-                    detail = f"{outcome.detail}; {note}" if outcome.detail else note
-                    outcome = PullOutcome(**{**outcome.to_json(), "detail": detail})
-            items.append(outcome)
-            if adoption:
-                adopted.append(adoption)
-            if progress is not None:
-                progress(outcome)
+            try:
+                rows = _remote_rows(client, tenant, kind)
+            except Exception as error:  # noqa: BLE001 - one kind's failure never stops the rest
+                errors[kind] = str(error)[:300]
+                continue
+            for row in sorted(rows, key=lambda r: str(r.get("name") or "").casefold()):
+                item = item_from_row(index_for(kind), kind, row)
+                if item is not None and _wanted(item, names):
+                    yield item
+
+    for item in candidates():
+        if admit is not None and not admit():
+            break
+        outcome, adoption = _one(run, item, on_conflict=on_conflict, subscribe=subscribe)
+        if outcome.outcome not in (
+            "already-linked",
+            "conflict-skipped",
+            "linked-elsewhere",
+            "failed",
+            "needs-review",
+        ):
+            try:
+                note = _apply_policy(run, item, subscribe=subscribe, auto_push=auto_push, role=role)
+            except Exception as error:  # noqa: BLE001 - the pull itself succeeded
+                note = f"policy not written: {error}"
+            if note:
+                detail = f"{outcome.detail}; {note}" if outcome.detail else note
+                outcome = replace(outcome, detail=detail)
+        items.append(outcome)
+        if adoption:
+            adopted.append(adoption)
+        if progress is not None:
+            progress(outcome)
     return OrgPullReport(items=tuple(items), adopted=tuple(adopted), errors=errors)
 
 

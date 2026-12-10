@@ -155,9 +155,11 @@ CADENCE_MESSAGE = (
     "or circularly-blocked sessions rather than merely reporting them blocked: "
     "check whether blockers cleared, resolve cross-session dependencies or routing "
     "questions, and escalate genuine operator gates (never passively accept "
-    "'blocked'). For stale or all-milestone-complete projects, push linked sessions "
-    "to record milestones/evidence or close finished scope (status='done'/'paused') "
-    "without expanding scope or undoing operator-agreed bounds. Report ONLY what "
+    "'blocked'). Prioritize open tracked PRs/MRs in active or stale projects: verify "
+    "live ownership, policy, review/CI and holds. Have the owning session finish "
+    "delivery and evidence or close legitimately obsolete work, and withdraw its own "
+    "moot asks. Never answer for the operator, bypass required controls, change policy, "
+    "or close someone else's work. Report ONLY what "
     "needs the operator's action, in a few short lines. Lead with ONE short "
     "sentence that fits a notification body (about 120 characters) — it is what "
     "the operator sees first — and put the details after it. If there is nothing "
@@ -1535,14 +1537,16 @@ def compose_trigger_message(instances: Sequence[Mapping[str, Any]], *, overflow:
             "",
             "Triage in order (do not update the records yourself):",
             "1. Check close-out first (anti-scope-creep): if milestones (e.g. M N/N) "
-            "or progress notes show agreed scope is already done, message each linked "
-            "session to verify and close remaining milestones/evidence + status='done' "
-            "(or 'paused') without expanding scope or unraveling operator-agreed bounds.",
+            "or progress notes show agreed scope is already done, have the owning "
+            "session verify and record closure. Prioritize open tracked PRs/MRs: check "
+            "live ownership, policy, review/CI and holds, then have the owner deliver or "
+            "close legitimately obsolete work without expanding scope or bypassing "
+            "required controls.",
             "2. Actively unblock: for stalled or circularly-blocked sessions, diagnose "
             "what they wait on, check whether blockers cleared, resolve cross-session "
             "dependencies/routing, or make one bounded resume/restart attempt (never "
-            "force-stop a wedged runtime), and ask for a status update and `project` "
-            "refresh.",
+            "force-stop a wedged runtime). Ask the owner to refresh the project and "
+            "withdraw its own moot asks; never bypass a real gate or answer for the operator.",
             "3. Sessionless projects: surface to the operator with a recommendation "
             "(close/archive vs resume).",
             "4. Reply briefly with what you unblocked, what closed, and what needs "

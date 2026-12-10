@@ -1482,6 +1482,34 @@ def _uv_tool_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("local_operator.update.install_kind", lambda **kw: InstallKind.UV_TOOL)
 
 
+def test_aida_desktop_attach_projects_only_proven_stock_prose(scratch_seeds, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from local_operator.config import ConfigManager
+    from local_operator.session.session import Session
+
+    roots = [tmp_path / name for name in ("stock", "edited", "opted-out")]
+    registries = [AgentRegistry(root) for root in roots]
+    stock, edited, opted_out = (_install(registry, "aida") for registry in registries)
+    original = registries[0].get_agent_system_prompt(stock.id)
+    registries[1].set_agent_system_prompt(edited.id, "Operator-authored Aida guidance.")
+    ConfigManager(roots[2]).set_config_value("agents", {"auto_update": {"seeds": False}})
+    publish_seed(scratch_seeds, "aida", version="9.9.9", body="CURRENT STOCK AIDA")
+
+    def attach(registry):
+        session = SimpleNamespace(agent_registry=registry, _aida_is_hers=lambda: True)
+        kind, profile, _, _ = Session._resolve_profile_or_specialist(session, "aida")
+        assert kind == "role"
+        return profile
+
+    first, second, third = map(attach, registries)
+    assert first.instructions == "CURRENT STOCK AIDA" and first.may_delegate
+    assert "Operator-authored Aida guidance." in second.instructions
+    assert third.instructions.strip() == original.strip()
+    assert registries[0].get_agent_system_prompt(stock.id) == original
+    assert registries[2].get_agent_system_prompt(opted_out.id) == original
+
+
 def test_the_startup_pass_applies_a_published_update_once_and_notices_once(
     scratch_seeds, tmp_path, monkeypatch, capsys
 ) -> None:

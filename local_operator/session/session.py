@@ -12221,9 +12221,14 @@ class Session:
         # profile; neither writes it back to the row, so the stored text stays
         # the operator's (see ``with_delivery_pointer``).
         if kind == "role" and profile is not None:
-            from local_operator.agent_profiles import with_delivery_pointer
+            from local_operator.agent_profiles import (
+                with_delivery_pointer,
+                with_stock_aida_prompt,
+            )
 
             profile = with_delivery_pointer(profile)
+            if name.strip().casefold() == "aida" and self._aida_is_hers():
+                profile = with_stock_aida_prompt(profile, self.agent_registry)
         return kind, profile, prompt, display
 
     def attach_agent_profile(
@@ -19372,6 +19377,8 @@ class Session:
         # Team Bridge recommendation probe: same attach point, same reason
         # (session-owned state; the answer moves as admission settles).
         hooks.team_bridge_available = self._team_bridge_available
+        if hooks.org_hub_available:
+            hooks.aida_team_routing = self._aida_is_hers()
 
     def _team_bridge_available(self) -> bool:
         """Whether this session can message teammates over Team Bridge — no network.
@@ -20448,6 +20455,8 @@ class Session:
             profile_field_label,
         )
 
+        if intent.operation == "org_subscribe":
+            return self._authorize_org_subscribe(intent)
         if intent.operation == "hub_pull":
             # Its own ladder (below): a hub_pull grant can never fall through to,
             # or be reached from, the profile-edit paths, and no other operation
@@ -21136,6 +21145,7 @@ class Session:
         plan = dict(intent.plan or {})
         tenant = str(plan.get("tenant") or "")
         kinds = {str(k) for k in (plan.get("kinds") or ())}
+        binding = str(plan.get("binding") or "")
         items = set(consent_items(plan))
         if not tenant or not kinds or not items:
             # No host plan, or a plan that writes nothing: there is nothing a
@@ -21149,16 +21159,21 @@ class Session:
             raise ApprovalUnavailableError(ACCOUNT_PROFILE_GATE, "no ask queue to ask the user")
 
         def covers(consent: Mapping[str, Any]) -> bool:
-            return kinds <= {str(k) for k in (consent.get("kinds") or ())} and items <= {
-                str(k) for k in (consent.get("items") or ())
-            }
+            return (
+                str(consent.get("binding") or "") == binding
+                and kinds <= {str(k) for k in (consent.get("kinds") or ())}
+                and items <= {str(k) for k in (consent.get("items") or ())}
+            )
 
         for ask_id in sorted(self._run_answered_ask_ids):
             record = queue.find(ask_id)
             consent = (record or {}).get("consent")
             if not isinstance(consent, Mapping) or consent.get("op") != "hub_pull":
                 continue
-            if str(consent.get("tenant") or "") != tenant:
+            if (
+                str(consent.get("tenant") or "") != tenant
+                or str(consent.get("binding") or "") != binding
+            ):
                 continue
             if record.get("relay") or self._is_bridge_ask_record(record):
                 continue
@@ -21200,6 +21215,7 @@ class Session:
                 "tenant": tenant,
                 "kinds": sorted(kinds),
                 "items": sorted(items),
+                "binding": binding,
                 "affirm": affirm,
                 # The persisted labels, never re-rendered strings: a language
                 # change between asking and answering cannot flip an answer.
@@ -21210,6 +21226,69 @@ class Session:
             logger.warning("hub-pull consent ask not filed: %s", receipt.get("error"))
             return None
         return QueuedHubPull(ask_id=str(receipt["details"]["ask_id"]), tenant=tenant)
+
+    def _authorize_org_subscribe(self, intent: "DurableWriteIntent") -> Any:
+        """Changing standing consent needs a verified local person's one-use answer."""
+        from local_operator.harness.types import QueuedHubPull
+        from local_operator.hub_org.consent import team_subscription_question
+
+        if not self._profile_owner_consent():
+            return None
+        plan = dict(intent.plan or {})
+        tenant, binding = plan.get("tenant"), plan.get("binding")
+        if not isinstance(tenant, str) or not tenant or not isinstance(binding, str) or not binding:
+            return None
+        queue = self.ask_queue()
+        if queue is None:
+            return None
+        scope = {"op": "org_subscribe", "tenant": tenant, "binding": binding}
+
+        def covers(row: Mapping[str, Any]) -> bool:
+            consent = row.get("consent")
+            return (
+                isinstance(consent, Mapping)
+                and all(consent.get(k) == v for k, v in scope.items())
+                and not row.get("relay")
+                and not self._is_bridge_ask_record(row)
+            )
+
+        for ask_id in sorted(self._run_answered_ask_ids):
+            row = queue.find(ask_id) or {}
+            by = row.get("answered_by") or {}
+            if (
+                not covers(row)
+                or row.get("status") != "answered"
+                or row.get("consent_used")
+                or by.get("surface") not in PROFILE_CONSENT_SURFACES
+            ):
+                continue
+            consent = row["consent"]
+            picks = (row.get("answers") or {}).get("org_subscribe")
+            if picks == [consent.get("decline")]:
+                return None
+            if picks == [consent.get("affirm")] and queue.mark_consent_used(ask_id):
+                return f"ask:{ask_id}"
+        # Only start a new subscription ask from a clean direct-user turn; a
+        # peer/wake or unrelated/mismatched answer cannot initiate the change.
+        if not self._run_owner_texts:
+            return None
+        for row in queue.open_records():
+            if covers(row):
+                return QueuedHubPull(ask_id=str(row["ask_id"]), tenant=tenant, reused=True)
+        question = team_subscription_question(str(plan.get("org_name") or tenant))
+        receipt = queue.enqueue(
+            [question],
+            self.HUB_PULL_ASK_TIMEOUT_S,
+            tool_call_id=intent.tool_call_id,
+            consent={
+                **scope,
+                "affirm": question["options"][0]["label"],
+                "decline": question["options"][1]["label"],
+            },
+        )
+        if receipt.get("ok"):
+            return QueuedHubPull(ask_id=str(receipt["details"]["ask_id"]), tenant=tenant)
+        return None
 
     @staticmethod
     def _hub_pull_auto_policy_covers(plan: Mapping[str, Any]) -> bool:
@@ -21226,13 +21305,33 @@ class Session:
             return False
         try:
             from local_operator.config import read_config_values
-            from local_operator.hub_org.settings import auto_enrol_enabled
+            from local_operator.hub_org.eligibility import read_record
+            from local_operator.hub_org.settings import (
+                TeamSubscription,
+                auto_enrol_enabled,
+            )
             from local_operator.hub_sync.settings import HubSyncSettings
             from local_operator.paths import config_dir as _resolve_config_dir
 
             root = _resolve_config_dir()
-            if plan.get("new") and not auto_enrol_enabled(root):
+            new_kinds = {str(row.get("kind")) for row in plan.get("new") or ()}
+            team_policy = "team" in new_kinds
+            if team_policy and plan.get("exact_team"):
+                # The exact plan contains only this team's roster closure.
+                new_kinds = {"team"}
+            if new_kinds - {"team"} and not auto_enrol_enabled(root):
                 return False
+            if team_policy:
+                record = read_record(root) or {}
+                base, account, tenant = (
+                    record.get("base_url"),
+                    record.get("account_id"),
+                    plan.get("tenant"),
+                )
+                if not (base and account and tenant) or not TeamSubscription(
+                    base, account, tenant
+                ).enabled(root):
+                    return False
             update_kinds = {str(row.get("kind")) for row in plan.get("updates") or ()}
             if update_kinds:
                 settings = HubSyncSettings.from_values(read_config_values(root) or {})

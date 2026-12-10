@@ -69,6 +69,10 @@ class PullPlan:
     #: rows the re-subscribe arm writes. Never serialized onto the intent.
     checks: list[Any] = field(default_factory=list, repr=False)
     linked_items: dict[tuple[str, str], CatalogueItem] = field(default_factory=dict, repr=False)
+    #: This plan contains only one chosen team and the missing dependencies
+    #: its roster names, all covered by that tenant's team auto-import policy.
+    exact_team: bool = False
+    binding: str = ""
 
     def is_empty(self) -> bool:
         return not (self.new or self.updates or self.resubscribe)
@@ -81,6 +85,8 @@ class PullPlan:
             "new": [dict(i) for i in self.new],
             "updates": [dict(i) for i in self.updates],
             "resubscribe": [dict(i) for i in self.resubscribe],
+            "exact_team": self.exact_team,
+            "binding": self.binding,
         }
 
 
@@ -94,6 +100,8 @@ def build_plan(
     hub_ids: Sequence[str] | None = None,
     on_conflict: str = "adopt-link",
     org_name: str = "",
+    catalogue: Sequence[CatalogueItem] | None = None,
+    exact_team: bool = False,
 ) -> PullPlan:
     """Compute the plan from the catalogue (one list per kind) and a sync check.
 
@@ -108,11 +116,19 @@ def build_plan(
     from local_operator.hub_sync import service as svc
 
     config_dir = Path(config_manager.config_dir)
-    result = cat.catalogue_result(
-        client, tenant, kinds, config_dir=config_dir, agent_registry=agent_registry
+    result = (
+        cat.catalogue_result(
+            client, tenant, kinds, config_dir=config_dir, agent_registry=agent_registry
+        )
+        if catalogue is None
+        else cat.CatalogueResult(tuple(catalogue))
     )
     plan = PullPlan(
-        tenant=tenant, org_name=org_name or tenant, kinds=tuple(kinds), errors=dict(result.errors)
+        tenant=tenant,
+        org_name=org_name or tenant,
+        kinds=tuple(kinds),
+        errors=dict(result.errors),
+        exact_team=exact_team,
     )
     wanted = set(hub_ids) if hub_ids else None
     linked: list[CatalogueItem] = []
@@ -349,3 +365,27 @@ def ask_question(plan: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "secret": False,
     }
     return question, affirm
+
+
+def team_subscription_question(org_name: str) -> dict[str, Any]:
+    from local_operator.i18n.keys import wire_hub_pull as k
+    from local_operator.i18n.text import tr
+
+    _t = tr("wire.hub_pull")
+    return {
+        "id": "org_subscribe",
+        "question": _t(k.team_subscription_ask_title(org=org_name)),
+        "options": [
+            {
+                "label": _t(k.team_subscription_ask_enable()),
+                "description": _t(k.team_subscription_ask_enable_description()),
+            },
+            {
+                "label": _t(k.ask_option_not_now()),
+                "description": _t(k.ask_option_not_now_description()),
+            },
+        ],
+        "recommended": 0,
+        "multi": False,
+        "secret": False,
+    }

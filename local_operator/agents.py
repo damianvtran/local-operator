@@ -2938,6 +2938,7 @@ class AgentRegistry:
         with_credential: bool = False,
         auth_store: Any | None = None,
         tenant_id: str | None = None,
+        timeout: float | None = None,
     ) -> "AgentImport":
         """
         Download an agent from the Radient Agent Hub and import it.
@@ -2978,8 +2979,9 @@ class AgentRegistry:
             # A fixed filename: the id is validated above, and nothing about the
             # local path should depend on caller-supplied text regardless.
             zip_path = temp_dir_path / "agent.zip"
+            extra = {"timeout": timeout} if timeout is not None else {}
             radient_client.download_agent_from_marketplace(
-                agent_id, zip_path, with_credential=with_credential
+                agent_id, zip_path, with_credential=with_credential, **extra
             )
             outcome = self.import_agent(zip_path, auth_store=auth_store)
         stamped = self._stamp_hub_provenance(outcome.agent, agent_id)

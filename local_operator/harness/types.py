@@ -2478,7 +2478,7 @@ QueuedProfileWrite = ProposedProfileWrite
 
 @dataclass(frozen=True)
 class QueuedHubPull:
-    """The host filed a hub-pull consent ask: explicitly NOT a grant or a denial.
+    """The host filed a private Hub consent ask: NOT a grant or a denial.
 
     WHY a separate outcome. An org-hub pull is most often requested from a turn
     with nobody attached to answer a card (a Team Bridge message, a peer, a
@@ -2543,6 +2543,7 @@ class DurableWriteIntent:
         "promote",
         "revert",
         "hub_pull",
+        "org_subscribe",
     ]
     name: str
     #: Usually global. Conversation-local routing choices also need the

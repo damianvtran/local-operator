@@ -34,7 +34,7 @@ import random
 import time
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, TypeVar
 
 from local_operator.hub_sync import service as svc
 from local_operator.hub_sync import store as st
@@ -44,6 +44,9 @@ from local_operator.hub_sync.identity import LinkPolicy
 from local_operator.hub_sync.outbox import Outbox
 from local_operator.hub_sync.report import ItemMergeReport
 from local_operator.hub_sync.settings import DEFAULT_CHECK_INTERVAL_MIN, HubSyncSettings
+
+if TYPE_CHECKING:
+    from local_operator.hub_org.settings import TeamSubscription
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +138,8 @@ class HubSyncRunner:
         # now. Consumed by ``_sleep`` (cleared when it returns because of it), so
         # a wake that lands mid-tick still shortens the sleep that follows.
         self._wake = asyncio.Event()
+        self._team_wake = asyncio.Event()
+        self._team_gate_refreshes: set[TeamSubscription] = set()
         # The loop ``run_forever`` runs on, recorded so ``wake()`` can hand the
         # event set to it from a thread (asyncio.Event is not thread-safe).
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -202,6 +207,43 @@ class HubSyncRunner:
                 loop.call_soon_threadsafe(self._wake.set)
         except Exception:  # noqa: BLE001 - a wake is a nicety; the sign-in must not fail
             logger.debug("could not wake the hub update runner", exc_info=True)
+
+    def wake_org_teams(self, refresh: TeamSubscription) -> None:
+        """Wake only the team summaries pass, not a full Hub update check."""
+        self._team_gate_refreshes.add(refresh)
+        self._team_wake.set()
+
+    async def run_org_team_checks(self) -> None:
+        """The daemon's cheap per-tenant cadence, separate from linked updates."""
+        from local_operator.hub_org import enrol, team_catalogue
+
+        delay = random.uniform(0, STARTUP_JITTER_S)
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._team_wake.wait(), delay)
+            except TimeoutError:
+                pass
+            self._team_wake.clear()
+            await self._reload_admission.wait()
+            if self._stop.is_set():
+                return
+            try:
+                # Tracked by _offload so idle reload sees actual worker work,
+                # even if an async waiter was cancelled. The eligibility lock
+                # joins the other processes (sign-in, discovery, slow tick).
+                pending = self._team_gate_refreshes
+                self._team_gate_refreshes = set()
+
+                def check() -> tuple[float, set[TeamSubscription]]:
+                    root = self._cm.config_dir
+                    retry = {ref for ref in pending if not enrol.refresh_team_gate(root, ref)}
+                    return enrol.sync_new_teams(root), retry
+
+                delay, retry = await self._offload(check)
+                self._team_gate_refreshes.update(retry)
+            except Exception:  # noqa: BLE001 - the loop must survive a bad local read
+                logger.debug("org team catalogue check failed", exc_info=True)
+                delay = team_catalogue.POLL_SECONDS
 
     def begin_reload(self) -> None:
         """Park future timer/manual dispatch; preserve the same runner/due state."""
@@ -342,8 +384,8 @@ class HubSyncRunner:
             self._last_credential = ctx.credential
 
         settings = HubSyncSettings.read_fresh(self._cm)
-        # ORG AUTO-ENROL rides this tick (no new poller) and runs BEFORE the
-        # no-links early return below: a machine that has linked nothing yet is
+        # The slow org enrol/eligibility boundary runs BEFORE the no-links
+        # early return below: a machine that has linked nothing yet is
         # exactly the one that most needs its organization's catalogue. The
         # call is gated (Radient Team members only), floored (6 h gate TTL, 60
         # min per-org catalogue), single-flight and never raising; inline on a
