@@ -153,11 +153,14 @@ _PEEK_DEFAULT_STEPS = 12
 _PEEK_MAX_PAGES = 4
 
 
-#: Byte depth for the local backward needle search and the owner's forward
-#: counted search. It is the SAME 16 MiB window the reader gives its cursor
-#: locator (``transcript._PAGE_LOCATE_WINDOW_BYTES``), so "deep" means one
-#: thing in the reader and in the search that rides it; a test pins the two
-#: numbers equal so they cannot drift apart silently.
+#: Byte depth for the local backward needle search and the owner's counted
+#: search, which scans this many bytes ending at EOF (the newest rows are what
+#: a peer asks about: a head-anchored window missed text written minutes
+#: earlier in a larger journal, 2026-12-10). It is the SAME 16 MiB window the
+#: reader gives its cursor locator (``transcript._PAGE_LOCATE_WINDOW_BYTES``),
+#: so "deep" means one thing in the reader and in the search that rides it; a
+#: test pins the two numbers equal so they cannot drift apart silently. Ending
+#: at EOF also keeps a miss's ``before_id`` cursor inside the locator's reach.
 _PEEK_SCAN_BYTES = 16 << 20
 
 
@@ -204,6 +207,12 @@ class _PeekWindow(NamedTuple):
     note: str = ""
     match_count: int | None = None
     match_count_complete: bool | None = None
+    # The owner's counted search: the byte span ``[scan_start, scan_end)`` it
+    # read, ``scan_end`` being the file size and ``scan_start`` the count of
+    # older bytes it did NOT read. Defaults keep an older owner's window (which
+    # sends neither) decodable as "span not reported".
+    scan_start: int | None = None
+    scan_end: int | None = None
 
 
 class _PeekDigest(NamedTuple):
@@ -676,6 +685,11 @@ def _peer_peek_search(
     The local search still walks newest-first and stops at one hit. A peer asks
     for the first chronological hit and a count, so retain its neighbours as
     we walk forward; re-locating by id would price a second read from the tail.
+
+    The walk covers the NEWEST ``_PEEK_SCAN_BYTES`` of the file, read forward
+    to EOF: "first match" and the count are within that span, which the note
+    names together with the older bytes left unscanned. It streams (one chunk
+    plus one row in memory), never loading the journal.
     """
     from local_operator.harness.comms import (
         _clip,
@@ -705,16 +719,24 @@ def _peer_peek_search(
     count = skipped = depth_skips = 0
     older = newer = False
     eligible = 0
-    consumed = 0
+    oldest_id = ""
     with path.open("rb") as handle:
         file_size = handle.seek(0, os.SEEK_END)
-        scanned = min(file_size, _PEEK_SCAN_BYTES)
-        complete = scanned == file_size
-        for raw in _iter_complete_lines_forward(handle, 0, end_of_file=scanned):
-            consumed += len(raw) + 1
-            if not complete and consumed > scanned:
-                # The byte bound may bisect a row. Never count its prefix.
-                break
+        # Anchor the budget at EOF: a head-anchored window answered "0 matches"
+        # for text written minutes earlier into a journal over 16 MiB.
+        start = max(0, file_size - _PEEK_SCAN_BYTES)
+        lines = _iter_complete_lines_forward(handle, max(0, start - 1), end_of_file=file_size)
+        if start:
+            # The budget's edge may bisect a row. Walking from the byte BEFORE
+            # it makes the first yielded line that row's tail: empty when the
+            # edge sits on a row boundary, otherwise a fragment that must never
+            # match or count. Either way it is dropped, and the span begins
+            # after its newline (or at EOF when no newline follows).
+            fragment = next(lines, None)
+            start = file_size if fragment is None else min(file_size, start + len(fragment))
+        scanned = file_size - start
+        complete = start == 0
+        for raw in lines:
             try:
                 # Identity and searchable text come from raw stored JSON types,
                 # never from the replay decoder's or renderer's coerced values.
@@ -743,6 +765,8 @@ def _peer_peek_search(
                 entry = TranscriptEntry(id=row_id, ts=0.0, type=row_type, payload=payload)
                 if not is_peek_step_entry(entry):
                     continue
+                # A miss pages back from here: the oldest step in the span.
+                oldest_id = oldest_id or row_id
                 if not _peer_search_has_raw_text(entry.payload):
                     skipped += 1
                     continue
@@ -806,7 +830,13 @@ def _peer_peek_search(
     # This is model-facing tool-result metadata. Rows beyond the byte bound
     # or skipped for invalid shape could contain matches; neither is a miss.
     count_complete = complete and skipped == 0
-    scope = ["whole transcript" if complete else f"first {scanned:,} bytes"]
+    scope = [
+        (
+            "whole transcript"
+            if complete
+            else f"newest {scanned:,} of {file_size:,} bytes; {start:,} older bytes not scanned"
+        )
+    ]
     if skipped:
         scope.append(f"{skipped} unrenderable {'row' if skipped == 1 else 'rows'} skipped")
     if not count_complete:
@@ -815,19 +845,30 @@ def _peer_peek_search(
         scope.append(f"JSON decoding depth bound reached ({depth_skips} skipped)")
     note = f"match count: {count} ({'; '.join(scope)})"
     if not hit_id:
+        older_route = ""
+        if not complete:
+            # Name the routes to the unscanned rows: a miss here says nothing
+            # about them. Neither cursor rescans; each reads one window.
+            older_route = " Older steps: `head=N` reads from the start" + (
+                f"; `before_id={oldest_id}` pages back from the scanned span." if oldest_id else "."
+            )
         return _PeekWindow(
             steps=[],
             scanned_bytes=scanned,
             match_count=count,
             match_count_complete=count_complete,
-            miss=f"no match for {needle!r}: {note}.",
+            miss=f"no match for {needle!r}: {note}.{older_route}",
+            scan_start=start,
+            scan_end=file_size,
         )
     # Assemble only already-validated previews. Passing raw entries to the
     # shared window renderer would reopen the unguarded row path after counting.
     return _PeekWindow(
         steps=[replace(step, index=index) for index, (_, step) in enumerate(selected, 1)],
-        has_older=older,
-        has_newer=True if newer else False if complete else None,
+        # Unscanned older bytes are older rows; the walk always reaches EOF,
+        # so whether rows follow the window is now known, not guessed.
+        has_older=older or not complete,
+        has_newer=newer,
         before_cursor=selected[0][0],
         after_cursor=selected[-1][0],
         scanned_bytes=scanned,
@@ -836,6 +877,8 @@ def _peer_peek_search(
         match_count=count,
         match_count_complete=count_complete,
         note=f"{note}; first match, up to {before} before and {need - before - 1} after",
+        scan_start=start,
+        scan_end=file_size,
     )
 
 

@@ -22526,6 +22526,10 @@ def _sessions_peek_mesh_journal(
             details.update(
                 match_count=window.match_count, match_count_complete=window.match_count_complete
             )
+            # The owner's covered byte span (an older owner sends neither): a
+            # caller can tell "not found" from "older bytes not searched".
+            if window.scan_start is not None and window.scan_end is not None:
+                details.update(scan_start=window.scan_start, scan_end=window.scan_end)
         # A miss is this harness's own sentence about an empty window; any
         # step the owner returned is transcript content.
         peeked = bool(window.steps)
