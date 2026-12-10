@@ -42,6 +42,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from local_operator.guardrails import expansion_tripwire
 from local_operator.guardrails.resolve import (
     OPAQUE_MARK,
     Creation,
@@ -4733,6 +4734,33 @@ def classify_bash(
     session_id: str = "",
 ) -> Verdict:
     """Rank a bash command. Pure parse: the command is never executed."""
+    verdict = _classify_bash_text(
+        command, cwd=cwd, env=env, scratchpad=scratchpad, session_id=session_id
+    )
+    # Final, separate pass (stopgap ahead of the general expansion-body walk,
+    # docs/design/guard-expansion-walk.md): it only ever RAISES a tier, so it
+    # cannot weaken anything the resolver above already ranked.
+    if verdict.risk is Risk.LOW and expansion_tripwire.scan(command).fires:
+        # No path to name: the delete sits in text the walker never examined,
+        # so a judge reviews the whole command (as for an opaque reason).
+        verdict = dataclasses.replace(
+            verdict,
+            risk=Risk.HIGH,
+            reasons=[*verdict.reasons, expansion_tripwire.REASON],
+            warnings=[],
+        )
+    return verdict
+
+
+def _classify_bash_text(
+    command: str,
+    *,
+    cwd: str | None,
+    env: Mapping[str, str],
+    scratchpad: str | None,
+    session_id: str,
+) -> Verdict:
+    """The resolver's ranking of ``command`` (``classify_bash`` minus its final checks)."""
     home = env.get("HOME") or os.path.expanduser("~")
     # The process chdir()s to ``cwd`` as given, so a ``..`` in it lands
     # physically (``abspath`` would collapse it lexically, hence the plain
