@@ -297,10 +297,9 @@ def test_only_a_successful_catalogue_can_clear_observed_visibility(
     assert {peer.device_id for peer in unanswered} == {"d_b", "d_c"}
     with pytest.raises(PeerSessionAmbiguous) as restored:
         remote_row_for("shared", tmp_path)
-    assert restored.value.candidates == (
-        PeerOwnerCandidate("d_a", "laptop"),
-        PeerOwnerCandidate("d_b", "current label"),
-    )
+    assert restored.value.candidates == (PeerOwnerCandidate("d_a", "laptop"),)
+    text = str(restored.value)
+    assert all(token not in text for token in ("d_b", "old label", "current label"))
     assert remote_row_and_silence("shared", tmp_path, owner_device="d_a") == (rows[0], ())
     exact_row, exact_silence = remote_row_and_silence("shared", tmp_path, owner_device="d_b")
     assert exact_row is None and [peer.device_id for peer in exact_silence] == ["d_b"]

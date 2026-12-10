@@ -232,16 +232,11 @@ def _unique_holder(
     current_devices = {row.owner_device for row in holders}
     pending = listing.unconfirmed.get(session_id, frozenset()) - current_devices
     if len(holders) + len(pending) > 1:
-        # The veto can outlive a reply, but its labels cannot. Only name
-        # devices the current listing shows, never a remembered row or title.
+        # A remembered holder can veto the open, but only a current session
+        # row authorizes disclosure. An unanswered membership row does not.
         candidates = [
             PeerOwnerCandidate(row.owner_device, row.owner_device_name) for row in holders
         ]
-        candidates.extend(
-            PeerOwnerCandidate(peer.device_id, peer.name)
-            for peer in listing.unanswered
-            if peer.device_id in pending
-        )
         raise PeerSessionAmbiguous(session_id, candidates)
     return holders[0] if holders else None
 

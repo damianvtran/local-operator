@@ -173,8 +173,8 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
         viewer.bind_control()
         viewer.start()
 
-        async def pair_owner(owner: relay.RelayServer, host: str, owner_port: int) -> None:
-            await asyncio.to_thread(
+        async def pair_owner(owner: relay.RelayServer, host: str, owner_port: int) -> str:
+            record, _, _ = await asyncio.to_thread(
                 _pair_settled,
                 (owner, viewer, host, owner_port),
                 monkeypatch,
@@ -182,9 +182,11 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
                 settings=relay.NetworkSettings(port=port, listen_address="127.0.0.1"),
             )
             capsys.readouterr()  # Drop ceremony output, not the HTTP evidence.
+            return record.network_id
 
         await pair_owner(owner_a, host_a, port_a)
         sid, unique, moved = "aabbcc123456", "123456aabbcc", "c0ffee123456"
+        other_title = "Other stored copy"
         _seed_journal(owner_a.root, sid, ["First owner's copy"])
         _seed_journal(owner_b.root, sid, ["Second owner's copy"])
         _seed_journal(owner_a.root, unique, ["Unique peer copy"])
@@ -216,6 +218,7 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
         # Observe real calls (including stream admission), not a fake listing.
         calls: list[tuple[str, str, str]] = []
         catalogue: list[str] = []
+        catalogue_answers: dict[str, str | None] = {}
         request = relay.PeerLink.request
 
         def observe(link, frame, **kwargs):
@@ -224,6 +227,9 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
                     calls.append((link.device_id, frame["op"], frame.get("action", "")))
                 if frame.get("op") == "net_catalog" and not frame.get("session_id"):
                     catalogue.append(link.device_id)
+                    answer = request(link, frame, **kwargs)
+                    catalogue_answers[link.device_id] = None if answer is None else answer.get("op")
+                    return answer
             return request(link, frame, **kwargs)
 
         monkeypatch.setattr(relay.PeerLink, "request", observe)
@@ -300,29 +306,38 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
             assert all(name not in denied.text for _, name in actual)
         assert not calls and not catalogue
 
-        def assert_candidates(payload: dict[str, Any]) -> None:
+        def assert_candidates(payload: dict[str, Any], expected: list[tuple[str, str]]) -> None:
             assert payload["code"] == "session_ambiguous"
             assert payload["candidates"] == [
-                {"device_id": device_id, "name": name} for device_id, name in actual
+                {"device_id": device_id, "name": name} for device_id, name in expected
             ]
             text = payload.get("text") or payload["message"]
-            assert all(name in text for _, name in actual)
+            assert all(name in text for _, name in expected)
 
-        async def assert_refusal(target: str, *, source: str) -> None:
+        async def assert_refusal(
+            target: str, *, source: str, visible: list[tuple[str, str]] | None = None
+        ) -> None:
+            expected = actual if visible is None else visible
             refused = await client.get(f"/v1/desktop/sessions/{target}")
             phone_status, phone_body = await phone_open(target)
+            assert (refused.status_code, phone_status) == (409, 409)
+            desktop_payload, phone_payload = refused.json()["detail"], json.loads(phone_body)
             print(
                 "PAIRED_OPEN",
                 source,
                 refused.status_code,
                 phone_status,
-                [name for _, name in actual],
+                [p["candidates"] for p in (desktop_payload, phone_payload)],
                 "target_calls",
                 calls,
             )
-            assert (refused.status_code, phone_status) == (409, 409)
-            for payload in (refused.json()["detail"], json.loads(phone_body)):
-                assert_candidates(payload)
+            for payload, body in ((desktop_payload, refused.content), (phone_payload, phone_body)):
+                # Check the whole envelope, not just the structured candidate array.
+                assert other_title.encode() not in body
+                for device in actual:
+                    if device not in expected:
+                        assert all(value.encode() not in body for value in device), body
+                assert_candidates(payload, expected)
             assert not calls, "no session-bound read, stream open or command reached either owner"
             assert target not in daemon.table.session_subscribers
             assert not (root / "sessions" / target).exists()
@@ -346,8 +361,8 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
             )
             assert (await anext(events))["type"] == "open"
             assert "Unique peer copy" in json.dumps(await anext(events))
-            _seed_journal(owner_b.root, unique, ["Other stored copy"])
-            await pair_owner(owner_b, host_b, port_b)
+            _seed_journal(owner_b.root, unique, [other_title])
+            network_b = await pair_owner(owner_b, host_b, port_b)
             moment += peer_rows.LISTING_TTL_S + 1
             assert not catalogue  # No list poll between pairing and the actual open.
             calls.clear()
@@ -369,12 +384,18 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
                 payload = response.json().get("detail", {})
             print("EXPIRED_PAIRED_OPEN", expired_entry, status, actual, catalogue, calls)
             assert status == 409
-            assert_candidates(payload)
+            assert_candidates(payload, actual)
             assert sorted(catalogue) == [device_id for device_id, _ in actual]
-            assert pool.bridges[unique] is resident and resident.users == users
+            assert catalogue_answers == dict.fromkeys(catalogue, "ack")
+
+            def assert_resident() -> None:
+                assert pool.bridges[unique] is resident and resident.users == users
+                assert resident.subscribers.get(sub.id) is sub and not sub.overflow
+
+            assert_resident()
             catalogue.clear()
-            await assert_refusal(unique, source="resident/live+stored/fresh")
-            assert resident.subscribers.get(sub.id) is sub and not sub.overflow
+            await assert_refusal(unique, source="ready/live+stored")
+            assert_resident()
             assert not catalogue
 
             if expired_entry == "partial-refresh":
@@ -384,13 +405,14 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
                 other_copy = owner_b.root / "sessions" / unique
                 assert other_copy.is_dir()
                 a_id, b_id = owner_a.identity.device_id, owner_b.identity.device_id
+                only_a = [(a_id, owner_a.identity.name)]
                 cold_pool = DesktopSessions(root)
                 stack.push_async_callback(cold_pool.close)
 
                 moment += peer_rows.LISTING_TTL_S + 1
-                await assert_refusal(unique, source="known collision/expired/B unanswered")
+                await assert_refusal(unique, source="known collision/B unanswered", visible=only_a)
                 assert catalogue == [a_id]
-                assert pool.bridges[unique] is resident and resident.users == users
+                assert_resident()
                 catalogue.clear()
 
                 # An ordinary list poll replaces the same cache as Open does.
@@ -401,16 +423,27 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
                 assert [peer.device_id for peer in peer_rows.unanswered_peers(root)] == [b_id]
                 assert catalogue == [a_id]
                 catalogue.clear()
-                await assert_refusal(unique, source="known collision/ordinary list poll")
+                await assert_refusal(unique, source="known collision/list poll", visible=only_a)
                 with monkeypatch.context() as cold:
                     cold.setattr(desktop.state, "desktop_sessions", cold_pool)
-                    await assert_refusal(unique, source="known collision/cold pool after poll")
+                    await assert_refusal(unique, source="known collision/cold pool", visible=only_a)
                 assert unique not in cold_pool.bridges and not catalogue
-                assert resident.subscribers.get(sub.id) is sub and not sub.overflow
+                assert_resident()
 
-                # Restart the very same authorized device with no visible
-                # second copy. This time it actually answers the catalogue.
-                other_copy.rename(owner_b.root / "former-collision-copy")
+                def set_b_listing(*, allowed: bool) -> None:
+                    with store.mutate(network_b, owner_b.root) as membership:
+                        change = relay.set_member_capabilities(
+                            membership,
+                            device_id=viewer.identity.device_id,
+                            grant=("list",) if allowed else (),
+                            revoke=() if allowed else ("list",),
+                        )
+                        assert change.changed and ("list" in change.capabilities) == allowed
+                        store.save(membership, owner_b.root)
+
+                # B is still a member and still has the copy, but its real
+                # authorizer refuses the catalogue. Membership isn't disclosure.
+                set_b_listing(allowed=False)
                 with monkeypatch.context() as restart:
                     recovered = serve_shaped_relay(
                         owner_b.root,
@@ -423,14 +456,36 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
                 recovered.bind_control()
                 recovered.start()
                 moment += peer_rows.LISTING_TTL_S + 1
+                catalogue_answers.clear()
+                await assert_refusal(unique, source="known collision/B list denied", visible=only_a)
+                assert sorted(catalogue) == sorted((a_id, b_id))
+                assert catalogue_answers == {a_id: "ack", b_id: "error"}
+                assert any(
+                    row["actor"] == viewer.identity.device_id
+                    and row.get("cause") == "capability_denied"
+                    and row["detail"].get("op") == "net_catalog"
+                    and row["detail"].get("capability") == "list"
+                    for row in recovered.audit.tail(network_id=network_b)
+                )
+                assert other_copy.is_dir()
+                assert_resident()
+
+                # A permitted answer without the ID, not a refusal, settles B.
+                other_copy.rename(owner_b.root / "former-collision-copy")
+                set_b_listing(allowed=True)
+                catalogue.clear()
+                catalogue_answers.clear()
+                moment += peer_rows.LISTING_TTL_S + 1
                 reopened = await client.get(unique_path)
                 phone_status, phone_body = await phone_open(unique)
-                print("VISIBLE_UNIQUE_RETRY", reopened.status_code, phone_status, catalogue, calls)
+                print("VISIBLE_UNIQUE_RETRY", reopened.status_code, phone_status, catalogue_answers)
                 assert (reopened.status_code, phone_status) == (200, 200)
                 assert "Unique peer copy" in reopened.text and b"Unique peer copy" in phone_body
                 assert sorted(catalogue) == sorted((a_id, b_id))
+                assert catalogue_answers == {a_id: "ack", b_id: "ack"}
                 assert not peer_rows.unanswered_peers(root)
                 assert {device for device, _, _ in calls} == {a_id}
+                assert_resident()
                 return  # Leave the other test cells' transport and timing untouched.
 
         if expired_entry == "desktop-resident":
