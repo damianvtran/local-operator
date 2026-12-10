@@ -36,8 +36,11 @@ MemoryMax=infinity``, a direct ``echo max > memory.max`` (the scope's
 or writing its pid into a sibling cgroup's ``cgroup.procs`` each lifts or
 leaves it (all measured). What the bash tool's watch can and cannot observe of
 that is listed at :class:`BashScopeWatch`. Its MemoryMax is
-:func:`scope_ceiling` of the stated budget: x1.25, at least +512 MiB, and never
-above half of physical RAM (that cap wins).
+:func:`scope_ceiling` of the stated budget, never above half of physical RAM
+(that cap wins): x1.25, at least +512 MiB, where a userspace guard owns the
+budget (run_bounded as the program the scope runs, the bash tool's guard),
+and the budget itself where nothing does (a bare ``heavy run``, a command
+that merely names run_bounded; see :func:`resolve_limits`).
 
 Without a scope (macOS, CI runners and containers with no user bus,
 ``systemd-run`` missing or failing to start, ``LOCAL_OPERATOR_HEAVY_SCOPE=off``)
@@ -76,11 +79,14 @@ slot can free while that daemon still runs (it is still capped by the scope).
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import select
 import selectors
+import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -88,7 +94,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, Callable, Mapping, Sequence
+from typing import IO, Any, Callable, Mapping, NoReturn, Sequence
 
 from local_operator import heavy_lease
 
@@ -127,9 +133,9 @@ EXIT_TEARDOWN_UNPROVEN = 82
 
 #: The budget when the caller stated no ceiling at all. 6000 MiB is the ceiling
 #: node-2's cohort runs used (peaks 1.66-4.68 GB for <=235 files; 243 files
-#: hit oom-kill at 6000M, which is the point of a ceiling). Like every stated
-#: budget it reaches MemoryMax through :func:`scope_ceiling` (x1.25, capped at
-#: half of physical RAM).
+#: hit oom-kill at 6000M, which is the point of a ceiling). No guard owns it,
+#: so it IS the scope's MemoryMax (no headroom, still capped at half of
+#: physical RAM): see :func:`resolve_limits`.
 DEFAULT_MEMORY_MAX_MB = 6000
 
 #: RuntimeMaxSec when the caller states neither ``--runtime-max`` nor a
@@ -255,15 +261,23 @@ _TRAMPOLINE = (
 class Limits:
     """The scope's ceilings and where the memory one came from (for the audit)."""
 
-    #: MiB; None means the caller deliberately disabled the memory guard
-    #: (``run_bounded --memory-mb 0`` with no inherited ceiling) -> MemoryMax=infinity.
+    #: MiB; None means the caller's environment disabled the memory guard
+    #: (``LOCAL_OPERATOR_RESOLVED_MEMORY_MB=0``) -> MemoryMax=infinity.
     memory_max_mb: int | None
     runtime_max_s: int
     memory_source: str
+    #: MiB; the stated budget ``memory_max_mb`` was derived from (equal to it
+    #: where no userspace guard owns the budget, see :func:`resolve_limits`).
+    #: None when unknown (a hand-built ``Limits``), the guard is disabled, or
+    #: the budget is run_bounded's own auto figure (``run_bounded-auto``): its
+    #: guard measures host memory when IT starts, so the scope cannot know it.
+    memory_budget_mb: int | None = None
 
 
 #: The release owner's ceiling rule (PR #5026), in ONE place for ``heavy run``
-#: and the bash tool: the scope's MemoryMax is the BUDGET x 1.25, at least the
+#: and the bash tool: where a userspace guard owns the budget (run_bounded, the
+#: bash tool's; :func:`resolve_limits` says which routes) the scope's MemoryMax
+#: is the BUDGET x 1.25, at least the
 #: budget + 512 MiB, and NEVER above half of this host's physical RAM. The
 #: half-RAM cap wins over the headroom: a budget past it gets a scope BELOW the
 #: budget (the call is clamped and its result says so). The headroom exists
@@ -298,8 +312,14 @@ def _host_total_mb() -> int | None:
     return _total_memory_mb()
 
 
-def scope_ceiling(budget_mb: float, *, total_mb: int | None | bool = True) -> ScopeCeiling:
+def scope_ceiling(
+    budget_mb: float, *, total_mb: int | None | bool = True, headroom: bool = True
+) -> ScopeCeiling:
     """The scope MemoryMax for ``budget_mb``: see :data:`SCOPE_HEADROOM_FACTOR`.
+
+    ``headroom=False`` is for a budget no userspace guard owns (a bare ``heavy
+    run``, see :func:`resolve_limits`): the limit is then the budget itself,
+    still never above half of RAM.
 
     ``total_mb=True`` (the default) measures the host; an int is a measured
     total; None means unmeasurable, and the limit is then the headroom alone
@@ -315,23 +335,135 @@ def scope_ceiling(budget_mb: float, *, total_mb: int | None | bool = True) -> Sc
     if not math.isfinite(budget_mb) or budget_mb <= 0:
         raise ValueError(f"budget must be finite and positive, got {budget_mb!r}")
     budget = max(1, int(budget_mb))
-    headroom = max(math.ceil(budget * SCOPE_HEADROOM_FACTOR), budget + SCOPE_HEADROOM_MIN_MB)
+    widened = (
+        max(math.ceil(budget * SCOPE_HEADROOM_FACTOR), budget + SCOPE_HEADROOM_MIN_MB)
+        if headroom
+        else budget
+    )
     total = _host_total_mb() if total_mb is True else total_mb
     cap = int(total * SCOPE_RAM_FRACTION) if isinstance(total, int) and total > 0 else None
-    limit = headroom if cap is None else max(1, min(headroom, cap))
+    limit = widened if cap is None else max(1, min(widened, cap))
     return ScopeCeiling(budget_mb=budget, limit_mb=limit, cap_mb=cap)
 
 
-def _option(args: Sequence[str], name: str) -> str | None:
-    """``--name V`` or ``--name=V`` among run_bounded's own options (before ``--``)."""
-    for index, arg in enumerate(args):
-        if arg == "--":
-            return None
-        if arg == name and index + 1 < len(args):
-            return args[index + 1]
-        if arg.startswith(name + "="):
-            return arg[len(name) + 1 :]
-    return None
+class _RunnerArgsRefused(Exception):
+    """run_bounded's parser would have refused these args (it exits 2, runs nothing)."""
+
+
+class _RunBoundedArgs(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise _RunnerArgsRefused(message)
+
+    def exit(self, status: int = 0, message: str | None = None) -> NoReturn:
+        raise _RunnerArgsRefused(message or str(status))
+
+
+def _run_bounded_parser() -> argparse.ArgumentParser:
+    """A mirror of ``scripts/run_bounded.py`` ``build_parser()``, minus help text.
+
+    The scope's memory figure must be the one run_bounded's guard enforces, so
+    its options are read the way ITS argparse reads them (S-2): the same
+    option names and value types, the same ``allow_abbrev`` (argparse's
+    default, on: ``--mem 0`` IS ``--memory-mb 0``), the last occurrence wins,
+    and the command is the REMAINDER from the first positional or ``--``.
+    Enumerating spellings by hand missed both the abbreviations and
+    ``--memory-mb 100 --memory-mb 0`` (guard off, scope widened). The script
+    is not importable from the installed package (``scripts/`` is not in the
+    wheel), hence the mirror; tests/unit/test_heavy_scope.py pins it to the
+    real parser so the two cannot drift silently.
+    """
+    from local_operator.bounded_contract import CONTRACTS
+
+    parser = _RunBoundedArgs(prog="run_bounded.py", add_help=False, allow_abbrev=True)
+    # The real parser's -h/--help prints and exits 0: nothing runs. A flag here,
+    # so `--he` abbreviates exactly as it does there.
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--contract", choices=CONTRACTS, default="cleanup-required")
+    parser.add_argument("--timeout", type=float, default=None)
+    parser.add_argument("--start-by", default=None)
+    parser.add_argument("--memory-mb", type=int, default=None)
+    parser.add_argument("--grace", type=float, default=RUN_BOUNDED_DEFAULT_GRACE_S)
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    return parser
+
+
+@dataclass(frozen=True)
+class _Runner:
+    """run_bounded's own options, as its parser reads them."""
+
+    memory_mb: int | None
+    timeout: float | None
+    grace: float | None
+
+
+def _is_checkout_run_bounded(
+    script: str, direct: bool, environ: Mapping[str, str], cwd: str
+) -> bool:
+    """Whether ``script`` resolves to a lop checkout's ``scripts/run_bounded.py``.
+
+    ACCIDENT HYGIENE, NOT A SECURITY BOUNDARY: it stops a stray file or symlink
+    that merely shares the name (``/tmp/x/run_bounded.py``, a
+    ``./run_bounded.py`` symlink to ``/bin/sh``) from being credited with a
+    guard it does not have. It cannot stop a process running as the same user
+    from building a fake checkout or editing the real script, and it does not
+    need to: such a process can lift its own scope's ``memory.max`` anyway
+    (security review S-6). Any checkout or worktree passes, because
+    ``affected_tests`` deliberately runs the INSTALLED ``lop`` with the
+    WORKTREE's ``scripts/run_bounded.py`` (so "the running lop's own copy"
+    would refuse it). One ``realpath`` and a few ``stat`` calls.
+    """
+    if direct and os.sep not in script:
+        # exec looks a bare program name up on PATH; python resolves its
+        # script argument against the cwd (below).
+        found = shutil.which(script, path=environ.get("PATH", os.defpath))
+        if found is None:
+            return False
+        script = found
+    path = os.path.realpath(os.path.join(cwd, script))
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return False
+    except OSError:
+        return False
+    scripts_dir = os.path.dirname(path)
+    if os.path.basename(path) != heavy_lease.RUN_BOUNDED_SCRIPT:
+        return False
+    if os.path.basename(scripts_dir) != "scripts":
+        return False
+    package = os.path.join(os.path.dirname(scripts_dir), "local_operator")
+    return any(
+        os.path.isfile(os.path.join(package, name))
+        for name in ("memory_guard.py", "heavy_scope.py")
+    )
+
+
+def _run_bounded_runner(
+    argv: Sequence[str], environ: Mapping[str, str], cwd: str
+) -> _Runner | None:
+    """run_bounded's options when it is the program this scope EXECS, else None.
+
+    None means no run_bounded guard wraps the payload: argv does not exec it
+    (heavy_lease.run_bounded_invocation), the script is not a checkout's, or
+    its parser would refuse the args or print help (so nothing runs).
+    """
+    found = heavy_lease.run_bounded_invocation(argv)
+    if found is None:
+        return None
+    script, runner_args = found
+    direct = os.path.basename(argv[0]) == heavy_lease.RUN_BOUNDED_SCRIPT
+    if not _is_checkout_run_bounded(script, direct, environ, cwd):
+        return None
+    try:
+        parsed = _run_bounded_parser().parse_args(runner_args)
+    except _RunnerArgsRefused:
+        return None
+    command = list(parsed.command)
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if parsed.help or not command:
+        return None  # help, or "no command was given": run_bounded runs nothing
+    return _Runner(memory_mb=parsed.memory_mb, timeout=parsed.timeout, grace=parsed.grace)
 
 
 def _nonnegative_int(text: str | None) -> int | None:
@@ -373,63 +505,139 @@ def resolve_limits(
     environ: Mapping[str, str] | None = None,
     *,
     runtime_max: int | None = None,
+    cwd: str | None = None,
 ) -> Limits:
     """MemoryMax/RuntimeMaxSec for ``argv``, from the ceilings the caller already states.
 
     Callers already bound heavy payloads with ``scripts/run_bounded.py
-    --memory-mb N`` inside the wrapped command (``heavy run -- .venv/bin/python
+    --memory-mb N`` as the wrapped command (``heavy run -- .venv/bin/python
     scripts/run_bounded.py --memory-mb 6800 ... -- pytest``), and the bash tool
     exports its granted ceiling as ``LOCAL_OPERATOR_RESOLVED_MEMORY_MB``. The
     scope reuses those with run_bounded's own precedence (an explicit flag may
     tighten, never widen or disable, a positive inherited ceiling); only when
-    neither is stated does :data:`DEFAULT_MEMORY_MAX_MB` apply. A runner nested
-    in a shell string (``sh -c '…run_bounded…'``, a driver script) is not
-    parsed: that caller gets the default. The figure found is the BUDGET; the
-    returned ``memory_max_mb`` is :func:`scope_ceiling` of it (headroom, never
-    above half of physical RAM); a deliberately disabled guard stays None.
+    neither is stated does :data:`DEFAULT_MEMORY_MAX_MB` apply. run_bounded
+    counts only where it is the program the scope EXECS (argv[0], or a python
+    interpreter's script argument; :func:`_run_bounded_runner`); a mention
+    anywhere else (``echo run_bounded.py``, ``sh -c '…' run_bounded.py``, a
+    runner nested in a shell string or driver script) is not a guard. The
+    figure found is the BUDGET; the returned ``memory_max_mb`` is
+    :func:`scope_ceiling` of it, with headroom only where run_bounded's guard
+    owns that budget (``memory_source`` ``run_bounded*``) and the budget
+    itself otherwise (``inherited``, ``default``), never above half of
+    physical RAM; an environment that disabled the guard (``…_MB=0``) stays
+    None.
+
+    This is a resource-safety ceiling against ACCIDENTS (a runaway test
+    suite, a mis-sized budget), not a boundary against a process that lifts
+    its own limit: anything running as the same user can rewrite its scope's
+    ``memory.max`` (security review S-6).
 
     RuntimeMaxSec: an explicit caller bound always wins, in either direction.
-    ``runtime_max`` (``heavy run --runtime-max``) first; else a run_bounded
-    ``--timeout`` + ``--grace`` + margin, so the scope never kills a run its
-    own runner would still allow, and a short runner timeout gets a short
-    scope; else :data:`DEFAULT_RUNTIME_MAX_S`.
+    ``runtime_max`` (``heavy run --runtime-max``) first; else the executed
+    run_bounded's ``--timeout`` + ``--grace`` + margin, so the scope never
+    kills a run its own runner would still allow, and a short runner timeout
+    gets a short scope; else :data:`DEFAULT_RUNTIME_MAX_S`.
+
+    ``cwd`` is where the payload starts (heavy run passes none: the payload
+    inherits this process's cwd), used to resolve a relative script path.
     """
-    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+    from local_operator.memory_guard import (
+        BASH_MEMORY_PHYSICAL_CAP_FRACTION_DEFAULT,
+        RESOLVED_MEMORY_MB_ENV,
+    )
 
     environ = os.environ if environ is None else environ
-    runner_args: list[str] | None = None
-    for index, token in enumerate(argv):
-        if os.path.basename(token) == "run_bounded.py":
-            runner_args = list(argv[index + 1 :])
-            break
-    explicit = _nonnegative_int(_option(runner_args, "--memory-mb")) if runner_args else None
+    runner = _run_bounded_runner(argv, environ, os.getcwd() if cwd is None else cwd)
+    explicit = runner.memory_mb if runner is not None else None
     inherited = _nonnegative_int(environ.get(RESOLVED_MEMORY_MB_ENV))
+    # Each branch mirrors scripts/run_bounded.py `_memory_budget` for the
+    # figure its guard will enforce. Headroom (`guarded`) only where that guard
+    # is the program the scope runs AND enforces exactly `budget`; anything
+    # run_bounded refuses (exit 125, nothing runs), disables, or that its
+    # parser reads differently falls through to the plain budget (S-1, S-2).
+    guarded = False
+    budget: int | None
+    limit: int | None = None
     if inherited:
-        if explicit:
-            memory, source = min(explicit, inherited), "run_bounded+inherited"
+        if runner is not None and (explicit is None or 0 < explicit <= inherited):
+            budget, source, guarded = explicit or inherited, "run_bounded+inherited", True
         else:
-            memory, source = inherited, "inherited"
-    elif explicit is not None:
-        memory, source = (explicit or None), "run_bounded"
+            # No runner, or one that refuses to disable/widen the inherited
+            # ceiling: no guard runs, the inherited budget is the limit.
+            budget, source = inherited, "inherited"
+    elif runner is not None and explicit is not None and explicit > 0:
+        budget, source, guarded = explicit, "run_bounded", True
+    elif runner is not None and explicit is None and inherited is None:
+        # run_bounded on its AUTO budget (no flag, no env): its guard computes
+        # memory_guard.compute_budget() from host memory AVAILABLE when it
+        # starts, so the figure is the guard's own and unknown to the scope
+        # (the row says so: budget None, source run_bounded-auto; never
+        # "default 6000"). It never exceeds RAM x the physical-cap fraction
+        # (compute_budget's third bound, floors included), so the scope gives
+        # that bound the shared headroom: never below what the guard enforces.
+        budget, source = None, "run_bounded-auto"
+        total = _host_total_mb()
+        if total:
+            bound = max(1, int(total * BASH_MEMORY_PHYSICAL_CAP_FRACTION_DEFAULT))
+            limit = scope_ceiling(bound, total_mb=total, headroom=True).limit_mb
+        else:
+            # Unmeasurable host: run_bounded's auto budget is "disabled" and it
+            # refuses to run; the default is a harmless backstop.
+            limit = scope_ceiling(DEFAULT_MEMORY_MAX_MB, headroom=False).limit_mb
     elif inherited == 0:
-        memory, source = None, "inherited"
+        # The environment disabled the guard (pre-existing, S-5: deferred).
+        budget, source = None, "inherited"
     else:
-        memory, source = DEFAULT_MEMORY_MAX_MB, "default"
-    if memory is not None:
-        # The stated figure is the run's BUDGET; the scope gets the shared
-        # ceiling rule (headroom, capped at half of RAM). The inner runner's
-        # own sampled guard still reads the budget it was given.
-        memory = scope_ceiling(memory).limit_mb
+        # Nothing stated, or a run_bounded whose guard is off (`--memory-mb 0`
+        # in any spelling argparse accepts) or refused: no guard owns a budget.
+        budget, source = DEFAULT_MEMORY_MAX_MB, "default"
+    if budget is not None:
+        # The stated figure is the run's BUDGET. Headroom over it (the shared
+        # ceiling rule) is right ONLY where a userspace guard owns that budget
+        # and the kernel limit is its backstop for what the sampler cannot see
+        # (page cache, tmpfs/shm). Release owner's ruling (#5026 follow-up):
+        # where nothing owns the budget, the kernel limit IS the budget.
+        # Measured on 0.118.44 before this: a bare `heavy run` with a 300 MiB
+        # env budget let a 420 MiB allocation finish and OOM-killed a 900 MiB
+        # one only at 812 MiB; the 6000 MiB default became 7500 on a 16 GiB
+        # node with no swap, i.e. the caller's number was silently widened.
+        #
+        # Which routes are guarded, and how this function can tell:
+        # * run_bounded as the executed program (`run_bounded*` sources): its
+        #   sampled guard IS the payload heavy run execs inside the scope, so
+        #   it wraps everything the scope contains. Headroom. A token that
+        #   merely names it (#5059 review M1/S-1) is not that program.
+        # * The bash tool's guard: that route never comes through here; the
+        #   bash tool builds its own Limits from the Budget it enforces
+        #   (tools/builtin.py `_plan_bash_scope`, source "bash-budget").
+        #   Headroom there, unchanged.
+        # * LOCAL_OPERATOR_RESOLVED_MEMORY_MB alone ("inherited"): the bash
+        #   guard exports it, but every descendant inherits it, including a
+        #   detached `heavy run` the guard no longer samples, and any agent
+        #   can set it. It says how much, never who enforces it, so it must
+        #   not grant MORE than itself. No headroom. A heavy run the bash
+        #   guard does still wrap gets the stricter limit: the safe direction.
+        # * Nothing stated ("default"): no guard at all. No headroom.
+        limit = scope_ceiling(budget, headroom=guarded).limit_mb
     runtime = DEFAULT_RUNTIME_MAX_S
-    timeout = _nonnegative_float(_option(runner_args, "--timeout")) if runner_args else None
+    timeout = _nonnegative_float(_text(runner.timeout)) if runner is not None else None
     if runtime_max is not None:
         # Re-checked for a programmatic caller; the CLI already refused it (2).
         runtime = parse_runtime_max(str(runtime_max))
-    elif timeout:
-        grace = _nonnegative_float(_option(runner_args or [], "--grace"))
+    elif timeout and runner is not None:
+        grace = _nonnegative_float(_text(runner.grace))
         grace = RUN_BOUNDED_DEFAULT_GRACE_S if grace is None else grace
         runtime = int(timeout + grace + RUN_BOUNDED_MARGIN_S + 0.999)
-    return Limits(memory_max_mb=memory, runtime_max_s=runtime, memory_source=source)
+    return Limits(
+        memory_max_mb=limit,
+        runtime_max_s=runtime,
+        memory_source=source,
+        memory_budget_mb=budget,
+    )
+
+
+def _text(value: float | None) -> str | None:
+    return None if value is None else str(value)
 
 
 # -- probe ----------------------------------------------------------------------
@@ -1683,6 +1891,7 @@ def run(
     found = scope_probe if scope_probe is not None else probe()
     base: dict[str, Any] = {
         "memory_max_mb": limits.memory_max_mb,
+        "memory_budget_mb": limits.memory_budget_mb,
         "memory_source": limits.memory_source,
     }
     if received:

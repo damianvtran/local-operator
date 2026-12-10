@@ -1865,6 +1865,7 @@ def bounded_command(
     timeout: int,
     memory_mb: int | None = None,
     heavy: Sequence[str] = (),
+    restore: Sequence[str] = (),
 ) -> list[str]:
     """Wrap in run_bounded.py so a hung run is group-reaped (command-status:
     we need pytest's status, and cleanup-required refuses on Darwin).
@@ -1872,7 +1873,10 @@ def bounded_command(
     leaves run_bounded on its inherited budget. `heavy` (a HeavyPlan's
     prefix) goes OUTSIDE run_bounded: the slot is held for the whole run, the
     scope contains run_bounded too, and heavy run reads the scope's MemoryMax
-    from the `--memory-mb` it finds after run_bounded.py in this argv."""
+    from the `--memory-mb` after run_bounded.py ONLY when run_bounded is the
+    program it runs (heavy_scope gives a wrapper such as `env` no headroom).
+    So `restore` (`launch_argv`'s `env VAR=value` hop) goes INSIDE, after
+    run_bounded's `--`: it is the payload's environment, not run_bounded's."""
     wrapper = str(Path(__file__).resolve().parent / "run_bounded.py")
     budget = [] if memory_mb is None else ["--memory-mb", str(memory_mb)]
     return [
@@ -1884,6 +1888,7 @@ def bounded_command(
         "--timeout",
         str(timeout),
         "--",
+        *restore,
         *command,
     ]
 
@@ -2027,8 +2032,10 @@ def find_lop(env: Mapping[str, str], root: Path) -> tuple[str | None, str]:
 #: local_operator, and the code under test would schedule the node after all
 #: (see WHICH `lop`). PYTHONHOME / PYTHONPLATLIBDIR re-point the stdlib,
 #: PYTHONUSERBASE the user site. The payload still gets every one of them:
-#: `launch_argv` hands them back through `env VAR=value` after heavy run's
-#: `--`, where heavy_scope never looks (it only reads run_bounded's argv).
+#: `launch_argv` hands them back through `env VAR=value` after run_bounded's
+#: `--`, so run_bounded stays the program heavy run's scope runs (and keeps
+#: its headroom). run_bounded needs none of them: it puts its own checkout
+#: first on sys.path and is otherwise stdlib-only.
 LOP_SCRUBBED_ENV = ("PYTHONPATH", "PYTHONHOME", "PYTHONPLATLIBDIR", "PYTHONUSERBASE")
 
 #: The product's notification kill switch (`local_operator.tui.notify.ENV_DISABLE`
@@ -2055,19 +2062,34 @@ def lop_env(env: Mapping[str, str]) -> dict[str, str]:
     return built
 
 
-def launch_argv(plan: HeavyPlan, env: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
-    """(the prefix before run_bounded, the Popen env) for one launch.
+class Launch(NamedTuple):
+    """One launch's pieces: `bounded_command(..., heavy=prefix, restore=restore)`
+    run with `env`."""
 
-    Unwrapped: no prefix, `env` as is. Wrapped: `lop` gets `lop_env(env)`,
-    and the payload gets the scrubbed variables back by `env VAR=value`, so
+    #: Before run_bounded: heavy run's argv (empty when not wrapped).
+    prefix: list[str]
+    #: After run_bounded's `--`, before the payload: `env VAR=value` handing
+    #: the payload what `lop` must not inherit (empty when nothing to restore).
+    restore: list[str]
+    #: The Popen environment.
+    env: dict[str, str]
+
+
+def launch_argv(plan: HeavyPlan, env: Mapping[str, str]) -> Launch:
+    """The prefix, the payload's restore hop and the Popen env for one launch.
+
+    Unwrapped: no prefix, nothing to restore, `env` as is. Wrapped: `lop`
+    gets `lop_env(env)`, and the payload gets the scrubbed variables back by
+    `env VAR=value` after run_bounded's `--` (never before run_bounded: the
+    scope would then run `env`, a wrapper heavy_scope gives no headroom), so
     pytest still imports the plugin and the checkout it tests. Computed per
     launch, from the final env (record_env prepends the plugin dir).
     """
     if not plan.wrapped:
-        return [], dict(env)
+        return Launch([], [], dict(env))
     restored = [f"{name}={env[name]}" for name in LOP_SCRUBBED_ENV if name in env]
     via_env = [shutil.which("env", path=env.get("PATH")) or "/usr/bin/env", *restored]
-    return [*plan.prefix, *(via_env if restored else [])], lop_env(env)
+    return Launch(list(plan.prefix), via_env if restored else [], lop_env(env))
 
 
 def heavy_cli_works(lop: str, env: Mapping[str, str]) -> str:
@@ -3496,7 +3518,7 @@ def _main(argv: Sequence[str] | None, held: contextlib.ExitStack) -> int:
             shown_python,
             args.timeout,
             guard_flag,
-            launch_argv(heavy, env)[0],
+            *launch_argv(heavy, env)[:2],
         )
         shown = [_tilde(token) for token in planned]
         print("dry run, not launched: " + " ".join(_display(shown)), file=stream)
@@ -3509,7 +3531,7 @@ def _main(argv: Sequence[str] | None, held: contextlib.ExitStack) -> int:
     launches: list[tuple[int, float, int]] = []
 
     def run(targets: Sequence[str]) -> tuple[int, str]:
-        prefix, launch_env = launch_argv(heavy, env)
+        prefix, restore, launch_env = launch_argv(heavy, env)
         # Whole seconds down: the audit row's ts is rounded to milliseconds.
         launched_at = float(int(time.time()))
         proc = subprocess.Popen(
@@ -3519,6 +3541,7 @@ def _main(argv: Sequence[str] | None, held: contextlib.ExitStack) -> int:
                 args.timeout,
                 guard_flag,
                 prefix,
+                restore,
             ),
             cwd=root,
             env=launch_env,
