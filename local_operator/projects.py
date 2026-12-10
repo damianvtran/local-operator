@@ -1237,11 +1237,12 @@ def progress_is_stale(
 ) -> bool:
     """Whether the project's recorded progress needs refreshing.
 
-    THE single staleness rule: no report yet is stale by construction (the
-    first honest line is still owed), and a report older than the CONFIGURED
-    window (:func:`stale_after_s`, default :data:`PROJECT_PROGRESS_STALE_S`)
-    is stale. Computed here so the tool, the routes and the completion check
-    cannot disagree about one record. ``window`` is seconds — the default
+    A report's content timestamp sets the clock. Without a report, the same
+    CONFIGURED window (:func:`stale_after_s`, default
+    :data:`PROJECT_PROGRESS_STALE_S`) runs from the original creation time.
+    This gives a new project time to report without inventing a report or
+    granting a new window on an edit or clear. Legacy rows without a known
+    creation time have no grace. ``window`` is seconds — the default
     resolves through :func:`stale_after_s`; a caller holding a config dir
     resolves it once per payload and passes it down, so every row of one
     payload is measured against the same boundary.
@@ -1256,13 +1257,15 @@ def progress_is_stale(
     """
     if project.status not in PROJECT_LIVE_STATUSES:
         return False
-    if not project.progress:
-        return True
-    if project.progress_updated_at is None:
-        return True
+    stamp = project.progress_updated_at if project.progress else None
+    if stamp is None:
+        # Zero is the persisted default for legacy rows with no creation time.
+        if not project.created_at > 0:
+            return True
+        stamp = project.created_at
     moment = time.time() if now is None else now
     window_s = stale_after_s() if window is None else window
-    return (moment - project.progress_updated_at) > window_s
+    return (moment - stamp) > window_s
 
 
 def progress_asserted_within(
@@ -1736,9 +1739,9 @@ def stale_projects_for_session(
     projects are stale. Only the LIVE statuses (``planning``/``active``/
     ``qa``/``validation`` — :data:`PROJECT_LIVE_STATUSES`) can be named —
     paused, done and archived are deliberate statements that the record is
-    settled, and a reminder about one would nag the session to revive it — and
-    a project with no progress yet is stale by construction, because the first
-    honest line is still owed.
+    settled, and a reminder about one would nag the session to revive it.
+    A project with no report gets the same window from its creation time;
+    after it expires, the reminder can ask for the first honest line.
 
     WORK LINKS ONLY: a coordination link ("filed by" — the chief of staff's
     create-time auto-link) is provenance, not participation, so it can never
