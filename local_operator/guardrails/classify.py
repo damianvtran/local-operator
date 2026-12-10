@@ -4740,15 +4740,19 @@ def classify_bash(
     # Final, separate pass (stopgap ahead of the general expansion-body walk,
     # docs/design/guard-expansion-walk.md): it only ever RAISES a tier, so it
     # cannot weaken anything the resolver above already ranked.
-    if verdict.risk is Risk.LOW and expansion_tripwire.scan(command).fires:
-        # No path to name: the delete sits in text the walker never examined,
-        # so a judge reviews the whole command (as for an opaque reason).
-        verdict = dataclasses.replace(
-            verdict,
-            risk=Risk.HIGH,
-            reasons=[*verdict.reasons, expansion_tripwire.REASON],
-            warnings=[],
-        )
+    if verdict.risk is Risk.LOW:
+        scan = expansion_tripwire.scan(command)
+        if scan.fires:
+            # No path to name: the delete sits in text the walker never
+            # examined, so a judge reviews the whole command (as for an opaque
+            # reason). ``check.build_delete_case`` carries this reason into the
+            # judge's facts and the preview (review R1-m2).
+            verdict = dataclasses.replace(
+                verdict,
+                risk=Risk.HIGH,
+                reasons=[*verdict.reasons, scan.reason],
+                warnings=[],
+            )
     return verdict
 
 

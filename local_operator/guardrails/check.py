@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from local_operator.guardrails import expansion_tripwire
 from local_operator.guardrails.classify import (
     HOLD_CHANGES,
     HOLD_IGNORED_UNREADABLE,
@@ -2436,6 +2437,13 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
         f"{r.target.pattern}: ranked because: {r.reason}"
         for r in verdict.flagged_targets
         if r.target.pattern is not None and r.target.path is not None
+    )
+    # The expansion tripwire raises a call with no target to name, so without
+    # this line the judge saw only LOW-ranked targets (or "an unresolvable
+    # target") and never learned which part the guard could not examine
+    # (review R1-m2). The reason is generic: construct kinds, no command text.
+    facts.extend(
+        f"whole command: {r}" for r in verdict.reasons if r.startswith(expansion_tripwire.REASON)
     )
     excluded = ", ".join(f"{n} {kind}" for kind, n in sorted(operator.excluded.items()))
     return DeleteCase(

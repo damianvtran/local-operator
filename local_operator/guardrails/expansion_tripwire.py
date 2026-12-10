@@ -16,11 +16,13 @@ ever raises LOW; it never lowers a tier.
 Data refinements (measured against benign twins, the committed corpus and a
 day of real calls; see the PR that added this file):
 
-* Bodies of QUOTED heredocs (``<<'EOF'``/``<<"EOF"``) are data bash never
-  expands, so they are removed before either question is asked. Their
-  boundaries come from :func:`~local_operator.tools.search_guard.lex` — the
-  one structural scanner every bash guard shares — not from a regex: a regex
-  boundary missed bodies whose quotes nest inside a substitution.
+* Bodies of QUOTED heredocs (``<<'EOF'``/``<<"EOF"``) that no shell reads
+  are data, so they are removed before either question is asked; a body a
+  shell consumes is code and stays (:func:`without_quoted_heredoc_data`).
+  Their boundaries and owners come from
+  :func:`~local_operator.tools.search_guard.lex` — the one structural
+  scanner every bash guard shares — not from a regex: a regex boundary
+  missed bodies whose quotes nest inside a substitution.
 * An array subscript counts only when it HOLDS a substitution
   (``a[$(…)]``), not whenever a substitution sits near ``[[``/``test``.
 * ``case`` counts only when a delete-capable word sits INSIDE a
@@ -28,15 +30,37 @@ day of real calls; see the PR that added this file):
   ``$(case a in a) echo;; esac)`` beside an ordinary ``rm -f x`` leaves
   the delete where the walker already ranks it, so it stays LOW.
 
-NOT covered: trap action strings. ``trap`` is deliberately no trigger here
-(literal or built at run time): the ordinary ``X=$(mktemp -d TEMPLATE); trap
-'rm -rf -- "$X"' EXIT`` cleanup would rank HIGH, because a templated mktemp
-path has no freshness proof even inline. Covering traps needs that proof
-carried into a trap walk, which belongs to the general expansion-body walk.
+NOT covered (declared open; they belong to the general expansion-body walk),
+because a raw-text stopgap guards against accidents, not adversaries:
+
+* Trap action strings, for every trap condition (``EXIT``, ``ERR``,
+  ``DEBUG``, ``RETURN`` and signals). ``trap`` is deliberately no trigger
+  here (literal or built at run time): the ordinary ``X=$(mktemp -d
+  TEMPLATE); trap 'rm -rf -- "$X"' EXIT`` cleanup would rank HIGH, because a
+  templated mktemp path has no freshness proof even inline. Covering traps
+  needs that proof carried into a trap walk.
+* Deliberately disguised command names (quote-split, escaped, brace-built or
+  variable-built spellings of a delete command): the delete-word test reads
+  the literal text.
+* Generated or encoded text with no literal delete word, and subscripts
+  built at run time (concatenated, ``printf -v``, ANSI-C brackets).
+* A quoted heredoc's body written to a file (or stored in a variable) and
+  run by a shell later, in this call or another: its own reader is not a
+  shell (the resolver's write-then-run gap, review P2).
 
 The construct patterns deliberately over-approximate (they also match inside
 quotes): a false match costs a judge call only when a delete-capable word is
 present as well, and the measured rate of that on real calls is well under 1%.
+
+LINEAR TIME (review S5): the pass runs on every LOW verdict, synchronously on
+the event loop, so no pattern here may backtrack across the text. There are
+no repeat that can backtrack (alternatives start with different characters,
+nested repeats are possessive), no lookahead that scans to the end of the
+text (``a construct with a substitution LATER`` compares a first offset with
+a last offset, each found in one pass), every per-match scan ends at a
+delimiter the next match starts after, and the heredoc consumer check reads
+each segment once. ``test_expansion_tripwire`` pins a
+100 KB adversarial input and a 100 KB base64 echo under 2x the base pass.
 """
 
 from __future__ import annotations
@@ -44,45 +68,119 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from local_operator.guardrails.resolve import _DELETE_WORD_RE
+from local_operator.guardrails.resolve import (
+    _DELETE_WORD_RE,
+    _NON_SHELL_CONSUMERS,
+    _stage_program,
+)
 from local_operator.tools.search_guard import lex
 
-#: The judge-facing reason. Generic on purpose: it names the shape, never a
-#: spelling, and reads the same whichever construct matched.
-REASON = "contains a shell expansion the guard cannot examine and a delete-capable command"
+#: The judge-facing reason's fixed part. Generic on purpose: it names the
+#: construct KINDS (:data:`KINDS`), never a spelling from the command.
+REASON = "contains a shell expansion the guard cannot examine"
 
-#: ``git … clean`` (``git -C x clean -fdx``) is delete-capable too; the
-#: resolver's delete-word set has no git subcommands.
-_GIT_CLEAN_RE = re.compile(r"\bgit\b[^;|&\n]*\bclean\b")
+#: Generic description of each construct kind, for the judge prompt and the
+#: preview. No command text is ever echoed.
+KINDS: dict[str, str] = {
+    "backtick": "a backtick command substitution",
+    "arithmetic": "a command substitution inside arithmetic",
+    "redirect_word": "a substitution in a redirect target word",
+    "exec_redirect": "exec re-pointing a file descriptor",
+    "shell_fed": "a shell, eval, source or . fed generated text",
+    "subscript": "a substitution inside an array subscript",
+    "case_in_substitution": "a case arm inside a substitution",
+}
 
-#: An opening command substitution: ``$(`` that is not ``$((``, or a backtick.
-_SUB = r"(?:\$\((?!\()|`)"
+#: An opening command substitution: ``$(`` that is not ``$((``, or a
+#: backtick; or ``$((…) )``, which bash reads as a SUBSHELL inside a command
+#: substitution because the inner ``)`` is not followed by ``)`` (review S4,
+#: class H). The ``$((`` branch scans only to the inner group's close, so a
+#: run of openers cannot make it backtrack (possessive repeat).
+_SUB = r"(?:\$\((?!\()|`|\$\(\((?:[^()]|\([^()]*\))*+\)(?!\)))"
+_SUB_RE = re.compile(_SUB)
 _HAS_SUB_RE = re.compile(_SUB + r"|<\(|>\(")
 
-#: Constructs whose body the walker may not reach, keyed by a generic name.
-_CONSTRUCTS: dict[str, re.Pattern[str]] = {
-    # Any backtick: a body ending in ``;`` or a newline is not walked.
-    "backtick": re.compile(r"`"),
-    # Arithmetic (``$((``, ``$[``, ``((``, ``let``) with a substitution later on.
-    "arithmetic": re.compile(r"(?:\$\(\(|\$\[|\(\(|\blet\s)(?=[\s\S]*" + _SUB + ")"),
-    # A redirect whose target word holds a substitution or process substitution.
-    "redirect_word": re.compile(
-        r"(?:<<<|<>|<&|>&|>\||&>>?|\d*>>?|\d*<)\s*[\"']?[^\s;|&]*?(?:"
-        + _SUB
-        + r"|<\(|>\(|\$\{[^}]*\$\()"
-    ),
-    # ``exec`` re-pointing a descriptor or stdin that a later command reads.
-    "exec_redirect": re.compile(r"\bexec\s+(?:\d+|\{\w+\})?[<>]"),
-    # A shell or ``eval``/``source`` with generated text somewhere after it.
-    "shell_fed": re.compile(
-        r"\b(?:bash|sh|zsh|dash|ksh|eval|source)\b(?=[\s\S]*(?:<\(|<<<|<&|" + _SUB + "))"
-    ),
-    # An array subscript holding a substitution (``a[$(…)]``).
-    "subscript": re.compile(r"[A-Za-z_]\w*\[[^\]]*" + _SUB),
-}
+#: Arithmetic openers (``$((``, ``$[``, ``((``, ``let``).
+_ARITH_RE = re.compile(r"\$\(\(|\$\[|\(\(|\blet\s")
+#: A redirect operator, then its target WORD (quoted spans included: ``"a b
+#: $(…)"``, ``'a'" b"``, ``a\\ b``, ``$'a b'``) up to the first substitution in
+#: it (review S4, class A). Linear: no word piece holds a substitution opener,
+#: the pieces start with different characters, and the repeat is possessive,
+#: so a start reads its own word once and stops at the next unquoted blank,
+#: operator, ``<`` or ``>``; the whole search runs inside the regex engine.
+#: ``$((`` arithmetic is a piece, not a substitution, as in :data:`_SUB`.
+_DOLLAR = r"\$(?!\()|\$\(\("
+_DQ_PLAIN = r'"(?:[^"\\$`]|\\.|' + _DOLLAR + r')*+"'
+_DQ_SUB = r'"(?:[^"\\$`]|\\.|' + _DOLLAR + r")*+(?:\$\(|`)"
+_WORD_PIECE = r"(?:[^\s;|&<>'\"\\$`]|" + _DOLLAR + r"|\\.|'[^']*+'|" + _DQ_PLAIN + ")"
+_REDIRECT_SUB_RE = re.compile(
+    r"(?:<<<|<>|<&|>&|>\||&>>?|>>?|<)[ \t]*" + _WORD_PIECE + r"*+(?:\$\(|`|[<>]\(|" + _DQ_SUB + ")",
+    re.S,
+)
+#: ``exec`` re-pointing a descriptor or stdin that a later command reads.
+_EXEC_REDIRECT_RE = re.compile(r"\bexec\s+(?:\d+|\{\w+\})?[<>]")
+#: A shell, ``eval``/``source``, or ``.`` in command position ...
+_SHELL_WORD_RE = re.compile(r"\b(?:bash|sh|zsh|dash|ksh|mksh|eval|source)\b")
+_DOT_CMD_RE = re.compile(r"(?m)(?:^|[;&|({!]|\b(?:then|do|else|time)[ \t])[ \t]*\.[ \t]")
+#: ... and generated text it may read (process substitution, here-string,
+#: a descriptor, or a substitution).
+_GENERATED_RE = re.compile(r"<\(|<<<|<&|" + _SUB)
+#: An array name whose subscript HOLDS a substitution (``a[$(…)]``, review
+#: S4 class H: ``$((…) )`` counts, see :data:`_SUB`), read up to the next
+#: bracket or newline. Linear: a start is a word start (look-behind), the
+#: subscript pieces never hold an opener and start with different
+#: characters (a complete ``$(( … ))`` is one piece), and the repeat is
+#: possessive.
+_SUBSCRIPT_SUB_RE = re.compile(
+    r"(?<!\w)[A-Za-z_]\w*+\["
+    r"(?:[^\][\n$`<>]|\$(?!\()|\$\(\((?:[^()]|\([^()]*\))*+\)\)|[<>](?!\())*+"
+    r"(?:" + _SUB + r"|<\(|>\()"
+)
 #: ``case`` / ``esac`` as words; the span between them is the arms' text.
 _CASE_RE = re.compile(r"(?<![\w.-])case(?![\w.-])")
 _ESAC_RE = re.compile(r"(?<![\w.-])esac(?![\w.-])")
+
+#: ``git … clean`` (``git -C x clean -fdx``) is delete-capable too; the
+#: resolver's delete-word set has no git subcommands. Matched per segment.
+_SEGMENT_RE = re.compile(r"[^;|&\n]+")
+_GIT_RE = re.compile(r"\bgit\b")
+_CLEAN_RE = re.compile(r"\bclean\b")
+#: Interpreter file-API deletes (review S2). ``_DELETE_WORD_RE`` refuses a
+#: ``.`` before its words, so module-attribute calls (``os.remove``,
+#: ``shutil.rmtree``, ``Path(…).unlink()``, ``fs.rmSync``) never match it;
+#: inside an unexamined construct they are as delete-capable as ``rm``. The
+#: subprocess spellings (``["rm", …]``, ``os.system("rm …")``) already match
+#: ``_DELETE_WORD_RE`` through the quote before the word. This list is the
+#: tripwire's only; the resolver's word set is unchanged.
+_API_DELETE_RE = re.compile(
+    r"\b(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil\.(?:rmtree|move))\b"
+    r"|\.(?:unlink|rmdir|rm|rmSync|rmdirSync|unlinkSync)[ \t]*\("
+)
+
+#: A program that runs text it reads as SHELL code (review M2/S1): with none
+#: of these named outside the quoted bodies, every body is data; with one, a
+#: body is data only when its owner is a proven non-shell sink.
+_SHELL_CONSUMERS = frozenset(
+    {
+        "bash", "sh", "dash", "zsh", "ksh", "mksh", "ash", "yash", "posh", "rbash",
+        "busybox", "fish", "csh", "tcsh", "eval", "source", "parallel", "su",
+        "SHELL", "BASH",
+    }
+)  # fmt: skip
+#: Owners that can hand a body to a shell without naming one (the resolver's
+#: R6-3 exclusions).
+_NEVER_SINKS = frozenset({".", "exec", "coproc", "command", "builtin", "xargs"})
+#: A stdout redirect and its target, or a quoted span read as one token (so a
+#: ``>`` inside a string is never a redirect). Fd-less, ``1>`` or ``&>``;
+#: ``2>`` moves only stderr, so it is no sink (the resolver's R6-2 rule).
+_STDOUT_TARGET_RE = re.compile(
+    r"'[^']*+'|\"(?:[^\"\\]|\\.)*+\""
+    r"|(?:(?<![\w&<>])1?|&)(?:>>|>\||>)(?!&)[ \t]*"
+    r"('[^']*+'|\"(?:[^\"\\]|\\.)*+\"|[^\s;|&<>'\"]++)"
+)
+#: ``tee`` with a file operand (any word after ``tee`` not starting with ``-``).
+_TEE_FILE_RE = re.compile(r"\btee\b(?:[ \t]++-\S*+)*+[ \t]++[^\s;|&<>-]")
+_TOKEN_SPLIT_RE = re.compile(r"[\s;&|()<>'\"`{}$=,]+")
 
 
 @dataclass
@@ -96,15 +194,32 @@ class Scan:
     def fires(self) -> bool:
         return bool(self.constructs) and self.delete_word
 
+    @property
+    def reason(self) -> str:
+        """The judge-facing reason: the fixed text plus the construct kinds."""
+        kinds = "; ".join(KINDS[c] for c in self.constructs)
+        return f"{REASON} ({kinds}) and a delete-capable command; review the whole command"
 
-def without_quoted_heredoc_data(command: str) -> str:
-    """``command`` with every quoted heredoc body removed (structural, via lex)."""
-    spans = lex(command).quoted_body_spans
-    if not spans:
-        return command
+
+def _shell_consumes(text: str) -> bool:
+    """Does a shell (or ``eval``/``source``/``.``) appear as a word in ``text``?
+
+    Over-approximate on purpose: any word naming a shell counts, whatever its
+    position, so a body piped (``cat <<'E' | bash``), sourced, eval'd from a
+    ``$(cat <<'E' …)``, fed by ``xargs sh -c``, read through a descriptor or
+    written to a file a shell then runs is kept as code.
+    """
+    if _DOT_CMD_RE.search(text):
+        return True
+    return any(
+        tok.rsplit("/", 1)[-1] in _SHELL_CONSUMERS for tok in _TOKEN_SPLIT_RE.split(text) if tok
+    )
+
+
+def _without(command: str, spans: list[tuple[int, int, int]]) -> str:
     parts: list[str] = []
     last = 0
-    for start, end in sorted(spans):
+    for start, end, _owner in sorted(spans):
         if start < last:
             continue  # defensive: spans never overlap
         parts.append(command[last:start])
@@ -113,8 +228,112 @@ def without_quoted_heredoc_data(command: str) -> str:
     return "".join(parts)
 
 
+def without_quoted_heredoc_data(command: str) -> str:
+    """``command`` minus the quoted heredoc bodies no shell reads (review M2/S1).
+
+    A QUOTED heredoc (``<<'EOF'``/``<<"EOF"``) body is expanded by nothing, so
+    when the program reading it is not a shell it is data (a file's content,
+    a PR body, a Python script). When a shell CONSUMES it (``bash <<'E'``,
+    ``source /dev/stdin``, ``. /dev/stdin``, ``eval "$(cat <<'E' …)"``,
+    ``cat <<'E' | bash``, ``xargs sh -c``) every construct inside runs, so it
+    stays. Fail closed in two steps:
+
+    1. No shell word anywhere outside the quoted bodies: nothing in this
+       command can run them as shell code, so every body is data.
+    2. Otherwise a body is data only when its owning segment is PROVABLY a
+       non-shell sink (:func:`_sunk_owners`); an unknown program keeps it.
+
+    A body written to a file is data here even when a later segment runs
+    that file: the heredoc's own reader is not a shell (declared open, as the
+    resolver's write-then-run gap; it belongs to the general walk).
+
+    Boundaries and owners come from the shared structural lexer, not a regex.
+    """
+    lexed = lex(command)
+    spans = lexed.quoted_body_spans
+    if not spans:
+        return command
+    outside = _without(command, spans)
+    if not _shell_consumes(outside):
+        return outside
+    owners = _sunk_owners(lexed.segments, {owner for _s, _e, owner in spans})
+    sunk = [span for span in spans if span[2] in owners]
+    return _without(command, sunk) if sunk else command
+
+
+def _sunk_owners(segments: list[tuple[str, bool, str]], owners: set[int]) -> set[int]:
+    """The ``owners`` whose bodies only non-shell programs read.
+
+    Mirrors the resolver's ``_Produced.provably_sunk`` (R5/R6-3) with the
+    tripwire's wider shell set: the owner's program must be known and not a
+    shell; then the body is data when every later stage of its pipeline is a
+    known non-shell, or when the owner writes its stdout to a file, or when
+    the owner is a program that consumes its input as data (``git commit -F
+    -``, ``gh … --body-file -``, ``python3 -``). Filters that echo their input
+    (``cat``, ``tee``) count only through a file: inside a group whose output
+    is piped on (``{ cat <<'E'; } | bash``) the echoed body is a script.
+
+    One backward pass over the segments (each is read once, however many
+    bodies there are), so the cost stays linear in the command (review S5).
+    """
+    sunk: set[int] = set()
+    #: Every stage piped after the current segment is a known non-shell.
+    clean_after = True
+    for i in range(len(segments) - 1, -1, -1):
+        text = segments[i][0]
+        piped_on = i + 1 < len(segments) and segments[i + 1][1]
+        if i in owners:
+            program = _stage_program(text)
+            if program is None or program in _SHELL_CONSUMERS or program in _NEVER_SINKS:
+                pass
+            elif piped_on:
+                if clean_after:
+                    sunk.add(i)
+            elif _writes_to_file(text, program) or program in _NON_SHELL_CONSUMERS:
+                sunk.add(i)
+        if segments[i][1]:
+            # This stage is fed by the one before it: fold it into the chain.
+            known = not _shell_consumes(text) and _stage_program(text) is not None
+            clean_after = known and (clean_after if piped_on else True)
+        else:
+            clean_after = True
+    return sunk
+
+
+def _writes_to_file(segment: str, program: str) -> bool:
+    """Does ``segment`` send its stdout to a file or ``/dev/null`` (a quoted
+    target too: ``cat > "$f"``), or ``tee`` it into a file?
+
+    Quoted spans are read as whole tokens, so a ``>`` inside a string is
+    never taken for a redirect. ``/dev/stdout``, ``/dev/fd/N`` and other
+    ``/dev/*`` targets hand the body on, so they are no sink.
+    """
+    for m in _STDOUT_TARGET_RE.finditer(segment):
+        target = m.group(1)
+        if target is None:
+            continue  # a quoted span outside any redirect
+        target = target.strip("'\"")
+        if target == "/dev/null" or not target.startswith("/dev/"):
+            return True
+    return program == "tee" and bool(_TEE_FILE_RE.search(segment))
+
+
 def _delete_word(text: str) -> bool:
-    return bool(_DELETE_WORD_RE.search(text) or _GIT_CLEAN_RE.search(text))
+    if _DELETE_WORD_RE.search(text) or _API_DELETE_RE.search(text):
+        return True
+    for seg in _SEGMENT_RE.finditer(text):
+        git = _GIT_RE.search(seg.group())
+        if git and _CLEAN_RE.search(seg.group(), git.end()):
+            return True
+    return False
+
+
+def _last_start(rx: re.Pattern[str], text: str) -> int:
+    """Start offset of ``rx``'s last match in ``text`` (-1: none). One pass."""
+    last = -1
+    for m in rx.finditer(text):
+        last = m.start()
+    return last
 
 
 def _case_arm_delete(text: str) -> bool:
@@ -123,25 +342,66 @@ def _case_arm_delete(text: str) -> bool:
     Bash ends ``$(case x in x) …`` at the arm's ``)`` in the walker's reading,
     so the arms are text it never ranks. Only a delete word INSIDE the span
     is hidden there; one outside is an ordinary command the walker saw. An
-    unterminated span runs to the end of the text (fail closed).
+    unterminated span runs to the end of the text (fail closed). Spans are
+    visited left to right without overlap (a nested ``case`` lies inside the
+    span already read), so the text is read once.
     """
     first_sub = _HAS_SUB_RE.search(text)
     if first_sub is None:
         return False
-    for m in _CASE_RE.finditer(text, first_sub.start()):
+    pos = first_sub.start()
+    while (m := _CASE_RE.search(text, pos)) is not None:
         end = _ESAC_RE.search(text, m.end())
         if _delete_word(text[m.end() : end.start() if end else len(text)]):
             return True
+        if end is None:
+            return False
+        pos = end.end()
     return False
 
 
 def scan(command: str) -> Scan:
-    """Answer the tripwire's questions about ``command``'s raw text."""
-    text = without_quoted_heredoc_data(command)
-    found = [name for name, rx in _CONSTRUCTS.items() if rx.search(text)]
+    """Answer the tripwire's questions about ``command``'s raw text.
+
+    Removing quoted heredoc data only deletes whole lines, so it cannot add a
+    delete word or a construct: no word, subscript or redirect target spans a
+    newline, and order is kept. The one exception is a ``case`` span, which
+    a removed ``esac`` would lengthen. The structural lexer, the costliest
+    step, therefore runs only when a heredoc may exist and the raw text has a
+    delete word plus a construct or a ``case``; that keeps the pass cheap
+    beside the resolver on long inputs (review S5).
+    """
+    raw = _scan_text(command)
+    if (
+        "<<" not in command
+        or not raw.delete_word
+        or not (raw.constructs or _CASE_RE.search(command))
+    ):
+        return raw
+    return _scan_text(without_quoted_heredoc_data(command))
+
+
+def _scan_text(text: str) -> Scan:
+    # A backslash-newline joins lines before bash reads words (review S4,
+    # ``cat <\<newline>$(…)``). Removed only here, AFTER any heredoc spans
+    # were applied, since those are offsets into the original text.
+    text = text.replace("\\\n", "")
+    found: list[str] = []
+    last_sub = _last_start(_SUB_RE, text)
+    if "`" in text:
+        found.append("backtick")
+    arith = _ARITH_RE.search(text)
+    if arith and last_sub >= arith.end():
+        found.append("arithmetic")
+    if _REDIRECT_SUB_RE.search(text):
+        found.append("redirect_word")
+    if _EXEC_REDIRECT_RE.search(text):
+        found.append("exec_redirect")
+    ends = [m.end() for m in (_SHELL_WORD_RE.search(text), _DOT_CMD_RE.search(text)) if m]
+    if ends and _last_start(_GENERATED_RE, text) >= min(ends):
+        found.append("shell_fed")
+    if _SUBSCRIPT_SUB_RE.search(text):
+        found.append("subscript")
     if _case_arm_delete(text):
         found.append("case_in_substitution")
-    return Scan(
-        constructs=found,
-        delete_word=_delete_word(text),
-    )
+    return Scan(constructs=found, delete_word=_delete_word(text))

@@ -342,13 +342,15 @@ class Lexed:
     #: must still prove they recursively walk that substitution before omitting
     #: the duplicate; split/unclosed substitutions deliberately remain False.
     nested_bodies: list[list[bool]] = field(default_factory=list)
-    #: ``(start, end)`` offsets into the command of every body whose opener's
-    #: delimiter was QUOTED (``<<'EOF'``, ``<<"EOF"``, ``<<E'O'F``): bash
-    #: expands nothing in such a body, so it is pure data. Only bodies this
-    #: pass closed are listed (an unterminated one stays text, fail closed).
-    #: Read by the delete guard's expansion tripwire, which must not mistake
-    #: a script written to a file for code this command runs.
-    quoted_body_spans: list[tuple[int, int]] = field(default_factory=list)
+    #: ``(start, end, owner)`` for every body whose opener's delimiter was
+    #: QUOTED (``<<'EOF'``, ``<<"EOF"``, ``<<E'O'F``): offsets into the command,
+    #: and the index in ``segments`` of the segment holding the opener. Bash
+    #: expands nothing in such a body; it is data unless the program reading
+    #: it is a shell, which is why the owner is recorded. Only bodies this pass
+    #: closed are listed (an unterminated one stays text, fail closed). Read by
+    #: the delete guard's expansion tripwire, which must not mistake a script
+    #: written to a file for code this command runs.
+    quoted_body_spans: list[tuple[int, int, int]] = field(default_factory=list)
 
 
 #: Frames of :func:`lex`'s context stack. A QUOTE frame suppresses operators,
@@ -437,7 +439,7 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     pending: list[tuple[str, int, bool, bool, tuple[int, int] | None]] = []
     # Parallel to ``pending``: was the opener's delimiter word quoted?
     pending_quoted: list[bool] = []
-    quoted_spans: list[tuple[int, int]] = []
+    quoted_spans: list[tuple[int, int, int]] = []
     piped = False
     word_start = True
     unterminated_heredoc = False
@@ -586,7 +588,7 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
             resume = i
             captured: list[tuple[str, int, bool, bool, tuple[int, int] | None]] = []
             ok = True
-            spans: list[tuple[int, int]] = []
+            spans: list[tuple[int, int, int]] = []
             for (delim, owner, in_sub, retain_owned, sub_owner), is_quoted in zip(
                 pending, pending_quoted, strict=True
             ):
@@ -598,7 +600,7 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
                     line = command[pos : end if end != -1 else n]
                     if line.strip() == delim:
                         if is_quoted:
-                            spans.append((body_start, pos))
+                            spans.append((body_start, pos, owner))
                         resume = end if end != -1 else n
                         pos = resume + 1
                         found = True
