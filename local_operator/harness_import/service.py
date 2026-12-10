@@ -34,7 +34,10 @@ from local_operator.harness_import import memory as memory_import
 from local_operator.harness_import import store
 from local_operator.harness_import.mapping import MappedSession, build_mapped_session
 from local_operator.harness_import.redact import redact_text
-from local_operator.harness_import.sources.base import SourceAdapter
+from local_operator.harness_import.sources.base import (
+    SnapshotSourceAdapter,
+    SourceAdapter,
+)
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
@@ -112,21 +115,42 @@ class HarnessImportService:
         adapter = self.adapters.get(source)
         if adapter is None:
             raise ValueError(f"unknown import source: {source}")
+        if isinstance(adapter, SnapshotSourceAdapter):
+            scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
+            return scan.sessions
         return await asyncio.to_thread(adapter.list_sessions, include_subagents=include_subagents)
 
     def _select(
-        self, request: ImportRequest, *, warnings: list[ImportWarning]
+        self,
+        request: ImportRequest,
+        *,
+        warnings: list[ImportWarning],
+        discovered: dict[str, SourceInfo] | None = None,
     ) -> list[tuple[SourceAdapter, SourceSession]]:
         selected: list[tuple[SourceAdapter, SourceSession]] = []
         names = request.sources or list(self.adapters if request.all else request.session_ids)
-        for name in names:
+        for name in dict.fromkeys(names):
             wanted = request.session_ids.get(name, [])
             if not request.all and not wanted:
                 continue
             adapter = self.adapters.get(name)
             if adapter is None:
                 continue
-            sessions = adapter.list_sessions(include_subagents=request.include_subagents)
+            if isinstance(adapter, SnapshotSourceAdapter):
+                # Previews retain only metadata. A job captures the approved IDs
+                # once and shares those snapshots across its per-session writes.
+                snapshot_ids = (
+                    set() if discovered is not None else (None if request.all else set(wanted))
+                )
+                scan = adapter.scan(snapshot_ids=snapshot_ids)
+                sessions = scan.sessions
+                warnings.extend(scan.warnings)
+                if discovered is not None:
+                    discovered[name] = scan.info
+            else:
+                sessions = adapter.list_sessions(include_subagents=request.include_subagents)
+                if discovered is not None:
+                    discovered[name] = adapter.detect()
             if not request.all:
                 # An explicit selection may have become stale since preview.
                 # Missing IDs are outcomes to report, never a fallback to all.
@@ -159,7 +183,8 @@ class HarnessImportService:
 
     def _preview_sync(self, request: ImportRequest) -> ImportPreview:
         preview = ImportPreview()
-        selected = self._select(request, warnings=preview.warnings)
+        discovered: dict[str, SourceInfo] = {}
+        selected = self._select(request, warnings=preview.warnings, discovered=discovered)
         preview.warnings.extend(self._option_warnings(request, selected))
         for adapter, session in selected:
             row = session.to_dict()
@@ -237,7 +262,11 @@ class HarnessImportService:
                     preview.instruction_review_paths.append(
                         str(memory_import.instruction_path(self.config, source))
                     )
-        preview.sources = [adapter.detect().to_dict() for adapter in self.adapters.values()]
+        # Discovery outside the preview's scope belongs to the sources endpoint;
+        # reading an unrelated staged archive here would repeat work and cross scope.
+        preview.sources = [
+            discovered[name].to_dict() for name in self.adapters if name in discovered
+        ]
         return preview
 
     # -- import -------------------------------------------------------------
@@ -382,13 +411,22 @@ class HarnessImportService:
         request: ImportRequest,
         result: ImportResult,
     ) -> SessionResult:
-        outcome = SessionResult(source=adapter.source, source_id=session.source_id)
+        outcome = SessionResult(
+            source=adapter.source, source_id=session.source_id, warnings=list(session.warnings)
+        )
         if session.availability != "full":
             outcome.outcome = "metadata_only"
-            outcome.warnings.extend(session.warnings)
             return outcome
         try:
-            fingerprint = store.fingerprint(self._primary_path(session))
+            # A snapshot adapter can fingerprint the selected conversation rather
+            # than its shared container. It owns validation at read time; never
+            # fall back to the container's prefix or append semantics.
+            is_snapshot = isinstance(adapter, SnapshotSourceAdapter)
+            fingerprint = (
+                adapter.snapshot_fingerprint(session)
+                if is_snapshot
+                else store.fingerprint(self._primary_path(session))
+            )
             manifests = self._existing_manifests(session, adapter.source)
             latest = manifests[0] if manifests else None
             if latest is not None:
@@ -401,9 +439,12 @@ class HarnessImportService:
                 if latest.get("status") == "partial":
                     # A crash left the rows we managed to write. Re-enter the
                     # SAME directory when the source is still a superset of
-                    # those rows; a rewritten source needs a fresh copy.
+                    # those rows; a rewritten source needs a fresh copy. A
+                    # changed snapshot is a rewrite even if the IDs stayed the same.
                     mapped = self._map(adapter, session)
-                    if committed - {row.id for row in mapped.rows}:
+                    if (is_snapshot and not same_source) or (
+                        committed - {row.id for row in mapped.rows}
+                    ):
                         return self._create(
                             adapter,
                             session,
@@ -431,7 +472,7 @@ class HarnessImportService:
                     outcome.target_session_id = str(latest.get("target_session_id") or "")
                     self._carry_missing_blob_warning(latest, outcome.warnings)
                     return outcome
-                if prefix_ok and self._source_grew(latest, session):
+                if prefix_ok and not is_snapshot and self._source_grew(latest, session):
                     mapped = self._map(adapter, session)
                     # SOURCE-GENERIC rewrite check: a linear append keeps every
                     # already-committed row id in the new mapping. A Claude

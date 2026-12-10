@@ -19,10 +19,10 @@ from typing import Any, Literal
 from local_operator.i18n.keys import wire_harness_import_detail as _detail_keys
 from local_operator.i18n.messages import render_resolved
 
-SourceKind = Literal["claude", "codex", "omp", "pi"]
+SourceKind = Literal["claude", "codex", "omp", "pi", "chatgpt"]
 
 #: Stable order used by listings, previews and result summaries.
-SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp", "pi")
+SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp", "pi", "chatgpt")
 
 #: An omitted attachment may still be missing from an already committed row.
 IMAGE_BLOB_MISSING = "image_blob_missing"

@@ -469,6 +469,60 @@ async def test_agent_import_follows_token_from_openai_responses_wire(import_home
 
 
 @pytest.mark.asyncio
+async def test_agent_loop_one_chatgpt_approval_imports_only_previewed_ids(import_home):
+    home, config = import_home
+    inbox = config / "imports" / "inbox" / "chatgpt"
+    inbox.mkdir(parents=True)
+    fixture = FIXTURES / "chatgpt" / "conversations-000.json"
+    shard = inbox / fixture.name
+    shutil.copyfile(fixture, shard)
+    selector = {"source": "chatgpt", "all": True, "include_memory": False}
+    approvals: list[str] = []
+    late_shard = inbox / "conversations-001.json"
+
+    async def approve(name: str, summary: str) -> bool:
+        assert name == "harness_import"
+        approvals.append(summary)
+        assert not JOBS.jobs and not (config / "sessions").exists()
+        # An arrival after preview must not expand a source-scoped approval.
+        late = json.loads(shard.read_bytes())[1]
+        late["conversation_id"] = "late-paper"
+        late_shard.write_text(json.dumps([late]), encoding="utf-8")
+        return True
+
+    def follow(preview: str) -> dict[str, Any]:
+        assert not approvals and not JOBS.jobs
+        token = _WIRE_HANDLE.search(preview)
+        assert token and "2 matched session(s)" in preview
+        assert "Alternate branches omitted" in preview and "SUMMARY MARKER" not in preview
+        return dict(op="import", confirm=True, preview_token=token[1], **selector)
+
+    owner = ToolContext(cwd=str(home), session_id="chatgpt-wire-test", request_approval=approve)
+    results, wire = await _agent_wire(owner, {"op": "preview", **selector}, follow=follow)
+    assert len(approvals) == 1 and "2 selected: ChatGPT" in approvals[0]
+    assert "omp" not in approvals[0] and "Paper shapes" not in approvals[0]
+    assert len(results) == 2 and not results[1].is_error, wire
+    job_id = await _wait_for_job(results[1])
+    status = await _agent_call(owner, {"op": "status", "job_id": job_id})
+    assert len(JOBS.jobs) == 1 and "imported: 2" in status.text
+    rows = _details(status)["result"]["sessions"]
+    assert {(row["source"], row["source_id"]) for row in rows} == {
+        ("chatgpt", "paper-fold"),
+        ("chatgpt", "paper-cut"),
+    }
+    assert {path.name for path in (config / "sessions").iterdir()} == {
+        target_session_id("chatgpt", "paper-fold"),
+        target_session_id("chatgpt", "paper-cut"),
+    }
+    fold = Transcript(config / "sessions" / target_session_id("chatgpt", "paper-fold"))
+    assert [msg.text for msg in fold.build_llm_history() if isinstance(msg, Message)] == [
+        "How do I fold this?",
+        "Fold **once** (`a < b`).",
+    ]
+    assert shard.read_bytes() == fixture.read_bytes()
+
+
+@pytest.mark.asyncio
 async def test_agent_loop_one_approval_binds_two_source_batch(import_home):
     home, config = import_home
     claude, omp = _two_sources(home)

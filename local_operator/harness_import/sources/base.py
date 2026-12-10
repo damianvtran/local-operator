@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from collections.abc import Iterator, Sequence
-from typing import Any, Protocol
+from collections.abc import Iterator, Sequence, Set
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
 
 from local_operator.harness_import.types import (
+    ImportWarning,
     MemoryRecord,
     SourceEvent,
     SourceInfo,
@@ -75,6 +77,26 @@ class SourceAdapter(Protocol):
     def read_session(self, session: SourceSession) -> Iterator[SourceEvent]: ...
 
     def read_memory(self, sessions: Sequence[SourceSession] = ()) -> list[MemoryRecord]: ...
+
+
+@dataclass(slots=True)
+class ArchiveScan:
+    info: SourceInfo
+    sessions: list[SourceSession]
+    warnings: list[ImportWarning]
+
+
+@runtime_checkable
+class SnapshotSourceAdapter(SourceAdapter, Protocol):
+    """A shared archive is a set of conversation snapshots, not appendable logs."""
+
+    def scan(self, *, snapshot_ids: Set[str] | None) -> ArchiveScan:
+        """Read archives once; retain bodies for those IDs only (None means all)."""
+        ...
+
+    def snapshot_fingerprint(self, session: SourceSession) -> dict[str, Any]:
+        """Validate the selected snapshot and hash the conversation, not its container."""
+        ...
 
 
 class UnsupportedBody(RuntimeError):
