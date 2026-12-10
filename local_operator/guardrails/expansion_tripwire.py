@@ -109,12 +109,39 @@ _ARITH_RE = re.compile(r"\$\(\(|\$\[|\(\(|\blet\s")
 #: so a start reads its own word once and stops at the next unquoted blank,
 #: operator, ``<`` or ``>``; the whole search runs inside the regex engine.
 #: ``$((`` arithmetic is a piece, not a substitution, as in :data:`_SUB`.
+#:
+#: An escaped character outside double quotes never swallows ``<`` or ``>``
+#: (review R2-6): every ``<``/``>`` is a match start, so a word reading
+#: across ``\<`` made a run of escaped operators quadratic. Stopping there
+#: loses nothing: the start at that ``<``/``>`` reads the rest of the word.
+#:
+#: A ``${…}`` word piece reads to its closing ``}``, blanks included, and
+#: one holding a substitution ends the word as a hit (review R2-1; the
+#: first head's ``${…$(`` alternative). Its body stops at ``<``/``>`` too, so
+#: an unclosed ``${`` is read at most to the next match start (linear); an
+#: operator inside ``${…}`` starts its own match over the rest of the word.
 _DOLLAR = r"\$(?!\()|\$\(\("
+_ESC = r"\\[^<>]"
 _DQ_PLAIN = r'"(?:[^"\\$`]|\\.|' + _DOLLAR + r')*+"'
 _DQ_SUB = r'"(?:[^"\\$`]|\\.|' + _DOLLAR + r")*+(?:\$\(|`)"
-_WORD_PIECE = r"(?:[^\s;|&<>'\"\\$`]|" + _DOLLAR + r"|\\.|'[^']*+'|" + _DQ_PLAIN + ")"
+_BRACE_BODY = r"\$\{(?:[^}$`\\<>]|" + _ESC + "|" + _DOLLAR + r")*+"
+_WORD_PIECE = (
+    r"(?:[^\s;|&<>'\"\\$`]|\$(?![({])|\$\(\(|"
+    + _BRACE_BODY
+    + r"\}|"
+    + _ESC
+    + r"|'[^']*+'|"
+    + _DQ_PLAIN
+    + ")"
+)
 _REDIRECT_SUB_RE = re.compile(
-    r"(?:<<<|<>|<&|>&|>\||&>>?|>>?|<)[ \t]*" + _WORD_PIECE + r"*+(?:\$\(|`|[<>]\(|" + _DQ_SUB + ")",
+    r"(?:<<<|<>|<&|>&|>\||&>>?|>>?|<)[ \t]*"
+    + _WORD_PIECE
+    + r"*+(?:\$\(|`|[<>]\(|"
+    + _DQ_SUB
+    + "|"
+    + _BRACE_BODY
+    + r"(?:\$\(|`))",
     re.S,
 )
 #: ``exec`` re-pointing a descriptor or stdin that a later command reads.

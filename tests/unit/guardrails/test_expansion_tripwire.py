@@ -307,6 +307,14 @@ S4_ROWS = {
     "A_line_continuation_here_string": 'cat <<<\\\n"$(touch marker; echo rm)"',
     "E_dot_builtin_process_substitution": ". <(echo touch marker) # rm",
     "H_subshell_substitution_in_subscript": "a=(1); [[ -v 'a[$((touch marker) )]' ]] # rm",
+    # Review R2-1: a ``${…}`` target word with a blank or tab before the
+    # substitution (the first head's ``${`` alternative, lost in round 1).
+    "A_brace_default_blank": "cat < ${x:-a b $(touch marker; echo rm)}",
+    "A_brace_default_tab": "cat < ${x:-a\tb $(touch marker; echo rm)}",
+    "A_brace_alternate_here_string": "cat <<< ${x:+ $(touch marker; echo rm)}",
+    "A_brace_pattern_substitution": "cat < ${x/ /$(touch marker; echo rm)}",
+    "A_brace_exec_fd": "exec 3< ${x:-a b $(touch marker; echo rm)}",
+    "A_brace_backtick": "cat < ${x:-a b `touch marker; echo rm`}",
 }
 
 
@@ -324,6 +332,9 @@ def test_s4_spellings_inside_claimed_classes(tw_home: Path, command: str) -> Non
         "echo hi > $((n+1)).log; rm -f x",
         # A here-string with no substitution in its word.
         'cat <<< "a b c"; rm -f x',
+        # A ``${…}`` target word with blanks and no substitution in it.
+        "cat < ${x:-a b}; rm -f x",
+        "cat < ${x:-a b}.log $(date); rm -f x",
     ],
 )
 def test_arithmetic_and_plain_words_are_no_substitution(tw_home: Path, command: str) -> None:
@@ -466,6 +477,11 @@ LONG_INPUTS = {
     "quoted_redirect_ops": "echo '" + "<" * _SIZE + "' rm",
     "quoted_shell_words": "echo '" + "sh " * (_SIZE // 3) + "' rm",
     "quoted_construct_openers": "echo '" + "<a $(x) a[ `" * (_SIZE // 12) + "' rm",
+    # Review R2-6: a quoted run of backslash-escaped operators. (A run of
+    # unclosed ``${`` words is left out like ``((``: the resolver alone takes
+    # about a minute on it at base; ``test_scan_grows_linearly`` covers it.)
+    "quoted_escaped_operators": "printf '%s' '" + "<\\" * (_SIZE // 2) + "' rm",
+    "quoted_escaped_gt_operators": "printf '%s' '" + ">\\" * (_SIZE // 2) + "' rm",
     "base64_echo": "echo '" + "QUJD" * (_SIZE // 4) + "' | base64 -d > out.bin",
 }
 
@@ -498,6 +514,13 @@ def test_long_input_classifies_in_under_twice_the_base(tw_home: Path, command: s
         "case ",
         "$(x) ",
         '<"',
+        # Review R2-6 and R2-1's ``${…}`` piece.
+        "<\\",
+        ">\\",
+        '"<\\',
+        "\\\\<",
+        "<${a ",
+        "<${a\\",
         # Many quoted heredocs beside a shell word: the consumer check.
         "cat > f <<'E'\n`x` rm\nE\nbash g\n",
         "gh c --body \"$(cat <<'E'\n`x` rm\nE\n)\"; bash g\n",
