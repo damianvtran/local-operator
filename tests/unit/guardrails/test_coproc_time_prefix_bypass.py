@@ -91,6 +91,34 @@ DANGEROUS = [
     ("subscript-ampersand", "a[1&2]=3 {D}"),
     ("subscript-pipe", "a[1|2]=3 {D}"),
     ("subscript-redirect", "a[1>2]=3 {D}"),
+    # Round 1 MAJOR-1: bash balances nested brackets in a subscript and skips
+    # a quoted, escaped or expanded ``]``; the first ``]`` does not close it.
+    ("subscript-nested", "a[b[1]]=3 {D}"),
+    ("subscript-sq-bracket", "a[']']=3 {D}"),
+    ("subscript-escaped-bracket", "a[\\]]=3 {D}"),
+    ("subscript-dq-bracket", 'a["]"]=3 {D}'),
+    ("subscript-param-bracket", "a[${x:-]}]=3 {D}"),
+    ("subscript-nested-blank", "a[b[1 + 1]]=3 {D}"),
+    ("subscript-quoted-bracket-blank", "a[' ]' + 1]=3 {D}"),
+    ("subscript-nested-semicolon", "a[b[1;2]]=3 {D}"),
+    ("subscript-nested-in-comsub", "echo $(a[b[1]]=3 {D})"),
+    ("subscript-quoted-in-function", "f(){ a[']']=3 {D}; }; f"),
+    # Round 1 MAJOR-2: no window on how far the closing word may be.
+    ("subscript-long", "a[" + " + ".join(["1"] * 41) + "]=3 {D}"),
+    # No closing word in the segment: a redirect took it, or the segment
+    # splitter cut the subscript before a blank. Fails closed.
+    ("subscript-redirect-blank", "a[1 + 1>2]=3 {D}"),
+    ("subscript-semicolon-blank", "a[1;2 + 3]=3 {D}"),
+    # Round 1 MAJOR-3: bash removes a backslash-newline before tokenising.
+    ("coproc-continued-name", "coproc \\\nX { {D}; }"),
+    ("coproc-continued-group", "coproc X \\\n{ {D}; }"),
+    ("coproc-continued-subshell", "coproc X \\\n( {D} )"),
+    ("coproc-continued-case", "coproc X \\\ncase x in x) {D};; esac"),
+    ("coproc-continued-keyword", "cop\\\nroc X { {D}; }"),
+    # Round 1 MINOR-2 controls: a cd inside a compound coproc body still
+    # reaches the rest of that body, and a cd after it still counts.
+    ("coproc-group-cd", "coproc X { cd ~; {R}; }"),
+    ("coproc-then-cd", "coproc X { true; }; cd ~; {R}"),
 ]
 
 #: Twins that must stay LOW: the same constructs around harmless commands.
@@ -111,6 +139,27 @@ BENIGN = [
     "a[1;2]=3 true",
     "coproc cd ~; ls",
     "time coproc cat",
+    # Round 1 MINOR-1: only element 0 is ``$d``; another element leaves it.
+    'd=build; d[1]=x; rm -rf "$d"',
+    'd=build; d[07]=x; rm -rf "$d"',
+    # Round 1 MINOR-2: a compound coprocess runs in a child shell, so its cd
+    # does not move the commands after it.
+    "coproc X { cd ~; }; rm -rf build",
+    # (``coproc X for …; do cd …; done; …`` and the ``if`` form already rank
+    # HIGH before this change, which reads the loop's cd as a maybe; the
+    # base-model union keeps that.)
+    "coproc X ( cd ~ ); rm -rf build",
+    "coproc X { { cd ~; }; }; rm -rf build",
+    "coproc X { cd ~; } 2>/dev/null; rm -rf build",
+    "true && coproc X { cd ~; }; rm -rf build",
+    "coproc X \\\n{ cd ~; }; rm -rf build",
+]
+
+#: Element 0, or one bash may evaluate to 0, IS ``$d``: its old value is gone.
+SCALAR_UNKNOWN = [
+    'd=build; d[0]=~; rm -rf "$d"',
+    'd=build; d[i]=~; rm -rf "$d"',
+    'd=build; d[1-1]=~; rm -rf "$d"',
 ]
 
 
@@ -160,8 +209,22 @@ def test_benign_twin_stays_low(ctx: CallContext, command: str) -> None:
     assert _rank(ctx, command) == Risk.LOW
 
 
+@pytest.mark.parametrize("command", SCALAR_UNKNOWN)
+def test_element_zero_makes_scalar_unknown(ctx: CallContext, command: str) -> None:
+    assert _rank(ctx, command) >= Risk.HIGH
+
+
 @pytest.mark.parametrize(
-    "template", ["coproc {D}", "time cd ~; {R}", "a[1]=3 {D}"], ids=["J", "I", "K"]
+    "template",
+    [
+        "coproc {D}",
+        "time cd ~; {R}",
+        "a[1]=3 {D}",
+        "a[b[1]]=3 {D}",
+        "a[" + " + ".join(["1"] * 41) + "]=3 {D}",
+        "coproc X \\\n{ {D}; }",
+    ],
+    ids=["J", "I", "K", "K-nested", "K-long", "J-continued"],
 )
 def test_preview_no_longer_allows(ctx: CallContext, template: str) -> None:
     report = preview_tool_call(
