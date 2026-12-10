@@ -635,6 +635,37 @@ async def test_agent_antigravity_mixed_batch_has_one_approval_and_auditable_outc
     assert rows[("antigravity", f"cli:{conversation}")]["outcome"] == "metadata_only"
     assert rows[("antigravity", f"ide:{missing}")]["warnings"] == ["antigravity_transcript_missing"]
     assert str(gemini) not in json.dumps(result) and "file:///" not in status.text
+
+    # Resume the persisted target in the real loop. The stream only renders
+    # the provider wire locally; historical tool calls must not execute.
+    directory = config / "sessions" / imported["target_session_id"]
+    transcript = Transcript(directory)
+    history = transcript.build_llm_history()
+    assert len(history) == 8
+    resumed_requests: list[list[dict[str, Any]]] = []
+
+    async def resume_stream(request: ChatRequest, _signal):
+        resumed_requests.append(
+            _messages_to_openai_responses(request.messages, request.model, request=request)
+        )
+        yield StreamEndEvent(stop_reason="stop")
+
+    async for event in AgentLoop().run(
+        [Message.user("Continue from the imported sample")],
+        LoopContext(messages=history),
+        make_config(resume_stream, model=ModelSpec(provider="openai", model_id="gpt-4.1")),
+        None,
+    ):
+        assert not isinstance(event, ToolExecutionEndEvent)
+    (resumed_wire,) = resumed_requests
+    calls = [item["call_id"] for item in resumed_wire if item.get("type") == "function_call"]
+    results = [
+        item["call_id"] for item in resumed_wire if item.get("type") == "function_call_output"
+    ]
+    assert calls == results == ["call_ag_1_0", "call_ag_1_1", "call_ag_6_0"]
+    replay = json.dumps(resumed_wire)
+    assert "Check the sample drawing." in replay and "Continue from the imported sample" in replay
+    assert "Checkpoint recorded." not in replay and "Synthetic ambient metadata" not in replay
     assert {path: _sha(path) for path in before} == before
 
 

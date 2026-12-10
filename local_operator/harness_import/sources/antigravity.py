@@ -8,11 +8,12 @@ reader for its stream/ACP formats, arbitrary exports, or Antigravity state.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,12 +35,19 @@ _ROOTS = {"app": "antigravity", "cli": "antigravity-cli", "ide": "antigravity-id
 _CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _LOG_DIR = (".system_generated", "logs")
 _FILENAME = "transcript.jsonl"
+# Native system steps describe foreign state, not instructions for this agent.
+# The pinned TestAntigravitySystemAndLegacyToolSteps establishes these pairs.
+_SYSTEM_STEPS = frozenset(
+    {"CHECKPOINT", "CONVERSATION_HISTORY", "EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE", "ERROR_MESSAGE"}
+)
 _RECORD_SOURCE = {
     "USER_INPUT": "USER_EXPLICIT",
     "PLANNER_RESPONSE": "MODEL",
     "GENERIC": "MODEL",
-    "CHECKPOINT": "SYSTEM",
+    **dict.fromkeys(_SYSTEM_STEPS, "SYSTEM"),
 }
+_LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_META_BOUNDARY = re.compile(r"</USER_REQUEST>\r?\n<ADDITIONAL_METADATA>")
 _COMMAND_EXIT = re.compile(r"Command exited with code (-?[0-9]+)\.")
 _TERMINAL_RESULTS = frozenset({"DONE", "ERROR"})
 
@@ -57,11 +65,40 @@ class _Step:
     has_media: bool
 
 
+@dataclass(frozen=True, slots=True)
+class JournalSnapshot:
+    fingerprint: dict[str, int | str]
+    previous_prefix_sha256: str | None
+    events: Iterator[SourceEvent]
+
+
 def _invalid_json_constant(_value: str) -> NoReturn:
     raise ValueError("non-JSON numeric constant")
 
 
-def _steps(handle: BinaryIO) -> Iterator[_Step]:
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON number outside finite range")
+    return number
+
+
+def _validate_json_strings(value: object) -> None:
+    # JSON decoding accepts escaped lone UTF-16 surrogates. Reject them at any
+    # depth (including tool argument keys), before strict HTTP JSON encoding.
+    if isinstance(value, str):
+        if _LONE_SURROGATE.search(value):
+            raise ValueError("unpaired surrogate in JSON string")
+    elif isinstance(value, list):
+        for item in value:
+            _validate_json_strings(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _validate_json_strings(key)
+            _validate_json_strings(item)
+
+
+def _steps(handle: BinaryIO, *, observe: Callable[[bytes], None] | None = None) -> Iterator[_Step]:
     """Validate and decode only the journal, with the shared source byte bounds."""
     if os.fstat(handle.fileno()).st_size > store.MAX_SOURCE_BYTES:
         raise UnsupportedBody("antigravity_transcript_exceeds_import_cap")
@@ -71,10 +108,17 @@ def _steps(handle: BinaryIO) -> Iterator[_Step]:
         consumed += len(raw)
         if consumed > store.MAX_SOURCE_BYTES or len(raw) > store.MAX_LINE_BYTES:
             raise UnsupportedBody(f"antigravity_transcript_exceeds_import_cap: line {line}")
+        if observe is not None:
+            observe(raw)
         if not raw.strip():
             continue
         try:
-            record = json.loads(raw.decode("utf-8"), parse_constant=_invalid_json_constant)
+            record = json.loads(
+                raw.decode("utf-8"),
+                parse_constant=_invalid_json_constant,
+                parse_float=_finite_json_float,
+            )
+            _validate_json_strings(record)
         except (ValueError, RecursionError) as exc:
             raise UnsupportedBody(f"antigravity_malformed_json: line {line}") from exc
         if not isinstance(record, dict):
@@ -114,30 +158,48 @@ def _steps(handle: BinaryIO) -> Iterator[_Step]:
         if created and (not ts or not math.isfinite(ts)):
             raise UnsupportedBody(f"antigravity_invalid_created_at: line {line}")
         if kind == "USER_INPUT":
-            content = _user_text(content)
+            request = _user_text(content)
+            if request is None:
+                raise UnsupportedBody(f"antigravity_ambiguous_user_envelope: line {line}")
+            content = request
         yield _Step(index, kind, ts, content, status, error, thinking, calls, bool(media))
     if not seen:
         raise UnsupportedBody("antigravity_empty_transcript")
 
 
-def _user_text(content: str) -> str:
+def _user_text(content: str) -> str | None:
     prefix, end = "<USER_REQUEST>", "</USER_REQUEST>"
+    meta_start, meta_end = "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"
     wrapper = content.lstrip()
-    if wrapper.startswith(prefix):
-        body = wrapper[len(prefix) :]
-        # Keep the user's text, not the ambient metadata attached by the app.
-        request, delimiter, _ = body.partition(end + "\n<ADDITIONAL_METADATA>")
-        if delimiter:
-            return request
-        if body.rstrip().endswith(end):
-            return body.rstrip()[: -len(end)]
-    return content
+    if not wrapper.startswith(prefix):
+        return content
+    body = wrapper[len(prefix) :].rstrip()
+    boundary: re.Match[str] | None = None
+    for candidate in _META_BOUNDARY.finditer(body):
+        boundary = candidate
+    if boundary is not None:
+        # Only a complete terminal metadata block delimits the request. Earlier
+        # literal delimiters belong to the user text; a broken wrapper never does.
+        if body.endswith(meta_end):
+            metadata_end = len(body) - len(meta_end)
+            if all(
+                body.find(tag, boundary.end(), metadata_end) < 0 for tag in (meta_start, meta_end)
+            ):
+                return body[: boundary.start()]
+        return None
+    if body.endswith(end) and meta_start not in body:
+        return body[: -len(end)]
+    return None
 
 
 def _is_message(step: _Step) -> bool:
     return step.kind == "GENERIC" or (
-        step.kind != "CHECKPOINT" and bool(step.content.strip() or step.calls)
+        step.kind not in _SYSTEM_STEPS and bool(step.content.strip() or step.calls)
     )
+
+
+def _journal_state(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceSession | None:
@@ -150,13 +212,13 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
             messages = 0
             newest = 0.0
             has_media = False
-            has_checkpoint = False
+            has_provenance = False
             for step in _steps(handle):
                 if step.ts:
                     session.created_ts = min(session.created_ts or step.ts, step.ts)
                     newest = max(newest, step.ts)
                 has_media |= step.has_media
-                has_checkpoint |= step.kind == "CHECKPOINT"
+                has_provenance |= step.kind in _SYSTEM_STEPS
                 if _is_message(step):
                     messages += 1
                     if step.kind == "USER_INPUT" and (
@@ -164,11 +226,13 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
                     ):
                         session.title = step.content
                         title_index = step.index
+            if _journal_state(os.fstat(handle.fileno())) != _journal_state(info):
+                raise UnsupportedBody("antigravity_transcript_changed_during_read")
             session.updated_ts = newest or info.st_mtime
             session.message_count = messages
             if has_media:
-                session.warnings.append("antigravity_media_omitted: no validated embedded payload")
-            if not messages and not has_checkpoint:
+                session.warnings.append("antigravity_media_omitted")
+            if not messages and not has_provenance:
                 # A journal can be valid but contain only unsupported media or
                 # empty turns. Do not advertise a target with no imported rows.
                 session.availability = "metadata_only"
@@ -266,7 +330,7 @@ class AntigravityAdapter:
         return detected, rows
 
     def open_journal(self, session: SourceSession) -> AbstractContextManager[BinaryIO]:
-        """Use this same confined read for parsing AND service fingerprinting."""
+        """Pin the documented path; never reopen the discovery path directly."""
         variant, _, name = session.source_id.partition(":")
         product = _ROOTS.get(variant)
         if session.source != self.source or not product or not _CONVERSATION_ID.fullmatch(name):
@@ -276,10 +340,61 @@ class AntigravityAdapter:
         )
 
     def read_session(self, session: SourceSession) -> Iterator[SourceEvent]:
+        yield from self.read_journal_snapshot(session).events
+
+    def read_journal_snapshot(
+        self,
+        session: SourceSession,
+        *,
+        previous_size: int = 0,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> JournalSnapshot:
+        """Hash the exact bytes parsed, including the entire prior source size."""
+        digest = hashlib.sha256()
+        size = 0
         with self.open_journal(session) as handle:
-            steps = sorted(_steps(handle), key=lambda step: step.index)
-        if not any(_is_message(step) or step.kind == "CHECKPOINT" for step in steps):
+            info = os.fstat(handle.fileno())
+            state = _journal_state(info)
+            previous = hashlib.sha256() if 0 < previous_size <= info.st_size else None
+            if check_cancel is not None:
+                check_cancel()
+
+            def observe(raw: bytes) -> None:
+                nonlocal size
+                if check_cancel is not None:
+                    check_cancel()
+                if size + len(raw) > info.st_size:
+                    raise UnsupportedBody("antigravity_transcript_changed_during_read")
+                digest.update(raw)
+                if previous is not None and size < previous_size:
+                    previous.update(raw[: previous_size - size])
+                size += len(raw)
+
+            # A single bounded pass supplies both the normalized steps and both
+            # hashes, so a second read can never attest to different bytes.
+            steps = sorted(_steps(handle, observe=observe), key=lambda step: step.index)
+            if size != info.st_size or _journal_state(os.fstat(handle.fileno())) != state:
+                raise UnsupportedBody("antigravity_transcript_changed_during_read")
+            # A rename of an ancestor can leave the open inode unchanged. Verify
+            # the route still names this snapshot, without reading a second body.
+            try:
+                with self.open_journal(session) as current:
+                    current_state = _journal_state(os.fstat(current.fileno()))
+            except OSError as exc:
+                raise UnsupportedBody("antigravity_transcript_changed_during_read") from exc
+            if current_state != state:
+                raise UnsupportedBody("antigravity_transcript_changed_during_read")
+        if check_cancel is not None:
+            check_cancel()
+        if not any(_is_message(step) or step.kind in _SYSTEM_STEPS for step in steps):
             raise UnsupportedBody("antigravity_no_importable_events")
+        return JournalSnapshot(
+            {"size": size, "mtime_ns": info.st_mtime_ns, "sha256_full": digest.hexdigest()},
+            previous.hexdigest() if previous is not None else None,
+            self._events(steps),
+        )
+
+    def _events(self, steps: Sequence[_Step]) -> Iterator[SourceEvent]:
         results = {step.index: step for step in steps if step.kind == "GENERIC"}
         paired: dict[int, dict[str, Any]] = {}
         media_warning_emitted = False
@@ -344,12 +459,13 @@ class AntigravityAdapter:
                     warnings=warnings,
                 )
             else:
-                # A CHECKPOINT is literal provenance, not a verified context
-                # trim. Unmatched results likewise cannot enter provider history.
+                # Checkpoints and system steps supply neither a verified trim
+                # nor instructions. Unmatched results also stay out of replay.
                 if step.kind == "GENERIC":
                     warnings.append("antigravity_unpaired_tool_result")
+                    event_id += ":unpaired-result"
                 yield SourceEvent(
-                    event_id if step.kind == "CHECKPOINT" else event_id + ":unpaired-result",
+                    event_id,
                     "source_provenance",
                     ts=step.ts,
                     text=text,
