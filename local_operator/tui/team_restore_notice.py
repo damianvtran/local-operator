@@ -16,16 +16,18 @@ from local_operator.notifications.store import (
     excerpt,
     is_item_id,
 )
-from local_operator.teams import validate_team_name
 from local_operator.tui.i18n_status import localized_display, technical_literal_spans
 from local_operator.tui.widgets.tool_card import truncate_cells
 
-_TEAM_MARKER = "LOP-RESTORE-TEAM"
-_STAMP_MARKER = "2099-01-01 00:00:00 UTC"
+# Template slot values, never paths: the copy is rendered with them only to
+# locate where the team name and the date sit in each translation. (A ``_MARKER``
+# suffix reads as a path-shaped sidecar constant to the sync copy-set guard.)
+_TEAM_PLACEHOLDER = "LOP-RESTORE-TEAM"
+_STAMP_PLACEHOLDER = "2099-01-01 00:00:00 UTC"
 _STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC")
 _TEMPLATES = (
-    copy.team_definition_changed_here(team=_TEAM_MARKER, updated_at=_STAMP_MARKER),
-    copy.team_authority_missing(team=_TEAM_MARKER),
+    copy.team_definition_changed_here(team=_TEAM_PLACEHOLDER, updated_at=_STAMP_PLACEHOLDER),
+    copy.team_authority_missing(team=_TEAM_PLACEHOLDER),
 )
 
 
@@ -90,9 +92,15 @@ def _match_urdu(text: str, *, abbreviated: bool = False) -> RestoreNoticeDisplay
     # the active preference. Recover source only by round-tripping the exact
     # authored notice (or its standard inbox excerpt), not by guessing from
     # script, the current locale, or the presence of a slash command.
+    # Lazy: ``tui.app`` imports this module at startup through the inbox
+    # renderer, and the org chart (``local_operator.teams``) must stay optional
+    # there (tests/unit/test_import_graph.py). Only a candidate Urdu notice
+    # needs the team-name check.
+    from local_operator.teams import validate_team_name
+
     for template in _TEMPLATES:
         shape = render_record(template.code, template.params, locale="ur")
-        prefix, marker, _ = shape.text.partition(_TEAM_MARKER)
+        prefix, marker, _ = shape.text.partition(_TEAM_PLACEHOLDER)
         if shape.source_locale != "ur" or not marker or not text.startswith(prefix):
             continue
         team = text[len(prefix) :].partition(" ")[0]
@@ -122,9 +130,23 @@ def _match_urdu(text: str, *, abbreviated: bool = False) -> RestoreNoticeDisplay
 
 
 def resume_display_rows(text: str, cells: int) -> list[str] | None:
-    """Only the harness's authored resume notice opts in, not other notices."""
-    display = _match_urdu(text)
-    return display.rows(cells) if display is not None else None
+    """Only the harness's authored resume notice opts in, not other notices.
+
+    A widening refusal follows the authored sentence with its technical detail
+    on later lines (``session._owner_team_restore_notice``). Paint only that
+    first line; the detail keeps the notice's ordinary per-line wrap.
+    """
+    head, newline, tail = text.partition("\n")
+    display = _match_urdu(head)
+    if display is None:
+        return None
+    rows = display.rows(cells)
+    if newline:
+        from local_operator.tui.widgets.transcript import wrap_cells
+
+        for line in tail.split("\n"):
+            rows.extend(wrap_cells(line, max(cells, 1)))
+    return rows
 
 
 def inbox_notice_display(item: Mapping[str, Any]) -> RestoreNoticeDisplay | None:

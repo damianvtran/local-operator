@@ -75,6 +75,9 @@ class TeamRestoreRevision:
 
 class TeamIdentityRefused(ValueError):
     code = CODE
+    #: Typed restore cause. Declared here because later code assigns string
+    #: literals to it; without the declaration the checker widens it to ``str``.
+    restore_reason: TeamRestoreReason | None = None
     pending_local_instructions: PendingLocalInstructions | None = None
     restore_revision: TeamRestoreRevision | None = None
     #: True only for a local re-derivation refused because the current
@@ -2682,7 +2685,12 @@ def team_restore_applied_at(
         at = row.get("at")
         # Journal mtime can veto stale evidence (e.g. a local edit was pinned
         # and later reverted to the OLD mirror). It never dates an update.
-        if type(at) not in (int, float) or not 0 < pin.st_mtime < at <= time.time():
+        # ``bool`` is an ``int`` but never a timestamp, so exclude it explicitly.
+        if (
+            not isinstance(at, (int, float))
+            or isinstance(at, bool)
+            or not 0 < pin.st_mtime < at <= time.time()
+        ):
             return None
         team = read_team_snapshot(root / "teams", revision.team_id)
         if team is None or team.name != revision.name or _digest(team) != revision.compared_digest:

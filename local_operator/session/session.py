@@ -532,6 +532,27 @@ def _render_team_restore_notice(copy: Msg | None) -> str:
     return render_resolved(copy if copy is not None else _attach_copy.team_restore_unverified())
 
 
+def _owner_team_restore_notice(refusal: TeamIdentityRefused, owner_copy: Msg | None) -> str:
+    """The owner's transcript notice for a locally authorized refused team.
+
+    A widening refusal names WHAT widened (``role 'reviewer' gained tool pins:
+    web_fetch``, a nested team's roster change) and its one-step repair. The
+    typed cause sentence (possibly dated from local mirror evidence) says WHY
+    the team is not active, but not what to review before re-accepting it, so
+    it leads and the widening detail follows on its own line. That line is the
+    exact admission detail (``attachment_refusal_detail``), which stays undated
+    because it also reaches exec, desktop and attached viewers. Keeping the
+    localized sentence as its own paragraph lets the TUI paint it unchanged
+    (``tui.team_restore_notice.resume_display_rows``). An unvetted team name
+    has no typed sentence, so the detail alone carries the notice.
+    """
+    if not refusal.widening:
+        return _render_team_restore_notice(owner_copy)
+    if owner_copy is None:
+        return _with_team_remedy(refusal)
+    return f"{render_resolved(owner_copy)}\n{_with_team_remedy(refusal)}"
+
+
 def _stamp_remote_prompt(message: Any) -> None:
     payload = dict(getattr(message, "provider_payload", None) or {})
     payload[REMOTE_PROMPT_KEY] = True
@@ -11299,11 +11320,7 @@ class Session:
                 self._attachment_refusal_detail = str(refusal) if refusal.widening else ""
                 self._unresolved_team_restore_copy = None if refusal.widening else copy
                 owner_copy = _team_restore_copy(refusal, observation)
-                self.attachment_restore_notice = (
-                    _with_team_remedy(refusal)
-                    if refusal.widening and owner_copy is None
-                    else _render_team_restore_notice(owner_copy)
-                )
+                self.attachment_restore_notice = _owner_team_restore_notice(refusal, owner_copy)
                 return
         # A stored agent name is SUPERSEDED, not missing, when the same sidecar
         # named a team (issue #2014): the team owns the agent slot, so the

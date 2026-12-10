@@ -1984,6 +1984,7 @@ async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path,
     old_index = definitions.read_index(tmp_path)
     first = reopen(ScriptedStream([_notice_reply()]))
     try:
+        assert first.team_registry is not None
         team = first.team_registry.get_team(original.id)
         assert team is not None
         first.attach_team(team)
@@ -2039,6 +2040,7 @@ async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path,
     before = journal.read_bytes()
     stream = ScriptedStream([_notice_reply(), _notice_reply()])
     resumed = reopen(stream)
+    handle: ServingSessionHandle | None = None
     try:
         assert bool(resumed.active_team) == (case == "unchanged")
         if case == "matched":
@@ -2070,7 +2072,16 @@ async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path,
             assert "its definition changed." in sent
         assert ("updated here on" in sent) == (case == "matched")
         assert journal.read_bytes() == before and resumed.active_team is None
-        assert resumed.attachment_restore_notice == render_resolved(expected)
+        # The typed cause leads. A widening refusal then keeps WHAT widened as
+        # the exact, undated admission detail (PR #5032 M1); others end there.
+        cause, _, detail = resumed.attachment_restore_notice.partition("\n")
+        assert cause == render_resolved(expected)
+        assert detail == resumed.attachment_refusal_detail
+        assert stamp not in detail
+        if case != "missing-definition":
+            assert detail.endswith(
+                "run /team lopdev in this session to accept the current definition"
+            )
         await resumed._flush_team_restore_updates()
         [item], _ = NotificationStore(tmp_path).list_items(session_id=directory.name)
         assert (item["body_md"] or item["title"]) == render_resolved(expected)
@@ -2080,6 +2091,7 @@ async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path,
             # borrow this node's local revision time.
             remote_copy = render_notice(tmp_path, TeamNotAttached("changed", original.id))
             assert stamp not in " ".join(remote_copy)
+            assert handle is not None
             result = await handle.run_slash_authoritative("team", "lopdev", locality="local")
             assert result["data"]["type"] == "team_attached"
             assert resumed.active_team_name == "lopdev" and journal.read_bytes() != before

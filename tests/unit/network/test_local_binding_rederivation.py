@@ -441,8 +441,12 @@ async def test_team_command_repairs_a_widened_binding(tmp_path: Path) -> None:
         assert "role 'reviewer' gained tool pins: web_fetch" in notice, notice
         assert notice.endswith(f"run /team {TEAM} in this session to accept the current definition")
         # R1: the same reason rides the owner's admission refusal (exec,
-        # desktop and attached viewers decode it from ``error_detail``).
-        assert refused.attachment_refusal_detail == notice
+        # desktop and attached viewers decode it from ``error_detail``). The
+        # owner's notice leads with the typed cause sentence (PR #5032), then
+        # carries that exact, undated detail as its last line.
+        cause, _, detail = notice.partition("\n")
+        assert cause.startswith(f"Team {TEAM} changed") and "gained tool pins" not in cause
+        assert refused.attachment_refusal_detail == detail
         team = refused.team_registry.get_team_by_name(TEAM)
         refused.attach_team(team)  # what /team <name> calls
         assert refused.active_team_name == TEAM
@@ -596,6 +600,35 @@ def test_nested_team_structure_changes_refuse(tmp_path: Path, edit: Any, named: 
     assert named in str(refused.value), refused.value
     assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
     assert _journal(directory) == []
+
+
+@pytest.mark.asyncio
+async def test_nested_team_refusal_notice_names_the_cause_and_what_widened(
+    tmp_path: Path,
+) -> None:
+    """PR #5032 M1: the typed cause sentence must not replace the widening detail.
+
+    The owner is told to review the definition before re-accepting it, so the
+    notice keeps naming WHICH nested team changed, after the cause, and agrees
+    with the admission detail every other surface decodes.
+    """
+    from local_operator.i18n.keys import session_attachment as copy
+    from local_operator.i18n.messages import render_resolved
+
+    _, sub, _ = _bound_nested(tmp_path)
+    TeamRegistry(tmp_path).update_team(sub.id, TeamEditFields(manager="designer"))
+    refused = await _reopen(tmp_path)
+    try:
+        assert refused.active_team is None and refused._unresolved_team == TEAM
+        notice = refused.attachment_restore_notice
+        cause, newline, detail = notice.partition("\n")
+        assert newline, notice
+        assert cause == render_resolved(copy.team_definition_changed(team=TEAM))
+        assert "team 'sub' changed its roster or slot settings" in detail, notice
+        assert detail.endswith(f"run /team {TEAM} in this session to accept the current definition")
+        assert refused.attachment_refusal_detail == detail
+    finally:
+        await refused.dispose()
 
 
 def test_prose_only_drift_in_a_nested_team_still_restores(tmp_path: Path) -> None:

@@ -74,6 +74,30 @@ def test_resume_wraps_raw_then_isolates_whole_tokens_that_fit(notice: Msg, width
         assert any(f"{_LRI}/team" in line for line in lines)
 
 
+@pytest.mark.parametrize("notice", _NOTICES, ids=["dated", "authority"])
+def test_resume_paints_the_cause_line_and_keeps_the_widening_detail(notice: Msg) -> None:
+    """PR #5032 M1: a widening refusal appends its English detail on a new line.
+
+    The authored Urdu sentence keeps its LTR islands; the detail wraps on its
+    own rows with no isolate controls, and a detail alone never opts in.
+    """
+    raw = _render(notice)
+    detail = (
+        f"{_TEAM}: team 'sub' changed its roster or slot settings; "
+        f"run /team {_TEAM} in this session to accept the current definition"
+    )
+    width = 49
+    lines = resume_display_rows(f"{raw}\n{detail}", width)
+    assert lines is not None
+    _fit_isolates(lines, width)
+    head = resume_display_rows(raw, width)
+    assert head is not None and lines[: len(head)] == head
+    tail = lines[len(head) :]
+    assert tail and " ".join(tail).split() == detail.split()
+    assert all(strip_display_controls(row) == row for row in tail)
+    assert resume_display_rows(detail, width) is None
+
+
 def test_inbox_uses_the_exact_owned_copy_and_does_not_paint_partial_atoms() -> None:
     raw = _render(_NOTICES[0])
     row = _owner_row(raw)
@@ -167,7 +191,7 @@ def test_english_fallback_from_an_urdu_preference_stays_unprojected(monkeypatch)
 @pytest.mark.parametrize("notice", _NOTICES, ids=["dated", "authority"])
 @pytest.mark.asyncio
 async def test_inbox_selection_uses_offsets_in_the_unprojected_text(notice: Msg) -> None:
-    class Inbox(App):
+    class Inbox(App[None]):
         def compose(self):
             yield _InboxText()
 
