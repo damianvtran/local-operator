@@ -215,7 +215,7 @@ class ImportRequest:
     """What to import. There is deliberately no arbitrary filesystem path."""
 
     sources: list[str] | None = None
-    #: ``{source: [source_session_id, ...]}``; empty/None means every session.
+    #: ``{source: [source_session_id, ...]}``; empty selects nothing unless `all` is true.
     session_ids: dict[str, list[str]] = field(default_factory=dict)
     all: bool = False
     include_subagents: bool = False
@@ -354,6 +354,10 @@ class ImportResult:
     memory_skipped: int = 0
     memory_review_path: str = ""
     instruction_review_path: str = ""
+    #: Keep the singular fields for existing clients; a bulk result can name
+    #: every artifact without choosing one source's file over another's.
+    memory_review_paths: dict[str, str] = field(default_factory=dict)
+    instruction_review_paths: dict[str, str] = field(default_factory=dict)
     redactions: int = 0
     warnings: list[ImportWarning] = field(default_factory=list)
     error: str = ""
@@ -369,6 +373,8 @@ class ImportResult:
             "memory_skipped": self.memory_skipped,
             "memory_review_path": self.memory_review_path,
             "instruction_review_path": self.instruction_review_path,
+            "memory_review_paths": dict(self.memory_review_paths),
+            "instruction_review_paths": dict(self.instruction_review_paths),
             "redactions": self.redactions,
             "warnings": [warning.to_dict() for warning in self.warnings],
             "error": self.error,
