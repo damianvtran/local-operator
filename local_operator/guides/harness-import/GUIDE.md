@@ -59,6 +59,21 @@ source names and source session IDs are the whole addressing surface.
 - It does not append a rewritten Claude branch or Codex rolled-back turn to an
   existing conversation; it creates a new target with a recorded predecessor.
 
+## Antigravity journals
+
+Use `source="antigravity"` for the local step journals at the
+[`transcriptPath` locations documented by Google](https://antigravity.google/docs/hooks.md):
+`~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<conversation-uuid>/.system_generated/logs/transcript.jsonl`.
+Conversation IDs have distinct `app:`, `cli:`, or `ide:` prefixes even when their
+UUIDs match. Supported journals import chat and verified historical tool call/result
+pairs without running those tools. Checkpoints and recognized system steps are
+redacted provenance only, not context-compaction boundaries or live instructions.
+The adapter does not read arbitrary exports or stream formats, follow attachment
+URIs, import unverified media payloads, or migrate Antigravity memory or settings.
+A missing or unsupported journal is reported per conversation without hiding
+supported siblings. A journal that changed during import can be retried from a
+fresh preview.
+
 ## Memory and instructions
 
 Curated foreign memory becomes Local Operator facts under the core scope rules:
