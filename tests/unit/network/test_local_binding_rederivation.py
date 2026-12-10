@@ -631,6 +631,44 @@ async def test_nested_team_refusal_notice_names_the_cause_and_what_widened(
         await refused.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structure", [None, "not-a-digest"])
+async def test_an_unverifiable_binding_says_authority_only_not_that_the_team_changed(
+    tmp_path: Path, structure: str | None
+) -> None:
+    """PR #5032 M2: a real authority fault must not also claim a roster edit.
+
+    A binding whose root team row lacks a valid ``structure`` (the shape before
+    the structure digest existed, or a damaged one) fails the restore record
+    shape, so the cause is ``team_authority_missing``; the re-derivation still
+    compares against that record and reports a roster change although NOTHING
+    was edited. The owner notice is the authority sentence alone.
+    """
+    from local_operator.i18n.keys import session_attachment as copy
+    from local_operator.i18n.messages import render_resolved
+
+    _, directory = _bound(tmp_path)
+    raw = json.loads((directory / LOCAL_BINDING_NAME).read_text())
+    rows = raw[KEY]["delegation"]["teams"]
+    [root_key] = [key for key, row in rows.items() if row.get("structure")]
+    if structure is None:
+        rows[root_key].pop("structure")
+    else:
+        rows[root_key]["structure"] = structure
+    (directory / LOCAL_BINDING_NAME).write_text(json.dumps(raw))
+    refused = await _reopen(tmp_path)
+    try:
+        assert refused.active_team is None and refused._unresolved_team == TEAM
+        # The refusal itself still widens (the admission detail is unchanged
+        # and pre-existing); only the owner's notice drops the false claim.
+        assert "changed its roster" in refused.attachment_refusal_detail
+        notice = refused.attachment_restore_notice
+        assert notice == render_resolved(copy.team_authority_missing(team=TEAM)), notice
+        assert "changed its roster" not in notice and "\n" not in notice
+    finally:
+        await refused.dispose()
+
+
 def test_prose_only_drift_in_a_nested_team_still_restores(tmp_path: Path) -> None:
     """Prose never moves a team's structure digest (it excludes briefs), so a
     rewritten nested lead plus rewritten team instructions still re-derive."""

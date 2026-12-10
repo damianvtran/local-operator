@@ -545,11 +545,23 @@ def _owner_team_restore_notice(refusal: TeamIdentityRefused, owner_copy: Msg | N
     localized sentence as its own paragraph lets the TUI paint it unchanged
     (``tui.team_restore_notice.resume_display_rows``). An unvetted team name
     has no typed sentence, so the detail alone carries the notice.
+
+    The detail follows ONLY a ``team_definition_changed`` cause (PR #5032 M2).
+    An authority refusal can still carry a widening computed against the very
+    record that failed verification (a binding without its root ``structure``
+    reads as a roster change), so pairing it with "recorded authority couldn't
+    be verified" would claim an edit that never happened and suggest accepting
+    it -- the edit-versus-fault ambiguity this notice exists to remove. Those
+    causes keep their sentence alone; the admission detail is untouched.
     """
+    from local_operator.notifications.team_restore import refusal_cause
+
     if not refusal.widening:
         return _render_team_restore_notice(owner_copy)
     if owner_copy is None:
         return _with_team_remedy(refusal)
+    if refusal_cause(refusal) != "team_definition_changed":
+        return render_resolved(owner_copy)
     return f"{render_resolved(owner_copy)}\n{_with_team_remedy(refusal)}"
 
 

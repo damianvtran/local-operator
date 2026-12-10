@@ -2072,13 +2072,18 @@ async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path,
             assert "its definition changed." in sent
         assert ("updated here on" in sent) == (case == "matched")
         assert journal.read_bytes() == before and resumed.active_team is None
-        # The typed cause leads. A widening refusal then keeps WHAT widened as
-        # the exact, undated admission detail (PR #5032 M1); others end there.
+        # The typed cause leads. A definition-changed widening then keeps WHAT
+        # widened as the exact, undated admission detail (PR #5032 M1). Any
+        # other cause ends at its sentence (M2): an authority fault must not
+        # also claim the roster changed, even when this fixture did edit it.
         cause, _, detail = resumed.attachment_restore_notice.partition("\n")
         assert cause == render_resolved(expected)
-        assert detail == resumed.attachment_refusal_detail
-        assert stamp not in detail
-        if case != "missing-definition":
+        if case in {"authority", "missing-definition"}:
+            assert detail == ""
+            assert "changed its roster" not in resumed.attachment_restore_notice
+        else:
+            assert detail == resumed.attachment_refusal_detail
+            assert stamp not in detail
             assert detail.endswith(
                 "run /team lopdev in this session to accept the current definition"
             )
