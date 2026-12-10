@@ -3266,6 +3266,14 @@ class AgentTool(BaseModel):
     #: ``annotations.readOnlyHint is True`` — and `exclude=True` like the other
     #: plumbing fields so it never reaches a provider wire object.
     mcp_annotations: dict[str, Any] | None = Field(default=None, exclude=True)
+    #: MCP tool ``_meta`` captured from ``tools/list`` (e.g. SEP-1865
+    #: ``io.modelcontextprotocol/ui`` and ``openai/outputTemplate``). Host-side
+    #: only (``exclude=True``) so it never crosses onto LLM provider tool schemas.
+    mcp_meta: dict[str, Any] | None = Field(default=None, exclude=True)
+    #: Validated ``ui://`` MCP App resource URI extracted from ``mcp_meta``, or ``None``.
+    ui_resource_uri: str | None = Field(default=None, exclude=True)
+    #: Validated ``_meta.ui.visibility`` tuple (default ``("model", "app")``).
+    ui_visibility: tuple[str, ...] = Field(default=("model", "app"), exclude=True)
     #: Per-CALL tier override. A tool whose tier is the highest of its ops
     #: (``hub``: resume starts a session, so the tool is write-tier) still has
     #: read-only ops (``list``, ``peek``) that must not prompt; this hook lets
