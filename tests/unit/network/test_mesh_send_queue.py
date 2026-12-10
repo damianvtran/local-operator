@@ -2788,7 +2788,12 @@ def test_doubt_an_owner_that_answered_with_a_refusal_is_refused_and_nothing_queu
     )
     try:
         _cache_unreachable(rig)
-        refusing = _RefusingLink({"op": "error", "code": "not_authorised", "message": "refused"})
+        (record,) = store.list_networks(rig.server_a.root)
+        refusing = _RefusingLink(
+            rig.peer,
+            record.network_id,
+            {"op": "error", "code": "not_authorised", "message": "refused"},
+        )
         rig.server_a.__dict__["_ensure_link_with_reason"] = lambda _d, probe_timeout_s=None: (
             refusing,
             "",
@@ -2964,3 +2969,286 @@ def test_owner_doubt_refuses_only_on_positive_evidence(
 ) -> None:
     store.save(_record(peer_removed=not member), root)
     assert net_cli._owner_doubt(block, failed, PEER, root) == expected  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: the re-read is bound to the resolved owner device (S-1), an
+# owner that answered without the id is refused (m1), refusals name their basis
+# (m2), a queued cause carries no retry advice (n1), the subject is a device (n2)
+# ---------------------------------------------------------------------------
+
+_BODY = "a body that must never reach the event log 7f3a"
+
+
+def _owner_row(device: str, *, reachable: bool, sid: str = TARGET_SESSION) -> Any:
+    """A listing row shaped like ``peer_rows.SessionRow`` for the act's reads."""
+    return SimpleNamespace(
+        id=sid,
+        is_remote=True,
+        owner_device=device,
+        owner_device_name="macbook" if device == PEER else "otherbox",
+        reachable=reachable,
+        live_state="live",
+        unreachable_reason="" if reachable else _UNREACHABLE,
+    )
+
+
+class _BoundAct:
+    """The act with every read and the live dial replaced, over a real store.
+
+    The cached row says the OWNER (``PEER``) is unreachable; ``block`` is the
+    second (catalogue) read; ``listing`` the forced re-read's ``(rows,
+    unanswered)``. ``dialled`` records the device of every live attempt; the
+    queue, its gates and the event log are the real ones.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        block: dict[str, Any] | None,
+        failed: tuple[str, str] | None = None,
+        listing: tuple[tuple[Any, ...], tuple[Any, ...]] = ((), ()),
+        flusher: bool = True,
+        peer_removed: bool = False,
+        answer: MeshRefusal | None = None,
+    ) -> None:
+        from local_operator.session import peer_rows, remote_open
+
+        other = MemberRecord(device_id=OTHER, name="otherbox", capabilities=["prompt", "view"])
+        store.save(_record(peer_removed=peer_removed, extra=(other,)), root)
+        self.root = root
+        self.dialled: list[str] = []
+        cached = _owner_row(PEER, reachable=False)
+        monkeypatch.setattr(net_cli, "_resolve_act_target", lambda *_a: (cached, ()))
+        monkeypatch.setattr(net_cli, "_pilot_peer_block", lambda _p: (block, failed))
+        monkeypatch.setattr(peer_rows, "read_listing", lambda _root, ttl_s=0: listing)
+        monkeypatch.setattr(remote_open, "unreachable_peer_sentence", lambda s, r: _UNREACHABLE)
+        monkeypatch.setattr(mailqueue, "flusher_live", lambda _root: flusher)
+
+        async def _direct(row: Any, session_id: str, *_a: Any, **_k: Any) -> Any:
+            self.dialled.append(str(row.owner_device))
+            if answer is not None:
+                raise answer
+            return {"ok": True, "outcome": "delivered", "session_id": session_id}, ["ok"]
+
+        monkeypatch.setattr(net_cli, "_pilot_mailbox_direct", _direct)
+        monkeypatch.setattr(
+            net_cli, "_pilot_named_receipt", lambda payload, lines, **_k: (payload, lines)
+        )
+
+    def send(self, capsys: pytest.CaptureFixture[str], **overrides: Any) -> dict[str, Any]:
+        """Run the CLI send; the printed payload, or ``{"refused": <MeshRefusal>}``."""
+        capsys.readouterr()
+        args = _args(**{"peer": PEER, "text": ["--", _BODY], **overrides})
+        try:
+            net_cli._cmd_pilot(args, verb="send", session_id=TARGET_SESSION)  # noqa: SLF001
+        except MeshRefusal as refused:
+            return {"refused": refused}
+        return cast(dict[str, Any], json.loads(capsys.readouterr().out))
+
+    def queued_for(self, device: str) -> int:
+        return len(mailqueue.pending(self.root, device))
+
+    def log_text(self) -> str:
+        """Every byte the audit log holds (``audit.jsonl`` and any spill), for the body check."""
+        text = "".join(
+            path.read_text(encoding="utf-8", errors="replace")
+            for path in self.root.rglob("audit.jsonl*")
+            if path.is_file()
+        )
+        assert "session.send_" in text, "the audit log was not where this check reads"
+        return text
+
+
+def _unanswered(device: str) -> Any:
+    from local_operator.session.peer_rows import UnansweredPeer
+
+    return UnansweredPeer(device, "macbook", "it did not answer")
+
+
+def test_s1_the_reread_never_routes_to_another_device_holding_the_same_id(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Security repro R2: C's row with the same id is listed BEFORE B's -> live to B only."""
+    act = _BoundAct(
+        root,
+        monkeypatch,
+        block={"reachable": True, "device_id": PEER},
+        listing=((_owner_row(OTHER, reachable=True), _owner_row(PEER, reachable=True)), ()),
+    )
+    payload = act.send(capsys)
+    assert payload.get("ok") is True, payload
+    assert act.dialled == [PEER], "the live attempt went to a device the caller did not address"
+    assert act.queued_for(OTHER) == 0 and act.queued_for(PEER) == 0
+
+
+def test_s1_a_reread_holding_only_another_devices_row_queues_for_the_owner(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The owner went silent on the re-read; C holds the id -> queued for B, C never dialled."""
+    act = _BoundAct(
+        root,
+        monkeypatch,
+        block={"reachable": True, "device_id": PEER},
+        listing=((_owner_row(OTHER, reachable=True),), (_unanswered(PEER),)),
+    )
+    payload = act.send(capsys)
+    assert payload.get("outcome") == "queued_for_peer", payload
+    assert act.dialled == []
+    assert act.queued_for(PEER) == 1 and act.queued_for(OTHER) == 0
+    (row,) = _log_rows(root, "session.send_queued")
+    assert row["subject"] == PEER and row["detail"]["basis"] == "reread_failed"
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        (_owner_row(PEER, reachable=True, sid="0123456789ab"),),
+        (_owner_row(OTHER, reachable=True), _owner_row(PEER, reachable=True, sid="0123456789ab")),
+    ],
+    ids=["owner-holds-other-ids", "another-device-holds-the-id"],
+)
+def test_m1_an_owner_that_answered_without_the_id_is_refused_as_unknown(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rows: tuple[Any, ...],
+) -> None:
+    """The owner ANSWERED the forced re-read and holds no such row: the unresolved words."""
+    act = _BoundAct(
+        root, monkeypatch, block={"reachable": True, "device_id": PEER}, listing=(rows, ())
+    )
+    refused = act.send(capsys)["refused"]
+    assert not isinstance(refused, net_cli._PeerSilent)  # noqa: SLF001
+    expected = net_cli._pilot_unresolved_words(  # noqa: SLF001
+        TARGET_SESSION, PEER, {"reachable": True, "device_id": PEER}, None
+    )
+    assert (refused.code, refused.sentence) == expected[:2]
+    assert refused.code == "session_unknown"
+    assert act.dialled == [] and mailqueue.pending(root) == []
+    (row,) = _log_rows(root, "session.send_refused")
+    assert row["detail"]["basis"] == "answered:session_unknown" and row["subject"] == PEER
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [((), ()), ((), (_unanswered(PEER),)), ((_owner_row(PEER, reachable=False),), ())],
+    ids=["read-failed", "owner-unanswered", "owner-row-unreachable"],
+)
+def test_m1_a_reread_that_could_not_find_out_still_queues_for_the_owner(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    listing: tuple[tuple[Any, ...], tuple[Any, ...]],
+) -> None:
+    act = _BoundAct(
+        root, monkeypatch, block={"reachable": True, "device_id": PEER}, listing=listing
+    )
+    payload = act.send(capsys)
+    assert payload.get("outcome") == "queued_for_peer", payload
+    assert act.dialled == [] and act.queued_for(PEER) == 1
+    (row,) = _log_rows(root, "session.send_queued")
+    assert row["detail"]["basis"] == "reread_failed"
+
+
+@pytest.mark.parametrize(
+    "setup, overrides, basis",
+    [
+        (dict(block={"reachable": False, "answered": True}), {}, "answered"),
+        (dict(block=None, failed=("not_authorised", "no")), {}, "answered:not_authorised"),
+        (
+            dict(block=None, failed=("relay_unavailable", "slow"), peer_removed=True),
+            {},
+            "no_authority",
+        ),
+        (dict(block={"reachable": False}, flusher=False), {}, "not_queueable:no_flusher"),
+        (
+            dict(block={"reachable": True, "device_id": PEER}, flusher=False),
+            {},
+            "not_queueable:no_flusher",
+        ),
+        (
+            dict(
+                block={"reachable": True, "device_id": PEER},
+                listing=((_owner_row(PEER, reachable=True),), ()),
+                answer=net_cli._PeerAnswer(  # noqa: SLF001
+                    "message_refused", "macbook refused the message: no", peer_words="no"
+                ),
+            ),
+            {},
+            "answered:message_refused",
+        ),
+        (dict(block={"reachable": False}), {"queue": False}, "no_queue:peer_unreachable"),
+    ],
+    ids=[
+        "owner-answered",
+        "answered-code",
+        "no-authority",
+        "no-flusher",
+        "no-flusher-after-reread",
+        "live-answer",
+        "no-queue",
+    ],
+)
+def test_m2_every_refused_send_logs_its_basis_and_never_its_body(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    setup: dict[str, Any],
+    overrides: dict[str, Any],
+    basis: str,
+) -> None:
+    act = _BoundAct(root, monkeypatch, **setup)
+    refused = act.send(capsys, **overrides)["refused"]
+    assert isinstance(refused, MeshRefusal)
+    (row,) = _log_rows(root, "session.send_refused")
+    assert row["detail"]["basis"] == basis, row
+    assert row["detail"]["code"] == refused.code
+    assert set(row["detail"]) <= {"code", "elapsed_s", "basis"}
+    assert _BODY not in json.dumps(row) and _BODY not in act.log_text()
+    assert _log_rows(root, "session.send_queued") == []
+
+
+def test_n2_the_refused_rows_subject_is_the_device_or_the_typed_peer_clipped(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Resolved -> the device id; never resolved -> the typed ``--peer``, at most 128 chars."""
+    act = _BoundAct(root, monkeypatch, block={"reachable": False, "answered": True})
+    assert "refused" in act.send(capsys, peer="macbook")
+    (row,) = _log_rows(root, "session.send_refused")
+    assert row["subject"] == PEER
+
+    typed = "x" * 300
+    monkeypatch.setattr(net_cli, "_resolve_act_target", lambda *_a: (None, ()))
+    monkeypatch.setattr(net_cli, "_pilot_peer_block", lambda _p: (None, ("unknown_device", "no")))
+    assert "refused" in act.send(capsys, peer=typed)
+    rows = _log_rows(root, "session.send_refused")
+    assert rows[-1]["subject"] == typed[:128]
+
+
+def test_n1_a_queued_no_reply_keeps_its_cause_without_the_retry_advice(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Queued means "do not retry": the cause stays as context, the --peek advice goes."""
+    store.save(_record(), root)
+    monkeypatch.setattr(mailqueue, "flusher_live", lambda _root: True)
+    fact = (
+        f"{TARGET_SESSION} on macbook did not confirm the message (id peer-{'d' * 32}): "
+        "this device's relay handed it on and got no reply, so it may or may not have arrived"
+    )
+    advice = (
+        f" — check `lop network sessions --peer macbook --peek {TARGET_SESSION}` "
+        "before you retry"
+    )
+    silent = net_cli._PeerSilent(  # noqa: SLF001
+        mailqueue.CODE_PEER_NO_REPLY, fact + advice, session_id=TARGET_SESSION, device_id=PEER
+    )
+    payload, lines = net_cli._queue_unanswered(
+        silent, _mode(), peer=PEER, text="hi"
+    )  # noqa: SLF001
+    assert payload["outcome"] == "queued_for_peer"
+    assert payload["cause"] == fact
+    assert "--peek" not in payload["cause"] and "retry" not in payload["cause"]
+    assert not any("--peek" in line for line in lines)
