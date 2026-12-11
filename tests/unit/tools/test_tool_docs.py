@@ -780,7 +780,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # 558 -> 650 (integrations update_channel): adds ``update_channel`` op plus
     # ``wake_min_severity``, ``configured_mentions``, and
     # ``allow_deterministic_runbooks`` fields.
-    "integrations": 650,
+    # 650 -> 678 (PR #5122, 76b3e79fe530): adds ``update_app`` to the purpose and
+    # op enum and updates existing ``name``/``description`` help, including that
+    # an empty description clears it. Only this row moved in the isolated
+    # canonical cl100k_base render.
+    "integrations": 678,
     # 350 -> 351 (video phase, 2026-10-10): the ``jobs`` description now says
     # "(task/bash/video)" — the video job type is a model-visible part of what
     # ``op='list'`` shows. One token, re-measured.
