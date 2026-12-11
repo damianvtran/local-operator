@@ -689,12 +689,8 @@ async def test_the_team_listing_footer_advertises_the_detach_verb(tmp_path) -> N
 
 
 @pytest.mark.asyncio
-async def test_a_rederived_team_binding_is_announced_once_in_the_transcript(tmp_path) -> None:
-    """A team whose manager prose was rewritten after binding restores by
-    re-deriving its local binding (move_team "Local re-derivation"). The user
-    hears about it ONCE, as a durable transcript notice (so a viewer, the
-    desktop and the phone replay it too, review round 1 R1 on #4983), painted
-    by the owning TUI at ``note`` weight -- news, not a fault."""
+async def test_a_rederived_team_binding_keeps_one_internal_record(tmp_path) -> None:
+    """Restore the updated definition and journal it once, without a TUI row."""
     agents = AgentRegistry(tmp_path)
     lead = agents.create_agent(_role_fields(name="lead", description="Leads", tags=["role"]))
     agents.set_agent_system_prompt(lead.id, "Original lead brief.")
@@ -731,7 +727,7 @@ async def test_a_rederived_team_binding_is_announced_once_in_the_transcript(tmp_
     async with app.run_test(size=(160, 30)) as pilot:
         await _adopted(app, pilot, resumed)
         shown = " ".join(_transcript_text(app).split())
-    assert shown.count("Team 'drift' now uses its current local definition") == 1, shown
+    assert "Team 'drift' now uses its current local definition" not in shown
     await resumed.dispose()
 
     again = stored()

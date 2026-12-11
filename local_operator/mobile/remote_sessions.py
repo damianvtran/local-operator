@@ -440,13 +440,15 @@ async def async_mesh_read(
 
 
 def _visible_mobile_rows(rows: list[Any]) -> list[Any]:
-    from local_operator.mobile.projection import is_mcp_guidance_notice
+    from local_operator.mobile.projection import is_internal_projected_notice
 
     return [
         row
         for row in rows
         if not isinstance(row, dict)
-        or not is_mcp_guidance_notice(row.get("kind"), row.get("custom_type"), row.get("details"))
+        or not is_internal_projected_notice(
+            row.get("kind"), row.get("custom_type"), row.get("details")
+        )
     ]
 
 
@@ -814,7 +816,7 @@ class RemoteView:
             # locate never engages: keep the durable owner frame already read.
             return
 
-        from local_operator.mobile.projection import is_mcp_guidance_notice
+        from local_operator.mobile.projection import is_internal_projected_notice
         from local_operator.network.relay import session_history_client_bound_s
         from local_operator.network.types import MeshRefusal
 
@@ -864,7 +866,7 @@ class RemoteView:
             # and visible rows plus any proven retained history.
             anchor = None
             if projection.transcript_has_older and any(
-                is_mcp_guidance_notice(row.kind, row.custom_type, row.details)
+                is_internal_projected_notice(row.kind, row.custom_type, row.details)
                 for row in projection.transcript
             ):
                 raw = [row.to_json() for row in projection.transcript]

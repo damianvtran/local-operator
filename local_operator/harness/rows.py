@@ -580,33 +580,40 @@ def is_binding_notice_row(row: Any) -> bool:
     )
 
 
-def is_internal_mcp_notice(custom_type: Any) -> bool:
-    """Whether a typed notice is MCP availability guidance, not conversation.
+def is_internal_transcript_notice(custom_type: Any) -> bool:
+    """Whether this is internal context or bookkeeping, not conversation.
 
-    The harness still journals and replays the warning to the agent. Human
-    status/recovery UI reads MCP health independently; don't infer this marker
-    from warning text or from a real tool result.
+    Keep the durable journal and agent state intact. Status and actionable
+    failures travel separately; never hide a real message based on its wording.
     """
     if not isinstance(custom_type, str):
         return False
     from local_operator.harness.message_types import (
         SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
     )
 
-    return custom_type == SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE
+    return custom_type in (
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
+    )
 
 
-def is_internal_mcp_notice_row(row: Any) -> bool:
+def is_internal_transcript_notice_row(row: Any) -> bool:
     """Recognize both journal envelopes that have carried the typed notice."""
     if not isinstance(row, Mapping) or row.get("type") not in ("message", "custom"):
         return False
     payload = row.get("payload")
-    return isinstance(payload, Mapping) and is_internal_mcp_notice(payload.get("custom_type"))
+    return isinstance(payload, Mapping) and is_internal_transcript_notice(
+        payload.get("custom_type")
+    )
 
 
 def is_visible_transcript_row(row: Any) -> bool:
     """Whether a journal row counts toward the human-facing transcript page."""
-    if is_binding_notice_row(row) or is_internal_mcp_notice_row(row):
+    if is_binding_notice_row(row) or is_internal_transcript_notice_row(row):
         return False
     payload = row.get("payload") if isinstance(row, Mapping) else None
     if isinstance(payload, Mapping) and is_hidden_wake_delivery(payload):

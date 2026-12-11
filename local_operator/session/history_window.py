@@ -30,6 +30,7 @@ from local_operator.harness.rows import (
     is_harness_chrome,
     is_harness_notice_row,
     is_hidden_tool_message,
+    is_internal_transcript_notice,
     without_ask_gate_divert,
 )
 from local_operator.harness.types import (
@@ -1063,6 +1064,14 @@ def _capture_display_window(
         history = transcript.build_llm_history(through_id=through_id) if through_id else []
     except ValueError:
         return DisplayHistoryWindow(status="reset", **envelope)
+    # Agent guidance has no display seat. Remove it before computing positions,
+    # counts and byte budgets; dropping it in the viewer would lose visible rows
+    # at a page boundary. The owner still builds the model's replay separately.
+    history = [
+        message
+        for message in history
+        if not is_internal_transcript_notice(getattr(message, "custom_type", None))
+    ]
     # HIDDEN WAKE DELIVERIES ARE SUBTRACTED FROM THE DISPLAY REPLAY, not from
     # the model's (design §8.2.2 item 4). ``build_llm_history`` is the model's
     # replay, in which a wake delivery legitimately appears as a user turn —

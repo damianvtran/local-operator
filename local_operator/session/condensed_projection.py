@@ -3445,7 +3445,7 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any, Any]:
             is_harness_chrome,
             is_harness_injection,
             is_hidden_tool_row,
-            is_internal_mcp_notice_row,
+            is_internal_transcript_notice_row,
         )
 
         _HARNESS_ROWS_FUNCS = (
@@ -3453,7 +3453,7 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any, Any]:
             is_hidden_tool_row,
             is_harness_chrome,
             is_harness_injection,
-            is_internal_mcp_notice_row,
+            is_internal_transcript_notice_row,
         )
     return _HARNESS_ROWS_FUNCS
 
@@ -3570,13 +3570,13 @@ def _durable_record_body_from_entry(
     supplements: bool = True,
     diff_bindings: bool = False,
 ) -> CondenseRecord | None:
-    is_binding_notice_row, is_hidden_tool_row, _, _, is_internal_mcp_notice_row = (
+    is_binding_notice_row, is_hidden_tool_row, _, _, is_internal_transcript_notice_row = (
         _harness_row_funcs()
     )
     if (
         is_binding_notice_row(entry)
         or is_hidden_tool_row(entry)
-        or is_internal_mcp_notice_row(entry)
+        or is_internal_transcript_notice_row(entry)
     ):
         return None
 

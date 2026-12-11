@@ -285,11 +285,11 @@ collapsed row shows it as `switched`, `no change` or `pending`):
   then exits by SIGINT (`$?` 130), so a shell loop around it stops too; the
   same holds for `lop send`.
 
-The target's transcript records the switch twice: the usual `[model switch]`
-notice, and a peer card whose header names the sender and whose body reads
-`[remote model switch] now on <new> (was <old>)`. The new model leads because on
-resume this card is the only trace of the switch. A `lop model` from a plain
-terminal is the sender `terminal`, and the body ends `— from a terminal in
+The target's transcript shows a peer audit card whose header names the sender
+and whose body reads `[remote model switch] now on <new> (was <old>)`. The
+harness's separate `[model switch]` instruction is only for the agent. The new
+model leads so the reader can see what was selected after resume. A `lop model`
+from a plain terminal is the sender `terminal`, and the body ends `— from a terminal in
 <dir>`; one run inside a lop session names that session. A pending local switch
 writes `switch to <new> requested (on <old> until it applies)` instead. While a
 provider fallback is serving, it names the fallback, `(on fallback <fallback>
