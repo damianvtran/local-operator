@@ -467,6 +467,9 @@ def _merge_accounting_component(
     total.cache_write_5m_tokens += component.cache_write_5m_tokens
     total.cache_write_1h_tokens += component.cache_write_1h_tokens
     total.reasoning_tokens += component.reasoning_tokens
+    total.reasoning_tokens_reported = bool(
+        total.reasoning_tokens_reported and component.reasoning_tokens_reported
+    )
     if component.context_tokens is not None:
         total.context_tokens = component.context_tokens
     # The moment survives a merge only while EVERY call folded into this row

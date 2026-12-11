@@ -2369,6 +2369,53 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     assert "healthy checks, progress. Nothing actionable means `no_reply`." in bare
 
 
+def test_background_job_completion_guidance_is_gated_on_wait_tool() -> None:
+    """Spec §2.3: model-facing job-completion clarification renders ONLY when
+    the session holds ``wait`` (never describing ``wait`` to roles lacking it)."""
+    guidance = (
+        "Starting a required job is not finishing it. Do other independent work, "
+        "then wait for its result and verify it before answering. If the user "
+        "asked only to start the job, report the job ID instead."
+    )
+
+    def _tools_region_defects(head: str) -> list[str]:
+        end_marker = "### Resources" if "### Resources" in head else "### Deciding and asking"
+        region = head[head.index("## Tools") : head.index(end_marker)]
+        defects: list[str] = []
+        for line in region.splitlines():
+            if "  " in line or line.startswith(" ") or line.endswith(" "):
+                defects.append(f"spacing: {line!r}")
+            if glued := _GLUED_JOIN.search(line):
+                defects.append(f"glued at {glued.start()}: {line!r}")
+        return defects
+
+    for tools_with_wait in (
+        ["wait"],
+        ["jobs", "wait"],
+        ["bash", "jobs", "wait"],
+        ["task", "wait"],
+        ["read", "eval", "wait"],
+    ):
+        head = _gated_blocks(tools_with_wait)[0]
+        assert guidance in head, tools_with_wait
+        assert _tools_region_defects(head) == [], tools_with_wait
+
+    # Deferred ``wait`` still counts as held.
+    deferred_head = _gated_blocks(["read", "bash", "wait"], deferred_tools=("wait",))[0]
+    assert guidance in deferred_head
+
+    # Roles lacking ``wait`` (including ``jobs``-only or ``bash``-only) omit it.
+    for tools_without_wait in (
+        ["read", "bash"],
+        ["read", "bash", "jobs"],
+        ["read", "grep"],
+        ["mcp__bd_search"],
+    ):
+        head = _gated_blocks(tools_without_wait)[0]
+        assert guidance not in head, tools_without_wait
+        assert _tools_region_defects(head) == [], tools_without_wait
+
+
 # ---------------------------------------------------------------------------
 # Operator-gated items must never be parked silently
 #

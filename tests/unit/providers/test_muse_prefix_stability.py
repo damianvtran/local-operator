@@ -348,13 +348,11 @@ async def test_native_continuation_intact_aliases_and_scope(mismatch):
             req.model_copy(update={"messages": [*req.messages, Message.user("Continue.")]})
         )
         equal(encoded(first["input"]), encoded(later["input"][: len(first["input"])]))
-        # The adapter aliases native call names in-place through the parent
-        # input list. Pin the opaque item and all other call fields intact,
-        # without claiming whole-payload immutability the shipped path lacks.
+        # Native replay normalization deep-copies items before normalizing
+        # ``summary: []`` and aliasing tool names, so persisted
+        # ``provider_payload`` stays byte-identical across sends.
         assert assistant.provider_payload is not None
-        expected_payload = copy.deepcopy(before)
-        expected_payload["native_replay"]["items"][1]["name"] = expected_call["name"]
-        equal(expected_payload, assistant.provider_payload)
+        equal(before, assistant.provider_payload)
         altered = req.model_copy(deep=True)
         altered.messages[2].content = [TextContent(text="edited early result")]
         changed = await wire.send(altered)
