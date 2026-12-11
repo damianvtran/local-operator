@@ -31547,8 +31547,15 @@ class Session:
         provider: str = "",
         model: str = "",
         failover_from: str = "",
-    ) -> None:
+    ) -> bool:
         """Persist and surface WHY the session last failed.
+
+        Returns whether the row LANDED (transcript and live context): ``False``
+        for a disposed session, an empty ``raw`` or a failed transcript write.
+        Most callers have nothing to do with the answer; the cwd-move hold does
+        — its marker records "already announced", and that must not be written
+        over a notice that was never recorded (``_record_cwd_move_hold`` in
+        ``session.runtime.server``).
 
         The failover cascade rotates credentials and models and its notices
         reach the UI, but without this the MODEL never learned the
@@ -31615,7 +31622,7 @@ class Session:
         from local_operator.incidents import format_incident_message
 
         if self._disposed or not raw:
-            return
+            return False
         failing_provider = provider or self._model.provider
         failing_model_id = model or self._model.model_id
         # THE SELECTION, stated by the one object that owns it. The failover
@@ -31673,6 +31680,8 @@ class Session:
                 self._append_or_park_journal(message)
         except OSError:
             logger.warning("could not journal session incident", exc_info=True)
+            return False
+        return True
 
     async def _journal_cut_off_once(self, token: str, reason: str, cause: str) -> None:
         """Narrate one run's cut-off into the transcript, at most once.

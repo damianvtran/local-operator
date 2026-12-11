@@ -525,7 +525,15 @@ def _default_session_factory(
     from local_operator.agents import AgentRegistry  # lazy: heavy module
 
     agent_registry = AgentRegistry(base_dir)
-    return create_session(session_args, config_manager, agent_registry)
+    # A RESUME STARTS IN THE SESSION'S RECORDED DIRECTORY, exactly as the
+    # foreground factory's does. This call was missing here, so the detached
+    # route -- which is what the ``sessions`` tool's ``resume`` launches -- built
+    # the session wherever the launcher stood and its boot settled a handed-off
+    # move ``superseded`` (see ``exec_session.resume_start_cwd``).
+    from local_operator.exec_session import resume_start_cwd
+
+    session_cwd = resume_start_cwd(base_dir, parsed.resume)
+    return create_session(session_args, config_manager, agent_registry, cwd=session_cwd)
 
 
 def run(
