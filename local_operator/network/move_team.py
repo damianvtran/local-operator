@@ -654,32 +654,35 @@ def read_local_attachment(directory: Path) -> SessionAttachment | None:
     return _attachment(directory, _local_binding(directory))
 
 
+def _record_digest_shape(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _role_record_shape(value: Any) -> bool:
+    """A complete authority row, with no implicit value for any permission flag."""
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("name"), str)
+        and isinstance(value.get("id"), str)
+        and (
+            (value.get("kind") == PLAIN_ROLE and value.get("digest") == "")
+            or (
+                value.get("kind") in ("role", "seed", "specialist")
+                and _record_digest_shape(value.get("digest"))
+            )
+        )
+        and isinstance(value.get("pins"), list)
+        and all(isinstance(pin, str) for pin in value["pins"])
+        and all(
+            type(value.get(key)) is bool
+            for key in ("readonly_shell", "unrestricted_tools", "may_delegate")
+        )
+    )
+
+
 def _restore_record_shape(expected: Any) -> bool:
     """Evidence for copy only: a malformed ceiling must not masquerade as an edit."""
     from local_operator.teams import MAX_ORG_DEPTH, validate_team_id
-
-    def digest(value: Any) -> bool:
-        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-    def role(value: Any) -> bool:
-        return (
-            isinstance(value, dict)
-            and isinstance(value.get("name"), str)
-            and isinstance(value.get("id"), str)
-            and (
-                (value.get("kind") == PLAIN_ROLE and value.get("digest") == "")
-                or (
-                    value.get("kind") in ("role", "seed", "specialist")
-                    and digest(value.get("digest"))
-                )
-            )
-            and isinstance(value.get("pins"), list)
-            and all(isinstance(pin, str) for pin in value["pins"])
-            and all(
-                type(value.get(key)) is bool
-                for key in ("readonly_shell", "unrestricted_tools", "may_delegate")
-            )
-        )
 
     if not isinstance(expected, dict) or not isinstance(expected.get("id"), str):
         return False
@@ -689,13 +692,13 @@ def _restore_record_shape(expected: Any) -> bool:
         return False
     graph = expected.get("delegation")
     return (
-        digest(expected.get("digest"))
-        and role(expected.get("manager"))
+        _record_digest_shape(expected.get("digest"))
+        and _role_record_shape(expected.get("manager"))
         and isinstance(graph, dict)
         and type(graph.get("max_depth")) is int
         and 1 <= graph["max_depth"] <= MAX_ORG_DEPTH
         and isinstance(graph.get("roles"), dict)
-        and all(role(record) for record in graph["roles"].values())
+        and all(_role_record_shape(record) for record in graph["roles"].values())
         and isinstance(graph.get("teams"), dict)
         and all(
             record == _ABSENT_TEAM
@@ -703,8 +706,8 @@ def _restore_record_shape(expected: Any) -> bool:
                 isinstance(record, dict)
                 and isinstance(record.get("id"), str)
                 and bool(record["id"])
-                and digest(record.get("digest"))
-                and digest(record.get("structure"))
+                and _record_digest_shape(record.get("digest"))
+                and _record_digest_shape(record.get("structure"))
             )
             for record in graph["teams"].values()
         )
@@ -2186,35 +2189,37 @@ def _added_role_beyond_record(meta: dict[str, Any], recorded: list[Any]) -> str 
     scout row recording ``bash`` (seed 1.3.0, or a 1.2.0 binding normalised
     by :func:`_floor_shell_pin_only`) lifted the added-role cap to an
     exec-tier host shell (PR #5126 security round 1, S-1). A confined added
-    role still counts every row: its own shell is confined by the same floor.
+    role can count any valid row: its own shell is confined by the same floor.
     """
-    rows = [row for row in recorded if isinstance(row, dict)]
+    # Prior-only roles did not go through a live role comparison. No part of
+    # an incomplete or malformed row can attest to authority for an added role.
+    rows = [row for row in recorded if _role_record_shape(row)]
     name = meta["name"]
     if not rows:
         return f"added role {name!r} has no recorded ceiling to compare with"
     confined_added = meta["readonly_shell"] is True
 
     def vouches_for_shell(row: dict[str, Any]) -> bool:
-        return confined_added or row.get("readonly_shell") is not True
+        return confined_added or row["readonly_shell"] is False
 
-    unrestricted = [row for row in rows if row.get("unrestricted_tools") is True]
+    unrestricted = [row for row in rows if row["unrestricted_tools"]]
     unrestricted_shell = any(vouches_for_shell(row) for row in unrestricted)
     if meta["unrestricted_tools"] and not unrestricted_shell:
         return f"added role {name!r} has unrestricted tools, wider than every recorded role"
     pins = {
         pin
         for row in rows
-        for pin in row.get("pins") or ()
-        if isinstance(pin, str) and (pin != _FLOOR_SHELL_PIN or vouches_for_shell(row))
+        for pin in row["pins"]
+        if pin != _FLOOR_SHELL_PIN or vouches_for_shell(row)
     }
     extra = sorted(set(meta["pins"]) - pins)
     if unrestricted:
         extra = [pin for pin in extra if pin == _FLOOR_SHELL_PIN and not unrestricted_shell]
     if extra:
         return f"added role {name!r} pins tools no recorded role has: {', '.join(extra)}"
-    if meta["may_delegate"] and not any(row.get("may_delegate") is True for row in rows):
+    if meta["may_delegate"] and not any(row["may_delegate"] for row in rows):
         return f"added role {name!r} may delegate, which no recorded role may"
-    if not meta["readonly_shell"] and all(row.get("readonly_shell") is True for row in rows):
+    if not any(vouches_for_shell(row) for row in rows):
         return f"added role {name!r} has an unconfined shell, unlike every recorded role"
     return None
 

@@ -66,6 +66,7 @@ def _bound_scout(
     *,
     old_prose: bool = True,
     lead_tools: str = "read,bash,todo",
+    reviewer_tools: str | None = "read,grep",
     pre_shell: bool = True,
 ) -> tuple[Path, list[str], str]:
     """Bind ``TEAM`` (manager ``lead``; members ``reviewer`` and the scout)
@@ -88,7 +89,8 @@ def _bound_scout(
     for name in ("lead", "reviewer"):
         _role(agents, name, f"Original {name} brief.")
     _set_tags(root, "lead", ["role", f"tools:{lead_tools}", "delegate:yes"])
-    _set_tags(root, "reviewer", ["role", "tools:read,grep"])
+    reviewer_tags = ["role"] if reviewer_tools is None else ["role", f"tools:{reviewer_tools}"]
+    _set_tags(root, "reviewer", reviewer_tags)
     team = TeamRegistry(root).create_team(
         TeamEditFields(
             name=TEAM,
@@ -330,19 +332,19 @@ def test_a_pin_dropped_with_the_bash_pin_reads_as_narrowed(
 # ---------------------------------------------------------------------------
 
 
-def _approve_added(root: Path, name: str, tools: str) -> str:
-    """Create role ``name`` pinned to ``tools`` and APPLY an operator-decided
-    team proposal adding it to ``TEAM`` (the desktop accept path)."""
+def _approve_added(root: Path, name: str, tools: str | None, *, remove: str | None = None) -> str:
+    """Create role ``name`` and APPLY an operator-decided team proposal adding
+    it to ``TEAM`` (the desktop accept path), optionally replacing a slot."""
     from local_operator import profile_approval, profile_proposals
 
     agents = AgentRegistry(root)
     _role(agents, name, f"{name} brief.")
-    _set_tags(root, name, ["role", f"tools:{tools}"])
+    _set_tags(root, name, ["role"] if tools is None else ["role", f"tools:{tools}"])
     team = TeamRegistry(root).get_team_by_name(TEAM)
     assert team is not None
     before = profile_approval.snapshot(root, "team", team.id)
     assert before is not None
-    members = [*team.members, TeamMember(role=name)]
+    members = [m for m in team.members if m.role != remove] + [TeamMember(role=name)]
     after = {**before, "members": [m.model_dump(mode="json") for m in members]}
     proposal = profile_proposals.file(
         root,
@@ -392,9 +394,74 @@ def test_an_unconfined_recorded_shell_still_licenses_the_added_role(tmp_path: Pa
     assert (builder["pins"], builder["readonly_shell"]) == (["bash", "read"], False)
 
 
+@pytest.mark.parametrize(
+    ("tools", "fields", "refusal"),
+    [
+        pytest.param(
+            "read,bash",
+            {"readonly_shell": None},
+            "pins tools no recorded role has: bash",
+            id="missing-confinement-pin",
+        ),
+        pytest.param(
+            None,
+            {"readonly_shell": "unknown"},
+            "has unrestricted tools",
+            id="unknown-confinement-unrestricted",
+        ),
+        pytest.param(
+            "read,write",
+            {"may_delegate": None},
+            "pins tools no recorded role has: write",
+            id="incomplete-row-non-shell-pin",
+        ),
+        pytest.param(
+            None, {"kind": "unknown"}, "has unrestricted tools", id="unknown-kind-unrestricted"
+        ),
+        pytest.param("read,bash", {}, None, id="valid-explicit-unconfined-pin"),
+        pytest.param(None, {}, None, id="valid-explicit-unconfined-unrestricted"),
+    ],
+)
+def test_added_role_requires_well_formed_recorded_authority(
+    tmp_path: Path, tools: str | None, fields: dict[str, str | None], refusal: str | None
+) -> None:
+    directory, _, _ = _bound_scout(tmp_path, lead_tools="read,todo", reviewer_tools=tools)
+    path = directory / LOCAL_BINDING_NAME
+    envelope = json.loads(path.read_text())
+    reviewer = envelope[KEY]["delegation"]["roles"]["reviewer"]
+    assert reviewer["readonly_shell"] is False
+    assert reviewer["unrestricted_tools"] == (tools is None)
+    # A removed role has no live comparison, so its persisted row is the only
+    # evidence that can license its permissions for the replacement.
+    for key, value in fields.items():
+        if value is None:
+            del reviewer[key]
+        else:
+            reviewer[key] = value
+    if fields:
+        path.write_text(json.dumps(envelope))
+
+    pid = _approve_added(tmp_path, "builder", tools, remove="reviewer")
+    if refusal is not None:
+        _refuses(tmp_path, directory, f"added role 'builder' {refusal}")
+        return
+
+    record = _restore(tmp_path, directory).rederived
+    assert record is not None and pid in record["reason"]
+    roles = _binding(directory)["delegation"]["roles"]
+    assert "reviewer" not in roles
+    builder = roles["builder"]
+    assert builder["pins"] == reviewer["pins"]
+    assert builder["readonly_shell"] is False
+    assert builder["unrestricted_tools"] == reviewer["unrestricted_tools"]
+
+
 def _ceiling_row(name: str, pins: list[str], *, confined: bool, unrestricted: bool = False) -> Any:
     return {
         "name": name,
+        "id": f"fixture-{name}",
+        "kind": "role",
+        "digest": "0" * 64,
         "pins": pins,
         "unrestricted_tools": unrestricted,
         "may_delegate": False,
