@@ -1286,8 +1286,9 @@ agents/sessions never fight over one surface:
   used — with handles REDACTED (`bridge:123:abc…`). Your entry is marked
   `(yours)`. Listings are awareness only: you can identify and close your
   pinned tab, but cannot drive or close another session's redacted tab.
-- **Close finished scratch tabs before your final answer.** Screenshots already
-  captured and dev servers still running are not reasons to keep a tab.
+- **Close before your final answer when the tab is no longer needed.**
+  Screenshots already captured and dev servers still running are not reasons to
+  keep a tab.
 - **Protect a human handoff before you respond.** Use `ask` with
   `browser_handoff=true` for an action in the exact tab, or `retain` with a
   reason for review without an Ask. Check that the handoff succeeded, skip
@@ -1315,9 +1316,11 @@ Before the final answer, check:
    — see "Subagents: a tab for a human belongs with the parent".
 
 If `close` refuses a pending browser handoff, the tab was not closed. For
-other errors, read the result: a host can retain ownership for a retry or
-report that it dropped a stale handle. Do not try to close redacted tabs from
-`tabs` as a substitute.
+other errors, read the result. If the host reports that it dropped a stale
+handle, say the close failed and the handle was dropped. If the host retains
+ownership for a retry, report the error and retained ownership instead; do not
+claim the tab closed or the handle was dropped. Do not try to close redacted
+tabs from `tabs` as a substitute.
 
 ### Sharing a tab with the user (desktop app)
 
