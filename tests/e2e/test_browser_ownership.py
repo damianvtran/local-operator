@@ -1096,7 +1096,9 @@ async def _open(session: Session, url: str = "https://example.test/") -> Any:
     return opened
 
 
-async def _ask(session: Session, *, handoff: bool, qid: str = "signin") -> str:
+async def _ask(
+    session: Session, *, handoff: bool, qid: str = "signin", legacy: bool = False
+) -> str:
     asked = await _tool(
         session,
         f"synthetic-ask-{qid}",
@@ -1113,7 +1115,11 @@ async def _ask(session: Session, *, handoff: bool, qid: str = "signin") -> str:
         },
     )
     assert not asked.is_error, asked.text
-    assert bool((asked.details or {}).get("browser_handoff")) is handoff
+    assert bool((asked.details or {}).get("browser_handoff")) is (handoff and not legacy)
+    if legacy:
+        assert "NOT held" in asked.text and "cannot enforce retention" in asked.text
+    elif handoff:
+        assert "Browser handoff held in the paired extension" in asked.text
     return str(asked.details["ask_id"])
 
 
@@ -1265,26 +1271,93 @@ async def test_handoff_for_origin_a_does_not_hold_the_tab_on_origin_b(
 
 
 @pytest.mark.asyncio
-async def test_owner_close_wins_over_a_pending_handoff(
+async def test_routine_close_refuses_pending_handoff_and_same_tab_survives_retirement(
     protocol_peer: tuple[int, str], headless_tui_env: Path
 ) -> None:
     session = _asking_session(headless_tui_env)
+    directory = session._browser.resource.directory
     try:
         await _open(session)
-        await _ask(session, handoff=True)
-        closed = await _tool(session, "synthetic-close", "browser", {"action": "close"})
-        assert not closed.is_error, closed.text
-        assert _control(protocol_peer)["tabs"] == 0
-        from local_operator.browser_bridge.resources import ASK_HANDOFFS_FIELD
+        held = session._browser.surface_id
+        ask_id = await _ask(session, handoff=True)
+        refused = await _tool(session, "synthetic-close", "browser", {"action": "close"})
+        assert refused.is_error and "pending browser handoff" in refused.text, refused.text
+        assert "release" in refused.text
+        assert session._browser.surface_id == held
+        assert _control(protocol_peer)["tabs"] == 1
 
-        assert not session._browser.resource.record.get("retention")
-        assert ASK_HANDOFFS_FIELD not in session._browser.resource.record
-        await _open(session, "https://next.example.test/")
+        from local_operator.tools.eval import execute_eval
+
+        async def dispatch(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            assert name == "browser"
+            receipt = await _tool(session, "batched-close", name, args)
+            return receipt.model_dump(mode="json")
+
+        # Exercise the actual eval worker's tool.steps path and its stop rule.
+        # A second step must not navigate the held tab after close is refused.
+        context = session._build_tool_context().model_copy(update={"dispatch_tool": dispatch})
+        _control(protocol_peer, captureCalls=True)
+        batched = await execute_eval(
+            "synthetic-steps",
+            {
+                "code": (
+                    "r = tool.steps('browser', [{'action': 'close'}, "
+                    "{'action': 'goto', 'url': 'https://elsewhere.test/'}])\n"
+                    "print(r.ok, len(r))"
+                )
+            },
+            None,
+            None,
+            context,
+        )
+        assert not batched.is_error and "False 1" in batched.text, batched.text
+        assert _control(protocol_peer)["calls"] == [], "no tool should reach the host"
     finally:
         await session.dispose()
-    # The ask is still open, but its binding died with the closed tab: the
-    # new, unbound tab closes at disposal.
-    assert _control(protocol_peer)["tabs"] == 0
+    assert _control(protocol_peer)["tabs"] == 1
+    _control(protocol_peer, restartWorker=True)
+
+    successor = _asking_session(headless_tui_env)
+    try:
+        snap = await _tool(successor, "synthetic-snapshot", "browser", {"action": "snapshot"})
+        assert not snap.is_error, snap.text
+        assert successor._browser.surface_id == held
+        _settle_ask(directory, ask_id)
+        closed = await _tool(successor, "synthetic-close-settled", "browser", {"action": "close"})
+        assert not closed.is_error, closed.text
+        assert not successor._browser.surface_id
+        assert _control(protocol_peer)["tabs"] == 0
+    finally:
+        await successor.dispose()
+
+
+@pytest.mark.asyncio
+async def test_retain_requires_a_tab_and_explicit_review_survives_retirement(
+    protocol_peer: tuple[int, str], headless_tui_env: Path
+) -> None:
+    session = _asking_session(headless_tui_env)
+    retain = {"action": "retain", "text": "review the draft"}
+    try:
+        empty = await _tool(session, "synthetic-empty-retain", "browser", retain)
+        assert empty.is_error and "open" in empty.text, empty.text
+        await _open(session)
+        held = session._browser.surface_id
+        retained = await _tool(session, "synthetic-review-retain", "browser", retain)
+        assert not retained.is_error and "retained" in retained.text, retained.text
+    finally:
+        await session.dispose()
+    assert _control(protocol_peer)["tabs"] == 1
+
+    successor = _asking_session(headless_tui_env)
+    try:
+        snap = await _tool(successor, "review-snapshot", "browser", {"action": "snapshot"})
+        assert not snap.is_error and successor._browser.surface_id == held, snap.text
+        # An explicit review retain (without a handoff ask) still permits the
+        # owner to close directly, as it did before the ask admission gate.
+        closed = await _tool(successor, "synthetic-review-close", "browser", {"action": "close"})
+        assert not closed.is_error and _control(protocol_peer)["tabs"] == 0, closed.text
+    finally:
+        await successor.dispose()
 
 
 @pytest.mark.asyncio
@@ -1331,8 +1404,9 @@ async def test_another_session_cannot_reach_a_tab_held_for_a_handoff(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_after_release", [False, True])
 async def test_explicit_release_stays_released_through_disposal(
-    protocol_peer: tuple[int, str], headless_tui_env: Path
+    protocol_peer: tuple[int, str], headless_tui_env: Path, close_after_release: bool
 ) -> None:
     """QA Q2: after the owner's `release`, disposal must not re-add the hold."""
     session = _asking_session(headless_tui_env)
@@ -1341,9 +1415,70 @@ async def test_explicit_release_stays_released_through_disposal(
         await _ask(session, handoff=True)
         released = await _tool(session, "synthetic-release", "browser", {"action": "release"})
         assert not released.is_error, released.text
+        if close_after_release:
+            closed = await _tool(session, "synthetic-close", "browser", {"action": "close"})
+            assert not closed.is_error and _control(protocol_peer)["tabs"] == 0, closed.text
     finally:
         await session.dispose()
     assert _control(protocol_peer)["tabs"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["none", "ordinary", "other-origin", "legacy"])
+async def test_close_without_an_applicable_handoff_sends_only_close(
+    protocol_peer: tuple[int, str], headless_tui_env: Path, binding: str
+) -> None:
+    session = _asking_session(headless_tui_env)
+    try:
+        if binding == "legacy":
+            _control(protocol_peer, oldExtension=True)
+        await _open(session)
+        if binding != "none":
+            await _ask(session, handoff=binding != "ordinary", legacy=binding == "legacy")
+        if binding == "other-origin":
+            moved = await _tool(
+                session, "goto-other", "browser", {"action": "goto", "url": "https://other.test/"}
+            )
+            assert not moved.is_error, moved.text
+        _control(protocol_peer, captureCalls=True)
+        closed = await _tool(session, "synthetic-close", "browser", {"action": "close"})
+        assert not closed.is_error, closed.text
+        host = _control(protocol_peer)
+        assert host["tabs"] == 0
+        assert host["calls"] == [{"method": "close", "has_tab": True}]
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unreadable_ask_journal_only_holds_until_the_bound_deadline(
+    protocol_peer: tuple[int, str], headless_tui_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.asks import store
+    from local_operator.browser_bridge import resources
+
+    session = _asking_session(headless_tui_env)
+    try:
+        await _open(session)
+        await _ask(session, handoff=True)
+        resource = session._browser.resource
+        deadline = resource.record[resources.ASK_HANDOFFS_FIELD][0]["expires_at"]
+        log = store.asks_log_path(resource.directory)
+        saved = log.with_suffix(".saved")
+        log.rename(saved)
+        log.mkdir()  # strict read fails with IsADirectoryError, not an empty journal
+        try:
+            refused = await _tool(session, "synthetic-early-close", "browser", {"action": "close"})
+            assert refused.is_error and "pending browser handoff" in refused.text, refused.text
+            assert _control(protocol_peer)["tabs"] == 1
+            monkeypatch.setattr(resources, "_now_ms", lambda: deadline)
+            closed = await _tool(session, "synthetic-expired-close", "browser", {"action": "close"})
+            assert not closed.is_error and _control(protocol_peer)["tabs"] == 0, closed.text
+        finally:
+            log.rmdir()
+            saved.rename(log)
+    finally:
+        await session.dispose()
 
 
 # -- the reopen floor: no flag, the tab closes, the next run reopens it -------

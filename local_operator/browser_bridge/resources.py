@@ -1916,26 +1916,51 @@ class BrowserResource:
             self.assert_current()
             self._save()
 
+    def _open_handoff_ids(self) -> set[str] | None:
+        try:
+            return open_ask_ids(self.directory)
+        except (OSError, ValueError):
+            # An unreadable log is not evidence that the human is done.
+            return None
+
     def _live_handoffs(self, open_ids: set[str] | None) -> list[dict[str, Any]]:
-        """Bindings that still hold. ``open_ids=None`` means the ask log could not
-        be read: every binding on the same tab and origin is kept, because the
-        safe failure for a tab a person may be using is to keep it (its own
-        deadline still bounds the hold), never to close it on a guess."""
+        """Match the exact tab and last observed origin, even if the log is unreadable."""
         surface = str(self.record.get("surface_id", ""))
         origin = str(self.record.get(SURFACE_ORIGIN_FIELD, ""))
-        if not surface:
+        if not (surface and origin):
             return []
-        return [
-            b
-            for b in self.record.get(ASK_HANDOFFS_FIELD, [])
-            if isinstance(b, dict)
-            and (open_ids is None or b.get("ask_id") in open_ids)
-            and b.get("surface_id") == surface
-            # Origin isolation: a binding made for origin A never holds the tab
-            # once the agent has seen it on origin B (or lost track of where it
-            # is). Both sides must be known and equal.
-            and b.get("origin") and b.get("origin") == origin
-        ]
+        now = _now_ms()
+        live = []
+        for binding in self.record.get(ASK_HANDOFFS_FIELD, []):
+            if not isinstance(binding, dict):
+                continue
+            ask_id = binding.get("ask_id")
+            if not isinstance(ask_id, str) or not ask_id:
+                continue
+            if open_ids is not None and ask_id not in open_ids:
+                continue
+            if binding.get("surface_id") != surface or binding.get("origin") != origin:
+                continue
+            # Unlike the journal's fold, the unreadable-log fallback would
+            # otherwise keep an expired binding. The deadline is private and
+            # was copied from the same receipt at bind time.
+            deadline = binding.get("expires_at")
+            if type(deadline) is int and deadline <= now:
+                continue
+            live.append(binding)
+        return live
+
+    def has_pending_ask_handoff(self, surface: str) -> bool:
+        """Close admission, under the resource lock; no host or journal read on unbound tabs."""
+        if (
+            not surface
+            or self.record.get("surface_id") != surface
+            or not self.record.get(ASK_HANDOFFS_FIELD)
+            or self.ownership_mode() is False
+        ):
+            return False
+        self.assert_current()
+        return bool(self._live_handoffs(self._open_handoff_ids()))
 
     async def _refresh_ask_hold(self, *, may_add: bool) -> None:
         """Make this scope's pending-ask hold match its live handoff bindings.
@@ -1960,11 +1985,7 @@ class BrowserResource:
             return
         if not current and not self.record.get(ASK_HANDOFFS_FIELD):
             return
-        open_ids: set[str] | None
-        try:
-            open_ids = open_ask_ids(self.directory)
-        except (OSError, ValueError):
-            open_ids = None
+        open_ids = self._open_handoff_ids()
         live = self._live_handoffs(open_ids)
         if live != self.record.get(ASK_HANDOFFS_FIELD):
             if live:
@@ -1999,7 +2020,7 @@ class BrowserResource:
             await self._release_ask_hold()
 
     async def drop_ask_handoffs(self) -> None:
-        """The owner's explicit ``close`` wins: forget every binding, lift the hold."""
+        """After an admitted close: forget every binding and lift any old ask hold."""
         had_hold = is_ask_hold(self.record.get("retention"))
         if self.record.pop(ASK_HANDOFFS_FIELD, None) is not None and not had_hold:
             self._save()

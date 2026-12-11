@@ -189,6 +189,8 @@ async def _ask(
     *,
     explicit: bool,
     confinement_root: str | None = None,
+    held: bool | None = None,
+    unverified: bool = False,
 ) -> str:
     context = _context(queue, browser, confinement_root=confinement_root)
     args: dict[str, Any] = {"questions": _questions(qid)}
@@ -197,6 +199,14 @@ async def _ask(
     result = await execute_ask(f"synthetic-{qid}", args, None, None, context)
     assert not result.is_error, result.text
     assert result.details is not None
+    if held is not None:
+        assert bool(result.details.get("browser_handoff")) is held, result.text
+        assert (
+            "Browser handoff held in the desktop Browser Canvas" if held else "NOT held"
+        ) in result.text
+        assert "private-query" not in result.text and HANDLE not in result.text
+    if unverified:
+        assert "did not verify a live tab" in result.text
     return result.details["ask_id"]
 
 
@@ -213,7 +223,7 @@ async def test_explicit_dispatch_reaches_desktop_attach_and_aggregate_without_ta
     try:
         await _browser(queue, browser, "open", url=ORIGIN, backend="ui")
         ui_host.calls.clear()
-        explicit = await _ask(queue, browser, "explicit", explicit=True)
+        explicit = await _ask(queue, browser, "explicit", explicit=True, held=True)
         implicit = await _ask(queue, browser, "ordinary", explicit=False)
         assert [method for method, _ in ui_host.calls] == ["tabs"]
         assert "url" not in ui_host.calls[0][1]
@@ -344,11 +354,57 @@ async def test_closed_browser_tab_does_not_advertise_the_cached_handoff(owned_ui
 
 
 @pytest.mark.asyncio
+async def test_unknown_desktop_probe_does_not_undo_a_local_hold(
+    owned_ui: _OwnedUi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.browser_bridge import resources
+
+    monkeypatch.setattr(resources, "_now_ms", lambda: NOW)
+    queue, browser, host = owned_ui
+    host.refusal = "internal"  # A transient or older host may not supply the shortcut.
+    ask_id = await _ask(queue, browser, "unverified", explicit=True, held=True, unverified=True)
+    assert "browser_handoff" not in _by_id(queue.projection())[ask_id]
+    browser.resource.ownership = None  # Unknown, not proven to be a legacy host.
+    host.calls.clear()
+    refusal = await execute_browser(
+        "synthetic-cleanup", {"action": "close"}, None, None, _context(queue, browser)
+    )
+    assert refusal.is_error and "pending browser handoff" in refusal.text
+    assert host.calls == [] and host.live and browser.surface_id == HANDLE
+
+
+@pytest.mark.asyncio
+async def test_desktop_owner_close_is_refused_but_manual_removal_reconciles(
+    owned_ui: _OwnedUi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.browser_bridge import resources
+
+    monkeypatch.setattr(resources, "_now_ms", lambda: NOW)
+    queue, browser, host = owned_ui
+    await _ask(queue, browser, "sign-in", explicit=True, held=True)
+    host.calls.clear()
+    refusal = await execute_browser(
+        "synthetic-cleanup", {"action": "close"}, None, None, _context(queue, browser)
+    )
+    assert refusal.is_error and "pending browser handoff" in refusal.text
+    assert host.calls == [] and host.live and browser.surface_id == HANDLE
+    # Model a manual close, then reconcile the underlying ownership record
+    # without asking the browser tool's separate reopen floor for a new tab.
+    host.live = False
+    async with browser.resource.lock:
+        recovered = await browser.resource.recover()
+    assert recovered.get("state") == "closed" and not recovered.get("tab")
+    assert not browser.resource.record["surface_id"] and not host.live
+    assert [method for method, _ in host.calls] == ["owner_recover"]
+    assert resources.ASK_HANDOFFS_FIELD not in browser.resource.record
+
+
+@pytest.mark.asyncio
 async def test_autonomous_origin_change_updates_only_the_explicit_hint(owned_ui: _OwnedUi) -> None:
     queue, browser, host = owned_ui
     # Model a completed redirect in the host, without a browser tool action.
     host.url = "https://payment.example.test/private-payment?flow=not-for-wire"
-    ask_id = await _ask(queue, browser, "redirect", explicit=True)
+    ask_id = await _ask(queue, browser, "redirect", explicit=True, held=False)
     event = _by_id(store.read_events(queue.session_dir))[ask_id]
     hint = {
         "surface": "ui:7",

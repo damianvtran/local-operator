@@ -106,25 +106,27 @@ eight-tab cap. Use `browser action=recover` in the same durable session after
 an interrupted operation or resume; it cannot adopt a listed foreign handle.
 Then retry `close` or continue the owned interaction.
 
-Use `browser action=retain text="pending login"` (or another specific reason)
-when the user must finish an interaction in that exact tab, or explicitly asks
-to keep it. `release` clears that hold and completes any pending terminal
-cleanup. Ordinary assistant final messages and idle sessions are not terminal
-lifecycle evidence. Running jobs, paused work, and pending approvals are not
-orphans.
+When you ask the user to act in your exact tab (sign in, approve, finish a
+form), use `ask` with `browser_handoff=true`. Check the receipt: a queued Ask
+alone does not mean the tab is held. A successful handoff binds only that tab
+and its last observed origin. Normal `browser close` refuses while the binding
+is pending, and runtime retirement or restart keeps the tab (`retained:
+pending ask <id>` in `lop browser tabs`) so the next run can reach it. Do not
+send a routine close for a tab the user still needs. When the Ask settles
+(answered, declined, withdrawn or past its deadline), or you observe the tab
+on another origin, ordinary cleanup applies. To abandon a pending handoff
+intentionally, use `release` before `close`; the user can always close the tab
+in their browser. Other asks never create or release this hold.
 
-When you ask the user to act in your tab (sign in, approve, finish a form),
-pass `browser_handoff=true` to `ask`. That binds THIS ask to the exact tab and
-the origin it currently shows: if the runtime is retired, restarted or exits
-before the answer, disposal keeps that tab (`retained: pending ask <id>` in
-`lop browser tabs`) instead of closing it, and the next run re-addresses the
-same tab. The hold lifts by itself when that ask settles (answered, declined,
-withdrawn or past its deadline), when you `close` the tab, or when you drive
-it to another origin; ordinary cleanup then applies. Other asks never create
-or release it. It never focuses the tab, never touches an explicit `retain`,
-and past its deadline it no longer blocks `lop browser cleanup`. A legacy
-extension without the ownership lifecycle cannot hold a tab and still closes
-it.
+Before offering a tab for review without an Ask, or when the user asks to
+keep it, use `browser action=retain text="review the draft"` or give another
+specific reason. Verify the result confirms an actual retention before saying
+it stays open. Tell the user where to find it (the desktop app's Browser
+Canvas or the paired extension's browser), without sharing a private URL.
+`release` clears retention and completes any pending terminal cleanup.
+A legacy extension reports local intent only; it cannot enforce retention.
+Ordinary final messages and idle sessions are not terminal lifecycle evidence.
+Running jobs, paused work, and pending approvals are not orphans.
 
 ### Subagents: a tab for a human belongs with the parent
 
@@ -1281,14 +1283,14 @@ agents/sessions never fight over one surface:
   used — with handles REDACTED (`bridge:123:abc…`). Your entry is marked
   `(yours)`. Listings are awareness only: you can identify and close your
   pinned tab, but cannot drive or close another session's redacted tab.
-- **Close before your final answer.** Once the task or turn no longer needs the
-  surface, call `browser` with `action=close` before responding. Screenshots
-  already captured and dev servers still running are not reasons to keep it.
-- **Leave it open only for an explicit need:** the user asked you to, user
-  action/login/approval is pending in that exact tab, or the next immediate
-  turn must continue it. Say what remains, then close promptly when resolved.
-  A user-provided tab follows the same rule: it remains only on explicit
-  request or while that interaction is pending.
+- **Close finished scratch tabs before your final answer.** Screenshots already
+  captured and dev servers still running are not reasons to keep a tab.
+- **Protect a human handoff before you respond.** Use `ask` with
+  `browser_handoff=true` for an action in the exact tab, or `retain` with a
+  reason for review without an Ask. Check that the handoff succeeded, skip
+  routine `close`, and say what remains and which browser hosts the tab. Close
+  promptly when the user no longer needs it. A user-provided tab follows the
+  same rule.
 - **Automatic disposal is only a fallback.** Session disposal closes an owned
   surface, but it runs only when the session process actually closes.
   Long-lived TUI/cmux processes stay alive between turns, so relying on
@@ -1302,16 +1304,17 @@ agents/sessions never fight over one surface:
 Before the final answer, check:
 
 1. Did this session open or inherit an owned surface?
-2. If yes, has `action=close` succeeded, or does one of the explicit exceptions
-   above still apply and appear in the response?
+2. If yes, either confirm `action=close` succeeded or confirm the live handoff
+   or retention succeeded and tell the user where the tab is.
 3. For subagents/reviewers, did cleanup happen before terminal handoff rather
    than waiting for the parent to dispose the child? A tab a human still needs
    is `retain`ed (handed to the parent on finish), never reported "left open"
    — see "Subagents: a tab for a human belongs with the parent".
 
-If `close` errors, the tool drops the stale handle so it cannot accidentally
-control another tab. Report that the close failed and the handle was dropped;
-do not try to close redacted tabs from `tabs` as a substitute.
+If `close` refuses a pending browser handoff, the tab was not closed. For
+other errors, read the result: a host can retain ownership for a retry or
+report that it dropped a stale handle. Do not try to close redacted tabs from
+`tabs` as a substitute.
 
 ### Sharing a tab with the user (desktop app)
 

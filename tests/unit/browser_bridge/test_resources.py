@@ -1027,9 +1027,20 @@ async def test_the_hold_label_and_deadline_are_the_bound_asks_own(
     assert record[resources.ASK_HOLD_EXPIRES_FIELD] == deadline
 
 
+def test_close_admission_does_not_carry_a_hold_to_a_recycled_tab_id(tmp_path: Path) -> None:
+    resource = _owned_tab(tmp_path)
+    _handoff(resource, "a-1")
+    assert resource.has_pending_ask_handoff(TAB)
+    replacement = "bridge:100:replacement"
+    resource.remember(replacement)
+    assert not resource.has_pending_ask_handoff(replacement)
+    assert not resource.has_pending_ask_handoff(TAB)
+
+
 @pytest.mark.asyncio
-async def test_an_unreadable_ask_log_never_reads_as_no_open_asks(
-    tmp_path: Path, bridge: BridgeFixture
+@pytest.mark.parametrize("expired", [False, True])
+async def test_unreadable_journal_honors_only_unexpired_bindings_at_disposal(
+    tmp_path: Path, bridge: BridgeFixture, monkeypatch: pytest.MonkeyPatch, expired: bool
 ) -> None:
     """R1-2: a read failure keeps the bound tab (bounded by its own deadline)
     instead of closing it as if every ask had settled."""
@@ -1042,7 +1053,11 @@ async def test_an_unreadable_ask_log_never_reads_as_no_open_asks(
     log.mkdir()  # read_bytes() now raises IsADirectoryError, an OSError
     with pytest.raises(OSError):
         resources.open_ask_ids(tmp_path)
-    assert (await resource.finish(resource.generation, "disposed")).state == "retained"
+    if expired:
+        deadline = resource.record[resources.ASK_HANDOFFS_FIELD][0]["expires_at"]
+        monkeypatch.setattr(resources, "_now_ms", lambda: deadline)
+    result = await resource.finish(resource.generation, "disposed")
+    assert result.state == ("closed" if expired else "retained")
 
 
 # -- reopen floor references -------------------------------------------------
