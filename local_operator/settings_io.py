@@ -8050,7 +8050,11 @@ def _require_keenable_confirmation(
     request = keenable_activation_request(current, setting, value=value, resetting=resetting)
     if request is None:
         return
-    if confirmation and hmac.compare_digest(str(confirmation), request.token):
+    # Compare as bytes: ``compare_digest`` raises TypeError on a non-ASCII ``str``, and a
+    # malformed confirmation must take the normal stale-refusal path, not crash the write.
+    if confirmation and hmac.compare_digest(
+        str(confirmation).encode("utf-8"), request.token.encode("utf-8")
+    ):
         return
     raise KeenableActivationUnconfirmed(
         request.notice, token=request.token, stale=bool(confirmation)
