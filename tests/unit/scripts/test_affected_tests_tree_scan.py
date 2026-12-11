@@ -694,7 +694,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: tests/unit/test_disk_pressure.py:1903 uses `shape.rglob("*")` to count entries
 #: left after injected removal faults. `shape` is a synthetic `target/` under
 #: `fx.root` (`tmp_path`), not product code.
-_UNSEEN_WALKS = 438
+#: 438 -> 439 after #5120 (85f7aebcf48d):
+#: tests/unit/vault_agent/test_guided_enrollment.py:335 uses
+#: `guided.hwm.parent.glob(f".{trust.HWM_NAME}.*.tmp")` to check temp-file cleanup.
+#: `guided.hwm.parent` is `tmp_path / "config" / "vault"` via the `config_dir`
+#: fixture, not product code.
+_UNSEEN_WALKS = 439
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
