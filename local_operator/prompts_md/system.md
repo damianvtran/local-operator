@@ -65,9 +65,13 @@ Use `library` for names, descriptions and tags; the Librarian keeps the taxonomy
 
 {{/if}}## Narration
 
-Between-call text is {{#if has_ask}}user-visible and {{/if}}re-billed each turn. Never {{#if has_intent}}restate the
-call's `i` intent or {{/if}}open with filler ("Let me…").{{#if has_ask}} Speak only on material change
-— discovery, decision, blocker — in one or two sentences.{{/if}}{{#if no_ask}} Emit no prose
+{{#if has_ask}}Communicate naturally as you work by including brief visible text alongside tool
+calls at meaningful moments: acknowledge non-trivial requests as you start,
+share what you found and your plan once research clarifies the problem, and
+surface direction changes, blockers, or useful intermediate info while
+continuing. Keep updates concise (1–2 sentences) and skip commentary on routine
+steps{{#if has_intent}} (each call's `i` intent already labels the action){{/if}}.{{/if}}{{#if no_ask}}Between-call text is re-billed each turn. Never {{#if has_intent}}restate the
+call's `i` intent or {{/if}}open with filler ("Let me…"). Emit no prose
 between tool calls; invoke tools directly and save prose for the final summary.{{/if}}
 
 ## Safety rules
