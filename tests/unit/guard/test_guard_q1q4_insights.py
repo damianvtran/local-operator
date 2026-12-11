@@ -3000,13 +3000,23 @@ def test_guard_advisory_actionability_over_native_read(
     assert "not-a-local-tool" not in json.dumps(stored)
 
 
-@pytest.mark.parametrize("returned,assessed", [(9, 9), (25, 36)])
+@pytest.mark.parametrize(
+    "returned,assessed,oversized",
+    [
+        pytest.param(1, 1, True, id="single-oversized"),
+        pytest.param(1, 1, False, id="single-rich-fit"),
+        pytest.param(9, 9, False, id="multi-complete"),
+        pytest.param(25, 36, False, id="multi-paginated"),
+    ],
+)
 def test_guard_diagnostics_budget_survives_responses_wire(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     guard_server: _GuardQ1Q4Server,
     returned: int,
     assessed: int,
+    oversized: bool,
+    record_property: Callable[[str, object], None],
 ) -> None:
     _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore(), role="admin")
     monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
@@ -3043,10 +3053,43 @@ def test_guard_diagnostics_budget_survives_responses_wire(
         }
         if i == 5:
             advisory["state"] = {"status": "acknowledged"}
+        if oversized:
+            advisory["analysis"]["dimensions"] = [
+                {
+                    "kind": "harnesses",
+                    "title": f"Large dimension {dimension}",
+                    "total_items": 10,
+                    "shown_items": 10,
+                    "items": [
+                        {"label": f"Cohort {j}", "count": j + 1, "detail": "evidence " * 17}
+                        for j in range(10)
+                    ],
+                }
+                for dimension in range(8)
+            ]
         return {
             "display_name": f"Page member {i:02}",
             "account_id": "not-a-projected-handoff-id",
             "handled_advisories" if i == 5 else "advisories": [advisory],
+            **(
+                {
+                    "sessions": 14,
+                    "harnesses": ["lop"],
+                    "client_version": "1.2.3",
+                    "client_version_behind": True,
+                    "top_model": "fixture-model",
+                    "team_up_to_date": False,
+                    "stale_teams_count": 2,
+                    "stale_skills_count": 3,
+                    "total_errors": 5,
+                    "error_breakdown": {"timeout": 5},
+                    "cache_hit_rate": 0.75,
+                    "cache_break_breakdown": {"tools_changed": 2},
+                    "cache_missed_tokens": 840,
+                }
+                if returned == 1
+                else {}
+            ),
         }
 
     path = "/v1/guard/insights/diagnostics"
@@ -3116,6 +3159,12 @@ def test_guard_diagnostics_budget_survives_responses_wire(
         return live[0], replay[0], stored
 
     text, replay, stored = asyncio.run(exchange())
+    record_property("response_chars", len(text))
+    if oversized:
+        projected = guard_tool._sanitize_data(data)["members"][0]
+        section = "\n".join(guard_tool._format_advisory_sections(projected, indent="  "))
+        record_property("oversized_section_chars", len(section))
+        assert len(section) > TOOL_OUTPUT_LIMIT_CHARS
     assert [i for i in range(1, returned + 1) if f'"Member advisory {i:02}"' in text] == list(
         range(1, returned + 1)
     )
@@ -3127,8 +3176,31 @@ def test_guard_diagnostics_budget_survives_responses_wire(
     )
     assert member_counts in text
     assert 'coverage_status="partial_scan", partial=true' in text
-    assert '[ACKNOWLEDGED] "Member advisory 05"' in text
-    assert "authorized account_id or from_day/to_day" in text
+    if returned > 1:
+        assert '[ACKNOWLEDGED] "Member advisory 05"' in text
+    else:
+        for field in (
+            "sessions=14",
+            "harnesses=[lop]",
+            "version=1.2.3 (behind=True)",
+            "top_model=fixture-model",
+            "team_up_to_date=False",
+            "stale_teams=2",
+            "stale_skills=3",
+            "errors=5",
+            "cache_hit=75",
+            "Errors: timeout=5",
+            "Cache breaks: tools_changed=2 (missed_tokens=840)",
+            'account_id="page-member-01"',
+        ):
+            assert field in text
+        assert "Large dimension" not in text
+        assert ("Cohorts shown here=" in text) is not oversized
+        assert ("Display limited." in text) is oversized
+        assert ("Diagnostic detail omitted due to the output size limit." in text) is oversized
+        assert text.index("sessions=14") < text.index('"Member advisory 01"')
+    assert "Some returned member rows are not displayed." not in text
+    assert "Narrow diagnostics" not in text
     assert "opaque-page-token" not in text and "not-a-projected-handoff-id" not in text
     paging_note = "Server has more rows. This tool cannot continue the page."
     assert (paging_note in text.splitlines()) == (returned < assessed)
@@ -3177,7 +3249,8 @@ def test_guard_diagnostics_tiny_budget_keeps_truthful_complete_rows() -> None:
     assert guard_tool._format_diagnostics("Acme", data, max_chars=16) == "Display limited."
     assert guard_tool._format_diagnostics("Acme", data, max_chars=0) == ""
     limited = (
-        "Display limited. Narrow diagnostics with an authorized account_id or from_day/to_day."
+        "Display limited.\nSome returned member rows are not displayed.\n"
+        "Diagnostic detail omitted due to the output size limit."
     )
     budget = len(counts) + len(limited) + 1
     assert guard_tool._format_diagnostics("Acme", data, max_chars=budget) == f"{counts}\n{limited}"
@@ -3188,6 +3261,21 @@ def test_guard_diagnostics_tiny_budget_keeps_truthful_complete_rows() -> None:
     text = guard_tool._format_diagnostics("Acme", data, max_chars=budget)
     assert text == f"{counts.replace('displayed=0', 'displayed=1')}\n{limited}\n{member_row}"
     assert len(text) == budget
+
+
+def test_guard_diagnostics_reports_returned_rows_omitted_without_claiming_detail_loss() -> None:
+    text = guard_tool._format_diagnostics(
+        "Acme",
+        {
+            "summary": {"members_assessed": 27},
+            "members": [{"sessions": 1} for _ in range(26)],
+        },
+    )
+    assert "Members: returned=26, assessed=27, displayed=25, total=unknown." in text
+    assert "Some returned member rows are not displayed." in text
+    assert "Diagnostic detail omitted" not in text
+    assert "Server has more rows" not in text  # assessed is not evidence of another page
+    assert "Narrow diagnostics" not in text
 
 
 def test_guard_security_events_formats_live_wire_shape_and_breakdowns(
