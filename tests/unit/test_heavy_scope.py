@@ -14,7 +14,6 @@ slot, and each stays a few seconds long.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import io
 import json
 import os
@@ -3571,17 +3570,24 @@ def _high_fd_pipes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every ``os.pipe`` end lands at fd >= 10 for the test (the hosted-runner case).
 
     F_DUPFD_CLOEXEC keeps os.pipe's non-inheritable ends non-inheritable;
-    ``pass_fds`` still hands the report write end to the launcher.
+    ``pass_fds`` still hands the report write end to the launcher. fcntl is
+    imported here, not at module level: it is POSIX-only, and the module must
+    still import (to collect and skip) where it is absent.
     """
+    import fcntl
+
     real_pipe = os.pipe
 
     def high_pipe() -> tuple[int, int]:
         read_end, write_end = real_pipe()
         try:
-            return (
-                fcntl.fcntl(read_end, fcntl.F_DUPFD_CLOEXEC, 10),
-                fcntl.fcntl(write_end, fcntl.F_DUPFD_CLOEXEC, 10),
-            )
+            high_read = fcntl.fcntl(read_end, fcntl.F_DUPFD_CLOEXEC, 10)
+            try:
+                high_write = fcntl.fcntl(write_end, fcntl.F_DUPFD_CLOEXEC, 10)
+            except BaseException:
+                os.close(high_read)  # never leak the first duplicate
+                raise
+            return high_read, high_write
         finally:
             os.close(read_end)
             os.close(write_end)
