@@ -12225,9 +12225,14 @@ class Session:
         # profile; neither writes it back to the row, so the stored text stays
         # the operator's (see ``with_delivery_pointer``).
         if kind == "role" and profile is not None:
-            from local_operator.agent_profiles import with_delivery_pointer
+            from local_operator.agent_profiles import (
+                with_delivery_pointer,
+                with_stock_aida_prompt,
+            )
 
             profile = with_delivery_pointer(profile)
+            if name.strip().casefold() == "aida" and self._aida_is_hers():
+                profile = with_stock_aida_prompt(profile, self.agent_registry)
         return kind, profile, prompt, display
 
     def attach_agent_profile(
@@ -19376,6 +19381,8 @@ class Session:
         # Team Bridge recommendation probe: same attach point, same reason
         # (session-owned state; the answer moves as admission settles).
         hooks.team_bridge_available = self._team_bridge_available
+        if hooks.org_hub_available:
+            hooks.aida_team_routing = self._aida_is_hers()
 
     def _team_bridge_available(self) -> bool:
         """Whether this session can message teammates over Team Bridge — no network.
@@ -20452,6 +20459,8 @@ class Session:
             profile_field_label,
         )
 
+        if intent.operation == "org_subscribe":
+            return self._authorize_org_subscribe(intent)
         if intent.operation == "hub_pull":
             # Its own ladder (below): a hub_pull grant can never fall through to,
             # or be reached from, the profile-edit paths, and no other operation
@@ -21183,7 +21192,11 @@ class Session:
         plan = dict(intent.plan or {})
         tenant = str(plan.get("tenant") or "")
         kinds = {str(k) for k in (plan.get("kinds") or ())}
+        binding = str(plan.get("binding") or "")
         items = set(consent_items(plan))
+        local_hub = "team" in kinds
+        if local_hub and not binding:
+            return None  # a private team plan must identify the live account and policy
         if not tenant or not kinds or not items:
             # No host plan, or a plan that writes nothing: there is nothing a
             # grant could be bound to, so there is no grant (fail closed). The
@@ -21196,20 +21209,33 @@ class Session:
             raise ApprovalUnavailableError(ACCOUNT_PROFILE_GATE, "no ask queue to ask the user")
 
         def covers(consent: Mapping[str, Any]) -> bool:
-            return kinds <= {str(k) for k in (consent.get("kinds") or ())} and items <= {
-                str(k) for k in (consent.get("items") or ())
-            }
+            if str(consent.get("binding") or "") != binding:
+                return False
+            asked_kinds = {str(k) for k in (consent.get("kinds") or ())}
+            asked_items = {str(k) for k in (consent.get("items") or ())}
+            if local_hub:
+                return kinds == asked_kinds and items == asked_items
+            return kinds <= asked_kinds and items <= asked_items
 
         for ask_id in sorted(self._run_answered_ask_ids):
             record = queue.find(ask_id)
             consent = (record or {}).get("consent")
             if not isinstance(consent, Mapping) or consent.get("op") != "hub_pull":
                 continue
-            if str(consent.get("tenant") or "") != tenant:
+            if (
+                str(consent.get("tenant") or "") != tenant
+                or str(consent.get("binding") or "") != binding
+            ):
                 continue
             if record.get("relay") or self._is_bridge_ask_record(record):
                 continue
             if record.get("status") != "answered" or record.get("consent_used"):
+                continue
+            if local_hub and (
+                self._parent_session_id
+                or not covers(consent)
+                or not queue.has_hub_consent_answer(record)
+            ):
                 continue
             picks = [str(v) for v in (record.get("answers") or {}).get("hub_pull") or ()]
             decline = str(consent.get("decline") or "")
@@ -21225,6 +21251,10 @@ class Session:
             if not queue.mark_consent_used(ask_id):
                 return None  # an unrecorded spend could be spent twice
             return f"ask:{ask_id}"
+        # A standing policy can run unattended; a private team consent prompt
+        # needs a clean direct-user turn, not an idle, peer or agent run.
+        if local_hub and not (self._run_owner_texts and self._profile_owner_consent()):
+            return None
         for record in queue.open_records():
             consent = record.get("consent")
             if (
@@ -21235,6 +21265,7 @@ class Session:
                 # or changed pull files its own question rather than relying on
                 # an answer to something else.
                 and covers(consent)
+                and (not local_hub or queue.owns_hub_consent_ask(record))
             ):
                 return QueuedHubPull(ask_id=str(record["ask_id"]), tenant=tenant, reused=True)
         question, affirm = ask_question(plan)
@@ -21247,6 +21278,8 @@ class Session:
                 "tenant": tenant,
                 "kinds": sorted(kinds),
                 "items": sorted(items),
+                "binding": binding,
+                "local_hub": local_hub,
                 "affirm": affirm,
                 # The persisted labels, never re-rendered strings: a language
                 # change between asking and answering cannot flip an answer.
@@ -21258,36 +21291,82 @@ class Session:
             return None
         return QueuedHubPull(ask_id=str(receipt["details"]["ask_id"]), tenant=tenant)
 
+    def _authorize_org_subscribe(self, intent: "DurableWriteIntent") -> Any:
+        """Changing standing consent needs a verified local person's one-use answer."""
+        from local_operator.harness.approval import (
+            ACCOUNT_PROFILE_GATE,
+            ApprovalUnavailableError,
+        )
+        from local_operator.harness.types import QueuedHubPull
+        from local_operator.hub_org.consent import team_subscription_question
+
+        unavailable = ApprovalUnavailableError(
+            ACCOUNT_PROFILE_GATE, "no verified local Hub consent"
+        )
+        if self._parent_session_id:
+            raise unavailable
+        plan = dict(intent.plan or {})
+        tenant, binding = plan.get("tenant"), plan.get("binding")
+        if not isinstance(tenant, str) or not tenant or not isinstance(binding, str) or not binding:
+            raise unavailable
+        queue = self.ask_queue()
+        if queue is None:
+            raise unavailable
+        scope = {"op": "org_subscribe", "tenant": tenant, "binding": binding}
+
+        def covers(row: Mapping[str, Any]) -> bool:
+            consent = row.get("consent")
+            return (
+                isinstance(consent, Mapping)
+                and all(consent.get(k) == v for k, v in scope.items())
+                and not row.get("relay")
+                and not self._is_bridge_ask_record(row)
+            )
+
+        for ask_id in sorted(self._run_answered_ask_ids):
+            row = queue.find(ask_id) or {}
+            if (
+                not covers(row)
+                or row.get("status") != "answered"
+                or row.get("consent_used")
+                or not queue.has_hub_consent_answer(row)
+            ):
+                continue
+            consent = row["consent"]
+            picks = (row.get("answers") or {}).get("org_subscribe")
+            if picks == [consent.get("decline")]:
+                return None
+            if picks == [consent.get("affirm")] and queue.mark_consent_used(ask_id):
+                return f"ask:{ask_id}"
+        # Only start a new subscription ask from a clean direct-user turn; a
+        # peer/wake or unrelated/mismatched answer cannot initiate the change.
+        if not (self._run_owner_texts and self._profile_owner_consent()):
+            raise unavailable
+        for row in queue.open_records():
+            if covers(row) and queue.owns_hub_consent_ask(row):
+                return QueuedHubPull(ask_id=str(row["ask_id"]), tenant=tenant, reused=True)
+        question = team_subscription_question(str(plan.get("org_name") or tenant))
+        receipt = queue.enqueue(
+            [question],
+            self.HUB_PULL_ASK_TIMEOUT_S,
+            tool_call_id=intent.tool_call_id,
+            consent={
+                **scope,
+                "local_hub": True,
+                "affirm": question["options"][0]["label"],
+                "decline": question["options"][1]["label"],
+            },
+        )
+        if receipt.get("ok"):
+            return QueuedHubPull(ask_id=str(receipt["details"]["ask_id"]), tenant=tenant)
+        raise unavailable
+
     @staticmethod
     def _hub_pull_auto_policy_covers(plan: Mapping[str, Any]) -> bool:
-        """Whether the user's standing auto policy already authorises this plan.
+        from local_operator.hub_org.consent import standing_policy_covers
+        from local_operator.paths import config_dir as _resolve_config_dir
 
-        Mirrors what the daemon writes unattended: org auto-enrol pulls new items
-        (``hub_org.enrol``), and the hub-sync runner applies available updates
-        for kinds whose auto-update is on (``auto_for``: skills follow the agents
-        switch there, kept so this never grants more than the runner would). The
-        runner skips unsubscribed links, so any re-subscribe needs a person.
-        Any read failure is "not covered" (fail closed to asking).
-        """
-        if plan.get("resubscribe"):
-            return False
-        try:
-            from local_operator.config import read_config_values
-            from local_operator.hub_org.settings import auto_enrol_enabled
-            from local_operator.hub_sync.settings import HubSyncSettings
-            from local_operator.paths import config_dir as _resolve_config_dir
-
-            root = _resolve_config_dir()
-            if plan.get("new") and not auto_enrol_enabled(root):
-                return False
-            update_kinds = {str(row.get("kind")) for row in plan.get("updates") or ()}
-            if update_kinds:
-                settings = HubSyncSettings.from_values(read_config_values(root) or {})
-                if not all(settings.auto_for(kind) for kind in update_kinds):
-                    return False
-        except Exception:  # noqa: BLE001 - an unreadable policy is not consent
-            return False
-        return bool(plan.get("new") or plan.get("updates"))
+        return standing_policy_covers(_resolve_config_dir(), plan)
 
     def _profile_labels(self, intent: "DurableWriteIntent") -> list[str]:
         """The target row's display label, so "update the Code Reviewer" names it."""
@@ -31468,8 +31547,15 @@ class Session:
         provider: str = "",
         model: str = "",
         failover_from: str = "",
-    ) -> None:
+    ) -> bool:
         """Persist and surface WHY the session last failed.
+
+        Returns whether the row LANDED (transcript and live context): ``False``
+        for a disposed session, an empty ``raw`` or a failed transcript write.
+        Most callers have nothing to do with the answer; the cwd-move hold does
+        — its marker records "already announced", and that must not be written
+        over a notice that was never recorded (``_record_cwd_move_hold`` in
+        ``session.runtime.server``).
 
         The failover cascade rotates credentials and models and its notices
         reach the UI, but without this the MODEL never learned the
@@ -31536,7 +31622,7 @@ class Session:
         from local_operator.incidents import format_incident_message
 
         if self._disposed or not raw:
-            return
+            return False
         failing_provider = provider or self._model.provider
         failing_model_id = model or self._model.model_id
         # THE SELECTION, stated by the one object that owns it. The failover
@@ -31594,6 +31680,8 @@ class Session:
                 self._append_or_park_journal(message)
         except OSError:
             logger.warning("could not journal session incident", exc_info=True)
+            return False
+        return True
 
     async def _journal_cut_off_once(self, token: str, reason: str, cause: str) -> None:
         """Narrate one run's cut-off into the transcript, at most once.
@@ -34339,8 +34427,8 @@ class Session:
         """Two-tier completion-time project check at the yield boundary.
 
         Tier 1 (0 LLM calls) is the deterministic staleness fast-path for
-        work-linked in-flight projects older than ``projects.stale_after_hours``
-        (or missing progress) on any worked turn.
+        work-linked in-flight projects on any worked turn, measured against
+        ``projects.stale_after_hours`` from the report or, without one, from creation.
 
         Tier 2 (at most 1 warm-prefix fork per user turn) runs only when Tier 1
         did not fire and a high-signal condition holds on a work-linked

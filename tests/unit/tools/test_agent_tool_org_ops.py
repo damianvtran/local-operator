@@ -12,7 +12,12 @@ import pytest
 
 from local_operator.agents import AgentRegistry
 from local_operator.config import ConfigManager
-from local_operator.harness.types import ToolContext
+from local_operator.harness.types import (
+    DurableWriteIntent,
+    QueuedHubPull,
+    TextContent,
+    ToolContext,
+)
 from local_operator.hub_org import eligibility
 from local_operator.providers.radient_credentials import configured_radient_base_url
 from local_operator.tools.agent_tool import build_agent_tool, execute_agent
@@ -66,8 +71,8 @@ def _ops(tool: Any) -> list[str]:
 
 def test_schema_omits_org_ops_when_signed_out(_isolated: Path) -> None:
     tool = _tool(_isolated)
-    assert "org_list" not in _ops(tool) and "org_pull" not in _ops(tool)
-    for prop in ("org", "kinds", "on_conflict"):
+    assert not {"org_list", "org_pull", "org_subscribe"} & set(_ops(tool))
+    for prop in ("org", "kinds", "on_conflict", "uninstalled_only"):
         assert prop not in tool.parameters["properties"]
     doc = render_tool_doc(tool)
     assert "org_list" not in doc and "Radient Team" not in doc
@@ -81,13 +86,20 @@ def test_schema_omits_org_ops_with_no_team_plan(_isolated: Path) -> None:
 def test_schema_carries_org_ops_for_a_member(_isolated: Path) -> None:
     _seed(_isolated, [{"tenant_id": TENANT, "tenant_name": "Minerva", "role": "member"}])
     tool = _tool(_isolated)
-    assert {"org_list", "org_pull"} <= set(_ops(tool))
-    assert "on_conflict" in tool.parameters["properties"]
-    assert "org_pull" in render_tool_doc(tool)
+    assert {"org_list", "org_pull", "org_subscribe"} <= set(_ops(tool))
+    assert {"on_conflict", "uninstalled_only"} <= set(tool.parameters["properties"])
+    assert "org_subscribe" in render_tool_doc(tool)
 
 
 def test_executor_refuses_org_ops_when_ineligible(_isolated: Path) -> None:
     assert "Radient Team feature" in _run(_isolated, {"op": "org_list"})
+
+
+def test_uninstalled_lookup_only_accepts_team_listing(_isolated: Path) -> None:
+    _seed(_isolated, [{"tenant_id": TENANT, "tenant_name": "Minerva", "role": "member"}])
+    assert "requires op='org_list', kinds='team'" in _run(
+        _isolated, {"op": "org_list", "kinds": "agent", "uninstalled_only": True}
+    )
 
 
 def test_hub_wins_needs_confirmation(_isolated: Path) -> None:
@@ -105,6 +117,7 @@ def member_hub(_isolated: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 
     _seed(_isolated, [{"tenant_id": TENANT, "tenant_name": "Minerva", "role": "member"}])
     hub = FakeOrgHub(configured_radient_base_url(ConfigManager(_isolated)))
+    monkeypatch.setattr(eligibility, "person_client", lambda *_: (hub, "acct"))
     monkeypatch.setattr(
         "local_operator.hub_org.client.build_org_client",
         lambda _m: type("B", (), {"client": hub})(),
@@ -290,7 +303,6 @@ def _scoped_run(root: Path, args: dict[str, Any], decide) -> tuple[Any, list[Any
 def test_safe_pull_asks_as_hub_pull_with_a_host_plan_and_queues(
     _isolated: Path, member_hub
 ) -> None:
-    from local_operator.harness.types import QueuedHubPull
     from tests.unit.hub_org.test_pull import _skill_doc
 
     member_hub.skills[SKILL_A] = _skill_doc("acme-style", "x\n")
@@ -344,6 +356,32 @@ def test_granted_safe_pull_applies(_isolated: Path, member_hub) -> None:
     )
     assert not result.is_error and seen[0].operation == "hub_pull"
     assert (_isolated / "skills" / "acme-style" / "SKILL.md").is_file()
+
+
+def test_a_granted_pull_writes_under_the_hosts_authorization(
+    _isolated: Path, member_hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every hub write of an agent's org pull is journaled as ``org_pull`` with
+    the HOST's ``authorized_by`` (here an answered ask), the evidence a bound
+    session reads before adopting a team roster addition the pull applied
+    (network/move_team.py, "Hub roster additions")."""
+    from local_operator.hub_org import pull as pull_mod
+    from local_operator.hub_sync import apply_origin
+    from tests.unit.hub_org.test_pull import _skill_doc
+
+    member_hub.skills[SKILL_A] = _skill_doc("acme-style", "x\n")
+    seen: list[Any] = []
+    real = pull_mod.pull_all
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(apply_origin.current())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pull_mod, "pull_all", spy)
+    result, _ = _scoped_run(_isolated, {"op": "org_pull", "kinds": "skill"}, lambda _i: "ask:a-1")
+    assert not result.is_error
+    assert seen == [apply_origin.ApplyOrigin("org_pull", "ask:a-1")]
+    assert apply_origin.current() is None  # Nothing leaks past the call.
 
 
 def _flaky_skill_list(hub: Any, first: str) -> list[str]:
@@ -411,6 +449,90 @@ def test_hub_wins_adopt_stays_a_sync_intent_not_hub_pull(_isolated: Path, member
     )
     assert result.is_error and [i.operation for i in seen] == ["sync"]
     assert seen[0].plan is None
+
+
+@pytest.mark.asyncio
+async def test_subscription_changes_only_after_the_host_ask(_isolated, member_hub, monkeypatch):
+    from local_operator.hub_org import enrol
+    from local_operator.hub_org.settings import TeamSubscription
+
+    ConfigManager(_isolated).set_config_value("hub", {"org": {"auto_enrol": False}})
+    pref = TeamSubscription(member_hub.base_url, "acct", TENANT)
+    monkeypatch.setattr(eligibility, "person_client", lambda *_: (member_hub, "acct"))
+    monkeypatch.setattr(
+        member_hub,
+        "list_memberships",
+        lambda: [
+            {
+                "tenant_id": TENANT,
+                "role": "member",
+                "status": "active",
+                "plan": {"status": "active"},
+            }
+        ],
+        raising=False,
+    )
+    synced = []
+    monkeypatch.setattr(enrol, "prompt_team_sync", synced.append)
+    answers = iter(["auto-policy:hub_pull", QueuedHubPull("a1", TENANT), "ask:a1"])
+
+    async def authorize(intent: DurableWriteIntent) -> str | QueuedHubPull:
+        assert intent.operation == "org_subscribe" and intent.operator_only
+        assert intent.plan is not None and intent.plan["binding"] == pref.binding_key()
+        return next(answers)
+
+    context = ToolContext(
+        cwd=".", agent_registry=AgentRegistry(_isolated), authorize_durable_write=authorize
+    )
+    args = {"op": "org_subscribe", "org": TENANT, "confirm_replace": True}
+    await execute_agent("untrusted", args, None, None, context)
+    assert not pref.enabled(_isolated) and not synced
+    queued = await execute_agent("queue", args, None, None, context)
+    assert queued.details is not None and queued.details["status"] == "ask_queued"
+    assert not pref.enabled(_isolated)
+    await execute_agent("affirmed", args, None, None, context)
+    assert pref.enabled(_isolated) and synced == [_isolated]
+    again = await execute_agent("same", args, None, None, context)
+    assert "already on" in " ".join(b.text for b in again.content if isinstance(b, TextContent))
+    assert synced == [_isolated]
+
+
+@pytest.mark.asyncio
+async def test_exact_team_pull_obeys_grant_and_refreshes_session_registry(
+    _isolated: Path, member_hub, monkeypatch
+) -> None:
+    from local_operator.teams import TeamRegistry
+
+    member_hub.teams[TEAM_ID] = {
+        "id": TEAM_ID,
+        "name": "release-crew",
+        "tenant_id": TENANT,
+        "instructions": "Team brief",
+        "manager": "manager",
+    }
+    monkeypatch.setattr(eligibility, "person_client", lambda *_: (member_hub, "acct"))
+    registry = TeamRegistry(_isolated)
+    grants = []
+
+    async def authorize(intent):
+        grants.append(intent)
+        return "ask:a1" if len(grants) == 2 else None
+
+    context = ToolContext(
+        cwd=".",
+        agent_registry=AgentRegistry(_isolated),
+        team_registry=registry,
+        authorize_durable_write=authorize,
+    )
+    args = {"op": "org_pull", "name": TEAM_ID, "org": TENANT, "kinds": "team"}
+    await execute_agent("deny", args, None, None, context)
+    assert registry.get_team_by_name("release-crew") is None
+    result = await execute_agent("allow", args, None, None, context)
+    assert "pulled" in " ".join(
+        block.text for block in result.content if isinstance(block, TextContent)
+    )
+    assert registry.get_team_by_name("release-crew") is not None
+    assert [(r["kind"], r["hub_id"]) for r in grants[1].plan["new"]] == [("team", TEAM_ID)]
 
 
 def test_cross_org_pull_is_refused(_isolated: Path, member_hub) -> None:

@@ -400,14 +400,18 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "entry to copy or exclude.",
     ),
     "local_operator/vault_agent/eligibility.py": (
-        6,
+        7,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
         "``ENROLLMENT_NAME`` ('enrollment.json'), ``LOCAL_STOP_NAME`` ('local_stop.json'), "
         "``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
         "('agent_access_revision.json') live in the per-MACHINE <config>/vault/ directory, "
         "never inside a session directory. The gate, enrollment, grant and stop records "
         "are specific to this device's Authority identity and state. The lock and revision "
-        "serialize this device's grant writes; copying them cannot coordinate another device.",
+        "serialize this device's grant writes; copying them cannot coordinate another device. "
+        "``_SIGNER_LIFECYCLE_LOCK_NAME`` ('.signer_lifecycle.lock') lives alongside the "
+        "per-machine encrypted store in <config>/secrets/ so signer erasure does not depend "
+        "on writable Vault access state. It coordinates local store mutations and is not "
+        "an entry in any session directory, so it must never travel with a session.",
     ),
     "local_operator/vault_agent/trust.py": (
         2,

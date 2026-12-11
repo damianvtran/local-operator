@@ -4424,7 +4424,10 @@ async def test_a_switch_that_does_not_take_closes_the_arm_out_loud(
         == REHOME_BUSY_REPLY
     )
 
-    async def _no_take(provider: str, model_id: str, effort: str | None) -> str:
+    async def _no_take(
+        provider: str, model_id: str, effort: str | None, *, reset_router_effort: bool = True
+    ) -> str:
+        assert not reset_router_effort
         return "no-op"
 
     session.is_streaming = False
@@ -4731,3 +4734,42 @@ async def test_a_default_born_auto_conversation_carries_the_standing_level_off_t
     session.model = born
     await handle.set_model_effort("radient-key", "auto", None)
     assert applied[-1].reasoning_effort == "auto"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["radient", "radient-key"])
+async def test_entering_automatic_starts_auto_but_a_repick_keeps_the_choice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, provider: str
+) -> None:
+    from local_operator.config import ConfigManager
+    from local_operator.model.configure import build_model_spec
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    ConfigManager(tmp_path).update_config({"model_effort": "xhigh"})
+    handle, session = make_handle()
+    session.model = build_model_spec("anthropic", "claude-opus-5")
+    session.chosen_effort = "low"
+
+    def apply(spec: Any, explicit: bool = False, **kw: Any) -> None:
+        session.model = spec
+        if "effort_choice" in kw:
+            session.chosen_effort = kw["effort_choice"]
+
+    monkeypatch.setattr(session, "set_model", apply, raising=False)
+    monkeypatch.setattr(handle, "_refresh_state", lambda **_: None)
+
+    await handle.set_model_effort(provider, "auto", None)
+    assert session.model.reasoning_effort == "auto"
+    assert session.chosen_effort is None
+
+    await handle.set_model_effort("anthropic", "claude-opus-5", None)
+    assert session.model.reasoning_effort == "xhigh"
+    assert session.chosen_effort is None
+
+    await handle.set_model_effort(provider, "auto", "low")
+    assert session.model.reasoning_effort == "low"
+    assert session.chosen_effort == "low"
+
+    await handle.set_model_effort(provider, "auto", None)
+    assert session.model.reasoning_effort == "low"
+    assert session.chosen_effort == "low"

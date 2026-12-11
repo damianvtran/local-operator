@@ -2329,6 +2329,40 @@ def _packaged_tail_entry(
     return tail
 
 
+def with_stock_aida_prompt(profile: AgentProfile, registry: Any) -> AgentProfile:
+    """Use the current stock prose on desktop attach, without rewriting its row.
+
+    Daemon seed startup is intentionally report-only; a desktop-only install
+    may never run the announcing CLI/TUI writer. Reuse its published ledger
+    proof and leave edited/unrecorded rows, opted-out installs, and all routing
+    controls alone. The normal seed update remains the only persistent writer.
+    """
+    if not profile.agent_id or profile.name.casefold() != "aida":
+        return profile
+    try:
+        if not _auto_update_seeds_enabled(Path(registry.config_dir)):
+            return profile
+        agent = registry.get_agent(profile.agent_id)
+        if seed_origin(agent) != "aida":
+            return profile
+        revisions = load_seed_revisions()
+        tail = _packaged_tail_entry("aida", revisions)
+        matched = match_seed_revision("aida", profile, revisions=revisions)
+        seed = load_seed("aida")
+        if (
+            tail is not None
+            and seed is not None
+            and matched is not None
+            and matched[0] < len(revisions["aida"]) - 1
+            and (profile.tools, profile.effort, profile.may_delegate)
+            == (seed.tools, seed.effort, seed.may_delegate)
+        ):
+            return replace(profile, instructions=seed.instructions)
+    except Exception:  # noqa: BLE001 - incomplete proof must keep the installed profile
+        logger.debug("could not verify stock Aida prompt provenance", exc_info=True)
+    return profile
+
+
 def _is_seed_owned_tag(tag: object) -> bool:
     """Whether one row tag is seed-owned (rewritten by a clean update).
 

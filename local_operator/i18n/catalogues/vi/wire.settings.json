@@ -633,7 +633,7 @@
   "wire.settings.session_cleanup_remove_empty.label": "↳ xóa mục rỗng",
   "wire.settings.session_compression.description": "Lịch sử được giữ đầy đủ; bản ghi cũ được lưu ở dạng nén và tự động đọc lại. Tắt: mỗi bản ghi vẫn là tệp thường.",
   "wire.settings.session_compression.title": "Nén bản ghi",
-  "wire.settings.session_compression_after_days.help": "Cần bật nén. Số ngày rảnh trước khi bản ghi được nén; 1 đến 3650. Mặc định 30.",
+  "wire.settings.session_compression_after_days.help": "Cần bật nén. Số ngày rảnh trước khi bản ghi được nén; 1 đến 3650. Mặc định 14.",
   "wire.settings.session_compression_after_days.label": "↳ nén sau (ngày)",
   "wire.settings.session_compression_enabled.choice.false.description": "giữ nguyên mọi bản ghi",
   "wire.settings.session_compression_enabled.choice.true.description": "nén bản ghi cũ hơn thời hạn bên dưới",

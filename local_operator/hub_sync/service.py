@@ -52,6 +52,7 @@ from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 from local_operator.agent_profiles import MAX_INSTRUCTIONS_CHARS
 from local_operator.config_writer import config_write_lock
+from local_operator.hub_sync import apply_origin
 from local_operator.hub_sync import check as chk
 from local_operator.hub_sync import provenance as prov
 from local_operator.hub_sync import store as st
@@ -155,6 +156,19 @@ class HubSyncContext:
     resolver: Resolver | None = None
     agent_registry: Any = None
     team_registry: Any = None
+    # Only private team plans supply this. Ordinary linked updates have their
+    # own policy and never depend on the new-team subscription.
+    admit: Callable[[], bool] | None = None
+    # A policy commit holds the config writer lock: no OAuth refresh or broker
+    # calls are allowed. Bound callers must supply a local-only check for it.
+    policy_commit_admit: Callable[[], bool] | None = None
+
+    def require_admission(self, *, policy_commit: bool = False) -> None:
+        if self.admit is None:
+            return
+        check = self.policy_commit_admit if policy_commit else self.admit
+        if check is None or not check():
+            raise PermissionError("the signed-in Team account or subscription changed")
 
     def agents(self) -> Any:
         if self.agent_registry is not None:
@@ -832,8 +846,10 @@ def check_items(
             )
         )
         baselines_complete = prov.baselines_dir_listable(ctx.config_dir)
+    agent_cli = apply_origin.is_agent_cli()
     for c in out:
-        _adopt_if_equal(ctx, c)
+        if not (agent_cli and c.kind == "team"):
+            _adopt_if_equal(ctx, c)
     # THE ORIGIN REPAIR: a baseline written before links carried an origin has
     # no identity, and the check that just fetched the row is the proof of where
     # it came from. It runs after the adopts (which can mint the record the
@@ -842,6 +858,8 @@ def check_items(
     source = prov.canonical_hub_source(ctx.config_manager)
     if source:
         for index, c in enumerate(out):
+            if agent_cli and c.kind == "team":
+                continue  # A check can observe a team, not establish its subscription.
             attach_served_origin(ctx, c, source=source)
             # THE PROVEN-PUBLIC REPAIR runs here, once per row per check, for the
             # same reason the origin repair does: the check pass is the one place
@@ -1409,6 +1427,7 @@ def _write_agent(ctx: HubSyncContext, c: chk.ItemCheck, merged: Mapping[str, Any
     if prov.fingerprint_agent(current["instructions"], current["description"]) != c.local_fp:
         raise ConcurrentEdit("the agent changed while the merge was being computed")
     remote = c.remote or {}
+    ctx.require_admission()
     _apply_hub_update(
         registry,
         agent,
@@ -1460,6 +1479,7 @@ def _write_team(ctx: HubSyncContext, c: chk.ItemCheck, report: ItemMergeReport) 
     fields = TeamEditFields(**payload)
 
     def precondition(current: Any) -> None:
+        ctx.require_admission()
         now_fp = prov.fingerprint_team(chk.team_fields_of(current))
         if now_fp != c.local_fp:
             raise ConcurrentEdit("the team changed while the merge was being computed")
@@ -1473,7 +1493,47 @@ def _write_team(ctx: HubSyncContext, c: chk.ItemCheck, report: ItemMergeReport) 
         if "members" in payload:
             fields.members = _carried_members(payload["members"], current)
 
-    ctx.teams().update_team(c.local_id, fields, precondition=precondition)
+    # Attribute this edit in the profile-transaction journal (``source`` plus
+    # the AFTER image): the evidence ``network/move_team.py`` ("Hub roster
+    # additions") needs to tell a hub-applied roster change from a local or
+    # agent edit. What the subscription was AT APPLY TIME is recorded here,
+    # because the reader re-checks it NOW as well (operator decision a-02ff:
+    # "Any active subscription counts"). Never authority on its own.
+    from local_operator.definition_transaction import (
+        definition_lock,
+        edit_source,
+        team_image,
+    )
+
+    registry = ctx.teams()
+    origin = apply_origin.current()
+    with definition_lock(ctx.config_dir):
+        link = apply_origin.team_subscription(ctx.config_dir, c.local_id)
+        source: dict[str, Any] = {
+            "kind": "hub",
+            "team_id": c.local_id,
+            "link_id": link["link_id"] if link else None,
+            "hub_id": c.hub_id,
+            "tenant_id": c.tenant_id,
+            "hub_source": link["hub_source"] if link else None,
+            "remote_revision": c.remote_revision or None,
+            "policy_revision": link["policy_revision"] if link else None,
+            "subscribed": bool(link and link["subscribed"]),
+            "trigger": origin.trigger if origin else None,
+            "authorized_by": origin.authorized_by if origin else None,
+        }
+        if "members" in payload or "manager" in payload:
+            from local_operator.network.move_team import hub_added_role_digests
+
+            before = team_image(registry, c.local_id)
+            if before is not None:
+                # Agent and team writers share this lock. Read the role content
+                # at the write, not while planning the merge or using file times.
+                source["added_role_digests"] = hub_added_role_digests(
+                    ctx.config_dir, before, {**before, **payload}
+                )
+        with edit_source(source):
+            registry.update_team(c.local_id, fields, precondition=precondition)
 
 
 def _carried_identity(ctx: HubSyncContext, c: chk.ItemCheck) -> LinkIdentity | None:
@@ -1504,6 +1564,7 @@ def _advance_baseline(ctx: HubSyncContext, c: chk.ItemCheck, recorded_by: str) -
 
     if c.remote is None:
         return
+    ctx.require_admission()
     record = prov.make_record(c.kind, c.local_id, c.hub_id, c.tenant_id, c.remote, recorded_by)
     if c.remote_revision:
         record = replace(record, remote_revision=c.remote_revision)
@@ -1854,6 +1915,7 @@ def _apply_skill(
     )
     storage = ManagedSkillStorage(ctx.config_dir)
     try:
+        ctx.require_admission()
         storage.apply(
             record.identity,
             alias,
@@ -2074,6 +2136,7 @@ def _apply_skill_bundle(
             manifest,
             bearer=record.identity.visibility == "org",
         )
+        ctx.require_admission()
         storage.apply(
             record.identity,
             alias,
@@ -2125,6 +2188,16 @@ def apply_one(
 ) -> ItemMergeReport:
     """Merge one available item and, when allowed, write it. Folds the result into the store."""
 
+    if c.kind == "team" and apply_origin.is_agent_cli() and _carried_identity(ctx, c) is None:
+        return ItemMergeReport(
+            c.kind,
+            c.local_id,
+            c.name,
+            c.hub_id,
+            "refused",
+            error_class="agent-shell",
+            message=apply_origin.AGENT_SUBSCRIPTION_REFUSAL,
+        )
     if c.verdict == "unavailable":
         return ItemMergeReport(
             c.kind,
@@ -2366,6 +2439,8 @@ def _apply_items_locked(
     reports: list[ItemMergeReport] = []
     stopped: str | None = None
     for c in todo:
+        if ctx.admit is not None and not ctx.admit():
+            break
         if kind and c.kind != kind:
             continue
         if all_available and c.verdict != "available":
@@ -4235,6 +4310,7 @@ def install_skill(
     adoption_receipt: str | None = None,
     adoption_strategy: Literal["merge", "keep-local", "take-hub"] = "merge",
     allow_llm: bool = True,
+    expected_remote_revision: str | None = None,
 ) -> dict[str, Any]:
     """Install ONE remote skill as a new local link (UI ``hub.skillPull``).
 
@@ -4294,6 +4370,8 @@ def install_skill(
     identity = resolved.identity
     canonical = resolved.canonical
     revision = resolved.revision
+    if expected_remote_revision is not None and expected_remote_revision != revision:
+        raise ValueError("skill revision changed after planning; retry with a fresh plan")
     local_id = identity.local_id
     bundle = resolved.bundle
     if form is not None:
@@ -4314,6 +4392,7 @@ def install_skill(
     #    is an interactive surface, the refusal is the 409 whose hint names the
     #    wait, and a 30-second poll here would just hold the desktop request.
     with exclusive(ctx, wait_s=0.0):
+        ctx.require_admission()  # The remote detail was resolved before the lease.
         # 7a. Settle a crashed earlier attempt BEFORE deciding fresh-vs-completed
         #     (Q4): recovery finalizes its journal, so a content-committed crash
         #     becomes a visible completed baseline and the retry below returns
@@ -4617,6 +4696,7 @@ def install_skill(
             bundle_confirmation=pinned,
         )
 
+        ctx.require_admission()
         values = read_config_values(ctx.config_dir)
         if values is None and (ctx.config_dir / "config.yml").exists():
             raise LinkError("invalid-link-policy", "configuration is unreadable")
@@ -4791,13 +4871,14 @@ def install_skill(
                 # must leave the operator's folder exactly where it was.
                 aside: Path | None = None
                 occupying_path: Path | None = None
-                if bundle_adoption is not None:
-                    occupying_path = Path(bundle_adoption["occupying"])
-                    aside = occupying_path.with_name(
-                        f"{_ADOPT_ASIDE_PREFIX}{alias}-{secrets.token_hex(6)}"
-                    )
-                    os.replace(occupying_path, aside)
                 try:
+                    ctx.require_admission()
+                    if bundle_adoption is not None:
+                        occupying_path = Path(bundle_adoption["occupying"])
+                        aside = occupying_path.with_name(
+                            f"{_ADOPT_ASIDE_PREFIX}{alias}-{secrets.token_hex(6)}"
+                        )
+                        os.replace(occupying_path, aside)
                     transaction = ManagedBundleStorage(ctx.config_dir).apply(
                         identity,
                         alias,
@@ -4826,6 +4907,7 @@ def install_skill(
                     shutil.rmtree(aside, ignore_errors=True)
             else:
                 assert local_write is not None
+                ctx.require_admission()
                 transaction = storage.apply(
                     identity,
                     alias,

@@ -2687,7 +2687,13 @@ class AgentRegistry:
                 shutil.copyfileobj(source, target)
 
     @definition_writer
-    def import_agent(self, zip_path: Path, *, auth_store: Any | None = None) -> "AgentImport":
+    def import_agent(
+        self,
+        zip_path: Path,
+        *,
+        auth_store: Any | None = None,
+        admit: Callable[[], bool] | None = None,
+    ) -> "AgentImport":
         """
         Import an agent from a ZIP file.
 
@@ -2829,6 +2835,10 @@ class AgentRegistry:
                 with open(agent_yml_path, "w", encoding="utf-8") as f:
                     yaml.dump(imported_agent.model_dump(), f, default_flow_style=False)
 
+                # A private team plan may have waited on the archive download
+                # and validation. Recheck the live account under the writer.
+                if admit is not None and not admit():
+                    raise PermissionError("the signed-in Team account or subscription changed")
                 agent_dir = self.agents_dir / agent_id
                 # mkdir is an exclusive reservation, not an exists/check pair:
                 # even a UUID collision, dangling symlink or concurrent import
@@ -2859,6 +2869,8 @@ class AgentRegistry:
 
                     # Imported profiles start with empty history; persistence stays
                     # on the same path as a locally created profile.
+                    if admit is not None and not admit():
+                        raise PermissionError("the signed-in Team account or subscription changed")
                     self.save_agent(imported_agent)
                 except Exception:
                     # Only this invocation's exclusively reserved directory can
@@ -2938,6 +2950,9 @@ class AgentRegistry:
         with_credential: bool = False,
         auth_store: Any | None = None,
         tenant_id: str | None = None,
+        timeout: float | None = None,
+        admit: Callable[[], bool] | None = None,
+        prepared_document: Mapping[str, Any] | None = None,
     ) -> "AgentImport":
         """
         Download an agent from the Radient Agent Hub and import it.
@@ -2978,11 +2993,27 @@ class AgentRegistry:
             # A fixed filename: the id is validated above, and nothing about the
             # local path should depend on caller-supplied text regardless.
             zip_path = temp_dir_path / "agent.zip"
-            radient_client.download_agent_from_marketplace(
-                agent_id, zip_path, with_credential=with_credential
-            )
-            outcome = self.import_agent(zip_path, auth_store=auth_store)
+            extra = {"timeout": timeout} if timeout is not None else {}
+            if prepared_document is None:
+                radient_client.download_agent_from_marketplace(
+                    agent_id, zip_path, with_credential=with_credential, **extra
+                )
+            else:
+                # The archive endpoint does not expose a revision. When the
+                # caller pinned one, feed its verified JSON document through
+                # the same validated importer instead of fetching a second copy.
+                portable_fields = AgentData.model_fields.keys() | {"model_suggestion"}
+                metadata = {k: v for k, v in prepared_document.items() if k in portable_fields}
+                with zipfile.ZipFile(zip_path, "w") as archive:
+                    archive.writestr("agent.yml", yaml.safe_dump(metadata))
+                    archive.writestr("system_prompt.md", str(prepared_document["instructions"]))
+            guard = {"admit": admit} if admit is not None else {}
+            outcome = self.import_agent(zip_path, auth_store=auth_store, **guard)
+        if admit is not None and not admit():
+            raise PermissionError("the signed-in Team account or subscription changed")
         stamped = self._stamp_hub_provenance(outcome.agent, agent_id)
+        if admit is not None and not admit():
+            raise PermissionError("the signed-in Team account or subscription changed")
         self._record_hub_baseline(stamped, agent_id, tenant_id, radient_client)
         return AgentImport(
             agent=stamped,

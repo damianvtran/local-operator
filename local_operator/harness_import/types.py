@@ -1,7 +1,7 @@
 """Canonical import model shared by every source adapter and the mapper.
 
 WHY a separate model instead of mapping each harness directly to ``Message``:
-the three stores disagree about roles, block shapes, tool pairing, compaction
+the source stores disagree about roles, block shapes, tool pairing, compaction
 and branch semantics. Normalising ONCE here keeps ``mapping.py`` the single
 place that knows lop's target row format, so a future adapter (or a fix to one
 source) cannot fork the target contract.
@@ -12,20 +12,37 @@ to a provider, and a large source session holds hundreds of thousands of them.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.i18n.keys import wire_harness_import_detail as _detail_keys
-from local_operator.i18n.messages import render_resolved
+from local_operator.i18n.messages import Msg, render, render_resolved
 
-SourceKind = Literal["claude", "codex", "omp"]
+if TYPE_CHECKING:
+    from local_operator.harness.types import ImageContent, TextContent
+
+SourceKind = Literal["claude", "codex", "omp", "opencode", "pi", "antigravity", "chatgpt"]
 
 #: Stable order used by listings, previews and result summaries.
-SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp")
+SOURCES: tuple[SourceKind, ...] = (
+    "claude",
+    "codex",
+    "omp",
+    "opencode",
+    "pi",
+    "antigravity",
+    "chatgpt",
+)
+
+#: An omitted attachment may still be missing from an already committed row.
+IMAGE_BLOB_MISSING = "image_blob_missing"
 
 Availability = Literal["full", "metadata_only", "unsupported"]
 SessionKind = Literal["conversation", "subagent"]
+# Private approval state, not part of any tool or desktop request schema.
+SnapshotIdentity = tuple[Availability, str]
 EventKind = Literal[
     "user",
     "assistant",
@@ -35,8 +52,47 @@ EventKind = Literal[
     "title",
     "reset",
     "branch_summary",
+    "source_provenance",
     "unknown",
 ]
+
+
+class ImportDiagnostic(str):
+    """English diagnostic retaining its display key until the human boundary.
+
+    The string stays English for the model and manifest. Hold a bound key
+    factory, not a wire envelope: only in-process callers construct the Msg,
+    at the English fallback or the human's late render boundary.
+    """
+
+    key: Callable[[], Msg]
+
+    def __new__(cls, text: str, key: Callable[[], Msg]) -> ImportDiagnostic:
+        value = super().__new__(cls, text)
+        value.key = key
+        return value
+
+    @classmethod
+    def from_message(cls, key: Callable[[], Msg]) -> ImportDiagnostic:
+        display = key()
+        return cls(render(display.code, display.params, locale="en"), key)
+
+
+def display_warning(warning: str) -> str:
+    if isinstance(warning, ImportDiagnostic):
+        return render_resolved(warning.key())
+    return warning
+
+
+def _localized_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        (
+            {**row, "warnings": [display_warning(message) for message in row["warnings"]]}
+            if "warnings" in row
+            else row
+        )
+        for row in rows
+    ]
 
 
 @dataclass(slots=True)
@@ -113,8 +169,11 @@ class SourceSession:
     availability: Availability = "full"
     warnings: list[str] = field(default_factory=list)
     model: str | None = None
+    #: Private content identity for staged archives; appendable journals leave
+    #: this unset. Do not serialize it in listings, previews, or results.
+    snapshot_digest: str | None = field(default=None, repr=False)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
             "source": self.source,
             "source_id": self.source_id,
@@ -130,7 +189,7 @@ class SourceSession:
             "parent_source_id": self.parent_source_id,
             "kind": self.kind,
             "availability": self.availability,
-            "warnings": list(self.warnings),
+            "warnings": [display_warning(w) if localized else w for w in self.warnings],
             "model": self.model,
         }
 
@@ -154,6 +213,9 @@ class CompactionInfo:
     #: Source id of the summary/boundary row itself; becomes the target
     #: compaction row id and is never used as the kept-window anchor.
     summary_source_id: str | None = None
+    #: An explicit retain-none boundary is not an unknown anchor. Its archived
+    #: user turns also must not be re-injected into the resumed context.
+    retain_none: bool = False
 
 
 @dataclass(slots=True)
@@ -175,6 +237,13 @@ class SourceEvent:
     #: Codex replacement history rows are emitted AFTER the compaction marker
     #: but must never be anchor candidates before it.
     synthetic: str | None = None
+    #: The persisted leaf can be metadata-only. Do not infer it from the last
+    #: successfully converted conversation row when an adapter knows the leaf.
+    active_leaf: bool = False
+    warnings: list[str] = field(default_factory=list)
+    #: Ordered user/tool-result blocks when separate text and image lists would
+    #: lose source order. None leaves existing adapters on their original path.
+    ordered_content: list[TextContent | ImageContent] | None = None
 
 
 @dataclass(slots=True)
@@ -199,12 +268,21 @@ class MemoryRecord:
     thread_source_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class ClaudeProjectPin:
+    """Private identity of a confined Claude project, not its transcript revision."""
+
+    component: str
+    device: int
+    inode: int
+
+
 @dataclass(slots=True)
 class ImportRequest:
     """What to import. There is deliberately no arbitrary filesystem path."""
 
     sources: list[str] | None = None
-    #: ``{source: [source_session_id, ...]}``; empty/None means every session.
+    #: ``{source: [source_session_id, ...]}``; empty selects nothing unless `all` is true.
     session_ids: dict[str, list[str]] = field(default_factory=dict)
     all: bool = False
     include_subagents: bool = False
@@ -214,6 +292,14 @@ class ImportRequest:
     #: ``candidate`` only for explicit instruction-derived session facts.
     memory_status: Literal["active", "candidate"] = "active"
     max_sessions: int | None = None
+    #: Only the approved agent-tool worker sets this. An empty pin set still
+    #: forbids admitting newly discovered project memory. Never sent over wire.
+    claude_project_pins: dict[str, ClaudeProjectPin] | None = field(default=None, repr=False)
+    #: Captured only by the session-bound native approval path. An immutable
+    #: copy ties staged IDs to what was present when the cohort was previewed.
+    snapshot_identities: tuple[tuple[tuple[str, str], SnapshotIdentity], ...] = field(
+        default=(), repr=False
+    )
 
 
 @dataclass(slots=True)
@@ -223,12 +309,12 @@ class ImportWarning:
     code: str
     message: str
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, str]:
         return {
             "source": self.source,
             "session_id": self.session_id,
             "code": self.code,
-            "message": self.message,
+            "message": display_warning(self.message) if localized else self.message,
         }
 
 
@@ -249,10 +335,14 @@ class ImportPreview:
     projected_global_tokens: int = 0
     warnings: list[ImportWarning] = field(default_factory=list)
     instruction_review_paths: list[str] = field(default_factory=list)
+    claude_project_pins: dict[str, ClaudeProjectPin] = field(default_factory=dict, repr=False)
+    snapshot_identities: dict[tuple[str, str], SnapshotIdentity] = field(
+        default_factory=dict, repr=False
+    )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
-            "sessions": self.sessions,
+            "sessions": _localized_rows(self.sessions) if localized else self.sessions,
             "sources": self.sources,
             "total_sessions": self.total_sessions,
             "total_messages": self.total_messages,
@@ -261,7 +351,7 @@ class ImportPreview:
             "total_memory_records": self.total_memory_records,
             "projected_memory_tokens": self.projected_memory_tokens,
             "projected_global_tokens": self.projected_global_tokens,
-            "warnings": [warning.to_dict() for warning in self.warnings],
+            "warnings": [warning.to_dict(localized=localized) for warning in self.warnings],
             "instruction_review_paths": self.instruction_review_paths,
         }
 
@@ -283,7 +373,7 @@ class ImportProgress:
     started_at: float = 0.0
     updated_at: float = 0.0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
             "state": self.state,
@@ -292,7 +382,7 @@ class ImportProgress:
             "session_id": self.session_id,
             "completed": self.completed,
             "total": self.total,
-            "results": self.results,
+            "results": _localized_rows(self.results) if localized else self.results,
             "warnings": self.warnings,
             "error": self.error,
             "started_at": self.started_at,
@@ -316,7 +406,7 @@ class SessionResult:
     skipped: int = 0
     warnings: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
             "source": self.source,
             "source_id": self.source_id,
@@ -328,7 +418,7 @@ class SessionResult:
             "compactions": self.compactions,
             "redactions": self.redactions,
             "skipped": self.skipped,
-            "warnings": list(self.warnings),
+            "warnings": [display_warning(w) if localized else w for w in self.warnings],
         }
 
 
@@ -343,22 +433,28 @@ class ImportResult:
     memory_skipped: int = 0
     memory_review_path: str = ""
     instruction_review_path: str = ""
+    #: Keep the singular fields for existing clients; a bulk result can name
+    #: every artifact without choosing one source's file over another's.
+    memory_review_paths: dict[str, str] = field(default_factory=dict)
+    instruction_review_paths: dict[str, str] = field(default_factory=dict)
     redactions: int = 0
     warnings: list[ImportWarning] = field(default_factory=list)
     error: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
             "state": self.state,
-            "sessions": [row.to_dict() for row in self.sessions],
+            "sessions": [row.to_dict(localized=localized) for row in self.sessions],
             "messages": self.messages,
             "compactions": self.compactions,
             "memory_imported": self.memory_imported,
             "memory_skipped": self.memory_skipped,
             "memory_review_path": self.memory_review_path,
             "instruction_review_path": self.instruction_review_path,
+            "memory_review_paths": dict(self.memory_review_paths),
+            "instruction_review_paths": dict(self.instruction_review_paths),
             "redactions": self.redactions,
-            "warnings": [warning.to_dict() for warning in self.warnings],
+            "warnings": [warning.to_dict(localized=localized) for warning in self.warnings],
             "error": self.error,
         }

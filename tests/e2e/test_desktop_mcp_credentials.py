@@ -63,7 +63,28 @@ async def test_plugins_shelf_real_http_and_github_key_handoff(
         assert capability.json()["result"]["features"]["plugins"] == 1
         response = await client.get(catalog, params={"cwd": str(workspace)})
         assert response.status_code == 200
-        assert len(response.json()["result"]["data"]["items"]) == 9
+        # Pin the ordered desktop shelf and the setup action each entry promises.
+        assert [
+            (row["id"], row["setup_action"]) for row in response.json()["result"]["data"]["items"]
+        ] == [
+            ("google-workspace", "native_google"),
+            ("microsoft-365", "native_microsoft"),
+            ("slack", "provider_setup"),
+            ("linear", "oauth"),
+            ("github", "token"),
+            ("gitlab", "oauth"),
+            ("posthog", "oauth"),
+            ("hubspot", "provider_setup"),
+            ("minerva", "oauth"),
+            ("notion", "oauth"),
+            ("atlassian", "oauth"),
+            ("sentry", "oauth"),
+            ("stripe", "oauth"),
+            ("supabase", "provider_setup"),
+            ("vercel", "provider_setup"),
+            ("figma", "provider_setup"),
+            ("google-developer-knowledge", "provider_setup"),
+        ]
         assert response.headers["cache-control"] == "no-store"
         refused = await client.post(install, json={"id": "minerva"}, headers={"Authorization": ""})
         assert refused.status_code == 401

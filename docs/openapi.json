@@ -10519,6 +10519,71 @@
           }
         }
       }
+    },
+    "/v1/desktop/vault/onboarding": {
+      "get": {
+        "tags": [
+          "Desktop agent messages"
+        ],
+        "summary": "Desktop Vault Onboarding",
+        "description": "Read Vault discovery for the captured person and a verified Team; never start setup.",
+        "operationId": "desktop_vault_onboarding_v1_desktop_vault_onboarding_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CRUDResponse_VaultOnboardingResult_"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign-in required"
+          },
+          "404": {
+            "description": "Workspace not found"
+          },
+          "409": {
+            "description": "Signed-in account changed"
+          },
+          "422": {
+            "description": "Invalid or ambiguous query"
+          },
+          "502": {
+            "description": "Could not verify Radient identity and memberships"
+          }
+        },
+        "parameters": [
+          {
+            "name": "expected_account_id",
+            "in": "query",
+            "required": true,
+            "description": "The captured Radient account ID (UUID or legacy acc_ ID).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -24860,6 +24925,118 @@
         ],
         "title": "MaterialiseReceipt",
         "description": "``data`` of the materialise route."
+      },
+      "CRUDResponse_VaultOnboardingResult_": {
+        "properties": {
+          "status": {
+            "type": "integer",
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VaultOnboardingResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "message"
+        ],
+        "title": "CRUDResponse[VaultOnboardingResult]"
+      },
+      "VaultOnboardingResult": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Version"
+          },
+          "account_id": {
+            "type": "string",
+            "title": "Account Id"
+          },
+          "workspaces": {
+            "items": {
+              "$ref": "#/components/schemas/VaultOnboardingWorkspace"
+            },
+            "type": "array",
+            "title": "Workspaces"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "select_workspace",
+              "enroll_required",
+              "device_confirmed_no_access",
+              "access_approved",
+              "paused",
+              "unavailable"
+            ],
+            "title": "State"
+          },
+          "setup": {
+            "type": "string",
+            "enum": [
+              "available",
+              "identity_binding_unavailable",
+              "unsupported",
+              "not_applicable"
+            ],
+            "title": "Setup"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "version",
+          "account_id",
+          "workspaces",
+          "tenant_id",
+          "state",
+          "setup"
+        ],
+        "title": "VaultOnboardingResult",
+        "description": "Discovery only; device confirmation and approval require a separate person-bound proof."
+      },
+      "VaultOnboardingWorkspace": {
+        "properties": {
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "name"
+        ],
+        "title": "VaultOnboardingWorkspace"
       }
     }
   },

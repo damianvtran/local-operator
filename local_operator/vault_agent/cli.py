@@ -1034,26 +1034,33 @@ def disconnect(root: Path, *, out: Any = None, err: Any = None) -> int:
     """Delete EVERY delegation key on this machine and forget the cached grant.
 
     Every key, not the current endpoint's: an earlier enrolment's key is
-    otherwise unremovable (``keys.delete_all_seeds``). The count is reported
-    truthfully, including zero.
+    otherwise unremovable (``keys.delete_all_seeds``). Report its count only
+    when erasure completes, separately from the local cleanup outcome.
     """
 
-    from local_operator.vault_agent import eligibility, keys
+    from local_operator.vault_agent import eligibility
 
     out = out or sys.stdout
     err = err or sys.stderr
     try:
-        removed = keys.delete_all_seeds(root)
-        eligibility.clear_device_access(root)
-    except Exception:  # noqa: BLE001 - a store or broker failure: say so, no traceback
-        print(_t(_v.store_error()), file=err)
-        return EXIT_NOT_CONNECTED
-    # Intentionally retain trust_hwm.json so disconnect can never roll back
-    # monotone krl_epoch / floor_serial / row_rev high-water marks.
-    print(_t(_v.disconnected(count=removed) if removed else _v.nothing_to_remove()), file=out)
-    print(_t(_v.revoke_hint()), file=out)
-    print(_link(f"{CONSOLE_ORIGIN}{AGENTS_PATH}", out), file=out)
-    return EXIT_OK
+        removed = eligibility.clear_device_access(root)
+    except Exception as exc:  # noqa: BLE001 - report the outcome, not raw store/trust details
+        # Erasure itself may fail after deleting some keys. A completed erase
+        # still has a known count when local cleanup fails afterwards.
+        removed_on_error = (
+            exc.removed if isinstance(exc, eligibility._DeviceAccessCleanupError) else None
+        )
+        message = _v.disconnect_incomplete(
+            result="keys" if removed_on_error is None else "cleanup", count=removed_on_error or 0
+        )
+        stream, code = err, EXIT_NOT_CONNECTED
+    else:
+        message = _v.disconnected(count=removed) if removed else _v.nothing_to_remove()
+        stream, code = out, EXIT_OK
+    print(_t(message), file=stream)
+    print(_t(_v.revoke_hint()), file=stream)
+    print(_link(f"{CONSOLE_ORIGIN}{AGENTS_PATH}", stream), file=stream)
+    return code
 
 
 def stop_local(root: Path, *, out: Any = None, err: Any = None) -> int:

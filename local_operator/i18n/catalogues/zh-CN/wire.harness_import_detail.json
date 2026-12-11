@@ -1,5 +1,20 @@
 {
   "wire.harness_import_detail.omp_missing": "未找到omp智能体目录",
   "wire.harness_import_detail.claude_missing": "未找到Claude存储，路径：{path}",
-  "wire.harness_import_detail.codex_missing": "未找到Codex存储，路径：{path}"
+  "wire.harness_import_detail.codex_missing": "未找到Codex存储，路径：{path}",
+  "wire.harness_import_detail.chatgpt_attachments_omitted": "已跳过附件。",
+  "wire.harness_import_detail.chatgpt_references_omitted": "已跳过引用元数据和结构化引用。",
+  "wire.harness_import_detail.chatgpt_unsupported_content": "已跳过不受支持的内容或摘要。",
+  "wire.harness_import_detail.chatgpt_interactive_reply": "有文本时，交互内容以文本显示。",
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": "已跳过隐藏消息、非聊天消息或工具消息。",
+  "wire.harness_import_detail.chatgpt_malformed_unicode": "已替换无效字符。",
+  "wire.harness_import_detail.chatgpt_alternate_branches": "已跳过此分支以外的{count, plural, other {#个节点}}。",
+  "wire.harness_import_detail.chatgpt_no_supported_text": "此分支没有受支持的聊天文本。",
+  "wire.harness_import_detail.chatgpt_duplicate_id": "会话ID重复，仅保留一份。",
+  "wire.harness_import_detail.chatgpt_malformed_path": "会话的活动分支无效。",
+  "wire.harness_import_detail.chatgpt_archive_unreadable": "无法读取{file}。",
+  "wire.harness_import_detail.chatgpt_archive_oversized": "{file}超出单个文件{limit, number}字节的上限。",
+  "wire.harness_import_detail.chatgpt_record_oversized": "{file}中的一个会话超出单条记录{limit, number}字节的上限。",
+  "wire.harness_import_detail.chatgpt_invalid_records": "已跳过{count, plural, other {#个无效会话}}（文件：{file}）。",
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file}已更改。请重新预览。"
 }

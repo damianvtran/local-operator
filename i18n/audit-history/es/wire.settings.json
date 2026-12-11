@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "wire.settings",
-  "history_sha256": "ab4edbd6d6577f8c78c706d3283e75fd1a02059ed23122851cd1caf8929be3e5",
+  "history_sha256": "6b57eb9c68bb3943cbfbdb15b1be99ae4323a0b49afe09ee823ff80de01b251f",
   "entries": [
     {
       "locale": "es",
@@ -7747,6 +7747,28 @@
       },
       "status": "passed",
       "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
+    },
+    {
+      "locale": "es",
+      "namespace": "wire.settings",
+      "source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "4ca8aa9d9e4ca09d69a1211a5a00fba80b84a41bf9bcac4a16b4df16b6008515",
+      "translator": {
+        "agent": "i18n-translator (lopdev session d71e6c600033)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev session 95dcd50f5710)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Only the numeral in wire.settings.session_compression_after_days.help changed from 30 to 14. Current source and target differ from the prior passed namespace by exactly that numeric delta; unchanged audited context, key/ICU parity, idle-days bounds and enabled gating were verified independently."
     }
   ]
 }

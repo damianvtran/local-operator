@@ -22,8 +22,11 @@ literal top-level key nothing writes.
 
 from __future__ import annotations
 
+import hashlib
+import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 DEFAULT_ORG_AUTO_ENROL = True
 AUTO_ENROL_PATH = ("hub", "org", "auto_enrol")
@@ -49,3 +52,51 @@ def auto_enrol_enabled(config_dir: Path) -> bool:
         return _from_values(read_config_values(Path(config_dir)))
     except Exception:  # noqa: BLE001 - a torn/unreadable config reads as the default
         return DEFAULT_ORG_AUTO_ENROL
+
+
+@dataclass(frozen=True)
+class TeamSubscription:
+    """The verified hub/person/tenant a preference belongs to, never a bearer."""
+
+    base_url: str
+    account_id: str
+    tenant_id: str
+
+    def binding_key(self) -> str:
+        key = json.dumps((self.base_url.rstrip("/"), self.account_id, self.tenant_id))
+        return hashlib.sha256(key.encode()).hexdigest()
+
+    def _path(self, config_dir: Path) -> Path:
+        # An opt-out must survive sign-out (which clears the gate/cache) but
+        # must not carry over to another account, tenant or hub destination.
+        return config_dir / "hub" / "team-subscriptions" / f"{self.binding_key()}.json"
+
+    def enabled(self, config_dir: Path) -> bool:
+        try:
+            value = json.loads(self._path(config_dir).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return auto_enrol_enabled(config_dir)
+        except (OSError, ValueError, UnicodeError):
+            # An unreadable override is not permission to auto-import.
+            return False
+        return isinstance(value, dict) and value.get("enabled") is True
+
+    def set_enabled(
+        self, config_dir: Path, enabled: bool, *, admit: Callable[[], bool] | None = None
+    ) -> bool:
+        """Persist an explicit choice; true iff this actually turned enrol on."""
+        from local_operator.config_writer import config_write_lock
+        from local_operator.hub_org.eligibility import _atomic_write
+
+        def check() -> None:
+            if admit is not None and not admit():
+                raise PermissionError("the signed-in Team account changed")
+
+        with config_write_lock(config_dir):
+            was_enabled = self.enabled(config_dir)
+            _atomic_write(
+                self._path(config_dir),
+                {"enabled": enabled},
+                before_replace=check if admit is not None else None,
+            )
+        return enabled and not was_enabled

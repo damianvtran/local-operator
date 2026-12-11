@@ -14,7 +14,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
@@ -43,6 +43,9 @@ from local_operator.server.utils.desktop_commands import command_catalogue
 from local_operator.server.utils.executors import run_interactive
 from local_operator.slash_commands import slash_command_for
 from local_operator.stat_cache import StatFileCache, StatSig, clone_json, stat_sig
+
+if TYPE_CHECKING:
+    from local_operator.providers.controller import CatalogueEntry
 
 router = APIRouter(tags=["Desktop catalogues"], dependencies=[Depends(require_desktop)])
 
@@ -526,7 +529,7 @@ def _finish_live_catalogue_offloop(
     # ``connected`` flags are the live builder's, and filtering first keeps
     # both scopes in the same relative order.
     filtered = _rank_catalogue_entries(list(filtered))
-    projected = [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered]
+    projected = [_desktop_model_row(row) for row in filtered]
     return projected, failures, credentials_known, hidden
 
 
@@ -657,6 +660,20 @@ async def commands():
     return reply({"commands": command_catalogue()})
 
 
+def _desktop_model_row(row: CatalogueEntry) -> dict[str, Any]:
+    """Keep warm picker rungs consistent with the owner's resolved ladder."""
+    projected = dataclasses.asdict(row) | {"selector": row.selector}
+    if row.reasoning_efforts:
+        from local_operator.model.configure import with_router_sentinels
+
+        # Discovery lists the routed model's depths, not the server-managed
+        # sentinel. The desktop prefers this cached row even over live entities.
+        projected["reasoning_efforts"] = with_router_sentinels(
+            row.provider, row.model_id, row.reasoning_efforts
+        )
+    return projected
+
+
 @router.get("/v1/desktop/models", response_model=CRUDResponse[Catalogue])
 async def models(
     request: Request,
@@ -749,7 +766,7 @@ async def models(
                     # rows cannot diverge from a real controller's.
                     filtered = _rank_catalogue_entries(list(filtered))
                     return (
-                        [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered],
+                        [_desktop_model_row(row) for row in filtered],
                         hidden_count,
                     )
 
@@ -778,10 +795,7 @@ async def models(
                     # Already ranked by ``_assemble_initial_catalogue_offloop``
                     # (after effective-connected stamping); ``split_by_access``
                     # above only filters, preserving that order.
-                    rows = [
-                        dataclasses.asdict(row) | {"selector": row.selector}
-                        for row in built_entries
-                    ]
+                    rows = [_desktop_model_row(row) for row in built_entries]
                     return rows, known, hidden_count
 
                 projected, credentials_known, hidden = await run_interactive(
@@ -808,7 +822,7 @@ async def models(
                         )
                     filtered = _rank_catalogue_entries(list(filtered))
                     return (
-                        [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered],
+                        [_desktop_model_row(row) for row in filtered],
                         hidden_count,
                     )
 

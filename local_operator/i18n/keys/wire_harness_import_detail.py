@@ -9,6 +9,72 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def chatgpt_alternate_branches(*, count: int | float) -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_alternate_branches", {"count": count})
+
+
+def chatgpt_archive_changed(*, file: str) -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_archive_changed", {"file": file})
+
+
+def chatgpt_archive_oversized(*, file: str, limit: int | float) -> Msg:
+    return Msg(
+        "wire.harness_import_detail.chatgpt_archive_oversized",
+        {"file": file, "limit": limit},
+    )
+
+
+def chatgpt_archive_unreadable(*, file: str) -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_archive_unreadable", {"file": file})
+
+
+def chatgpt_attachments_omitted() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_attachments_omitted", {})
+
+
+def chatgpt_duplicate_id() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_duplicate_id", {})
+
+
+def chatgpt_interactive_reply() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_interactive_reply", {})
+
+
+def chatgpt_invalid_records(*, count: int | float, file: str) -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_invalid_records", {"count": count, "file": file})
+
+
+def chatgpt_malformed_path() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_malformed_path", {})
+
+
+def chatgpt_malformed_unicode() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_malformed_unicode", {})
+
+
+def chatgpt_no_supported_text() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_no_supported_text", {})
+
+
+def chatgpt_non_chat_omitted() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_non_chat_omitted", {})
+
+
+def chatgpt_record_oversized(*, file: str, limit: int | float) -> Msg:
+    return Msg(
+        "wire.harness_import_detail.chatgpt_record_oversized",
+        {"file": file, "limit": limit},
+    )
+
+
+def chatgpt_references_omitted() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_references_omitted", {})
+
+
+def chatgpt_unsupported_content() -> Msg:
+    return Msg("wire.harness_import_detail.chatgpt_unsupported_content", {})
+
+
 def claude_missing(*, path: str) -> Msg:
     return Msg("wire.harness_import_detail.claude_missing", {"path": path})
 

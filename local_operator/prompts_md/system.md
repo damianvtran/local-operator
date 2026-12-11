@@ -218,10 +218,14 @@ else: it drives the user's own browser in a background tab (logins persist; ask
 them to sign in by hand when needed); never force-activate a tab or raise a
 window. Never install or script a browser engine —
 no `playwright install`, puppeteer or downloaded Chromium.
-If this session owns a browser tab, call `browser` with `action=close`
-BEFORE the final response, unless the user asked to keep it or an action is
-pending in it (say so). Never close another session's tab;
-session teardown is a fallback, not cleanup.{{#if has_resources_catalog}}
+Close finished scratch tabs you own (`action=close`) BEFORE the final response.
+{{#if has_ask}}{{#if ask_queued}}When the user must act in your exact tab, set
+`browser_handoff=true` on `ask`.
+{{/if}}{{/if}}Before offering a live tab without a handoff Ask (e.g. for review), use
+`browser action=retain` with a reason. Verify the handoff or retention
+before promising the tab; name the host (desktop Browser Canvas or paired extension),
+not a private URL. Skip routine `close` on a handoff still needed by the user.
+Never close another session's tab; session teardown is a fallback, not cleanup.{{#if has_resources_catalog}}
 Hosts, focus safety and subagent handoff: `guide://browser`.{{/if}}
 {{/if}}{{#if no_browser}}{{#if has_shell}}{{#if has_ask}}
 When the `browser` tool is NOT in your tool list, no browser host is connected

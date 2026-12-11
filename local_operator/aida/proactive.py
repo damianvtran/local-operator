@@ -144,27 +144,21 @@ QUIET_CLAUSE = (
     "nothing else."
 )
 
-#: The cadence self-prompt. It carries the two rules the engine cannot enforce
-#: on her behalf: report only what needs action (the anti-spam half of R16),
-#: and route escalation requests through the tray rather than arming wakes
-#: directly (so the engine keeps its single-writer property).
+#: The self-prompt shares the wake message limit with the optional onboarding
+#: nudge and quiet-day tip. The seed carries the full operating policy; leave
+#: room here for those clauses so the ordinary wake writer can still arm it.
 CADENCE_MESSAGE = (
-    "Configured cadence check-in. Review the operator's current state — active and "
-    "stale sessions, projects and workstreams, scheduled wakes, usage signals, and "
-    "anything you started earlier that is still in flight. Actively unblock stuck "
-    "or circularly-blocked sessions rather than merely reporting them blocked: "
-    "check whether blockers cleared, resolve cross-session dependencies or routing "
-    "questions, and escalate genuine operator gates (never passively accept "
-    "'blocked'). For stale or all-milestone-complete projects, push linked sessions "
-    "to record milestones/evidence or close finished scope (status='done'/'paused') "
-    "without expanding scope or undoing operator-agreed bounds. Report ONLY what "
-    "needs the operator's action, in a few short lines. Lead with ONE short "
-    "sentence that fits a notification body (about 120 characters) — it is what "
-    "the operator sees first — and put the details after it. If there is nothing "
-    "actionable, give the one quiet-day tip below in a sentence when this message "
-    f'carries one, otherwise reply with exactly "{QUIET_REPLY}" and nothing '
-    "else. To schedule a follow-up check, write it to the escalation tray described in your "
-    "instructions instead of arming wakes directly."
+    "Configured cadence check-in. Review sessions, projects, wakes, usage and "
+    "your unfinished work. Prioritize open tracked PRs/MRs: verify ownership, "
+    "live policy, review/CI and holds. Have the owning session finish delivery "
+    "or legitimately close work, record evidence and milestones, and withdraw its "
+    "own moot asks. Diagnose stale, stuck or circular work; verify blockers, "
+    "route dependencies and escalate real operator gates. Never answer for the "
+    "operator, change policy, bypass controls or close someone else's work. "
+    "Report ONLY what needs the operator's action. Lead with one short notification "
+    "sentence (about 120 characters). If nothing is actionable, give the quiet-day "
+    f'tip below if present; otherwise reply with exactly "{QUIET_REPLY}". '
+    "Schedule follow-ups through your escalation tray, not direct wakes."
 )
 
 #: The self-prompt an escalation request without its own message gets. The tray
@@ -1414,10 +1408,8 @@ def settle_triggers(
 def _trigger_project_still_stale(root: Path, project_id: str) -> bool:
     """The AUTHORITATIVE staleness re-check at consume (design §2.2's belt).
 
-    Mirrors ``project_staleness._is_stale``: returns False if the row is gone,
-    not stale, refreshed within the configured window, or a brand-new
-    empty-progress/unstamped row still inside its ``created_at`` grace period.
-    Never raises.
+    Mirrors ``project_staleness._is_stale``: the store owns staleness (including
+    creation grace), and a recent refresh assertion quiets the wake. Never raises.
     """
     try:
         from local_operator.projects import (
@@ -1432,17 +1424,9 @@ def _trigger_project_still_stale(root: Path, project_id: str) -> bool:
             return False
         now = time.time()
         window = stale_after_s(root)
-        if not progress_is_stale(project, now=now, window=window):
-            return False
-        if progress_asserted_within(project, now=now, window=window):
-            return False
-        if (
-            (not project.progress or project.progress_updated_at is None)
-            and project.created_at > 0
-            and (now - project.created_at) <= window
-        ):
-            return False
-        return True
+        return progress_is_stale(project, now=now, window=window) and not progress_asserted_within(
+            project, now=now, window=window
+        )
     except Exception:  # noqa: BLE001 — a verify failure drops the instance
         logger.debug("aida: could not re-verify project %s", project_id, exc_info=True)
         return False
@@ -1535,14 +1519,16 @@ def compose_trigger_message(instances: Sequence[Mapping[str, Any]], *, overflow:
             "",
             "Triage in order (do not update the records yourself):",
             "1. Check close-out first (anti-scope-creep): if milestones (e.g. M N/N) "
-            "or progress notes show agreed scope is already done, message each linked "
-            "session to verify and close remaining milestones/evidence + status='done' "
-            "(or 'paused') without expanding scope or unraveling operator-agreed bounds.",
+            "or progress notes show agreed scope is already done, have the owning "
+            "session verify and record closure. Prioritize open tracked PRs/MRs: check "
+            "live ownership, policy, review/CI and holds, then have the owner deliver or "
+            "close legitimately obsolete work without expanding scope or bypassing "
+            "required controls.",
             "2. Actively unblock: for stalled or circularly-blocked sessions, diagnose "
             "what they wait on, check whether blockers cleared, resolve cross-session "
             "dependencies/routing, or make one bounded resume/restart attempt (never "
-            "force-stop a wedged runtime), and ask for a status update and `project` "
-            "refresh.",
+            "force-stop a wedged runtime). Ask the owner to refresh the project and "
+            "withdraw its own moot asks; never bypass a real gate or answer for the operator.",
             "3. Sessionless projects: surface to the operator with a recommendation "
             "(close/archive vs resume).",
             "4. Reply briefly with what you unblocked, what closed, and what needs "

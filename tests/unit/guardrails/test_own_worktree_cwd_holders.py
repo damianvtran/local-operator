@@ -137,21 +137,26 @@ def _orphan_in(tree: Path, pids: list[int]) -> int:
     return pid
 
 
-def _wait_seen(tree: Path, pid: int) -> None:
-    """Block until the inventory shows a process inside ``tree`` (fork-exec race).
-
-    Only the pre-#3987-remediation surface (``_live_cwd_inside`` and the cache)
-    is used, so this file also runs against e9c27eb to prove test (a) red there.
-    """
+def _wait_seen(tree: Path, pid: int, *, command: str | None = None) -> None:
+    """Wait for an occupied tree, or for this exact PID after exec if named."""
     real = os.path.realpath(tree)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         prov._cwd_inventory_cache = None
-        if _REAL_LIVE_CWD_INSIDE(real):
+        if command is None:
+            seen = _REAL_LIVE_CWD_INSIDE(real)
+        else:
+            # The orphan inherits its cwd before nohup execs sleep. Neither the
+            # wrapper nor a different holder should release a name assertion.
+            seen = (pid, real) in (_REAL_CWD_ENTRIES() or ()) and (
+                (prov._process_table() or {}).get(pid, (0, ""))[1] == command
+            )
+        if seen:
             prov._cwd_inventory_cache = None
             return
         time.sleep(0.05)
-    raise AssertionError(f"pid {pid} never showed a cwd inside {tree}")
+    expected = str(pid) if command is None else f"{pid} ({command})"
+    raise AssertionError(f"pid {expected} never showed a cwd inside {tree}")
 
 
 @pytest.mark.parametrize("command", FIELD)
@@ -184,7 +189,7 @@ def test_b_foreign_orphan_inside_stays_high_and_is_named(
 ) -> None:
     wt = _attr3880(home, repo)
     pid = _orphan_in(wt, live)
-    _wait_seen(wt, pid)
+    _wait_seen(wt, pid, command="sleep")
     risk, reason = _rank(home, command)
     assert risk is Risk.HIGH, reason
     assert f"pid {pid} sleep (no session record; unknown process)" in reason, reason
@@ -196,8 +201,8 @@ def test_b_own_and_foreign_together_stay_high(home: Path, repo: Path, live: list
     wt = _attr3880(home, repo)
     child = _own_child_in(wt, live)
     pid = _orphan_in(wt, live)
-    _wait_seen(wt, child.pid)
-    _wait_seen(wt, pid)
+    _wait_seen(wt, child.pid, command="sleep")
+    _wait_seen(wt, pid, command="sleep")
     risk, reason = _rank(home, FIELD[0])
     assert risk is Risk.HIGH, reason
     assert f"pid {child.pid} sleep (this session)" in reason

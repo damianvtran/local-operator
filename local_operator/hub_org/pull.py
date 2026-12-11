@@ -45,16 +45,20 @@ the batch.
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Sequence
 
 from local_operator.hub_org.catalogue import (
     KINDS,
     CatalogueItem,
+    classify,
     item_from_row,
     local_index,
 )
+
+if TYPE_CHECKING:
+    from local_operator.hub_org.team_dependencies import PreparedTeams
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +122,8 @@ class _Run:
         agent_registry: Any,
         team_registry: Any,
         allow_llm: bool,
+        admit: Callable[[], bool] | None = None,
+        policy_commit_admit: Callable[[], bool] | None = None,
     ) -> None:
         from local_operator.hub_sync import service as svc
 
@@ -126,6 +132,8 @@ class _Run:
         self.tenant = tenant
         self.client = client
         self.allow_llm = allow_llm
+        self.prepared_teams: PreparedTeams | None = None
+        self.pinned = False
         if agent_registry is None:
             from local_operator.agents import AgentRegistry
 
@@ -136,7 +144,17 @@ class _Run:
             team_registry = TeamRegistry(self.config_dir)
         self.agents = agent_registry
         self.teams = team_registry
-        self.ctx = svc.sync_context(config_manager)
+        self.ctx = (
+            svc.HubSyncContext(
+                self.config_dir,
+                config_manager,
+                lambda scope: client if scope == tenant else None,
+                admit=admit,
+                policy_commit_admit=policy_commit_admit,
+            )
+            if admit is not None
+            else svc.sync_context(config_manager)
+        )
         self.ctx.agent_registry, self.ctx.team_registry = agent_registry, team_registry
 
     def origin(self) -> Any:
@@ -155,28 +173,94 @@ class _Run:
 # -- per-kind writers -------------------------------------------------------------------
 
 
+def _bound_agent_document(run: _Run, item: CatalogueItem) -> dict[str, Any]:
+    from local_operator.hub_org.team_dependencies import REQUEST_TIMEOUT
+
+    # One read supplies both the approved revision and its bytes. The ZIP's
+    # wire format carries no revision; do not borrow one from an earlier GET.
+    payload = run.client.get_agent(
+        item.hub_id, with_credential=True, timeout=REQUEST_TIMEOUT, refuse_redirects=True
+    )
+    document = payload.get("result", payload) if isinstance(payload, dict) else None
+    if not isinstance(document, dict) or (
+        document.get("id"),
+        document.get("tenant_id"),
+        document.get("visibility"),
+    ) != (item.hub_id, run.tenant, "org"):
+        raise ValueError("agent detail did not match the selected organization and id")
+    if not item.revision or document.get("revision") != item.revision:
+        raise ValueError("agent revision is unavailable or changed; retry with a fresh plan")
+    if not isinstance(document.get("instructions"), str):
+        state = document.get("state")
+        instructions = state.get("agent_system_prompt") if isinstance(state, dict) else None
+        if not isinstance(instructions, str):
+            # A legacy document can withhold its state from non-owners. A
+            # revisionless ZIP fallback would spend a grant on unknown bytes.
+            raise ValueError("agent has no revisioned instructions available to this account")
+        return {**document, "instructions": instructions}
+    return document
+
+
 def _pull_agent(run: _Run, item: CatalogueItem) -> PullOutcome:
+    extra: dict[str, Any] = {}
+    if run.prepared_teams is not None:
+        from local_operator.hub_org.team_dependencies import REQUEST_TIMEOUT
+
+        extra["timeout"] = REQUEST_TIMEOUT
+    if run.ctx.admit is not None:
+        extra["admit"] = run.ctx.admit
+    if run.pinned:
+        extra["prepared_document"] = _bound_agent_document(run, item)
     outcome = run.agents.download_agent_from_radient(
-        run.client, item.hub_id, with_credential=True, tenant_id=run.tenant
+        run.client, item.hub_id, with_credential=True, tenant_id=run.tenant, **extra
     )
     return PullOutcome("agent", item.hub_id, item.name, "pulled", f"stored as {outcome.agent.name}")
 
 
-def _fetch_team(run: _Run, hub_id: str) -> dict[str, Any]:
-    document = run.client.get_team(hub_id)
+def _fetch_team(run: _Run, item: CatalogueItem) -> dict[str, Any]:
+    hub_id = item.hub_id
+    if run.prepared_teams is None:
+        document = run.client.get_team(hub_id)
+    elif hub_id in run.prepared_teams.documents:
+        document = run.prepared_teams.documents[hub_id]
+    else:
+        from local_operator.hub_org.team_dependencies import REQUEST_TIMEOUT
+
+        document = run.client.get_team(hub_id, timeout=REQUEST_TIMEOUT)
     owner = str(document.get("tenant_id") or "")
     if owner and owner != run.tenant:
         # The list said this org; the row says another. Refuse rather than link
         # a foreign row under this organization's identity.
         raise ValueError(f"team belongs to organization {owner!r}, not {run.tenant!r}")
+    if run.ctx.admit is not None and (
+        owner != run.tenant
+        or document.get("id") != hub_id
+        or document.get("visibility") not in (None, "org")
+    ):
+        raise ValueError("team detail did not match the selected organization and id")
+    if run.pinned:
+        from local_operator.hub_org.team_dependencies import team_revision
+
+        if team_revision(document) != item.revision:
+            raise ValueError("team revision changed after planning; retry with a fresh plan")
     return document
 
 
 def _pull_team(run: _Run, item: CatalogueItem) -> PullOutcome:
     from local_operator.hub_sync.provenance import record_team_pull
 
-    document = _fetch_team(run, item.hub_id)
-    imported = run.teams.import_hub_team(document)
+    document = _fetch_team(run, item)
+    if run.ctx.admit is not None:
+        from local_operator.hub_org.team_dependencies import present, requirements
+
+        # A dependency's planned import may have failed or an operator may
+        # have renamed it after planning. Do not save a knowingly broken team.
+        for kind, name in requirements(document):
+            if not present(kind, name, run.agents, run.teams):
+                raise ValueError(f"missing {kind} dependency {name!r}")
+    guard = {"admit": run.ctx.admit} if run.ctx.admit is not None else {}
+    imported = run.teams.import_hub_team(document, **guard)
+    run.ctx.require_admission()
     record_team_pull(
         run.config_dir,
         run.teams.get_team(imported.team.id),
@@ -190,6 +274,8 @@ def _pull_team(run: _Run, item: CatalogueItem) -> PullOutcome:
 def _install_skill(run: _Run, item: CatalogueItem, **kwargs: Any) -> dict[str, Any]:
     from local_operator.hub_sync import service as svc
 
+    if run.pinned and not item.revision:
+        raise ValueError("skill revision is unavailable; retry with a fresh plan")
     return svc.install_skill(
         run.ctx,
         hub_source=run.hub_source(),
@@ -198,6 +284,7 @@ def _install_skill(run: _Run, item: CatalogueItem, **kwargs: Any) -> dict[str, A
         tenant_id=run.tenant,
         alias=None,
         allow_llm=run.allow_llm,
+        expected_remote_revision=item.revision if run.pinned and item.revision else None,
         **kwargs,
     )
 
@@ -248,11 +335,17 @@ def _remote_fields(run: _Run, item: CatalogueItem) -> dict[str, Any]:
         from local_operator.agents import _fetch_hub_profile
         from local_operator.hub_sync.segment import norm
 
+        if run.pinned:
+            doc = _bound_agent_document(run, item)
+            return {
+                "instructions": norm(doc["instructions"]),
+                "description": norm(doc.get("description") or ""),
+            }
         instructions, description = _fetch_hub_profile(
             run.client, item.hub_id, with_credential=True
         )
         return {"instructions": norm(instructions), "description": norm(description)}
-    document = _fetch_team(run, item.hub_id)
+    document = _fetch_team(run, item)
     return prov.team_fields(
         description=str(document.get("description") or ""),
         manager=str(document.get("manager") or ""),
@@ -292,6 +385,7 @@ def _link_row(
 
     from local_operator.hub_sync import provenance as prov
 
+    run.ctx.require_admission()
     if item.kind == "agent":
         agent = run.agents.get_agent(local_id)
         # ``agents sync`` enumerates rows by their ``hub:`` tag, so the tag is
@@ -302,6 +396,7 @@ def _link_row(
             "instructions": run.agents.get_agent_system_prompt(local_id),
             "description": run.agents.get_agent(local_id).description or "",
         }
+        run.ctx.require_admission()
         prov.record_agent_baseline(
             run.config_dir,
             local_id=local_id,
@@ -355,6 +450,7 @@ def _conflict_row(
         # reads local-only to the check.
         remote = _remote_fields(run, item)
         identical = _same(item.kind, local, remote)
+        run.ctx.require_admission()
         backup = prov.write_backup(
             run.config_dir, item.kind, local_id, local, "org-adopt-link"  # type: ignore[arg-type]
         )
@@ -542,11 +638,23 @@ def _apply_policy(
     from local_operator.hub_sync import service as svc
     from local_operator.hub_sync.policies import update_policy
 
+    origin = run.origin() if run.ctx.admit is not None else None
     record = next(
         (
             r
             for r in prov.iter_baselines(run.config_dir)
-            if r.kind == item.kind and r.hub_id == item.hub_id and r.identity is not None
+            if r.kind == item.kind
+            and r.hub_id == item.hub_id
+            and r.identity is not None
+            and (
+                origin is None
+                or (
+                    r.identity.hub_source == origin.hub_source
+                    and r.identity.tenant_id == run.tenant
+                    and r.identity.visibility == "org"
+                    and (item.local != "linked" or r.local_id == item.local_id)
+                )
+            )
         ),
         None,
     )
@@ -574,6 +682,7 @@ def _apply_policy(
     if current.get("subscribe") == subscribe and push is None:
         return note
     eligibility = (row or {}).get("eligibility") or {}
+    run.ctx.require_admission()
     update_policy(
         run.config_manager,
         record.identity,
@@ -582,6 +691,11 @@ def _apply_policy(
         auto_push=push,
         can_enable_auto_push=bool(eligibility.get("can_auto_push")),
         ineligible_reason=str(eligibility.get("reason") or "unsupported-precondition"),
+        commit_precondition=(
+            (lambda: run.ctx.require_admission(policy_commit=True))
+            if run.ctx.admit is not None
+            else None
+        ),
     )
     return note
 
@@ -613,12 +727,18 @@ def pull_all(
     client: Any = None,
     agent_registry: Any = None,
     team_registry: Any = None,
+    prepared_teams: PreparedTeams | None = None,
+    planned_items: Sequence[CatalogueItem] | None = None,
+    admit: Callable[[], bool] | None = None,
+    policy_commit_admit: Callable[[], bool] | None = None,
 ) -> OrgPullReport:
     """Pull every org item of ``kinds`` (or the ``names``: hub ids or names).
 
     ``client`` defaults to :func:`hub_org.client.build_org_client`; tests and
     the tool may pass one. Returns a report and never raises for an item's
     failure; a missing client or a failed list is an ``errors`` entry.
+    ``prepared_teams`` pins execution to the host-selected items and their roster
+    dependencies (already listed/resolved, in dependency order). No relisting.
     """
 
     from local_operator.hub_org.catalogue import _remote_rows
@@ -643,49 +763,78 @@ def pull_all(
         agent_registry=agent_registry,
         team_registry=team_registry,
         allow_llm=allow_llm,
+        admit=admit,
+        policy_commit_admit=policy_commit_admit,
     )
-    _settle_interrupted_adoptions(run)
+    run.prepared_teams = prepared_teams
+    run.pinned = planned_items is not None
+    if prepared_teams is None and "skill" in kinds and (admit is None or admit()):
+        _settle_interrupted_adoptions(run)
     items: list[PullOutcome] = []
     adopted: list[dict[str, Any]] = []
-    errors: dict[str, str] = {}
-    for kind in KINDS:
-        if kind not in kinds:
-            continue
-        try:
-            rows = _remote_rows(client, tenant, kind)
-        except Exception as error:  # noqa: BLE001 - one kind's failure never stops the rest
-            errors[kind] = str(error)[:300]
-            continue
-        for row in sorted(rows, key=lambda r: str(r.get("name") or "").casefold()):
-            # Re-index per item: an agent pulled a moment ago must read as
-            # linked/present to the team that names it, and a re-run must see
-            # the links this run wrote (no ``-2`` rows).
-            index = local_index(config_dir, agent_registry=run.agents, team_registry=run.teams)
-            item = item_from_row(index, kind, row)  # type: ignore[arg-type]
-            if item is None or not _wanted(item, names):
+    errors: dict[str, str] = dict(prepared_teams.errors) if prepared_teams is not None else {}
+
+    def index_for(kind: str) -> Any:
+        # Re-read standing for each writer: do not act on a stale local name or
+        # overwrite a newly installed link just because a plan said absent.
+        return local_index(
+            config_dir, agent_registry=run.agents, team_registry=run.teams, kinds=(kind,)
+        )
+
+    def candidates() -> Iterator[CatalogueItem]:
+        selected = (
+            planned_items
+            if planned_items is not None
+            else (prepared_teams.items if prepared_teams is not None else None)
+        )
+        if selected is not None:
+            for item in selected:
+                local, name, local_id = classify(
+                    index_for(item.kind), item.kind, item.hub_id, item.name
+                )
+                if run.pinned and (local, local_id) != (item.local, item.local_id):
+                    # An absent row that became an unlinked local copy is now an
+                    # adoption, not the write this private plan was granted for.
+                    errors[item.kind] = f"local standing of {item.name!r} changed; retry the pull"
+                    continue
+                yield replace(item, local=local, local_name=name, local_id=local_id)
+            return
+        for kind in KINDS:
+            if kind not in kinds:
                 continue
-            outcome, adoption = _one(run, item, on_conflict=on_conflict, subscribe=subscribe)
-            if outcome.outcome not in (
-                "already-linked",
-                "conflict-skipped",
-                "linked-elsewhere",
-                "failed",
-                "needs-review",
-            ):
-                try:
-                    note = _apply_policy(
-                        run, item, subscribe=subscribe, auto_push=auto_push, role=role
-                    )
-                except Exception as error:  # noqa: BLE001 - the pull itself succeeded
-                    note = f"policy not written: {error}"
-                if note:
-                    detail = f"{outcome.detail}; {note}" if outcome.detail else note
-                    outcome = PullOutcome(**{**outcome.to_json(), "detail": detail})
-            items.append(outcome)
-            if adoption:
-                adopted.append(adoption)
-            if progress is not None:
-                progress(outcome)
+            try:
+                rows = _remote_rows(client, tenant, kind)
+            except Exception as error:  # noqa: BLE001 - one kind's failure never stops the rest
+                errors[kind] = str(error)[:300]
+                continue
+            for row in sorted(rows, key=lambda r: str(r.get("name") or "").casefold()):
+                item = item_from_row(index_for(kind), kind, row)
+                if item is not None and _wanted(item, names):
+                    yield item
+
+    for item in candidates():
+        if admit is not None and not admit():
+            break
+        outcome, adoption = _one(run, item, on_conflict=on_conflict, subscribe=subscribe)
+        if outcome.outcome not in (
+            "already-linked",
+            "conflict-skipped",
+            "linked-elsewhere",
+            "failed",
+            "needs-review",
+        ):
+            try:
+                note = _apply_policy(run, item, subscribe=subscribe, auto_push=auto_push, role=role)
+            except Exception as error:  # noqa: BLE001 - the pull itself succeeded
+                note = f"policy not written: {error}"
+            if note:
+                detail = f"{outcome.detail}; {note}" if outcome.detail else note
+                outcome = replace(outcome, detail=detail)
+        items.append(outcome)
+        if adoption:
+            adopted.append(adoption)
+        if progress is not None:
+            progress(outcome)
     return OrgPullReport(items=tuple(items), adopted=tuple(adopted), errors=errors)
 
 
@@ -700,6 +849,7 @@ def _settle_interrupted_adoptions(run: _Run) -> None:
 
     try:
         with svc.exclusive(run.ctx, wait_s=0.0):
+            run.ctx.require_admission()
             svc.recover_bundle_adoption_asides(run.config_dir)
     except Exception:  # noqa: BLE001 - HubBusy or I/O: the per-item install retries it
         logger.debug("adoption recovery skipped", exc_info=True)
@@ -708,6 +858,22 @@ def _settle_interrupted_adoptions(run: _Run) -> None:
 def _one(
     run: _Run, item: CatalogueItem, *, on_conflict: OnConflict, subscribe: bool
 ) -> tuple[PullOutcome, dict[str, Any] | None]:
+    from local_operator.hub_sync import apply_origin
+
+    if (
+        item.kind == "team"
+        and apply_origin.is_agent_cli()
+        and (item.local == "absent" or (item.local == "conflict" and on_conflict != "skip"))
+    ):
+        # Linking (even with --no-subscribe) publishes the baseline before its
+        # policy is written. Do not expose a default-on team link or alter the
+        # team on an agent CLI pull; host-authorized pulls use a different origin.
+        return (
+            PullOutcome(
+                item.kind, item.hub_id, item.name, "failed", apply_origin.AGENT_SUBSCRIPTION_REFUSAL
+            ),
+            None,
+        )
     try:
         if item.local == "linked":
             return PullOutcome(item.kind, item.hub_id, item.name, "already-linked"), None

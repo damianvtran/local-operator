@@ -2653,7 +2653,11 @@ class TeamRegistry:
 
     @definition_writer
     def import_hub_team(
-        self, document: Mapping[str, Any], *, auth_store: Any | None = None
+        self,
+        document: Mapping[str, Any],
+        *,
+        auth_store: Any | None = None,
+        admit: Callable[[], bool] | None = None,
     ) -> HubTeamImport:
         """Reconstruct one local team from a published hub-team document.
 
@@ -2760,18 +2764,21 @@ class TeamRegistry:
             fits_label = len(normalized_display) <= _TEAM_LABEL_MAX_CHARS
             label = normalized_display if fits_label and normalized_display != candidate else ""
             try:
-                team = self.create_team(
-                    TeamEditFields(
-                        name=candidate,
-                        label=label,
-                        description=str(document.get("description") or ""),
-                        manager=str(document.get("manager") or "").strip() or "manager",
-                        members=members,
-                        instructions=str(document.get("instructions") or ""),
-                        project=str(document.get("project") or ""),
-                        model_suggestion=model_suggestion,
-                    )
+                fields = TeamEditFields(
+                    name=candidate,
+                    label=label,
+                    description=str(document.get("description") or ""),
+                    manager=str(document.get("manager") or "").strip() or "manager",
+                    members=members,
+                    instructions=str(document.get("instructions") or ""),
+                    project=str(document.get("project") or ""),
+                    model_suggestion=model_suggestion,
                 )
+                # Recheck after model/roster resolution and under the same
+                # definition writer that owns this mutation.
+                if admit is not None and not admit():
+                    raise PermissionError("the signed-in Team account or subscription changed")
+                team = self.create_team(fields)
                 break
             except ValueError:
                 # `create_team` is the authority: its uniqueness check runs

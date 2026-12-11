@@ -11,7 +11,7 @@ entering the bounded config transaction, then fresh eligibility at dispatch.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from local_operator.config_writer import config_write_lock
 from local_operator.hub_sync.identity import (
@@ -141,6 +141,7 @@ def update_policy(
     confirm_public_egress: bool = False,
     can_enable_auto_push: bool = False,
     ineligible_reason: str = "unsupported-precondition",
+    commit_precondition: Callable[[], None] | None = None,
 ) -> PolicySnapshot:
     """Compare validated fresh policy/grant identity, then update one config subtree.
 
@@ -154,6 +155,11 @@ def update_policy(
     from :func:`hub_sync.service._eligibility`. Existing ON may remain paused when
     eligibility changes; turning it OFF or changing Subscribe does not require a
     working hub/model connection.
+
+    ``commit_precondition`` is a host-only, local check that raises on refusal.
+    The link revision does not cover changes to the authority behind a bound
+    pull while it waits for this lock. Never refresh credentials, call the hub,
+    or acquire an outer transaction lock from this check.
     """
     from local_operator import settings_io
 
@@ -170,7 +176,17 @@ def update_policy(
         raise LinkError("invalid-link-policy", "public egress acknowledgement must be a boolean")
     with config_write_lock(manager.config_dir):
         settings_io._reload_before_write(manager)
-        current = read_policy(manager.get_config().values, identity)
+        values = manager.get_config().values
+        if identity.kind == "team":
+            from local_operator.hub_sync import apply_origin
+
+            # An auto-push-only change can still pin a default team subscription
+            # into an explicit policy. Only the operator can make that choice.
+            if apply_origin.is_agent_cli() and (
+                subscribe is not None or stored_link_policy(values, identity.link_id) is None
+            ):
+                raise LinkError("agent-shell", apply_origin.AGENT_SUBSCRIPTION_REFUSAL)
+        current = read_policy(values, identity)
         if current.revision != expected_revision:
             raise LinkError("policy-revision-changed", "link policy changed; reload before saving")
         chosen = LinkPolicy(
@@ -218,6 +234,8 @@ def update_policy(
             grants[identity.link_id] = grant.to_json()
         if grants:
             hub["public_egress_grants"] = grants
+        if commit_precondition is not None:
+            commit_precondition()
         manager.set_config_value("hub", hub)
         return PolicySnapshot(chosen, chosen.revision(identity, grant), grant)
 

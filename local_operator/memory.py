@@ -912,6 +912,12 @@ def sensitive_spans(
     headers, ``name=value`` credential assignments...) is the ONE secret detector this
     reuses; its labels are reported verbatim. Memory adds PII and opaque-run rules.
     """
+    return _sensitive_spans(text, field=field, opaque=opaque)
+
+
+def _sensitive_spans(
+    text: str, *, field: str | None, opaque: bool, first_only: bool = False
+) -> list[SensitiveSpan]:
     from local_operator.redaction_shapes import scrub_shapes_with_hits
 
     found: list[SensitiveSpan] = []
@@ -932,11 +938,15 @@ def sensitive_spans(
             )
         else:
             found.append(SensitiveSpan(field, hit.label, None, None, False))
+        if first_only:
+            return found
     folded = _fold(text)
     if folded != text:
         for label in match_shape_names(folded):
             if label not in seen:
                 found.append(SensitiveSpan(field, label, None, None, False))
+                if first_only:
+                    return found
     exact = folded == text
     shared: list[tuple[int, int]] = []
     for span in found:
@@ -950,6 +960,8 @@ def sensitive_spans(
             shared.append((start, end))
         else:
             found.append(SensitiveSpan(field, kind, None, None, False))
+        if first_only:
+            return found
     return found
 
 
@@ -1123,11 +1135,30 @@ def guard_spelling(text: str, field: str | None = None) -> None:
     _guard_string(text, field, opaque=False)
 
 
+def guard_claude_project_passage(body: str) -> None:
+    """Privacy-check a Claude project passage before allocating it to facts.
+
+    The intact source is not a storable field; its eventual chunks must still
+    satisfy normal field and fact validation. Check both spellings here so a
+    quota boundary cannot hide a sensitive shape spanning multiple words.
+    """
+    # An omitted import only reports a count. Don't collect and de-duplicate
+    # every match in a source passage that can be much larger than a field.
+    _guard_string_privacy(body, "body", opaque=True, first_only=True)
+    _guard_string_privacy(_dump(body), "body", opaque=False, first_only=True)
+
+
 def _guard_string(value: str, field: str | None, *, opaque: bool) -> None:
     if len(value.encode("utf-8")) > ITEM_BYTES:
         raise MemoryError("Memory field exceeds the 8192-byte cap; split into atomic facts.")
+    _guard_string_privacy(value, field, opaque=opaque)
+
+
+def _guard_string_privacy(
+    value: str, field: str | None, *, opaque: bool, first_only: bool = False
+) -> None:
     folded = _fold(value)
-    spans = sensitive_spans(value, field=field, opaque=opaque)
+    spans = _sensitive_spans(value, field=field, opaque=opaque, first_only=first_only)
     if spans:
         raise SensitiveValueError(spans)
     # Check path-like tokens, not the complete prose (which can contain a
@@ -1476,14 +1507,13 @@ def validate_fact(raw: Any) -> dict[str, Any]:
     # so the envelope (source, timestamps, status keys) is never charged to them;
     # wire BYTES are what storage, the session export and the mesh carry. Each
     # refusal names its bound and the overage — counts only, so it stays value-free.
-    # A title that merely repeats the body's opening (the plain-text tool derives it
-    # from the first line) adds no content, so it is not charged a second time:
-    # otherwise a single-line store paid ~27 tokens for its own first 100 characters.
-    title = "" if fact["body"].lstrip().startswith(fact["title"].strip()) else fact["title"]
-    # Empty parts are dropped before joining: each would add a separator token,
-    # and a text measured at exactly the limit must not be refused at limit + 2.
-    parts = [title, fact["body"], fact["subject"], *fact["tags"], *fact["aliases"]]
-    content = count_text_tokens("\n".join(part for part in parts if part))
+    content = fact_content_tokens(
+        fact["title"],
+        fact["body"],
+        subject=fact["subject"],
+        tags=fact["tags"],
+        aliases=fact["aliases"],
+    )
     if content > ITEM_TOKENS:
         raise MemoryError(
             f"Memory item is {content} content tokens; the limit is {ITEM_TOKENS} "
@@ -1496,6 +1526,23 @@ def validate_fact(raw: Any) -> dict[str, Any]:
             f"({size - ITEM_BYTES} over). Split it into atomic facts or shorten it."
         )
     return fact
+
+
+def fact_content_tokens(
+    title: str,
+    body: str,
+    *,
+    subject: str = "",
+    tags: Iterable[str] = (),
+    aliases: Iterable[str] = (),
+) -> int:
+    """Use the bank's content budget when preparing or validating a fact."""
+    # A title derived from the first line is not additional content. Empty
+    # parts are not charged separator tokens either.
+    title = "" if body.lstrip().startswith(title.strip()) else title
+    return count_text_tokens(
+        "\n".join(part for part in (title, body, subject, *tags, *aliases) if part)
+    )
 
 
 def validate_op(op: Any, *, allow_redacted: bool = False) -> dict[str, Any]:

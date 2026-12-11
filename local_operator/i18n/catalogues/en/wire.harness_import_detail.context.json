@@ -13,5 +13,80 @@
     "role": "Detail line under a detected-harness row in the Import screen (terminal and desktop Settings) when no store was found",
     "tone": "lowercase diagnostic phrase, no full stop",
     "note": "EN-only context sidecar. `Codex` is a product name (verbatim). {path} is a filesystem path (technical token, verbatim, may be long: put it last)."
+  },
+  "wire.harness_import_detail.chatgpt_attachments_omitted": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "The attachment itself is skipped. Supported chat text can still be retained."
+  },
+  "wire.harness_import_detail.chatgpt_references_omitted": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "Refers to citation metadata and structured content references in the export, not necessarily to plain URLs or citation markers already in the chat text."
+  },
+  "wire.harness_import_detail.chatgpt_unsupported_content": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "Only the unsupported content or summary is skipped; this is not a statement about the whole conversation."
+  },
+  "wire.harness_import_detail.chatgpt_interactive_reply": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "Interactive widgets are not recreated; any available text representation may be shown instead."
+  },
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "Hidden refers to messages marked as not visible in the source conversation, not private conversations or direct messages. Non-chat and tool messages are also excluded from native replay."
+  },
+  "wire.harness_import_detail.chatgpt_malformed_unicode": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "Invalid Unicode characters in chat text are replaced; the warning is not about an invalid file."
+  },
+  "wire.harness_import_detail.chatgpt_alternate_branches": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "{count} is the number of nodes outside the selected branch, including undecodable nodes. It is not a count of imported sessions."
+  },
+  "wire.harness_import_detail.chatgpt_no_supported_text": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "No supported user/assistant chat text can be recovered from the selected branch; do not imply that other branches were used."
+  },
+  "wire.harness_import_detail.chatgpt_duplicate_id": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "The same conversation ID appeared more than once; one copy is retained. This is not a statement that a native session has already been created."
+  },
+  "wire.harness_import_detail.chatgpt_malformed_path": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "The conversation record has an invalid active branch; the importer does not substitute another branch."
+  },
+  "wire.harness_import_detail.chatgpt_archive_unreadable": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "{file} is the archive shard basename, not a directory or path. Keep it verbatim as a technical LTR token; bidi isolation is applied by the renderer, not in the catalogue."
+  },
+  "wire.harness_import_detail.chatgpt_archive_oversized": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "{file} is the archive shard basename, not a directory or path. Keep it verbatim as a technical LTR token; bidi isolation is applied by the renderer, not in the catalogue. {limit} is the configured limit in bytes; format it as a number, not as a unit conversion. This is the limit for the entire file."
+  },
+  "wire.harness_import_detail.chatgpt_record_oversized": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "{file} is the archive shard basename, not a directory or path. Keep it verbatim as a technical LTR token; bidi isolation is applied by the renderer, not in the catalogue. {limit} is the configured limit in bytes; format it as a number, not as a unit conversion. This is the limit for one conversation record, not for the file as a whole."
+  },
+  "wire.harness_import_detail.chatgpt_invalid_records": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "{file} is the archive shard basename, not a directory or path. Keep it verbatim as a technical LTR token; bidi isolation is applied by the renderer, not in the catalogue. {count} counts invalid conversation records, including undecodable records, not sessions successfully imported."
+  },
+  "wire.harness_import_detail.chatgpt_archive_changed": {
+    "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "{file} is the archive shard basename, not a directory or path. Keep it verbatim as a technical LTR token; bidi isolation is applied by the renderer, not in the catalogue. The shard changed after preview. Run preview again; this diagnostic does not request import approval."
   }
 }
