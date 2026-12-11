@@ -1550,7 +1550,7 @@ class RadientClient:
         url = f"{self.base_url}/me/memberships"
         headers = self._get_headers(content_type="application/json")
         try:
-            response = requests.get(url, headers=headers, allow_redirects=False)
+            response = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
             response.raise_for_status()
             self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:
@@ -2096,8 +2096,11 @@ class RadientClient:
                 url,
                 headers=headers,
                 params={"visibility": "org", "page": page, "per_page": per_page},
+                allow_redirects=False,
+                timeout=30,
             )
             response.raise_for_status()
+            self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:
             raise api_error_from_response(
                 e.response,
@@ -2122,8 +2125,9 @@ class RadientClient:
         url = f"{self.base_url}/tenants/{tenant_id}/teams"
         headers = self._get_headers(content_type="application/json")
         try:
-            response = requests.get(url, headers=headers)
+            response = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
             response.raise_for_status()
+            self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:
             raise api_error_from_response(
                 e.response,

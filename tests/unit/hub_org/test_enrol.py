@@ -49,7 +49,7 @@ class Hub:
         self.failed: set[str] = set()
         self.adopted: list[dict[str, Any]] = []
 
-    def list_catalogue(self, _client, tenant, kinds):
+    def list_catalogue(self, _client, tenant, kinds, *, config_dir):
         assert tenant == ORG.tenant_id and tuple(kinds) == enrol.KINDS
         self.lists += 1
         return list(self.items)
@@ -94,6 +94,71 @@ def _wire(monkeypatch: pytest.MonkeyPatch, hub: Hub) -> None:
     monkeypatch.setattr(enrol, "pull_all", hub.pull_all)
 
 
+def test_fast_team_list_failure_is_backed_off_then_retried(cfg: Path, monkeypatch) -> None:
+    class Unavailable:
+        calls = 0
+
+        def list_org_teams(self, tenant):
+            assert tenant == ORG.tenant_id
+            self.calls += 1
+            if self.calls == 1:
+                raise OSError("synthetic transport timeout")
+            return []
+
+    client = Unavailable()
+    monkeypatch.setattr(el, "person_client", lambda *_: (client, "acct"))
+    enrol.sync_new_teams(cfg)
+    state = _record(cfg)["team_catalogue"][ORG.tenant_id]
+    assert state["failures"] == 1 and state["next_check"] > time.time() + 60
+    enrol.sync_new_teams(cfg)
+    assert client.calls == 1 and "rows" not in state
+    el.update_record(cfg, lambda r: r["team_catalogue"][ORG.tenant_id].update(next_check=0))
+    enrol.sync_new_teams(cfg)
+    state = _record(cfg)["team_catalogue"][ORG.tenant_id]
+    assert client.calls == 2 and state["rows"] == [] and "failures" not in state
+
+
+@pytest.mark.parametrize("after_failure", ["off", "account", "base", "denied", "not-member"])
+def test_first_sync_clears_pending_on_definitive_loss(
+    cfg: Path, monkeypatch, after_failure
+) -> None:
+    from local_operator.hub_org.settings import TeamSubscription
+
+    el.update_record(cfg, lambda data: data.update(orgs=[]))
+    pref = TeamSubscription(BASE, "acct", ORG.tenant_id)
+    pref.set_enabled(cfg, True)
+    account = "acct"
+
+    class MembershipError(Exception):
+        def __init__(self, status: int) -> None:
+            self.status_code = status
+
+    class Client:
+        requests = 0
+
+        def list_memberships(self) -> list[Any]:
+            self.requests += 1
+            if self.requests == 1:
+                raise MembershipError(503)
+            if after_failure == "denied":
+                raise MembershipError(403)
+            return []
+
+    client = Client()
+    monkeypatch.setattr(el, "person_client", lambda *_: (client, account))
+    assert not enrol.refresh_team_gate(cfg, pref)
+    assert client.requests == 1 and not el.eligible_orgs(cfg)
+    if after_failure == "off":
+        pref.set_enabled(cfg, False)
+    elif after_failure == "account":
+        account = "another-account"
+    elif after_failure == "base":
+        monkeypatch.setattr(el, "_configured_base_url", lambda _: "https://new.example.test/v1")
+    assert enrol.refresh_team_gate(cfg, pref)
+    assert client.requests == (2 if after_failure in ("denied", "not-member") else 1)
+    assert not el.eligible_orgs(cfg)
+
+
 def test_first_enrol_pulls_everything_with_adopt_link(cfg: Path, monkeypatch) -> None:
     hub = Hub([Item("agent", "a1", "coder"), Item("skill", "s1", "deploy", local="conflict")])
     hub.adopted = [
@@ -135,14 +200,14 @@ def test_new_id_after_the_floor_is_the_only_one_pulled(cfg: Path, monkeypatch) -
     hub = Hub([Item("agent", "a1", "coder")])
     _wire(monkeypatch, hub)
     enrol.sync_new_items(cfg)
-    hub.items.append(Item("team", "t9", "lopdev"))
+    hub.items.append(Item("skill", "s9", "delivery"))
 
     def _elapse(data):
         data["next_catalogue_at"]["t-1"] = time.time() - 1
 
     el.update_record(cfg, _elapse)
     enrol.sync_new_items(cfg)
-    assert [p["names"] for p in hub.pulls] == [["a1"], ["t9"]]
+    assert [p["names"] for p in hub.pulls] == [["a1"], ["s9"]]
 
 
 def test_failed_item_is_retried_next_floor(cfg: Path, monkeypatch) -> None:

@@ -57,6 +57,7 @@ DESKTOP_ONLY_FEATURES = frozenset(
         "operator_setup",
         # Browser OAuth needs a local owner turn, which the phone relay cannot supply.
         "native_plugins",
+        "gcloud_chat_setup",
         # Same class: the relay's `/api/projects*` surface has no per-session
         # reverse lookup (`GET /v1/desktop/sessions/{id}/projects` lives only in
         # routes/desktop_projects.py), so a phone told it may ask would 404.
@@ -75,6 +76,8 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # The phone relay does not expose `POST /v1/desktop/attachments`, so
         # digest-staged image uploads on `PromptImage` are desktop-only.
         "image_refs",
+        # Team auto-import is a local preference on the desktop Radient route.
+        "org_team_subscription",
     }
 )
 
@@ -108,6 +111,7 @@ def static_feature_flags() -> dict[str, Any]:
     """
     return {
         "auth": 1,
+        "org_team_subscription": 1,
         # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)
         # paired with digest-only `PromptImage` references on `POST /messages`.
         "image_refs": 1,
@@ -120,6 +124,9 @@ def static_feature_flags() -> dict[str, Any]:
         # Native owner-turn setup and correlated browser handoff. Clients must
         # still check the session's local owner provenance before showing a CTA.
         "native_plugins": 1,
+        # The editable Cloud CLI setup draft has its own local-owner guide pin.
+        # A daemon that supports native mail alone must not advertise this CTA.
+        "gcloud_chat_setup": 1,
         # 2 narrows the messages endpoint's slash policy: it now accepts a
         # message that merely BEGINS with a command word (`/mcp logout
         # seems to cause a crash` is prose), while a text that as a whole

@@ -42,6 +42,7 @@ from tests.unit.network.test_mobility import (  # noqa: F401 — fixtures and he
     _move,
     _owned_session,
     pair,
+    transfer_only_pair,
 )
 from tests.unit.network.test_relay_e2e import (  # noqa: F401 — the fixtures `pair` reaches for
     _pair_settled,
@@ -364,16 +365,12 @@ def test_an_archived_session_arrives_archived(
     """
     from local_operator.session.archived import archived_ids, set_archived
 
-    server_a, server_b, _host, _port = request.getfixturevalue("pair")
+    move_pair: Devices = request.getfixturevalue("transfer_only_pair")
+    server_a, server_b, _host, _port = move_pair
     move_events = _observe_archived_move(monkeypatch, (server_a, server_b))
     # ``settings=server_b.settings`` or the joiner publishes a record nobody can
     # dial and the move answers ``unreachable`` — see every other cell in this file.
-    _pair_settled(
-        request.getfixturevalue("pair"),
-        monkeypatch,
-        role="admin",
-        settings=server_b.settings,
-    )
+    _pair_settled(move_pair, monkeypatch, role="admin", settings=server_b.settings)
     _owned_session(server_a)
     assert set_archived(server_a.root, SESSION, True) is True
     assert SESSION in archived_ids(server_a.root), "the archive must be visible first"

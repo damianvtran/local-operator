@@ -410,11 +410,18 @@
       "render_points": [
         {
           "path": "local_operator/harness_import/types.py",
-          "symbol": "SourceInfo.display_detail (render_resolved)",
-          "note": "SourceInfo.detail_message rendered for the desktop route and terminal Import screen; the English detail stays on the model tool"
+          "symbol": "SourceInfo.display_detail and display_warning (render_resolved)",
+          "note": "Source detail and typed warnings become localized strings at desktop serialization; import diagnostics retain only a key factory in-process while the tool and manifest get English strings."
+        },
+        {
+          "path": "local_operator/tui/widgets/harness_import_view.py",
+          "symbol": "HarnessImportView._append_warning (render_record)",
+          "note": "Empty, preview and result details render bound keys with the active terminal locale and local paint provenance. The scanner and job service bind key factories but send no catalogue identities to clients."
         }
       ],
       "references": {
+        "harness_import/service.py": 2,
+        "harness_import/sources/chatgpt.py": 19,
         "harness_import/types.py": 4
       }
     },
@@ -666,6 +673,34 @@
       ],
       "references": {
         "team_bridge/integrations.py": 2
+      }
+    },
+    "wire.hub_pull": {
+      "reason": "Hub pull and Team subscription consent copy rendered in-process by hub_org/consent.py; the queued questions, option labels and descriptions carry finished strings, never catalogue keys",
+      "render_points": [
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "_names",
+          "note": "tr renders the overflow phrase into the plain item-name preview used by plan_lines"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "plan_lines",
+          "note": "tr renders the title and preview lines before ask_question joins them into the pull question"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "ask_question",
+          "note": "tr renders the option labels and descriptions before the host queues the pull question and stores its answer labels as text"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "team_subscription_question",
+          "note": "tr renders the question and option labels/descriptions before the host queues the subscription question and stores its answer labels as text"
+        }
+      ],
+      "references": {
+        "hub_org/consent.py": 8
       }
     },
     "wire.runtime_memory": {

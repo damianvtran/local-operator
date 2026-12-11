@@ -6,7 +6,7 @@ description: Install or connect the built-in Gmail / Google Workspace and Outloo
 
 # Set up Gmail or Outlook in Local Operator
 
-This guide is for the first-party native `google-workspace` and `microsoft-365` plugins. They're packaged with Local Operator: no download, `npx`, server URL, or change to `mcp.json` is needed. For a third-party server, use `guide://mcp` instead.
+This guide is for the first-party native `google-workspace` and `microsoft-365` plugins. They're packaged with Local Operator: no download, `npx`, server URL, or change to `mcp.json` is needed. For a third-party server, use `guide://mcp` instead. For Google Cloud CLI installation and CLI sign-in, use `guide://gcloud-setup`; it doesn't connect Gmail.
 
 ## Connect an account
 

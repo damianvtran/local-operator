@@ -295,6 +295,438 @@ def _read_sub(text: str, i: int, *, heredocs: bool = True) -> tuple[str, int, bo
     return text[i:], n, False
 
 
+# ---------------------------------------------------------------------------
+# Redirect process substitutions: the WHOLE body, read from the original text
+# ---------------------------------------------------------------------------
+#
+# Why a second reader beside :func:`lex` and :func:`_read_sub` (PR #5070, review
+# round 1 F1/F2): the shared lexer splits segments at ``|``, ``;``, ``&&`` and
+# newlines even inside ``<(…)``/``>(…)``, so a redirect target such as
+# ``< <(ls | sort)`` reached the segment scanner as a cut-off, "broken" body,
+# and ``_read_sub``'s plain paren count closes a body at the ``)`` of an
+# unparenthesised ``case`` pattern, so ``> >(case … in PAT) cmd;; esac)`` was
+# read as the harmless ``case … in PAT`` with the arm's command leaking into the
+# outer command. Changing the shared lexer would move every guard that uses
+# it, so this reader is used only to find the bodies of REDIRECT-position
+# process substitutions; the segment walker then walks the whole body in place
+# of the cut one it scanned (``_Walker._whole_redirect_body``). The command
+# text and its segments are left untouched, so every other check still reads
+# exactly what it read before.
+#
+# Safety direction: closing a body LATER than bash only fails closed (the
+# reader reports it open/unsure and the old fail-closed path applies); closing
+# it EARLIER than bash would leak part of the body. So ``case`` is recognised
+# eagerly (any command-position word), while ``esac`` is recognised only where
+# bash itself accepts it, and any ``)`` met while a ``case`` at the same level
+# is in an arm body (a bash syntax error) is reported unsure, not trusted.
+
+#: Words after which the next word is still in command position, so a
+#: ``case`` there is the keyword. Eager on purpose (see above).
+_CMD_POSITION_WORDS = frozenset(
+    {"then", "do", "else", "elif", "if", "while", "until", "!", "time", "{", "}", "coproc"}
+)
+_PSUB_REDIRECT_OP_RE = re.compile(r"&>>|&>|>>|>\||>&|<&|<<<|<<-|<<|<>|>|<")
+_PSUB_LIST_OP_RE = re.compile(r";;&|;;|;&|&&|;|&")
+_PSUB_OK, _PSUB_OPEN, _PSUB_UNSURE = "ok", "open", "unsure"
+
+
+@dataclass
+class _WholeBody:
+    """A redirect process substitution's whole body, and whether a walk used it."""
+
+    body: str
+    used: bool = False
+
+
+#: One redirect process substitution body found by :func:`_psub_scan`:
+#: ``(source, start, end)`` with ``source[start:end]`` the whole body, or
+#: ``end == -1`` when the reader could not read it (callers fail closed on
+#: ``source[start:]``). ``source`` is the scanned text itself, except for a body
+#: inside backticks, which is read from the backtick body with bash's ``\``
+#: escapes undone (the text a nested walk of that body sees).
+_PsubSpan = tuple[str, int, int]
+
+
+@dataclass
+class _PsubLevel:
+    """One ``walk`` level's text and the redirect bodies read from it (and from
+    every substitution nested in it)."""
+
+    text: str
+    bodies: list[_WholeBody]
+
+
+def _psub_backtick_end(text: str, j: int) -> int:
+    """Index just past the backtick closing one opened at ``text[j - 1]``; -1 if none."""
+    n = len(text)
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == "`":
+            return j + 1
+        j += 1
+    return -1
+
+
+def _psub_paren_group_end(
+    text: str, j: int, found: list[_PsubSpan] | None = None
+) -> tuple[int, str]:
+    """Skip a non-command ``(…)`` group (extglob, array value, arithmetic) at ``text[j] == '('``.
+
+    Quote- and expansion-aware, depth-counted; returns ``(index_after, status)``.
+    Redirect bodies inside substitutions in the group go to ``found``.
+    """
+    depth = 0
+    n = len(text)
+    while j < n:
+        ch = text[j]
+        if ch in "'\"`$\\":
+            k, status = _psub_word_piece(text, j, found)
+            if status != _PSUB_OK:
+                return n, status
+            j = k
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1, _PSUB_OK
+        j += 1
+    return n, _PSUB_OPEN
+
+
+def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) -> tuple[int, str]:
+    """Skip one quoted/escaped/expansion piece of a word at ``text[j]``.
+
+    ``text[j]`` is one of ``' " ` $ \\``. Returns ``(index_after, status)``.
+    Command substitutions recurse into :func:`_psub_scan` so a ``case`` or
+    nested process substitution inside them is read by the same rules.
+
+    ``found`` (when given) collects the redirect bodies read inside the
+    piece's substitutions, at any depth (PR #5070 round 2, R2-1): the shared
+    lexer cuts a nested ``$(…)``/backtick/``<(…)`` text at ``;``, ``|`` or
+    newline inside a redirect body, so the nested walk level only ever sees
+    the cut body; the whole one has to come from the level that read it.
+    """
+    n = len(text)
+    ch = text[j]
+    if ch == "\\":
+        return min(j + 2, n), _PSUB_OK
+    if ch == "'":
+        close = text.find("'", j + 1)
+        return (n, _PSUB_OPEN) if close == -1 else (close + 1, _PSUB_OK)
+    if ch == "`":
+        end = _psub_backtick_end(text, j + 1)
+        if end == -1:
+            return n, _PSUB_OPEN
+        if found is not None and ("<(" in text[j:end] or ">(" in text[j:end]):
+            # Bash undoes ``\\``, ``\```` and ``\$`` in a backtick body before
+            # running it; read that text, which is what its nested walk sees.
+            inner = re.sub(r"\\([\\`$])", r"\1", text[j + 1 : end - 1])
+            _e, _s, spans = _psub_scan(inner, 0, closing=False)
+            found.extend(spans)
+        return end, _PSUB_OK
+    if ch == '"':
+        k = j + 1
+        while k < n:
+            c = text[k]
+            if c == '"':
+                return k + 1, _PSUB_OK
+            if c in "\\`$":
+                if c == "$" and text[k + 1 : k + 2] not in ("(", "{", "["):
+                    k += 1
+                    continue
+                k, status = _psub_word_piece(text, k, found)
+                if status != _PSUB_OK:
+                    return n, status
+                continue
+            k += 1
+        return n, _PSUB_OPEN
+    # ch == "$"
+    nxt = text[j + 1 : j + 2]
+    if nxt == "'":
+        end = _ansi_c_end(text, j + 2)
+        return (n, _PSUB_OPEN) if end == -1 else (end + 1, _PSUB_OK)
+    if text.startswith("$((", j):
+        # Bash tries arithmetic first and, when that does not parse, reads a
+        # command substitution that opens with a subshell (``$( (cd D; ls) >
+        # >(BODY))`` written without the space). A paren count cannot tell the
+        # two apart (a ``case`` pattern's ``)`` skews it), so the text is also
+        # read as commands; when that reading is whole, it is the one used.
+        end, status, spans = _psub_scan(text, j + 2, closing=True)
+        if status == _PSUB_OK:
+            if found is not None:
+                found.extend(spans)
+            return end, status
+        return _psub_paren_group_end(text, j + 1, found)
+    if nxt == "(":
+        end, status, spans = _psub_scan(text, j + 2, closing=True)
+        if found is not None:
+            found.extend(spans)
+        return end, status
+    if nxt == "{":
+        # Not ``_match_brace``: a ``}`` inside a nested ``$(…)`` or backtick
+        # (``${x:-$(echo })}``) must not end the expansion, as in bash.
+        k = j + 2
+        depth = 1
+        while k < n:
+            c = text[k]
+            if c in "'\"`\\" or (c == "$" and text[k + 1 : k + 2] in ("(", "{", "[", "'")):
+                k, status = _psub_word_piece(text, k, found)
+                if status != _PSUB_OK:
+                    return n, status
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return k + 1, _PSUB_OK
+            k += 1
+        return n, _PSUB_OPEN
+    if nxt == "[":
+        end = _match_bracket(text, j + 2)
+        return (n, _PSUB_OPEN) if end == -1 else (end + 1, _PSUB_OK)
+    return j + 1, _PSUB_OK
+
+
+def _psub_word_end(
+    text: str, j: int, found: list[_PsubSpan] | None, *, redirect: bool = False
+) -> tuple[int, str]:
+    """Index just past the shell word at ``text[j]``, and a status.
+
+    A process substitution inside the word (``>(…)``, also mid-word as in
+    ``a<(…)``, which bash runs) is read whole. When the word is a redirect
+    target (``redirect``), each one's own body span is appended to ``found``;
+    the redirect bodies nested inside ANY substitution of the word (operand
+    or redirect) are appended too (round 2, R2-1).
+    """
+    n = len(text)
+    start = j
+    while j < n:
+        ch = text[j]
+        if ch.isspace() or ch in ";&|)":
+            break
+        if ch in "<>":
+            if text[j + 1 : j + 2] != "(":
+                break
+            end, status, spans = _psub_scan(text, j + 2, closing=True)
+            if found is not None:
+                if redirect:
+                    # Unreadable (-1): the caller fails closed on the text
+                    # from this opener onward.
+                    found.append((text, j + 2, end - 1 if status == _PSUB_OK else -1))
+                found.extend(spans)
+            if status != _PSUB_OK:
+                return n, status
+            j = end
+            continue
+        if ch == "(":
+            if j > start and text[j - 1] in "?*+@!=":
+                j, status = _psub_paren_group_end(text, j, found)
+                if status != _PSUB_OK:
+                    return n, status
+                continue
+            break
+        if ch in "'\"`$\\":
+            j, status = _psub_word_piece(text, j, found)
+            if status != _PSUB_OK:
+                return n, status
+            continue
+        j += 1
+    return j, _PSUB_OK
+
+
+def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_PsubSpan]]:
+    """Read a shell command list from ``text[i]``, bash-style enough to find its end.
+
+    ``closing=True``: ``text[i]`` is just past ``<(``/``>(``/``$(``; returns
+    the index just past the matching ``)``. ``closing=False``: reads to the end
+    of the text. Also returns the body spans (:data:`_PsubSpan`) of every
+    process substitution that is a REDIRECT target, at this level (subshells
+    and groups included) AND nested inside any ``$(…)``, ``$((…))``,
+    ``${…}``, double-quoted string, backtick or process substitution read on
+    the way (round 2, R2-1: a nested walk only sees the lexer's cut body).
+    Single-quoted text and heredoc bodies are data and are not read. Status is
+    ``ok``, ``open`` (text ends first) or ``unsure`` (grammar this reader does
+    not trust; callers fail closed).
+
+    Heredoc bodies are skipped as data, ``#`` comments run to the newline, and
+    ``case`` arms are tracked so an unparenthesised pattern's ``)`` does not
+    end the body (bash parses the ``case`` grammar, not a paren count).
+    """
+    n = len(text)
+    depth = 0  # subshell parens opened inside this list
+    #: Open ``case`` frames: [paren depth, phase]; phase is "subject", "in",
+    #: "pattern" (start of a pattern list), "inpat" (inside one) or "body".
+    cases: list[list[int | str]] = []
+    found: list[_PsubSpan] = []
+    pending: list[str] = []
+    cmd_pos = True
+    j = i
+    while j < n:
+        ch = text[j]
+        frame = cases[-1] if cases and cases[-1][0] == depth else None
+        if ch == "\n" and pending:
+            end = _skip_heredoc_bodies(text, j, pending)
+            pending = []
+            if end == -1:
+                return n, _PSUB_OPEN, found
+            j = end
+            continue
+        if ch.isspace():
+            if ch == "\n" and frame is not None and frame[1] in ("subject", "in"):
+                # Bash accepts a newline before ``in``; this reader does not
+                # model that header shape, so it fails closed.
+                return n, _PSUB_UNSURE, found
+            if ch == "\n" and (frame is None or frame[1] == "body"):
+                cmd_pos = True
+            j += 1
+            continue
+        if ch == "\\" and text[j + 1 : j + 2] == "\n":
+            j += 2
+            continue
+        if ch == "#" and (j == i or text[j - 1].isspace() or text[j - 1] in ";&|()"):
+            nl = text.find("\n", j)
+            j = n if nl == -1 else nl
+            continue
+        if frame is not None and frame[1] in ("subject", "in") and ch in ";&|()<>":
+            return n, _PSUB_UNSURE, found
+        if frame is not None and frame[1] in ("pattern", "pattern_alt", "inpat") and ch in "<>&;":
+            # No redirection or list operator belongs inside a pattern list.
+            return n, _PSUB_UNSURE, found
+        if ch == ";" or ch == "&" and text[j + 1 : j + 2] != ">":
+            run = _PSUB_LIST_OP_RE.match(text, j)
+            op = run.group(0) if run else ch
+            if op in (";;", ";&", ";;&"):
+                if frame is None or frame[1] != "body":
+                    return n, _PSUB_UNSURE, found
+                frame[1] = "pattern"
+            cmd_pos = True
+            j += len(op)
+            continue
+        if ch == "|":
+            if frame is not None and frame[1] == "inpat":
+                # ``a|b)``: alternatives of one pattern, not a pipeline.
+                frame[1] = "pattern_alt"
+                j += 1
+                continue
+            if frame is not None and frame[1] in ("pattern", "pattern_alt"):
+                return n, _PSUB_UNSURE, found
+            j += 2 if text[j + 1 : j + 2] in ("|", "&") else 1
+            cmd_pos = True
+            continue
+        if ch == "(":
+            if frame is not None and frame[1] == "pattern":
+                # ``(PAT)``: the optional leading paren of a case pattern; a
+                # pattern word must follow (``esac`` is no longer the keyword).
+                frame[1] = "pattern_alt"
+                j += 1
+                continue
+            if frame is not None and frame[1] in ("inpat", "pattern_alt"):
+                return n, _PSUB_UNSURE, found
+            depth += 1
+            cmd_pos = True
+            j += 1
+            continue
+        if ch == ")":
+            if frame is not None:
+                if frame[1] != "inpat":
+                    # ``)`` while an arm body (or nothing) is open: bash
+                    # rejects it; never let it end the body early.
+                    return n, _PSUB_UNSURE, found
+                frame[1] = "body"
+                cmd_pos = True
+                j += 1
+                continue
+            if depth == 0:
+                if closing:
+                    return j + 1, _PSUB_OK, found
+                return n, _PSUB_UNSURE, found
+            depth -= 1
+            cmd_pos = True  # ``(…) esac`` / ``f() case``: bash keeps going
+            j += 1
+            continue
+        if ch in "<>" and text[j + 1 : j + 2] == "(":
+            # An operand process substitution (or the start of a word): its
+            # own body is read whole but not reported (out of this fix's
+            # scope); redirect bodies nested inside it are.
+            end, status = _psub_word_end(text, j, found)
+            if status != _PSUB_OK:
+                return n, status, found
+            j = end
+            cmd_pos = False
+            continue
+        if ch in "<>" or ch == "&":
+            m = _PSUB_REDIRECT_OP_RE.match(text, j)
+            op = m.group(0) if m else ch
+            if op in ("<<", "<<-"):
+                opener = heredoc_opener(text, j)
+                if opener is None or opener[0] == HEREDOC_UNREADABLE:
+                    return n, _PSUB_UNSURE, found
+                pending.append(opener[0])
+                j = opener[1]
+                continue
+            j += len(op)
+            while j < n and text[j] in " \t":
+                j += 1
+            end, status = _psub_word_end(text, j, found, redirect=True)
+            if status != _PSUB_OK:
+                return n, status, found
+            j = end
+            continue
+        # A plain word.
+        end, status = _psub_word_end(text, j, found)
+        if status != _PSUB_OK:
+            return n, status, found
+        if end == j:
+            # A character no branch consumed (stray operator): never loop.
+            return n, _PSUB_UNSURE, found
+        word = text[j:end]
+        j = end
+        if frame is not None and frame[1] == "subject":
+            frame[1] = "in"
+            continue
+        if frame is not None and frame[1] == "in":
+            if word != "in":
+                return n, _PSUB_UNSURE, found
+            frame[1] = "pattern"
+            continue
+        if frame is not None and frame[1] in ("pattern", "pattern_alt"):
+            if word == "esac" and frame[1] == "pattern":
+                cases.pop()
+                cmd_pos = False
+            else:
+                frame[1] = "inpat"
+            continue
+        if frame is not None and frame[1] == "inpat":
+            # ``a b)`` is not a pattern bash accepts.
+            return n, _PSUB_UNSURE, found
+        if cmd_pos and word == "esac" and frame is not None and frame[1] == "body":
+            # The last arm may end without ``;;`` (``x) cmd; esac``).
+            cases.pop()
+            cmd_pos = False
+            continue
+        if word == "case":
+            # Recognised in ANY position, not just where bash reads a keyword
+            # (after ``time -p``, ``coproc NAME {``, ...): a false start only
+            # fails closed (a ``case`` with no ``in`` is ``unsure``), while a
+            # missed one would let its pattern's ``)`` end the body early.
+            cases.append([depth, "subject"])
+            cmd_pos = False
+            continue
+        cmd_pos = cmd_pos and word in _CMD_POSITION_WORDS
+    if pending:
+        return n, _PSUB_OPEN, found
+    if closing:
+        return n, _PSUB_OPEN, found
+    if cases or depth:
+        return n, _PSUB_UNSURE, found
+    return n, _PSUB_OK, found
+
+
 def _read_dollar(text: str, i: int, word: _RawWord, kind: str) -> int:
     """Consume a ``$…`` form at ``text[i] == '$'`` into ``word``; return next index."""
     n = len(text)
@@ -2325,11 +2757,35 @@ class _CwdModel:
 
     base: bool = False
     engaged: bool = False
+    #: Skip only the PR #5082 readings (``coproc`` bodies, ``cd`` after
+    #: ``time``, commands after a subscripted prefix word) and keep the
+    #: loop-cd modelling: exactly the reading each pass made before them. A
+    #: ``legacy_reads`` twin of every pass where they ran is unioned in, so
+    #: they can only ADD targets in the main AND the called-function pass
+    #: (security round 1 S1: the called pass had no twin, and a ``cd`` they
+    #: wrongly carried dropped a function body's delete CRITICAL->LOW).
+    legacy_reads: bool = False
+    #: Whether any of those readings ran in this pass (``_new_readings``).
+    reads_engaged: bool = False
 
 
 #: Set by ``resolve_command`` for the length of one pass; ``None`` outside it
 #: (a helper called directly then behaves as the current model).
 _CWD_MODEL: ContextVar[_CwdModel | None] = ContextVar("_CWD_MODEL", default=None)
+
+
+def _new_readings() -> bool:
+    """Whether this pass reads ``coproc``, ``time`` and subscripted prefixes the new way."""
+    model = _CWD_MODEL.get()
+    return model is None or not (model.base or model.legacy_reads)
+
+
+def _engage_new_reading() -> None:
+    """Record that a PR #5082 reading changed this pass, so its twins run."""
+    model = _CWD_MODEL.get()
+    if model is not None:
+        model.engaged = True
+        model.reads_engaged = True
 
 
 def _peel_subshell_keyword(text: str) -> str:
@@ -2355,6 +2811,331 @@ def _peel_subshell_keyword(text: str) -> str:
     if model is not None and peeled != text:
         model.engaged = True
     return peeled
+
+
+#: Words that open a compound command; after ``coproc`` (with or without a
+#: NAME) they make the coprocess a compound body rather than a simple command.
+_COMPOUND_OPENER = r"(?:\{(?:\s|$)|\(|(?:case|for|select|while|until|if|\[\[)(?:\s|$))"
+#: The NAME word of ``coproc NAME COMPOUND``. Bash's grammar takes any WORD
+#: there, quoted ones included (``coproc "X" { …; }`` runs the body, security
+#: round 1 S2), but never a reserved word, which opens the body itself.
+_COPROC_NAME = (
+    r"(?!(?:\{|\}|!|\[\[|case|for|select|while|until|if|then|do|done|else|elif|fi|esac|"
+    r"time|function|coproc)(?:\s|$))"
+    r"(?:[^\s;&|<>()'\"\\`]|'[^']*'|\"(?:[^\"\\`$]|\\.)*\"|\\.)+"
+)
+#: ``coproc`` in command position: after any reserved words or group openers
+#: that may lead the piece, plus its NAME when a compound command follows. A
+#: ``(`` ends a word, so ``coproc X(…)`` needs no blank before the subshell
+#: (S2); ``{`` and the keywords are only reserved after a blank.
+_COPROC_RE = re.compile(
+    r"^((?:(?:then|do|else|elif|if|while|until|!|\{|time(?:\s+-p)?(?:\s+--)?)\s+|\(\s*)*)coproc\s+"
+    rf"(?:{_COPROC_NAME}(?:\s+(?={_COMPOUND_OPENER})|(?=\()))?"
+)
+_COMPOUND_OPENER_RE = re.compile(_COMPOUND_OPENER)
+#: Lead words after which a ``(`` still opens a subshell the walk tracks
+#: (``_KEYWORD_SUBSHELL_RE``); a coproc compound behind any other lead
+#: (``time``, ``{``) stays walked in place.
+_SUBSHELL_LEAD_RE = re.compile(r"^(?:(?:then|do|else|elif|if|while|until|!)\s+)*$")
+#: The closer each compound keyword pairs with.
+_COMPOUND_CLOSER_OF = {
+    "if": "fi",
+    "case": "esac",
+    "for": "done",
+    "select": "done",
+    "while": "done",
+    "until": "done",
+}
+
+
+def _fold_continuations(text: str) -> str:
+    """``text`` without its backslash-newline pairs, as bash's reader drops them.
+
+    Bash removes a line continuation before it tokenises, except inside single
+    quotes, so a backslash-newline between ``coproc`` and its NAME, between
+    NAME and the compound opener, or even inside the keyword, does not stop
+    bash reading a coprocess (round 1 MAJOR-3). Any other backslash escape is
+    kept together with the character after it.
+    """
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote == "'":
+            out.append(ch)
+            quote = "" if ch == "'" else quote
+            i += 1
+            continue
+        if ch == "\\":
+            if text[i + 1 : i + 2] != "\n":
+                out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "'" and not quote:
+            quote = "'"
+        elif ch == '"':
+            quote = "" if quote else '"'
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _peel_coproc(text: str) -> tuple[str, str, bool] | None:
+    """``coproc [NAME] BODY`` -> ``(LEAD, BODY, simple)``; ``None`` for no coproc.
+
+    Bash runs a coprocess's command in a child shell, asynchronously, like a
+    ``&`` job. Before this the walker read ``coproc`` as an unknown program and
+    its command as opaque arguments, so ``coproc <delete>`` ranked LOW. Peeling
+    the keyword (and NAME, which bash allows only before a compound command)
+    lets the body be walked like any other command. ``LEAD`` holds the reserved
+    words in front of ``coproc``. ``simple`` is True for a one-piece simple
+    command, which the caller isolates like a ``&`` job; a compound body spans
+    several pieces, which :func:`_coproc_subshells` isolates where it can find
+    the body's end. The ``legacy_reads`` and BASE-model passes of
+    ``resolve_command`` (which skip this peel) are unioned in, so no target
+    the old reading ranked is lost.
+    """
+    if not _new_readings():
+        return None
+    head = text.lstrip()
+    if "\\\n" in head:
+        # The keyword, NAME and opener may be split by line continuations.
+        head = _fold_continuations(head).lstrip()
+    match = _COPROC_RE.match(head)
+    if match is None:
+        return None
+    _engage_new_reading()
+    body = head[match.end() :]
+    return match.group(1), body, not _COMPOUND_OPENER_RE.match(body)
+
+
+#: Reserved words that may lead a piece before the word in command position.
+_PIECE_LEAD_WORDS = frozenset({"then", "do", "else", "elif", "!", "{", "time", "-p", "--"})
+
+
+def _compound_keywords(text: str) -> list[str]:
+    """The compound openers and closers ``text`` holds in command position, in order.
+
+    ``do if true`` opens an ``if`` (``_command_word`` peels ``if`` as a lead
+    word, which lost every ``if``/``while``/``until`` body: security round 1
+    S1). Reading stops at the first ordinary word, after a closer, and after
+    ``case``/``for``/``select``, whose next word is a subject or NAME.
+    """
+    found: list[str] = []
+    for word in text.split():
+        if word[:1] == "(" and word[:2] != "((":
+            word = word.lstrip("(")
+            if not word:
+                continue
+        if word in _PIECE_LEAD_WORDS:
+            continue
+        if word in _COMPOUND_CLOSER_OF:
+            found.append(word)
+            if word in ("case", "for", "select"):
+                break
+            continue
+        closer = word.rstrip(")}")
+        if closer in _COMPOUND_CLOSERS:
+            found.append(closer)
+        break
+    return found
+
+
+def _coproc_body_end(pieces: Sequence[tuple[str, bool, str]], index: int, body: str) -> int | None:
+    """Index of the piece that closes the compound coproc body opened at ``index``.
+
+    ``{ … }`` is paired like a function body (:func:`_collapse_definitions`);
+    ``if``/``case``/loops by their keywords in command position
+    (:func:`_compound_keywords`), each closer checked against the opener it
+    should close. A ``( … )`` body already opens a subshell the walk tracks,
+    so it needs no end. Any mismatch or a missing close answers ``None``: the
+    body is then walked in place, never isolated past its real end, which
+    could hide a ``cd`` made after the coprocess. In place, a ``cd`` in the
+    body moves a later relative path where bash does not (an UNDER-rank, also
+    the old reading's); the ``legacy_reads`` twin keeps it from dropping below
+    the old rank.
+    """
+    if body[:1] == "{":
+        depth = 1
+        text = body[1:]
+        for k in range(index, len(pieces)):
+            if k > index:
+                text = pieces[k][0]
+                if _is_brace_closer(text):
+                    depth -= 1
+                    if depth == 0:
+                        return k
+            depth += _brace_opens(text)
+        return None
+    stack: list[str] = []
+    for k in range(index, len(pieces)):
+        for word in _compound_keywords(body if k == index else pieces[k][0]):
+            if word in _COMPOUND_CLOSER_OF:
+                stack.append(_COMPOUND_CLOSER_OF[word])
+            elif not stack or stack.pop() != word:
+                return None
+            elif not stack:
+                return k
+        if not stack:
+            return None
+    return None
+
+
+def _coproc_subshells(
+    pieces: Sequence[tuple[str, bool, str]], owned: Sequence[list[str]]
+) -> tuple[list[tuple[str, bool, str]], list[list[str]]]:
+    """Peel each compound ``coproc [NAME] BODY`` and walk its body as a subshell.
+
+    The body runs in a child shell, so a ``cd`` in it cannot move the commands
+    after it (round 1 MINOR-2). Where :func:`_coproc_body_end` finds the end,
+    the body is bracketed as ``( BODY ; )``: a ``(`` before it and a ``)``
+    piece after its closer, which the walk's subshell stack saves and restores.
+    Otherwise the body is only peeled and walked in place, where a ``cd`` in it
+    can move a later relative path away from a protected directory (an
+    under-rank). That includes every body behind a ``time`` or ``{`` lead,
+    whose inserted ``(`` the walk would not see as a subshell: NOT covered
+    here, and LOW on the old reading too (security round 1 S3). Simple bodies
+    are left for ``_walk_pieces``, which isolates them like a ``&`` job.
+    """
+    out_p = list(pieces)
+    out_o = [list(bodies) for bodies in owned]
+    at = 0
+    while at < len(out_p):
+        text, flag, op = out_p[at]
+        peeled = _peel_coproc(text)
+        if peeled is None or peeled[2]:
+            at += 1
+            continue
+        lead, body, _simple = peeled
+        out_p[at] = (lead + body, flag, op)
+        end = None
+        if body[:1] != "(" and _SUBSHELL_LEAD_RE.match(lead):
+            end = _coproc_body_end(out_p, at, body)
+        if end is not None:
+            out_p[at] = (lead + "( " + body, flag, op)
+            close_text, close_flag, close_op = out_p[end]
+            out_p[end] = (close_text, close_flag, ";")
+            out_p.insert(end + 1, (")", False, close_op))
+            out_o.insert(end + 1, [])
+        at += 1
+    return out_p, out_o
+
+
+#: ``NAME[`` opening a word: in command position bash reads it, through the
+#: matching ``]``, as ONE word (blanks and operators included).
+_SUBSCRIPT_HEAD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\[")
+#: A subscript that is a literal non-zero decimal: never element 0.
+_NONZERO_INDEX_RE = re.compile(r"^\s*0*[1-9][0-9]*\s*$")
+
+
+def _subscript_mask(word: _RawWord) -> str:
+    """``word``'s source with every quoted or expanded stretch blanked to ``_``.
+
+    Bash pairs a subscript's brackets on the source and skips a ``]`` that is
+    quoted, backslash-escaped (the scanner keeps that as a quoted part) or inside a
+    ``${…}``/``$(…)``/backtick; only unquoted literal brackets count.
+    """
+    return "".join(part.text if part.kind == "bare" else "_" for part in word.parts)
+
+
+def _subscript_assignment_words(
+    words: Sequence[_RawWord], carry: int = 0
+) -> tuple[int, str | None, bool, int]:
+    """``(taken, subscript, closed, left)`` for a ``NAME[SUBSCRIPT]=VALUE`` lead word.
+
+    ``taken`` is how many leading raw ``words`` form that one bash word (0: it
+    is not one). Bash reads ``NAME[`` up to its MATCHING ``]`` as one word,
+    nesting brackets and skipping quoted or expanded ones (round 1 MAJOR-1),
+    and scans as far as it takes (MAJOR-2: no window). This walker's word and
+    segment splitting may cut that word at a blank or at ``;``/``&``/``|``, so
+    the pieces are paired here: a whole word, an opening ``a[1`` with every
+    word to the one closing it (``a[1 + 1]=3``), or, when the previous
+    segment left ``carry`` brackets open, the piece that closes them
+    (``2]=3`` after ``a[1;``). ``subscript`` is the literal subscript when it
+    is one word, else ``None``. ``closed`` is False when the opening word's
+    close is not among ``words`` (a redirect took it, or the splitter cut it
+    off): the program position is then a guess. ``left`` is how many brackets
+    are still open after ``words``: the next segment's ``carry``.
+
+    Only where bash itself reads an assignment (security round 1 S1): its
+    parser pairs ``[`` only after an unquoted, unescaped identifier, and the
+    word assigns only if ``=``/``+=`` follows the MATCHING ``]`` directly.
+    Anything else (``a[1]]=3``, ``a[1][2]=3``, ``"a"[1]=3``, ``a\\[1]=3``) is
+    a command word bash cannot find, so the command after it never runs; it
+    answers 0 and keeps the old reading (that word as the program).
+    """
+    first = words[0].parts[0] if words[0].parts else None
+    head = (
+        _SUBSCRIPT_HEAD_RE.match(first.text) if first is not None and first.kind == "bare" else None
+    )
+    if head is not None:
+        depth = 0
+        opened = head.end() - 1
+    elif carry > 0:
+        depth = carry
+        opened = -1
+    else:
+        return 0, None, True, 0
+    for taken, word in enumerate(words, start=1):
+        text = _subscript_mask(word)
+        for at in range(opened if taken == 1 and opened >= 0 else 0, len(text)):
+            ch = text[at]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth:
+                    continue
+                if text[at + 1 : at + 2] == "=" or text[at + 1 : at + 3] == "+=":
+                    whole = taken == 1 and head is not None
+                    return taken, (text[opened + 1 : at] if whole else None), True, 0
+                return 0, None, True, 0
+    if head is None:
+        # A middle piece of a split subscript: walked as before, still open.
+        return 0, None, True, depth
+    return 1, None, False, depth
+
+
+#: ``NAME[`` in command position right after a substitution opener.
+_SUBSTITUTION_SUBSCRIPT_RE = re.compile(r"(?:`|\$\(|[<>]\()\s*[A-Za-z_][A-Za-z0-9_]*\[")
+
+
+def _substitution_subscript_depth(text: str) -> int:
+    """Brackets a ``NAME[`` opening a substitution body in ``text`` leaves open.
+
+    Only the LAST such opener counts, and quoted brackets do not: a rough
+    count, used only to let the next segment close the subscript
+    (``_subscript_assignment_words``'s ``carry``), which the ``legacy_reads``
+    twin keeps from ever lowering a rank.
+    """
+    found = None
+    for found in _SUBSTITUTION_SUBSCRIPT_RE.finditer(text):
+        pass
+    if found is None:
+        return 0
+    depth = 0
+    quote = ""
+    at = found.end() - 1
+    while at < len(text):
+        ch = text[at]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"':
+                at += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\":
+            at += 1
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth <= 0:
+                return 0
+        at += 1
+    return depth
 
 
 def _strip_grouping(text: str) -> str:
@@ -2386,6 +3167,34 @@ _DELETE_WORD_RE = re.compile(
     r"(?<![\w.-])(rm|grm|rmdir|unlink|shred|truncate|rsync|mv|find|rmtree|unlinkSync|"
     r"remove|removedirs|rimraf)(?![\w-])"
 )
+#: Deleters :data:`_DELETE_WORD_RE` does not name but the classifier ranks
+#: HIGH or CRITICAL: the GNU ``g``-prefixed names and ``git … clean``.
+_PSUB_EXTRA_DELETE_RE = re.compile(
+    r"(?<![\w.-])(?:gunlink|gmv|gfind|gtruncate|gshred|grmdir)(?![\w-])"
+    r"|(?<![\w.-])git(?![\w-])[^;&|\n]*?(?<![\w-])clean(?![\w-])"
+)
+_PSUB_ANSI_C_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+
+
+def _psub_names_delete(text: str) -> bool:
+    """Does ``text`` name a delete-capable program, even spelled indirectly?
+
+    The fail-closed gate for redirect process substitution bodies this
+    module cannot read or place (PR #5070 round 2, S2-2). A raw-text match
+    missed a command name bash still runs: an escaped or quote-split name
+    (``r\\m``, ``r''m``, ``"r"m``), a ``$'…'``-encoded one, and ``git clean``.
+    So the text is matched as written AND with ``$'…'`` decoded, backslash
+    escapes undone and quote characters dropped. Over-matching only keeps an
+    unreadable body at HIGH, which is the safe direction.
+    """
+    if _DELETE_WORD_RE.search(text) or _PSUB_EXTRA_DELETE_RE.search(text):
+        return True
+    plain = _PSUB_ANSI_C_RE.sub(lambda m: _decode_ansi_c(m.group(1)), text)
+    plain = re.sub(r"\\(.)", r"\1", plain.replace("\\\n", ""), flags=re.S)
+    plain = plain.replace("'", "").replace('"', "")
+    return bool(_DELETE_WORD_RE.search(plain) or _PSUB_EXTRA_DELETE_RE.search(plain))
+
+
 #: Interpreter one-liner flags whose argument is code (Q3 — v1 only scans the
 #: text for a delete call and ranks it HIGH; v2 may parse the language).
 _INTERPRETER_CODE_FLAGS = {
@@ -2506,7 +3315,7 @@ _PY_ALLOWED_NODES = frozenset(
 #: ``functools``, ``operator``, ``itertools`` (callable-taking helpers) and
 #: ``pprint`` (``pprint(obj, stream)`` writes to a positional stream) are out.
 _PY_READ_MODULES = frozenset(
-    {"pathlib", "json", "re", "glob", "fnmatch", "collections", "datetime"}
+    {"pathlib", "json", "re", "glob", "fnmatch", "collections", "datetime", "hashlib"}
 )
 #: Builtins a read may name. None takes a callable it later calls through a
 #: positional argument, so a held callable can only run by a direct call the
@@ -2660,6 +3469,19 @@ _PY_ALLOWED_ATTRS = frozenset(
         "fromtimestamp",
         "isoformat",
         "strftime",
+        # hashlib (pure in-memory cryptographic digests; checked transitively on
+        # CPython 3.12 and 3.14 — zero extra modules reachable, no ``file_digest``
+        # or ``new``).
+        "sha256",
+        "sha512",
+        "sha384",
+        "sha224",
+        "sha1",
+        "md5",
+        "blake2b",
+        "blake2s",
+        "hexdigest",
+        "digest",
     }
 )
 #: Keyword arguments a call may pass. ``key=``, ``default=``, ``object_hook=``,
@@ -3070,6 +3892,9 @@ _PY_REMOVED_STDLIB = frozenset(
         "_dummy_thread",
         "dummy_threading",
         "formatter",
+        # 3.14 stdlib builtin imported transitively by ``hashlib``; absent from
+        # 3.12's ``sys.stdlib_module_names`` (review R2-MINOR-2).
+        "_types",
         "parser",
         "symbol",
         "binhex",
@@ -3412,6 +4237,38 @@ def _group_closes(text: str) -> int:
             continue
         break
     return count
+
+
+#: A redirect whose target word starts with a process substitution.
+_REDIRECT_PSUB_RE = re.compile(r"(?:^|(?<=\s))\d*(?:&>>|&>|>>|>\||>&|<&|<<<|<>|>|<)\s*[<>]\(")
+#: Words before a compound command's opener in one piece (``do {``, ``! (``).
+_COMPOUND_LEAD_RE = re.compile(r"^(?:(?:!|time(?:\s+-p)?|do|then|else)\s+)+")
+
+
+def _compound_opens(text: str) -> int:
+    """Groups/compound commands a piece opens, after ``!``/``time``/``do``/``then``/``else``."""
+    return _group_opens(_COMPOUND_LEAD_RE.sub("", text.strip()))
+
+
+def _compound_closes(text: str, *, case_pattern: bool) -> int:
+    """Groups/compound commands a piece closes, read BEFORE any redirect psub.
+
+    ``_group_closes`` strips trailing redirects with a one-word regex, which a
+    ``> >(…)`` target (spaces inside) defeats, so ``} > >(…)`` read as no
+    closer. A case pattern's ``x)`` is not a subshell closer.
+    """
+    m = _REDIRECT_PSUB_RE.search(text)
+    tail = (text if m is None else text[: m.start()]).strip()
+    closes = 0
+    while not case_pattern and tail.endswith(")") and tail.count(")") > tail.count("("):
+        closes += 1
+        tail = tail[:-1].rstrip()
+    return closes + _group_closes(tail)
+
+
+def _cwd_key(snap: _Snapshot) -> tuple[object, ...]:
+    """The directory part of a snapshot: did a compound body move it?"""
+    return (snap.cwd, snap.cwd_fan, snap.cwd_later_unknown, snap.physical, snap.private_cwd)
 
 
 #: A word that changes the shell's directory, or how a later ``cd`` resolves,
@@ -4390,6 +5247,13 @@ def _collapse_definitions(
     return out_p, out_o, defs
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 class _Walker:
     def __init__(
         self,
@@ -4400,6 +5264,7 @@ class _Walker:
         inline_functions: bool = False,
         case_arms: bool = False,
         case_argv: bool = False,
+        scratchpad: str | None | _UnsetType = _UNSET,
     ) -> None:
         from local_operator.tools.shell_env import is_credential_shaped
 
@@ -4442,12 +5307,27 @@ class _Walker:
         self.read_only_gap: str | None = None
         self.fresh_scope = False
         self.scratch_parent = env.get("LOCAL_OPERATOR_SCRATCHPAD", "")
+        # Harness-verified own scratchpad when supplied by ``classify_bash``;
+        # falls back to ``LOCAL_OPERATOR_SCRATCHPAD`` only for direct
+        # ``resolve_command`` callers without a ``scratchpad`` argument.
+        self.verified_scratchpad = (
+            self.scratch_parent if isinstance(scratchpad, _UnsetType) else (scratchpad or "")
+        )
         self.result = Resolution()
         #: Non-read-only programs an earlier part of THIS command runs (each
         #: reaches ``_backstop``). Any of them could plant a module in the cwd
         #: before a later ``python -c``, so ``_inline_read_only`` holds only
         #: for the first one (see there).
         self.programs_run = 0
+        #: Per ``walk`` level (innermost last): the whole bodies of the
+        #: redirect-position process substitutions in that level's text, read
+        #: by :func:`_psub_scan`, and whether a segment walk has used each
+        #: (see ``_whole_redirect_body``).
+        self.psub_levels: list[_PsubLevel] = []
+        #: The state a compound command OPENED in, for the piece that closes
+        #: it with a trailing redirect process substitution (round 2, S2-1).
+        #: Set by ``_walk_pieces`` just before that piece's ``_segment``.
+        self.compound_open_snap: _Snapshot | None = None
         #: Paths an earlier segment of THIS command made into a symlink (S7):
         #: what they point at is resolved only at run time.
         self.linked: set[str] = set()
@@ -4498,6 +5378,13 @@ class _Walker:
         self.for_fan_scope: dict[str, tuple[bool, str | None, int]] = {}
         #: ``( … )`` subshells currently open across this walk.
         self.subshell_depth = 0
+        #: A ``NAME[`` lead word whose closing ``]`` was not in its segment
+        #: (``_subscript_assignment_words``); ``walk`` fails such text closed.
+        self.open_subscript = False
+        #: Brackets of such a word still open after the segments walked so
+        #: far, in walk order: only then may a segment START by closing them
+        #: (``2]=3 CMD`` after ``a[1;``), never on its own (``a\[1]=3``).
+        self.subscript_carry = 0
         #: Shell functions registered so far (see "Shell functions" above).
         #: ``None`` outside the ``inline_functions`` pass, so main's walk —
         #: the ranking every other guard test pins — is byte-for-byte unchanged.
@@ -4557,6 +5444,154 @@ class _Walker:
             # their filesystem targets. Do not restore stale freshness after
             # an unknown writer in a substitution/subshell/pipeline.
             self._forget_fresh_directories()
+
+    def _redirect_process_bodies(self, command: str) -> list[_WholeBody]:
+        """Whole bodies of the redirect ``<(…)``/``>(…)`` targets in ``command``.
+
+        PR #5070 round 1 (F1/F2): the shared lexer splits segments inside a
+        process substitution, so ``cat < <(ls | sort)`` reached the segment
+        scanner as the cut body ``ls``, and an unparenthesised ``case``
+        pattern ended a body early. :func:`_psub_scan` reads each REDIRECT
+        target's body whole from this level's text; the segment walker swaps
+        its cut body for the whole one (``_whole_redirect_body``), so the body
+        is classified as one child shell, in order, in the cwd it really runs
+        in (``< <(cd D; rm -rf R)`` keeps the bare body's tier). Returns
+        entries in text order.
+
+        A redirect body the reader cannot read (unterminated, or grammar it
+        does not trust) ranks at least HIGH here when the text from it onward
+        names a delete-capable program: an unknowable body that could delete
+        is never LOW, and a harmless one keeps the tier it had before this fix
+        (coordinator ruling on round 1 F2).
+
+        Round 2 (R2-1): the entries include the redirect bodies nested in any
+        substitution of ``command`` (``$(…)``, backticks, ``$((…))``,
+        ``${…}``, an operand ``<(…)``), because the nested walk of such a
+        substitution gets the lexer's text, cut at the first ``;``/``|``/
+        newline inside the redirect body, and could not read the whole body
+        itself. The unreadable check reads the text from the opener onward
+        in THIS level's text, not the cut text, and matches escaped or
+        quote-split command names too (S2-2, :func:`_psub_names_delete`).
+        """
+        if "<(" not in command and ">(" not in command:
+            return []
+        try:
+            _end, status, spans = _psub_scan(command, 0, closing=False)
+        except RecursionError:
+            status, spans = _PSUB_OK, [(command, 0, -1)]
+        if status != _PSUB_OK:
+            # Round 3 (R3-1/M1): the reader gave up (``unsure``/``open``) and
+            # reports no span for any redirect body past that point, so those
+            # bodies would get no check here at all. Every later redirect
+            # opener in this text counts as unreadable (coordinator's binding
+            # rule: an unreadable body keeps the delete-word test). "Later"
+            # means past the last body this level read in its own text.
+            read_to = max(
+                (end if end >= 0 else start for source, start, end in spans if source is command),
+                default=0,
+            )
+            seen = {start for source, start, _e in spans if source is command}
+            spans = spans + [
+                (command, m.end(), -1)
+                for m in _REDIRECT_PSUB_RE.finditer(command)
+                if m.end() >= read_to and m.end() not in seen
+            ]
+        bodies: list[_WholeBody] = []
+        flagged = False
+        for source, start, end in spans:
+            if end >= 0:
+                bodies.append(_WholeBody(source[start:end]))
+            elif (
+                not flagged
+                and _psub_names_delete(source[start:])
+                and not self._read_by_outer_level(source[start:])
+            ):
+                flagged = True
+                self.result.opaque_reasons.append(
+                    "process substitution in a redirect target could not be parsed"
+                )
+        return bodies
+
+    def _whole_redirect_body(self, part: str) -> str | None:
+        """The whole body read for the redirect substitution the segment scanner cut to ``part``.
+
+        The lexer cuts a body only at an operator (``|``, ``;``, ``&&``,
+        newline), a comment, a heredoc or a ``case`` pattern's ``)``, so the
+        cut body is the whole body's text up to such a boundary. The match
+        prefers a body no walk has used yet, innermost ``walk`` level first;
+        None when nothing matches (the caller keeps the old, fail-closed path).
+
+        Round 2 (R2-1): an outer level also holds the bodies nested in its
+        substitutions, so a nested level whose own text was cut still finds
+        its whole body there. The same body is then held by two levels; once
+        one is used, the identical entry on every other level is marked used
+        too, so the after-the-fact safety net in ``walk`` does not walk (and
+        flag) a body that was already walked in place.
+        """
+        key = part.rstrip()
+        if not key:
+            return None
+        fallback: _WholeBody | None = None
+        for level in reversed(self.psub_levels):
+            for entry in level.bodies:
+                body = entry.body
+                if not body.startswith(key):
+                    continue
+                if len(body) != len(key) and body[len(key)] not in " \t\n;&|#)":
+                    continue
+                if not entry.used:
+                    entry.used = True
+                    self._mark_twins_used(entry)
+                    return body
+                if fallback is None:
+                    fallback = entry
+        return fallback.body if fallback is not None else None
+
+    def _read_by_outer_level(self, cut: str) -> bool:
+        """Did an enclosing walk level read the whole body this level's text cut to ``cut``?
+
+        A nested level's text is the lexer's, cut inside the redirect body
+        (R2-1), so its own reader reports that body unterminated. When an
+        enclosing level read the same body whole, the segment walk swaps it
+        in (``_whole_redirect_body``) and classifies it; failing closed on
+        the cut copy would only rank a harmless body HIGH.
+        """
+        key = cut.rstrip()
+        if not key:
+            return False
+        for level in self.psub_levels:
+            for entry in level.bodies:
+                body = entry.body
+                if body.startswith(key) and (
+                    len(body) == len(key) or body[len(key)] in " \t\n;&|#)"
+                ):
+                    return True
+        return False
+
+    def _mark_twins_used(self, used: _WholeBody) -> None:
+        """Mark one unused entry with ``used``'s body on each other level as used."""
+        for level in self.psub_levels:
+            for entry in level.bodies:
+                if entry is not used and not entry.used and entry.body == used.body:
+                    entry.used = True
+                    break
+
+    def _psub_tail(self, part: str) -> str:
+        """The text a cut redirect body ``part`` came from, from its opener onward.
+
+        Read from the OUTERMOST walk level's text (round 2, R2-1): a nested
+        level's text was cut by the lexer, so the delete word of a body it
+        cannot read may sit past the cut. Unfound, the whole outermost text
+        (fail closed).
+        """
+        if not self.psub_levels:
+            return part
+        text = self.psub_levels[0].text
+        for opener in ("<(", ">("):
+            at = text.find(opener + part)
+            if at != -1:
+                return text[at:]
+        return text
 
     def _isolated_walk(self, command: str, depth: int) -> None:
         """Walk text that runs in a CHILD shell: its cd/assignments never leak."""
@@ -4623,6 +5658,11 @@ class _Walker:
             if self.case_argv and startup_code:
                 self.case_argv_selected = None
         pieces, owned_bodies = _fd_redirect_merge(lexed.segments, owned_bodies)
+        # A compound coprocess body (``coproc NAME { …; }``, ``coproc case …``)
+        # is peeled here, before the case-arm passes below read its keywords,
+        # and bracketed as a subshell; a simple one is peeled and isolated in
+        # ``_walk_pieces``.
+        pieces, owned_bodies = _coproc_subshells(pieces, owned_bodies)
         # R7-1/R8, structural: if the text ends inside a construct the ONE
         # shared scanner tracks (quote, ``$(``, ``${``, backtick, heredoc), its
         # segments are a guess. A delete word anywhere then fails toward
@@ -4639,7 +5679,48 @@ class _Walker:
             complete = True
             if self.case_arms:
                 pieces, owned_bodies = _case_arm_pieces(pieces, owned_bodies)
-        self._walk_pieces(pieces, owned_bodies, depth)
+        outer_open_subscript, self.open_subscript = self.open_subscript, False
+        level = _PsubLevel(command, self._redirect_process_bodies(command))
+        self.psub_levels.append(level)
+        try:
+            self._walk_pieces(pieces, owned_bodies, depth)
+            for entry in level.bodies:
+                if entry.used:
+                    continue
+                # Safety net: no segment walk used this body (a function never
+                # called, or a shape the segment scanner reads differently).
+                # Walk it anyway, after the fact; its cwd may then be a guess,
+                # so a body that could delete also stays at least HIGH. The
+                # level stays on the stack, and the body's twins on outer
+                # levels are marked, so a body is never walked twice this way.
+                entry.used = True
+                self._mark_twins_used(entry)
+                before = len(self.result.targets)
+                self._isolated_walk(entry.body, depth + 1)
+                # Round 2: flag on what the walk FOUND (a delete, move or
+                # clean target), not on a delete word anywhere in the text:
+                # the outer level now also holds bodies nested in backticks
+                # and arithmetic, which no segment walk reaches, and a word
+                # match there ranked ``> >(grep -c rm)`` HIGH.
+                if any(
+                    target.op in ("delete", "move", "clean")
+                    for target in self.result.targets[before:]
+                ):
+                    self.result.opaque_reasons.append(
+                        "process substitution in a redirect target could not be placed"
+                    )
+            if self.open_subscript and _DELETE_WORD_RE.search(command):
+                # Bash reads ``NAME[`` through its matching ``]`` as one word,
+                # wherever that is; this walk lost the close (a redirect took
+                # it, or the segment splitter cut the word), so which word is
+                # the program is a guess. A delete word anywhere fails toward
+                # scrutiny.
+                self.result.opaque_reasons.append(
+                    "array subscript in command position whose end was not found"
+                )
+        finally:
+            self.psub_levels.pop()
+            self.open_subscript = outer_open_subscript
         if not complete:
             # A same-shell eval can leave bindings unknown for its caller.
             # Isolated shells restore the caller's proof state with its env.
@@ -4652,14 +5733,29 @@ class _Walker:
         depth: int,
     ) -> None:
         """Walk lexed pieces in order: a whole command, or a called function's body."""
+        # Compound coproc bodies are bracketed as subshells by ``walk``; a
+        # called function's body comes straight here, so they are bracketed
+        # now (a no-op on pieces ``walk`` already bracketed).
+        pieces, owned_bodies = _coproc_subshells(pieces, owned_bodies)
         definitions: dict[int, _FunctionDef] = {}
         if self.functions is not None:
             pieces, owned_bodies, definitions = _collapse_definitions(pieces, owned_bodies)
+        # A ``coproc`` body is a command like any other (``_peel_coproc``);
+        # a simple one runs in a child shell, so it is isolated like ``&``.
+        coproc_jobs: set[int] = set()
+        pieces = list(pieces)
+        for at, (piece_text, piece_flag, piece_op) in enumerate(pieces):
+            peeled = _peel_coproc(piece_text) if at not in definitions else None
+            if peeled is not None:
+                pieces[at] = (peeled[0] + peeled[1], piece_flag, piece_op)
+                if peeled[2]:
+                    coproc_jobs.add(at)
         # R3-1: what each pipeline stage writes to its stdout is the NEXT
         # stage's stdin. A heredoc/herestring bound to an upstream stage
         # (``cat <<EOF | bash``) is therefore the script a pipe-fed shell runs.
         upstream_bodies: list[str] = []
         groups: list[_Snapshot] = []
+        compound_opens: list[_Snapshot] = []
         # R4-1: whether a stage reads the previous one's stdout comes from the
         # PREVIOUS piece's operator. ``_split`` reports ``|&`` as a ``|`` run
         # followed by an ``&`` that clears its own ``piped`` flag, so the flag
@@ -4754,11 +5850,21 @@ class _Walker:
             while tail.endswith(")") and tail.count(")") > tail.count("("):
                 closes += 1
                 tail = tail[:-1].rstrip()
+            # S2-1 (PR #5070 round 2): the state each open compound command
+            # started in, so the piece closing it walks a trailing redirect
+            # process substitution where bash runs it (``_segment``). Its own
+            # count, separate from ``groups``: it must see brace groups,
+            # loops and ``if`` too, and read closers before a ``> >(…)``.
+            for _ in range(_compound_opens(text)):
+                compound_opens.append(self._save())
+            compound_closes = _compound_closes(text, case_pattern=pattern_position[index])
+            if compound_closes and _REDIRECT_PSUB_RE.search(text) and compound_opens:
+                self.compound_open_snap = compound_opens[-min(compound_closes, len(compound_opens))]
             brace_opens = _group_opens(text)
             for _ in range(brace_opens):
                 group_bodies.append([])
             nxt_piped = index + 1 < len(pieces) and piped_in[index + 1]
-            isolated = piped or nxt_piped or op == "&"
+            isolated = piped or nxt_piped or op == "&" or index in coproc_jobs
             heredocs = owned_bodies[index]
             # The whole pipeline's text, so a pipe-fed shell can ask whether
             # anything upstream names a delete (S2-2).
@@ -4819,6 +5925,8 @@ class _Walker:
                 if groups:
                     self._restore(groups.pop())
                     self.subshell_depth -= 1
+            self.compound_open_snap = None
+            del compound_opens[max(0, len(compound_opens) - compound_closes) :]
         # A subshell left open by this text (a parse this walker cannot
         # close) must not leak its depth into the caller's walk.
         self.subshell_depth -= len(groups)
@@ -5253,6 +6361,9 @@ class _Walker:
         feed: _Feed | None = None,
         case_position: bool = False,
     ) -> None:
+        # Taken at entry, before anything nested can run ``_segment`` again:
+        # it belongs to THIS piece's trailing redirects only (S2-1).
+        open_snap, self.compound_open_snap = self.compound_open_snap, None
         # Both the POSITION (``_case_pattern_positions``) and the shape: read
         # before ``_strip_grouping``, which drops the arm's bare ``)``.
         case_pattern = case_position and _case_pattern_head(text)
@@ -5288,7 +6399,10 @@ class _Walker:
             self._forget_fresh_directories()
         st = self.state
         words: list[Expanded] = []
-        for w in raw_words:
+        #: The raw word each expanded word came from (expansion may split a
+        #: word or drop it), so the lead-word loops below can read raw parts.
+        origin: list[int] = []
+        for raw_index, w in enumerate(raw_words):
             expanded = expand_all(w, st.env, st.home)
             if (
                 depth == 0
@@ -5299,11 +6413,17 @@ class _Walker:
             ):
                 self._fresh_directory_assignment(w, expanded[0])
             words.extend(expanded)
+            origin.extend([raw_index] * len(expanded))
         for w in words:
             for body in w.substitutions:
                 if body.strip() and body.strip() not in _EMPTY_BODIES:
                     self._isolated_walk(body, depth + 1)
         self._walk_heredoc_substitutions(redirects, heredocs or [], depth)
+        self._walk_redirect_process_substitutions(redirects, depth, open_snap)
+        prior_targets = len(self.result.targets)
+        prior_named = bool(self.named)
+        prior_writes = any(t.op != "touch" for t in self.result.touched)
+        segment_redirects: list[tuple[str, Target]] = []
         herestrings: list[str] = []
         for op, raw in redirects:
             if op in (">", ">|", ">>", ">&", "<>"):
@@ -5312,6 +6432,7 @@ class _Walker:
                         continue
                     target = _target(exp, "write", op, st)
                     self.result.touched.append(target)
+                    segment_redirects.append((op, target))
                     if op in (">", ">|", ">>"):
                         self._add(exp, "append" if op == ">>" else "overwrite", op)
                     # A prior write may plant a PATH executable or shell input.
@@ -5326,15 +6447,96 @@ class _Walker:
                     _masked_credential_text(expand(raw, st.env, st.home), st.credential_paths)
                 )
         # Leading prefix words and assignments.
-        while words and words[0].text in _PREFIX_WORDS and not words[0].opaque:
+        # The two readings below are new; the ``legacy_reads`` and BASE-model
+        # passes of ``resolve_command`` keep the old one and are unioned in, so
+        # a directory change they now see can only add targets, never drop one.
+        new_model = _new_readings()
+        total = len(words)
+        #: A ``cd`` reached past ``time`` that bash may run in a child shell.
+        time_hides_cd = False
+        after_time = False
+        while words and not words[0].opaque:
+            if words[0].text in _PREFIX_WORDS:
+                # The ``cd`` moves this shell ONLY when the timed pipeline is
+                # a simple command (security round 1 S1). A timed ``( … )``,
+                # ``{ …; }`` or compound is a pipeline whose subshell,
+                # group or end this segment walk cannot see, so its ``cd`` is
+                # not applied: the old reading, which never reached it either.
+                # A piped or ``&`` segment is walked isolated by
+                # ``_walk_pieces`` already.
+                # ``!`` only negates the status: ``time ! cd ~`` still moves.
+                time_hides_cd = time_hides_cd or (after_time and words[0].text != "!")
+                words = words[1:]
+                continue
+            at = total - len(words)
+            if not (
+                new_model
+                and (at == 0 or origin[at - 1] != origin[at])
+                and [(p.kind, p.text) for p in raw_words[origin[at]].parts] == [("bare", "time")]
+            ):
+                break
+            # ``time [-p] [--] cd DIR``: ``time`` is a reserved word timing the
+            # pipeline after it (only when unquoted, in command position), so a
+            # lone ``cd`` under it still moves THIS shell. It used to be peeled
+            # only as a wrapper after the ``cd`` check below, so a later
+            # relative delete was ranked against the old directory. Peeling
+            # it also ranks the timed command itself (``time ( rm -rf ~ )``).
+            _engage_new_reading()
+            after_time = True
             words = words[1:]
+            for option in ("-p", "--"):
+                if words and words[0].text == option:
+                    words = words[1:]
         raw_assigns: list[str] = []
         assign_words: list[Expanded] = []
-        while words and (_ASSIGN_RE.match(words[0].text) or _APPEND_RE.match(words[0].text)):
-            stored = self._stored_assignment(words[0])
-            raw_assigns.append(stored.text)
-            assign_words.append(stored)
-            words = words[1:]
+        subscripted: list[str] = []
+        while words:
+            if _ASSIGN_RE.match(words[0].text) or _APPEND_RE.match(words[0].text):
+                stored = self._stored_assignment(words[0])
+                raw_assigns.append(stored.text)
+                assign_words.append(stored)
+                words = words[1:]
+                continue
+            at = total - len(words)
+            raw_at = origin[at]
+            if not new_model or (at and origin[at - 1] == raw_at):
+                # Only a word's FIRST expansion can be its start.
+                break
+            carry = self.subscript_carry if at == 0 else 0
+            taken, subscript, closed, left = _subscript_assignment_words(raw_words[raw_at:], carry)
+            if taken or carry or left:
+                # Brackets left open run on into the next segment, whatever
+                # it is (a ``$(…)`` body's pieces included); a matching close,
+                # or a ``]`` the carry cannot use, ends them.
+                self.subscript_carry = left
+            if not taken:
+                break
+            # ``a[1]=3 CMD``: a subscripted name is no valid prefix assignment,
+            # so bash reports "not a valid identifier" and still runs CMD (a
+            # bare ``a[1]=3`` sets an array element). The word used to read as
+            # the program, hiding CMD in its arguments. It binds nothing else
+            # the walker models.
+            _engage_new_reading()
+            if not closed:
+                # Its close is not in this segment: what follows may be the
+                # subscript or the command (round 1 MAJOR-2). Fail closed.
+                self.open_subscript = True
+            array = _SUBSCRIPT_HEAD_RE.match(_subscript_mask(raw_words[raw_at]))
+            if array is not None and not (
+                subscript is not None and _NONZERO_INDEX_RE.match(subscript)
+            ):
+                # ``$d`` is element 0: only a subscript that may be 0 (a
+                # literal 0, or anything not a literal) changes it (MINOR-1).
+                subscripted.append(array.group(0)[:-1])
+            while words and origin[total - len(words)] < raw_at + taken:
+                words = words[1:]
+        for var in subscripted:
+            self._invalidate(var)
+        if new_model and not self.subscript_carry:
+            # An opener in command position INSIDE a substitution this segment
+            # cut (``x=`a[1;2]=3 rm -rf ~```): the body is not walked here, so
+            # carry its open brackets to the piece that closes them.
+            self.subscript_carry = _substitution_subscript_depth(text)
         if not words:
             # A bare assignment segment sets a shell variable for what follows.
             for w in assign_words:
@@ -5380,6 +6582,8 @@ class _Walker:
                     self._assign(self._stored_assignment(w, temp=False).text)
             return
         if name in ("cd", "pushd"):
+            if time_hides_cd:
+                return
             if any(a.startswith("CDPATH=") for a in raw_assigns):
                 # ``CDPATH=… cd rel`` resolves ``rel`` against CDPATH, which
                 # this resolver does not model (review R6-MINOR-2).
@@ -5517,7 +6721,17 @@ class _Walker:
             # BE the program (``xargs -Q <path>``).
             executes = name in ("sed", "gsed") and _sed_executes(args)
             self._backstop(
-                name, unpeeled, raw_assigns, exempt, executes, len(unpeeled) - len(words)
+                name,
+                unpeeled,
+                raw_assigns,
+                exempt,
+                executes,
+                len(unpeeled) - len(words),
+                prior_targets=prior_targets,
+                prior_named=prior_named,
+                prior_writes=prior_writes,
+                segment_redirects=segment_redirects,
+                segment_redirect_targets=self.result.targets[prior_targets:],
             )
         if name in _SHELL_C_WORDS:
             self._shell(
@@ -6158,6 +7372,77 @@ class _Walker:
                     for body in exp.substitutions:
                         if body.strip() and body.strip() not in _EMPTY_BODIES:
                             self._isolated_walk(body, depth + 1)
+
+    def _walk_redirect_process_substitutions(
+        self,
+        redirects: list[tuple[str, _RawWord]],
+        depth: int,
+        open_snap: _Snapshot | None = None,
+    ) -> None:
+        """Walk the commands a process substitution in a REDIRECT target runs.
+
+        ``> >(…)``, ``2> >(…)``, ``< <(…)``, ``<<< <(…)``: bash runs the body as
+        a command exactly as it does for an operand (``tee >(…)``), and the
+        target becomes a ``/dev/fd`` path. :func:`expand_one` records the body
+        in ``substitutions`` either way, but redirect words were only expanded
+        for their target path (skipped as ``/dev/…``), so the body was never
+        classified and ``printf x > >(rm -rf ~)`` ranked LOW. Each body is
+        walked here like an operand's, in a child shell, so it gets its own
+        tier. Heredoc delimiters (``<<``/``<<-``) are not expanded by bash and
+        are skipped.
+
+        Each body is first swapped for the WHOLE body read from this walk
+        level's text (round 1 F2: the lexer's segments cut a body at ``|``,
+        ``;``, ``&&``, newline or a ``case`` pattern's ``)``). A body with no
+        whole match is unknowable, however the lexer cut it: it is still
+        walked (it may name a target), and when the text from its opener
+        onward names a delete-capable program it is also kept as an opaque
+        reason, so it ranks at least HIGH and never LOW.
+        """
+        for op, raw in redirects:
+            if op in ("<<", "<<-"):
+                continue
+            bodies = [part.text for part in raw.parts if part.kind == "proc"]
+            if not bodies:
+                continue
+            whole = [self._whole_redirect_body(body) for body in bodies]
+            unread = [body for body, full in zip(bodies, whole) if full is None]
+            if (
+                unread
+                # Round 3 (R3-1/M1): ANY body with no whole match is
+                # unreadable, including one the lexer cut cleanly (at an
+                # unparenthesised ``case`` pattern's ``)``) after an earlier
+                # word stopped the reader; the round-1 rule, not only broken
+                # or open cuts. Round 2 (R2-1/S2-2): the cut body may stop
+                # before the delete word, so read from its opener onward in
+                # the whole command.
+                and any(_psub_names_delete(self._psub_tail(body)) for body in unread)
+            ):
+                self.result.opaque_reasons.append(
+                    "process substitution in a redirect target could not be parsed"
+                )
+            bodies = [full if full is not None else body for body, full in zip(bodies, whole)]
+            for body in bodies:
+                if not body.strip() or body.strip() in _EMPTY_BODIES:
+                    continue
+                if open_snap is None:
+                    self._isolated_walk(body, depth + 1)
+                    continue
+                # Round 2 (S2-1): a compound command's redirections are set
+                # up BEFORE its body runs, so bash starts this substitution in
+                # the directory the compound OPENED in, not the one its body
+                # left behind (the state here). Walk it there. If the body
+                # moved the directory, walk it in the moved one as well: ranks
+                # union, so a miscounted group can only raise the tier.
+                here = self._save()
+                # A copy: the walk mutates the restored env dict in place.
+                self._restore(dataclasses.replace(open_snap, env=dict(open_snap.env)))
+                try:
+                    self._isolated_walk(body, depth + 1)
+                finally:
+                    self._restore(here)
+                if _cwd_key(here) != _cwd_key(open_snap):
+                    self._isolated_walk(body, depth + 1)
 
     def _walk_stdin_bodies(self, heredocs: list[str], herestrings: list[str], depth: int) -> None:
         for body in list(herestrings) + list(heredocs):
@@ -6980,7 +8265,106 @@ class _Walker:
             raw = w.text if w.text.startswith("/") else os.path.join(base, w.text)
             self.result.touched.append(Target(path=os.path.normpath(raw), op="touch", program="ln"))
 
-    def _inline_read_only(self, name: str, words: list[Expanded], assigns: list[str]) -> bool:
+    def _own_pad_redirects_safe(
+        self,
+        redirects: Sequence[tuple[str, Target]],
+        redirect_targets: Sequence[Target],
+        flags: set[str],
+    ) -> bool:
+        """May a provably read-only ``python -I/-P -c`` redirect its own stdout
+        into this session's own scratchpad?
+
+        WHY (2026-12-10 handoff incident): a manager reading and hashing a
+        descendant's scratchpad artifacts and writing the manifest ONLY to its
+        own ``$LOCAL_OPERATOR_SCRATCHPAD`` via stdout redirection is safe when
+        the interpreter runs in isolated/safe-path mode (``-I`` or ``-P``, so
+        ``cwd`` is never on ``sys.path``), every redirect stays physically
+        inside this session's own non-symlink ``sessions/<id>/scratchpad``, and
+        no redirect writes a Python importable suffix (``.py``/``.pth``/...).
+        The redirect target itself is still ranked independently by
+        ``classify_targets``; any redirect outside own pad or fanned across a
+        loop fails closed here (review R2-MAJOR-1).
+        """
+        if not redirects and not redirect_targets:
+            return True
+        if not (flags & {"-I", "-P"}):
+            return False
+        # Loop fan-out (``for f in ...; do python3 -I -c ... > "$f"; done``)
+        # appends multiple targets to ``self.result.targets`` for one segment
+        # redirect; non-``>``/``>|``/``>>`` redirects emit zero targets. Either
+        # mismatch fails closed before per-target checks run.
+        if len(redirect_targets) != len(redirects):
+            return False
+        pad = self.verified_scratchpad
+        if not pad or "\x00" in pad or not os.path.isabs(pad):
+            return False
+        pad_norm = os.path.normpath(pad)
+        if (
+            os.path.basename(pad_norm) != "scratchpad"
+            or os.path.basename(os.path.dirname(os.path.dirname(pad_norm))) != "sessions"
+            or os.path.islink(pad_norm)
+            or not os.path.isdir(pad_norm)
+        ):
+            return False
+        try:
+            pad_real = os.path.realpath(pad_norm)
+        except (OSError, ValueError):
+            return False
+        pad_prefix = pad_norm.rstrip("/") + "/"
+        real_prefix = pad_real.rstrip("/") + "/"
+
+        def _target_in_own_pad(target: Target) -> bool:
+            path = target.path
+            if (
+                not path
+                or target.opaque
+                or target.pattern is not None
+                or target.climbs
+                or target.dotdot
+                or target.unknown_cwd
+                or target.credential_derived
+                or "\x00" in path
+                or "\x00" in (target.raw_path or "")
+            ):
+                return False
+            norm = os.path.normpath(path)
+            if not norm.startswith(pad_prefix):
+                return False
+            if os.path.islink(norm):
+                return False
+            try:
+                real = os.path.realpath(norm)
+            except (OSError, ValueError):
+                return False
+            if not real.startswith(real_prefix):
+                return False
+            for leaf in (os.path.basename(norm), os.path.basename(real)):
+                if leaf.casefold().endswith(_PY_SHADOW_SUFFIXES):
+                    return False
+            return True
+
+        for op, target in redirects:
+            if op not in (">", ">|", ">>"):
+                return False
+            if not _target_in_own_pad(target):
+                return False
+        for target in redirect_targets:
+            if not _target_in_own_pad(target):
+                return False
+        return True
+
+    def _inline_read_only(
+        self,
+        name: str,
+        words: list[Expanded],
+        assigns: list[str],
+        *,
+        prior_targets: int | None = None,
+        prior_named: bool | None = None,
+        prior_writes: bool | None = None,
+        segment_redirects: Sequence[tuple[str, Target]] = (),
+        segment_redirect_targets: Sequence[Target] = (),
+    ) -> bool:
         """Is this exactly ``python[3] [safe flags] -c CODE [argv…]`` with CODE
         proven read-only (:func:`python_code_read_only`)?
 
@@ -7009,15 +8393,20 @@ class _Walker:
         if st.env.get("PATH") != self.inherited_path:
             self.read_only_gap = "the command changed PATH, so python3 may be another program"
             return False
-        if self.programs_run or self.named or self.linked or self.result.targets:
+        has_prior_targets = (
+            bool(self.result.targets) if prior_targets is None else prior_targets > 0
+        )
+        has_prior_named = bool(self.named) if prior_named is None else prior_named
+        if self.programs_run or has_prior_named or self.linked or has_prior_targets:
             self.read_only_gap = "an earlier program in the command may plant what python imports"
             return False
-        if any(t.op != "touch" for t in self.result.touched) or self.result.created:
+        has_prior_writes = (
+            any(t.op != "touch" for t in self.result.touched)
+            if prior_writes is None
+            else prior_writes
+        )
+        if has_prior_writes or self.result.created:
             self.read_only_gap = "an earlier write in the command may plant what python imports"
-            return False
-        startup = [k for k in _PY_STARTUP_ENV if st.env.get(k)]
-        if startup:
-            self.read_only_gap = f"start-up variable {startup[0]} is set"
             return False
         rest = words[1:]
         flags: set[str] = set()
@@ -7026,6 +8415,22 @@ class _Walker:
             rest = rest[1:]
         if len(rest) < 2 or rest[0].text != "-c":
             self.read_only_gap = "an interpreter option outside the safe set precedes -c"
+            return False
+        # Under ``-I`` or ``-E``, CPython ignores ``PYTHONPYCACHEPREFIX``
+        # (verified on 3.12 and 3.14: ``sys.pycache_prefix is None``). Desktop
+        # ``local-operator-ui`` exports ``PYTHONPYCACHEPREFIX`` in every session
+        # (``bytecode.py``), so permitting it under ``-I``/``-E`` lets isolated
+        # read-only handoffs run there while keeping all other start-up vars
+        # (including macOS ``PYTHONEXECUTABLE``) blocked (review R2-BLOCKER-2).
+        ignored_startup = {"PYTHONPYCACHEPREFIX"} if (flags & {"-I", "-E"}) else set()
+        startup = [k for k in _PY_STARTUP_ENV if k not in ignored_startup and st.env.get(k)]
+        if startup:
+            self.read_only_gap = f"start-up variable {startup[0]} is set"
+            return False
+        if not self._own_pad_redirects_safe(segment_redirects, segment_redirect_targets, flags):
+            self.read_only_gap = (
+                "the command redirects outside this session's scratchpad or without -I/-P"
+            )
             return False
         # ``-I``/``-P`` keep the cwd off ``sys.path`` (an interpreter too old
         # for ``-P`` exits on the unknown option, running nothing), so nothing
@@ -7063,6 +8468,12 @@ class _Walker:
         exempt: set[int],
         executes: bool = False,
         prefix: int = 0,
+        *,
+        prior_targets: int | None = None,
+        prior_named: bool | None = None,
+        prior_writes: bool | None = None,
+        segment_redirects: Sequence[tuple[str, Target]] = (),
+        segment_redirect_targets: Sequence[Target] = (),
     ) -> None:
         """THE INVARIANT (review R5): a non-read-only call that MENTIONS
         protected state ranks at least HIGH.
@@ -7083,7 +8494,16 @@ class _Walker:
         st = self.state
         script = _interpreter_script(name, args, st.cwd)
         self.read_only_gap = None
-        read_only_code = self._inline_read_only(name, args, assigns)
+        read_only_code = self._inline_read_only(
+            name,
+            args,
+            assigns,
+            prior_targets=prior_targets,
+            prior_named=prior_named,
+            prior_writes=prior_writes,
+            segment_redirects=segment_redirects,
+            segment_redirect_targets=segment_redirect_targets,
+        )
         # ``args[prefix]`` is the interpreter word: ``args`` is the UNPEELED
         # argv, so without the slice a wrapper (``env python3 -c …``) hides
         # the ``-c`` and the write earns lineage credit (review m1).
@@ -9861,7 +11281,12 @@ _RECURSIVE_GLOB_RE = re.compile(r"globstar|\b(?:zsh|ksh|fish|setopt)\b")
 
 
 def resolve_command(
-    command: str, *, cwd: str | None, env: Mapping[str, str], home: str
+    command: str,
+    *,
+    cwd: str | None,
+    env: Mapping[str, str],
+    home: str,
+    scratchpad: str | None | _UnsetType = _UNSET,
 ) -> Resolution:
     """Every path ``command`` would destroy, resolved statically. Never runs it.
 
@@ -9881,12 +11306,16 @@ def resolve_command(
     ``tests/unit/guardrails/test_loop_cd_never_lowers.py`` pins the
     invariant against base ``3bb7023``.
     """
-    result = _walk_ranked(command, cwd=cwd, env=env, home=home, case_arms=False)
+    result = _walk_ranked(
+        command, cwd=cwd, env=env, home=home, case_arms=False, scratchpad=scratchpad
+    )
     if _CASE_WORD_RE.search(command):
         # Re-segmentation can change inferred assignments, directories and
         # definition positions. Preserve legacy rank facts (and its creation
         # evidence) rather than letting a newly seen arm lower the rank.
-        arms = _walk_ranked(command, cwd=cwd, env=env, home=home, case_arms=True)
+        arms = _walk_ranked(
+            command, cwd=cwd, env=env, home=home, case_arms=True, scratchpad=scratchpad
+        )
         _union_ranked(result, arms, rank_creations=True)
         # Only the selected-arm walk may set the argv fact. If it finds a
         # concrete rm operand the rank walks missed, rank that path too: an
@@ -9902,25 +11331,75 @@ def resolve_command(
             inline_functions=bool(_MAY_DEFINE_FUNCTION_RE.search(command)),
             case_arms=False,
             case_argv=True,
+            scratchpad=scratchpad,
         )
-        result.vanished_delete_operands = argv.resolution.vanished_delete_operands
-        for target in argv.case_argv_targets:
-            if target not in result.targets:
-                result.targets.append(target)
+        argv_passes = [argv]
+        if argv.reads_engaged:
+            # Same twin as ``_walk_ranked``: the old reading's argv facts too.
+            argv_passes.append(
+                _walk_once(
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    home=home,
+                    model=_CwdModel(legacy_reads=True),
+                    inline_functions=bool(_MAY_DEFINE_FUNCTION_RE.search(command)),
+                    case_arms=False,
+                    case_argv=True,
+                )
+            )
+        result.vanished_delete_operands = any(
+            p.resolution.vanished_delete_operands for p in argv_passes
+        )
+        for argv_pass in argv_passes:
+            for target in argv_pass.case_argv_targets:
+                if target not in result.targets:
+                    result.targets.append(target)
     return result
 
 
 def _walk_ranked(
-    command: str, *, cwd: str | None, env: Mapping[str, str], home: str, case_arms: bool
+    command: str,
+    *,
+    cwd: str | None,
+    env: Mapping[str, str],
+    home: str,
+    case_arms: bool,
+    scratchpad: str | None | _UnsetType = _UNSET,
 ) -> Resolution:
     result = _walk_once(
-        command, cwd=cwd, env=env, home=home, model=_CwdModel(), case_arms=case_arms
+        command,
+        cwd=cwd,
+        env=env,
+        home=home,
+        model=_CwdModel(),
+        case_arms=case_arms,
+        scratchpad=scratchpad,
     )
     if result.engaged:
         base = _walk_once(
-            command, cwd=cwd, env=env, home=home, model=_CwdModel(base=True), case_arms=case_arms
+            command,
+            cwd=cwd,
+            env=env,
+            home=home,
+            model=_CwdModel(base=True),
+            case_arms=case_arms,
+            scratchpad=scratchpad,
         )
         _union_ranked(result.resolution, base.resolution, rank_creations=case_arms)
+    if result.reads_engaged:
+        # The PR #5082 readings ran: union this pass as it read before them
+        # (loop-cd modelling kept, see ``_CwdModel.legacy_reads``). With the
+        # BASE pass above, this pass's facts are a superset of the old ones.
+        legacy = _walk_once(
+            command,
+            cwd=cwd,
+            env=env,
+            home=home,
+            model=_CwdModel(legacy_reads=True),
+            case_arms=case_arms,
+        )
+        _union_ranked(result.resolution, legacy.resolution, rank_creations=case_arms)
     if _MAY_DEFINE_FUNCTION_RE.search(command):
         # Shell functions (see "Shell functions" above): bodies are walked
         # where they are CALLED in a separate pass. Union its path and opaque
@@ -9934,13 +11413,32 @@ def _walk_ranked(
             model=_CwdModel(),
             inline_functions=True,
             case_arms=case_arms,
+            scratchpad=scratchpad,
         )
         _union_ranked(result.resolution, called.resolution, rank_creations=case_arms)
         # The legacy walk can see later segments of an uncalled definition as
         # commands or miss assignments made by a call. Let the function-aware
         # walk decide this fact for the whole command, including outside bodies.
         # A real target from another invocation cannot clear a vanished operand.
-        result.resolution.vanished_delete_operands = called.resolution.vanished_delete_operands
+        vanished = called.resolution.vanished_delete_operands
+        if called.reads_engaged:
+            # Security round 1 S1: the called pass needs the same twin as the
+            # main one. Without it a ``cd`` the new readings carried inside a
+            # called body (``f(){ cd ~; time ( cd /tmp ); rm -rf .ssh; }; f``)
+            # ranked the delete at the wrong directory: CRITICAL -> LOW.
+            called_legacy = _walk_once(
+                command,
+                cwd=cwd,
+                env=env,
+                home=home,
+                model=_CwdModel(legacy_reads=True),
+                inline_functions=True,
+                case_arms=case_arms,
+            )
+            _union_ranked(result.resolution, called_legacy.resolution, rank_creations=case_arms)
+            # Either reading's vanished operand refuses (it only raises rank).
+            vanished = vanished or called_legacy.resolution.vanished_delete_operands
+        result.resolution.vanished_delete_operands = vanished
     return result.resolution
 
 
@@ -9949,6 +11447,8 @@ class _Pass:
     resolution: Resolution
     engaged: bool
     case_argv_targets: list[Target] = field(default_factory=list)
+    #: A PR #5082 reading ran (``_CwdModel.reads_engaged``): union a twin.
+    reads_engaged: bool = False
 
 
 def _walk_once(
@@ -9961,9 +11461,16 @@ def _walk_once(
     inline_functions: bool = False,
     case_arms: bool = False,
     case_argv: bool = False,
+    scratchpad: str | None | _UnsetType = _UNSET,
 ) -> _Pass:
     walker = _Walker(
-        env, cwd, home, inline_functions=inline_functions, case_arms=case_arms, case_argv=case_argv
+        env,
+        cwd,
+        home,
+        inline_functions=inline_functions,
+        case_arms=case_arms,
+        case_argv=case_argv,
+        scratchpad=scratchpad,
     )
     # Raw text, not parsed words, so a nested ``bash -c``/``zsh -c`` string
     # counts too. Deliberately one-way: ``shopt -u globstar`` is ignored
@@ -9979,7 +11486,7 @@ def _walk_once(
         walker.result.opaque_reasons.append(f"resolver error: {type(exc).__name__}")
     finally:
         _CWD_MODEL.reset(token)
-    return _Pass(walker.result, model.engaged, walker.case_argv_targets)
+    return _Pass(walker.result, model.engaged, walker.case_argv_targets, model.reads_engaged)
 
 
 def _union_ranked(into: Resolution, extra: Resolution, *, rank_creations: bool = False) -> None:

@@ -8,5 +8,8 @@
   "wire.hub_pull.ask.option.update.description": "Thêm các mục mới và cập nhật những mục bạn đã có. Chỉnh sửa của bạn được giữ lại.",
   "wire.hub_pull.ask.resubscribe": "{count, plural, other {# mục sẽ lại nhận bản cập nhật}}: {names}",
   "wire.hub_pull.ask.title": "Cập nhật các mục {org} của bạn từ hub của tổ chức?",
-  "wire.hub_pull.ask.updates": "{count, plural, other {# bản cập nhật}}: {names}"
+  "wire.hub_pull.ask.updates": "{count, plural, other {# bản cập nhật}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: Tự động thêm nhóm mới?",
+  "wire.hub_pull.team_subscription.ask.enable": "Bật tự động thêm nhóm mới",
+  "wire.hub_pull.team_subscription.ask.enable.description": "Các nhóm mới do tổ chức này chia sẻ sẽ được thêm vào thiết bị này ngay khi có."
 }

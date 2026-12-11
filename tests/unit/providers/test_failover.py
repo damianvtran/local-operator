@@ -9490,6 +9490,35 @@ class TestPrimaryProbeBeforeSettle:
         assert route_state.quota_pinned is False
 
 
+def test_a_failover_off_a_default_born_auto_base_carries_the_standing_level(
+    monkeypatch, tmp_path
+) -> None:
+    """PR #5048 review round 2, MAJOR-2: a default-born Radient ``auto`` base holds
+    the router's ``auto`` seed; a hop onto a model without ``auto`` runs the
+    standing ``model_effort`` rather than the target's seed, while a hop onto
+    another router keeps ``auto`` and an explicit pick still rides."""
+    from local_operator.config import ConfigManager
+    from local_operator.model.configure import build_model_spec
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    ConfigManager(tmp_path).update_config({"model_effort": "xhigh"})
+    born = build_model_spec("radient", "auto")
+    assert born.reasoning_effort == "auto"
+
+    assert (
+        spec_for_target(born, FallbackTarget("anthropic/claude-opus-5", None)).reasoning_effort
+        == "xhigh"
+    )
+    assert (
+        spec_for_target(born, FallbackTarget("radient-key/auto", None)).reasoning_effort == "auto"
+    )
+    picked = born.model_copy(update={"reasoning_effort": "low"})
+    assert (
+        spec_for_target(picked, FallbackTarget("anthropic/claude-opus-5", None)).reasoning_effort
+        == "low"
+    )
+
+
 async def test_bedrock_service_quota_on_a_400_walks_the_pool_at_the_usage_cap() -> None:
     """PR #5053 review M-1(a): Bedrock's typed 400 ``ServiceQuotaExceededException``.
 

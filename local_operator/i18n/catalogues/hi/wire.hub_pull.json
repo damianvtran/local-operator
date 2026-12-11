@@ -8,5 +8,8 @@
   "wire.hub_pull.ask.option.update.description": "नए आइटम जोड़ें और जो आपके पास पहले से हैं उन्हें अपडेट करें। आपके अपने बदलाव बने रहेंगे।",
   "wire.hub_pull.ask.resubscribe": "{count, plural, one {# आइटम फिर से अपडेट होता रहेगा} other {# आइटम फिर से अपडेट होते रहेंगे}}: {names}",
   "wire.hub_pull.ask.title": "अपने संगठन के हब से अपने {org} आइटम अपडेट करें?",
-  "wire.hub_pull.ask.updates": "{count, plural, one {# अपडेट} other {# अपडेट}}: {names}"
+  "wire.hub_pull.ask.updates": "{count, plural, one {# अपडेट} other {# अपडेट}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: नई टीमें अपने आप जोड़ें?",
+  "wire.hub_pull.team_subscription.ask.enable": "ऑटो-इम्पोर्ट चालू करें",
+  "wire.hub_pull.team_subscription.ask.enable.description": "इस संगठन की ओर से साझा की गई नई टीमें उपलब्ध होते ही इस डिवाइस पर जोड़ दी जाएँगी।"
 }

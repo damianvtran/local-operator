@@ -2910,14 +2910,16 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "removes its own fold-on-open temp FILE (transcript.jsonl.fold), never a directory",
     ),
     (
-        "local_operator/session_lease.py::acquire_session_lease",
+        "local_operator/session_lease.py::_publish_claim",
         "os.replace",
-        "stale lease FILE -> tombstone FILE inside the same session directory",
+        "synced .execution-lease.<generation>.tmp FILE -> .execution-lease FILE in the same "
+        "session directory, only under the recovery lock after rechecking the exact dead claim",
     ),
     (
-        "local_operator/session_lease.py::acquire_session_lease",
+        "local_operator/session_lease.py::_stage_claim",
         "<path>.unlink",
-        "stale lease FILE -> tombstone FILE inside the same session directory",
+        "unlinks only its O_EXCL-created .execution-lease.<generation>.tmp FILE, never the "
+        "session directory or the lease pathname; not called after rename consumes the stage",
     ),
     # -- in-memory .replace(), not the filesystem ---------------------------
     (
@@ -4940,19 +4942,24 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes the fixed <config>/hub/org_catalogue.json record on sign-out",
     ),
     # -- Radient Vault agent grant cache --------------------------------------
-    # ``vault_agent/eligibility.py`` writes through the hub record's writer above
-    # (no replace of its own). Each unlink helper removes ONE fixed file under
-    # ``<config>/vault/`` (``vault_dir`` + a module constant): no caller-supplied
-    # path, so no session directory is reachable.
+    # ``vault_agent/eligibility.py`` writes through the hub record's writer above.
+    # Every Vault unlink names a fixed file under ``<config>/vault/`` (``vault_dir``
+    # + a module constant), never a session ID or transcript. Unlink refuses a
+    # directory and does not follow a leaf symlink.
     (
         "local_operator/vault_agent/eligibility.py::clear_grant",
         "<path>.unlink",
         "Removes the fixed <config>/vault/agent_access.json grant cache (disconnect, revoke)",
     ),
     (
-        "local_operator/vault_agent/eligibility.py::clear_enrollment",
+        "local_operator/vault_agent/eligibility.py::_clear_enrollment_unlocked",
         "<path>.unlink",
-        "Removes the fixed <config>/vault/enrollment.json record on disconnect/re-enrol",
+        "Removes the fixed <config>/vault/enrollment.json sidecar only in a known legacy layout",
+    ),
+    (
+        "local_operator/vault_agent/eligibility.py::clear_device_access",
+        "<path>.unlink",
+        "Removes only the fixed <config>/vault/agent_access.json cache under its grant lock",
     ),
     (
         "local_operator/vault_agent/eligibility.py::clear_eligibility",
@@ -4960,9 +4967,9 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes the fixed <config>/vault/eligibility.json cache after v2.1 enrolment",
     ),
     (
-        "local_operator/vault_agent/eligibility.py::set_local_stop",
+        "local_operator/vault_agent/eligibility.py::_set_local_stop_unlocked",
         "<path>.unlink",
-        "Removes the fixed <config>/vault/local_stop.json marker when resuming locally",
+        "Removes only <config>/vault/local_stop.json on local resume or disconnect",
     ),
     (
         "local_operator/hub_sync/skill_bundle.py::extract_archive",
@@ -5774,7 +5781,9 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/transcript.py::Transcript._replace_file",  # tmp -> transcript
         # fold-on-open tmp FILE -> transcript.jsonl in the same session directory
         "local_operator/session/transcript.py::Transcript._rewrite_without_lines",
-        "local_operator/session_lease.py::acquire_session_lease",  # tmp -> lease FILE
+        # Same-directory .execution-lease.<generation>.tmp FILE -> .execution-lease FILE;
+        # destination must still contain the rechecked dead claim under the recovery lock.
+        "local_operator/session_lease.py::_publish_claim",
         # The handoff journal: a tmp FILE -> ``<config>/network/pending-move.json``.
         # Its receiver is that file, and the move's own reader turns a missing one
         # into "no handoff in flight".

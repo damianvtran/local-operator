@@ -663,7 +663,43 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 415 -> 416 after main's #5035: tests/unit/network/test_mesh_send_queue.py
 #: `self.root.rglob("audit.jsonl*")` reads the test's own isolated config root
 #: (a tmp dir), not product code -- checked, so re-pinned rather than selected.
-_UNSEEN_WALKS = 416
+#: 416 -> 417 after #5091 (e55b77911b70):
+#: tests/unit/server/test_desktop_vault_onboarding.py's `return scandir(path)`
+#: is the monkeypatch fallback in `test_unreadable_vault_directory_is_not_absent`.
+#: The endpoint only calls the patch for `tmp_path / "vault"`, which raises
+#: `PermissionError` before the fallback; it never scans product files.
+#: 417 -> 418 after #5103 (4f6823c3cb54):
+#: tests/unit/harness/test_guard_artifact_handoff.py:220's `folder.iterdir()`
+#: asserts that only `results.txt` remains in the synthetic child's scratchpad
+#: receipts directory under `tmp_path`; it does not scan product files.
+#: 418 -> 424 after #5108: six `iterdir()` calls in
+#: tests/unit/harness_import/test_antigravity.py use `isolated` from conftest.py.
+#: Lines 84, 168, 497 and 587 walk `tmp_path/config` or its `sessions` directory;
+#: lines 136 and 549 walk synthetic journal directories under `tmp_path/home`.
+#: The seventh call, in tests/unit/tools/test_harness_import_tool.py, resolves
+#: through its same-file `import_home` fixture and is already placed outside the repo.
+#: 424 -> 431 after #5106: tests/unit/harness_import/test_api.py:143,147
+#: glob `tmp_path/config/sessions` before and after preview. In the same test
+#: package, test_chatgpt.py:68,129 iterate the staged archive inbox under
+#: `tmp_path/config/imports/inbox/chatgpt` to check source immutability;
+#: lines 361, 393 and 458 iterate `tmp_path/config/sessions` to check target
+#: creation. All seven calls use the isolated config, not product sources.
+#: 431 -> 435 after #5107: tests/unit/harness_import/test_opencode.py:508,799,
+#: 916,1017 iterate `config / "sessions"` to check imported targets. In each
+#: case `config` comes from `staged(isolated)` and is `tmp_path / "config"`.
+#: 435 -> 437 after #5109: tests/unit/tools/test_harness_import_tool.py:1115,1180
+#: walk `root.rglob("*")` before and after import to check input immutability.
+#: `root` is the synthetic `.claude` under `import_home`'s tmp_path, not product code.
+#: 437 -> 438 after converging with main's #5116 (6d8f419c0579):
+#: tests/unit/test_disk_pressure.py:1903 uses `shape.rglob("*")` to count entries
+#: left after injected removal faults. `shape` is a synthetic `target/` under
+#: `fx.root` (`tmp_path`), not product code.
+#: 438 -> 439 after #5120 (85f7aebcf48d):
+#: tests/unit/vault_agent/test_guided_enrollment.py:335 uses
+#: `guided.hwm.parent.glob(f".{trust.HWM_NAME}.*.tmp")` to check temp-file cleanup.
+#: `guided.hwm.parent` is `tmp_path / "config" / "vault"` via the `config_dir`
+#: fixture, not product code.
+_UNSEEN_WALKS = 439
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

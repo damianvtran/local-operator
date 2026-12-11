@@ -2213,6 +2213,8 @@ class _KnowledgeHooks:
     #: default, and the answer for anyone signed out or outside a team-plan
     #: org — means the org-hub trigger never fires.
     org_hub_available: bool = False
+    #: Set by the actual chief-of-staff session, not by a model label or title.
+    aida_team_routing: bool = False
     #: Whether automatic interactive ``<guides>`` / ``<skills>`` /
     #: ``<resource_recommendations>`` catalogs are included in the system prompt.
     #: ``False`` suppresses them for headless/SDK workers while keeping deferred
@@ -4166,10 +4168,18 @@ _ORG_HUB_INTENT = re.compile(
     r"(?i)(?:\b(?:our|team'?s|org'?s|organi[sz]ation'?s|company'?s|shared)\s+"
     r"(?:(?:latest|new|own)\s+)?(?:agents?|skills?|teams?)\b"
     r"|\bpull\s+(?:the\s+|our\s+)?latest\b"
-    r"|\bupdate\s+(?:all\s+|our\s+|my\s+|the\s+)?(?:skills|agents|teams)\b)"
+    r"|\bupdate\s+(?:all\s+|our\s+|my\s+|the\s+)?(?:skills|agents|teams)\b"
+    r"|\bprivate\s+agent\s+hub\b|\b(?:subscribe\s+to|auto[- ]import)\s+(?:new\s+)?teams\b)"
 )
 
 _ORG_HUB_RULE = "Your organization's shared agents, teams and skills: list, pull, stay subscribed."
+_AIDA_ORG_HUB_RULE = (
+    "Only if your installed teams don't fit substantial user-requested work: use "
+    "agent(op='org_list', kinds='team', uninstalled_only=true) to find an absent match. "
+    "Choose one useful exact ID and org, then org_pull with kinds='team' and the normal "
+    "consent flow before spawning it. Don't query when a local team fits or turn on "
+    "auto-import to satisfy a one-team request."
+)
 
 
 def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _ClassificationCandidate | None:
@@ -4187,9 +4197,13 @@ def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _Classificati
     """
     if not hooks.org_hub_available:
         return None
-    if _ORG_HUB_INTENT.search(query[:2048]) is None:
-        return None
-    return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
+    if _ORG_HUB_INTENT.search(query[:2048]) is not None:
+        return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
+    if hooks.aida_team_routing and query.strip():
+        # Aida cannot know whether a local team fits until she reads their
+        # inventory. Supply the conditional fallback, without probing the hub.
+        return _ClassificationCandidate("guide", "org-hub", _AIDA_ORG_HUB_RULE, "guide://org-hub")
+    return None
 
 
 #: Generated desktop-worker kickoff prefix (``evaluation/guest_worker.py``).
@@ -4351,6 +4365,10 @@ def _is_recommendation_eligible(
             kind == "guide" or tool_names is None or "plugins" in tool_names
         )
     if kind == "guide":
+        if name == "gcloud-setup":
+            # Semantic routing and the shared knowledge snapshot cannot witness
+            # local operator input. Session may attach a live request-only hint.
+            return False
         if name == "inline-ui":
             return inline_ui_eligible
         if name == "browser":
@@ -4818,7 +4836,11 @@ async def _select_knowledge_block(
         _org_hub_recommendation(active_routing_query, hooks) if active_routing_query else None
     )
     if deterministic_org_hub is not None:
-        answers.append(_DeterministicRecommendation(resources=(deterministic_org_hub,)))
+        answers.append(
+            _DeterministicRecommendation(
+                resources=(deterministic_org_hub,), inline_description=hooks.aida_team_routing
+            )
+        )
     # Teammate coordination on a bridge-capable session: steer to ONE channel
     # (Team Bridge) before the model fans the same ask across Slack/email/send.
     deterministic_team_bridge = (
@@ -6125,6 +6147,11 @@ async def _prepare(
             # MODEL, not an effort, and the clamp makes it safe to keep the
             # configured level across that choice (design D3).
             reasoning_effort=effort_default,
+            # No per-launch pick means ``effort_default`` is the STANDING
+            # ``model_effort``, which yields to a route's sentinel seed (Radient
+            # ``auto``); a pick is honoured as chosen. See
+            # ``model.effort.resolve_configured_effort_in``.
+            reasoning_effort_is_default=not getattr(args, "birth_effort", None),
             **chat_kwargs,
         )
     )

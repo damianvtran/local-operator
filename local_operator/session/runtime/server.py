@@ -4893,36 +4893,15 @@ class RuntimeServer:
             # it. Additive and never a boot gate: without it desktop answers
             # stamp exactly as they did before (``asks/app_attest``).
             await self._start_attest_listener()
-            # BOOT RECONCILIATION (best-effort): a move whose confirmation was
-            # lost is settled against where THIS process actually booted, never
-            # reverted. Then the one move watcher starts; with no intent it reads
-            # a missing file and does nothing.
-            try:
-                from pathlib import Path
-
-                from local_operator.session import cwd_move
-
-                # THE SESSION'S DIRECTORY, NOT THIS PROCESS'S, and the difference
-                # is the whole check: ``launch._spawn_runtime`` passes no
-                # ``cwd=``, so a successor starts where the ENGAGING host stood
-                # and the directory the session actually uses rides
-                # ``LOP_MOBILE_CHILD_CWD`` into the record. Reconcile against
-                # ``Path.cwd()`` and the destination can never match — measured
-                # against a real spawn (the branch's e2e cell): the successor's
-                # record named the destination while the intent stayed `queued`
-                # forever, i.e. no move could ever commit in production.
-                cwd_move.reconcile_move(
-                    Path(getattr(self, "_config_root", None) or config_dir()),
-                    self._record.session_id,
-                    effective_cwd=str(self._record.cwd or ""),
-                )
-            except Exception:  # noqa: BLE001 -- evidence must not block a boot
-                logger.warning("session runtime: cwd-move boot reconcile skipped", exc_info=True)
-            # REGISTERED BEFORE THE WATCHER, so a tool call that queues a move
-            # while this runtime is still coming up finds it (see
-            # ``_HOSTED_RUNTIMES``).
+            # REGISTERED BEFORE PUBLICATION AND BEFORE THE WATCHER, so a tool
+            # call that queues a move while this runtime is still coming up finds
+            # it (see ``_HOSTED_RUNTIMES``): ``notify_move_queued`` then starts
+            # the watcher itself, and the boot's own start below is idempotent.
+            # A request that lands before this line is read from its durable
+            # marker by that same boot start. Either way the watcher's first step
+            # cannot run before the reconcile below: nothing between here and it
+            # awaits, so the task (even one a notify created) waits for the loop.
             self._register_queued_move_waker()
-            self._ensure_queued_move_watcher()
             # INSTALL THE PUBLISHER BEFORE ITS RECORD CAN BE READ, and the
             # ordering is the guarantee rather than housekeeping: ``_republish``
             # no-ops while ``self._publisher`` is unset, so a record made
@@ -4954,9 +4933,50 @@ class RuntimeServer:
                 # it removes whatever raced it and refuses what comes after;
                 # it is best-effort, so it cannot mask the original failure.
                 # (agent review round 1, R1-1.)
+                #
+                # No reconcile ran, so a move intent keeps exactly the stage it
+                # had: this runtime was never discoverable, so it observed
+                # nothing.
                 self._publisher = None
                 publisher.close()
                 raise
+            # BOOT RECONCILIATION (best-effort), ONLY NOW THAT THIS RUNTIME IS
+            # DISCOVERABLE: a move whose confirmation was lost is settled against
+            # where THIS process actually booted, never reverted. ``committed``
+            # means OBSERVED (``cwd_move.reconcile_move``) — a successor anyone
+            # can find in the destination — so it may only be written behind
+            # this pid's published record. Reconciling before the publish (as
+            # this once did) let a reader see ``committed`` with no record for
+            # the successor yet, and a first publish that then failed left the
+            # move ``committed`` for a runtime nobody could ever find (CI,
+            # v0.122.2: test_a_real_successor_boot_commits_the_move_and_nothing
+            # _else_does). Still before the watcher starts and before any model
+            # work: the watcher must read the settled stage, never act on a
+            # ``queued`` request this very boot has already carried out.
+            try:
+                from pathlib import Path
+
+                from local_operator.session import cwd_move
+
+                # THE SESSION'S DIRECTORY, NOT THIS PROCESS'S, and the difference
+                # is the whole check: ``launch._spawn_runtime`` passes no
+                # ``cwd=``, so a successor starts where the ENGAGING host stood
+                # and the directory the session actually uses rides
+                # ``LOP_MOBILE_CHILD_CWD`` into the record. Reconcile against
+                # ``Path.cwd()`` and the destination can never match — measured
+                # against a real spawn (the branch's e2e cell): the successor's
+                # record named the destination while the intent stayed `queued`
+                # forever, i.e. no move could ever commit in production.
+                cwd_move.reconcile_move(
+                    Path(getattr(self, "_config_root", None) or config_dir()),
+                    self._record.session_id,
+                    effective_cwd=str(self._record.cwd or ""),
+                )
+            except Exception:  # noqa: BLE001 -- evidence must not block a boot
+                logger.warning("session runtime: cwd-move boot reconcile skipped", exc_info=True)
+            # The one move watcher; with no intent it reads a missing file and
+            # does nothing.
+            self._ensure_queued_move_watcher()
             # The record now names this runtime's cwd; the session's durable copy
             # follows it (``_note_session_cwd``) so it outlives this process.
             self._note_session_cwd(self._record.session_id, self._record.cwd)

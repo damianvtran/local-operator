@@ -18,6 +18,7 @@ import json
 import os
 import threading
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -74,6 +75,54 @@ def pair(request: pytest.FixtureRequest) -> Devices:
     server_b.bind_control()
     server_b.start()
     return value
+
+
+@pytest.fixture
+def transfer_only_pair(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Devices]:
+    """Keep transfer I/O real without warming a runtime these tests do not inspect."""
+    from local_operator.session.runtime import launch
+
+    spawn_attempts: list[str] = []
+
+    def refuse_spawn(session_id: str, *_args: Any, **_kwargs: Any) -> None:
+        spawn_attempts.append(session_id)
+        raise AssertionError("transfer-only fixture reached the runtime spawn boundary")
+
+    # Block BEFORE Popen; a move can swallow an engagement failure after commit,
+    # so also check the recorded attempts at teardown, not just the move result.
+    monkeypatch.setattr(launch, "_spawn_runtime", refuse_spawn)
+    pair: Devices = request.getfixturevalue("pair")
+    servers = pair[:2]
+
+    def cold_arrival(session_id: str, *, cwd: str = "") -> dict[str, Any]:
+        return {"engaged": False, "detail": "transfer-only fixture", "session_id": session_id}
+
+    for server in servers:
+        monkeypatch.setattr(server, "engage_session", cold_arrival)
+
+    pulls: set[threading.Thread] = set()
+    destination_move = mobility._destination_move
+
+    def track_pull(server: relay.RelayServer, *args: Any, **kwargs: Any):
+        worker = threading.current_thread()
+        if any(server is owner for owner in servers) and worker.name.startswith("mesh-move-pull-"):
+            pulls.add(worker)
+        return destination_move(server, *args, **kwargs)
+
+    monkeypatch.setattr(mobility, "_destination_move", track_pull)
+    try:
+        yield pair
+    finally:
+        # The source can settle from its tombstone before the invited pull
+        # returns. Join only the workers observed on these relays, while both
+        # relays and the runtime intercepts are still installed.
+        for worker in pulls.copy():
+            worker.join(timeout=mobility.REFUSAL_REPORT_TIMEOUT_S)
+        unfinished = [worker.name for worker in pulls.copy() if worker.is_alive()]
+        assert not unfinished, f"unfinished move pulls: {unfinished}"
+        assert not spawn_attempts, f"attempted runtime spawn(s): {spawn_attempts}"
 
 
 def _owned_session(server: relay.RelayServer, session_id: str = SESSION, *, rows: int = 3) -> Path:
@@ -2516,7 +2565,7 @@ def test_queued_destination_ownership_check_rejects_an_empty_store(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_a_queued_transfer_succeeds_end_to_end_after_the_definitions_sync(
-    pair: Devices, monkeypatch: pytest.MonkeyPatch
+    transfer_only_pair: Devices, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review round 4, R4-1 (second half): a full queued transfer through the driver.
 
@@ -2533,8 +2582,8 @@ async def test_a_queued_transfer_succeeds_end_to_end_after_the_definitions_sync(
     # run a second driver on the same record while this test owns it.
     monkeypatch.setattr(mq, "start_driver", lambda *_a, **_k: False)
     monkeypatch.setattr(definitions.DefinitionsSyncer, "tick", lambda *_a, **_k: [])
-    server_a, server_b, _host, _port = pair
-    _pair_settled(pair, monkeypatch, role="admin", settings=server_b.settings)
+    server_a, server_b, _host, _port = transfer_only_pair
+    _pair_settled(transfer_only_pair, monkeypatch, role="admin", settings=server_b.settings)
     session_dir = _owned_session(server_a)
     _create_source_team(server_a, "lopdev")
     _authorize_source(server_a.root, session_dir, "lopdev")
@@ -2563,7 +2612,7 @@ async def test_a_queued_transfer_succeeds_end_to_end_after_the_definitions_sync(
 
 @pytest.mark.asyncio
 async def test_a_queued_retry_is_decided_by_its_own_attempt(
-    pair: Devices, monkeypatch: pytest.MonkeyPatch
+    transfer_only_pair: Devices, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review round 4, R4-1: a queued retry must not fold on a remembered refusal.
 
@@ -2580,8 +2629,8 @@ async def test_a_queued_retry_is_decided_by_its_own_attempt(
     # The explicit drive() calls below own this record, not the startup scheduler.
     monkeypatch.setattr(mq, "start_driver", lambda *_a, **_k: False)
     monkeypatch.setattr(definitions.DefinitionsSyncer, "tick", lambda *_a, **_k: [])
-    server_a, server_b, _host, _port = pair
-    _pair_settled(pair, monkeypatch, role="admin", settings=server_b.settings)
+    server_a, server_b, _host, _port = transfer_only_pair
+    _pair_settled(transfer_only_pair, monkeypatch, role="admin", settings=server_b.settings)
     session_dir = _owned_session(server_a)
     _create_source_team(server_a, "lopdev")
     _authorize_source(server_a.root, session_dir, "lopdev")

@@ -157,9 +157,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb=(
                     "Radient Team only: your organization's shared agents, teams and "
                     "skills, each marked linked / conflict (same-named unlinked local "
-                    "copy) / absent; linked rows add current / update-available."
+                    "copy) / absent; linked rows add current / update-available. "
+                    "For routing when local teams don't fit, use kinds='team', "
+                    "uninstalled_only=true: cached absent summaries, no detail checks or imports."
                 ),
-                fields=("org", "kinds", "query"),
+                fields=("org", "kinds", "query", "uninstalled_only"),
                 gated=True,
             ),
             ToolDocOp(
@@ -175,6 +177,17 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "turn, retry on their answer. Never hand users CLI commands."
                 ),
                 fields=("org", "kinds", "name", "on_conflict"),
+                gated=True,
+            ),
+            ToolDocOp(
+                op="org_subscribe",
+                blurb=(
+                    "Turn on automatic import of new teams for this org only when the local "
+                    "user requests it. An already-on subscription is a no-op; otherwise the "
+                    "host files its own confirmation. End the turn and retry on their answer. "
+                    "This is not a one-team pull or a per-link update policy."
+                ),
+                fields=("org",),
                 gated=True,
             ),
             ToolDocOp(
