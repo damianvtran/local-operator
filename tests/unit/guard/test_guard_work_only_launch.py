@@ -42,7 +42,7 @@ import time
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -120,6 +120,18 @@ def _verify_envelope(pub: Ed25519PublicKey, domain: bytes, envelope: dict[str, A
 # ---------------------------------------------------------------------------
 
 
+class _OfferTemplate(TypedDict):
+    # Legacy status omits the capability flag, not the required revocation generation.
+    tenant: str
+    org_display_name: str
+    collection_rev: int
+    revocation_gen: int
+    scopes: list[str]
+    added_scopes: list[str]
+    rendered_terms_digest: str
+    reason: str
+
+
 class _GuardV2Server:
     """Real loopback Guard v2 server without observability write-wire enrichment."""
 
@@ -128,7 +140,7 @@ class _GuardV2Server:
         self.namespace_epoch: int | None = None
         # An offer template describes an enabled org. Its grant is live only for
         # the matching install and server epoch; keep the signed wire log separately.
-        self.offers: dict[str, dict[str, Any]] = {}
+        self.offers: dict[str, _OfferTemplate] = {}
         self.enrolled_keys: dict[str, Ed25519PublicKey] = {}
         self.grants: list[dict[str, Any]] = []
         self._grants_by_install: dict[tuple[int | None, str, str], dict[str, Any]] = {}
@@ -372,11 +384,12 @@ class _GuardV2Server:
                                 "epoch_header": self.headers.get("Radient-Guard-Epoch"),
                             }
                         )
-                        if offer := owner.offers.get(tenant):
+                        if (offer := owner.offers.get(tenant)) is not None:
                             destination = (owner.namespace_epoch, tenant)
-                            owner._revocation_gens[destination] = 1 + owner._revocation_gens.get(
+                            generation = owner._revocation_gens.get(
                                 destination, offer["revocation_gen"]
                             )
+                            owner._revocation_gens[destination] = generation + 1
                     self._send(200, {"result": {"status": "revoked"}})
                     return
 
@@ -505,7 +518,7 @@ def _offer_dict(
     *,
     rev: int = 1,
     revocation_gen: int = 0,
-) -> dict[str, Any]:
+) -> _OfferTemplate:
     return {
         "tenant": tenant,
         "org_display_name": name,
