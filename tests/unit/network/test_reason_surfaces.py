@@ -1135,6 +1135,27 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "this device's own probe codes, counted into the probe audit row; not rendered",
     ),
+    # The team digest import brought all of hub_sync/service.py into the scan.
+    # _eligibility computes these codes locally; update_policy uses the code to
+    # decide eligibility and gives LinkError a separate human-readable message.
+    ("local_operator/hub_sync/service.py", "_materialize_published_skill", "reason"): (
+        2,
+        "local publication eligibility code passed to update_policy on materialize and replay",
+    ),
+    ("local_operator/hub_sync/service.py", "install_skill", "reason"): (
+        1,
+        "local publication eligibility code passed to update_policy during install",
+    ),
+    ("local_operator/hub_sync/service.py", "record_push_outcome", "reason"): (
+        1,
+        "PushOutcome code from local publication logic or the Hub HTTP API, "
+        "persisted by mark_push_skipped as push_blocked_reason rather than rendered",
+    ),
+    ("local_operator/hub_sync/service.py", "confirm_link_push", "reason"): (
+        1,
+        "locally computed preview_link_push receipt code used as LinkError.code; "
+        "the desktop push response carries the exception message separately",
+    ),
 }
 
 _ROOT = Path(local_operator.__file__).parent
