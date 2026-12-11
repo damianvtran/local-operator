@@ -1690,7 +1690,7 @@ def _floor_shell_pin_only(
     today the scout) gets a kernel-sandboxed, write-confined ``bash`` at EVERY
     launch whether or not its allowlist names it, and loses it when the host
     cannot sandbox even when it does: ``readonly_shell_floor_names`` /
-    ``_with_readonly_shell_floor`` (harness/subagent.py:1485 and :1532),
+    ``_with_readonly_shell_floor`` (both in ``harness.subagent``),
     applied on spawn, on a resumed child's rebuild, to every descendant (the
     sticky arm of ``_readonly_shell_root``) and to a top-level attach. Both
     the floor and seed scout 1.3.0's ``bash`` pin shipped together in PR #2987
@@ -1721,7 +1721,9 @@ def _floor_shell_pin_only(
     keeping the recorded list would fail the exact comparison on every later
     resume and journal the same re-derivation again each time, and the
     recorded ``readonly_shell: true`` keeps that pin confined for good (a
-    later unconfined row refuses "gained an unrestricted shell").
+    later unconfined row refuses "gained an unrestricted shell"; an ADDED
+    unconfined role never counts a confined row's ``bash`` toward its
+    ceiling, :func:`_added_role_beyond_record`).
     """
     from local_operator.harness.subagent import is_readonly_shell_role
 
@@ -1898,7 +1900,9 @@ def _rederivation_roster(
 # - NO WIDER THAN THE RECORD (:func:`_added_role_beyond_record`): unrestricted
 #   tools or delegation only if some recorded role (manager included) had them,
 #   pins within the union of recorded pins, and no unconfined shell when every
-#   recorded role was confined.
+#   recorded role was confined. A confined row's shell (its ``bash`` pin, or
+#   the shell inside its unrestricted tools) counts only toward a CONFINED
+#   added role (security round 1 of PR #5126, S-1).
 # - The unrecorded-field floors (reactive, no model/hosting/saver pin, no
 #   effort tag), and never an undefined (plain, unrestricted) role.
 #
@@ -2171,17 +2175,42 @@ def _added_role_unchanged(
 
 
 def _added_role_beyond_record(meta: dict[str, Any], recorded: list[Any]) -> str | None:
-    """What an ADDED role grants that no recorded role (manager included) had."""
+    """What an ADDED role grants that no recorded role (manager included) had.
+
+    A CONFINED recorded row (``readonly_shell``) vouches only for a confined
+    shell: the launch floor write-confines its ``bash`` whether pinned or
+    reached through unrestricted tools, so that row says nothing about a host
+    shell. For an UNCONFINED added role, a confined row's ``bash`` pin is
+    left out of the pin union, and its unrestricted tools license every tool
+    BUT ``bash`` (unrestricted tools include the shell). Without this, a
+    scout row recording ``bash`` (seed 1.3.0, or a 1.2.0 binding normalised
+    by :func:`_floor_shell_pin_only`) lifted the added-role cap to an
+    exec-tier host shell (PR #5126 security round 1, S-1). A confined added
+    role still counts every row: its own shell is confined by the same floor.
+    """
     rows = [row for row in recorded if isinstance(row, dict)]
     name = meta["name"]
     if not rows:
         return f"added role {name!r} has no recorded ceiling to compare with"
-    unrestricted = any(row.get("unrestricted_tools") is True for row in rows)
-    if meta["unrestricted_tools"] and not unrestricted:
+    confined_added = meta["readonly_shell"] is True
+
+    def vouches_for_shell(row: dict[str, Any]) -> bool:
+        return confined_added or row.get("readonly_shell") is not True
+
+    unrestricted = [row for row in rows if row.get("unrestricted_tools") is True]
+    unrestricted_shell = any(vouches_for_shell(row) for row in unrestricted)
+    if meta["unrestricted_tools"] and not unrestricted_shell:
         return f"added role {name!r} has unrestricted tools, wider than every recorded role"
-    pins = {pin for row in rows for pin in row.get("pins") or () if isinstance(pin, str)}
+    pins = {
+        pin
+        for row in rows
+        for pin in row.get("pins") or ()
+        if isinstance(pin, str) and (pin != _FLOOR_SHELL_PIN or vouches_for_shell(row))
+    }
     extra = sorted(set(meta["pins"]) - pins)
-    if extra and not unrestricted:
+    if unrestricted:
+        extra = [pin for pin in extra if pin == _FLOOR_SHELL_PIN and not unrestricted_shell]
+    if extra:
         return f"added role {name!r} pins tools no recorded role has: {', '.join(extra)}"
     if meta["may_delegate"] and not any(row.get("may_delegate") is True for row in rows):
         return f"added role {name!r} may delegate, which no recorded role may"
@@ -2433,6 +2462,9 @@ def _floor_shell_pin_change(before: Any, after: dict[str, Any]) -> bool:
     :func:`_rederivation_widening` held, and that check excuses an added
     ``bash`` pin on a recorded-restricted, both-sides-confined role only via
     :func:`_floor_shell_pin_only`. Every other ceiling field must be equal.
+    Pins REMOVED alongside are allowed (``_floor_shell_pin_only`` excuses
+    them too); the caller names them as a narrowing, so a pin dropped in the
+    same edit neither hides the bash pin nor refuses for want of a row.
     """
     if not isinstance(before, dict) or before.get("unrestricted_tools") is not False:
         return False
@@ -2444,7 +2476,29 @@ def _floor_shell_pin_change(before: Any, after: dict[str, Any]) -> bool:
     ):
         return False
     old = set(before.get("pins") or ())
-    return old <= set(after["pins"]) and set(after["pins"]) - old == {_FLOOR_SHELL_PIN}
+    return set(after["pins"]) - old == {_FLOOR_SHELL_PIN}
+
+
+def _role_change_class(change: Any) -> str | None:
+    """``same``/``narrowed`` for a journal role row's definition clause, else None.
+
+    A floor-shell row (:data:`CEILING_FLOOR_SHELL`) gets its own "no new
+    capability" clause, but that clause covers ONLY the bash pin: a pin the
+    same edit removed still reads as a narrowing, and a prose change (the
+    role digest moved; pins are outside it) still reads as "definition
+    changed ... (same permissions)", so neither is hidden behind the bash
+    clause (PR #5126 review round 1, minors 1 and 2).
+    """
+    if not isinstance(change, dict) or change.get("what") != "role":
+        return None
+    ceiling = change.get("ceiling")
+    if ceiling in ("same", "narrowed"):
+        return str(ceiling)
+    if ceiling != CEILING_FLOOR_SHELL:
+        return None
+    if change.get("pins_removed"):
+        return "narrowed"
+    return "same" if change.get("old_digest") != change.get("new_digest") else None
 
 
 def _rederivation_record(
@@ -2498,8 +2552,13 @@ def _rederivation_record(
             # silently (or, with nothing else changed, refuse for want of a row).
             continue
         seen.add(after["name"])
+        floor_extra: dict[str, Any] = {}
         if floor_shell:
             ceiling = CEILING_FLOOR_SHELL
+            floor_extra["pins_added"] = [_FLOOR_SHELL_PIN]
+            removed_pins = sorted(set(before.get("pins") or ()) - set(after["pins"]))
+            if removed_pins:
+                floor_extra["pins_removed"] = removed_pins
         elif _ceiling_fields(before) == _ceiling_fields(after):
             ceiling = "same"
         else:
@@ -2512,7 +2571,7 @@ def _rederivation_record(
                 "old_digest": before.get("digest"),
                 "new_digest": after["digest"],
                 "ceiling": ceiling,
-                **({"pins_added": [_FLOOR_SHELL_PIN]} if floor_shell else {}),
+                **floor_extra,
             }
         )
     removed_roles = sorted(set(old_roles) - set(new_roles))
@@ -2545,11 +2604,11 @@ def _rederivation_record(
             }
         )
     kinds = []
-    if any(c["what"] == "role" and c["ceiling"] == "same" for c in changes):
+    if any(_role_change_class(c) == "same" for c in changes):
         kinds.append("role definitions, same permissions")
     if any(c["what"] == "role" and c["ceiling"] == CEILING_FLOOR_SHELL for c in changes):
         kinds.append("bash pin matches an existing read-only shell, no new capability")
-    if any(c["what"] == "role" and c["ceiling"] == "narrowed" for c in changes):
+    if any(_role_change_class(c) == "narrowed" for c in changes):
         kinds.append("role permissions narrowed")
     if approvals:
         kinds.append(f"operator-approved roster change {', '.join(approvals)}")
@@ -2613,10 +2672,8 @@ def rederivation_notice(record: dict[str, Any]) -> str:
     checks held (``verified``), so the line never claims more than was checked.
     """
     changes = record.get("changes") or ()
-    same = [c["name"] for c in changes if c.get("what") == "role" and c.get("ceiling") == "same"]
-    narrowed = [
-        c["name"] for c in changes if c.get("what") == "role" and c.get("ceiling") == "narrowed"
-    ]
+    same = [c["name"] for c in changes if _role_change_class(c) == "same"]
+    narrowed = [c["name"] for c in changes if _role_change_class(c) == "narrowed"]
     removed = [
         name
         for c in changes

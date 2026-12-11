@@ -61,10 +61,17 @@ def _with_tools(tags: list[str], tools: str) -> list[str]:
     return [f"tools:{tools}" if tag.startswith("tools:") else tag for tag in tags]
 
 
-def _bound_scout(root: Path, *, old_prose: bool = True) -> tuple[Path, list[str], str]:
+def _bound_scout(
+    root: Path,
+    *,
+    old_prose: bool = True,
+    lead_tools: str = "read,bash,todo",
+    pre_shell: bool = True,
+) -> tuple[Path, list[str], str]:
     """Bind ``TEAM`` (manager ``lead``; members ``reviewer`` and the scout)
-    while the scout row is at the 1.2.0 shape; return the session directory
-    and the PACKAGED tags/prompt the seed-sync rewrite puts back."""
+    while the scout row is at the 1.2.0 shape (``pre_shell=False``: bound
+    fresh at the packaged 1.3.0 shape); return the session directory and the
+    PACKAGED tags/prompt the seed-sync rewrite puts back."""
     from local_operator.agent_profiles import install_seed, seed_origin
 
     agents = AgentRegistry(root)
@@ -74,12 +81,13 @@ def _bound_scout(root: Path, *, old_prose: bool = True) -> tuple[Path, list[str]
     packaged_tags = list(scout.tags)
     packaged_prompt = agents.get_agent_system_prompt(scout.id) or ""
     assert any(tag.startswith("tools:") and "bash" in tag for tag in packaged_tags)
-    _set_tags(root, "scout", _with_tools(packaged_tags, PRE_SHELL_SCOUT_TOOLS))
-    if old_prose:
+    if pre_shell:
+        _set_tags(root, "scout", _with_tools(packaged_tags, PRE_SHELL_SCOUT_TOOLS))
+    if old_prose and pre_shell:
         agents.set_agent_system_prompt(scout.id, "Scout 1.2.0 brief (synthetic).")
     for name in ("lead", "reviewer"):
         _role(agents, name, f"Original {name} brief.")
-    _set_tags(root, "lead", ["role", "tools:read,bash,todo", "delegate:yes"])
+    _set_tags(root, "lead", ["role", f"tools:{lead_tools}", "delegate:yes"])
     _set_tags(root, "reviewer", ["role", "tools:read,grep"])
     team = TeamRegistry(root).create_team(
         TeamEditFields(
@@ -95,12 +103,17 @@ def _bound_scout(root: Path, *, old_prose: bool = True) -> tuple[Path, list[str]
     assert recorded["explicit_local"]
     assert recorded["delegation"]["roles"]["scout"] == {
         **recorded["delegation"]["roles"]["scout"],
-        "pins": RECORDED_PINS,
+        "pins": RECORDED_PINS if pre_shell else _packaged_pins(packaged_tags),
         "readonly_shell": True,
         "unrestricted_tools": False,
         "may_delegate": False,
     }
     return directory, packaged_tags, packaged_prompt
+
+
+def _packaged_pins(tags: list[str]) -> list[str]:
+    (tools,) = [tag[len("tools:") :] for tag in tags if tag.startswith("tools:")]
+    return sorted(tools.split(","))
 
 
 def _seed_sync(root: Path, tags: list[str], prompt: str) -> None:
@@ -149,13 +162,18 @@ def test_the_seed_sync_bash_pin_on_a_confined_scout_restores(
     assert record is not None
     (row,) = [c for c in record["changes"] if c["what"] == "role"]
     assert (row["name"], row["ceiling"], row["pins_added"]) == ("scout", "floor-shell", ["bash"])
+    # The prose changed too (``prose-and-pin``): the bash clause covers only
+    # the pin, so "definition changed" is still disclosed (review minor 1).
+    definition = "role definitions, same permissions; " if old_prose else ""
     assert record["reason"] == (
-        "local definition changed (bash pin matches an existing read-only shell, "
-        "no new capability)"
+        f"local definition changed ({definition}bash pin matches an existing read-only "
+        "shell, no new capability)"
     )
     assert move_team._CHECK_FLOOR_SHELL in record["verified"]
     notice = move_team.rederivation_notice(record)
     assert "scout's bash pin matches its existing read-only shell; no new capability" in notice
+    assert ("definition changed for scout (same permissions)" in notice) is old_prose, notice
+    assert "narrowed" not in notice
     assert "withheld" not in notice and "not granted" not in notice
     # The binding records the live pins (see _floor_shell_pin_only): still
     # confined, nothing else gained.
@@ -182,12 +200,13 @@ def test_the_bare_account_registry_restores_the_same_shape(tmp_path: Path) -> No
 
 def _refuses(root: Path, directory: Path, named: str) -> str:
     before = (directory / LOCAL_BINDING_NAME).read_bytes()
+    rows = _journal(directory)
     with pytest.raises(TeamIdentityRefused) as refused:
         _restore(root, directory)
     text = str(refused.value)
     assert named in text, text
     assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
-    assert not (directory / REDERIVATION_JOURNAL_NAME).exists()
+    assert _journal(directory) == rows  # nothing journaled by the refusal
     return text
 
 
@@ -273,3 +292,163 @@ def test_the_exact_ceiling_still_refuses_the_pin() -> None:
     actual = {**allowed, "pins": sorted([*RECORDED_PINS, "bash"])}
     with pytest.raises(TeamIdentityRefused, match="would grant tool pins: bash"):
         move_team._ceiling("t", allowed, actual)
+
+
+def test_a_pin_dropped_with_the_bash_pin_reads_as_narrowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review minor 2: a pin removed in the same edit that adds ``bash`` is a
+    narrowing plus the floor shell -- named as both, never hidden behind the
+    bash clause. No published scout revision drops a pin (the ledger only
+    grows), so the seed proof is stubbed to reach the shape."""
+    monkeypatch.setattr(move_team, "_unedited_seed_role", lambda *_args: True)
+    directory, tags, prompt = _bound_scout(tmp_path, old_prose=False)
+    pins = [pin for pin in RECORDED_PINS if pin != "web_fetch"]
+    _seed_sync(tmp_path, _with_tools(tags, ",".join([*pins, "bash"])), prompt)
+    record = _restore(tmp_path, directory).rederived
+    assert record is not None
+    (row,) = [c for c in record["changes"] if c["what"] == "role"]
+    assert (row["ceiling"], row["pins_added"], row["pins_removed"]) == (
+        "floor-shell",
+        ["bash"],
+        ["web_fetch"],
+    )
+    assert record["reason"] == (
+        "local definition changed (bash pin matches an existing read-only shell, "
+        "no new capability; role permissions narrowed)"
+    )
+    notice = move_team.rederivation_notice(record)
+    assert "permissions narrowed for scout" in notice, notice
+    assert "scout's bash pin matches its existing read-only shell" in notice, notice
+    assert _binding(directory)["delegation"]["roles"]["scout"]["pins"] == sorted([*pins, "bash"])
+    assert _restore(tmp_path, directory).rederived is None
+
+
+# ---------------------------------------------------------------------------
+# S-1 (security round 1): a CONFINED row's bash never licenses an UNCONFINED
+# added role's host shell.
+# ---------------------------------------------------------------------------
+
+
+def _approve_added(root: Path, name: str, tools: str) -> str:
+    """Create role ``name`` pinned to ``tools`` and APPLY an operator-decided
+    team proposal adding it to ``TEAM`` (the desktop accept path)."""
+    from local_operator import profile_approval, profile_proposals
+
+    agents = AgentRegistry(root)
+    _role(agents, name, f"{name} brief.")
+    _set_tags(root, name, ["role", f"tools:{tools}"])
+    team = TeamRegistry(root).get_team_by_name(TEAM)
+    assert team is not None
+    before = profile_approval.snapshot(root, "team", team.id)
+    assert before is not None
+    members = [*team.members, TeamMember(role=name)]
+    after = {**before, "members": [m.model_dump(mode="json") for m in members]}
+    proposal = profile_proposals.file(
+        root,
+        profile_kind="team",
+        operation="update",
+        target_id=team.id,
+        name=team.name,
+        before=before,
+        after=after,
+        session_id=SID,
+    )
+    profile_proposals.apply(root, proposal["id"], actor="desktop")
+    return str(proposal["id"])
+
+
+@pytest.mark.parametrize("shape", ["1.2.0-kept", "normalized", "fresh-1.3.0"])
+def test_an_added_unconfined_role_cannot_ride_the_scouts_bash_pin(
+    tmp_path: Path, shape: str
+) -> None:
+    """The security repro: manager ``lead`` = ``tools:read,todo`` (no shell),
+    then an approved ``builder`` = ``tools:read,bash`` (unconfined). Only the
+    scout records ``bash``, confined, so the builder's host shell is beyond
+    the record in every shape -- the 1.2.0 row kept, the floor-shell
+    normalised record, and a binding first recorded at 1.3.0."""
+    directory, tags, prompt = _bound_scout(
+        tmp_path, lead_tools="read,todo", pre_shell=shape != "fresh-1.3.0"
+    )
+    if shape == "normalized":
+        _seed_sync(tmp_path, tags, prompt)
+        assert _restore(tmp_path, directory).rederived is not None
+    if shape != "1.2.0-kept":
+        assert "bash" in _binding(directory)["delegation"]["roles"]["scout"]["pins"]
+    _approve_added(tmp_path, "builder", "read,bash")
+    _refuses(tmp_path, directory, "added role 'builder' pins tools no recorded role has: bash")
+
+
+def test_an_unconfined_recorded_shell_still_licenses_the_added_role(tmp_path: Path) -> None:
+    """Control: ``lead`` records an UNCONFINED ``bash``, so the approved
+    builder's shell is within the record and the roster change restores."""
+    directory, tags, prompt = _bound_scout(tmp_path)
+    _seed_sync(tmp_path, tags, prompt)
+    _restore(tmp_path, directory)
+    pid = _approve_added(tmp_path, "builder", "read,bash")
+    record = _restore(tmp_path, directory).rederived
+    assert record is not None and pid in record["reason"]
+    builder = _binding(directory)["delegation"]["roles"]["builder"]
+    assert (builder["pins"], builder["readonly_shell"]) == (["bash", "read"], False)
+
+
+def _ceiling_row(name: str, pins: list[str], *, confined: bool, unrestricted: bool = False) -> Any:
+    return {
+        "name": name,
+        "pins": pins,
+        "unrestricted_tools": unrestricted,
+        "may_delegate": False,
+        "readonly_shell": confined,
+    }
+
+
+@pytest.mark.parametrize(
+    ("added", "named"),
+    [
+        # A confined added role keeps its floor shell: a confined row vouches for it.
+        (_ceiling_row("scout", ["bash", "read"], confined=True), None),
+        (
+            _ceiling_row("builder", ["bash", "read"], confined=False),
+            "added role 'builder' pins tools no recorded role has: bash",
+        ),
+        (_ceiling_row("builder", ["read"], confined=False), None),
+    ],
+    ids=["confined-added", "unconfined-added", "unconfined-no-shell"],
+)
+def test_the_added_role_ceiling_counts_a_confined_bash_only_for_a_confined_role(
+    added: Any, named: str | None
+) -> None:
+    recorded = [
+        _ceiling_row("lead", ["read", "todo"], confined=False),
+        _ceiling_row("scout", sorted([*RECORDED_PINS, "bash"]), confined=True),
+    ]
+    assert move_team._added_role_beyond_record(added, recorded) == named
+
+
+@pytest.mark.parametrize(
+    ("added", "named"),
+    [
+        (_ceiling_row("scout", [], confined=True, unrestricted=True), None),
+        (
+            _ceiling_row("builder", [], confined=False, unrestricted=True),
+            "added role 'builder' has unrestricted tools, wider than every recorded role",
+        ),
+        (
+            _ceiling_row("builder", ["bash", "read"], confined=False),
+            "added role 'builder' pins tools no recorded role has: bash",
+        ),
+        # Non-shell tools stay licensed by the confined row's unrestricted tools.
+        (_ceiling_row("builder", ["read", "write"], confined=False), None),
+    ],
+    ids=["confined-unrestricted", "unconfined-unrestricted", "unconfined-bash", "unconfined-write"],
+)
+def test_a_confined_unrestricted_row_never_licenses_a_host_shell(
+    added: Any, named: str | None
+) -> None:
+    """Same class through unrestricted tools: a confined row's unrestricted
+    surface includes only a confined shell."""
+    recorded = [
+        _ceiling_row("lead", ["read"], confined=False),
+        _ceiling_row("scout", [], confined=True, unrestricted=True),
+    ]
+    assert move_team._added_role_beyond_record(added, recorded) == named
