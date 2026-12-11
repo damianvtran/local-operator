@@ -34237,8 +34237,9 @@ async def _execute_browser_owned(
                 return _error(
                     tool_call_id,
                     "browser",
-                    "Not closed: this tab has a pending browser handoff. Keep it open for "
-                    "the user. If the tab is no longer needed, use 'release' before 'close'.",
+                    "Not closed: this tab has a pending browser handoff. Keep it open while "
+                    "the user needs it. If the handoff is no longer needed, withdraw the Ask "
+                    "with 'ask_withdraw' first, then use 'release' and 'close' if still needed.",
                 )
         except (BrowserOwnershipError, BridgeError, BridgeUnreachable) as exc:
             # Same containment the initialize/recover block above already has:
@@ -40886,8 +40887,8 @@ async def _queue_ask_receipt(
                     # The legacy floor stays last-observed; don't write
                     # the fresh browser URL into it or the resource.
                     browser_ref = ref_resource.handoff_reference()
-                    if handoff is not None:
-                        browser_ref = {**(browser_ref or {}), "browser_handoff": handoff}
+                    if handoff is not None and handoff.hint is not None:
+                        browser_ref = {**(browser_ref or {}), "browser_handoff": handoff.hint}
             elif ref := ref_resource.handoff_reference():
                 # Nonstandard hosts still get the legacy reopen floor only.
                 browser_ref = {k: ref.get(k, "") for k in ("origin", "surface")}
@@ -40914,14 +40915,12 @@ async def _queue_ask_receipt(
     details = dict(outcome.get("details") or {})
     text = str(outcome.get("text") or "")
     if handoff_surface:
-        from local_operator.asks.browser_handoff import for_owned_tab
-        from local_operator.browser_bridge.resources import (
-            SURFACE_URL_FIELD,
-            BrowserOwnershipError,
-        )
+        from local_operator.browser_bridge.resources import BrowserOwnershipError
 
         host = _host_of_surface(handoff_surface)
         problem = ""
+        advice = "Verify with browser 'tabs' or 'snapshot' before sending the user to it."
+        recover = "Use browser 'recover' or 'open' to get an owned tab before sending the user."
         if (
             not isinstance(ref_resource, BrowserResource)
             or context is None
@@ -40929,19 +40928,27 @@ async def _queue_ask_receipt(
             or confinement_of(context) is not None
             or getattr(browser_now, "surface_id", "") != handoff_surface
             or ref_resource.record.get("surface_id") != handoff_surface
+            or ref_resource.record.get("terminal")
         ):
             problem = "this session no longer has the exact tab"
+            advice = recover
+        elif handoff is None:
+            problem = "the exact tab could not be checked"
+        elif handoff.status == "unavailable":
+            problem = "the browser host reports the exact tab is gone or no longer owned"
+            advice = recover
         elif not host or ref_resource.ownership_mode() is False:
             problem = "this browser host cannot enforce retention"
-        elif handoff is not None and handoff != for_owned_tab(
-            handoff_surface, ref_resource.record.get(SURFACE_URL_FIELD, "")
-        ):
-            # A positive desktop observation can disprove the last-seen origin.
-            # An unavailable shortcut is NOT evidence against the local hold:
-            # older hosts and transient RPC failures may omit it.
+        elif handoff.status == "verified" and not handoff.origin_matches:
             problem = "the desktop tab no longer matches the last page you observed"
+            advice = (
+                "Take a fresh browser snapshot and withdraw this Ask before asking again "
+                "from the page the user needs."
+            )
         else:
             try:
+                # Even an inconclusive probe can preserve local intent, but
+                # binding still requires this owner, exact tab and cached origin.
                 ref_resource.bind_ask_handoff(
                     str(details.get("ask_id", "")), details.get("expires_at")
                 )
@@ -40949,20 +40956,22 @@ async def _queue_ask_receipt(
                 # Do not echo private URLs or local paths from exceptions.
                 problem = "the browser hold could not be recorded"
         if problem:
-            text += (
-                f"\n\nThe browser tab is NOT held for this Ask ({problem}). "
-                "Verify the tab before sending the user to it; use 'retain' if supported."
-            )
+            text += f"\n\nThe browser tab is NOT held for this Ask ({problem}). {advice}"
         else:
             details["browser_handoff"] = True
             label = (
                 "the desktop Browser Canvas" if host == HOST_UI_PREFIX else "the paired extension"
             )
-            text += (
-                f"\n\nBrowser handoff held in {label}. Keep this tab open while the Ask is pending."
-            )
-            if host == HOST_UI_PREFIX and handoff is None:
-                text += " The desktop did not verify a live tab; check it before sending the user."
+            if handoff is not None and handoff.status == "verified":
+                text += (
+                    f"\n\nBrowser handoff held in {label}. "
+                    "Keep this tab open while the Ask is pending."
+                )
+            else:
+                text += (
+                    f"\n\nBrowser handoff intent recorded locally for {label}; "
+                    f"the probe did not verify a live tab. {advice}"
+                )
     # No question repetition; the receipt adds the status and deadline the model
     # could not know. It is not permission to act before the answer.
     return _text(tool_call_id, "ask", text, details=details)

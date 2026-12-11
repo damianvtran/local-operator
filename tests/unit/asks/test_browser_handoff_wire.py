@@ -18,6 +18,7 @@ import pytest_asyncio
 from local_operator.asks import store
 from local_operator.asks.browser_handoff import for_owned_tab
 from local_operator.asks.queue import AskQueue
+from local_operator.browser_bridge import resources
 from local_operator.browser_bridge.resources import BrowserResource, surface_host
 from local_operator.harness.types import BrowserSurface, ToolContext
 from local_operator.mobile.projection import ProjectionFold
@@ -28,7 +29,11 @@ from local_operator.session.frontend_state import (
     FrontendSync,
     sync_wire_payload,
 )
-from local_operator.tools.builtin import execute_ask, execute_browser
+from local_operator.tools.builtin import (
+    execute_ask,
+    execute_ask_withdraw,
+    execute_browser,
+)
 from local_operator.ui_browser import state as ui_state
 
 SESSION = "synthetic-ask-owner"
@@ -168,6 +173,7 @@ def _context(
         confinement_root=confinement_root,
         ask_user=_never_block,
         enqueue_ask=queue.enqueue,
+        withdraw_ask=queue.withdraw,
     )
 
 
@@ -191,6 +197,7 @@ async def _ask(
     confinement_root: str | None = None,
     held: bool | None = None,
     unverified: bool = False,
+    receipt_contains: str = "",
 ) -> str:
     context = _context(queue, browser, confinement_root=confinement_root)
     args: dict[str, Any] = {"questions": _questions(qid)}
@@ -201,12 +208,17 @@ async def _ask(
     assert result.details is not None
     if held is not None:
         assert bool(result.details.get("browser_handoff")) is held, result.text
-        assert (
-            "Browser handoff held in the desktop Browser Canvas" if held else "NOT held"
-        ) in result.text
+        if held and not unverified:
+            assert "Browser handoff held in the desktop Browser Canvas" in result.text
+        elif not held:
+            assert "NOT held" in result.text
         assert "private-query" not in result.text and HANDLE not in result.text
     if unverified:
+        assert "Browser handoff intent recorded locally" in result.text
         assert "did not verify a live tab" in result.text
+        assert "browser 'tabs' or 'snapshot'" in result.text
+        assert "Browser handoff held" not in result.text
+    assert receipt_contains in result.text
     return result.details["ask_id"]
 
 
@@ -343,7 +355,10 @@ async def test_closed_browser_tab_does_not_advertise_the_cached_handoff(owned_ui
     queue, browser, host = owned_ui
     # The operator closes it, leaving both Core's handle and URL unchanged.
     host.live = False
-    ask_id = await _ask(queue, browser, "closed", explicit=True)
+    ask_id = await _ask(
+        queue, browser, "closed", explicit=True, held=False, receipt_contains="'recover' or 'open'"
+    )
+    assert resources.ASK_HANDOFFS_FIELD not in browser.resource.record
     event = _by_id(store.read_events(queue.session_dir))[ask_id]
     assert "browser_handoff" not in event
     assert "browser_handoff" not in _by_id(queue.projection())[ask_id]
@@ -351,19 +366,33 @@ async def test_closed_browser_tab_does_not_advertise_the_cached_handoff(owned_ui
     assert browser.surface_id == HANDLE and browser.resource.record["surface_url"] == PAGE
     assert [method for method, _ in host.calls] == ["tabs"]
     assert not host.live  # no automatic open, recovery or navigation
+    await _browser(queue, browser, "close")
+    assert [method for method, _ in host.calls] == ["tabs", "close"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["owner_refused", "tab_closed"])
+async def test_desktop_ownership_refusal_never_binds_a_hold(owned_ui: _OwnedUi, code: str) -> None:
+    queue, browser, host = owned_ui
+    host.refusal = code
+    ask_id = await _ask(
+        queue, browser, code, explicit=True, held=False, receipt_contains="'recover' or 'open'"
+    )
+    assert "browser_handoff" not in _by_id(queue.projection())[ask_id]
+    assert resources.ASK_HANDOFFS_FIELD not in browser.resource.record
+    assert [method for method, _ in host.calls] == ["tabs"]
 
 
 @pytest.mark.asyncio
 async def test_unknown_desktop_probe_does_not_undo_a_local_hold(
     owned_ui: _OwnedUi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from local_operator.browser_bridge import resources
-
     monkeypatch.setattr(resources, "_now_ms", lambda: NOW)
     queue, browser, host = owned_ui
     host.refusal = "internal"  # A transient or older host may not supply the shortcut.
     ask_id = await _ask(queue, browser, "unverified", explicit=True, held=True, unverified=True)
     assert "browser_handoff" not in _by_id(queue.projection())[ask_id]
+    assert browser.resource.record[resources.ASK_HANDOFFS_FIELD][0]["ask_id"] == ask_id
     browser.resource.ownership = None  # Unknown, not proven to be a legacy host.
     host.calls.clear()
     refusal = await execute_browser(
@@ -377,8 +406,6 @@ async def test_unknown_desktop_probe_does_not_undo_a_local_hold(
 async def test_desktop_owner_close_is_refused_but_manual_removal_reconciles(
     owned_ui: _OwnedUi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from local_operator.browser_bridge import resources
-
     monkeypatch.setattr(resources, "_now_ms", lambda: NOW)
     queue, browser, host = owned_ui
     await _ask(queue, browser, "sign-in", explicit=True, held=True)
@@ -400,11 +427,64 @@ async def test_desktop_owner_close_is_refused_but_manual_removal_reconciles(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settle", ["deadline", "withdraw"])
+async def test_close_waits_for_its_own_ask_when_journal_is_incomplete(
+    owned_ui: _OwnedUi, monkeypatch: pytest.MonkeyPatch, settle: str
+) -> None:
+    monkeypatch.setattr(resources, "_now_ms", lambda: NOW)
+    queue, browser, host = owned_ui
+    other = await _ask(queue, browser, "unrelated", explicit=False)
+    assert queue.decline(other)["ok"]
+    ask_id = await _ask(queue, browser, "sign-in", explicit=True, held=True)
+    deadline = browser.resource.record[resources.ASK_HANDOFFS_FIELD][0]["expires_at"]
+    log = store.asks_log_path(queue.session_dir)
+    saved = log.read_bytes()
+    prefix, bound = saved.rstrip(b"\n").rsplit(b"\n", 1)
+    assert json.loads(bound)["ask_id"] == ask_id and bound.endswith(b"}")
+    host.calls.clear()
+    context = _context(queue, browser)
+    for content in (prefix + b"\n" + bound[:-1], prefix + b"\n"):
+        # The required row is torn, then absent. An unrelated settled Ask
+        # is still readable in both cases, but it cannot let this tab close.
+        log.write_bytes(content)
+        rows = _by_id(store.fold(store.read_events(queue.session_dir, strict=True), NOW))
+        assert rows[other]["status"] == store.STATUS_DECLINED and ask_id not in rows
+        refused = await execute_browser(
+            "synthetic-early-close", {"action": "close"}, None, None, context
+        )
+        assert refused.is_error and "pending browser handoff" in refused.text
+        assert "withdraw the Ask with 'ask_withdraw' first" in refused.text
+        assert host.calls == [] and host.live and browser.surface_id == HANDLE
+
+    if settle == "deadline":
+        log.write_bytes(prefix + b"\n" + bound[:-1])
+        monkeypatch.setattr(resources, "_now_ms", lambda: deadline)
+    else:
+        log.write_bytes(saved)
+        withdrawn = await execute_ask_withdraw(
+            "synthetic-withdraw", {"ask_id": ask_id, "reason": "moot"}, None, None, context
+        )
+        assert not withdrawn.is_error, withdrawn.text
+        assert _by_id(queue.projection())[ask_id]["status"] == store.STATUS_WITHDRAWN
+    await _browser(queue, browser, "close")
+    assert [method for method, _ in host.calls] == ["close"] and not host.live
+    assert resources.ASK_HANDOFFS_FIELD not in browser.resource.record
+
+
+@pytest.mark.asyncio
 async def test_autonomous_origin_change_updates_only_the_explicit_hint(owned_ui: _OwnedUi) -> None:
     queue, browser, host = owned_ui
     # Model a completed redirect in the host, without a browser tool action.
     host.url = "https://payment.example.test/private-payment?flow=not-for-wire"
-    ask_id = await _ask(queue, browser, "redirect", explicit=True, held=False)
+    ask_id = await _ask(
+        queue,
+        browser,
+        "redirect",
+        explicit=True,
+        held=False,
+        receipt_contains="fresh browser snapshot",
+    )
+    assert resources.ASK_HANDOFFS_FIELD not in browser.resource.record
     event = _by_id(store.read_events(queue.session_dir))[ask_id]
     hint = {
         "surface": "ui:7",
@@ -420,6 +500,16 @@ async def test_autonomous_origin_change_updates_only_the_explicit_hint(owned_ui:
     assert "not-for-wire" not in json.dumps(event)
     assert [method for method, _ in host.calls] == ["tabs"]
     assert "url" not in host.calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_verified_origin_can_hold_without_a_public_shortcut(owned_ui: _OwnedUi) -> None:
+    queue, browser, host = owned_ui
+    host.url = "ftp://signin.example.test/"
+    browser.resource.note_surface_origin(host.url)
+    ask_id = await _ask(queue, browser, "no-shortcut", explicit=True, held=True)
+    assert "browser_handoff" not in _by_id(queue.projection())[ask_id]
+    assert browser.resource.record[resources.ASK_HANDOFFS_FIELD][0]["ask_id"] == ask_id
 
 
 @pytest.mark.asyncio
@@ -441,17 +531,22 @@ async def test_retain_and_release_keep_the_live_tab_eligible(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("listing", "refusal"),
+    ("listing", "refusal", "unverified"),
     [
-        ({"tabs": {"tab": HANDLE, "url": PAGE}}, ""),
-        ({"tabs": [{"tab": HANDLE, "owner": "agent", "url": 17}]}, ""),
-        ({"tabs": [{"tab": HANDLE, "owner": "agent", "url": "about:blank"}]}, ""),
-        ({"tabs": [{"tab": "ui:7:synthe…", "owner": "agent", "url": PAGE}]}, ""),
-        ({"tabs": [{"tab": "ui:7:synthetic-other", "owner": "agent", "url": PAGE}]}, ""),
-        ({"tabs": [{"tab": HANDLE, "owner": "user", "url": PAGE}]}, ""),
-        ({"tabs": [{"tab": HANDLE, "owner": "agent", "url": PAGE}] * 2}, ""),
-        (None, "owner_refused"),
-        (None, "origin_not_allowed"),
+        ({"tabs": {"tab": HANDLE, "url": PAGE}}, "", True),
+        ({"tabs": [{"owner": "agent", "url": PAGE}]}, "", True),
+        ({"tabs": [{"tab": HANDLE, "owner": "agent", "url": 17}]}, "", True),
+        ({"tabs": [{"tab": HANDLE, "owner": "agent", "url": "about:blank"}]}, "", False),
+        ({"tabs": [{"tab": "ui:7:synthe…", "owner": "agent", "url": PAGE}]}, "", False),
+        ({"tabs": [{"tab": "ui:7:synthetic-other", "owner": "agent", "url": PAGE}]}, "", False),
+        ({"tabs": [{"tab": HANDLE, "owner": "user", "url": PAGE}]}, "", True),
+        (
+            {"tabs": [{"tab": HANDLE, "owner": "user", "url": PAGE, "handed_to_you": False}]},
+            "",
+            False,
+        ),
+        ({"tabs": [{"tab": HANDLE, "owner": "agent", "url": PAGE}] * 2}, "", True),
+        (None, "origin_not_allowed", True),
     ],
 )
 async def test_malformed_or_refused_read_never_falls_back_to_the_cached_shortcut(
@@ -459,11 +554,15 @@ async def test_malformed_or_refused_read_never_falls_back_to_the_cached_shortcut
     caplog: pytest.LogCaptureFixture,
     listing: dict[str, Any] | None,
     refusal: str,
+    unverified: bool,
 ) -> None:
     queue, browser, host = owned_ui
     caplog.clear()
     host.listing, host.refusal = listing, refusal
-    ask_id = await _ask(queue, browser, "bad-read", explicit=True)
+    ask_id = await _ask(
+        queue, browser, "bad-read", explicit=True, held=unverified, unverified=unverified
+    )
+    assert (resources.ASK_HANDOFFS_FIELD in browser.resource.record) is unverified
     event = _by_id(store.read_events(queue.session_dir))[ask_id]
     assert "browser_handoff" not in event and "consent" not in event
     assert "browser_handoff" not in _by_id(queue.projection())[ask_id]

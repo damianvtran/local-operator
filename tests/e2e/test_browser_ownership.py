@@ -1119,7 +1119,8 @@ async def _ask(
     if legacy:
         assert "NOT held" in asked.text and "cannot enforce retention" in asked.text
     elif handoff:
-        assert "Browser handoff held in the paired extension" in asked.text
+        assert "intent recorded locally for the paired extension" in asked.text
+        assert "did not verify a live tab" in asked.text
     return str(asked.details["ask_id"])
 
 
@@ -1547,10 +1548,10 @@ async def test_no_flag_tab_closes_then_next_run_reopens_the_same_url(
 async def test_retired_pin_does_not_reopen_pending_handoff(
     protocol_peer: tuple[int, str], headless_tui_env: Path, action: str
 ) -> None:
+    from local_operator.asks import store
     from local_operator.browser_bridge.resources import (
         HANDOFF_REFS_FIELD,
         BrowserResource,
-        open_ask_ids,
     )
 
     session = _asking_session(headless_tui_env)
@@ -1578,7 +1579,9 @@ async def test_retired_pin_does_not_reopen_pending_handoff(
         assert reloaded.record["surface_id"] == ""
         assert HANDOFF_REFS_FIELD not in reloaded.record
         assert reloaded.reopenable_handoff() is None
-        assert ask_id in open_ask_ids(resource.directory)
+        assert ask_id in {
+            row["ask_id"] for row in store.outstanding_asks(session.ask_queue.records())
+        }
 
         followup = await _tool(session, "synthetic-followup", "browser", args)
         assert followup.is_error and "no browser surface open" in followup.text.lower()
@@ -1590,7 +1593,9 @@ async def test_retired_pin_does_not_reopen_pending_handoff(
             *trace["calls"],
             {"method": "open", "has_tab": False},
         ]
-        assert ask_id in open_ask_ids(resource.directory)
+        assert ask_id in {
+            row["ask_id"] for row in store.outstanding_asks(session.ask_queue.records())
+        }
     finally:
         await session.dispose()
 

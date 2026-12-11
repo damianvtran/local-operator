@@ -109,14 +109,17 @@ Then retry `close` or continue the owned interaction.
 When you ask the user to act in your exact tab (sign in, approve, finish a
 form), use `ask` with `browser_handoff=true`. Check the receipt: a queued Ask
 alone does not mean the tab is held. A successful handoff binds only that tab
-and its last observed origin. Normal `browser close` refuses while the binding
-is pending, and runtime retirement or restart keeps the tab (`retained:
-pending ask <id>` in `lop browser tabs`) so the next run can reach it. Do not
-send a routine close for a tab the user still needs. When the Ask settles
-(answered, declined, withdrawn or past its deadline), or you observe the tab
-on another origin, ordinary cleanup applies. To abandon a pending handoff
-intentionally, use `release` before `close`; the user can always close the tab
-in their browser. Other asks never create or release this hold.
+and its last observed origin. If the receipt only records local intent,
+confirm the tab with `tabs` or `snapshot` before sending the user to it.
+Normal `browser close` refuses while the binding is pending, and runtime
+retirement or restart keeps the tab (`retained: pending ask <id>` in
+`lop browser tabs`) so the next run can reach it. Keep the tab open while the
+user needs it. When the Ask settles (answered, declined, withdrawn or past
+its deadline), or you observe the tab on another origin, ordinary cleanup
+applies. If the handoff is no longer needed, withdraw the Ask with
+`ask_withdraw` first, then use `release` and `close` if cleanup is still needed.
+The user can always close the tab in their browser. Other asks never create
+or release this hold.
 
 Before offering a tab for review without an Ask, or when the user asks to
 keep it, use `browser action=retain text="review the draft"` or give another

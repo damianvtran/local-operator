@@ -904,6 +904,7 @@ async def test_child_completion_with_a_handoff_keeps_the_old_rule(
 async def _retire_with_handoff(directory: Path, bridge: BridgeFixture) -> None:
     first = _owned_tab(directory)
     _handoff(first, "a-1")
+    first.record_handoff_ref("a-1")
     assert (await first.finish(first.generation, "disposed")).state == "retained"
     bridge.calls.clear()
 
@@ -933,6 +934,7 @@ async def test_successor_releases_when_the_ask_settled_while_it_was_down(
     await successor.ensure_recovered()
     assert successor.record["surface_id"] == TAB
     assert successor.record["retention"] == ""
+    assert resources.HANDOFF_REFS_FIELD not in successor.record
     assert "owner_release" in _methods(bridge)
     assert (await successor.finish(successor.generation, "disposed")).state == "closed"
 
@@ -979,6 +981,8 @@ async def test_hold_is_released_when_the_tab_was_closed_meanwhile(
     await successor.finish(successor.generation, "disposed")
     assert "owner_release" in _methods(bridge)
     assert json.loads(successor.path.read_text())["retention"] == ""
+    ref = successor.reopenable_handoff()
+    assert ref is not None and ref["ask_id"] == "a-1"
 
 
 @pytest.mark.asyncio
@@ -1052,7 +1056,7 @@ async def test_unreadable_journal_honors_only_unexpired_bindings_at_disposal(
     log.unlink()
     log.mkdir()  # read_bytes() now raises IsADirectoryError, an OSError
     with pytest.raises(OSError):
-        resources.open_ask_ids(tmp_path)
+        store.read_complete_events(tmp_path)
     if expired:
         deadline = resource.record[resources.ASK_HANDOFFS_FIELD][0]["expires_at"]
         monkeypatch.setattr(resources, "_now_ms", lambda: deadline)
