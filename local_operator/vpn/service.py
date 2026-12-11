@@ -124,6 +124,12 @@ def run_service(
     # in-memory focus-deferral episode, which bounds the reconnect deferral
     # across polls (see coordinator._FOCUS_DEFER_CAP_S).
     coord = coordinator if coordinator is not None else build_coordinator(root)
+    # Only this loop reuses one coordinator across polls, so only it can time
+    # the in-memory native-stall grace: it alone holds a native-stall alert and
+    # cycles the connection. Built or injected, the coordinator this loop drives
+    # is supervised. One-shot callers keep the default (alert at the trip,
+    # never cycle).
+    coord.supervised = True
 
     stop = False
 

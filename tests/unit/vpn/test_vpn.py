@@ -1088,11 +1088,10 @@ def test_coordinator_native_timer_survives_uncertain_vendor_reads(
     assert not alerts
     statuses[:] = ["Reconnecting"]
     assert coord.ensure(req, native_settle_s=0).verdict == "needs_person"
-    # The real adapter can cycle a stalled reconnect, so the trip holds its alert
-    # for that one automatic cycle (see the native-stall cycle tests below).
-    assert [event["kind"] for event in store.load()["events"]] == ["breaker_tripped"]
-    assert store.load()["profiles"][req.name]["native_stall_alert_pending"]
-    assert not alerts
+    # Only a supervisor-driven coordinator holds the alert for the automatic
+    # cycle; a directly built one alerts at the trip as before.
+    assert alerts == ["vpn:needs-person:example-vpn"]
+    assert "native_stall_alert_pending" not in store.load()["profiles"][req.name]
 
 
 def test_coordinator_healthy_probe_ends_untripped_native_phase(tmp_path: Path) -> None:
@@ -6226,10 +6225,17 @@ class _StallRig:
 
     The vendor keeps each profile in ``state``; after a successful disconnect it
     replays ``after_disconnect`` (one status per read, the last one sticks), and a
-    successful connect moves the profile to ``after_connect``.
+    successful connect moves the profile to ``after_connect``. ``guard_reads``
+    are one-shot statuses the adapter's own pre-disconnect read returns instead
+    of ``state`` (the vendor moved on, or that read failed). The coordinator is
+    ``supervised`` by default, as the supervisor loop's coordinator is.
     """
 
-    def __init__(self, tmp_path: Path, *, idle: float | None = 120.0) -> None:
+    def __init__(
+        self, tmp_path: Path, *, idle: float | None = 120.0, supervised: bool = True
+    ) -> None:
+        self.supervised = supervised
+        self.guard_reads: list[str] = []
         self.start = dt.datetime(2030, 1, 1, tzinfo=dt.UTC)
         self.wall = 0.0
         self.mono = 0.0
@@ -6267,7 +6273,11 @@ class _StallRig:
 
             def disconnect_stalled_native_recovery(self, profile_name: str) -> dict[str, Any]:
                 # Same contract as the real adapter: re-observe, refuse otherwise.
-                live = rig.state.get(profile_name, "NotConnected")
+                live = (
+                    rig.guard_reads.pop(0)
+                    if rig.guard_reads
+                    else rig.state.get(profile_name, "NotConnected")
+                )
                 if live not in ("Connecting", "Reconnecting"):
                     rig.refused_disconnects.append(live)
                     return {"ok": False, "error_code": "not_native_recovery", "status": live}
@@ -6296,6 +6306,7 @@ class _StallRig:
             sleep_fn=self._sleep,
             now_fn=lambda: self.start + dt.timedelta(seconds=self.wall),
             monotonic_fn=self._monotonic,
+            supervised=self.supervised,
         )
         return self.coord
 
@@ -6680,7 +6691,9 @@ def test_service_logs_native_stall_cycle_once_per_transition(
     settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
     settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.enabled"], True)
     monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
-    rig = _StallRig(tmp_path / "state")
+    # A coordinator built unsupervised still holds and cycles once the
+    # supervisor loop drives it: run_service marks its coordinator supervised.
+    rig = _StallRig(tmp_path / "state", supervised=False)
     rig.after_connect = "Connected"
 
     def _poll_sleep(step: float) -> None:
@@ -6703,6 +6716,7 @@ def test_service_logs_native_stall_cycle_once_per_transition(
         f"vpn [connected_unverified] Corp Prod (Connected): {_CYCLED_NOTE}; {_CONNECTED_DETAIL}",
     ]
     assert rig.disconnect_calls == ["Corp Prod"] and rig.alerts == []
+    assert rig.coord.supervised is True
 
 
 def test_service_log_key_for_native_stall_cycle() -> None:
@@ -6814,6 +6828,248 @@ def test_aws_adapter_stalled_recovery_disconnect_only_in_recovery_and_redacts(
 
 
 # ---------------------------------------------------------------------------
+# PR #5145 round 1: hold the native-stall alert only on definite evidence
+# ---------------------------------------------------------------------------
+
+_UNREADABLE_LIMIT = vpn_coordinator._NATIVE_STALL_UNREADABLE_LIMIT_S
+
+
+@pytest.mark.parametrize("window", ["settle", "focus_deferred", "sibling_busy"])
+def test_native_stall_one_unreadable_read_after_cycle_never_alerts(
+    tmp_path: Path, window: str
+) -> None:
+    # MAJOR-1: after a disconnect that worked, a single failed status read is
+    # not evidence that the cycle failed, wherever it lands.
+    rig = _StallRig(tmp_path, idle=0.5 if window == "focus_deferred" else 120.0)
+    peers = ("Sibling",) if window == "sibling_busy" else ()
+    rig.trip()
+    if window == "sibling_busy":
+        rig.state["Sibling"] = "Connecting"
+    if window == "settle":
+        # The first read after the disconnect fails; the next one confirms it.
+        rig.after_disconnect = ["Error", "NotConnected"]
+    rep = rig.poll(300.0, peer_profiles=peers)
+    assert rig.disconnect_calls == ["Corp Prod"] and rig.connect_calls == []
+    if window != "settle":
+        # The reconnect waits (focus or a busy sibling); one read fails meanwhile.
+        assert rep.verdict == "disconnected"
+        rig.replay["Corp Prod"] = ["Error", "NotConnected"]
+        rep = rig.poll(330.0, peer_profiles=peers)
+    assert rep.vendor_status == "Error"
+    assert rig.alerts == []
+    state = rig.pstate()
+    assert state["breaker_reason"] == _PENDING_REASON
+    assert state["native_stall_alert_pending"] == state["breaker_episode"]
+    # The wait ends and the normal reconnect runs, still without an alert.
+    rig.idle = 120.0
+    rig.state["Sibling"] = "Connected"
+    rep = rig.poll(360.0, peer_profiles=peers)
+    assert rep.verdict == "connected_unverified"
+    assert rig.disconnect_calls == ["Corp Prod"] and rig.connect_calls == ["Corp Prod"]
+    assert rig.alerts == []
+    assert "breaker_alerted" not in rig.kinds()
+
+
+def test_native_stall_persistently_unreadable_after_cycle_alerts_once_after_bound(
+    tmp_path: Path,
+) -> None:
+    # MAJOR-1 bound: a client that stops answering after the disconnect cannot
+    # be reconnected automatically (connect needs a confirmed NotConnected).
+    rig = _StallRig(tmp_path)
+    rig.trip()
+    rig.after_disconnect = ["Error"]
+    rig.poll(300.0)  # disconnect; the settle read is the first unreadable one
+    assert rig.disconnect_calls == ["Corp Prod"] and rig.alerts == []
+    at = 330.0
+    while at < 300.0 + _UNREADABLE_LIMIT:
+        assert rig.poll(at).vendor_status == "Error"
+        assert rig.alerts == [], at
+        at += 30.0
+    rig.poll(300.0 + _UNREADABLE_LIMIT)
+    assert rig.alerts == [_STALL_ALERT]
+    state = rig.pstate()
+    assert state["breaker_reason"] == vpn_coordinator._NATIVE_STALL_CYCLE_FAILED_REASON
+    assert state["notified_incident"] is True
+    assert "native_stall_alert_pending" not in state
+    for at in (690.0, 900.0, 1500.0):
+        rig.poll(at)
+    assert rig.alerts == [_STALL_ALERT]
+    assert rig.disconnect_calls == ["Corp Prod"] and rig.connect_calls == []
+    assert rig.kinds().count("breaker_alerted") == 1
+
+
+def test_native_stall_readable_disconnect_restarts_the_unreadable_bound(
+    tmp_path: Path,
+) -> None:
+    # The bound counts one continuous unreadable run: a confirmed NotConnected
+    # in between means the reconnect is only waiting (here on focus).
+    rig = _StallRig(tmp_path, idle=0.5)
+    rig.trip()
+    rig.after_disconnect = ["Error"]
+    rig.poll(300.0)
+    rig.replay["Corp Prod"] = ["NotConnected", "Error"]
+    rig.poll(300.0 + _UNREADABLE_LIMIT - 30.0)  # NotConnected resets the run
+    for at in (300.0 + _UNREADABLE_LIMIT, 300.0 + _UNREADABLE_LIMIT + 30.0):
+        rig.poll(at)
+    assert rig.alerts == []
+
+
+@pytest.mark.parametrize("stage", ["recheck", "adapter_guard"])
+def test_native_stall_unreadable_recheck_keeps_the_cycle_for_the_next_poll(
+    tmp_path: Path, stage: str
+) -> None:
+    # MINOR-3: an unreadable read right before the disconnect means "not now".
+    rig = _StallRig(tmp_path)
+    rig.trip()
+    if stage == "recheck":
+        # First read Reconnecting, the locked re-check fails, then Reconnecting.
+        rig.replay["Corp Prod"] = ["Reconnecting", "Error", "Reconnecting"]
+    else:
+        rig.guard_reads = ["Error"]  # the adapter's own pre-disconnect read fails
+    rep = rig.poll(300.0)
+    assert rig.disconnect_calls == [] and rig.alerts == []
+    assert rep.detail == _PENDING_REASON
+    state = rig.pstate()
+    assert "native_stall_cycled_episode" not in state
+    assert state["native_stall_alert_pending"] == state["breaker_episode"]
+    assert rig.kinds() == ["breaker_tripped"]
+    # Next poll, still Reconnecting: exactly one disconnect, then Connected.
+    rep = rig.poll(330.0)
+    assert rig.disconnect_calls == ["Corp Prod"] and rig.connect_calls == ["Corp Prod"]
+    assert rep.verdict == "connected_unverified"
+    assert rep.detail == f"{_CYCLED_NOTE}; {_CONNECTED_DETAIL}"
+    assert rig.alerts == []
+    rig.poll(360.0)
+    assert rig.disconnect_calls == ["Corp Prod"] and rig.alerts == []
+
+
+def test_native_stall_persistently_unreadable_recheck_alerts_once_after_bound(
+    tmp_path: Path,
+) -> None:
+    rig = _StallRig(tmp_path)
+    rig.trip()
+    rig.state["Corp Prod"] = "Error"  # the client stops answering mid-grace
+    for at in (150.0, 210.0, 270.0):
+        rig.poll(at)
+    # The grace ends at 300; the run of unreadable re-checks starts there.
+    at = 300.0
+    while at < 300.0 + _UNREADABLE_LIMIT:
+        assert rig.poll(at).breaker_reason == _PENDING_REASON, at
+        at += 30.0
+    assert rig.alerts == [] and "native_stall_cycled_episode" not in rig.pstate()
+    rep = rig.poll(300.0 + _UNREADABLE_LIMIT)
+    assert rig.alerts == [_STALL_ALERT]
+    # No disconnect ran, so the reason says nothing about a cycle.
+    assert rep.breaker_reason == vpn_coordinator._NATIVE_STALL_REASON
+    for at in (690.0, 1200.0):
+        rig.poll(at)
+    assert rig.disconnect_calls == [] and rig.alerts == [_STALL_ALERT]
+    assert rig.kinds() == ["breaker_tripped", "native_stall_cycle_skipped", "breaker_alerted"]
+
+
+@pytest.mark.parametrize("moved_to", ["Connected", "NotConnected", "WaitingForIdentity"])
+def test_native_stall_adapter_refusal_is_not_a_cycle(tmp_path: Path, moved_to: str) -> None:
+    # MINOR-2: the vendor left recovery between the coordinator's re-check and
+    # the adapter's guard, so the adapter refused and no disconnect ran.
+    rig = _StallRig(tmp_path)
+    rig.trip()
+    rig.guard_reads = [moved_to]
+    rig.replay["Corp Prod"] = ["Reconnecting", "Reconnecting", moved_to]
+    if moved_to == "NotConnected":
+        rig.after_connect = "Connecting"  # the normal reconnect stalls again
+    rep = rig.poll(300.0)
+    assert rig.disconnect_calls == [] and rig.refused_disconnects == [moved_to]
+    assert _CYCLED_NOTE not in rep.detail
+    assert "native_stall_cycled_episode" not in rig.pstate()
+    events = rig.store.load()["events"]
+    kinds = [event["kind"] for event in events]
+    assert "native_stall_cycle" not in kinds and "native_stall_cycle_failed" not in kinds
+    skipped = [event["detail"] for event in events if event["kind"] == "native_stall_cycle_skipped"]
+    assert skipped == [
+        f"Stalled native recovery not cycled: AWS VPN Client left recovery before "
+        f"the disconnect (status={moved_to})"
+    ]
+    if moved_to == "Connected":
+        assert (rep.verdict, rep.detail) == ("connected_unverified", _CONNECTED_DETAIL)
+        assert rig.alerts == [] and rig.connect_calls == []
+    elif moved_to == "WaitingForIdentity":
+        # A person must finish SSO; nothing was cycled, so the reason says so.
+        assert rep.verdict == "needs_person"
+        assert rep.breaker_reason == vpn_coordinator._NATIVE_STALL_REASON
+        assert rig.alerts == [_STALL_ALERT]
+    else:
+        # The normal release reconnected; its stall is a fresh incident whose
+        # one cycle is still unused, so it holds its alert and cycles once.
+        assert rig.connect_calls == ["Corp Prod"] and rep.verdict == "recovering"
+        assert rig.alerts == []
+        for at in (330.0, 360.0, 390.0):
+            assert rig.poll(at).verdict == "recovering"
+        assert rig.poll(420.0).detail == _PENDING_REASON
+        assert rig.alerts == []
+        rig.after_connect = "Connected"
+        rep = rig.poll(600.0)
+        assert rig.disconnect_calls == ["Corp Prod"]
+        assert rep.verdict == "connected_unverified" and rig.alerts == []
+
+
+def test_native_stall_unsupervised_coordinator_alerts_at_trip_and_never_cycles(
+    tmp_path: Path,
+) -> None:
+    # MINOR-1: only the supervisor's long-lived coordinator can finish the
+    # in-memory grace, so any other caller keeps the base behaviour.
+    assert vpn_coordinator.build_coordinator(tmp_path / "a").supervised is False
+    assert vpn_coordinator.build_coordinator(tmp_path / "b", supervised=True).supervised
+    rig = _StallRig(tmp_path / "state", supervised=False)
+    rep = rig.trip()
+    assert rep.detail == vpn_coordinator._NATIVE_STALL_REASON
+    assert rig.alerts == [_STALL_ALERT]
+    assert "native_stall_alert_pending" not in rig.pstate()
+    for at in (300.0, 600.0, 900.0):
+        assert rig.poll(at).detail == vpn_coordinator._NATIVE_STALL_REASON
+    assert rig.disconnect_calls == [] and rig.alerts == [_STALL_ALERT]
+
+
+def test_native_stall_unsupervised_ensure_leaves_a_held_incident_to_the_supervisor(
+    tmp_path: Path,
+) -> None:
+    rig = _StallRig(tmp_path)
+    rig.trip()  # the supervisor holds the alert
+    rig.supervised = False
+    rig.restart()  # e.g. `lop vpn ensure` while the supervisor runs
+    for at in (300.0, 600.0):
+        assert rig.poll(at).detail == _PENDING_REASON
+    assert rig.disconnect_calls == [] and rig.alerts == []
+    rig.supervised = True
+    rig.restart()  # back to the supervisor: a full grace, then the cycle
+    rig.poll(700.0)
+    assert rig.disconnect_calls == []
+    rig.poll(880.0)
+    assert rig.disconnect_calls == ["Corp Prod"] and rig.alerts == []
+
+
+def test_native_stall_one_shot_cli_ensure_alerts_at_trip_and_never_cycles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # MINOR-1 repro: supervisor off, `lop vpn ensure` builds a fresh coordinator
+    # per run. The trip alerts once and the output never promises a cycle.
+    cfg = ConfigManager(tmp_path / "cfg")
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    rig = _StallRig(tmp_path / "state", supervised=False)
+    args = argparse.Namespace(
+        names=[], json=False, auth_timeout=5.0, force=False, defer_while_active=None
+    )
+    outputs: list[str] = []
+    for run in range(8):  # one-shot runs ~150s apart
+        rig.mono = rig.wall = 150.0 * run
+        assert vpn_cli._cmd_ensure(tmp_path / "cfg", args, coordinator=rig.restart()) == 2
+        outputs.append(capsys.readouterr().out)
+    assert "reconnect manually" in outputs[1]
+    assert not any("cycling" in out for out in outputs)
+    assert rig.alerts == [_STALL_ALERT]
+    assert rig.disconnect_calls == [] and rig.connect_calls == []
+
+
+# ---------------------------------------------------------------------------
 # #5138 MINOR-1: focus-deferral episodes must not outlive their outage
 # ---------------------------------------------------------------------------
 
@@ -6854,9 +7110,11 @@ def test_retain_profiles_drops_only_unconfigured_timers(tmp_path: Path) -> None:
     rig = _FocusRig(tmp_path)
     rig.coord._focus_deferral_since.update({"Corp Prod": 1.0, "Gone": 2.0})
     rig.coord._native_stall_since.update({"Corp Prod": ("e1", 3.0), "Gone": ("e2", 4.0)})
+    rig.coord._native_stall_unsure_since.update({"Corp Prod": ("e1", 5.0), "Gone": ("e2", 6.0)})
     rig.coord.retain_profiles(["Corp Prod"])
     assert rig.coord._focus_deferral_since == {"Corp Prod": 1.0}
     assert rig.coord._native_stall_since == {"Corp Prod": ("e1", 3.0)}
+    assert rig.coord._native_stall_unsure_since == {"Corp Prod": ("e1", 5.0)}
 
 
 @pytest.mark.parametrize(

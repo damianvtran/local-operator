@@ -9,11 +9,13 @@ SAFETY INVARIANTS:
   native-recovery timeout. It never interrupts native recovery, with one
   bounded exception: once a native-only (``native_timeout``) breaker has stayed
   open for ``_NATIVE_STALL_CYCLE_GRACE_S`` of awake time and AWS VPN Client
-  still reports ``Connecting``/``Reconnecting``, it issues ONE guarded
-  ``disconnect`` per incident (never while paused or observe-only, under the
-  transaction lock and ``state.lock``, after re-reading control and vendor
-  state). The confirmed disconnect then releases into the normal focus-guarded,
-  sibling-serialized connect path. Stalls that recovered on their own after the
+  still reports ``Connecting``/``Reconnecting``, the supervisor's coordinator
+  issues ONE guarded ``disconnect`` per incident (never while paused or
+  observe-only, under the transaction lock and ``state.lock``, after
+  re-reading control and vendor state; an unreadable re-read or an adapter
+  refusal sends nothing and keeps the cycle for a later poll). The confirmed
+  disconnect then releases into the normal focus-guarded, sibling-serialized
+  connect path. Stalls that recovered on their own after the
   breaker tripped did so in 32-289s, but half of the stalls never recovered
   without a person (up to ~4h), and a manual disconnect fixed them (see
   ``_NATIVE_STALL_CYCLE_GRACE_S``).
@@ -28,8 +30,13 @@ SAFETY INVARIANTS:
   native-only stall can also clear on a confirmed disconnect, and a lock-screen
   auth timeout allows one post-unlock retry once the vendor confirms disconnect.
 - A native-only breaker that may still be fixed by the automatic cycle holds
-  its alert until the cycle has run and failed or cannot run (paused,
-  observe-only, no adapter support). Every other cause alerts when it trips.
+  its alert until there is definite evidence the cycle failed (the vendor is
+  back in ``Connecting``/``Reconnecting``, or the disconnect failed) or it
+  cannot run (paused, observe-only, no adapter support). Unreadable statuses
+  are never that evidence; they hold for at most
+  ``_NATIVE_STALL_UNREADABLE_LIMIT_S``. Only the supervisor loop's coordinator
+  (``supervised``) holds and cycles; one-shot callers alert at the trip, and
+  every other cause alerts when it trips.
 - Sibling-profile busy deferral prevents concurrent connect attempts while
   another profile on the same provider is establishing a connection.
 - Honest readiness: when zero route/DNS/canary probes are configured, reports
@@ -138,8 +145,9 @@ _NATIVE_STALL_REASON = "AWS VPN Client recovery stalled; reconnect manually in A
 # wall-clock and persisted (it survives restarts and counts sleep); this grace
 # is in memory, so a supervisor restart re-arms a full grace (never an early
 # cycle) and the persisted ``native_stall_cycled_episode`` marker keeps the
-# cycle to once per incident across restarts. One-shot CLI ``ensure`` runs
-# never reach the grace and leave the cycle to the supervisor.
+# cycle to once per incident across restarts. Because the grace is in memory,
+# only a ``supervised`` coordinator (the supervisor loop's, reused across polls)
+# holds the alert and cycles; one-shot CLI ``ensure`` runs alert at the trip.
 _NATIVE_STALL_CYCLE_GRACE_S = 180.0
 # Bounded wait for the vendor to leave native recovery after the disconnect.
 # Observed: NotConnected within 10s (2026-12-11); single-profile client.down ~1s
@@ -201,6 +209,19 @@ _TRANSIENT_CONNECT_RETRY_LIMIT = 3
 _FOCUS_DEFER_MICRO_PAUSE_AFTER_S = 120.0
 _FOCUS_DEFER_MICRO_PAUSE_S = 3.0
 _FOCUS_DEFER_CAP_S = 300.0
+# Longest continuous run of unreadable statuses (``Error``/``Unavailable``/
+# ``Unknown`` or an unexpected vendor state) a held native-stall alert waits
+# through while the automation needs a definite read to act: the locked re-check
+# before the disconnect, the adapter's own guard read, and every read after the
+# cycle until the reconnect starts. A failed read proves neither recovery nor
+# failure. Measured from the supervisor's service.log (2026-12-01..11, 7680
+# lines): one unreadable poll ("CLI timed out"), followed by Connected on the
+# next poll ~37s later. Any readable status ends the run. A readable profile
+# waits at most the 300s focus cap for its post-cycle reconnect, so a client
+# still unreadable after that plus two 30s polls cannot be finished
+# automatically (connect needs a confirmed NotConnected): alert once. Timed with
+# ``monotonic_fn`` in memory, like the grace; a restart starts a fresh run.
+_NATIVE_STALL_UNREADABLE_LIMIT_S = _FOCUS_DEFER_CAP_S + 60.0
 # Escalation details are prefixed onto the post-connect report detail as
 # ``"<escalation>; <detail>"``. Both formats below are controlled English strings
 # whose single parenthesised group closes the prefix, so the supervisor's log
@@ -337,8 +358,13 @@ class VpnCoordinator:
         now_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc),
         monotonic_fn: Callable[[], float] = time.monotonic,
         defer_on_unknown_idle: bool | None = None,
+        supervised: bool = False,
     ) -> None:
         self.store = store
+        # True only for the supervisor loop's long-lived coordinator (see
+        # service.run_service). The native-stall grace and unreadable bound are
+        # in memory, so only it may hold a native-stall alert and cycle.
+        self.supervised = supervised
         self.adapters = adapters
         self.notify_fn = notify_fn
         self.idle_fn = idle_fn
@@ -364,6 +390,10 @@ class VpnCoordinator:
         # _NATIVE_STALL_CYCLE_GRACE_S); keyed by episode so a new breaker always
         # earns a full grace.
         self._native_stall_since: dict[str, tuple[str, float]] = {}
+        # Profile name -> (breaker episode, monotonic start) of the current run
+        # of unreadable reads while a held alert waits on a definite read (see
+        # _NATIVE_STALL_UNREADABLE_LIMIT_S).
+        self._native_stall_unsure_since: dict[str, tuple[str, float]] = {}
 
     def retain_profiles(self, names: Iterable[str]) -> None:
         """Drop in-memory per-profile timers for profiles no longer configured.
@@ -374,7 +404,11 @@ class VpnCoordinator:
         back and make that later, unrelated drop escalate at once.
         """
         keep = set(names)
-        for tracker in (self._focus_deferral_since, self._native_stall_since):
+        for tracker in (
+            self._focus_deferral_since,
+            self._native_stall_since,
+            self._native_stall_unsure_since,
+        ):
             for name in [name for name in tracker if name not in keep]:
                 tracker.pop(name, None)
 
@@ -411,14 +445,31 @@ class VpnCoordinator:
             and not pstate.get("paused")
         )
 
-    @staticmethod
-    def _deferred_native_alert_due(pstate: dict[str, Any], status: str) -> bool:
+    def _native_stall_unsure(self, name: str, episode: str) -> bool:
+        """Record an unreadable read for a held incident; True once the run hits the limit.
+
+        The run is per breaker episode and continuous: callers drop it
+        (``_native_stall_unsure_since.pop``) on any read that lets the
+        automation act, so scattered transient failures never add up.
+        """
+        now = self.monotonic_fn()
+        tracked = self._native_stall_unsure_since.get(name)
+        if tracked is None or tracked[0] != episode:
+            tracked = (episode, now)
+            self._native_stall_unsure_since[name] = tracked
+        return now - tracked[1] >= _NATIVE_STALL_UNREADABLE_LIMIT_S
+
+    def _held_native_alert_due(self, name: str, pstate: dict[str, Any], status: str) -> bool:
         """Return True when a held native-stall alert can no longer be avoided.
 
         Due once automation cannot fix the incident by itself: the profile is
         paused, the breaker became an identity breaker (SSO is waiting for a
-        person), or the one cycle was used or declined and the vendor is still
-        not confirmed disconnected (``Connected`` clears the breaker first).
+        person), or, after the one cycle ran, there is definite evidence it
+        failed: the vendor is back in ``Connecting``/``Reconnecting``.
+        ``Connected`` clears the breaker first, and a confirmed disconnect
+        means the reconnect is only waiting (focus, busy sibling). Unreadable
+        statuses hold until ``_NATIVE_STALL_UNREADABLE_LIMIT_S``. Before the
+        cycle, ``_maybe_cycle_native_stall`` owns the decision.
         """
         episode = pstate.get("breaker_episode")
         if not (
@@ -429,7 +480,45 @@ class VpnCoordinator:
             return False
         if pstate.get("paused") or pstate.get("breaker_cause") != _BreakerCause.NATIVE_TIMEOUT:
             return True
-        return pstate.get("native_stall_cycled_episode") == episode and status not in _DISCONNECTED
+        if pstate.get("native_stall_cycled_episode") != episode:
+            return False
+        if status in _NATIVE_RECOVERY:
+            return True
+        if status in _PHASE_EXITS:
+            self._native_stall_unsure_since.pop(name, None)
+            return False
+        return self._native_stall_unsure(name, str(episode))
+
+    def _release_held_native_alert(
+        self, data: dict[str, Any], name: str, pstate: dict[str, Any]
+    ) -> str:
+        """Under state.lock, claim a held native-stall alert once; return its episode.
+
+        The caller saves ``data`` and sends the alert after the lock.
+        """
+        episode = str(pstate["breaker_episode"])
+        pstate.pop("native_stall_alert_pending", None)
+        pstate["notified_incident"] = True
+        if pstate.get("breaker_reason") == NATIVE_STALL_CYCLE_PENDING_REASON:
+            # "did not recover it" only when a disconnect was actually sent.
+            pstate["breaker_reason"] = (
+                _NATIVE_STALL_CYCLE_FAILED_REASON
+                if pstate.get("native_stall_cycled_episode") == episode and not pstate.get("paused")
+                else _NATIVE_STALL_REASON
+            )
+        self.store.record_event(
+            data,
+            "breaker_alerted",
+            name,
+            str(pstate.get("breaker_reason") or _NATIVE_STALL_REASON),
+        )
+        return episode
+
+    def _notify_needs_person(self, req: ProfileRequirement, episode: str) -> None:
+        key = f"vpn:needs-person:{slugify_profile(req.name) or 'profile'}"
+        title = _t(_vpn_keys.alert_needs_person_title(profile=req.profile_name))
+        body = _t(_vpn_keys.alert_needs_person_body())
+        self._notify(title, body, key, episode=episode)
 
     @staticmethod
     def _lock_screen_only_breaker(pstate: dict[str, Any], locked_now: bool | None) -> bool:
@@ -875,6 +964,7 @@ class VpnCoordinator:
                     # cycled, it alerts now exactly as before.
                     hold_alert = (
                         cause == _BreakerCause.NATIVE_TIMEOUT
+                        and self.supervised
                         and req.allow_auto_reconnect
                         and callable(getattr(adapter, "disconnect_stalled_native_recovery", None))
                         and "native_stall_cycled_episode" not in pstate
@@ -901,26 +991,11 @@ class VpnCoordinator:
                 elif (
                     track_recovery
                     and not (hold_native_alert and status in _NATIVE_RECOVERY)
-                    and self._deferred_native_alert_due(pstate, status)
+                    and self._held_native_alert_due(req.name, pstate, status)
                 ):
                     # Release the held native-stall alert exactly once: the
                     # pending marker is claimed under state.lock with the save.
-                    alert_episode = str(pstate["breaker_episode"])
-                    pstate.pop("native_stall_alert_pending", None)
-                    pstate["notified_incident"] = True
-                    if pstate.get("breaker_reason") == NATIVE_STALL_CYCLE_PENDING_REASON:
-                        pstate["breaker_reason"] = (
-                            _NATIVE_STALL_CYCLE_FAILED_REASON
-                            if pstate.get("native_stall_cycled_episode") == alert_episode
-                            and not pstate.get("paused")
-                            else _NATIVE_STALL_REASON
-                        )
-                    self.store.record_event(
-                        data,
-                        "breaker_alerted",
-                        req.name,
-                        str(pstate.get("breaker_reason") or _NATIVE_STALL_REASON),
-                    )
+                    alert_episode = self._release_held_native_alert(data, req.name, pstate)
                     changed = True
                 if changed:
                     self._save_observed_state(data, req.name, pstate)
@@ -936,10 +1011,7 @@ class VpnCoordinator:
                 continue
             break
         if alert_episode is not None:
-            key = f"vpn:needs-person:{slugify_profile(req.name) or 'profile'}"
-            title = _t(_vpn_keys.alert_needs_person_title(profile=req.profile_name))
-            body = _t(_vpn_keys.alert_needs_person_body())
-            self._notify(title, body, key, episode=alert_episode)
+            self._notify_needs_person(req, alert_episode)
         report = self._report_from_observation(
             req, obs, pstate, just_tripped=episode is not None or alert_episode is not None
         )
@@ -1191,6 +1263,7 @@ class VpnCoordinator:
             # The stall episode is over (or never was); a later breaker has a new
             # episode ID and earns its own full grace either way.
             self._native_stall_since.pop(req.name, None)
+            self._native_stall_unsure_since.pop(req.name, None)
         if gate.admitted and gate.escalation:
             # Say why a reconnect interrupted an active user. Only when a connect
             # was actually requested: a sibling-busy or paused outcome keeps its
@@ -1535,6 +1608,11 @@ class VpnCoordinator:
         disconnect releases into the normal connect path), or ``None`` while
         the grace is still running or the breaker is not a cyclable stall.
         """
+        if not self.supervised:
+            # The grace lives in this object's memory, so only the supervisor
+            # loop's coordinator can time it. Others leave a held incident to
+            # the supervisor (no cycle, no early release).
+            return None
         adapter = self.adapters.get(req.provider)
         if adapter is None:
             return None
@@ -1557,7 +1635,7 @@ class VpnCoordinator:
                 return None
 
         cycle_ok = False
-        decided = False
+        released: str | None = None
         with self.store.state_lock():
             data = self.store.load()
             pstate = self._profile_state(data, req.name)
@@ -1573,52 +1651,85 @@ class VpnCoordinator:
                     if eligible
                     else "Ineligible"
                 )
-                if eligible and status in _NATIVE_RECOVERY and callable(cycle_fn):
+                # Set when the incident's one cycle is declined: the held alert
+                # is released now, with the plain manual-reconnect reason.
+                declined: str | None = None
+                if not eligible:
+                    declined = "(observe-only or unsupported)"
+                elif status in _NATIVE_RECOVERY and callable(cycle_fn):
                     # Claim the incident's one cycle BEFORE the disconnect, so a
                     # crash or restart mid-cycle can never cycle it again.
                     pstate["native_stall_cycled_episode"] = episode
-                    self.store.record_event(
-                        data,
-                        "native_stall_cycle",
-                        req.name,
-                        f"Disconnecting stalled native recovery once after "
-                        f"{_NATIVE_STALL_CYCLE_GRACE_S:.0f}s grace (status={status})",
-                    )
                     self._save_observed_state(data, req.name, pstate)
                     raw = cycle_fn(req.profile_name)
                     res: dict[str, Any] = raw if isinstance(raw, dict) else {}
-                    cycle.attempted = True
-                    cycle_ok = bool(res.get("ok"))
-                    if not cycle_ok:
-                        code = str(res.get("error_code") or "cli_failed")
+                    if res.get("error_code") == "not_native_recovery":
+                        # The adapter's own guard read refused: no disconnect
+                        # was sent, so this was not the incident's cycle. Hand
+                        # the claim back; the fresh read below decides.
+                        pstate.pop("native_stall_cycled_episode", None)
+                        guard_status = str(res.get("status") or "Unknown")
+                        if guard_status in _PHASE_EXITS:
+                            # The vendor left recovery by itself (Connected
+                            # clears; a disconnect takes the native-only
+                            # release; SSO flips the cause and alerts).
+                            self._native_stall_unsure_since.pop(req.name, None)
+                            self.store.record_event(
+                                data,
+                                "native_stall_cycle_skipped",
+                                req.name,
+                                "Stalled native recovery not cycled: AWS VPN Client left "
+                                f"recovery before the disconnect (status={guard_status})",
+                            )
+                        elif self._native_stall_unsure(req.name, episode):
+                            declined = f"(status={guard_status})"
+                        self._save_observed_state(data, req.name, pstate)
+                    else:
+                        cycle.attempted = True
+                        cycle_ok = bool(res.get("ok"))
+                        self._native_stall_unsure_since.pop(req.name, None)
                         self.store.record_event(
                             data,
-                            "native_stall_cycle_failed",
+                            "native_stall_cycle",
                             req.name,
-                            f"Disconnect of stalled native recovery failed ({code})",
+                            f"Disconnecting stalled native recovery once after "
+                            f"{_NATIVE_STALL_CYCLE_GRACE_S:.0f}s grace (status={status})",
                         )
+                        if not cycle_ok:
+                            code = str(res.get("error_code") or "cli_failed")
+                            self.store.record_event(
+                                data,
+                                "native_stall_cycle_failed",
+                                req.name,
+                                f"Disconnect of stalled native recovery failed ({code})",
+                            )
                         self._save_observed_state(data, req.name, pstate)
-                    decided = True
-                elif status not in _DISCONNECTED and status != "Connected":
-                    # Grace over but the profile cannot be cycled (ineligible,
-                    # unreadable, or an unexpected vendor state): consume the
-                    # cycle so the next read releases the held alert, with the
-                    # plain manual-reconnect reason (no cycle ran).
+                elif status not in _PHASE_EXITS:
+                    # Unreadable (or an unexpected vendor state) is "not now":
+                    # keep the cycle for a later poll's definite read, up to
+                    # the unreadable bound, then decline it and alert once.
+                    if self._native_stall_unsure(req.name, episode):
+                        declined = f"(status={status})"
+                else:
+                    # Connected/NotConnected/Disconnected/WaitingForIdentity: the
+                    # vendor left recovery by itself; the fresh read below takes
+                    # the normal path without using the cycle.
+                    self._native_stall_unsure_since.pop(req.name, None)
+                if declined is not None:
                     pstate["native_stall_cycled_episode"] = episode
                     pstate["breaker_reason"] = _NATIVE_STALL_REASON
                     self.store.record_event(
                         data,
                         "native_stall_cycle_skipped",
                         req.name,
-                        "Stalled native recovery not cycled "
-                        + (f"(status={status})" if eligible else "(observe-only or unsupported)"),
+                        f"Stalled native recovery not cycled {declined}",
                     )
+                    released = self._release_held_native_alert(data, req.name, pstate)
                     self._save_observed_state(data, req.name, pstate)
-                    decided = True
-                # NotConnected/Disconnected/Connected: the vendor left recovery by
-                # itself; the fresh read below takes the normal path.
 
-        if not decided or not cycle.attempted or not cycle_ok:
+        if released is not None:
+            self._notify_needs_person(req, released)
+        if not cycle.attempted or not cycle_ok:
             # No disconnect landed: this read reconciles (and releases a held
             # alert that is now due) and ensure continues from it.
             return self._observe(req, track_recovery=True)
@@ -1947,6 +2058,7 @@ def build_coordinator(
     config_dir: Path | str,
     *,
     transaction_lock_path: Path | str | None = None,
+    supervised: bool = False,
 ) -> VpnCoordinator:
     """Construct the standard :class:`VpnCoordinator` for ``config_dir``."""
     return VpnCoordinator(
@@ -1955,4 +2067,5 @@ def build_coordinator(
             "aws-vpn-client": AwsVpnClientAdapter(),
             "tailscale": TailscaleAdapter(),
         },
+        supervised=supervised,
     )
