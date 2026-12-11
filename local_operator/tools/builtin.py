@@ -27296,8 +27296,9 @@ async def _await_navigation(
 
 
 _BROWSER_OPEN_CLEANUP_REMINDER = (
-    "Close this surface with action='close' before your final response unless the user needs "
-    "it left open."
+    "Close finished scratch tabs before your final response. For user action in this tab, "
+    "use ask with browser_handoff=true; for review without an Ask, use browser 'retain' "
+    "with a reason. Verify it succeeded and skip routine close on the handoff."
 )
 _BROWSER_TABS_CLEANUP_FOOTER = (
     "Close YOUR `(yours)` tab when finished; listings cannot be used to close others."
@@ -34152,6 +34153,12 @@ async def _execute_browser_owned(
                         "'retain' needs a reason: pass text='pending login' (or similar) "
                         "describing why this tab must stay open past your turn.",
                     )
+                if action == "retain" and not state.surface_id:
+                    # Some hosts retain an empty scope successfully. That is
+                    # not a tab a human can review, so don't send that request.
+                    return _error(
+                        tool_call_id, "browser", "No browser tab to retain; 'open' it first."
+                    )
                 if resource.ownership_mode() is False:
                     # A peer with no `owner_*` lifecycle cannot be ASKED to hold a
                     # tab, so both verbs become LOCAL record writes and the copy
@@ -34220,6 +34227,20 @@ async def _execute_browser_owned(
                     "browser",
                     _browser_ownership_text(str(result.get("state", "")), bool(state.surface_id)),
                 )
+            if resource.record.get("terminal"):
+                return _error(
+                    tool_call_id, "browser", "Browser scope ended; resume before browsing."
+                )
+            if action == "close" and resource.has_pending_ask_handoff(state.surface_id):
+                # This is routine tool cleanup, not the user's close button.
+                # Refuse before dispatch or spending the Ask's reopen reference.
+                return _error(
+                    tool_call_id,
+                    "browser",
+                    "Not closed: this tab has a pending browser handoff. Keep it open while "
+                    "the user needs it. If the handoff is no longer needed, withdraw the Ask "
+                    "with 'ask_withdraw' first, then use 'release' and 'close' if still needed.",
+                )
         except (BrowserOwnershipError, BridgeError, BridgeUnreachable) as exc:
             # Same containment the initialize/recover block above already has:
             # an expected ownership or bridge refusal is a sentence, never a
@@ -34235,8 +34256,6 @@ async def _execute_browser_owned(
                 action="the browser tab recovery" if action == "recover" else action,
                 host=resource.host,
             )
-        if resource.record.get("terminal"):
-            return _error(tool_call_id, "browser", "Browser scope ended; resume before browsing.")
         if action == "open" and not state.surface_id:
             # A fresh tab is about to take a host slot: first retry any older
             # tab this session lost track of (see resources.STRANDED_FIELD), so
@@ -34267,9 +34286,9 @@ async def _execute_browser_owned(
                 except (BrowserOwnershipError, OSError, ValueError):
                     logger.warning("handoff references not cleared", exc_info=True)
             if action == "close" and not result.is_error:
-                # The owner's explicit close always wins over a pending-ask hold.
-                # Best-effort: the tab is already closed, and a hold that could
-                # not be lifted here is lifted by the next finish (no live tab).
+                # Retire any spent binding left after the admission check.
+                # Best-effort: the tab is already closed; finish can lift an
+                # old host retention that could not be lifted here.
                 try:
                     await resource.drop_ask_handoffs()
                 except Exception:  # noqa: BLE001 - never cost the close its result
@@ -35338,15 +35357,14 @@ def build_browser_tool(context: ToolContext | None) -> AgentTool | None:
             # correctly. The context-budget guard measures the whole surface; the
             # slimming wave (audit item 2) moved the lifecycle/file-transfer clauses
             # to `read tool://browser`.
-            "Drive the user's REAL browser — the app's tab, their paired extension or a "
-            "cmux panel ('backend' picks a host; actions: `read tool://browser`). "
-            "Cookies and logins persist across calls and sessions and the user can sign "
-            "in by hand, so this reaches authenticated pages no throwaway browser can. "
-            "A fresh 'open' creates one NEW session-owned tab; reuse it, later opens "
-            "navigate it. Call 'close' before your final response unless a pending "
-            "interaction needs it; 'tabs' lists every tab (handles redacted) and 'close' "
-            "ends only your own tab. A subagent's unretained tab closes when it ends; "
-            "'retain' hands it to the parent. "
+            "Drive the user's real browser: desktop Browser Canvas, paired extension or cmux "
+            "('backend' picks a host; actions: `read tool://browser`). Cookies and logins "
+            "persist; users can sign in by hand. A fresh 'open' creates "
+            "one session-owned tab; reuse it. Close finished scratch tabs before your "
+            "final response; 'close' ends only your own tab. For user action in your exact "
+            "tab use ask(browser_handoff=true); for review without an Ask, 'retain' with a "
+            "reason first. Verify success, name the host, and don't close a needed handoff. "
+            "A subagent's unretained tab closes at task end; 'retain' hands it to the parent. "
             # The one batching clause the wire carries: the CALL SHAPE, because a
             # model that has it can batch without another read, and nothing else
             # (when to, what a failure looks like: `tool://browser`, `tool://eval`).
@@ -40457,7 +40475,7 @@ class AskParams(BaseModel):
     browser_handoff: bool = Field(
         default=False,
         description=(
-            "true if the user must act in your open browser tab; keeps it open until answered."
+            "True for user action in your exact open tab. Check for the hold in the receipt."
         ),
     )
 
@@ -40825,6 +40843,140 @@ def build_ask_tool(context: ToolContext) -> AgentTool | None:
     )
 
 
+async def _queue_ask_receipt(
+    tool_call_id: str,
+    questions: list[AskQuestion],
+    timeout: int | str | None,
+    enqueue: Any,
+    context: ToolContext | None,
+    *,
+    handoff_surface: str = "",
+) -> ToolResult:
+    """Keep Ask wire metadata separate from the owner-local retention receipt."""
+    from local_operator.browser_bridge.resources import BrowserResource
+
+    # The agent can decide whether to ask before calling the tool. Once it
+    # does, only the queue can admit or refuse the question: a clearance
+    # fork cannot answer for the operator or hide a valid call.
+    # ``Any`` is deliberate: ``callable()`` narrows an untyped callable to
+    # ``Callable[..., object]``, which would make every ``outcome.get`` below
+    # a type error on a value whose real shape is a mapping.
+    # THE REOPEN FLOOR (resources.HANDOFF_REFS_FIELD): with or without
+    # `browser_handoff`, an ask queued while this session holds a live tab
+    # records which page it showed, so a later turn can reopen it if the tab
+    # is gone. A redacted copy rides the ask's own row; no retention.
+    browser_now = getattr(context, "browser", None) if context is not None else None
+    ref_resource: Any = getattr(browser_now, "resource", None)
+    surface_now = getattr(browser_now, "surface_id", "")
+    browser_ref: dict[str, Any] | None = None
+    handoff = None
+    if ref_resource is not None and str(surface_now or ""):
+        try:
+            ref_resource.initialize()
+            if isinstance(ref_resource, BrowserResource):
+                if (
+                    handoff_surface == surface_now
+                    and context is not None
+                    and ref_resource.session_id == context.session_id
+                    and isinstance(surface_now, str)
+                    # An embedded tab exists outside the episode sandbox.
+                    and confinement_of(context) is None
+                ):
+                    handoff = await ref_resource.canvas_handoff(surface_now)
+                if getattr(browser_now, "surface_id", "") == surface_now:
+                    # The legacy floor stays last-observed; don't write
+                    # the fresh browser URL into it or the resource.
+                    browser_ref = ref_resource.handoff_reference()
+                    if handoff is not None and handoff.hint is not None:
+                        browser_ref = {**(browser_ref or {}), "browser_handoff": handoff.hint}
+            elif ref := ref_resource.handoff_reference():
+                # Nonstandard hosts still get the legacy reopen floor only.
+                browser_ref = {k: ref.get(k, "") for k in ("origin", "surface")}
+        except Exception:  # noqa: BLE001 - a reference must never cost the ask
+            logger.warning("ask handoff reference not computed")
+    outcome: Any = (
+        enqueue(questions, timeout, tool_call_id=tool_call_id, browser_ref=browser_ref)
+        if browser_ref
+        else enqueue(questions, timeout, tool_call_id=tool_call_id)
+    )
+    # `ref_resource` is re-checked: pyright cannot see that a non-empty
+    # `browser_ref` implies the resource that produced it exists.
+    if outcome.get("ok") and browser_ref and ref_resource is not None:
+        try:
+            ref_resource.record_handoff_ref(str((outcome.get("details") or {}).get("ask_id")))
+        except Exception:  # noqa: BLE001
+            logger.warning("ask handoff reference not recorded", exc_info=True)
+    if not outcome.get("ok"):
+        return _error(
+            tool_call_id,
+            "ask",
+            str(outcome.get("error") or "this ask could not be queued."),
+        )
+    details = dict(outcome.get("details") or {})
+    text = str(outcome.get("text") or "")
+    if handoff_surface:
+        from local_operator.browser_bridge.resources import BrowserOwnershipError
+
+        host = _host_of_surface(handoff_surface)
+        problem = ""
+        advice = "Verify with browser 'tabs' or 'snapshot' before sending the user to it."
+        recover = "Use browser 'recover' or 'open' to get an owned tab before sending the user."
+        if (
+            not isinstance(ref_resource, BrowserResource)
+            or context is None
+            or ref_resource.session_id != context.session_id
+            or confinement_of(context) is not None
+            or getattr(browser_now, "surface_id", "") != handoff_surface
+            or ref_resource.record.get("surface_id") != handoff_surface
+            or ref_resource.record.get("terminal")
+        ):
+            problem = "this session no longer has the exact tab"
+            advice = recover
+        elif handoff is None:
+            problem = "the exact tab could not be checked"
+        elif handoff.status == "unavailable":
+            problem = "the browser host reports the exact tab is gone or no longer owned"
+            advice = recover
+        elif not host or ref_resource.ownership_mode() is False:
+            problem = "this browser host cannot enforce retention"
+        elif handoff.status == "verified" and not handoff.origin_matches:
+            problem = "the desktop tab no longer matches the last page you observed"
+            advice = (
+                "Take a fresh browser snapshot and withdraw this Ask before asking again "
+                "from the page the user needs."
+            )
+        else:
+            try:
+                # Even an inconclusive probe can preserve local intent, but
+                # binding still requires this owner, exact tab and cached origin.
+                ref_resource.bind_ask_handoff(
+                    str(details.get("ask_id", "")), details.get("expires_at")
+                )
+            except (BrowserOwnershipError, OSError, ValueError):
+                # Do not echo private URLs or local paths from exceptions.
+                problem = "the browser hold could not be recorded"
+        if problem:
+            text += f"\n\nThe browser tab is NOT held for this Ask ({problem}). {advice}"
+        else:
+            details["browser_handoff"] = True
+            label = (
+                "the desktop Browser Canvas" if host == HOST_UI_PREFIX else "the paired extension"
+            )
+            if handoff is not None and handoff.status == "verified":
+                text += (
+                    f"\n\nBrowser handoff held in {label}. "
+                    "Keep this tab open while the Ask is pending."
+                )
+            else:
+                text += (
+                    f"\n\nBrowser handoff intent recorded locally for {label}; "
+                    f"the probe did not verify a live tab. {advice}"
+                )
+    # No question repetition; the receipt adds the status and deadline the model
+    # could not know. It is not permission to act before the answer.
+    return _text(tool_call_id, "ask", text, details=details)
+
+
 @_guard("ask")
 async def execute_ask(
     tool_call_id: str,
@@ -40889,24 +41041,28 @@ async def execute_ask(
     if bounds_error is not None:
         return _error(tool_call_id, "ask", bounds_error)
     enqueue: Any = getattr(context, "enqueue_ask", None) if context is not None else None
-    handoff_resource: Any = None
+    handoff_surface = ""
+    handoff_resource = None
     if params.browser_handoff:
-        # Refused BEFORE anything is queued: a handoff that cannot be bound
-        # would leave an ask promising a tab nothing keeps open.
+        from local_operator.browser_bridge.resources import BrowserResource
+
+        # Refuse before queuing when we have no tab to hand off at all.
         browser = getattr(context, "browser", None) if context is not None else None
-        handoff_resource = getattr(browser, "resource", None)
+        resource = getattr(browser, "resource", None)
         if params.relay is not None:
             return _error(
                 tool_call_id, "ask", "browser_handoff applies to your own questions, not a relay."
             )
-        if not callable(enqueue) or handoff_resource is None:
+        if not callable(enqueue) or not isinstance(resource, BrowserResource):
             return _error(
                 tool_call_id,
                 "ask",
                 "browser_handoff needs the queued ask and a browser tab this session owns; "
                 "ask without it, or use browser action='retain'.",
             )
-        if not str(getattr(browser, "surface_id", "") or ""):
+        handoff_resource = resource
+        handoff_surface = str(getattr(browser, "surface_id", "") or "")
+        if not handoff_surface:
             return _error(
                 tool_call_id,
                 "ask",
@@ -40942,91 +41098,18 @@ async def execute_ask(
     # so the blocking arm and the queued arm cannot disagree about what was asked.
     questions = list(params.questions or ())
     if callable(enqueue):
-        # The agent can decide whether to ask before calling the tool. Once it
-        # does, only the queue can admit or refuse the question: a clearance
-        # fork cannot answer for the operator or hide a valid call.
-        # ``Any`` is deliberate: ``callable()`` narrows an untyped callable to
-        # ``Callable[..., object]``, which would make every ``outcome.get`` below
-        # a type error on a value whose real shape is a mapping.
-        # THE REOPEN FLOOR (resources.HANDOFF_REFS_FIELD): with or without
-        # `browser_handoff`, an ask queued while this session holds a live tab
-        # records which page it showed, so a later turn can reopen it if the tab
-        # is gone. A redacted copy rides the ask's own row; no retention.
-        browser_now = getattr(context, "browser", None) if context is not None else None
-        ref_resource: Any = getattr(browser_now, "resource", None)
-        surface_now = getattr(browser_now, "surface_id", "")
-        browser_ref: dict[str, Any] | None = None
-        if ref_resource is not None and str(surface_now or ""):
-            try:
-                ref_resource.initialize()
-                from local_operator.browser_bridge.resources import BrowserResource
-
-                if isinstance(ref_resource, BrowserResource):
-                    handoff = None
-                    if (
-                        params.browser_handoff
-                        and context is not None
-                        and ref_resource.session_id == context.session_id
-                        and isinstance(surface_now, str)
-                        # An embedded tab exists outside the episode sandbox.
-                        and confinement_of(context) is None
-                    ):
-                        handoff = await ref_resource.canvas_handoff(surface_now)
-                    if getattr(browser_now, "surface_id", "") == surface_now:
-                        # The legacy floor stays last-observed; don't write
-                        # the fresh browser URL into it or the resource.
-                        browser_ref = ref_resource.handoff_reference()
-                        if handoff is not None:
-                            browser_ref = {**(browser_ref or {}), "browser_handoff": handoff}
-                elif ref := ref_resource.handoff_reference():
-                    # Nonstandard hosts still get the legacy reopen floor only.
-                    browser_ref = {k: ref.get(k, "") for k in ("origin", "surface")}
-            except Exception:  # noqa: BLE001 - a reference must never cost the ask
-                logger.warning("ask handoff reference not computed")
-        outcome: Any = (
-            enqueue(questions, params.timeout, tool_call_id=tool_call_id, browser_ref=browser_ref)
-            if browser_ref
-            else enqueue(questions, params.timeout, tool_call_id=tool_call_id)
-        )
-        # `ref_resource` is re-checked: pyright cannot see that a non-empty
-        # `browser_ref` implies the resource that produced it exists.
-        if outcome.get("ok") and browser_ref and ref_resource is not None:
-            try:
-                ref_resource.record_handoff_ref(str((outcome.get("details") or {}).get("ask_id")))
-            except Exception:  # noqa: BLE001
-                logger.warning("ask handoff reference not recorded", exc_info=True)
-        if not outcome.get("ok"):
-            return _error(
+        # Queue and binding are one admission with respect to agent browser
+        # actions. A parallel close can win before both, not in between them.
+        lock = handoff_resource.lock if handoff_resource is not None else contextlib.nullcontext()
+        async with lock:
+            return await _queue_ask_receipt(
                 tool_call_id,
-                "ask",
-                str(outcome.get("error") or "this ask could not be queued."),
+                questions,
+                params.timeout,
+                enqueue,
+                context,
+                handoff_surface=handoff_surface,
             )
-        details = dict(outcome.get("details") or {})
-        if handoff_resource is not None:
-            from local_operator.browser_bridge.resources import BrowserOwnershipError
-
-            try:
-                if getattr(browser_now, "surface_id", "") != surface_now:
-                    raise BrowserOwnershipError("the browser tab changed while queuing this ask")
-                handoff_resource.bind_ask_handoff(
-                    str(details.get("ask_id", "")), details.get("expires_at")
-                )
-            except (BrowserOwnershipError, OSError, ValueError) as exc:
-                # The ask is already queued, so it stands; say the tab is not
-                # held rather than implying it is.
-                return _text(
-                    tool_call_id,
-                    "ask",
-                    f"{outcome.get('text') or ''}\n\nThe browser tab is NOT held for this ask "
-                    f"({exc}); use browser action='retain' if the user needs it.",
-                    details=details,
-                )
-            details["browser_handoff"] = True
-        # NO QUESTION REPETITION: the model has just written them, and echoing
-        # them back buys nothing but tokens. What the receipt must carry is the
-        # part the model cannot know — that the answer arrives LATER, that a
-        # receipt is not permission to act, and when the deadline falls.
-        return _text(tool_call_id, "ask", str(outcome.get("text") or ""), details=details)
     # A HOST THAT KNOWS IT CANNOT ASK REFUSES IN WORDS (review round 1,
     # MINOR-1 / QA Q1). ``AskUnavailableError`` is raised only by the
     # queued-only ask surface when something awaits it with the engine off;
