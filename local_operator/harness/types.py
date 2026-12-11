@@ -1388,6 +1388,8 @@ def _omit_unset_usage_stamp(data: dict[str, Any]) -> dict[str, Any]:
             data.pop(field, None)
     if not data.get("openai_long_context"):
         data.pop("openai_long_context", None)
+    if not data.get("reasoning_tokens_reported"):
+        data.pop("reasoning_tokens_reported", None)
     return data
 
 
@@ -1492,6 +1494,11 @@ class Usage(BaseModel):
     # count, so this stays 0 there and the whole output reads as generation,
     # which is the honest thing to report when the wire does not separate it.
     reasoning_tokens: int = 0
+    # Whether the provider explicitly reported ``reasoning_tokens`` on the wire
+    # (including an explicit ``0``), distinct from omitting the field or sending
+    # an invalid/negative count. Omitted from serialized dicts when False so
+    # legacy transcripts and bounded attach frames add zero bytes.
+    reasoning_tokens_reported: bool = False
     # Provider-reported dollar cost for this one request, when the provider
     # precomputes billing (OpenRouter's ``usage.cost``). This is the ground truth
     # a caller must prefer over any token×rate reconstruction: the provider has

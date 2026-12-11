@@ -415,6 +415,20 @@ def _reported_token_count(raw: Mapping[str, Any], key: str) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _parse_reasoning_tokens(details: Any) -> tuple[int, bool]:
+    """Extract ``reasoning_tokens`` while preserving explicit zero vs absent.
+
+    Returns ``(tokens, reported)``. Missing, ``None``, booleans, non-integers,
+    and negative counts are rejected as unreported ``(0, False)`` so callers
+    never mistake absent or malformed telemetry for a measured zero.
+    """
+    if not isinstance(details, Mapping):
+        return 0, False
+    if not _reported_token_count(details, "reasoning_tokens"):
+        return 0, False
+    return int(details["reasoning_tokens"]), True
+
+
 def _compat_cache_usage(raw_usage: Mapping[str, Any]) -> tuple[int | None, int]:
     """Normalize counters without mistaking an absent or malformed hit for zero."""
     details = raw_usage.get("prompt_tokens_details") or {}
@@ -2694,6 +2708,27 @@ _RADIENT_VERTEX_SERVED_PROVIDERS = frozenset({"vertexai", "Google Vertex"})
 # literal client-supplied values with HTTP 400 ``invalid_thought_signature``.
 _SKIP_THOUGHT_SIGNATURE_SENTINEL = "skip_thought_signature_validator"
 
+# Direct Meta Responses replay over Radient Chat Completions. Authorized ONLY
+# for the registered direct Meta binding; any additional gateway Muse model
+# requires its own explicit binding/format rather than enabling
+# ``meta-responses-v1`` across arbitrary ``meta/*`` slugs.
+_RADIENT_META_PROVIDER = "meta"
+_RADIENT_META_FORMAT = "meta-responses-v1"
+_RADIENT_META_BLOCK_TYPE = "reasoning.encrypted"
+_RADIENT_META_REGISTERED_MODELS: dict[str, str] = {
+    "meta/muse-ember-1.1": "muse-ember-1.1",
+}
+_RADIENT_META_MODEL_CANONICAL: dict[str, str] = {
+    canonical: canonical for canonical in _RADIENT_META_REGISTERED_MODELS
+} | {bare: canonical for canonical, bare in _RADIENT_META_REGISTERED_MODELS.items()}
+_RADIENT_META_BLOCK_KEYS = frozenset({"type", "format", "id", "data", "index"})
+_RADIENT_META_MAX_BLOCK_BYTES = 64 * 1024
+_RADIENT_META_MAX_MESSAGE_BYTES = 512 * 1024
+_RADIENT_META_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+_RADIENT_META_MAX_INDEX = (1 << 31) - 1
+_RADIENT_ROUTING_HEADER_RE = re.compile(r"^[A-Za-z0-9._/:@-]+$")
+_RADIENT_META_UNPLANNED: Any = object()
+
 _CLAUDE_RELAY_ENDPOINTS = {
     "openrouter": _OPENROUTER_CHAT_ENDPOINT,
     "radient": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
@@ -3032,6 +3067,34 @@ def _tool_output_to_openai_responses(
     return blocks
 
 
+def _normalize_meta_responses_native_items(
+    native: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Deep-copy Meta Responses replay items and guarantee ``summary: []`` on reasoning.
+
+    Meta's Responses input contract requires ``summary`` on every replayed
+    ``type: "reasoning"`` item (empty list when absent), never omitted or null.
+    Existing valid summaries and complete ``encrypted_content`` are preserved
+    verbatim; a reasoning item missing non-empty ``encrypted_content`` or
+    carrying a malformed ``summary`` rejects native replay so the caller falls
+    back cleanly to visible history.
+    """
+    normalized: list[dict[str, Any]] = []
+    for raw_item in native:
+        item = copy.deepcopy(raw_item)
+        if item.get("type") == "reasoning":
+            encrypted = item.get("encrypted_content")
+            if not isinstance(encrypted, str) or not encrypted.strip():
+                return None
+            summary = item.get("summary")
+            if summary is None:
+                item["summary"] = []
+            elif not isinstance(summary, list):
+                return None
+        normalized.append(item)
+    return normalized
+
+
 def _messages_to_openai_responses(
     messages: Sequence[Message],
     model: ModelSpec | None = None,
@@ -3039,6 +3102,7 @@ def _messages_to_openai_responses(
     scope: str | None = None,
     *,
     request: ChatRequest | None = None,
+    meta_responses_dialect: bool = False,
 ) -> list[dict[str, Any]]:
     """Render harness history as Responses input items, including tool turns."""
     # Request-time document policy: the same provider id reaches Chat OR
@@ -3069,8 +3133,14 @@ def _messages_to_openai_responses(
         if model is not None:
             native = replay_items(message, model, endpoint, "openai-responses", scope)
             if native is not None:
-                items.extend(native)
-                continue
+                if meta_responses_dialect:
+                    normalized = _normalize_meta_responses_native_items(native)
+                    if normalized is not None:
+                        items.extend(normalized)
+                        continue
+                else:
+                    items.extend(native)
+                    continue
         # Same normalization as chat/completions: an errored/aborted turn's
         # empty assistant message is dead weight a strict provider rejects.
         if _is_empty_assistant(message):
@@ -3079,7 +3149,21 @@ def _messages_to_openai_responses(
             # Whitespace-only text is dropped for the same reason
             # `_is_empty_assistant` treats it as empty — see that predicate.
             if message.text.strip():
-                items.append({"role": "assistant", "content": message.text})
+                if meta_responses_dialect:
+                    # Meta documents that unlabeled assistant text replayed
+                    # immediately before a function_call may 400; stamp
+                    # commentary phase only on known Meta Responses hosts in the
+                    # visible fallback path (never unknown compatible hosts).
+                    items.append(
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "phase": "commentary",
+                            "content": message.text,
+                        }
+                    )
+                else:
+                    items.append({"role": "assistant", "content": message.text})
             for call in message.tool_calls:
                 items.append(
                     {
@@ -3849,6 +3933,240 @@ def _can_replay_radient_vertex_extra_content(model: ModelSpec, item: Mapping[str
     return recorded_model is not None and is_gemini_model(recorded_model)
 
 
+def _parse_radient_routing_header(
+    headers: httpx.Headers, name: str, limit: int
+) -> tuple[bool, str | None]:
+    """Validate a Radient ``X-Radient-Routed-*`` header separately from broker host labels.
+
+    Returns ``(present, value)``. Any empty, over-length, control-character,
+    whitespace/comma-bearing, or conflicting duplicate header returns
+    ``(True, None)`` so Meta verification fails closed.
+    """
+    raw_values = headers.get_list(name)
+    if not raw_values:
+        return False, None
+    valid_values: list[str] = []
+    for raw in raw_values:
+        if not isinstance(raw, str):
+            return True, None
+        trimmed = raw.strip()
+        if not trimmed or len(trimmed) > limit:
+            return True, None
+        if any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) == "Cc" for ch in trimmed
+        ):
+            return True, None
+        if not _RADIENT_ROUTING_HEADER_RE.fullmatch(trimmed):
+            return True, None
+        valid_values.append(trimmed)
+    if len(set(valid_values)) != 1:
+        return True, None
+    return True, valid_values[0]
+
+
+def _has_claimed_meta_reasoning_details(details: Any) -> bool:
+    """Whether ``details`` contains any block claiming ``format: "meta-responses-v1"``."""
+    return isinstance(details, list) and any(
+        isinstance(block, Mapping) and block.get("format") == _RADIENT_META_FORMAT
+        for block in details
+    )
+
+
+def _is_safe_printable_meta_text(value: str, *, allow_whitespace: bool) -> bool:
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or unicodedata.category(ch) == "Cc":
+            return False
+        if not allow_whitespace and ch.isspace():
+            return False
+    return True
+
+
+def _validate_radient_meta_reasoning_block(block: Any) -> tuple[dict[str, Any], int] | None:
+    """Validate one canonical 5-field ``meta-responses-v1`` reasoning block under SEC-9 bounds."""
+    if not isinstance(block, Mapping):
+        return None
+    if set(block.keys()) != _RADIENT_META_BLOCK_KEYS:
+        return None
+    if block.get("type") != _RADIENT_META_BLOCK_TYPE:
+        return None
+    if block.get("format") != _RADIENT_META_FORMAT:
+        return None
+    block_id = block.get("id")
+    if (
+        not isinstance(block_id, str)
+        or not block_id.startswith("rs_")
+        or len(block_id) <= 3
+        or not _is_safe_printable_meta_text(block_id, allow_whitespace=False)
+    ):
+        return None
+    data = block.get("data")
+    if (
+        not isinstance(data, str)
+        or not data.strip()
+        or data == _SKIP_THOUGHT_SIGNATURE_SENTINEL
+        or not _is_safe_printable_meta_text(data, allow_whitespace=True)
+    ):
+        return None
+    index = block.get("index")
+    if type(index) is not int or index < 0 or index > _RADIENT_META_MAX_INDEX:
+        return None
+    canonical = {
+        "type": _RADIENT_META_BLOCK_TYPE,
+        "format": _RADIENT_META_FORMAT,
+        "id": block_id,
+        "data": data,
+        "index": index,
+    }
+    encoded_bytes = len(
+        json.dumps(canonical, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+    if encoded_bytes > _RADIENT_META_MAX_BLOCK_BYTES:
+        return None
+    return canonical, encoded_bytes
+
+
+def _validate_radient_meta_reasoning_details(
+    raw_details: Any,
+) -> tuple[list[dict[str, Any]], int] | None:
+    """Validate a turn's ``meta-responses-v1`` blocks under per-block and per-message bounds."""
+    if not isinstance(raw_details, list) or not raw_details:
+        return None
+    canonical_blocks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_indexes: set[int] = set()
+    for raw_block in raw_details:
+        validated = _validate_radient_meta_reasoning_block(raw_block)
+        if validated is None:
+            return None
+        canonical, _ = validated
+        block_id = canonical["id"]
+        block_index = canonical["index"]
+        if block_id in seen_ids or block_index in seen_indexes:
+            return None
+        seen_ids.add(block_id)
+        seen_indexes.add(block_index)
+        canonical_blocks.append(canonical)
+    total_bytes = len(
+        json.dumps(canonical_blocks, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+    if total_bytes > _RADIENT_META_MAX_MESSAGE_BYTES:
+        return None
+    return canonical_blocks, total_bytes
+
+
+def _extract_radient_meta_replay_item(
+    model: ModelSpec, message: Message, item: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]] | None, int, str | None] | None:
+    """Validate one persisted Radient Meta replay item and return ``(blocks, bytes, phase)``."""
+    if model.provider not in _RADIENT_REPLAY_PROVIDERS:
+        return None
+    if message.role != "assistant" or message.stop_reason not in ("stop", "toolUse"):
+        return None
+    routed_provider = item.get("radient_routed_provider")
+    routed_model = item.get("radient_routed_model")
+    if (
+        routed_provider != _RADIENT_META_PROVIDER
+        or not isinstance(routed_model, str)
+        or routed_model not in _RADIENT_META_REGISTERED_MODELS
+    ):
+        return None
+    if _recorded_served_provider(item) != _RADIENT_META_PROVIDER:
+        return None
+    recorded_model = _recorded_served_model(item)
+    if recorded_model is None or _RADIENT_META_MODEL_CANONICAL.get(recorded_model) != routed_model:
+        return None
+    # Never mix Google extra_content and Meta reasoning_details on one turn.
+    if _extract_google_thought_signature(item.get("extra_content")) is not None:
+        return None
+    raw_call_extras = item.get("tool_call_extra_content")
+    if isinstance(raw_call_extras, list) and any(
+        _extract_google_thought_signature(extra) is not None for extra in raw_call_extras
+    ):
+        return None
+    raw_phase = item.get("phase")
+    if raw_phase is None:
+        phase: str | None = None
+    elif raw_phase == "commentary":
+        phase = "commentary"
+    else:
+        return None
+    raw_details = item.get("reasoning_details")
+    if raw_details is None:
+        return None, 0, phase
+    validated = _validate_radient_meta_reasoning_details(raw_details)
+    if validated is None:
+        return None
+    blocks, msg_bytes = validated
+    return blocks, msg_bytes, phase
+
+
+def _can_replay_radient_meta_reasoning(
+    model: ModelSpec, message: Message, item: Mapping[str, Any]
+) -> bool:
+    """Whether ``item`` is a verified Radient Meta replay turn eligible for ``model``."""
+    return _extract_radient_meta_replay_item(model, message, item) is not None
+
+
+def _plan_radient_meta_replay(
+    renderable_messages: Sequence[Message],
+    model: ModelSpec,
+    endpoint: str,
+    scope: str | None,
+) -> dict[int, tuple[list[dict[str, Any]] | None, str | None]]:
+    """Select Radient Meta replay groups on the contiguous compatible suffix under SEC-9 bounds.
+
+    Walks assistant turns newest-first so the current tool loop budgets first,
+    stops at the first foreign/unattributed/invalid assistant turn (never
+    resuming old Meta continuity across a provider or model switch), rejects
+    cross-turn duplicate replay IDs, and omits older whole replay groups once
+    the 2 MiB per-request ceiling would be exceeded. User and tool messages
+    inside the suffix do not clear continuity.
+    """
+    if model.provider not in _RADIENT_REPLAY_PROVIDERS:
+        return {}
+    planned: dict[int, tuple[list[dict[str, Any]] | None, str | None]] = {}
+    remaining_bytes = _RADIENT_META_MAX_REQUEST_BYTES
+    seen_ids: set[str] = set()
+    for idx in range(len(renderable_messages) - 1, -1, -1):
+        message = renderable_messages[idx]
+        if message.role != "assistant":
+            continue
+        native = replay_items(message, model, endpoint, "openai-chat", scope)
+        if not native or len(native) != 1:
+            break
+        extracted = _extract_radient_meta_replay_item(model, message, native[0])
+        if extracted is None:
+            break
+        blocks, msg_bytes, phase = extracted
+        if blocks is not None:
+            block_ids = {block["id"] for block in blocks}
+            if block_ids & seen_ids:
+                logger.debug(
+                    "radient meta replay dropped: phase=%s blocks=%d bytes=%d "
+                    "reason=duplicate_replay_id",
+                    phase,
+                    len(blocks),
+                    msg_bytes,
+                )
+                break
+            if msg_bytes > remaining_bytes:
+                logger.debug(
+                    "radient meta replay dropped: phase=%s blocks=%d bytes=%d "
+                    "reason=request_byte_budget_exceeded",
+                    phase,
+                    len(blocks),
+                    msg_bytes,
+                )
+                break
+            remaining_bytes -= msg_bytes
+            seen_ids.update(block_ids)
+            planned[idx] = (blocks, phase)
+        elif phase == "commentary":
+            planned[idx] = (None, "commentary")
+    return planned
+
+
 def _effective_single_upstream(
     provider_obj: Mapping[str, Any],
     *,
@@ -4105,6 +4423,11 @@ class OpenAICompatClient:
     # Anthropic-backed pools reached through OpenAI-compatible gateways
     # (Radient, OpenRouter) enforce Anthropic's 4-breakpoint limit per request.
     MAX_CACHE_BREAKPOINTS = 4
+
+    #: True only on ``MetaResponsesClient`` subclasses (``meta``/``meta-muse``).
+    #: Gates Meta-specific Responses replay rules without affecting unknown
+    #: OpenAI-compatible hosts.
+    _meta_responses_dialect: bool = False
 
     #: Whether this wire's request bodies must grow APPEND-ONLY: each body the
     #: Session sends has to extend the previous one byte for byte. That is the
@@ -4481,6 +4804,7 @@ class OpenAICompatClient:
                     if (
                         isinstance(details, list)
                         and details
+                        and not _has_claimed_meta_reasoning_details(details)
                         and all(isinstance(block, dict) for block in details)
                         and recorded_provider is not None
                     ):
@@ -4517,10 +4841,15 @@ class OpenAICompatClient:
         echo_turns = 0
         # Radient Saver (contract §4): the rendered entry that ends the frozen
         # prefix, captured as rendered (one entry per message on this wire).
+        radient_meta_plan = (
+            _plan_radient_meta_replay(renderable_messages, request.model, endpoint, scope)
+            if request.model.provider in _RADIENT_REPLAY_PROVIDERS
+            else {}
+        )
         epoch_ids = _frozen_prefix_ids(request)
         epoch_entry: dict[str, Any] | None = None
         ephemeral_indices: set[int] = set()
-        for message in renderable_messages:
+        for msg_idx, message in enumerate(renderable_messages):
             entry = self._replay_chat_message(
                 message,
                 request.model,
@@ -4528,6 +4857,7 @@ class OpenAICompatClient:
                 scope,
                 chat_document_budget,
                 effective_single_upstream=effective_single_upstream,
+                radient_meta_replay=radient_meta_plan.get(msg_idx),
             )
             # DeepSeek tool requests replay ALL prior native reasoning, even a
             # reasoning-only turn. Validate provenance before retaining it: a
@@ -4766,6 +5096,9 @@ class OpenAICompatClient:
         document_budget_: DocumentBudget | None = None,
         *,
         effective_single_upstream: str | None = None,
+        radient_meta_replay: tuple[list[dict[str, Any]] | None, str | None] | None = (
+            _RADIENT_META_UNPLANNED
+        ),
     ) -> dict[str, Any]:
         entry = _message_to_openai(
             message,
@@ -4809,9 +5142,34 @@ class OpenAICompatClient:
                         # ``extra_content`` and ``reasoning_details`` with 400
                         # ``invalid_thought_signature``.
                         entry.pop("reasoning_details", None)
+                handled_radient_meta = False
+                if not attached_extra_content:
+                    selected_meta: tuple[list[dict[str, Any]] | None, str | None] | None = None
+                    if radient_meta_replay is _RADIENT_META_UNPLANNED:
+                        extracted_meta = _extract_radient_meta_replay_item(model, message, item)
+                        if extracted_meta is not None:
+                            selected_meta = (extracted_meta[0], extracted_meta[2])
+                    elif radient_meta_replay is not None:
+                        selected_meta = radient_meta_replay
+                    if selected_meta is not None:
+                        meta_blocks, meta_phase = selected_meta
+                        if meta_blocks:
+                            entry["reasoning_details"] = copy.deepcopy(meta_blocks)
+                            handled_radient_meta = True
+                        if (
+                            meta_phase == "commentary"
+                            and entry.get("role") == "assistant"
+                            and isinstance(entry.get("content"), str)
+                            and entry["content"].strip()
+                        ):
+                            entry["phase"] = "commentary"
+                        if item.get("radient_routed_provider") == _RADIENT_META_PROVIDER:
+                            handled_radient_meta = True
                 details = item.get("reasoning_details")
                 if (
                     not attached_extra_content
+                    and not handled_radient_meta
+                    and not _has_claimed_meta_reasoning_details(details)
                     and isinstance(details, list)
                     and details
                     and all(isinstance(block, dict) for block in details)
@@ -5134,6 +5492,7 @@ class OpenAICompatClient:
                 actual_endpoint,
                 scope,
                 request=request,
+                meta_responses_dialect=self._meta_responses_dialect,
             ),
         }
         if request.system_blocks:
@@ -5361,6 +5720,17 @@ class OpenAICompatClient:
         #: with the same rules as ``served_provider``: last carrier wins, a refused
         #: value leaves the previous one standing, ``None`` when never sent.
         served_model: str | None = None
+        is_radient_provider = request.model.provider in _RADIENT_REPLAY_PROVIDERS
+        meta_header_canonical_model: str | None = None
+        meta_header_invalid = False
+        meta_body_provider_seen = False
+        meta_body_model_seen = False
+        meta_body_canonical_model: str | None = None
+        meta_identity_poisoned = False
+        meta_poison_reason: str | None = None
+        meta_blocks_poisoned = False
+        assistant_phase_seen: str | None = None
+        assistant_phase_poisoned = False
         direct_deepseek = request.model.provider == "deepseek"
         done_received = False
         # Only a finish chunk or its later usage trailer can identify the
@@ -5398,6 +5768,31 @@ class OpenAICompatClient:
                 if response.status_code >= 400:
                     await response.aread()
                     raise_for_status(response, provider=request.model.provider)
+                if is_radient_provider:
+                    hdr_prov_present, hdr_prov = _parse_radient_routing_header(
+                        response.headers,
+                        "X-Radient-Routed-Provider",
+                        _MAX_SERVED_PROVIDER_CHARS,
+                    )
+                    hdr_model_present, hdr_model = _parse_radient_routing_header(
+                        response.headers,
+                        "X-Radient-Routed-Model",
+                        _MAX_SERVED_MODEL_CHARS,
+                    )
+                    if (
+                        hdr_prov == _RADIENT_META_PROVIDER
+                        and hdr_model in _RADIENT_META_REGISTERED_MODELS
+                    ):
+                        meta_header_canonical_model = hdr_model
+                    elif (hdr_prov_present and hdr_prov is None) or (
+                        hdr_model_present and hdr_model is None
+                    ):
+                        meta_header_invalid = True
+                        meta_poison_reason = "invalid_routing_header"
+                    elif hdr_prov_present or hdr_model_present:
+                        meta_poison_reason = "non_meta_routing_header"
+                    else:
+                        meta_poison_reason = "missing_routing_headers"
                 payloads = (
                     _iter_deepseek_sse_events(response)
                     if direct_deepseek
@@ -5423,6 +5818,8 @@ class OpenAICompatClient:
                         raise ProviderError(
                             502, "DeepSeek returned a non-object SSE chunk", retryable=True
                         )
+                    if not isinstance(chunk, Mapping):
+                        continue
                     if isinstance(chunk.get("error"), (Mapping, str)):
                         # In-band mid-stream failure: the status line already said
                         # 200, so this chunk is the only channel the failure has.
@@ -5474,6 +5871,9 @@ class OpenAICompatClient:
                             terminal_tier = None
                         cache_read, cache_write = _compat_cache_usage(raw)
                         completion_details = raw.get("completion_tokens_details") or {}
+                        reasoning_tokens, reasoning_tokens_reported = _parse_reasoning_tokens(
+                            completion_details
+                        )
                         usage = Usage(
                             input_tokens=int(raw.get("prompt_tokens", 0)),
                             openai_long_context=_openai_long_context_receipt(
@@ -5489,11 +5889,8 @@ class OpenAICompatClient:
                             # separates it. A SUBSET of ``completion_tokens`` (see
                             # ``Usage.reasoning_tokens``), so analytics can split
                             # output into thinking vs generation.
-                            reasoning_tokens=int(
-                                completion_details.get("reasoning_tokens", 0)
-                                if isinstance(completion_details, Mapping)
-                                else 0
-                            ),
+                            reasoning_tokens=reasoning_tokens,
+                            reasoning_tokens_reported=reasoning_tokens_reported,
                             # Prompt tokens ARE the context the provider just read:
                             # this is the authoritative context size the compaction
                             # trigger prefers over its own estimate, and what the
@@ -5518,6 +5915,52 @@ class OpenAICompatClient:
                             raw, "prompt_tokens"
                         ) and _reported_token_count(raw, "completion_tokens")
                         yield StreamUsageEvent(usage=usage)
+                    # Observe chunk provider/model across ALL SSE frames,
+                    # including usage-only frames with empty choices. General
+                    # last-carrier telemetry stays independent of Radient Meta's
+                    # strict fail-closed identity check.
+                    candidate = _served_provider_name(chunk.get("provider"))
+                    if candidate:
+                        served_provider = candidate
+                    model_candidate = _served_model_slug(chunk.get("model"))
+                    if model_candidate:
+                        served_model = model_candidate
+                    if is_radient_provider:
+                        if "provider" in chunk and chunk["provider"] is not None:
+                            if chunk["provider"] == _RADIENT_META_PROVIDER:
+                                meta_body_provider_seen = True
+                            else:
+                                meta_identity_poisoned = True
+                                meta_poison_reason = (
+                                    meta_poison_reason or "conflicting_chunk_provider"
+                                )
+                        if "model" in chunk and chunk["model"] is not None:
+                            raw_chunk_model = chunk["model"]
+                            canonical_chunk_model = (
+                                _RADIENT_META_MODEL_CANONICAL.get(raw_chunk_model)
+                                if isinstance(raw_chunk_model, str)
+                                else None
+                            )
+                            if canonical_chunk_model is None:
+                                meta_identity_poisoned = True
+                                meta_poison_reason = meta_poison_reason or "conflicting_chunk_model"
+                            elif (
+                                meta_header_canonical_model is not None
+                                and canonical_chunk_model != meta_header_canonical_model
+                            ):
+                                meta_identity_poisoned = True
+                                meta_poison_reason = (
+                                    meta_poison_reason or "header_body_model_mismatch"
+                                )
+                            elif (
+                                meta_body_canonical_model is not None
+                                and canonical_chunk_model != meta_body_canonical_model
+                            ):
+                                meta_identity_poisoned = True
+                                meta_poison_reason = meta_poison_reason or "conflicting_chunk_model"
+                            else:
+                                meta_body_model_seen = True
+                                meta_body_canonical_model = canonical_chunk_model
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
@@ -5568,12 +6011,34 @@ class OpenAICompatClient:
                         detail_deltas = _accumulate_reasoning_details(
                             reasoning_details, raw_details, envelope=envelope
                         )
+                        if is_radient_provider:
+                            if not isinstance(raw_details, list) or any(
+                                _validate_radient_meta_reasoning_block(raw_block) is None
+                                for raw_block in raw_details
+                            ):
+                                meta_blocks_poisoned = True
                         # Avoid double UI rendering when the same chunk already
                         # surfaced readable reasoning via ``delta.reasoning`` /
                         # ``delta.reasoning_content``.
                         if not emitted_chunk_reasoning:
                             for detail_text in detail_deltas:
                                 yield StreamReasoningDelta(delta=detail_text)
+                    if "phase" in delta and delta["phase"] is not None:
+                        raw_phase = delta["phase"]
+                        if isinstance(raw_phase, str):
+                            envelope.charge(raw_phase)
+                        if raw_phase == "commentary":
+                            if assistant_phase_seen in (None, "commentary"):
+                                assistant_phase_seen = "commentary"
+                            else:
+                                assistant_phase_poisoned = True
+                        elif raw_phase == "final_answer":
+                            if assistant_phase_seen in (None, "final_answer"):
+                                assistant_phase_seen = "final_answer"
+                            else:
+                                assistant_phase_poisoned = True
+                        else:
+                            assistant_phase_poisoned = True
                     text = delta.get("content")
                     if text:
                         # The envelope bounds what the WIRE sent, so it is charged
@@ -5646,23 +6111,6 @@ class OpenAICompatClient:
                         }
                         if not response_id:
                             response_id = _stream_id(chunk.get("id"))
-                    # Overwritten by every chunk that carries it rather than being
-                    # read once: the field is repeated on every chunk, and the LAST
-                    # one is the host that finished the turn. Non-aggregator wires
-                    # simply never send it, so this stays None and nothing pins.
-                    # Bounded and control-character-free or not taken at all — see
-                    # ``_served_provider_name``. A refused name leaves the previous
-                    # chunk's value standing rather than clearing it: the turn was
-                    # still served by whoever the earlier chunks named.
-                    candidate = _served_provider_name(chunk.get("provider"))
-                    if candidate:
-                        served_provider = candidate
-                    # Same discipline for the served MODEL: a non-aggregator wire
-                    # repeats the same slug on every chunk, an aggregator's last
-                    # chunk names the upstream checkpoint that finished the turn.
-                    model_candidate = _served_model_slug(chunk.get("model"))
-                    if model_candidate:
-                        served_model = model_candidate
         except Exception:
             # A provider error or a dropped connection ends the turn here:
             # release what is still held before the error, or the partial prose
@@ -5747,11 +6195,87 @@ class OpenAICompatClient:
             isinstance(saved.get("thought_signature"), str) and saved["thought_signature"]
             for saved in replay_calls.values()
         )
+        has_google_extra = message_thought_signature is not None or has_tool_thought_signatures
+        captured_phase = (
+            "commentary"
+            if (not assistant_phase_poisoned and assistant_phase_seen == "commentary")
+            else None
+        )
+        meta_turn_candidate = is_radient_provider and (
+            meta_header_canonical_model is not None
+            or _has_claimed_meta_reasoning_details(reasoning_details)
+            or captured_phase is not None
+            or assistant_phase_poisoned
+        )
+        validated_meta_blocks: list[dict[str, Any]] | None = None
+        validated_meta_bytes = 0
+        meta_route_verified = False
+        meta_drop_reason: str | None = None
+        if is_radient_provider:
+            if meta_header_canonical_model is None:
+                meta_drop_reason = meta_poison_reason or "missing_routing_headers"
+            elif meta_header_invalid or meta_identity_poisoned:
+                meta_drop_reason = meta_poison_reason or "identity_conflict"
+            elif not (meta_body_provider_seen and meta_body_model_seen):
+                meta_drop_reason = "missing_body_identity"
+            elif stop_reason not in ("stop", "toolUse") or error is not None:
+                meta_drop_reason = "invalid_terminal"
+            elif has_google_extra:
+                meta_drop_reason = "mixed_namespace"
+            elif assistant_phase_poisoned:
+                meta_drop_reason = "conflicting_phase"
+            elif meta_blocks_poisoned:
+                meta_drop_reason = "invalid_blocks"
+            elif reasoning_details:
+                validated = _validate_radient_meta_reasoning_details(reasoning_details)
+                if validated is None:
+                    meta_drop_reason = "invalid_blocks"
+                else:
+                    validated_meta_blocks, validated_meta_bytes = validated
+                    meta_route_verified = True
+            else:
+                meta_route_verified = True
+
+        persisted_reasoning_details = (
+            validated_meta_blocks
+            if meta_route_verified
+            else (
+                []
+                if (is_radient_provider and _has_claimed_meta_reasoning_details(reasoning_details))
+                else reasoning_details
+            )
+        )
+        visible_text = "".join(replay_text)
+        has_visible_output = bool(visible_text.strip() or replay_calls)
+        if meta_route_verified and not has_visible_output:
+            meta_route_verified = False
+            validated_meta_blocks = None
+            validated_meta_bytes = 0
+            persisted_reasoning_details = []
+            meta_drop_reason = "no_visible_output"
+
+        if meta_turn_candidate:
+            if meta_route_verified:
+                logger.debug(
+                    "radient meta replay accepted: phase=%s blocks=%d bytes=%d reason=ok",
+                    captured_phase if visible_text.strip() else None,
+                    len(validated_meta_blocks or ()),
+                    validated_meta_bytes,
+                )
+            else:
+                logger.debug(
+                    "radient meta replay dropped: phase=%s blocks=%d bytes=0 reason=%s",
+                    captured_phase,
+                    len(reasoning_details),
+                    meta_drop_reason or "unverified",
+                )
+
         if (
             reasoning_parts
-            or reasoning_details
+            or persisted_reasoning_details
             or message_thought_signature is not None
             or has_tool_thought_signatures
+            or meta_route_verified
         ):
             calls = []
             tool_call_extra_content: list[dict[str, Any] | None] = []
@@ -5776,16 +6300,25 @@ class OpenAICompatClient:
                 replay_item: dict[str, Any] = {
                     key: "".join(parts) for key, parts in reasoning_parts.items()
                 }
-                if reasoning_details:
-                    replay_item["reasoning_details"] = reasoning_details
+                if persisted_reasoning_details:
+                    replay_item["reasoning_details"] = persisted_reasoning_details
                 if message_thought_signature is not None:
                     replay_item["extra_content"] = {
                         "google": {"thought_signature": message_thought_signature}
                     }
                 if has_tool_thought_signatures:
                     replay_item["tool_call_extra_content"] = tool_call_extra_content
-                if (
-                    reasoning_details
+                if meta_route_verified and meta_header_canonical_model is not None:
+                    replay_item["served_provider"] = _RADIENT_META_PROVIDER
+                    replay_item["served_model"] = (
+                        served_model or _RADIENT_META_REGISTERED_MODELS[meta_header_canonical_model]
+                    )
+                    replay_item["radient_routed_provider"] = _RADIENT_META_PROVIDER
+                    replay_item["radient_routed_model"] = meta_header_canonical_model
+                    if captured_phase == "commentary" and visible_text.strip():
+                        replay_item["phase"] = "commentary"
+                elif (
+                    persisted_reasoning_details
                     or message_thought_signature is not None
                     or has_tool_thought_signatures
                 ):
@@ -5800,7 +6333,7 @@ class OpenAICompatClient:
                         url,
                         "openai-chat",
                         [replay_item],
-                        "".join(replay_text),
+                        visible_text,
                         calls,
                         scope,
                     ),
@@ -6219,6 +6752,9 @@ class OpenAICompatClient:
                         if not isinstance(details, Mapping):
                             details = {}
                         output_details = raw.get("output_tokens_details") or {}
+                        reasoning_tokens, reasoning_tokens_reported = _parse_reasoning_tokens(
+                            output_details
+                        )
                         usage = Usage(
                             input_tokens=int(raw.get("input_tokens", 0)),
                             openai_long_context=_openai_long_context_receipt(
@@ -6236,11 +6772,8 @@ class OpenAICompatClient:
                             # Responses breaks reasoning out under
                             # ``output_tokens_details``. A SUBSET of
                             # ``output_tokens`` (see ``Usage.reasoning_tokens``).
-                            reasoning_tokens=int(
-                                output_details.get("reasoning_tokens", 0)
-                                if isinstance(output_details, Mapping)
-                                else 0
-                            ),
+                            reasoning_tokens=reasoning_tokens,
+                            reasoning_tokens_reported=reasoning_tokens_reported,
                             context_tokens=int(raw.get("input_tokens", 0)) or None,
                             # The window a time-of-use row is priced in is the
                             # call's own (see ``model/tariff.moment_for``).

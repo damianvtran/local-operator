@@ -243,6 +243,10 @@ class MetaResponsesClient(OpenAICompatClient):
     # attribute on the base class for the trade-off; the hint rides the head of
     # ``input`` instead, where it is identical on every request.
     inline_ui_hint_rides_head = True
+    # Known Meta Responses wire dialect (shared by ``meta`` and ``meta-muse``).
+    # Enables Meta-only Responses replay rules (visible-fallback ``phase`` and
+    # ``summary: []`` normalization) without stamping unknown compatible hosts.
+    _meta_responses_dialect = True
 
     last_request_id: str | None = None
     #: The newest ``x-ratelimit-*`` observation this client saw (see
@@ -380,6 +384,10 @@ class MetaResponsesClient(OpenAICompatClient):
             "description",
             "items",
             "function",
+            "phase",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "output_index",
         }
         if isinstance(param, str) and len(param) <= 160:
             parts = re.fullmatch(
@@ -397,10 +405,12 @@ class MetaResponsesClient(OpenAICompatClient):
     def _build_responses_body(
         self, request: ChatRequest, *, endpoint: str | None = None, scope: str | None = None
     ) -> dict[str, Any]:
-        if request.tools and request.tool_choice == "required":
+        if request.tool_choice == "required":
             # Dialect refusals are made while BUILDING the body: the 400 is ours
             # and nothing reached Meta, which ``agent_end.provider_failure``
-            # must report as ``request_sent: false`` with no status.
+            # must report as ``request_sent: false`` with no status. Refuse even
+            # with no tools declared so an impossible ``required`` never hits the
+            # wire.
             raise ProviderError(
                 400,
                 self._dialect_error("tool_choice_required"),
