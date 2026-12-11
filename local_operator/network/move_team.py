@@ -1399,10 +1399,24 @@ def local_roster_generation(root: Path, binding: dict[str, Any]) -> tuple[int, .
 
     from local_operator.profile_proposals import proposals_dir
 
-    paths = [index_path(root), proposals_dir(root), root / "profile-transactions"]
+    # ``profile-transactions`` holds the hub-attributed edits as well, and a
+    # hub edge also depends on the link's subscription NOW (``config.yml``) and
+    # on the team's link record (its baseline): see "Hub roster additions".
+    paths = [
+        index_path(root),
+        proposals_dir(root),
+        root / "profile-transactions",
+        root / "config.yml",
+    ]
     try:
         team = root / "teams" / store.safe_component(binding["id"])
         paths.extend((team / "team.yml", team / "instructions.md", team / "project.md"))
+        for entry in (binding, *binding["delegation"]["teams"].values()):
+            try:
+                component = store.safe_component(entry["id"])
+            except (KeyError, TypeError, ValueError, MeshRefusal):
+                continue  # Not a linkable team id: nothing to watch.
+            paths.append(root / "hub" / "baselines" / f"team-{component}.json")
         roles = binding["delegation"]["roles"]
         ids = {entry["id"] for entry in (*roles.values(), binding["manager"]) if entry["id"]}
         for role_id in sorted(ids):
@@ -1487,8 +1501,11 @@ def _compare_local_restore(
         # chain from the recorded structure to the live one) is adopted as the
         # live row, added slots and roles included. See "Operator-approved
         # roster changes".
+        # Likewise a roster change applied from an actively subscribed hub link
+        # (operator decision a-02ff). See "Hub roster additions".
+        hub = _HubAdoption()
         snapshot, consented, approved_at = _consented_rosters(
-            root, expected, snapshot, live if live is not None else snapshot, contracted
+            root, expected, snapshot, live if live is not None else snapshot, contracted, hub
         )
         actual = snapshot.record()
         widening, verified = _rederivation_widening(
@@ -1500,8 +1517,13 @@ def _compare_local_restore(
             consented=consented,
             approved_at=approved_at,
             root=root,
+            hub=hub,
         )
         if widening is not None:
+            if hub.notes:
+                # Why a recorded hub update could not be adopted, beside the
+                # widening it left unexplained.
+                widening = "; ".join([widening, *dict.fromkeys(hub.notes)])
             name = actual["name"]
             actionable = TeamIdentityRefused(
                 name,
@@ -1524,7 +1546,9 @@ def _compare_local_restore(
             # later must still re-try this restore on the same owner.
             actionable.pending_local_instructions = refusal.pending_local_instructions
             raise actionable from refusal
-        record = _rederivation_record(expected, snapshot, actual, verified, consented)
+        record = _rederivation_record(
+            expected, snapshot, actual, verified, consented, hub_sources=hub.sources
+        )
         if not record["changes"]:
             # Nothing this path can name changed, so it has nothing to adopt:
             # keep the exact comparison's refusal rather than journal a blank.
@@ -1927,15 +1951,185 @@ def _rederivation_roster(
 # delegation. That is the definition the operator approved.
 
 
-def _approved_roster_chain(root: Path, recorded: Any, live: Team) -> list[dict[str, Any]] | None:
-    """The accepted edges taking ``recorded`` (a structure digest) to ``live``, or None.
+# ---------------------------------------------------------------------------
+# Hub roster additions
+# ---------------------------------------------------------------------------
+#
+# WHY. A hub update applied to a linked team can ADD a role (2026-12-05 on one
+# Mac: ``software-development`` gained ``copy-reviewer`` through a merge-pull)
+# and then every bound session refused until a manual /team, exactly as an
+# approved proposal did before #4983.
+#
+# WHAT COUNTS AS CONSENT. Operator decision a-02ff (2026-12-10): "Any active
+# subscription counts" -- an update applied from a hub link whose subscription
+# is active is consent to the roster addition; there is no separate consent
+# store. The evidence is the hub apply's own edit journal:
+# ``hub_sync.service._write_team`` sets ``definition_transaction.edit_source``,
+# so the ``profile-transactions/edit-*.json`` record carries ``source`` (link,
+# tenant, remote revision, subscription at apply time, trigger,
+# ``authorized_by``) and the AFTER image. A hub edge counts only when ALL hold
+# (:func:`_hub_edge_refusal`):
+#
+# - both images reproduce the record's ``before``/``after`` commitments;
+# - the trigger is the subscription runner or an operator surface
+#   (desktop hub, CLI), or an agent's ``org_pull`` whose HOST-issued
+#   ``authorized_by`` is the subscription auto-policy or an answered consent
+#   ask (``hub_sync.apply_origin.counts_as_consent``; "the owner's words" is
+#   not enough);
+# - the link was subscribed when the update was applied AND is now: the
+#   team's link record still names the same ``link_id`` and its effective
+#   policy (explicit, or the default-on creation policy) subscribes;
+# - the update kept the manager, added no nested team, left every surviving
+#   slot's tier/effort/saver as it was, and added slots carry none
+#   (:func:`_hub_slot_refusal`);
+# - it is contiguous with the other edges: the walk below follows structure
+#   digests from the RECORDED structure to the LIVE one, so an unattributed
+#   edit that changed the roster anywhere on the way leaves the walk short
+#   of the live row and refuses.
+#
+# Each role a hub edge ADDS must match its apply-time definition digest, not
+# file timestamps, and still come from its own directory at global scope. The
+# floors and depth limit apply as for proposals. Hub additions additionally
+# require explicit recorded pins and may not have unrestricted tools or delegate.
+#
+# NO BACKFILL. A hub edit written before this journal existed has no
+# ``source`` and is not an edge, so a session bound before it still refuses
+# with the /team remedy; matching baselines to journals by timestamp is a
+# guess, not evidence.
+#
+# RESIDUAL, as for the proposal chain: these are local, unsigned files. A
+# process with the operator's file access can forge an edge, just as it can
+# rewrite the binding. The agent-shell marker distinguishes ordinary CLI
+# launches, not all processes with the operator's filesystem permissions.
 
-    Each is a ``profile_proposals.applied_team_edges`` row (id, images,
-    ``decided_by``, ``decided_at``); the caller needs the images and times to
-    pin each ADDED role to the definition it had when the operator approved it.
+
+def _hub_team_edges(root: Path, team_id: str) -> list[dict[str, Any]]:
+    """Every completed, hub-attributed edit of team ``team_id`` (unordered).
+
+    Each is ``{"id", "kind": "hub", "before", "after", "source", "decided_at"}``,
+    ``decided_at`` being the record's own last change (mtime or ctime): the
+    complete record is written once, under the definition lock, as the edit's
+    commit point. A record whose images do not reproduce its commitments is
+    not an edge.
+    """
+    from local_operator.definition_transaction import commitment
+
+    transactions = root / "profile-transactions"
+    try:
+        paths = sorted(transactions.glob("edit-*.json")) if transactions.is_dir() else []
+    except OSError:
+        return []
+    edges = []
+    for path in paths:
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                continue  # A link's own times and target say nothing reliable.
+            text = path.read_text(encoding="utf-8")
+            # Cheap prefilter: only an attributed edit of this team can match.
+            if '"source"' not in text or team_id not in text:
+                continue
+            record = json.loads(text)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        source = record.get("source")
+        before, after = record.get("before_image"), record.get("after_image")
+        if (
+            record.get("state") != "complete"
+            or not isinstance(source, dict)
+            or source.get("kind") != "hub"
+            or source.get("team_id") != team_id
+            or not isinstance(before, dict)
+            or not isinstance(after, dict)
+            or before.get("id") != team_id
+            or after.get("id") != team_id
+            or commitment(before) != record.get("before")
+            or commitment(after) != record.get("after")
+        ):
+            continue
+        edges.append(
+            {
+                "id": path.stem,
+                "kind": "hub",
+                "before": before,
+                "after": after,
+                "source": source,
+                "decided_at": max(info.st_mtime, info.st_ctime),
+            }
+        )
+    return edges
+
+
+def _hub_slot_refusal(before: Team, after: Team) -> str | None:
+    """What a hub edge changed beyond adding plain slots, or None.
+
+    The hub wire carries only ``{role, kind, count}`` and the apply keeps local
+    tier/effort on surviving slots (``hub_sync.service._carried_members``), so
+    anything else here did not come from the hub's own roster change.
+    """
+    from local_operator.teams import find_member
+
+    if before.manager.casefold() != after.manager.casefold():
+        return "changed the team's manager"
+    for member in after.members:
+        prior = find_member(before.members, member.role, kind=member.kind)
+        if prior is None and member.kind == "team":
+            return f"added nested team {member.role!r}, which needs /team re-attach"
+        if prior is None and not member.is_default():
+            return f"added slot {member.role!r} with its own tier, effort or saver"
+        if prior is not None and (prior.tier, prior.effort, prior.saver) != (
+            member.tier,
+            member.effort,
+            member.saver,
+        ):
+            return f"changed the tier, effort or saver of slot {member.role!r}"
+    return None
+
+
+def _hub_edge_refusal(edge: dict[str, Any], link: dict[str, Any] | None) -> str | None:
+    """Why hub edge ``edge`` is not consent to its roster change, or None.
+
+    ``link`` is ``hub_sync.apply_origin.team_subscription`` for the team NOW.
+    See "Hub roster additions".
+    """
+    from local_operator.hub_sync.apply_origin import counts_as_consent
+
+    source = edge["source"]
+    trigger, authorized_by = source.get("trigger"), source.get("authorized_by")
+    if not counts_as_consent(trigger, authorized_by):
+        who = f"{trigger} ({authorized_by})" if authorized_by else trigger
+        return (
+            f"was applied by {who or 'an unattributed caller'}, "
+            "not the subscription or the operator"
+        )
+    if source.get("subscribed") is not True or not source.get("link_id"):
+        return "was applied from a link that was not subscribed"
+    if link is None:
+        return "came from a hub link the team no longer has"
+    if link["link_id"] != source["link_id"]:
+        return "came from a different hub link than the team's current one"
+    if link["subscribed"] is not True:
+        return "came from a link whose subscription is no longer active"
+    return None
+
+
+def _approved_roster_chain(
+    root: Path, recorded: Any, live: Team, notes: list[str] | None = None
+) -> list[dict[str, Any]] | None:
+    """The consented edges taking ``recorded`` (a structure digest) to ``live``, or None.
+
+    Two kinds of edge, walked together in time order: an accepted team
+    proposal (``profile_proposals.applied_team_edges``: id, images,
+    ``decided_by``, ``decided_at``) and a hub-applied edit
+    (:func:`_hub_team_edges`, ``kind == "hub"``). Added roles use the images
+    and the applicable definition proof (proposal time or hub role digests).
+    Why a hub edge was not consent lands in ``notes``.
     """
     from pydantic import ValidationError
 
+    from local_operator.hub_sync.apply_origin import team_subscription
     from local_operator.profile_proposals import (
         OPERATOR_SURFACE_ACTORS,
         applied_team_edges,
@@ -1945,55 +2139,156 @@ def _approved_roster_chain(root: Path, recorded: Any, live: Team) -> list[dict[s
     if not isinstance(recorded, str) or not recorded:
         return None
 
-    def structure(image: dict[str, Any]) -> str | None:
+    def team_of(image: dict[str, Any], *, full: bool) -> Team | None:
         # A proposal image carries the authored fields only; the rest of the row
         # is taken from the live row, so an unapproved change to it breaks the
-        # chain's start (fail closed) instead of hiding behind the image.
+        # chain's start (fail closed) instead of hiding behind the image. A hub
+        # edit's images are the whole row as journaled.
+        payload = (
+            image
+            if full
+            else {
+                **live.model_dump(mode="json", include={"created_date", "model_suggestion"}),
+                **image,
+            }
+        )
         try:
-            team = TeamModel.model_validate(
-                {
-                    **live.model_dump(mode="json", include={"created_date", "model_suggestion"}),
-                    **image,
-                }
-            )
+            return TeamModel.model_validate(payload)
         except (ValidationError, TypeError, ValueError):
             return None
-        return _digest(team, structure_only=True)
 
     try:
-        edges = applied_team_edges(root, live.id)
+        edges = [{**edge, "kind": "proposal"} for edge in applied_team_edges(root, live.id)]
     except (OSError, ValueError, TypeError):
         return None
+    hub_edges = _hub_team_edges(root, live.id)
+    edges.extend(hub_edges)
+    edges.sort(key=lambda edge: (edge["decided_at"], edge["id"]))
+    link = team_subscription(root, live.id) if hub_edges else None
     current, chain = recorded, []
     for edge in edges:
-        before, after = structure(edge["before"]), structure(edge["after"])
-        if before is None or after is None or before != current or before == after:
+        full = edge["kind"] == "hub"
+        before_team, after_team = team_of(edge["before"], full=full), team_of(
+            edge["after"], full=full
+        )
+        if before_team is None or after_team is None:
+            continue
+        before = _digest(before_team, structure_only=True)
+        after = _digest(after_team, structure_only=True)
+        if before != current or before == after:
             continue  # Another branch of history, or a brief-only edit.
-        if edge["decided_by"] not in OPERATOR_SURFACE_ACTORS:
+        if not full and edge["decided_by"] not in OPERATOR_SURFACE_ACTORS:
             return None  # An unconsented link in the chain: nothing after it counts.
+        if full:
+            why = _hub_edge_refusal(edge, link) or _hub_slot_refusal(before_team, after_team)
+            if why is not None:
+                if notes is not None:
+                    notes.append(f"hub update {edge['id']} {why}")
+                return None
         chain.append(edge)
         current = after
-    return chain if chain and current == _digest(live, structure_only=True) else None
+    if chain and current == _digest(live, structure_only=True):
+        return chain
+    if hub_edges and notes is not None:
+        # Only where a hub edge exists, so the proposal-only refusal text is
+        # unchanged: say why the recorded hub updates do not reach the live row.
+        notes.append(
+            f"the roster changed after hub update {chain[-1]['id']} without a recorded "
+            "hub update or approval"
+            if chain and any(edge["kind"] == "hub" for edge in chain)
+            else "no recorded hub update or approval starts at the bound roster"
+        )
+    return None
 
 
-def _image_roles(image: Any) -> set[str]:
-    """Casefolded role names a team proposal image launches (manager + agent slots)."""
+def _image_roles(image: Any, *, fold: bool = True) -> set[str]:
+    """Role names a team image launches (manager + agent slots)."""
     if not isinstance(image, dict):
         return set()
-    names = {image["manager"].casefold()} if isinstance(image.get("manager"), str) else set()
+    names = {image["manager"]} if isinstance(image.get("manager"), str) else set()
     for member in image.get("members") or ():
         if (
             isinstance(member, dict)
             and member.get("kind", "agent") != "team"
             and isinstance(member.get("role"), str)
         ):
-            names.add(member["role"].casefold())
-    return names
+            names.add(member["role"])
+    return {name.casefold() for name in names} if fold else names
+
+
+def _hub_added_role_digest(meta: dict[str, Any], profile: AgentProfile | None) -> str:
+    """Commit the resolved launch definition, including the pins excluded from role identity."""
+    from local_operator.network.definitions import digest_of
+
+    # The portable role digest intentionally omits permissions and local model
+    # defaults. An added role has no binding of its own to attest those fields,
+    # so commit to them here as well. Slot spelling is not the resolved identity.
+    return digest_of(
+        {
+            "role": {key: value for key, value in meta.items() if key != "name"},
+            "suggested_model": profile.suggested_model if profile else None,
+            "suggested_effort": profile.suggested_effort if profile else None,
+        }
+    )
+
+
+def hub_added_role_digests(
+    root: Path, before: dict[str, Any], after: dict[str, Any]
+) -> dict[str, str]:
+    """Resolve each newly named role as it stands under the definition writer lock."""
+    from local_operator.agents import AgentRegistry
+
+    prior = _image_roles(before)
+    # Match roster identity case-insensitively, but resolve the exact slot name
+    # as the live roster does (the specialist lookup is case-sensitive).
+    added = [name for name in _image_roles(after, fold=False) if name.casefold() not in prior]
+    if not added:
+        return {}
+    # A long-lived sync view could predate the write. Use a fresh, read-only
+    # account view, not a conversation registry or a registry that migrates it.
+    agents = AgentRegistry(root, initialize=False, migrate=False)
+    digests = {}
+    for role in sorted(added):
+        try:
+            meta, profile, _ = _role_authority(after["name"], role, agents, delegated=True)
+        except TeamIdentityRefused:
+            continue  # The hub may apply the roster; adoption has no definition proof.
+        if meta["kind"] != PLAIN_ROLE:
+            digests[role.casefold()] = _hub_added_role_digest(meta, profile)
+    return digests
 
 
 #: When the operator approved an added role: ``(decided_at, proposal id)`` of
 #: the EARLIEST approved edge whose ``after`` image newly names it.
 ApprovedAt = dict[str, tuple[float, str]]
+
+
+@dataclass
+class _HubAdoption:
+    """What the hub edges of the adopted chains contributed (see "Hub roster additions").
+
+    ``roles``: each added role's apply-time sources (definition proofs and the
+    stricter ceiling); ``sources``: one journal summary per hub edge; ``notes``:
+    why a hub edge did not count, appended to a refusal.
+    """
+
+    roles: dict[str, list[dict[str, Any]]] = dataclass_field(default_factory=dict)
+    sources: list[dict[str, Any]] = dataclass_field(default_factory=list)
+    notes: list[str] = dataclass_field(default_factory=list)
+
+
+def _hub_source_summary(edge: dict[str, Any]) -> dict[str, Any]:
+    """The journal's account of one adopted hub edge: what, from where, why it counted."""
+    source = edge["source"]
+    return {
+        "edit": edge["id"],
+        "link_id": source.get("link_id"),
+        "hub_id": source.get("hub_id"),
+        "tenant_id": source.get("tenant_id"),
+        "remote_revision": source.get("remote_revision"),
+        "trigger": source.get("trigger"),
+        "authorized_by": source.get("authorized_by"),
+    }
 
 
 def _consented_rosters(
@@ -2002,14 +2297,17 @@ def _consented_rosters(
     snapshot: TeamAuthority,
     live: TeamAuthority,
     contracted_root: bool,
+    hub: _HubAdoption | None = None,
 ) -> tuple[TeamAuthority, dict[str, list[str]], ApprovedAt]:
-    """``snapshot`` with each operator-approved team row adopted, the chains, and
-    when each role the chains ADDED was approved.
+    """``snapshot`` with each consented team row adopted, the chains, and
+    when each added role was approved by a proposal.
 
     Only teams whose structure differs from the record (and is not the
     authenticated root contraction) are considered; each adopted row is the
-    LIVE one. See "Operator-approved roster changes".
+    LIVE one. See "Operator-approved roster changes" and "Hub roster
+    additions"; ``hub`` collects what hub edges contributed.
     """
+    hub = hub if hub is not None else _HubAdoption()
     recorded = expected.get("delegation", {}).get("teams")
     if not isinstance(recorded, dict):
         return snapshot, {}, {}
@@ -2028,16 +2326,22 @@ def _consented_rosters(
         row = live.teams.get(key)
         if row is None or row.id != team.id:
             continue
-        chain = _approved_roster_chain(root, prior.get("structure"), row)
+        chain = _approved_roster_chain(root, prior.get("structure"), row, hub.notes)
         if chain:
             consented[key] = [edge["id"] for edge in chain]
             teams[key] = row
             for edge in chain:
-                # The earliest approval wins: from then on the operator's
-                # consent covers the definition as it stood at that moment.
-                stamp = (float(edge["decided_at"]), str(edge["id"]))
-                for role in _image_roles(edge["after"]) - _image_roles(edge["before"]):
-                    approved_at[role] = min(approved_at.get(role, stamp), stamp)
+                added = _image_roles(edge["after"]) - _image_roles(edge["before"])
+                if edge.get("kind") == "hub":
+                    for role in added:
+                        hub.roles.setdefault(role, []).append(edge["source"])
+                    hub.sources.append(_hub_source_summary(edge))
+                else:
+                    # Keep the earliest proposal's approval check. A hub
+                    # edge commits to content instead, not an approval time.
+                    stamp = (float(edge["decided_at"]), str(edge["id"]))
+                    for role in added:
+                        approved_at[role] = min(approved_at.get(role, stamp), stamp)
     if not consented:
         return snapshot, {}, {}
     return replace(snapshot, team=teams[root_key], teams=teams), consented, approved_at
@@ -2056,6 +2360,7 @@ _CHECK_ADDED = "added roles unchanged since approval and no wider than the recor
 _CHECK_FLOOR_SHELL = (
     "a bash pin only on a confined role whose read-only shell the launch floor already grants"
 )
+_CHECK_HUB = "roster changes applied from an actively subscribed hub link"
 
 
 def _loaded_elsewhere(root: Path, agents: Any, role_id: str, agent: Path) -> str | None:
@@ -2115,14 +2420,15 @@ def _added_role_unchanged(
     meta: dict[str, Any],
     approved: tuple[float, str] | None,
     agents: Any = None,
+    *,
+    hub_sources: list[dict[str, Any]] | None = None,
+    profile: AgentProfile | None = None,
 ) -> str | None:
-    """Why an approved ADDED role may differ from what the operator approved, or None.
+    """Verify an added role against its proposal and/or hub definition proof.
 
-    See "Operator-approved roster changes". A seed (no account id) is the
-    shipped definition, which no local edit reaches; a local role or specialist
-    must prove it is untouched since ``approved`` (decided_at, proposal id),
-    and that the registry's row for it is that very ``agents/<id>/agent.yml``
-    (:func:`_loaded_elsewhere`).
+    Proposals keep their original time and change-journal checks. Hub adds
+    commit to the resolved role at apply time, including for packaged seeds.
+    Both still verify that a local role was loaded from its own directory.
     """
     import stat
 
@@ -2131,9 +2437,20 @@ def _added_role_unchanged(
     from local_operator.profile_proposals import definition_changes_since
 
     name = meta["name"]
-    if approved is None or root is None:
+    if root is None or (approved is None and not hub_sources):
         return f"added role {name!r} is not named by the approved roster change"
-    since, proposal = approved
+    changed = ""
+    if hub_sources:
+        digest = _hub_added_role_digest(meta, profile)
+        for source in hub_sources:
+            recorded = source.get("added_role_digests")
+            prior = recorded.get(name.casefold()) if isinstance(recorded, dict) else None
+            where = _hub_link_revision(source)
+            if not prior:
+                return f"added role {name!r} has no definition recorded by the hub update ({where})"
+            changed = f"added role {name!r} changed after the hub update ({where})"
+            if prior != digest:
+                return changed
     role_id = meta["id"]
     if not role_id:
         return None
@@ -2141,14 +2458,18 @@ def _added_role_unchanged(
         agent = root / "agents" / store.safe_component(role_id)
     except (MeshRefusal, ValueError):
         return f"added role {name!r} has no readable definition"
-    changed = f"added role {name!r} changed after the operator approved it ({proposal})"
-    # Recorded changes first, so the refusal can name them.
-    try:
-        later = definition_changes_since(root, role_id, since)
-    except (OSError, ValueError, TypeError):
-        return changed
-    if later:
-        return f"{changed}: {', '.join(later[:3])}"
+    if approved is not None:
+        since, proposal = approved
+        changed = f"added role {name!r} changed after the operator approved it ({proposal})"
+        # Recorded changes first, so the refusal can name them.
+        try:
+            later = definition_changes_since(root, role_id, since)
+        except (OSError, ValueError, TypeError):
+            return changed
+        if later:
+            return f"{changed}: {', '.join(later[:3])}"
+    else:
+        since = None  # Hub adoption compares content, never these file times.
     # The directory's OWN times too (review round 3, S3-1 (a2)): renaming a
     # staged directory into ``agents/<id>`` keeps its files' times but moves
     # the directory's ctime. Its mtime also moves when any entry inside is
@@ -2171,13 +2492,15 @@ def _added_role_unchanged(
         if stat.S_ISLNK(info.st_mode):
             # A link's own times say nothing about its target's content.
             return f"added role {name!r} has no readable definition"
-        if max(info.st_mtime, info.st_ctime) > since:
+        if since is not None and max(info.st_mtime, info.st_ctime) > since:
             return changed
     elsewhere = _loaded_elsewhere(root, agents, role_id, agent)
     return f"{changed}: {elsewhere}" if elsewhere else None
 
 
-def _added_role_beyond_record(meta: dict[str, Any], recorded: list[Any]) -> str | None:
+def _added_role_beyond_record(
+    meta: dict[str, Any], recorded: list[Any], *, from_hub: bool = False
+) -> str | None:
     """What an ADDED role grants that no recorded role (manager included) had.
 
     A CONFINED recorded row (``readonly_shell``) vouches only for a confined
@@ -2190,6 +2513,9 @@ def _added_role_beyond_record(meta: dict[str, Any], recorded: list[Any]) -> str 
     by :func:`_floor_shell_pin_only`) lifted the added-role cap to an
     exec-tier host shell (PR #5126 security round 1, S-1). A confined added
     role can count any valid row: its own shell is confined by the same floor.
+
+    Hub additions use the same union, but only explicit pins count;
+    unrestricted tools and delegation are disallowed even if recorded.
     """
     # Prior-only roles did not go through a live role comparison. No part of
     # an incomplete or malformed row can attest to authority for an added role.
@@ -2197,12 +2523,16 @@ def _added_role_beyond_record(meta: dict[str, Any], recorded: list[Any]) -> str 
     name = meta["name"]
     if not rows:
         return f"added role {name!r} has no recorded ceiling to compare with"
+    if from_hub and meta["unrestricted_tools"]:
+        return f"added role {name!r} from a hub update has unrestricted tools"
+    if from_hub and meta["may_delegate"]:
+        return f"added role {name!r} from a hub update may delegate"
     confined_added = meta["readonly_shell"] is True
 
     def vouches_for_shell(row: dict[str, Any]) -> bool:
         return confined_added or row["readonly_shell"] is False
 
-    unrestricted = [row for row in rows if row["unrestricted_tools"]]
+    unrestricted = [] if from_hub else [row for row in rows if row["unrestricted_tools"]]
     unrestricted_shell = any(vouches_for_shell(row) for row in unrestricted)
     if meta["unrestricted_tools"] and not unrestricted_shell:
         return f"added role {name!r} has unrestricted tools, wider than every recorded role"
@@ -2247,6 +2577,7 @@ def _rederivation_widening(
     consented: dict[str, list[str]] | None = None,
     approved_at: ApprovedAt | None = None,
     root: Path | None = None,
+    hub: _HubAdoption | None = None,
 ) -> tuple[str | None, list[str]]:
     """Why adopting ``actual`` would widen the recorded ceiling, and what held.
 
@@ -2360,15 +2691,15 @@ def _rederivation_widening(
         (slot, recorded_roles.get(slot), entry) for slot, entry in snapshot.roles.items()
     )
     recorded_ceilings = [manager, *recorded_roles.values()]
+    hub_role_links: set[str] = set()
     for slot, before, (meta, profile, _prompt) in entries:
         if before is None and consented:
             if added_teams:
                 continue  # Refused above: the roster is not adoptable as a whole.
-            # Added by the operator-approved change: no recorded ceiling, so it
-            # must be the definition the operator approved, no wider than the
-            # record, and at the floors; an undefined role (a plain,
-            # unrestricted child) is never adopted this way. A specialist has
-            # no profile object; its registry row carries the same fields.
+            # No recorded ceiling of its own: prove the role's definition
+            # against its source, keep it within the recorded union and at
+            # the floors. Specialists carry the floor fields in their row.
+            sourced_profile = profile
             if profile is None and meta["kind"] == "specialist" and meta["id"]:
                 profile = _registry_profile(agents, meta["id"])
             if profile is None:
@@ -2380,10 +2711,22 @@ def _rederivation_widening(
                 else:
                     reasons.append(f"added role {meta['name']!r} has no readable definition")
                 continue
+            sources = hub.roles.get(slot.casefold()) if hub is not None else None
             reasons.append(
-                _added_role_unchanged(root, meta, (approved_at or {}).get(slot.casefold()), agents)
+                _added_role_unchanged(
+                    root,
+                    meta,
+                    (approved_at or {}).get(slot.casefold()),
+                    agents,
+                    hub_sources=sources,
+                    profile=sourced_profile,
+                )
             )
-            reasons.append(_added_role_beyond_record(meta, recorded_ceilings))
+            reasons.append(
+                _added_role_beyond_record(meta, recorded_ceilings, from_hub=bool(sources))
+            )
+            if sources:
+                hub_role_links.update(_hub_link_label(source) for source in sources)
         elif (
             profile is None
             or not isinstance(before, dict)
@@ -2422,10 +2765,18 @@ def _rederivation_widening(
     # claims a check that did not run.
     shell = [_CHECK_FLOOR_SHELL] if floor_shell_used else []
     if consented:
+        # Name only the kinds of consent the chains actually used.
+        hub_edits = {source["edit"] for source in hub.sources} if hub is not None else set()
+        proposals = any(pid not in hub_edits for chain in consented.values() for pid in chain)
         return None, [
             _CHECK_IDENTITY,
-            _CHECK_APPROVED,
-            _CHECK_ADDED,
+            *([_CHECK_APPROVED, _CHECK_ADDED] if proposals else []),
+            *([_CHECK_HUB] if hub_edits else []),
+            *(
+                f"added roles unchanged since hub apply ({link}) "
+                "and no wider than the recorded roles"
+                for link in sorted(hub_role_links)
+            ),
             _CHECK_CEILING,
             *shell,
             _CHECK_DEPTH,
@@ -2512,8 +2863,13 @@ def _rederivation_record(
     actual: dict[str, Any],
     verified: list[str],
     consented: dict[str, list[str]] | None = None,
+    *,
+    hub_sources: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The journal row (and notice source) for one accepted re-derivation.
+
+    With hub edges in the adopted chains (``hub_sources``) the row also says
+    ``source: "hub"`` and lists each hub update's link and remote revision.
 
     ``changes`` lists every changed item with ITS OWN old and new digest, so a
     prose-only drift (whose team digests are equal) is never read as "nothing
@@ -2615,11 +2971,16 @@ def _rederivation_record(
         kinds.append("bash pin matches an existing read-only shell, no new capability")
     if any(_role_change_class(c) == "narrowed" for c in changes):
         kinds.append("role permissions narrowed")
-    if approvals:
-        kinds.append(f"operator-approved roster change {', '.join(approvals)}")
-    elif any(c["what"] == "roster" for c in changes):
+    hub_sources = list(hub_sources or ())
+    hub_edits = {source["edit"] for source in hub_sources}
+    proposals = [pid for pid in approvals if pid not in hub_edits]
+    if proposals:
+        kinds.append(f"operator-approved roster change {', '.join(proposals)}")
+    if hub_sources:
+        kinds.append(f"hub roster change {_hub_sources_text(hub_sources)}")
+    if not approvals and any(c["what"] == "roster" for c in changes):
         kinds.append("roster contracted")
-    return {
+    record = {
         "at": datetime.now(timezone.utc).isoformat(),
         "team": actual["name"],
         "team_id": actual["id"],
@@ -2629,6 +2990,27 @@ def _rederivation_record(
         "verified": list(verified),
         "reason": f"local definition changed ({'; '.join(kinds)})",
     }
+    if hub_sources:
+        record["source"] = "hub"
+        record["hub"] = hub_sources
+    return record
+
+
+def _hub_link_label(source: dict[str, Any]) -> str:
+    return f"link {str(source.get('link_id') or '?')[:12]}"
+
+
+def _hub_link_revision(source: dict[str, Any]) -> str:
+    return f"{_hub_link_label(source)}, revision {source.get('remote_revision') or 'unknown'}"
+
+
+def _hub_sources_text(sources: Any) -> str:
+    """``source=hub (link <id>, revision <rev>)`` per hub update, for journal and notice."""
+    parts = []
+    for source in sources if isinstance(sources, list) else ():
+        if isinstance(source, dict):
+            parts.append(f"source=hub ({_hub_link_revision(source)})")
+    return ", ".join(dict.fromkeys(parts))
 
 
 def _append_rederivation_journal(directory: Path, record: dict[str, Any]) -> None:
@@ -2691,8 +3073,15 @@ def rederivation_notice(record: dict[str, Any]) -> str:
         for c in changes
         if c.get("what") == "role" and c.get("ceiling") == CEILING_FLOOR_SHELL
     ]
+    hub_sources = record.get("hub") if record.get("source") == "hub" else None
+    hub_edits = {source.get("edit") for source in hub_sources or () if isinstance(source, dict)}
     approved = list(
-        dict.fromkeys(pid for c in changes for pid in c.get("approved_by") or () if pid)
+        dict.fromkeys(
+            pid
+            for c in changes
+            for pid in c.get("approved_by") or ()
+            if pid and pid not in hub_edits
+        )
     )
     parts = []
     if added:
@@ -2713,7 +3102,17 @@ def rederivation_notice(record: dict[str, Any]) -> str:
     # An approved addition IS a widening -- one the operator consented to -- so
     # it is named as such and never listed under "not widened" (R2-5).
     widened = f" Roster widened with operator approval ({', '.join(approved)})." if approved else ""
-    verified = [check for check in record.get("verified") or () if check != _CHECK_APPROVED]
+    if hub_sources:
+        # Also a widening -- one an active subscription consented to (a-02ff).
+        widened += (
+            " Roster widened by an update from an actively subscribed hub link "
+            f"({_hub_sources_text(hub_sources)})."
+        )
+    verified = [
+        check
+        for check in record.get("verified") or ()
+        if check not in (_CHECK_APPROVED, _CHECK_HUB)
+    ]
     checked = f" Checked and not widened: {'; '.join(verified)}." if verified else ""
     # i18n: ignore technical diagnostic recorded in the transcript and journal verbatim
     return (

@@ -3363,6 +3363,17 @@ async def _op_org(
         return "\n".join(lines) or "nothing matched"
 
     def run_bound() -> str:
+        from local_operator.hub_sync import apply_origin
+
+        # Every hub write this pull makes is journaled as an agent-initiated
+        # org pull carrying the HOST's ``authorized_by`` (never a value the
+        # model supplied): only the subscription auto-policy or an answered
+        # consent ask lets a team roster addition it applies reach bound
+        # sessions (``hub_sync.apply_origin.counts_as_consent``).
+        with apply_origin.applying_as(apply_origin.ORG_PULL, authorized_by):
+            return _run_bound()
+
+    def _run_bound() -> str:
         if not bound_plan:
             return run()
         from local_operator.hub_org import eligibility as el
