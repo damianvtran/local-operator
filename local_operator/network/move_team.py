@@ -1671,11 +1671,132 @@ _UNRECORDED_ROLE_FLOORS: tuple[tuple[str, Any, str], ...] = (
 )
 
 
-def _role_widening(team: str, role: str, allowed: Any, actual: dict[str, Any]) -> str | None:
+#: The one pin the confined-role shell floor already grants; see
+#: :func:`_floor_shell_pin_only`.
+_FLOOR_SHELL_PIN = "bash"
+
+
+def _floor_shell_pin_only(
+    allowed: Any,
+    actual: dict[str, Any],
+    profile: Any,
+    *,
+    root: Path | None = None,
+    agents: Any = None,
+) -> bool:
+    """Whether ``actual``'s ONLY pin beyond ``allowed`` is the floor's confined shell.
+
+    WHY THIS IS NOT A WIDENING. A write-confined role (``READ_ONLY_SHELL_ROLES``,
+    today the scout) gets a kernel-sandboxed, write-confined ``bash`` at EVERY
+    launch whether or not its allowlist names it, and loses it when the host
+    cannot sandbox even when it does: ``readonly_shell_floor_names`` /
+    ``_with_readonly_shell_floor`` (harness/subagent.py:1485 and :1532),
+    applied on spawn, on a resumed child's rebuild, to every descendant (the
+    sticky arm of ``_readonly_shell_root``) and to a top-level attach. Both
+    the floor and seed scout 1.3.0's ``bash`` pin shipped together in PR #2987
+    (v0.90.17). So when seed sync later rewrote an installed 1.2.0 scout row to
+    list ``bash``, the effective capability did not move -- only the pin list
+    the binding compares did, and every local session bound before the rewrite
+    refused "role 'scout' gained tool pins: bash" (24 sessions on one Mac,
+    2026-12-10).
+
+    Exempt ONLY when all hold, else the pin is a widening as before:
+
+    - the recorded AND the live entry are ``readonly_shell`` (the recorded
+      ceiling already included that confined shell);
+    - the role is confined by the floor's own predicate
+      (``is_readonly_shell_role``, the first arm of ``_readonly_shell_root``),
+      not by name lists copied here;
+    - nothing else is added and neither side is unrestricted;
+    - the live role is an UNEDITED published seed revision
+      (:func:`_unedited_seed_role`): no ambiguous, shadowed or locally edited
+      definition is normalised, even though the shell would be the same.
+
+    The local, non-arrival gate is the caller's: this runs only inside
+    :func:`_rederivation_widening`, which only an ``eligible()`` restore
+    reaches. The exact :func:`_ceiling` (arrivals, moves, replicas) still
+    refuses the pin.
+
+    The re-derived binding then records the LIVE pins (``bash`` included):
+    keeping the recorded list would fail the exact comparison on every later
+    resume and journal the same re-derivation again each time, and the
+    recorded ``readonly_shell: true`` keeps that pin confined for good (a
+    later unconfined row refuses "gained an unrestricted shell").
+    """
+    from local_operator.harness.subagent import is_readonly_shell_role
+
+    if (
+        profile is None
+        or not isinstance(allowed, dict)
+        or allowed.get("readonly_shell") is not True
+        or actual.get("readonly_shell") is not True
+        or allowed.get("unrestricted_tools") is not False
+        or actual.get("unrestricted_tools")
+        or not isinstance(allowed.get("pins"), list)
+    ):
+        return False
+    if set(actual["pins"]) - set(allowed["pins"]) != {_FLOOR_SHELL_PIN}:
+        return False
+    if allowed.get("id") != actual.get("id") or allowed.get("kind") != actual.get("kind"):
+        return False
+    if not is_readonly_shell_role(actual["name"], getattr(profile, "name", None)):
+        return False
+    return _unedited_seed_role(root, agents, actual, profile)
+
+
+def _unedited_seed_role(root: Path | None, agents: Any, meta: dict[str, Any], profile: Any) -> bool:
+    """Whether the live role is a published, unedited seed revision, unambiguously loaded.
+
+    Reuses the seed classifier's own proof (``match_seed_revision`` against the
+    INSTALLED package's ``seed_revisions.json``; see "WHY A LEDGER" in
+    agent_profiles) instead of re-hashing here. An account row must also carry
+    the ``seed:<name>`` origin naming that seed, be a global (not
+    conversation-scoped) row, and be the row loaded from its own
+    ``agents/<id>/`` directory with no other directory claiming the id
+    (:func:`_loaded_elsewhere`). A packaged seed (kind ``seed``, no account
+    id) is the shipped text by construction and needs only the ledger match.
+    Anything unreadable answers False: the pin then refuses as before.
+    """
+    from local_operator.agent_profiles import match_seed_revision, seed_origin
+    from local_operator.network import store
+    from local_operator.network.types import MeshRefusal
+
+    name = str(getattr(profile, "name", "") or "").strip().lower()
+    if not name:
+        return False
+    try:
+        if match_seed_revision(name, profile) is None:
+            return False
+        role_id = meta.get("id") or ""
+        if not role_id:
+            return meta.get("kind") == "seed"
+        if root is None or agents is None or meta.get("kind") != "role":
+            return False
+        row = agents.get_agent(role_id)
+        if seed_origin(row) != name or str(row.name).strip().lower() != name:
+            return False
+        # A scoped view answers per row; the bare account registry (no
+        # ``scope_of``, admitted by ``eligible()``'s ``scope_dir is None``)
+        # holds only global rows -- the same reading the changed-role scope
+        # check in :func:`_rederivation_widening` takes.
+        scope_of = getattr(agents, "scope_of", None)
+        if scope_of is not None and scope_of(row) != "global":
+            return False
+        agent_dir = root / "agents" / store.safe_component(role_id)
+    except (MeshRefusal, OSError, ValueError, KeyError, AttributeError, TypeError):
+        return False
+    return _loaded_elsewhere(root, agents, role_id, agent_dir) is None
+
+
+def _role_widening(
+    team: str, role: str, allowed: Any, actual: dict[str, Any], *, floor_shell: bool = False
+) -> str | None:
     """What ``actual`` grants beyond the recorded ``allowed`` role, or None.
 
     The same rules as :func:`_ceiling` minus the digest equality, phrased per
     role for the user. A missing local definition raises the pending wait.
+    ``floor_shell`` (:func:`_floor_shell_pin_only`, decided by the caller)
+    excuses exactly the confined shell pin the launch floor already grants.
     """
     if (
         not isinstance(allowed, dict)
@@ -1698,6 +1819,8 @@ def _role_widening(team: str, role: str, allowed: Any, actual: dict[str, Any]) -
     if actual["unrestricted_tools"] and not allowed["unrestricted_tools"]:
         return f"role {role!r} gained unrestricted tools"
     added = sorted(set(actual["pins"]) - set(allowed["pins"]))
+    if floor_shell and added == [_FLOOR_SHELL_PIN]:
+        added = []
     if added and not allowed["unrestricted_tools"]:
         return f"role {role!r} gained tool pins: {', '.join(added)}"
     if actual["may_delegate"] and not allowed["may_delegate"]:
@@ -1923,6 +2046,9 @@ _CHECK_DEPTH = "delegation depth"
 _CHECK_FLOORS = "provider, saver, class and effort pins of changed or added roles"
 _CHECK_APPROVED = "roster changes approved by the operator (accepted team proposals)"
 _CHECK_ADDED = "added roles unchanged since approval and no wider than the recorded roles"
+_CHECK_FLOOR_SHELL = (
+    "a bash pin only on a confined role whose read-only shell the launch floor already grants"
+)
 
 
 def _loaded_elsewhere(root: Path, agents: Any, role_id: str, agent: Path) -> str | None:
@@ -2119,7 +2245,13 @@ def _rederivation_widening(
         live_manager["name"],
     ):
         return f"team {name!r} has a different manager role", []
-    reasons = [_role_widening(name, live_manager["name"], manager, live_manager)]
+    floor_shell = _floor_shell_pin_only(
+        manager, live_manager, snapshot.manager[1], root=root, agents=agents
+    )
+    floor_shell_used = floor_shell
+    reasons = [
+        _role_widening(name, live_manager["name"], manager, live_manager, floor_shell=floor_shell)
+    ]
     old, new = expected["delegation"], actual["delegation"]
     depth = old.get("max_depth")
     if type(depth) is not int or new["max_depth"] > depth:
@@ -2146,7 +2278,18 @@ def _rederivation_widening(
         for slot in sorted(set(new[key]) & set(allowed)):
             entry, candidate = allowed[slot], new[key][slot]
             if key == "roles":
-                reasons.append(_role_widening(name, slot, entry, candidate))
+                live_role = snapshot.roles.get(slot)
+                floor_shell = _floor_shell_pin_only(
+                    entry,
+                    candidate,
+                    live_role[1] if live_role is not None else None,
+                    root=root,
+                    agents=agents,
+                )
+                floor_shell_used = floor_shell_used or floor_shell
+                reasons.append(
+                    _role_widening(name, slot, entry, candidate, floor_shell=floor_shell)
+                )
                 continue
             if candidate == _ABSENT_TEAM and isinstance(entry, dict) and entry != _ABSENT_TEAM:
                 raise _DefinitionNotLoaded(name, f"delegated team {slot!r}")
@@ -2241,12 +2384,16 @@ def _rederivation_widening(
     found = [reason for reason in reasons if reason]
     if found:
         return "; ".join(dict.fromkeys(found)), []
+    # Named only when the exemption actually excused a pin, so the notice never
+    # claims a check that did not run.
+    shell = [_CHECK_FLOOR_SHELL] if floor_shell_used else []
     if consented:
         return None, [
             _CHECK_IDENTITY,
             _CHECK_APPROVED,
             _CHECK_ADDED,
             _CHECK_CEILING,
+            *shell,
             _CHECK_DEPTH,
             _CHECK_FLOORS,
         ]
@@ -2255,6 +2402,7 @@ def _rederivation_widening(
         _CHECK_ROSTER,
         _CHECK_SLOTS,
         _CHECK_CEILING,
+        *shell,
         _CHECK_DEPTH,
         _CHECK_FLOORS,
     ]
@@ -2270,6 +2418,33 @@ def _ceiling_fields(role: Any) -> tuple[Any, ...]:
         role.get("may_delegate"),
         role.get("readonly_shell"),
     )
+
+
+#: ``ceiling`` of a journal role row whose only permission change is the
+#: confined shell pin the launch floor already granted (:func:`_floor_shell_pin_only`).
+CEILING_FLOOR_SHELL = "floor-shell"
+
+
+def _floor_shell_pin_change(before: Any, after: dict[str, Any]) -> bool:
+    """Whether an ACCEPTED re-derivation changed this role's ceiling only by
+    the floor-shell pin.
+
+    Read off the two records alone: a row reaches the journal only after
+    :func:`_rederivation_widening` held, and that check excuses an added
+    ``bash`` pin on a recorded-restricted, both-sides-confined role only via
+    :func:`_floor_shell_pin_only`. Every other ceiling field must be equal.
+    """
+    if not isinstance(before, dict) or before.get("unrestricted_tools") is not False:
+        return False
+    if before.get("readonly_shell") is not True or after.get("readonly_shell") is not True:
+        return False
+    if (before.get("may_delegate"), before.get("unrestricted_tools")) != (
+        after.get("may_delegate"),
+        after.get("unrestricted_tools"),
+    ):
+        return False
+    old = set(before.get("pins") or ())
+    return old <= set(after["pins"]) and set(after["pins"]) - old == {_FLOOR_SHELL_PIN}
 
 
 def _rederivation_record(
@@ -2316,9 +2491,19 @@ def _rederivation_record(
                 }
             )
             continue
-        if before.get("digest") == after["digest"] or after["name"] in seen:
+        floor_shell = _floor_shell_pin_change(before, after)
+        if (before.get("digest") == after["digest"] and not floor_shell) or after["name"] in seen:
+            # A pin is not part of the digest, so the floor-shell pin alone is
+            # still named: without its row the re-derivation would adopt it
+            # silently (or, with nothing else changed, refuse for want of a row).
             continue
         seen.add(after["name"])
+        if floor_shell:
+            ceiling = CEILING_FLOOR_SHELL
+        elif _ceiling_fields(before) == _ceiling_fields(after):
+            ceiling = "same"
+        else:
+            ceiling = "narrowed"
         changes.append(
             {
                 "what": "role",
@@ -2326,9 +2511,8 @@ def _rederivation_record(
                 "id": after["id"],
                 "old_digest": before.get("digest"),
                 "new_digest": after["digest"],
-                "ceiling": (
-                    "same" if _ceiling_fields(before) == _ceiling_fields(after) else "narrowed"
-                ),
+                "ceiling": ceiling,
+                **({"pins_added": [_FLOOR_SHELL_PIN]} if floor_shell else {}),
             }
         )
     removed_roles = sorted(set(old_roles) - set(new_roles))
@@ -2363,6 +2547,8 @@ def _rederivation_record(
     kinds = []
     if any(c["what"] == "role" and c["ceiling"] == "same" for c in changes):
         kinds.append("role definitions, same permissions")
+    if any(c["what"] == "role" and c["ceiling"] == CEILING_FLOOR_SHELL for c in changes):
+        kinds.append("bash pin matches an existing read-only shell, no new capability")
     if any(c["what"] == "role" and c["ceiling"] == "narrowed" for c in changes):
         kinds.append("role permissions narrowed")
     if approvals:
@@ -2438,6 +2624,11 @@ def rederivation_notice(record: dict[str, Any]) -> str:
         for name in (*c.get("removed_roles", ()), *c.get("removed_teams", ()))
     ]
     added = [c["name"] for c in changes if c.get("what") == "role" and c.get("ceiling") == "added"]
+    floor_shell = [
+        c["name"]
+        for c in changes
+        if c.get("what") == "role" and c.get("ceiling") == CEILING_FLOOR_SHELL
+    ]
     approved = list(
         dict.fromkeys(pid for c in changes for pid in c.get("approved_by") or () if pid)
     )
@@ -2448,6 +2639,12 @@ def rederivation_notice(record: dict[str, Any]) -> str:
         parts.append(f"definition changed for {', '.join(same)} (same permissions)")
     if narrowed:
         parts.append(f"permissions narrowed for {', '.join(narrowed)}")
+    # Never "bash withheld": the confined shell was and stays granted by the
+    # launch floor; only its pin is new.
+    parts.extend(
+        f"{name}'s bash pin matches its existing read-only shell; no new capability"
+        for name in floor_shell
+    )
     if removed:
         parts.append(f"removed {', '.join(removed)}")
     detail = "; ".join(parts) or "definition changed"
