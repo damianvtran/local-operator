@@ -43,6 +43,7 @@ DESKTOP_ONLY_FEATURES = frozenset(
         "notification_bulk_selection",
         "notification_bulk_ask_read",
         "profile_proposals",
+        "plugins",  # The curated shelf and install routes belong to the desktop owner.
         # The phone relay serves no `/v1/desktop/mobile/password`; a phone
         # client must not be told it can read the portal password it signs in
         # with (routes/desktop_mobile_password.py).
@@ -69,6 +70,9 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # (Phase 3); advertising it there would mislead mobile clients into
         # calling a desktop-only endpoint.
         "condensed_history",
+        # The phone relay does not expose `POST /v1/desktop/attachments`, so
+        # digest-staged image uploads on `PromptImage` are desktop-only.
+        "image_refs",
     }
 )
 
@@ -102,6 +106,9 @@ def static_feature_flags() -> dict[str, Any]:
     """
     return {
         "auth": 1,
+        # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)
+        # paired with digest-only `PromptImage` references on `POST /messages`.
+        "image_refs": 1,
         # Amazon Bedrock's AWS panel routes (``routes/auth.py``: context,
         # connection, sso-login, check; bedrock design §7). The desktop shows
         # the AWS panel only when this is present; older backends answer the
@@ -429,6 +436,8 @@ def static_feature_flags() -> dict[str, Any]:
         # `/mcp ` argument list against a document with no verbs, where
         # every row would be invented client-side.
         "mcp_catalog": 2,
+        # The curated desktop Plugins shelf and its fixed, local-only installs.
+        "plugins": 1,
         "radient": 1,
         # Human profile writes carry a durable login receipt and bounded image
         # relay. Older daemons must not be mistaken for an editable account.
@@ -528,6 +537,16 @@ def static_feature_flags() -> dict[str, Any]:
         # a daemon-route capability, not upstream version negotiation: deploy
         # and verify the additive hub endpoint BEFORE releasing this runtime.
         "team_bridge_conversation_update": 1,
+        # HUMAN MESSAGE EDIT: `PATCH .../conversations/{id}/messages/{mid}` with
+        # body `{body, expected_revision, client_ref, expected_body_sha256?}` plus
+        # the optional captured-owner receipt in the BODY. Route presence only:
+        # the renderer ALSO needs the hub's `status.message_edit` block, which
+        # stays absent (dark) until the hub ships. A daemon-route capability,
+        # not upstream negotiation: deploy and verify the hub PATCH, revision
+        # body/admit routes and opt-in feed BEFORE releasing a renderer on it.
+        # Refusals (403 `edit_not_permitted`, 409 `edit_window_closed` /
+        # `edit_conflict`) pass through as-is. No agent path exists.
+        "team_bridge_message_edit": 1,
         # TYPING INDICATORS (typing-indicators design §5): `GET|PUT|DELETE
         # .../conversations/{id}/typing` for the signed-in HUMAN only (no actor
         # endpoint on this plane). Both writes REQUIRE the captured-owner
@@ -576,8 +595,8 @@ def static_feature_flags() -> dict[str, Any]:
         # B4b held messages (operator decision a-3f46): `GET
         # /v1/desktop/team-bridge/holds` and `POST …/holds/{id}/deliver|discard`.
         # The key says the ROUTES exist, never that the feature is on: the list
-        # answers `enabled` from `team_bridge.hold_release` (default off), and a
-        # UI without this key shows nothing new. 1 is the route-contract version.
+        # answers `enabled` from the live hold-release and review settings. 1
+        # is the single-message route contract; no batch writer is available.
         "team_bridge_hold_release": 1,
         # The chief-of-staff read grant (agent-server §17): `PUT`/`DELETE
         # /v1/desktop/team-bridge/conversations/{id}/cos-read`, both guarded

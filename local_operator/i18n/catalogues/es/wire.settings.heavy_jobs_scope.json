@@ -1,0 +1,6 @@
+{
+  "wire.settings.heavy_jobs_scope.choice.false.description": "solo la protección de memoria por muestreo",
+  "wire.settings.heavy_jobs_scope.choice.true.description": "el kernel impone el límite",
+  "wire.settings.heavy_jobs_scope.help": "En Linux, ejecuta cada compilación, comprobación de tipos o ejecución de pruebas de la herramienta bash dentro de su propio límite de memoria del kernel (su presupuesto de memoria más un margen, como máximo la mitad de la RAM de esta máquina), de modo que un pico accidental detiene ese comando y no la máquina. Es un tope, no una barrera de seguridad: un comando puede levantarlo. Desactivado, se ejecutan sin él; la protección de memoria por muestreo sigue aplicándose. Solo el operador puede desactivar este ajuste.",
+  "wire.settings.heavy_jobs_scope.label": "RAM máx. de trabajos pesados"
+}

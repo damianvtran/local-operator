@@ -21,6 +21,7 @@ import re
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -312,7 +313,7 @@ def _persist_fake_receipt(config_dir: Path, receipt: Any, *, message_id: str) ->
 
     from local_operator.team_bridge.store import state_db_path
 
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         row = conn.execute("SELECT owner_key, enrollment_generation FROM enrollments").fetchone()
         assert row is not None
         owner_key, generation = row
@@ -493,7 +494,7 @@ def _run(owner: OwnerSnapshot, config_dir: Path) -> dict[str, Any]:
 def _reservation_rows(config_dir: Path) -> list[dict[str, Any]]:
     from local_operator.team_bridge.store import state_db_path
 
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.row_factory = sqlite3.Row
         return [dict(row) for row in conn.execute("SELECT * FROM body_reservations")]
 
@@ -737,7 +738,7 @@ def test_an_unmarked_settled_reservation_gets_no_card(tmp_path, monkeypatch, set
         _run(a, config_dir)
     from local_operator.team_bridge.store import state_db_path
 
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE body_reservations SET state = ?", (settled,))
 
     monkeypatch.setattr(conversation_mod, "deliver_wake", real_deliver)
@@ -805,7 +806,7 @@ def test_a_replay_held_before_admission_never_reads_as_card_owed(tmp_path, monke
 def _hold_rows(config_dir: Path) -> list[dict[str, Any]]:
     from local_operator.team_bridge.store import state_db_path
 
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.row_factory = sqlite3.Row
         return [dict(row) for row in conn.execute("SELECT * FROM screening_holds")]
 
@@ -1182,7 +1183,7 @@ def test_hold_retry_survives_restart(tmp_path, monkeypatch, legacy) -> None:
 
         # Fixture-only v6 image. Restart migrates the key, not the owner,
         # cursor, reason, or deadline; no operator database is touched.
-        with sqlite3.connect(state_db_path(config_dir)) as conn:
+        with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
             conn.execute("UPDATE schema_meta SET value='6' WHERE key='schema_version'")
             conn.execute("UPDATE screening_holds SET message_id=?", (raw,))
     store = Store(config_dir)
@@ -1402,7 +1403,7 @@ def test_projected_feed_and_hold_storage_exclude_display_names_across_restart(tm
     cursor, refs, _ = project_events_batch(server.events_answer("bep_a"))
     store.record_feed_batch(owner, cursor, refs, resync_required=False)
     store.persist_hold(owner, refs[0], "provider_error", retry_at=100)
-    with sqlite3.connect(tmp_path / "team_bridge" / "state.sqlite3") as conn:
+    with closing(sqlite3.connect(tmp_path / "team_bridge" / "state.sqlite3")) as conn, conn:
         raw_rows = conn.execute("SELECT ref FROM feed_refs").fetchall()
         raw_rows += conn.execute("SELECT message_id FROM screening_holds").fetchall()
         # Inspect serialized storage, not a public reader that could redact it.
@@ -1563,7 +1564,7 @@ def test_alias_retry_consumes_only_that_hold_not_canonical_or_sibling(tmp_path, 
     sibling_ref = parse_conversation_ref_value(sibling.split("=", 1)[1])
     assert sibling_ref is not None
     before = store.sync_state(owner)
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         key = conn.execute("SELECT owner_key FROM enrollments").fetchone()[0]
         conn.execute("UPDATE schema_meta SET value='6' WHERE key='schema_version'")
         for raw, deadline in (
@@ -1591,7 +1592,7 @@ def test_alias_retry_consumes_only_that_hold_not_canonical_or_sibling(tmp_path, 
     assert transcripts["sess_a"][0]["payload"] == EXPECTED_CARD_A
     assert "legacy_alias" not in transcripts["sess_a"][0]["payload"]
     assert [row["message_id"] for row in server.admits] == [MESSAGE_ID]
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         holds = conn.execute("SELECT message_id FROM screening_holds").fetchall()
         claims = conn.execute("SELECT message_id FROM claims").fetchall()
     assert {row[0] for row in holds} == {canonical, sibling_ref.encode()}
@@ -1783,7 +1784,7 @@ def test_a_pre_upgrade_reservation_replay_posts_at_most_the_logged_card(
     server = FakeServer(notify={"bep_a": "mute"}, active={"bep_a": True}, mentioned={"bep_a"})
     transcripts, _modes = _wire_rig(monkeypatch, server, {"a": (a, config_dir)})
     assert _run(a, config_dir)["handled"][0]["action"] == "delivered"
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute(
             "UPDATE body_reservations SET card_posted_at = NULL, state = ?", (pre_upgrade_state,)
         )

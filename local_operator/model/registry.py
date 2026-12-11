@@ -94,6 +94,13 @@ SupportedHostingProviders = [
         recommended=True,
     ),
     ProviderDetail(
+        id="google-ai-ultra",
+        name="Google AI Ultra",
+        description="",
+        url="https://ai.dev/connect",
+        requiredCredentials=[],
+    ),
+    ProviderDetail(
         id="google-vertex",
         name="Google Vertex AI",
         description="Google Cloud Vertex AI for Gemini models via SSO, API key, or service account",
@@ -134,6 +141,16 @@ SupportedHostingProviders = [
         url="https://deepseek.ai/",
         requiredCredentials=["DEEPSEEK_API_KEY"],
         recommended=True,
+    ),
+    # The official pay-as-you-go Meta Model API. Its subscription sibling
+    # ``meta-muse`` is deliberately NOT listed here: it has no env key at all.
+    ProviderDetail(
+        id="meta",
+        name="Meta Model API",
+        description="Meta's Muse models (Ember, Spark, Wonder), billed pay-as-you-go",
+        url="https://dev.meta.ai/",
+        requiredCredentials=["META_API_KEY"],
+        recommended=False,
     ),
     ProviderDetail(
         id="kimi",
@@ -501,9 +518,14 @@ def _dispatch_model_info(hosting: str, model: str) -> ModelInfo:
     elif hosting == "meta-muse":
         if model in meta_muse_models:
             return meta_muse_models[model]
+    elif hosting == "meta":
+        if model in meta_model_api_models:
+            return meta_model_api_models[model]
     elif hosting == "deepseek":
         if model in deepseek_models:
             return deepseek_models[model]
+    elif hosting == "google-ai-ultra":
+        return google_ai_ultra_models.get(model, unknown_model_info)
     elif hosting in ("google", "google-vertex"):
         if model in google_models:
             return google_models[model]
@@ -3648,12 +3670,228 @@ def meta_muse_family_model_info(model_id: str) -> Optional[ModelInfo]:
     )
 
 
+# The OFFICIAL pay-as-you-go Meta Model API (provider ``meta``). Separate rows
+# from ``meta_muse_models`` above because they describe a different product:
+# per-token LIST-price billing at Meta's published Standard-mode rates, and the
+# public API's limits rather than the Muse Code listing's.
+#
+# SOURCES (all read 2026-12-09):
+# * Prices -- https://dev.meta.ai/docs/pricing-rate-limits ("Model pricing",
+#   Standard mode, per 1M tokens): Ember 1.1 $0.07 in / $0.35 out / $0.002
+#   cached; Ember 1.0 $0.10 / $0.50 / $0.004 up to 200K input tokens and
+#   $0.30 / $1.50 / $0.012 for the WHOLE request above 200K; every Spark
+#   version $1.25 / $4.25 / $0.15; Wonder 1.0 $4.00 / $20.00 / $0.20.
+#   Ember 1.1 is FREE on Model API from 2026-12-08 until 2026-12-15 23:59 PT;
+#   the rows carry the LIST price on purpose -- a promotional $0 would outlive
+#   the promotion in every cached build and under-report spend afterwards.
+#   Web search grounding is a separate $2.50 per 1,000 queries (not modelled
+#   here: lop sends no ``web_search`` tool on this route).
+# * Limits -- https://dev.meta.ai/docs/muse-ember (context 1,048,576, max
+#   output 524,288), https://dev.meta.ai/docs/models (every Muse text model
+#   1,048,576), and https://dev.meta.ai/docs/quickstart (Spark output 131,072;
+#   models.dev's ``meta`` key states 131,072 for Wonder too).
+# * Inputs -- text, image, video, audio and PDF on every model; lop sends text
+#   and images on this wire.
+#
+# Contributor-mode ids (``*-contributor``) are deliberately absent: they license
+# the user's prompts and outputs for training Meta models, a term nobody should
+# enroll in by picking a model id. Discovery drops them too (``discovery.py``).
+#
+# Cache semantics are the Muse rows' (see above): automatic prefix caching
+# keyed by ``prompt_cache_key``, a cached-input read rate and NO write premium,
+# so ``cache_writes_price`` states the uncached input rate.
+#
+# Names: a model id this route shares with the ``meta-muse`` subscription rows
+# carries ``(Model API)``, as Alibaba's pay-as-you-go rows carry ``(Model
+# Studio)`` beside Token Plan's: two shipped rows must never render the same
+# label (``tests/unit/model/test_naming.py``), or nothing on screen says which
+# product -- and which bill -- is answering. Ember exists only here.
+_META_PAYG_CONTEXT = 1_048_576
+meta_model_api_models: Dict[str, ModelInfo] = {
+    "muse-ember-1.1": ModelInfo(
+        id="muse-ember-1.1",
+        name="Muse Ember 1.1",
+        context_window=_META_PAYG_CONTEXT,
+        max_tokens=524_288,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        supports_responses_api=True,
+        supports_prompt_cache=True,
+        input_price=0.07,
+        output_price=0.35,
+        cache_reads_price=0.002,
+        cache_writes_price=0.07,  # No Meta write premium: uncached input rate
+        description="Meta's efficient Muse model for high-volume agent subtasks (pay-as-you-go).",
+        recommended=True,
+    ),
+    "muse-ember-1.0": ModelInfo(
+        id="muse-ember-1.0",
+        name="Muse Ember 1.0",
+        context_window=_META_PAYG_CONTEXT,
+        max_tokens=524_288,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        supports_responses_api=True,
+        supports_prompt_cache=True,
+        input_price=0.10,
+        output_price=0.50,
+        cache_reads_price=0.004,
+        cache_writes_price=0.10,  # No Meta write premium: uncached input rate
+        # Above 200K input tokens (cached included) the WHOLE request bills at
+        # the long-context rates, which is the threshold rule this field means.
+        long_context_threshold=200_000,
+        long_context_input_price=0.30,
+        long_context_output_price=1.50,
+        long_context_cache_reads_price=0.012,
+        long_context_cache_writes_price=0.30,
+        description="The original Muse Ember (pay-as-you-go); long-context rates above 200K.",
+    ),
+    "muse-spark-1.3": ModelInfo(
+        id="muse-spark-1.3",
+        name="Muse Spark 1.3 (Model API)",
+        context_window=_META_PAYG_CONTEXT,
+        max_tokens=131_072,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        supports_responses_api=True,
+        supports_prompt_cache=True,
+        input_price=1.25,
+        output_price=4.25,
+        cache_reads_price=0.15,
+        cache_writes_price=1.25,  # No Meta write premium: uncached input rate
+        description="Meta's Muse model for agentic and coding work (pay-as-you-go).",
+        recommended=True,
+    ),
+    "muse-spark-1.2": ModelInfo(
+        id="muse-spark-1.2",
+        name="Muse Spark 1.2 (Model API)",
+        context_window=_META_PAYG_CONTEXT,
+        max_tokens=131_072,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        supports_responses_api=True,
+        supports_prompt_cache=True,
+        input_price=1.25,
+        output_price=4.25,
+        cache_reads_price=0.15,
+        cache_writes_price=1.25,  # No Meta write premium: uncached input rate
+        description="The previous Muse Spark version (pay-as-you-go).",
+    ),
+    "muse-spark-1.1": ModelInfo(
+        id="muse-spark-1.1",
+        name="Muse Spark 1.1 (Model API)",
+        context_window=_META_PAYG_CONTEXT,
+        max_tokens=131_072,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        supports_responses_api=True,
+        supports_prompt_cache=True,
+        input_price=1.25,
+        output_price=4.25,
+        cache_reads_price=0.15,
+        cache_writes_price=1.25,  # No Meta write premium: uncached input rate
+        description="The original Muse Spark version (pay-as-you-go).",
+    ),
+    "muse-wonder-1.0": ModelInfo(
+        id="muse-wonder-1.0",
+        name="Muse Wonder 1.0 (Model API)",
+        context_window=_META_PAYG_CONTEXT,
+        max_tokens=131_072,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        supports_responses_api=True,
+        supports_prompt_cache=True,
+        input_price=4.0,
+        output_price=20.0,
+        cache_reads_price=0.20,
+        cache_writes_price=4.0,  # No Meta write premium: uncached input rate
+        description="Meta's most capable Muse model, in preview (pay-as-you-go).",
+    ),
+}
+
+
+def meta_model_api_family_model_info(model_id: str) -> Optional[ModelInfo]:
+    """Limits for a PAYG Muse id :data:`meta_model_api_models` lacks; never prices.
+
+    Same discipline as :func:`meta_muse_family_model_info`: a new point release
+    (``muse-ember-1.2``) that ``GET /v1/models`` lists before this registry is
+    taught it inherits its TIER's window and capabilities, while prices are
+    dropped so the ranked catalogue chain (models.dev's ``meta`` key, then
+    OpenRouter's ``meta/`` namespace) prices it -- or it stays honestly
+    unpriced. Contributor ids answer ``None``: they are never offered here.
+    """
+    wanted = model_id.strip().casefold().removeprefix("meta/")
+    if wanted.endswith("-contributor"):
+        return None
+    tier_row: ModelInfo | None = None
+    # Separator-bounded for the reason ``meta_muse_family_model_info`` gives.
+    if wanted.startswith("muse-ember-"):
+        tier_row = meta_model_api_models["muse-ember-1.1"]
+    elif wanted.startswith("muse-spark-"):
+        tier_row = meta_model_api_models["muse-spark-1.3"]
+    elif wanted.startswith("muse-wonder-"):
+        tier_row = meta_model_api_models["muse-wonder-1.0"]
+    if tier_row is None:
+        return None
+    return tier_row.model_copy(
+        deep=True,
+        update={
+            "id": wanted,
+            "name": wanted,
+            "input_price": 0.0,
+            "output_price": 0.0,
+            "cache_reads_price": None,
+            "cache_writes_price": None,
+            "recommended": False,
+        },
+    )
+
+
+def _ultra_models() -> dict[str, ModelInfo]:
+    from local_operator.model.google_ai_ultra import (
+        CONTEXT_WINDOW,
+        DEFAULT_MODEL,
+        MAX_OUTPUT_TOKENS,
+        MODELS,
+    )
+
+    # These capabilities describe what this wire supports, not what a Gemini
+    # API key unlocks. Google reports automatic cached-input usage on this route.
+    return {
+        model_id: ModelInfo(
+            id=model_id,
+            name=row.name,
+            description="",
+            context_window=CONTEXT_WINDOW,
+            max_tokens=MAX_OUTPUT_TOKENS,
+            supports_images=False,
+            supports_audio_input=False,
+            supports_tools=True,
+            reasoning=True,
+            reasoning_default_effort=row.default_thinking,
+            supports_prompt_cache=True,
+            recommended=model_id == DEFAULT_MODEL,
+        )
+        for model_id, row in MODELS.items()
+    }
+
+
+google_ai_ultra_models = _ultra_models()
+
 _STATIC_MODEL_MAPS: Dict[str, Dict[str, "ModelInfo"]] = {
     "meta-muse": meta_muse_models,
+    "meta": meta_model_api_models,
     "anthropic": anthropic_models,
     "bedrock": bedrock_models,
     "openai": openai_models,
     "google": google_models,
+    "google-ai-ultra": google_ai_ultra_models,
     # Vertex AI serves the same Gemini models as AI Studio, so prefix its
     # static rows with ``Vertex `` (rather than a trailing ``(Vertex)``
     # parenthesised qualifier, which ``model/naming._drop_qualifier`` strips for

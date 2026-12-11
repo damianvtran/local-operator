@@ -230,6 +230,7 @@ def test_a_launcher_context_builds_it() -> None:
     assert tool.describe_approval is _describe_sessions_approval
     assert tool.concurrency == "exclusive"
     assert tool.interruptible is False
+    assert tool.call_interruptible is builtin._sessions_interruptible
 
 
 def test_default_set_drops_sessions_without_a_launcher_and_appends_it_with_one() -> None:
@@ -5139,6 +5140,162 @@ async def test_mesh_info_prints_the_peers_binding_claim(
         assert expected_fragment in result.text, result.text
 
 
+#: Three node2 rows as owners on each build would send them (remote team-follow
+#: lane, 2026-12-07): a worker whose restore was refused, one whose team is in
+#: force, and an owner whose build predates ``binding.team_attached``.
+_TEAM_STATE_PEER = {"device_id": "dev_node2", "name": "node2", "reachable": True}
+_TEAM_STATE_ROWS: list[dict[str, Any]] = [
+    {
+        "session_id": "d5188ee17401",
+        "conversation_name": "detached worker",
+        "state": "running",
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev", "team_attached": False},
+    },
+    {
+        "session_id": "a77ac4ed0002",
+        "conversation_name": "attached worker",
+        "state": "running",
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev", "team_attached": True},
+    },
+    {
+        "session_id": "01d0e4e40003",
+        "conversation_name": "older owner",
+        "state": "running",
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev"},
+    },
+]
+
+
+def _team_state_mesh(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_mesh_op(*_args: Any, **_kwargs: Any) -> tuple[None, dict[str, Any]]:
+        return None, {
+            "sessions": [dict(row) for row in _TEAM_STATE_ROWS],
+            "peers": {"dev_node2": dict(_TEAM_STATE_PEER)},
+        }
+
+    monkeypatch.setattr(builtin, "_mesh_op", fake_mesh_op)
+
+
+@pytest.mark.asyncio
+async def test_list_reports_the_owners_team_attachment_state(root: Path, monkeypatch) -> None:
+    """A detached remote worker reads detached; an older owner reads as today."""
+    _team_state_mesh(monkeypatch)
+    result = await execute_sessions(
+        "t", {"op": "list", "scope": "remote"}, None, None, _context(root)
+    )
+    assert not result.is_error, result.text
+    lines = {
+        sid: next(x for x in result.text.splitlines() if sid in x)
+        for sid in ("d5188ee17401", "a77ac4ed0002", "01d0e4e40003")
+    }
+    assert "team: lopdev (detached)" in lines["d5188ee17401"], result.text
+    assert "team: lopdev (attached)" in lines["a77ac4ed0002"], result.text
+    # The older owner made no claim: today's text, neither word.
+    older = lines["01d0e4e40003"]
+    assert "team: lopdev" in older and "attached" not in older, result.text
+    details = result.details or {}
+    assert details["team_attachment"] == {
+        "d5188ee17401": "detached",
+        "a77ac4ed0002": "attached",
+        "01d0e4e40003": "unreported",
+    }
+    # The published rows stay byte-for-byte what the owners sent.
+    assert [row["binding"] for row in details["rows"]] == [
+        row["binding"] for row in _TEAM_STATE_ROWS
+    ]
+
+
+@pytest.mark.parametrize(
+    ("session_id", "fragment", "state"),
+    [
+        ("d5188ee17401", "team: lopdev (detached)", "detached"),
+        ("a77ac4ed0002", "team: lopdev (attached)", "attached"),
+        (
+            "01d0e4e40003",
+            "team: lopdev (node2 did not report whether it is attached)",
+            "unreported",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_mesh_info_reports_the_owners_team_attachment_state(
+    root: Path, monkeypatch, session_id: str, fragment: str, state: str
+) -> None:
+    """``info`` has room to SAY an older owner did not report its state."""
+    _team_state_mesh(monkeypatch)
+    result = await execute_sessions(
+        "t", {"op": "info", "peer": "node2", "session": session_id}, None, None, _context(root)
+    )
+    assert not result.is_error, result.text
+    assert fragment in result.text, result.text
+    assert (result.details or {})["team_attachment"] == state
+
+
+@pytest.mark.parametrize(
+    ("attached", "word"), [(True, "attached at last run"), (False, "detached at last run")]
+)
+@pytest.mark.asyncio
+async def test_a_stored_remote_rows_team_state_reads_as_the_last_run(
+    root: Path, monkeypatch, attached: bool, word: str
+) -> None:
+    """PR #5040 review R1 MINOR 1: a cold row's state is the LAST run's observation.
+
+    The owner re-verifies its team on the next resume, so ``(attached)`` on a
+    stored row read as a current fact it is not. Running rows keep the plain
+    words (the tests above); a stored one says ``at last run`` in list and info.
+    """
+    stored = {
+        "session_id": "5704ed000001",
+        "conversation_name": "stored worker",
+        "state": "stored",
+        "detached": True,
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev", "team_attached": attached},
+    }
+
+    async def fake_mesh_op(*_args: Any, **_kwargs: Any) -> tuple[None, dict[str, Any]]:
+        return None, {"sessions": [dict(stored)], "peers": {"dev_node2": dict(_TEAM_STATE_PEER)}}
+
+    monkeypatch.setattr(builtin, "_mesh_op", fake_mesh_op)
+    listed = await execute_sessions(
+        "t", {"op": "list", "scope": "remote"}, None, None, _context(root)
+    )
+    assert not listed.is_error, listed.text
+    line = next(x for x in listed.text.splitlines() if "5704ed000001" in x)
+    assert f"team: lopdev ({word})" in line, listed.text
+    info = await execute_sessions(
+        "t", {"op": "info", "peer": "node2", "session": "5704ed000001"}, None, None, _context(root)
+    )
+    assert not info.is_error, info.text
+    assert f"team: lopdev ({word})" in info.text, info.text
+    # The machine-readable half is unchanged: the row's own state carries liveness.
+    assert (info.details or {})["team_attachment"] == ("attached" if attached else "detached")
+
+
+@pytest.mark.asyncio
+async def test_a_local_rows_team_text_ignores_the_team_state_record(root: Path) -> None:
+    """Local rows are unaffected: this slice reports what an OWNER said remotely."""
+    from local_operator.resume import write_session_attachment, write_team_state
+
+    directory = _session(root, "aaaa33334444", "local detached")
+    write_session_attachment(directory, team="lopdev", agent="", goal="")
+    write_team_state(directory, "lopdev", attached=False)
+    listed = await execute_sessions(
+        "t", {"op": "list", "include_stored": True}, None, None, _context(root)
+    )
+    assert not listed.is_error, listed.text
+    line = next(line for line in listed.text.splitlines() if "aaaa33334444" in line)
+    assert "team: lopdev" in line and "attached" not in line, listed.text
+    assert "team_attachment" not in (listed.details or {})
+
+
 @pytest.mark.asyncio
 async def test_an_unreadable_sidecar_makes_no_team_claim_in_info_or_list(root: Path) -> None:
     """Q-2: a read that failed must not be printed as ``team: none``.
@@ -5463,3 +5620,207 @@ async def test_an_older_local_relay_drops_the_raise_limit_hint(
     assert not result.is_error, result.text
     assert "this device's relay predates remote paging/search" in result.text
     assert "raise `limit`" not in result.text
+
+
+def test_sessions_interruptible_table_is_per_op() -> None:
+    """Read-only ``sessions`` ops yield to steering; mutating/unknown ops stay protected."""
+    fn = builtin._sessions_interruptible
+    for op in ("list", "info", "peek", "help"):
+        assert fn({"op": op}) is True, op
+    assert fn({"op": "resume", "dry_run": True}) is True
+    assert fn({"op": "resume", "dry_run": False}) is False
+    for op in ("spawn", "resume", "stop", "park", "move"):
+        assert fn({"op": op}) is False, op
+    assert fn({}) is False
+
+
+@pytest.mark.asyncio
+async def test_loop_interrupts_readonly_sessions_op_but_not_mutating_op() -> None:
+    """Steering interrupts read-only ``sessions`` calls mid-flight while mutating ops finish."""
+    from local_operator.harness.loop import (
+        AgentLoop,
+        LoopContext,
+        _is_call_interruptible,
+    )
+    from local_operator.harness.types import (
+        AgentTool,
+        LoopConfig,
+        Message,
+        ModelSpec,
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+        TextContent,
+        ToolResult,
+    )
+
+    # Fail-closed check when a custom call_interruptible raises.
+    def _boom(_args: dict[str, Any]) -> bool:
+        raise RuntimeError("broken predicate")
+
+    failing_tool = AgentTool(
+        name="custom",
+        interruptible=False,
+        call_interruptible=_boom,
+        execute=lambda *_a, **_k: asyncio.sleep(0),  # type: ignore[arg-type]
+    )
+    assert _is_call_interruptible(failing_tool, {}) is False
+
+    async def _run_single_call(op: str) -> tuple[bool, bool, str]:
+        started = asyncio.Event()
+        completed = False
+
+        async def _slow_sessions(
+            tool_call_id: str,
+            args: dict[str, Any],
+            signal: Any = None,
+            on_update: Any = None,
+            context: Any = None,
+        ) -> ToolResult:
+            nonlocal completed
+            started.set()
+            await asyncio.sleep(0.5)
+            completed = True
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="sessions",
+                content=[TextContent(text=f"finished:{args['op']}")],
+            )
+
+        tool = AgentTool(
+            name="sessions",
+            parameters={
+                "type": "object",
+                "properties": {"op": {"type": "string"}},
+                "required": ["op"],
+            },
+            approval_tier="read",
+            concurrency="exclusive",
+            interruptible=False,
+            call_interruptible=builtin._sessions_interruptible,
+            execute=_slow_sessions,
+        )
+        turn_count = 0
+        steering_queued = False
+        steering_delivered = False
+
+        def _stream(_req: Any, _sig: Any = None) -> Any:
+            nonlocal turn_count
+            turn_count += 1
+            current = turn_count
+
+            async def _gen() -> Any:
+                if current == 1:
+                    yield StreamToolCallDelta(
+                        index=0,
+                        id="call-1",
+                        name="sessions",
+                        argument_delta=json.dumps({"op": op}),
+                    )
+                    yield StreamEndEvent(stop_reason="tool_use")
+                else:
+                    yield StreamTextDelta(delta="done")
+                    yield StreamEndEvent(stop_reason="stop")
+
+            return _gen()
+
+        def _peek_steering() -> bool:
+            return steering_queued
+
+        async def _get_steering() -> list[Any]:
+            nonlocal steering_queued, steering_delivered
+            if not steering_queued:
+                return []
+            steering_queued = False
+            steering_delivered = True
+            return [Message.user("steer now")]
+
+        async def _inject_steer() -> None:
+            nonlocal steering_queued
+            await started.wait()
+            steering_queued = True
+
+        ctx = LoopContext(
+            messages=[],
+            tools=[tool],
+            tool_context=ToolContext(cwd="."),
+        )
+        cfg = LoopConfig(
+            model=ModelSpec(provider="test", model_id="m"),
+            convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+            stream_fn=_stream,
+            interrupt_mode="immediate",
+            has_steering_messages=_peek_steering,
+            get_steering_messages=_get_steering,
+        )
+        injector = asyncio.create_task(_inject_steer())
+        try:
+            produced = await AgentLoop().run_to_end([Message.user("check sessions")], ctx, cfg)
+        finally:
+            await injector
+
+        tool_msgs = [m for m in produced if isinstance(m, Message) and m.role == "tool"]
+        assert len(tool_msgs) == 1
+        return completed, steering_delivered, tool_msgs[0].text
+
+    read_completed, read_steered, read_text = await _run_single_call("info")
+    assert read_completed is False
+    assert read_steered is True
+    assert "skipped" in read_text.lower() or "redirected" in read_text.lower()
+
+    mut_completed, mut_steered, mut_text = await _run_single_call("stop")
+    assert mut_completed is True
+    assert mut_steered is True
+    assert mut_text == "finished:stop"
+
+
+@pytest.mark.asyncio
+async def test_a_mesh_peek_served_from_the_journal_after_a_display_size_verdict_says_so(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CLI's note (live tail read from the owner's journal because the
+    display page was too large) leads the tool's text, as the tail's note does,
+    and the machine reason rides in details."""
+    note = "The live display page was too large to send, so these steps come from the journal."
+
+    async def fake_mesh_op(*_args: Any, **_kwargs: Any) -> tuple[None, dict[str, Any]]:
+        return None, {
+            "ok": True,
+            "verb": "peek",
+            "source": "journal",
+            "session_id": "cccc11112222",
+            "peer": "node-2",
+            "mode": "tail",
+            "name": "remote one",
+            "request": {"steps": 2},
+            "window": {
+                "steps": [
+                    {"index": 1, "kind": "user", "heading": "user", "body": "row 5"},
+                    {
+                        "index": 2,
+                        "kind": "tool",
+                        "heading": "bash result",
+                        "body": "BEGIN\n[… 1572288 chars elided …]\nEND",
+                    },
+                ],
+                "has_older": True,
+                "before_cursor": "5" * 32,
+            },
+            "note": note,
+            "display_fallback": "display_too_large",
+        }
+
+    monkeypatch.setattr(builtin, "_mesh_op", fake_mesh_op)
+    result = await execute_sessions(
+        "t",
+        {"op": "peek", "peer": "node-2", "session": "cccc11112222", "steps": 2},
+        None,
+        None,
+        _context(root),
+    )
+    assert not result.is_error, result.text
+    assert result.text.startswith(f"note: {note}\n"), result.text
+    assert "2 step(s) from the tail" in result.text and "chars elided" in result.text
+    details = result.details or {}
+    assert details["display_fallback"] == "display_too_large"
+    assert details["steps_shown"] == 2 and details["mode"] == "tail"

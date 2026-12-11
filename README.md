@@ -79,10 +79,10 @@ teams. `esc` stops the agent, `/help` lists commands, `lop update` upgrades.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./static/team-run-hero-2x-dark.webp">
     <source media="(prefers-color-scheme: light)" srcset="./static/team-run-hero-2x-light.webp">
-    <img src="./static/team-run-hero-2x-light.webp" alt="Local Operator desktop demo: the sidebar lists the Product team and its agents, the manager coordinates checkout recovery, and a draft is open in the inset composer." width="720">
+    <img src="./static/team-run-hero-2x-light.webp" alt="Local Operator desktop demo: the sidebar lists agents and teams including product-team with Checkout recovery pinned, the manager coordinates checkout recovery across coder, designer, and reviewer subagents, the right-hand Overview card tracks the active project, 3 running subagents, pull request #418, and files, and a follow-up draft is open in the inset composer." width="720">
   </picture>
 </p>
-<p align="center"><i>Staged desktop UI demo: the Product team’s manager splits checkout recovery work among UX, design, and coding agents.</i></p>
+<p align="center"><i>Staged desktop UI demo: the Product team’s manager splits checkout recovery work among coding, design, and review agents while the right-hand Overview card tracks active subagents, PR #418, and touched files.</i></p>
 
 <p align="center">
   <img src="./static/tui-welcome.png" alt="The Local Operator terminal UI welcome screen with tips and the composer ready for a first prompt" width="860">
@@ -116,7 +116,7 @@ The app bundles its own backend (or uses an existing `lop` install). It checks
 GitHub Releases for new versions and installs one when you confirm.
 
 <p align="center">
-  <img src="./static/ui-media-in-conversation.png" alt="A desktop app conversation with images inline: a pasted chart, a tool receipt for the plotting script, and the bar chart the agent rendered above its write-up" width="720">
+  <img src="./static/ui-media-in-conversation.png" alt="A desktop app conversation with images inline: a pasted chart, a collapsed work summary and rendered bar chart above the agent's write-up, and the right-hand Overview card listing the generated chart and report files" width="720">
 </p>
 
 More → [desktop app guide](docs/guide/desktop-app.md)
@@ -136,11 +136,11 @@ More → [desktop app guide](docs/guide/desktop-app.md)
   `lop teams` manage them from a shell.
 
 <p align="center">
-  <img src="./static/ui-subagents.png" alt="The desktop app's run pane during a fan-out: concurrent subagents, each with its role, elapsed time, context use and spend, above a shared to-do list" width="720">
+  <img src="./static/ui-subagents.png" alt="The desktop app's right-hand canvas during a fan-out: tabbed concurrent subagents beside the parent conversation, with the active reviewer tab showing its role, elapsed time, context use, spend, live transcript, and a composer to message the subagent directly" width="720">
 </p>
 
 <p align="center">
-  <img src="./static/ui-teams.png" alt="The desktop app's Agents and teams page with a team open: its manager, members with counts, collaboration instructions and project brief" width="720">
+  <img src="./static/ui-teams.png" alt="The desktop app's Teams view with release-crew open: its manager, members with counts, model and effort override table, purpose, collaboration instructions, and an inline composer to ask for changes" width="720">
 </p>
 
 More → [organizations guide](docs/guide/organizations.md#agent-organizations) ·
@@ -261,6 +261,7 @@ chain. `/usage` shows quota windows and spend, `/failovers` the cascade.
 | Z.AI (GLM) | `lop login zai-oauth` (GLM Coding Plan), or `ZAI_API_KEY` |
 | Qwen (Alibaba) | `lop login alibaba-token-plan-oauth`, or API key |
 | Meta Muse Code (unofficial) | `lop login meta-muse` ([limitations](docs/META_MUSE.md)) |
+| Meta Model API (pay-as-you-go) | `lop login meta`, or `META_API_KEY` ([guide](docs/META_MODEL_API.md)) |
 | Google Gemini · DeepSeek · Mistral | `GOOGLE_AI_STUDIO_API_KEY` · `DEEPSEEK_API_KEY` · `MISTRAL_API_KEY` |
 | OpenRouter · Radient | `OPENROUTER_API_KEY` · `lop login radient` (automatic per-step model selection) |
 | LM Studio, Ollama, vLLM, llama.cpp, OpenAI-compatible | `/login`, your own server, optional token ([guide](docs/LOCAL_PROVIDERS.md)) |

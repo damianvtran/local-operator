@@ -128,6 +128,9 @@ def _query(params: dict[str, str]) -> library_service.Query:
     tag_mode = params.get("tag_mode") or "all"
     if tag_mode not in TAG_MODES:
         raise library_service.InvalidFilter("tag_mode")
+    scope = params.get("scope") or "all"
+    if scope not in library_service.SCOPES:
+        raise library_service.InvalidFilter("scope")
     session = params.get("session") or None
     if session is not None and not library_service.SESSION_ID_SHAPE.match(session):
         raise library_service.InvalidFilter("session")
@@ -156,6 +159,7 @@ def _query(params: dict[str, str]) -> library_service.Query:
         favorite=_flag(params.get("favorite"), "favorite"),
         session=session,
         session_ids=session_ids,
+        scope=scope,
         sort=sort,
         order=order,
         limit=_limit(params.get("limit")),

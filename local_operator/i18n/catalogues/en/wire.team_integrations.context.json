@@ -39,6 +39,11 @@
     "role": "ask detail line",
     "tone": "plain"
   },
+  "wire.team_integrations.ask.details.settings": {
+    "note": "{settings} is a semicolon-separated list of technical field changes such as 'wake_min_severity: sev2 → sev3' or 'allow_deterministic_runbooks: false → true'; the field names and values stay English.",
+    "role": "ask detail line",
+    "tone": "plain"
+  },
   "wire.team_integrations.ask.enable_hook.question": {
     "note": "{source} is a monitoring product identifier (datadog, grafana, alertmanager, incidentio, generic) and stays as is. {hook_name} is the automation name and {app_name} is the integration app name; keep the typographic quotes around both. {org_name} is the Radient organization name. Approving switches the automation from off to on so incoming alerts start delivering to its channels.",
     "role": "ask question title",
@@ -56,6 +61,11 @@
   },
   "wire.team_integrations.ask.rotate_token.question": {
     "note": "Asks whether to replace an existing app token. {token_id} is an identifier like itk_0123… and stays as is.",
+    "role": "ask question title",
+    "tone": "plain"
+  },
+  "wire.team_integrations.ask.update_channel.question": {
+    "note": "{channel} is a channel name already prefixed with '#'. {app_name} is the integration app name; keep the typographic quotes around it. {org_name} is the Radient organization name. Approving widens the app's channel settings (such as wake severity threshold, configured agent mentions, or deterministic runbooks).",
     "role": "ask question title",
     "tone": "plain"
   },

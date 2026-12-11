@@ -732,3 +732,588 @@ async def test_stale_flush_prunes_and_journals_elided_duplicates_on_anchor_prune
         assert wire_img_ids == ["t7", "t8"]
     finally:
         await resumed_session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrome_and_highlights(
+    tmp_path,
+):
+    """Wire elision on ``captured_frame`` streams uses exact pre-compression
+    ``source_sha256`` ONLY: byte-identical frames are elided with frozen prefix
+    stability, while top-bar changes (browser tab / dirty title ``*``), bottom-bar
+    changes (sheet tab / status bar), and subtle low-contrast selection highlights
+    (luma delta < 48) ALWAYS ship full pixels, and already-sent frames are never
+    retroactively mutated."""
+    import hashlib
+    import io
+    import time
+
+    from PIL import Image, ImageDraw
+
+    from local_operator.harness.types import AgentTool, StreamToolCallDelta, Usage
+    from local_operator.mcp.tool_bridge import CAPTURE_CLAIM_META_KEY, format_mcp_result
+
+    def _desktop_png(
+        *,
+        top_tab_active: bool = False,
+        bottom_sheet_active: bool = False,
+        subtle_highlight: bool = False,
+    ) -> bytes:
+        img = Image.new("RGB", (640, 360), (242, 244, 248))
+        draw = ImageDraw.Draw(img)
+        # Top 4% (0..14px) tab/title strip; bottom 5% (342..360px) sheet/status strip.
+        draw.rectangle((0, 0, 640, 12), fill=(32, 36, 44))
+        if top_tab_active:
+            draw.rectangle((80, 2, 180, 11), fill=(255, 255, 255))
+        draw.rectangle((0, 344, 640, 360), fill=(28, 32, 40))
+        if bottom_sheet_active:
+            draw.rectangle((40, 346, 140, 358), fill=(245, 248, 252))
+        draw.rectangle((40, 36, 600, 320), fill=(255, 255, 255), outline=(180, 186, 196))
+        if subtle_highlight:
+            # Subtle light-mode selection highlight (luma delta ~21 < 48).
+            draw.rectangle((80, 100, 320, 126), fill=(221, 232, 250))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    png_base = _desktop_png()
+    png_top_change = _desktop_png(top_tab_active=True)
+    png_bottom_change = _desktop_png(bottom_sheet_active=True)
+    png_subtle = _desktop_png(subtle_highlight=True)
+    assert (
+        len(
+            {
+                hashlib.sha256(p).hexdigest()
+                for p in (png_base, png_top_change, png_bottom_change, png_subtle)
+            }
+        )
+        == 4
+    )
+
+    frames = [
+        ("r1", base64.b64encode(png_base).decode("ascii")),
+        ("r2", base64.b64encode(png_base).decode("ascii")),  # exact duplicate -> elide
+        ("r3", base64.b64encode(png_top_change).decode("ascii")),  # top 4% change -> keep pixels
+        (
+            "r4",
+            base64.b64encode(png_bottom_change).decode("ascii"),
+        ),  # bottom 5% change -> keep pixels
+        (
+            "r5",
+            base64.b64encode(png_subtle).decode("ascii"),
+        ),  # subtle <48 luma highlight -> keep pixels
+    ]
+
+    async def execute_shot(tool_call_id, args, signal, on_update, context):
+        rev, b64 = frames.pop(0)
+        return format_mcp_result(
+            {
+                "content": [
+                    {"type": "text", "text": f"captured {rev}"},
+                    {
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/png",
+                        "_meta": {
+                            CAPTURE_CLAIM_META_KEY: {"stream_id": "screen", "revision_id": rev}
+                        },
+                    },
+                ],
+                "isError": False,
+            },
+            tool_call_id=tool_call_id,
+            tool_name="mcp__desktop_screenshot",
+            producer_scope="mcp:sess:desktop:screenshot",
+        )
+
+    shot_tool = AgentTool(
+        name="mcp__desktop_screenshot",
+        description="Capture desktop screen",
+        parameters={"type": "object", "properties": {}},
+        execute=execute_shot,
+    )
+
+    class FiveShotStream:
+        def __init__(self) -> None:
+            self.sent_messages: list[list[Message]] = []
+
+        def __call__(self, request, signal):
+            self.sent_messages.append([m.model_copy(deep=True) for m in request.messages])
+            idx = len(self.sent_messages)
+
+            async def gen():
+                if idx <= 5:
+                    yield StreamToolCallDelta(
+                        index=0,
+                        id=f"c{idx}",
+                        name="mcp__desktop_screenshot",
+                        argument_delta="{}",
+                    )
+                    yield StreamEndEvent(
+                        stop_reason="toolUse",
+                        usage=Usage(input_tokens=5_000, output_tokens=20, context_tokens=5_000),
+                    )
+                else:
+                    yield StreamTextDelta(delta="done inspecting")
+                    yield StreamEndEvent(
+                        stop_reason="endTurn",
+                        usage=Usage(input_tokens=6_000, output_tokens=20, context_tokens=6_000),
+                    )
+
+            return gen()
+
+    stream = FiveShotStream()
+    session = Session(
+        model=VISION_MODEL,
+        stream_fn=stream,
+        tools=[shot_tool],
+        transcript=Transcript(tmp_path / "exact-sha-dup-elide"),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
+    )
+    session._last_provider_request_ms = int(time.time() * 1000)
+    try:
+        await session.prompt("watch screen")
+        assert len(stream.sent_messages) == 6
+
+        # Request 2 (after r1): r1 carries real pixels.
+        req2_tools = [m for m in stream.sent_messages[1] if m.role == "tool"]
+        assert any(isinstance(b, ImageContent) for b in req2_tools[0].content)
+
+        # Request 3 (after exact duplicate r2): r2 is elided with frozen prefix stability.
+        req3_msgs = stream.sent_messages[2]
+        req3_tools = [m for m in req3_msgs if m.role == "tool"]
+        assert [m.model_dump() for m in req3_msgs[: len(stream.sent_messages[1])]] == [
+            m.model_dump() for m in stream.sent_messages[1]
+        ]
+        assert not any(isinstance(b, ImageContent) for b in req3_tools[1].content)
+        assert "Unchanged capture on stream 'screen'" in req3_tools[1].text
+
+        # Requests 4, 5, 6 (top-bar change, bottom-bar change, subtle highlight):
+        # ALL THREE ship full pixels while keeping the frozen elision of r2 prefix-stable.
+        for req_idx, tool_idx in ((3, 2), (4, 3), (5, 4)):
+            cur_msgs = stream.sent_messages[req_idx]
+            prev_msgs = stream.sent_messages[req_idx - 1]
+            assert [m.model_dump() for m in cur_msgs[: len(prev_msgs)]] == [
+                m.model_dump() for m in prev_msgs
+            ], f"sent prefix drifted at request {req_idx + 1}"
+            cur_tools = [m for m in cur_msgs if m.role == "tool"]
+            assert not any(isinstance(b, ImageContent) for b in cur_tools[1].content)
+            assert any(
+                isinstance(b, ImageContent) for b in cur_tools[tool_idx].content
+            ), f"real UI change at r{tool_idx + 1} was falsely elided"
+
+        # Anchor-loss rematerialization: if r1 (sha=base) leaves history while only
+        # r3 (sha=top_change) survives on the same stream, r2 MUST rematerialize pixels.
+        from local_operator.harness.types import AgentMessage
+
+        canonical_tools = [
+            m for m in session._context.messages if isinstance(m, Message) and m.role == "tool"
+        ]
+        trimmed: list[AgentMessage] = [
+            Message.user("trimmed"),
+            Message.assistant("a2"),
+            canonical_tools[1],  # r2 (sha=base, previously elided)
+            Message.assistant("a3"),
+            canonical_tools[2],  # r3 (sha=top_change, different pixels)
+        ]
+        out_trimmed = session._render_history(trimmed, read_only=True)
+        assert any(isinstance(b, ImageContent) for b in out_trimmed[2].content)
+        assert any(isinstance(b, ImageContent) for b in out_trimmed[4].content)
+
+        # Forward-only invariant (MINOR-1): even if a LATER frame (r6) carries the
+        # same SHA as r2 after r1 was dropped, r2 must rematerialize because no
+        # PRIOR unpruned frame with that SHA precedes r2.
+        later_same = canonical_tools[0].model_copy(
+            update={"id": "later-same-base", "tool_call_id": "c-later-same"}
+        )
+        sliced_with_future_dup: list[AgentMessage] = [
+            Message.user("sliced"),
+            Message.assistant("a2"),
+            canonical_tools[1],  # r2 (sha=base, anchor=r1 now missing)
+            Message.assistant("a3"),
+            canonical_tools[2],  # r3 (sha=top_change)
+            Message.assistant("a4"),
+            later_same,  # future frame with sha=base
+        ]
+        out_sliced = session._render_history(sliced_with_future_dup, read_only=True)
+        assert any(isinstance(b, ImageContent) for b in out_sliced[2].content)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_read_image_exact_sha_duplicate_elided_and_rematerialized(tmp_path) -> None:
+    """Repeated ``read`` of an unchanged image path elides duplicate wire pixels,
+    while modified bytes at the same path or different paths stay full pixels,
+    and canonical pixels rematerialize if the original anchor leaves history."""
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from local_operator.harness.types import AgentMessage, ToolContext
+    from local_operator.tools.builtin import execute_read
+
+    img_a = tmp_path / "chart.png"
+    img_b = tmp_path / "other.png"
+    buf_a = io.BytesIO()
+    Image.new("RGB", (128, 128), (20, 90, 180)).save(buf_a, format="PNG")
+    raw_a = buf_a.getvalue()
+    img_a.write_bytes(raw_a)
+
+    buf_b = io.BytesIO()
+    Image.new("RGB", (128, 128), (180, 40, 20)).save(buf_b, format="PNG")
+    raw_b = buf_b.getvalue()
+    img_b.write_bytes(raw_b)
+
+    ctx = ToolContext(cwd=str(tmp_path), session_id="read-dedup-test")
+    res_a1 = await execute_read("tc-r1", {"path": str(img_a)}, None, None, ctx)
+    img_blk_a1 = next(b for b in res_a1.content if isinstance(b, ImageContent))
+    assert img_blk_a1.captured_frame is None
+    assert img_blk_a1.source_sha256 == hashlib.sha256(raw_a).hexdigest()
+
+    res_a2 = await execute_read("tc-r2", {"path": str(img_a)}, None, None, ctx)
+    assert any(isinstance(b, ImageContent) for b in res_a2.content)
+
+    res_b1 = await execute_read("tc-r3", {"path": str(img_b)}, None, None, ctx)
+    assert any(isinstance(b, ImageContent) for b in res_b1.content)
+
+    # Modify chart.png on disk by 1 pixel -> must NOT elide.
+    mod = Image.open(io.BytesIO(raw_a))
+    mod.putpixel((10, 10), (255, 255, 255))
+    buf_mod = io.BytesIO()
+    mod.save(buf_mod, format="PNG")
+    img_a.write_bytes(buf_mod.getvalue())
+    res_a3 = await execute_read("tc-r4", {"path": str(img_a)}, None, None, ctx)
+    img_blk_a3 = next(b for b in res_a3.content if isinstance(b, ImageContent))
+    assert img_blk_a3.source_sha256 != img_blk_a1.source_sha256
+
+    session = make_session(tmp_path / "sess_read_dedup", ScriptedStream(["ok"]))
+    try:
+        m_a1 = Message(
+            id="r-a1",
+            role="tool",
+            tool_call_id="tc-r1",
+            tool_name="read",
+            content=res_a1.content,
+            provider_payload={"details": res_a1.details},
+        )
+        m_a2 = Message(
+            id="r-a2",
+            role="tool",
+            tool_call_id="tc-r2",
+            tool_name="read",
+            content=res_a2.content,
+            provider_payload={"details": res_a2.details},
+        )
+        m_b1 = Message(
+            id="r-b1",
+            role="tool",
+            tool_call_id="tc-r3",
+            tool_name="read",
+            content=res_b1.content,
+            provider_payload={"details": res_b1.details},
+        )
+        m_a3 = Message(
+            id="r-a3",
+            role="tool",
+            tool_call_id="tc-r4",
+            tool_name="read",
+            content=res_a3.content,
+            provider_payload={"details": res_a3.details},
+        )
+        # 1. Exact duplicate read of chart.png after an assistant turn is elided.
+        hist1: list[AgentMessage] = [
+            Message.user("inspect"),
+            Message.assistant("reading"),
+            m_a1,
+            Message.assistant("again"),
+            m_a2,
+        ]
+        out1 = session._render_history(hist1)
+        assert any(isinstance(b, ImageContent) for b in out1[2].content)
+        assert not any(isinstance(b, ImageContent) for b in out1[4].content)
+        assert any("Unchanged image read" in getattr(b, "text", "") for b in out1[4].content)
+
+        # 2. Reading a different file (other.png) and a modified chart.png stay full pixels,
+        #    while the frozen elision of m_a2 stays elided (cache-stable prefix!).
+        hist2: list[AgentMessage] = [
+            *hist1,
+            Message.assistant("other"),
+            m_b1,
+            Message.assistant("updated"),
+            m_a3,
+        ]
+        out2 = session._render_history(hist2)
+        assert not any(isinstance(b, ImageContent) for b in out2[4].content)
+        assert any(isinstance(b, ImageContent) for b in out2[6].content)
+        assert any(isinstance(b, ImageContent) for b in out2[8].content)
+
+        # 3. If the original anchor (m_a1) disappears from history while only the modified
+        #    chart.png (m_a3, different SHA) survives, m_a2 MUST rematerialize its pixels.
+        hist3: list[AgentMessage] = [
+            Message.user("trimmed"),
+            Message.assistant("again"),
+            m_a2,
+            Message.assistant("updated"),
+            m_a3,
+        ]
+        out3 = session._render_history(hist3)
+        assert any(isinstance(b, ImageContent) for b in out3[2].content)
+        assert any(isinstance(b, ImageContent) for b in out3[4].content)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_read_image_elision_sweep_no_resurrection_desync_or_chain_rematerialization(
+    tmp_path,
+) -> None:
+    """Regression for PR #4998 MAJOR-1 covering all four pruning interaction modes:
+
+    1. Short-path superseded read anchor + elided duplicate -> duplicate pruned
+       in both canonical history and transcript (no resurrection).
+    2. Long-path elided duplicate pruned directly by ``prune_tool_outputs`` on
+       ``swept`` -> canonical history synced with ``swept`` and transcript.
+    3. Unchanged ``s1 -> s2 (elided) -> s3 (elided)`` chain when ``s1`` is
+       pruned -> ``s2`` pruned, ONLY ``s3`` retains canonical pixels; and on
+       direct history trim without ``s1``, ``s2`` rematerializes ONCE while
+       ``s3`` stays elided via ``live_pixel_shas``.
+    4. Excess distinct read-image cap pruning ``d0`` -> ``d0_dup`` is also
+       pruned (never resurrects past the cap).
+    """
+    import io
+
+    from PIL import Image
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import AgentMessage, ToolContext, ToolResult
+    from local_operator.tools.builtin import execute_read
+
+    def _png(rgb: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (128, 128), rgb).save(buf, format="PNG")
+        return buf.getvalue()
+
+    ctx = ToolContext(cwd=str(tmp_path), session_id="read-sweep-test")
+
+    def _tool_msg(mid: str, tcid: str, res: ToolResult) -> Message:
+        return Message(
+            id=mid,
+            role="tool",
+            tool_call_id=tcid,
+            tool_name="read",
+            content=res.content,
+            provider_payload={"details": res.details},
+        )
+
+    # --- Mode 1 + 2: short-path & long-path superseded read with newer SHA ---
+    short_img = tmp_path / "a.png"
+    short_img.write_bytes(_png((10, 20, 30)))
+    long_dir = tmp_path / ("nested_" * 25)
+    long_dir.mkdir(parents=True, exist_ok=True)
+    long_img = long_dir / ("very_long_filename_" * 5 + ".png")
+    long_img.write_bytes(_png((40, 50, 60)))
+
+    r_s1 = await execute_read("tc-s1", {"path": str(short_img)}, None, None, ctx)
+    r_s2 = await execute_read("tc-s2", {"path": str(short_img)}, None, None, ctx)
+    short_img.write_bytes(_png((11, 21, 31)))
+    r_s3 = await execute_read("tc-s3", {"path": str(short_img)}, None, None, ctx)
+
+    r_l1 = await execute_read("tc-l1", {"path": str(long_img)}, None, None, ctx)
+    r_l2 = await execute_read("tc-l2", {"path": str(long_img)}, None, None, ctx)
+    long_img.write_bytes(_png((41, 51, 61)))
+    r_l3 = await execute_read("tc-l3", {"path": str(long_img)}, None, None, ctx)
+
+    session = make_session(tmp_path / "sess_sweep_12", ScriptedStream(["ok"]))
+    try:
+        m_s1 = _tool_msg("m-s1", "tc-s1", r_s1)
+        m_s2 = _tool_msg("m-s2", "tc-s2", r_s2)
+        m_s3 = _tool_msg("m-s3", "tc-s3", r_s3)
+        m_l1 = _tool_msg("m-l1", "tc-l1", r_l1)
+        m_l2 = _tool_msg("m-l2", "tc-l2", r_l2)
+        m_l3 = _tool_msg("m-l3", "tc-l3", r_l3)
+
+        # Freeze wire elisions on m_s2 and m_l2.
+        hist: list[AgentMessage] = [
+            Message.user("check"),
+            Message.assistant("r1"),
+            m_s1,
+            Message.assistant("r2"),
+            m_s2,
+        ]
+        out = session._render_history(hist)
+        assert not any(isinstance(b, ImageContent) for b in out[4].content)
+        hist.extend([Message.assistant("r3"), m_l1, Message.assistant("r4"), m_l2])
+        out = session._render_history(hist)
+        assert not any(isinstance(b, ImageContent) for b in out[8].content)
+        hist.extend(
+            [
+                Message.assistant("r5"),
+                m_s3,
+                Message.assistant("r6"),
+                m_l3,
+                Message.assistant("done"),
+            ]
+        )
+        session._context.messages = list(hist)
+        for msg in hist:
+            if isinstance(msg, Message):
+                await session._transcript.append_message(msg)
+
+        # Idle flush prunes superseded reads cleanly across canonical + swept + transcript.
+        session._last_provider_request_ms = 1
+        await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            session._render_for_compaction(),
+        )
+        # Canonical messages m_s1, m_s2, m_l1, m_l2 must ALL be pruned (no desync).
+        for pruned_msg in (m_s1, m_s2, m_l1, m_l2):
+            assert (pruned_msg.provider_payload or {}).get("pruned") is True
+            assert not any(isinstance(b, ImageContent) for b in pruned_msg.content)
+        # Only newest m_s3 and m_l3 keep pixels on subsequent render.
+        rendered = session._render_history(session._context.messages)
+        live_image_ids = [
+            m.id for m in rendered if any(isinstance(b, ImageContent) for b in m.content)
+        ]
+        assert live_image_ids == ["m-s3", "m-l3"]
+    finally:
+        await session.dispose()
+
+    # --- Mode 3: unchanged chain s1 -> s2 (elided) -> s3 (elided) ---
+    chain_img = tmp_path / "chain.png"
+    chain_img.write_bytes(_png((90, 90, 90)))
+    r_c1 = await execute_read("tc-c1", {"path": str(chain_img)}, None, None, ctx)
+    r_c2 = await execute_read("tc-c2", {"path": str(chain_img)}, None, None, ctx)
+    r_c3 = await execute_read("tc-c3", {"path": str(chain_img)}, None, None, ctx)
+
+    # 3a: direct history trim without s1 rematerializes ONLY s2 (s3 stays elided).
+    session_trim = make_session(tmp_path / "sess_chain_trim", ScriptedStream(["ok"]))
+    try:
+        m_c1 = _tool_msg("m-c1", "tc-c1", r_c1)
+        m_c2 = _tool_msg("m-c2", "tc-c2", r_c2)
+        m_c3 = _tool_msg("m-c3", "tc-c3", r_c3)
+        h: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a1"),
+            m_c1,
+            Message.assistant("a2"),
+            m_c2,
+        ]
+        session_trim._render_history(h)
+        h.extend([Message.assistant("a3"), m_c3])
+        out_full = session_trim._render_history(h)
+        assert not any(isinstance(b, ImageContent) for b in out_full[4].content)
+        assert not any(isinstance(b, ImageContent) for b in out_full[6].content)
+
+        trimmed: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a2"),
+            m_c2,
+            Message.assistant("a3"),
+            m_c3,
+        ]
+        out_trim = session_trim._render_history(trimmed)
+        assert any(isinstance(b, ImageContent) for b in out_trim[2].content)
+        assert not any(isinstance(b, ImageContent) for b in out_trim[4].content)
+    finally:
+        await session_trim.dispose()
+
+    # 3b: sweep prunes s1 & s2 while keeping ONLY newest s3 live.
+    session_chain = make_session(tmp_path / "sess_chain_sweep", ScriptedStream(["ok"]))
+    try:
+        m_c1 = _tool_msg("m-c1", "tc-c1", r_c1)
+        m_c2 = _tool_msg("m-c2", "tc-c2", r_c2)
+        m_c3 = _tool_msg("m-c3", "tc-c3", r_c3)
+        h2: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a1"),
+            m_c1,
+            Message.assistant("a2"),
+            m_c2,
+        ]
+        session_chain._render_history(h2)
+        h2.extend([Message.assistant("a3"), m_c3])
+        session_chain._render_history(h2)
+        h2.append(Message.assistant("done"))
+        session_chain._context.messages = list(h2)
+        for msg in h2:
+            if isinstance(msg, Message):
+                await session_chain._transcript.append_message(msg)
+
+        session_chain._last_provider_request_ms = 1
+        await session_chain._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            session_chain._render_for_compaction(),
+        )
+        assert (m_c1.provider_payload or {}).get("pruned") is True
+        assert (m_c2.provider_payload or {}).get("pruned") is True
+        assert not (m_c3.provider_payload or {}).get("pruned")
+        rendered_chain = session_chain._render_history(session_chain._context.messages)
+        live_chain_ids = [
+            m.id for m in rendered_chain if any(isinstance(b, ImageContent) for b in m.content)
+        ]
+        assert live_chain_ids == ["m-c3"]
+    finally:
+        await session_chain.dispose()
+
+    # --- Mode 4: excess distinct read-image cap prunes d0 AND d0_dup ---
+    from local_operator.compaction.pruning import (
+        STALE_TOOL_READ_IMAGES_KEEP,
+        STALE_TOOL_READ_IMAGES_TRIGGER,
+    )
+
+    session_cap = make_session(tmp_path / "sess_cap", ScriptedStream(["ok"]))
+    try:
+        imgs = []
+        for idx in range(STALE_TOOL_READ_IMAGES_TRIGGER):
+            p = tmp_path / f"distinct_{idx}.png"
+            p.write_bytes(_png(((idx * 17) % 256, (idx * 37) % 256, (200 - idx * 9) % 256)))
+            imgs.append(p)
+        r_d0 = await execute_read("tc-d0", {"path": str(imgs[0])}, None, None, ctx)
+        r_d0_dup = await execute_read("tc-d0d", {"path": str(imgs[0])}, None, None, ctx)
+        m_d0 = _tool_msg("m-d0", "tc-d0", r_d0)
+        m_d0_dup = _tool_msg("m-d0-dup", "tc-d0d", r_d0_dup)
+        hc: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a0"),
+            m_d0,
+            Message.assistant("a0d"),
+            m_d0_dup,
+        ]
+        out_cap0 = session_cap._render_history(hc)
+        assert not any(isinstance(b, ImageContent) for b in out_cap0[4].content)
+        for idx in range(1, STALE_TOOL_READ_IMAGES_TRIGGER):
+            ri = await execute_read(f"tc-d{idx}", {"path": str(imgs[idx])}, None, None, ctx)
+            hc.extend([Message.assistant(f"a{idx}"), _tool_msg(f"m-d{idx}", f"tc-d{idx}", ri)])
+        hc.append(Message.assistant("done"))
+        session_cap._context.messages = list(hc)
+        for msg in hc:
+            if isinstance(msg, Message):
+                await session_cap._transcript.append_message(msg)
+
+        session_cap._last_provider_request_ms = 1
+        await session_cap._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            session_cap._render_for_compaction(),
+        )
+        assert (m_d0.provider_payload or {}).get("pruned") is True
+        assert (m_d0_dup.provider_payload or {}).get("pruned") is True
+        rendered_cap = session_cap._render_history(session_cap._context.messages)
+        live_cap_ids = [
+            m.id for m in rendered_cap if any(isinstance(b, ImageContent) for b in m.content)
+        ]
+        expected_keep = [
+            f"m-d{idx}"
+            for idx in range(
+                STALE_TOOL_READ_IMAGES_TRIGGER - STALE_TOOL_READ_IMAGES_KEEP,
+                STALE_TOOL_READ_IMAGES_TRIGGER,
+            )
+        ]
+        assert live_cap_ids == expected_keep
+    finally:
+        await session_cap.dispose()

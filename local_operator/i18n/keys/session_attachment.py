@@ -25,5 +25,28 @@ def refusal() -> Msg:
     return Msg("session.attachment.refusal", {})
 
 
+def team_authority_missing(*, team: str) -> Msg:
+    return Msg("session.attachment.team_authority_missing", {"team": team})
+
+
+def team_definition_changed(*, team: str) -> Msg:
+    return Msg("session.attachment.team_definition_changed", {"team": team})
+
+
+def team_definition_changed_here(*, team: str, updated_at: str) -> Msg:
+    return Msg(
+        "session.attachment.team_definition_changed_here",
+        {"team": team, "updated_at": updated_at},
+    )
+
+
+def team_definition_missing(*, team: str) -> Msg:
+    return Msg("session.attachment.team_definition_missing", {"team": team})
+
+
+def team_restore_unverified() -> Msg:
+    return Msg("session.attachment.team_restore_unverified", {})
+
+
 def team_unrestored(*, team: str, reason: str) -> Msg:
     return Msg("session.attachment.team_unrestored", {"team": team, "reason": reason})

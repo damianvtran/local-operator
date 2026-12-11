@@ -65,6 +65,7 @@ def make_session(tmp_path) -> Session:
         stream_fn=OneShotStream(),
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
     )
 
@@ -395,6 +396,7 @@ async def test_repointing_the_session_model_moves_every_pin_on_a_sentinel_tier(
         stream_fn=OneShotStream(),
         tools=[],
         transcript=Transcript(tmp_path / "sess2"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
     )
     second_job = second.jobs.get(second._launch_subagent(label="b", prompt="go", effort="hi"))
@@ -921,6 +923,7 @@ async def test_initial_receipt_names_selected_child_not_parent_fallback(
         stream_fn=stream,
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
     )
     session._active_fallback = ModelSpec(
@@ -986,6 +989,7 @@ async def test_nested_initial_receipt_uses_immediate_parents_selected_model(tmp_
         stream_fn=stream,
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
     )
     root._active_fallback = ModelSpec(
@@ -1267,6 +1271,7 @@ def test_a_sentinel_tier_mapping_runs_the_session_model_at_its_effort(tmp_path, 
         stream_fn=OneShotStream(),
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
     )
 

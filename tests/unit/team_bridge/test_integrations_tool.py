@@ -41,6 +41,8 @@ APP = "iap_" + "a" * 32
 CHANNEL = "bcv_" + "c" * 32
 CHANNEL_CANARY = "bcv_" + "d" * 32
 HOOK = "ihk_" + "3" * 32
+AGENT_A = "bep_" + "1" * 32
+AGENT_B = "bep_" + "2" * 32
 BASE = 1_700_000_000_000
 
 
@@ -246,6 +248,66 @@ class FakeServer:
             if refused:
                 return refused
             return 201, {"installation": {"conversation_id": body["conversation_id"]}}
+        if method == "PATCH" and path.startswith(f"{root}/apps/{APP}/installations/"):
+            conv_id = path.rsplit("/", 1)[-1]
+            inst = next(
+                (row for row in self.installations if row.get("conversation_id") == conv_id),
+                None,
+            )
+            if inst is None:
+                return 404, {
+                    "error": "The integration resource was not found.",
+                    "code": "not_found",
+                }
+            ranks = {"none": 0, "sev1": 1, "sev2": 2, "": 2, "sev3": 3, "sev4": 4}
+            cur_wake = str(inst.get("wake_min_severity") or "") or "sev2"
+            next_wake = str(body["wake_min_severity"]) if "wake_min_severity" in body else cur_wake
+            if next_wake not in ("none", "sev1", "sev2", "sev3", "sev4"):
+                return 400, {"error": "unknown wake_min_severity", "code": "invalid_request"}
+            cur_mentions = sorted({str(m) for m in (inst.get("configured_mentions") or ()) if m})
+            next_mentions = (
+                sorted({str(m) for m in body["configured_mentions"] if m})
+                if "configured_mentions" in body
+                else cur_mentions
+            )
+            cur_runbooks = bool(inst.get("allow_deterministic_runbooks"))
+            next_runbooks = (
+                bool(body["allow_deterministic_runbooks"])
+                if "allow_deterministic_runbooks" in body
+                else cur_runbooks
+            )
+            widens = (
+                ranks[next_wake] > ranks[cur_wake]
+                or (next_runbooks and not cur_runbooks)
+                or bool(set(next_mentions) - set(cur_mentions))
+            )
+            narrows = (not widens) and (
+                ranks[next_wake] < ranks[cur_wake]
+                or (not next_runbooks and cur_runbooks)
+                or bool(set(cur_mentions) - set(next_mentions))
+            )
+            if widens:
+                if body.get("prepare"):
+                    return 200, {
+                        "prepared": True,
+                        "commitment": self._commit("patch_installation"),
+                    }
+                refused = self._consume(body, "patch_installation")
+                if refused:
+                    return refused
+            elif body.get("prepare"):
+                return 400, {"error": "nothing to prepare", "code": "invalid_request"}
+            elif body.get("confirmation_commitment"):
+                return 409, {
+                    "error": "This confirmation commitment has already been used or expired.",
+                    "code": "commitment_already_used",
+                }
+            if widens or narrows:
+                inst["wake_min_severity"] = next_wake
+                inst["configured_mentions"] = list(next_mentions)
+                inst["allow_deterministic_runbooks"] = next_runbooks
+                self.app_revision += 1
+            return 200, {"installation": dict(inst)}
         if method == "DELETE" and path.startswith(f"{root}/apps/{APP}/tokens/"):
             return 204, None
         return 404, {"error": "The integration resource was not found.", "code": "not_found"}
@@ -887,6 +949,7 @@ def test_get_app_returns_sanitized_metadata_and_zero_secrets(rig: Rig) -> None:
             "conversation_id": CHANNEL,
             "wake_min_severity": "critical",
             "allow_deterministic_runbooks": True,
+            "configured_mentions": [],
         }
     ]
     assert len(out["hooks"]) == 1
@@ -1328,3 +1391,553 @@ def test_disable_hook_runs_ungated_patch_and_refuses_invalid_ids(rig: Rig) -> No
     bad_app = rig.call(op="disable_hook", app_id="../bad", hook_id=HOOK)
     assert bad_app["state"] == "invalid"
     assert [c for c in rig.server.calls[before:] if c[0] == "PATCH"] == []
+
+
+# ---------------------------------------------------------------------------
+# update_channel (PATCH installation: widening consent, strict narrowing, no-op)
+# ---------------------------------------------------------------------------
+
+
+def _seed_installation(
+    rig: Rig,
+    *,
+    conversation_id: str = CHANNEL,
+    wake_min_severity: str = "sev2",
+    configured_mentions: list[str] | None = None,
+    allow_deterministic_runbooks: bool = False,
+    hook_status: str = "on",
+) -> dict[str, Any]:
+    _seed_hook(rig, status=hook_status)
+    inst: dict[str, Any] = {
+        "id": "ins_1",
+        "conversation_id": conversation_id,
+        "wake_min_severity": wake_min_severity,
+        "allow_deterministic_runbooks": allow_deterministic_runbooks,
+        "posting_revision": 7,
+    }
+    if configured_mentions is not None:
+        inst["configured_mentions"] = list(configured_mentions)
+    rig.server.installations = [inst]
+    return inst
+
+
+def test_update_channel_helpers_and_routing() -> None:
+    assert integ.gated_method("update_channel") == "PATCH"
+    assert (
+        integ.gated_path(TENANT, "update_channel", {"app_id": APP, "conversation_id": CHANNEL})
+        == f"/tenants/{TENANT}/integrations/apps/{APP}/installations/{CHANNEL}"
+    )
+    assert [integ.wake_severity_rank(s) for s in ("none", "sev1", "sev2", "sev3", "sev4")] == [
+        0,
+        1,
+        2,
+        3,
+        4,
+    ]
+    assert integ.wake_severity_rank("") == 2
+    assert integ.wake_severity_rank(None) == 2
+    assert integ.check_wake_min_severity("sev3") == "sev3"
+    for bad_sev in ("", "critical", "SEV2", "p1", None):
+        with pytest.raises(integ.IntegrationRefusal) as exc:
+            integ.check_wake_min_severity(bad_sev)
+        assert exc.value.state == "invalid"
+
+    assert integ.check_configured_mentions([]) == []
+    assert integ.check_configured_mentions([AGENT_B, AGENT_A, AGENT_B]) == [AGENT_A, AGENT_B]
+    for bad_ep in ("", "bep_", "not_bep_123", "bep_../x", "bep_a b", "bep_" + "a" * 61):
+        with pytest.raises(integ.IntegrationRefusal) as exc:
+            integ.check_configured_mentions([bad_ep])
+        assert exc.value.state == "invalid"
+    too_many = [f"bep_agent_{i:02d}" for i in range(integ.MAX_CONFIGURED_MENTIONS + 1)]
+    with pytest.raises(integ.IntegrationRefusal) as exc:
+        integ.check_configured_mentions(too_many)
+    assert exc.value.state == "invalid"
+
+
+def test_get_app_filters_malformed_configured_mentions_and_normalizes_omitted(rig: Rig) -> None:
+    inst_secret = "rdi_at_" + "mentions_secret_never_shown"
+    _seed_hook(rig, status="on")
+    rig.server.installations = [
+        {
+            "id": "ins_malformed",
+            "conversation_id": CHANNEL,
+            "wake_min_severity": "sev2",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": [
+                AGENT_A,
+                "SYNTHETIC_NON_ENDPOINT_VALUE",
+                "bep_",
+                "bep_bad space",
+                f"{AGENT_B}\nSettings: unchanged",
+                "bep_" + "a" * 61,
+                123,
+                None,
+                {"id": AGENT_B},
+                AGENT_B,
+            ],
+            "secret": inst_secret,
+            "secret_hash": "sha256:mentionshash",
+            "token_hash": "sha256:mentionstokenhash",
+        },
+        {
+            "id": "ins_omitted",
+            "conversation_id": CHANNEL_CANARY,
+            "wake_min_severity": "sev1",
+            "allow_deterministic_runbooks": False,
+        },
+        {
+            "id": "ins_null",
+            "conversation_id": CHANNEL_CANARY,
+            "wake_min_severity": "none",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": None,
+        },
+    ]
+    out = rig.call(op="get_app", app_id=APP)
+    assert out["ok"] is True
+    assert out["installations"] == [
+        {
+            "id": "ins_malformed",
+            "conversation_id": CHANNEL,
+            "wake_min_severity": "sev2",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": [AGENT_A, AGENT_B],
+        },
+        {
+            "id": "ins_omitted",
+            "conversation_id": CHANNEL_CANARY,
+            "wake_min_severity": "sev1",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": [],
+        },
+        {
+            "id": "ins_null",
+            "conversation_id": CHANNEL_CANARY,
+            "wake_min_severity": "none",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": [],
+        },
+    ]
+    transcript = rig.transcript_text()
+    assert "SYNTHETIC_NON_ENDPOINT_VALUE" not in transcript
+    assert inst_secret not in transcript
+    assert "mentionshash" not in transcript
+    assert "mentionstokenhash" not in transcript
+
+
+def test_update_channel_widening_severity_full_two_step_consent_lifecycle(rig: Rig) -> None:
+    _seed_installation(rig, wake_min_severity="sev2", hook_status="on")
+    args = {
+        "op": "update_channel",
+        "app_id": APP,
+        "channel_ids": [CHANNEL],
+        "wake_min_severity": "sev3",
+    }
+    first = rig.call(**args)
+    assert first["ok"] is True
+    assert first["state"] == "queued"
+    assert first["app_id"] == APP and first["conversation_id"] == CHANNEL
+
+    prepare_calls = [
+        (m, p, b)
+        for (m, p, b) in rig.server.calls
+        if p.endswith(f"/installations/{CHANNEL}") and (b or {}).get("prepare")
+    ]
+    assert prepare_calls == [
+        (
+            "PATCH",
+            f"/tenants/{TENANT}/integrations/apps/{APP}/installations/{CHANNEL}",
+            {"wake_min_severity": "sev3", "prepare": True},
+        )
+    ]
+    assert rig.mutating_calls() == []
+
+    record = rig.queue.find(first["ask_id"])
+    assert record is not None and record["status"] == "open"
+    question = record["questions"][0]
+    text_body = question["question"]
+    assert "Update #alerts-prod settings for “Alertmanager” in Acme?" in text_body
+    assert "Channels: #alerts-prod" in text_body
+    assert "Settings: wake_min_severity: sev2 → sev3" in text_body
+    assert "Credential: none." in text_body
+    assert [o["label"] for o in question["options"]] == ["Cancel", "Approve"]
+    assert question.get("recommended") is None
+
+    # Repeat before answer reuses open card without hitting prepare again.
+    before = len(rig.server.calls)
+    reused = rig.call(**args)
+    assert reused["state"] == "queued" and reused["ask_id"] == first["ask_id"]
+    assert [c for c in rig.server.calls[before:] if c[1] != "/messaging/status"] == []
+
+    # Human approves -> confirmed PATCH updates installation while preserving active hook.
+    frozen = rig.consent(first["ask_id"])["commitment"]
+    rig.answer(first["ask_id"], "Approve")
+    done = rig.call(**args)
+    assert done["ok"] is True
+    assert done["op"] == "update_channel"
+    assert done["state"] == "done"
+    assert done["installation"] == {
+        "id": "ins_1",
+        "conversation_id": CHANNEL,
+        "wake_min_severity": "sev3",
+        "allow_deterministic_runbooks": False,
+        "configured_mentions": [],
+    }
+    assert rig.server.hooks[0]["status"] == "on"
+    assert rig.server.installations[0]["posting_revision"] == 7
+    confirmed = [
+        (m, p, b)
+        for (m, p, b) in rig.server.calls
+        if p.endswith(f"/installations/{CHANNEL}") and not (b or {}).get("prepare")
+    ]
+    assert confirmed == [
+        (
+            "PATCH",
+            f"/tenants/{TENANT}/integrations/apps/{APP}/installations/{CHANNEL}",
+            {
+                "wake_min_severity": "sev3",
+                "confirmation_commitment": frozen,
+                "ask_ref": f"lop:s1:{first['ask_id']}",
+            },
+        )
+    ]
+
+    # Repeating the exact same call after completion short-circuits as an effective no-op.
+    before_noop = len(rig.server.calls)
+    noop = rig.call(**args)
+    assert noop["ok"] is True and noop["unchanged"] is True
+    assert [c for c in rig.server.calls[before_noop:] if c[0] == "PATCH"] == []
+
+
+@pytest.mark.parametrize(
+    ("initial", "update", "expected_snippet"),
+    [
+        (
+            {"configured_mentions": []},
+            {"configured_mentions": [AGENT_A]},
+            f"configured_mentions: none → {AGENT_A}",
+        ),
+        (
+            {"allow_deterministic_runbooks": False},
+            {"allow_deterministic_runbooks": True},
+            "allow_deterministic_runbooks: false → true",
+        ),
+        (
+            {
+                "wake_min_severity": "sev3",
+                "configured_mentions": [AGENT_A],
+                "allow_deterministic_runbooks": False,
+            },
+            {
+                "wake_min_severity": "sev2",  # narrows
+                "allow_deterministic_runbooks": True,  # widens -> overall widening!
+            },
+            "wake_min_severity: sev3 → sev2; allow_deterministic_runbooks: false → true",
+        ),
+        (
+            {"configured_mentions": [AGENT_A]},
+            {"configured_mentions": [AGENT_B]},  # removes A, adds B -> widening!
+            f"configured_mentions: {AGENT_A} → {AGENT_B}",
+        ),
+    ],
+)
+def test_update_channel_widening_and_mixed_axes_require_consent_card(
+    rig: Rig,
+    initial: dict[str, Any],
+    update: dict[str, Any],
+    expected_snippet: str,
+) -> None:
+    _seed_installation(rig, **initial)
+    args = {"op": "update_channel", "app_id": APP, "channel_ids": [CHANNEL], **update}
+    first = rig.call(**args)
+    assert first["state"] == "queued", first
+    record = rig.queue.find(first["ask_id"])
+    assert record is not None
+    assert expected_snippet in record["questions"][0]["question"]
+    assert rig.mutating_calls() == []
+
+    rig.answer(first["ask_id"], "Approve")
+    done = rig.call(**args)
+    assert done["ok"] is True and done["state"] == "done"
+    assert rig.server.hooks[0]["status"] == "on"
+
+
+@pytest.mark.parametrize(
+    ("initial", "update", "expected_inst"),
+    [
+        (
+            {"wake_min_severity": "sev3"},
+            {"wake_min_severity": "sev2"},
+            {
+                "wake_min_severity": "sev2",
+                "configured_mentions": [],
+                "allow_deterministic_runbooks": False,
+            },
+        ),
+        (
+            {"wake_min_severity": ""},  # effective sev2 -> sev1 narrows
+            {"wake_min_severity": "sev1"},
+            {
+                "wake_min_severity": "sev1",
+                "configured_mentions": [],
+                "allow_deterministic_runbooks": False,
+            },
+        ),
+        (
+            {"configured_mentions": [AGENT_A, AGENT_B]},
+            {"configured_mentions": [AGENT_A]},
+            {
+                "wake_min_severity": "sev2",
+                "configured_mentions": [AGENT_A],
+                "allow_deterministic_runbooks": False,
+            },
+        ),
+        (
+            {"configured_mentions": [AGENT_A]},
+            {"configured_mentions": []},  # explicit empty list clears mentions
+            {
+                "wake_min_severity": "sev2",
+                "configured_mentions": [],
+                "allow_deterministic_runbooks": False,
+            },
+        ),
+        (
+            {"allow_deterministic_runbooks": True},
+            {"allow_deterministic_runbooks": False},
+            {
+                "wake_min_severity": "sev2",
+                "configured_mentions": [],
+                "allow_deterministic_runbooks": False,
+            },
+        ),
+    ],
+)
+def test_update_channel_strict_narrowing_applies_immediately_without_card(
+    rig: Rig,
+    initial: dict[str, Any],
+    update: dict[str, Any],
+    expected_inst: dict[str, Any],
+) -> None:
+    _seed_installation(rig, **initial)
+    assert integrations_tool._approval_tier({"op": "update_channel", "app_id": APP}) == "write"
+    assert (
+        integrations_tool._describe_approval(
+            {"op": "update_channel", "app_id": APP, "channel_ids": [CHANNEL]}, "/"
+        )
+        == f"integrations update_channel {APP} {CHANNEL}"
+    )
+
+    out = rig.call(op="update_channel", app_id=APP, channel_ids=[CHANNEL], **update)
+    assert out["ok"] is True
+    assert out["op"] == "update_channel"
+    assert out["state"] == "done"
+    assert out["installation"] == {"id": "ins_1", "conversation_id": CHANNEL, **expected_inst}
+    assert rig.queue.records() == []
+    assert rig.server.hooks[0]["status"] == "on"
+    patch_calls = [(m, p, b) for (m, p, b) in rig.server.calls if m == "PATCH"]
+    assert patch_calls == [
+        ("PATCH", f"/tenants/{TENANT}/integrations/apps/{APP}/installations/{CHANNEL}", update)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("initial", "update"),
+    [
+        ({"wake_min_severity": ""}, {"wake_min_severity": "sev2"}),
+        ({"wake_min_severity": "sev2"}, {"wake_min_severity": "sev2"}),
+        ({"configured_mentions": None}, {"configured_mentions": []}),
+        ({"configured_mentions": []}, {"configured_mentions": []}),
+        (
+            {"configured_mentions": [AGENT_A, AGENT_B]},
+            {"configured_mentions": [AGENT_B, AGENT_A, AGENT_B]},
+        ),
+        ({"allow_deterministic_runbooks": False}, {"allow_deterministic_runbooks": False}),
+    ],
+)
+def test_update_channel_effective_noop_short_circuits_without_patch_or_card(
+    rig: Rig, initial: dict[str, Any], update: dict[str, Any]
+) -> None:
+    _seed_installation(rig, **initial)
+    out = rig.call(op="update_channel", app_id=APP, channel_ids=[CHANNEL], **update)
+    assert out["ok"] is True
+    assert out["op"] == "update_channel"
+    assert out["state"] == "done"
+    assert out["unchanged"] is True
+    assert out["installation"]["conversation_id"] == CHANNEL
+    assert rig.queue.records() == []
+    assert [c for c in rig.server.calls if c[0] == "PATCH"] == []
+
+
+def test_update_channel_negative_validation_and_not_installed(rig: Rig) -> None:
+    _seed_installation(rig)
+    before = len(rig.server.calls)
+
+    # Missing all three update fields
+    missing_fields = rig.call(op="update_channel", app_id=APP, channel_ids=[CHANNEL])
+    assert missing_fields["state"] == "invalid"
+
+    # Zero or >1 channel_ids
+    no_ch = rig.call(op="update_channel", app_id=APP, wake_min_severity="sev3")
+    assert no_ch["state"] == "invalid"
+    two_ch = rig.call(
+        op="update_channel",
+        app_id=APP,
+        channel_ids=[CHANNEL, CHANNEL_CANARY],
+        wake_min_severity="sev3",
+    )
+    assert two_ch["state"] == "invalid"
+
+    # Bad bep_ mention
+    bad_mention = rig.call(
+        op="update_channel",
+        app_id=APP,
+        channel_ids=[CHANNEL],
+        configured_mentions=["not_an_endpoint"],
+    )
+    assert bad_mention["state"] == "invalid"
+
+    # Invalid wake_min_severity rejected by schema validation before any HTTP call
+    async def _invoke_bad_sev() -> ToolResult:
+        return await execute_integrations(
+            "tc-bad-sev",
+            {
+                "op": "update_channel",
+                "app_id": APP,
+                "channel_ids": [CHANNEL],
+                "wake_min_severity": "critical",
+            },
+            None,
+            None,
+            rig.context(),
+        )
+
+    raw_bad = asyncio.run(_invoke_bad_sev())
+    assert raw_bad.is_error is True
+    assert [c for c in rig.server.calls[before:] if c[0] == "PATCH"] == []
+
+    # App not installed in target channel -> clean not_found with helpful message, no card
+    uninstalled = rig.call(
+        op="update_channel",
+        app_id=APP,
+        channel_ids=[CHANNEL_CANARY],
+        wake_min_severity="sev3",
+    )
+    assert uninstalled["ok"] is False
+    assert uninstalled["state"] == "refused"
+    assert uninstalled["code"] == "not_found"
+    assert "add_to_channel" in uninstalled["message"]
+    assert rig.queue.records() == []
+
+
+@pytest.mark.parametrize(
+    ("http_status", "server_code", "expected_state"),
+    [
+        (403, "insufficient_role", "insufficient_role"),
+        (402, "team_plan_required", "team_plan_required"),
+    ],
+)
+def test_update_channel_member_visibility_surfaces_authoritative_server_refusal(
+    rig: Rig, http_status: int, server_code: str, expected_state: str
+) -> None:
+    original = rig.server.handle
+
+    def handle(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, Any]:
+        if method == "GET" and path.endswith(f"/apps/{APP}"):
+            rig.server.calls.append((method, path, body))
+            return 200, {
+                "visibility": "member",
+                "summary": {"id": APP, "name": "Alertmanager", "status": "active"},
+                "installations": [],
+                "tokens": [],
+                "hooks": [],
+            }
+        if method == "PATCH" and path.endswith(f"/installations/{CHANNEL}"):
+            rig.server.calls.append((method, path, body))
+            return http_status, {"error": f"refused: {server_code}", "code": server_code}
+        return original(method, path, body)
+
+    rig.server.handle = handle
+    out = rig.call(op="update_channel", app_id=APP, channel_ids=[CHANNEL], wake_min_severity="sev3")
+    assert out["ok"] is False
+    assert out["state"] == expected_state
+    assert out["code"] == server_code
+    assert "Acme" in out["message"]
+    assert rig.queue.records() == []
+
+
+def test_update_channel_decline_timeout_not_human_and_reused_commitment(rig: Rig) -> None:
+    _seed_installation(rig, wake_min_severity="sev2")
+    args = {
+        "op": "update_channel",
+        "app_id": APP,
+        "channel_ids": [CHANNEL],
+        "wake_min_severity": "sev3",
+    }
+
+    # 1. Cancel -> declined
+    first = rig.call(**args)
+    rig.answer(first["ask_id"], "Cancel")
+    assert rig.call(**args)["state"] == "declined"
+    assert rig.mutating_calls() == []
+
+    # 2. Timeout -> timed_out
+    rig.now[0] += 1
+    second = rig.call(**args, reask=True)
+    assert second["state"] == "queued" and second["ask_id"] != first["ask_id"]
+    rig.now[0] += (integ.ASK_TIMEOUT_S + 5) * 1000
+    assert rig.call(**args)["state"] == "timed_out"
+    assert rig.mutating_calls() == []
+
+    # 3. Withdrawn -> not_human
+    rig.now[0] += 1
+    third = rig.call(**args, reask=True)
+    rig.queue.withdraw(third["ask_id"], reason="moot")
+    assert rig.call(**args)["state"] == "not_human"
+    assert rig.mutating_calls() == []
+
+    # 4. Server commitment already spent -> commitment_already_used
+    rig.now[0] += 1
+    fourth = rig.call(**args, reask=True)
+    digest = rig.consent(fourth["ask_id"])["commitment"]
+    rig.server.commitments[digest]["used"] = True
+    rig.answer(fourth["ask_id"], "Approve")
+    spent = rig.call(**args)
+    assert spent["ok"] is False
+    assert spent["state"] == "commitment_already_used"
+    assert rig.server.installations[0]["wake_min_severity"] == "sev2"
+
+
+@pytest.mark.parametrize(
+    "blank_channel_name",
+    [
+        "\n\r\t \x1b[31m\u202e\x00",
+        "   \u2028\u2029\u2066  ",
+        "#   \n\x1b[0m\u202e",
+        "###",
+    ],
+)
+def test_update_channel_control_only_channel_name_falls_back_to_conversation_id(
+    rig: Rig, blank_channel_name: str
+) -> None:
+    _seed_installation(rig, wake_min_severity="sev2")
+    rig.server.channels = [{"id": CHANNEL, "name": blank_channel_name, "installed_app_ids": [APP]}]
+    out = rig.call(
+        op="update_channel",
+        app_id=APP,
+        channel_ids=[CHANNEL],
+        wake_min_severity="sev3",
+    )
+    assert out["ok"] is True and out["state"] == "queued"
+    record = rig.queue.find(out["ask_id"])
+    assert record is not None
+    question_text = record["questions"][0]["question"]
+    lines = question_text.splitlines()
+    assert lines == [
+        f"Update {CHANNEL} settings for “Alertmanager” in Acme?",
+        f"Channels: {CHANNEL}",
+        "Settings: wake_min_severity: sev2 → sev3",
+        "Credential: none.",
+    ]
+    assert f"#{CHANNEL}" not in question_text
+    assert "Update # " not in question_text
+    assert "Channels: #\n" not in question_text

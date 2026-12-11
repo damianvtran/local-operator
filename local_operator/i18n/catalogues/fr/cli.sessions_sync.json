@@ -1,0 +1,5 @@
+{
+  "cli.sessions_sync.audit_degraded": "Le propriétaire n’a pas pu confirmer que cette actualisation avait été intégralement consignée dans le journal d’audit. Exécuter `{command}` sur l’appareil du propriétaire pour vérifier le composant d’écriture du journal.",
+  "cli.sessions_sync.audit_legacy": "Le propriétaire n’a pas indiqué dans quelle mesure le journal d’audit couvre cette actualisation.",
+  "cli.sessions_sync.audit_unconfirmed": "Impossible de confirmer dans quelle mesure le journal d’audit couvre cette actualisation."
+}

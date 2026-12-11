@@ -208,7 +208,6 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
     else:
         assert all(row["binding"]["actor"] == "local-agent" for row in saves.values())
 
-    hidden_receipt: tuple[Path, Path] | None = None
     if case in {"legacy", "missing-action", "changed-backup", "wrong-origin", "wrong-cas"}:
         # Match the old release: no typed completion binding, only a generic
         # save + independent prepared inverse + committed source backup.
@@ -218,9 +217,7 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
         action = actions[0]  # Break the first leg; the last lead edit remains valid.
         action_path = transactions / ("revert_" + action["action_id"] + ".json")
         if case == "missing-action":
-            hidden_action = action_path.with_suffix(".hidden")
-            action_path.rename(hidden_action)
-            hidden_receipt = (hidden_action, action_path)
+            action_path.rename(action_path.with_suffix(".hidden"))
         elif case != "legacy":
             assert context.session_dir
             backup_path = (
@@ -270,18 +267,28 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
                 "Current lead briefing." in request.model_dump_json() for request in stream.requests
             )
             return
-        if case not in {"current", "legacy"}:
+        if case not in {"current", "legacy", "widened-role"}:
+            # Receipts do not prove these chains, but every edit is prose-only
+            # and nothing widened, so the local binding re-derives from the
+            # current definitions (move_team "Local re-derivation") and says
+            # so once instead of refusing the conversation.
+            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+            # The one-time notice is queued for ``async_init`` to journal.
+            assert resumed._pending_team_rederivation is not None
+            assert not resumed.attachment_restore_notice
+        elif case == "widened-role":
             assert resumed.active_team is None and resumed.attachment_restore_notice
-            with pytest.raises(AttachmentUnavailable):
+            with pytest.raises(AttachmentUnavailable) as refused:
                 await send()
+            # The real serving admission names WHAT widened and the repair
+            # (review round 1, R1 on #4983), not only the generic sentence. The
+            # owner's notice leads with the typed cause (PR #5032), then ends
+            # with exactly this undated detail.
+            assert resumed.attachment_restore_notice.endswith("\n" + refused.value.detail)
+            assert f"run /team {team.name} in this session" in str(refused.value)
             assert not handle.has_admitted_command(command_id) and not stream.requests
             assert json.loads(binding.read_bytes())[move_team.KEY] == original
-            if case != "missing-action":
-                return
-            # Publishing the missing evidence changes the transaction generation;
-            # the same already-open owner must recover on its next send.
-            assert hidden_receipt is not None
-            hidden_receipt[0].rename(hidden_receipt[1])
+            return
         else:
             assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
         assert await send() and handle.has_admitted_command(command_id)
@@ -463,7 +470,6 @@ async def test_fork_keeps_exact_binding_but_not_parent_continuation(tmp_path, le
 async def test_local_continuation_composes_only_one_exact_proposal(tmp_path, case):
     from local_operator import profile_approval, profile_proposals
     from local_operator.network import move_team
-    from local_operator.session.errors import AttachmentUnavailable
     from tests.unit.network.test_move_parity import _session_with_stored_attachment
 
     lead, team = _continuity_team(tmp_path)
@@ -540,20 +546,18 @@ async def test_local_continuation_composes_only_one_exact_proposal(tmp_path, cas
         tmp_path, team=team.name, scoped_profiles=True
     )
     try:
+        assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
         if case in {"two-proposals", "rebased", "unapproved", "malformed"}:
-            assert not resumed.active_team_name and resumed.attachment_restore_notice
-            with pytest.raises(AttachmentUnavailable):
-                await _send_continuity(
-                    resumed, tmp_path, "The chain did not prove the old ceiling."
-                )
-            assert not stream.requests and json.loads(binding.read_bytes())[move_team.KEY] == bound
-        else:
-            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
-            await resumed.prompt("Follow the approved chain without manual reattachment.")
-            assert final in stream.requests[0].model_dump_json()
-            after = json.loads(binding.read_bytes())[move_team.KEY]
-            assert bound["manager"]["digest"] != after["manager"]["digest"]
-            assert bound["manager"] == {**after["manager"], "digest": bound["manager"]["digest"]}
+            # The proposals do not prove the chain, but it is prose-only: the
+            # local binding re-derives (move_team "Local re-derivation").
+            # The one-time notice is queued for ``async_init`` to journal.
+            assert resumed._pending_team_rederivation is not None
+            assert not resumed.attachment_restore_notice
+        await resumed.prompt("Follow the approved chain without manual reattachment.")
+        assert final in stream.requests[0].model_dump_json()
+        after = json.loads(binding.read_bytes())[move_team.KEY]
+        assert bound["manager"]["digest"] != after["manager"]["digest"]
+        assert bound["manager"] == {**after["manager"], "digest": bound["manager"]["digest"]}
     finally:
         await resumed.dispose()
 

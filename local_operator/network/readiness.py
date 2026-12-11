@@ -56,7 +56,7 @@ from typing import (
     Sequence,
 )
 
-from local_operator.i18n.keys import cli_serve_readiness
+from local_operator.i18n.keys import cli_serve_readiness, network_readiness
 from local_operator.i18n.keys import wire_github as _github_strings
 from local_operator.i18n.text import tr
 from local_operator.i18n.text import tr as _github_tr
@@ -446,7 +446,7 @@ def operator_fact() -> dict[str, Any]:
     }
 
 
-def _can_sign_here(expected_key_id: str | None = None) -> bool:
+def _can_sign_here(expected_key_id: str | None = None, *, config_root: Path | None = None) -> bool:
     """Whether THIS host holds the ANCHOR's private half, probed without prompting.
 
     The probe is the operator module's own signer lookup (the anchor names the
@@ -475,7 +475,7 @@ def _can_sign_here(expected_key_id: str | None = None) -> bool:
         backend_name = anchor.backend if anchor else "auto"
         if expected_key_id is None and anchor is not None:
             expected_key_id = str(anchor.key_id or "")
-        signer: Any = choose_backend(backend_name, config_root=config_dir()).load()
+        signer: Any = choose_backend(backend_name, config_root=config_root or config_dir()).load()
         if signer is None:
             return False
         try:
@@ -5649,6 +5649,9 @@ def mcp_credential_rows(
     return rows
 
 
+_mcp_ref_copy = tr("network.readiness")
+
+
 def _mcp_ref_row(
     member: Any,
     *,
@@ -5657,7 +5660,7 @@ def _mcp_ref_row(
     viewer: Viewer,
     peer_label: str,
 ) -> dict[str, Any] | None:
-    """A non-login server's row: can the PEER resolve the names its config declares?
+    """A non-login server's row: does the PEER report its credential refs present?
 
     Covers stdio and the HTTP/SSE literal-only shape. Three cases, in the order
     the operator can act on them: no references but a literal binding (a
@@ -5665,7 +5668,7 @@ def _mcp_ref_row(
     named instead of silently absent); no references and no literal (no question
     to answer, so no vacuous ``ok`` row); references, whose ``set`` state is
     three-valued (``None`` = the peer's store could not be read) and where
-    anything but a definite ``True`` is reported as not resolved, the same closed
+    anything but a definite ``True`` is reported as missing, the same closed
     direction the rest of this module takes.
     """
     refs = [
@@ -5711,7 +5714,10 @@ def _mcp_ref_row(
             device_name=peer_label,
             capability=CAPABILITY_MCP_CREDENTIAL,
             ok=True,
-            detail=f"{peer_label} resolves every referenced credential for {name}",
+            # The fact reports presence; it is not proof of usable credentials.
+            detail=_mcp_ref_copy(
+                network_readiness.mcp_references_present(server=name, peer=peer_label)
+            ),
             source=SOURCE_PEER,
             observed=observed,
         )

@@ -760,6 +760,28 @@ def test_a_review_hold_burst_writes_no_inbox_row_and_keeps_every_review(
     assert _all_notifications(config_dir) == []
 
 
+def test_connector_hold_path_notifies_for_human_model_hold(
+    rig, monkeypatch  # noqa: F811 — imported fixture
+) -> None:
+    """Operator report 2026-12-08: the REAL path (hub body read -> screen -> ``_notify``).
+
+    The only difference from ``test_model_hold_raises_no_notice_and_deliver_admits``
+    above is the hub's stored participant, which is what gives the envelope its
+    sender class: a person's review hold raises its one keyed notice, and an agent
+    sender's (every other test here) stays silent."""
+
+    config_dir, store, owner = rig
+    server, _wakes, run = _spine(monkeypatch, config_dir, owner, Runner(DOUBT))
+    stored = server.body_response
+    server.body_response = lambda: {**stored(), "sender_account_id": "acc_sender"}
+    assert run()["code"] == "model_hold"
+    decision = store.work_scope_decision(owner, MESSAGE_ID)
+    assert decision is not None and decision["sender_kind"] == "human"
+    assert decision["notified_at"] is not None
+    [notice] = _notices(config_dir)
+    assert notice["dismissed"] is False and notice["revision"] == 1
+
+
 def test_a_work_scope_hold_still_raises_its_notice(
     rig, monkeypatch  # noqa: F811 — imported fixture
 ) -> None:
@@ -1042,7 +1064,7 @@ def test_a_standing_rollup_of_only_review_holds_is_cleared(
     )
     assert _tick_late(config_dir, owner) == "cleared"
     (item,) = NotificationStore(config_dir).find_by_key(key)
-    assert item["priority"] == "low"  # the existing zero-count "cleared" update
+    assert item["dismissed"] is True and item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
 
 def test_the_overflow_waiting_count_ignores_review_holds(
@@ -1057,7 +1079,7 @@ def test_the_overflow_waiting_count_ignores_review_holds(
     def refuse(self, *a, **k):
         raise nstore.NotifyRefused("rate_limited", "refused")
 
-    monkeypatch.setattr(nstore.NotificationStore, "notify", refuse)
+    monkeypatch.setattr(nstore.NotificationStore, "_prepare_notify", refuse)
     _server, _wakes, run = _spine(monkeypatch, config_dir, owner, Runner(NEW_WORK))
     assert run()["code"] == hr.WORK_SCOPE_HOLD
     assert store.unnotified_work_scope_holds(owner) == 1

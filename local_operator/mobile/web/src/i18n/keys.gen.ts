@@ -326,6 +326,8 @@ export type MessageParams = {
   "relay.notifications.detail.missing.body": undefined;
   "relay.notifications.detail.missing.title": undefined;
   "relay.notifications.detail.open_conversation": undefined;
+  "relay.notifications.detail.receipt_open_denied": undefined;
+  "relay.notifications.detail.receipt_open_unverified": undefined;
   "relay.notifications.detail.restore": undefined;
   "relay.notifications.detail.section.anchor": undefined;
   "relay.notifications.detail.section.from": undefined;
@@ -2355,6 +2357,10 @@ export type MessageParams = {
   "wire.settings.account_policy.legacy.label": undefined;
   "wire.settings.account_policy.reset_soonest.description": undefined;
   "wire.settings.account_policy.reset_soonest.label": undefined;
+  "wire.settings.heavy_jobs_scope.choice.false.description": undefined;
+  "wire.settings.heavy_jobs_scope.choice.true.description": undefined;
+  "wire.settings.heavy_jobs_scope.help": undefined;
+  "wire.settings.heavy_jobs_scope.label": undefined;
   "wire.settings.hub_defaults.agents.help": undefined;
   "wire.settings.hub_defaults.agents.label": undefined;
   "wire.settings.hub_defaults.agents.off.description": undefined;
@@ -2420,6 +2426,10 @@ export type MessageParams = {
   "wire.settings.keymap.transcript_half_up.label": undefined;
   "wire.settings.keymap.transcript_up.help": undefined;
   "wire.settings.keymap.transcript_up.label": undefined;
+  "wire.settings.network_preauth.first_byte_timeout_s.help": undefined;
+  "wire.settings.network_preauth.first_byte_timeout_s.label": undefined;
+  "wire.settings.network_preauth.max_handshakes_per_source.help": undefined;
+  "wire.settings.network_preauth.max_handshakes_per_source.label": undefined;
   "wire.settings.transcript_display.choice.by_response.description": undefined;
   "wire.settings.transcript_display.choice.by_response.label": undefined;
   "wire.settings.transcript_display.choice.by_turn.description": undefined;
@@ -2508,10 +2518,12 @@ export type MessageParams = {
   "wire.team_integrations.ask.details.credential_token": { "secret_name": string };
   "wire.team_integrations.ask.details.none": undefined;
   "wire.team_integrations.ask.details.permissions": { "permissions": string };
+  "wire.team_integrations.ask.details.settings": { "settings": string };
   "wire.team_integrations.ask.enable_hook.question": { "source": string; "hook_name": string; "app_name": string; "org_name": string };
   "wire.team_integrations.ask.mint_token.question": { "app_name": string; "org_name": string };
   "wire.team_integrations.ask.publish.question": { "app_name": string; "org_name": string };
   "wire.team_integrations.ask.rotate_token.question": { "token_id": string; "app_name": string; "org_name": string };
+  "wire.team_integrations.ask.update_channel.question": { "channel": string; "app_name": string; "org_name": string };
   "wire.team_integrations.option.approve": undefined;
   "wire.team_integrations.option.approve.description": undefined;
   "wire.team_integrations.option.approve_publish": undefined;

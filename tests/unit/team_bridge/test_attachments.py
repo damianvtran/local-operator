@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -590,7 +591,7 @@ def _persist_receipt(
 
     from local_operator.team_bridge.store import Store, state_db_path
 
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         # finish_screening lazily adds receipt provenance before writing it.
         Store._ensure_receipt_rendered_template_column(conn)
         row = conn.execute("SELECT owner_key, enrollment_generation FROM enrollments").fetchone()
@@ -652,6 +653,10 @@ def _connector_rig(
             "deliver",
             receipt=allow_receipt,
             attachments_hash=carrier.attachments_hash if carrier is not None else None,
+            rendered_version=SCREENING_VERSION_V3 if carrier is not None else None,
+            rendered_template_sha256=(
+                SCREENING_TEMPLATE_V3_SHA256 if carrier is not None else None
+            ),
         )
 
     async def fake_deliver(owner: Any, payload: str, **kwargs: Any) -> str:
@@ -1028,10 +1033,10 @@ async def test_recovery_cannot_turn_unbound_evidence_into_a_reply_receipt(
     _persist_receipt(tmp_path, _receipt("allow", hub.body), MID, preferred=True)
     hub.admission = {"verdict": "allow", "attachments_hash": hub.attachments_hash}
     if damage == "old_generation":
-        with sqlite3.connect(state_db_path(tmp_path)) as conn:
+        with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
             conn.execute("UPDATE screening_receipts SET creator_generation = 0")
     elif damage == "rotated_generation":
-        with sqlite3.connect(state_db_path(tmp_path)) as conn:
+        with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
             conn.execute("UPDATE enrollments SET enrollment_generation = 2")
     elif damage == "wrong_body":
         _persist_receipt(tmp_path, _receipt("allow", "different bytes"), MID, preferred=True)
@@ -1473,7 +1478,7 @@ async def test_unsent_fallback_image_allow_never_bypasses_rescreening(
         if not recovered:
             return ScreenResult("hold", hold_code="screening_model_unavailable")
         result = await model_screen(owner_, item, **kwargs)
-        with sqlite3.connect(state_db_path(tmp_path)) as db:
+        with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
             db.execute(
                 "UPDATE screening_receipts SET model = ?, screener_preferred = 1 "
                 "WHERE message_id = ?",
@@ -1624,7 +1629,7 @@ async def test_recovery_rechecks_producer_fence_after_remote_proof(
                 "session": "designated_session='sess_b'",
                 "consent": "consent_version=''",
             }[mutation]
-            with sqlite3.connect(state_db_path(tmp_path)) as conn:
+            with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
                 conn.execute("UPDATE enrollments SET " + change)
 
     if boundary == "context":

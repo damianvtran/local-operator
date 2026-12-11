@@ -25,8 +25,10 @@ set the variable, run the same drive, read the JSONL rows back.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -43,6 +45,130 @@ from uuid import uuid4
 _PATH = os.environ.get("LOP_OPEN_TRACE") or None
 _LOCK = threading.Lock()
 
+#: Flush buffered trace rows once either threshold is met (200 ms or 64 rows).
+_FLUSH_INTERVAL_S = 0.2
+_FLUSH_MAX_ROWS = 64
+#: Cap trace file at 16 MiB, rotating to ``<path>.1`` (one backup retained).
+_ROTATE_MAX_BYTES = 16 * 1024 * 1024
+
+_OPEN_PATH: str | None = None
+_BUFFER_PATH: str | None = None
+_FD: int | None = None
+_OPEN_PID: int | None = None
+_BUFFER: list[bytes] = []
+_LAST_FLUSH_MONO: float = 0.0
+_TIMER: threading.Timer | None = None
+
+
+def _close_fd_locked() -> None:
+    global _FD, _OPEN_PATH, _OPEN_PID
+    fd = _FD
+    _FD = None
+    _OPEN_PATH = None
+    _OPEN_PID = None
+    if fd is not None:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _open_fd_locked(path: str) -> int:
+    global _FD, _OPEN_PATH, _OPEN_PID
+    pid = os.getpid()
+    if _FD is not None and _OPEN_PATH == path and _OPEN_PID == pid:
+        return _FD
+    _close_fd_locked()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    _FD = fd
+    _OPEN_PATH = path
+    _OPEN_PID = pid
+    return fd
+
+
+def _maybe_rotate_locked(path: str, pending_bytes: int) -> None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        # Path was unlinked or moved externally (e.g. rotated by a sibling
+        # process before creating the fresh file): drop any cached FD so the
+        # next open targets ``path`` rather than an orphaned/rotated inode.
+        _close_fd_locked()
+        return
+    if _FD is not None:
+        try:
+            fst = os.fstat(_FD)
+        except OSError:
+            _close_fd_locked()
+        else:
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                # Cross-process rotation replaced ``path`` with a new inode.
+                _close_fd_locked()
+    if not stat.S_ISREG(st.st_mode):
+        return
+    if st.st_size + pending_bytes <= _ROTATE_MAX_BYTES:
+        return
+    _close_fd_locked()
+    with suppress(OSError):
+        os.replace(path, f"{path}.1")
+
+
+def _flush_locked(target_path: str | None = None) -> None:
+    global _LAST_FLUSH_MONO, _TIMER, _BUFFER_PATH
+    timer = _TIMER
+    _TIMER = None
+    if timer is not None:
+        timer.cancel()
+    if not _BUFFER:
+        _BUFFER_PATH = None
+        return
+    path = target_path or _BUFFER_PATH or _OPEN_PATH or _PATH
+    payload = b"".join(_BUFFER)
+    _BUFFER.clear()
+    _BUFFER_PATH = None
+    _LAST_FLUSH_MONO = _real_monotonic()
+    if not path:
+        return
+    try:
+        _maybe_rotate_locked(path, len(payload))
+        fd = _open_fd_locked(path)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+    except Exception:  # noqa: BLE001 — observability must never fail a read
+        _close_fd_locked()
+
+
+_real_monotonic = time.monotonic
+
+
+def flush() -> None:
+    """Flush any buffered trace rows to disk immediately. Never raises."""
+    with _LOCK:
+        _flush_locked()
+
+
+def close() -> None:
+    """Flush buffered rows and close the persistent append descriptor."""
+    with _LOCK:
+        _flush_locked()
+        _close_fd_locked()
+
+
+def _schedule_timer_locked() -> None:
+    global _TIMER
+    if _TIMER is not None:
+        return
+    timer = threading.Timer(_FLUSH_INTERVAL_S, flush)
+    timer.daemon = True
+    _TIMER = timer
+    timer.start()
+
+
+atexit.register(close)
+
 
 def enabled() -> bool:
     """Whether this process traces. Gates every mark site."""
@@ -50,24 +176,34 @@ def enabled() -> bool:
 
 
 def mark(stage: str, ms: float | None = None, **fields: object) -> None:
-    """Append one trace row. Never raises, never mutates ``fields``."""
-    if _PATH is None:
+    """Append one trace row via persistent append FD + bounded buffer. Never raises."""
+    path = _PATH
+    if path is None:
         return
-    # ``pid`` on EVERY row: session runtimes are children of ``lop serve`` and
-    # inherit ``LOP_OPEN_TRACE``, so one file interleaves serve rows with
-    # runtime rows. Without the pid a count such as ``index.refresh_start``
-    # cannot say whether serve or a runtime scanned (the transcript-index ADR
-    # could not settle its 14,483-row count for exactly that reason). Read per
-    # row, not cached at import: a forked child must stamp its own pid. Only
-    # reached when tracing is on, so the disabled path is unchanged.
     row: dict[str, object] = {"at": time.time() * 1000.0, "stage": stage, "pid": os.getpid()}
     if ms is not None:
         row["ms"] = round(ms, 3)
     row.update(fields)
     try:
-        line = json.dumps(row, separators=(",", ":"), default=str)
-        with _LOCK, open(_PATH, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        line = (json.dumps(row, separators=(",", ":"), default=str) + "\n").encode("utf-8")
+        now_mono = _real_monotonic()
+        with _LOCK:
+            global _BUFFER_PATH
+            if _BUFFER_PATH is not None and _BUFFER_PATH != path:
+                _flush_locked(_BUFFER_PATH)
+                _close_fd_locked()
+            elif _OPEN_PATH is not None and _OPEN_PATH != path:
+                _flush_locked(_OPEN_PATH)
+                _close_fd_locked()
+            _BUFFER_PATH = path
+            _BUFFER.append(line)
+            if (
+                len(_BUFFER) >= _FLUSH_MAX_ROWS
+                or (now_mono - _LAST_FLUSH_MONO) >= _FLUSH_INTERVAL_S
+            ):
+                _flush_locked(path)
+            else:
+                _schedule_timer_locked()
     except Exception:  # noqa: BLE001 — see the module docstring: observability
         pass  # must never fail the read it observes.
 

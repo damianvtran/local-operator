@@ -26,6 +26,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE
+from local_operator.harness.message_types import (
+    ASK_RELAY_MESSAGE_TYPE,
+    ASK_RESPONSE_MESSAGE_TYPE,
+    ASK_TIMEOUT_MESSAGE_TYPE,
+    HUB_MESSAGE_TYPE,
+    PEER_FAMILY_INPUT_TYPES,
+    PEER_MESSAGE_MESSAGE_TYPE,
+    TEAM_BRIDGE_MESSAGE_TYPE,
+)
+from local_operator.harness.types import (
+    AgentMessage,
+    AttachmentContent,
+    AudioContent,
+    CustomMessage,
+    DocumentContent,
+    ImageContent,
+    Message,
+    TextContent,
+    ToolCall,
+)
+from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
+from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
 from local_operator.projects import Project, reported_age
 
 #: Kill switch read at import time (and live-checked by :func:`sync_check_enabled`).
@@ -38,6 +61,80 @@ PROJECT_SYNC_CHECK: bool = os.environ.get("LOP_PROJECT_SYNC_CHECK", "").strip().
 
 #: Hard timeout on the forked sync check before failing open.
 PROJECT_SYNC_TIMEOUT_S = 20.0
+
+#: Compact isolated sync check settings used on Gemini 4+ where warm-forking
+#: 150k-350k tokens causes Vertex AI implicit-cache collapse and 20 s ``xhigh``
+#: thinking timeouts.
+COMPACT_SYNC_MAX_TOKENS = 1024
+COMPACT_SYNC_CONTEXT_MAX_CHARS = 8_000
+
+#: Model-facing system prompt for the compact isolated project-sync check.
+COMPACT_SYNC_SYSTEM_PROMPT = (  # i18n: ignore model-facing prompt
+    "You are an off-the-record end-of-turn project-sync auditor. "
+    "Inspect <recent-turn-context> and <project-sync-check> to decide whether "
+    "any linked in-flight project has a verifiable gap after this turn. "
+    "Never invent files or expand operator-agreed scope. "
+    "Respond with TEXT ONLY — strictly:\n"
+    "VERDICT: ok\n"
+    "or:\n"
+    "VERDICT: update\n"
+    "ACTIONS:\n"
+    "- <concrete action, <=300 chars>"
+)
+
+#: Explicit allowlist of safe, brief tool-call argument keys summarized into
+#: ``<recent-turn-context>`` (never raw file bodies, shell commands, or secrets).
+_COMPACT_TOOL_ARG_ALLOWLIST = (
+    "op",
+    "name",
+    "milestone",
+    "status",
+    "milestone_completed",
+    "path",
+    "items",
+    "i",
+)
+
+#: Path-like tool argument keys inspected to redact sensitive-file tool results
+#: from ``<recent-turn-context>`` (e.g. ``read(path=".env")``).
+_PATH_LIKE_TOOL_ARG_KEYS = frozenset(
+    {
+        "path",
+        "paths",
+        "file_path",
+        "filepath",
+        "file",
+        "filename",
+        "source",
+        "src",
+        "destination",
+        "dst",
+        "target",
+        "deliver",
+    }
+)
+
+#: Turn-initiating ``CustomMessage`` types rendered as ``[user]`` boundaries in
+#: ``<recent-turn-context>``. Deliberately excludes continuation reminders
+#: (``todo_reminder`` / ``project_reminder``), ``session_state`` deltas, and
+#: bookkeeping/incident notices so trailing harness rows never cut off the
+#: real operator/peer/wake ask.
+_COMPACT_TURN_CUSTOM_TYPES: frozenset[str] = (
+    frozenset(
+        {
+            PEER_MESSAGE_MESSAGE_TYPE,
+            HUB_MESSAGE_TYPE,
+            TEAM_BRIDGE_MESSAGE_TYPE,
+            WAKE_PROMPT_MESSAGE_TYPE,
+            MONITOR_PROMPT_MESSAGE_TYPE,
+            JOB_RESULT_MESSAGE_TYPE,
+            ASK_RESPONSE_MESSAGE_TYPE,
+            ASK_TIMEOUT_MESSAGE_TYPE,
+            ASK_RELAY_MESSAGE_TYPE,
+        }
+    )
+    | PEER_FAMILY_INPUT_TYPES
+)
 
 #: Prompt and verdict bounds so the fork stays compact and bounded.
 MAX_PROJECTS_IN_PROMPT = 4
@@ -198,7 +295,10 @@ def is_work_signal_tool(tool_name: str, args: Mapping[str, Any]) -> bool:
 
 def is_sensitive_artifact_path(path: str | Path) -> bool:
     """Return True when ``path`` looks like a secret/credential file."""
-    candidate = Path(path)
+    raw = str(path).strip()
+    if not raw:
+        return True
+    candidate = Path(raw)
     name = candidate.name.lower()
     suffix = candidate.suffix.lower()
     if not name:
@@ -280,9 +380,399 @@ def matches_assistant_closure_cue(assistant_text: str) -> bool:
 
 def _clip(text: str, limit: int) -> str:
     collapsed = " ".join(str(text or "").split())
+    if limit <= 0:
+        return ""
     if len(collapsed) <= limit:
         return collapsed
+    if limit == 1:
+        return "…"
     return collapsed[: limit - 1].rstrip() + "…"
+
+
+def _is_non_turn_user_message(message: Message) -> bool:
+    """Return True when a user-role message is a harness reminder or state delta."""
+    if message.role != "user":
+        return False
+    stripped = message.text.lstrip()
+    return stripped.startswith("<system-reminder>") or stripped.startswith("[session-state]")
+
+
+def _tool_call_targets_sensitive_path(call: ToolCall) -> bool:
+    """Return True when any path-like argument on ``call`` names a sensitive file."""
+    args = call.arguments if isinstance(call.arguments, Mapping) else {}
+    for key, val in args.items():
+        if str(key).strip().lower() not in _PATH_LIKE_TOOL_ARG_KEYS:
+            continue
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned and is_sensitive_artifact_path(cleaned):
+                return True
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned and is_sensitive_artifact_path(cleaned):
+                        return True
+    return False
+
+
+def _materialize_compact_messages(messages: Sequence[AgentMessage]) -> list[Message]:
+    """Convert live ``AgentMessage``s into digestable ``Message``s.
+
+    Preserves turn-initiating ``CustomMessage`` inputs (peer/hub/bridge/wake/
+    monitor/job/ask) as user-role turn boundaries while routing Team Bridge
+    cards through ``model_card_text`` (fail-closed) and dropping non-turn
+    bookkeeping, ``session_state`` deltas, and continuation reminders.
+    """
+    all_messages = list(messages)
+    out: list[Message] = []
+    for item in all_messages:
+        if isinstance(item, Message):
+            out.append(item)
+            continue
+        if not isinstance(item, CustomMessage):
+            continue
+        if item.custom_type not in _COMPACT_TURN_CUSTOM_TYPES:
+            continue
+        if item.custom_type == TEAM_BRIDGE_MESSAGE_TYPE:
+            from local_operator.team_bridge.card_projection import model_card_text
+
+            text = model_card_text(item, all_messages)
+        else:
+            details = item.details if isinstance(item.details, Mapping) else {}
+            text = str(details.get("text") or "")
+        chunks: list[str] = []
+        cleaned_text = " ".join(text.split())
+        if cleaned_text:
+            chunks.append(cleaned_text)
+        if item.custom_type == ASK_RESPONSE_MESSAGE_TYPE:
+            raw_extra = (item.model_extra or {}).get("content")
+            if isinstance(raw_extra, list):
+                for block in raw_extra:
+                    if isinstance(block, ImageContent) or (
+                        isinstance(block, Mapping) and block.get("data")
+                    ):
+                        chunks.append("[image omitted]")
+        combined = " ".join(chunks)
+        if combined:
+            out.append(Message(role="user", content=[TextContent(text=combined)], id=item.id))
+    return out
+
+
+def _format_compact_tool_arg_value(value: Any, limit: int = 80) -> str | None:
+    """Render one allowlisted tool-call argument value briefly and safely."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        cleaned = _clip(value, limit)
+        return repr(cleaned) if cleaned else None
+    if isinstance(value, (list, tuple)):
+        rendered_items: list[str] = []
+        for item in list(value)[:6]:
+            if isinstance(item, (str, int, float, bool)):
+                rendered_items.append(_clip(str(item), 40))
+        if not rendered_items:
+            return None
+        extra = (
+            f", +{len(value) - len(rendered_items)} more"
+            if len(value) > len(rendered_items)
+            else ""
+        )
+        return _clip("[" + ", ".join(rendered_items) + extra + "]", limit)
+    return None
+
+
+def _summarize_tool_calls(tool_calls: Sequence[ToolCall]) -> str:
+    """Format assistant tool calls with name + allowlisted non-sensitive metadata."""
+    summaries: list[str] = []
+    for call in tool_calls:
+        name = (call.name or "").strip()
+        if not name:
+            continue
+        args = call.arguments if isinstance(call.arguments, Mapping) else {}
+        parts: list[str] = []
+        for key in _COMPACT_TOOL_ARG_ALLOWLIST:
+            if key not in args:
+                continue
+            val = args[key]
+            if key == "path" and isinstance(val, str):
+                stripped = val.strip()
+                if not stripped or is_sensitive_artifact_path(stripped):
+                    continue
+                val = stripped
+            formatted = _format_compact_tool_arg_value(val, limit=120 if key == "items" else 80)
+            if formatted is not None:
+                parts.append(f"{key}={formatted}")
+        summaries.append(f"{name}({', '.join(parts)})" if parts else f"{name}()")
+    return ", ".join(summaries)
+
+
+def _extract_compact_message_text(message: Message) -> str:
+    """Flatten message content to plain text, omitting binary media blocks."""
+    chunks: list[str] = []
+    for block in message.content:
+        if isinstance(block, TextContent):
+            cleaned = " ".join(block.text.split())
+            if cleaned:
+                chunks.append(cleaned)
+        elif isinstance(block, ImageContent):
+            chunks.append("[image omitted]")
+        elif isinstance(block, AudioContent):
+            chunks.append("[audio omitted]")
+        elif isinstance(block, DocumentContent):
+            chunks.append("[document omitted]")
+        elif isinstance(block, AttachmentContent):
+            chunks.append("[attachment omitted]")
+    return " ".join(chunks)
+
+
+def _format_compact_entry(
+    message: Message,
+    *,
+    sensitive_call_ids: frozenset[str] | set[str] = frozenset(),
+) -> tuple[str, str, str] | None:
+    """Return ``(role, prefix, body)`` for one message in the turn digest, or None."""
+    if message.role == "user":
+        if _is_non_turn_user_message(message):
+            return None
+        body = _extract_compact_message_text(message)
+        return ("user", "[user] ", body) if body else None
+    if message.role == "assistant":
+        text = _extract_compact_message_text(message)
+        tools = _summarize_tool_calls(message.tool_calls)
+        if text and tools:
+            body = f"{text} | tools: {tools}"
+        elif text:
+            body = text
+        elif tools:
+            body = f"tools: {tools}"
+        else:
+            return None
+        return ("assistant", "[assistant] ", body)
+    if message.role == "tool":
+        tool_name = (message.tool_name or "tool").strip() or "tool"
+        if message.tool_call_id and message.tool_call_id in sensitive_call_ids:
+            return ("tool", f"[tool:{tool_name}] ", "[sensitive path output omitted]")
+        body = _extract_compact_message_text(message)
+        if not body:
+            return None
+        if message.is_error:
+            body = f"[error] {body}"
+        return ("tool", f"[tool:{tool_name}] ", body)
+    return None
+
+
+def _render_compact_entries(
+    entries: Sequence[tuple[str, str, str]],
+    *,
+    anchor_indices: set[int],
+    max_context_chars: int,
+) -> str:
+    """Fit formatted turn entries into ``max_context_chars``, preserving anchors.
+
+    Shrinks and drops middle steps (tool outputs first) before ever truncating
+    the initiating user ask or final assistant conclusion.
+    """
+    if not entries or max_context_chars <= 0:
+        return ""
+
+    def _render_with_caps(
+        indices: Sequence[int],
+        *,
+        anchor_cap: int,
+        middle_tool_cap: int,
+        middle_other_cap: int,
+    ) -> list[str]:
+        out: list[str] = []
+        for idx in indices:
+            role, prefix, body = entries[idx]
+            if idx in anchor_indices:
+                cap = anchor_cap
+            elif role == "tool":
+                cap = middle_tool_cap
+            else:
+                cap = middle_other_cap
+            out.append(prefix + _clip(body, cap))
+        return out
+
+    all_indices = list(range(len(entries)))
+    # Stage 1 & 2a/2b: tighten middle entries progressively while keeping all steps.
+    for anchor_cap, middle_tool_cap, middle_other_cap in (
+        (2_500, 600, 1_000),
+        (2_500, 200, 400),
+        (2_500, 100, 160),
+    ):
+        candidate = "\n".join(
+            _render_with_caps(
+                all_indices,
+                anchor_cap=anchor_cap,
+                middle_tool_cap=middle_tool_cap,
+                middle_other_cap=middle_other_cap,
+            )
+        )
+        if len(candidate) <= max_context_chars:
+            return candidate
+
+    # Stage 2c: keep all anchored entries intact and retain as many trailing
+    # middle steps (clipped tightly) as fit in the remaining budget.
+    sorted_anchors = sorted(anchor_indices)
+    middle_indices = [idx for idx in all_indices if idx not in anchor_indices]
+    if middle_indices:
+        anchor_lines = {
+            idx: entries[idx][1] + _clip(entries[idx][2], 2_500) for idx in sorted_anchors
+        }
+        anchor_base_len = sum(len(line) for line in anchor_lines.values()) + max(
+            0, len(sorted_anchors) - 1
+        )
+        if anchor_base_len <= max_context_chars:
+            kept_middle: list[int] = []
+            kept_middle_len = 0
+            # Keep a contiguous trailing suffix of middle steps closest to the
+            # turn's conclusion so dropped steps form one clean leading gap.
+            for idx in reversed(middle_indices):
+                role, prefix, body = entries[idx]
+                line = prefix + _clip(body, 100 if role == "tool" else 160)
+                dropped = len(middle_indices) - (len(kept_middle) + 1)
+                marker_len = (
+                    len(f"[... {dropped} middle step(s) omitted ...]") + 1 if dropped > 0 else 0
+                )
+                trial_middle_len = kept_middle_len + len(line) + 1
+                if anchor_base_len + marker_len + trial_middle_len <= max_context_chars:
+                    kept_middle.append(idx)
+                    kept_middle_len = trial_middle_len
+                else:
+                    break
+            kept_middle.reverse()
+            kept_set = set(kept_middle)
+            dropped_count = len(middle_indices) - len(kept_middle)
+            lines: list[str] = []
+            marker_emitted = False
+            for idx in all_indices:
+                if idx in anchor_indices:
+                    lines.append(anchor_lines[idx])
+                elif idx in kept_set:
+                    role, prefix, body = entries[idx]
+                    lines.append(prefix + _clip(body, 100 if role == "tool" else 160))
+                elif dropped_count > 0 and not marker_emitted:
+                    marker = f"[... {dropped_count} middle step(s) omitted ...]"
+                    marker_emitted = True
+                    lines.append(marker)
+            candidate = "\n".join(lines)
+            if len(candidate) <= max_context_chars:
+                return candidate
+            # If the omission marker itself tipped over the exact budget, emit anchors only.
+            anchors_only = "\n".join(anchor_lines[idx] for idx in sorted_anchors)
+            if len(anchors_only) <= max_context_chars:
+                return anchors_only
+
+    # Stage 3: anchored entries alone exceed ``max_context_chars`` — split budget
+    # cleanly across anchors so initiating ask and final answer both survive.
+    anchored = [entries[idx] for idx in sorted_anchors]
+    separators = max(0, len(anchored) - 1)
+    prefix_total = sum(len(prefix) for _, prefix, _ in anchored)
+    body_budget = max_context_chars - separators - prefix_total
+    if body_budget <= 0:
+        return _clip("\n".join(prefix + body for _, prefix, body in anchored), max_context_chars)
+
+    remaining_budget = body_budget
+    remaining_slots = len(anchored)
+    body_limits = [0] * len(anchored)
+    # Satisfy shorter anchors verbatim first so longer anchors get the surplus.
+    for slot_idx, (_, _, body) in sorted(enumerate(anchored), key=lambda pair: len(pair[1][2])):
+        fair_share = remaining_budget // remaining_slots
+        take = min(len(body), fair_share)
+        body_limits[slot_idx] = take
+        remaining_budget -= take
+        remaining_slots -= 1
+
+    lines = [prefix + _clip(body, limit) for (_, prefix, body), limit in zip(anchored, body_limits)]
+    digest = "\n".join(lines)
+    if len(digest) > max_context_chars:
+        return digest[:max_context_chars]
+    return digest
+
+
+def build_compact_sync_prompt(
+    messages: Sequence[AgentMessage],
+    sync_prompt: str,
+    *,
+    zero_tool_wrapup: bool = False,
+    max_context_chars: int = COMPACT_SYNC_CONTEXT_MAX_CHARS,
+) -> str:
+    """Build a compact isolated project-sync prompt from the current turn slice.
+
+    Extracts only the current user turn (plus the immediately preceding
+    assistant message when ``zero_tool_wrapup=True``), strips non-text binary
+    blocks and sensitive/raw tool arguments, and bounds the digest to
+    ``max_context_chars`` while keeping the initiating user ask and final
+    assistant response intact.
+    """
+    if max_context_chars <= 0:
+        return sync_prompt
+
+    plain_messages = _materialize_compact_messages(messages)
+    if not plain_messages:
+        return sync_prompt
+
+    start_idx: int | None = None
+    for idx in range(len(plain_messages) - 1, -1, -1):
+        msg = plain_messages[idx]
+        if msg.role == "user" and not _is_non_turn_user_message(msg):
+            start_idx = idx
+            break
+
+    if start_idx is None:
+        turn_slice = plain_messages[-6:]
+    else:
+        if zero_tool_wrapup and start_idx > 0 and plain_messages[start_idx - 1].role == "assistant":
+            start_idx -= 1
+        turn_slice = plain_messages[start_idx:]
+
+    sensitive_call_ids: set[str] = {
+        call.id
+        for msg in plain_messages
+        if msg.role == "assistant"
+        for call in msg.tool_calls
+        if call.id and _tool_call_targets_sensitive_path(call)
+    }
+
+    entries: list[tuple[str, str, str]] = []
+    for msg in turn_slice:
+        formatted = _format_compact_entry(msg, sensitive_call_ids=sensitive_call_ids)
+        if formatted is not None:
+            entries.append(formatted)
+
+    if not entries:
+        return sync_prompt
+
+    first_user_idx = next((i for i, (role, _, _) in enumerate(entries) if role == "user"), None)
+    last_assistant_idx = next(
+        (i for i in range(len(entries) - 1, -1, -1) if entries[i][0] == "assistant"),
+        None,
+    )
+    anchor_indices: set[int] = set()
+    if first_user_idx is not None:
+        anchor_indices.add(first_user_idx)
+        if zero_tool_wrapup and first_user_idx == 1 and entries[0][0] == "assistant":
+            anchor_indices.add(0)
+    if last_assistant_idx is not None:
+        anchor_indices.add(last_assistant_idx)
+    if not anchor_indices:
+        anchor_indices.add(0)
+        anchor_indices.add(len(entries) - 1)
+
+    digest = _render_compact_entries(
+        entries,
+        anchor_indices=anchor_indices,
+        max_context_chars=max_context_chars,
+    )
+    if not digest:
+        return sync_prompt
+    return f"<recent-turn-context>\n{digest}\n</recent-turn-context>\n\n{sync_prompt}"
 
 
 def build_sync_prompt(

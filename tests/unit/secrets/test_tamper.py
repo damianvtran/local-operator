@@ -20,6 +20,7 @@ rather than silently widening the attack surface.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from typing import Any
 
 import pytest
@@ -30,7 +31,7 @@ from local_operator.secrets.store import SecretStore
 
 
 def _rows(store: SecretStore) -> list[tuple[Any, ...]]:
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         return connection.execute(
             "SELECT id, name_index, key_generation, format_version, nonce, ciphertext, kind"
             " FROM secrets ORDER BY id"
@@ -49,7 +50,7 @@ def test_renaming_a_record_in_the_database_fails_closed(store: SecretStore) -> N
     store.set("LOW_VALUE", b"attacker-controlled")
     trusted_index = name_index(store._master_key, "PROD_DB_PASSWORD")
 
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("UPDATE secrets SET name_index = ?", (trusted_index,))
 
     with pytest.raises(SecretCorrupt, match="failed authentication"):
@@ -69,7 +70,7 @@ def test_swapping_two_records_ciphertexts_fails_closed(store: SecretStore) -> No
     store.set("PRODUCTION", b"production-password")
 
     first, second = _rows(store)
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             "UPDATE secrets SET nonce = ?, ciphertext = ? WHERE id = ?",
             (second[4], second[5], first[0]),
@@ -103,7 +104,7 @@ def test_swapping_whole_logical_records_fails_closed(store: SecretStore) -> None
     store.set("PRODUCTION", b"production-password")
 
     first, second = _rows(store)
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         # Park one row out of the way first: name_index is UNIQUE, so a direct
         # exchange would collide mid-statement.
         connection.execute(
@@ -130,7 +131,7 @@ def test_editing_the_kind_column_fails_closed(store: SecretStore) -> None:
     the record; it is in the AAD so it cannot be flipped without the key.
     """
     store.set("TOKEN", b"value", kind="string")
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("UPDATE secrets SET kind = 'file'")
 
     with pytest.raises(SecretCorrupt, match="failed authentication"):
@@ -145,7 +146,7 @@ def test_editing_the_key_generation_column_fails_closed(store: SecretStore) -> N
     generation whose key they may have obtained separately.
     """
     store.set("TOKEN", b"value")
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("UPDATE secrets SET key_generation = 99")
 
     with pytest.raises(SecretCorrupt, match="failed authentication"):
@@ -159,7 +160,7 @@ def test_flipping_one_ciphertext_bit_fails_closed(store: SecretStore) -> None:
     corrupted = bytearray(row[5])
     corrupted[0] ^= 0x01
 
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("UPDATE secrets SET ciphertext = ?", (bytes(corrupted),))
 
     with pytest.raises(SecretCorrupt, match="failed authentication"):
@@ -172,7 +173,7 @@ def test_flipping_one_nonce_bit_fails_closed(store: SecretStore) -> None:
     corrupted = bytearray(row[4])
     corrupted[0] ^= 0x01
 
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("UPDATE secrets SET nonce = ?", (bytes(corrupted),))
 
     with pytest.raises(SecretCorrupt, match="failed authentication"):
@@ -211,7 +212,7 @@ def test_inner_and_outer_name_copies_cannot_disagree(store: SecretStore) -> None
     )
     nonce, ciphertext = seal(store._master_key, metadata, payload)
 
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             "UPDATE secrets SET nonce = ?, ciphertext = ? WHERE id = ?",
             (nonce, ciphertext, record_id),
@@ -276,7 +277,7 @@ def test_deleting_a_row_does_not_affect_the_others(store: SecretStore) -> None:
     """Records are independently sealed; damage does not spread."""
     store.set("ALPHA", b"alpha-value")
     store.set("BETA", b"beta-value")
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             "DELETE FROM secrets WHERE ciphertext = (SELECT ciphertext" " FROM secrets LIMIT 1)"
         )

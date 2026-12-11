@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -275,7 +276,7 @@ def _cycle(tmp_path: Path, owner: Any, message_id: str = "bmsg_1", body: str | N
 
 
 def _rows(tmp_path: Path, sql: str, *args: Any) -> list[tuple[Any, ...]]:
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         return db.execute(sql, args).fetchall()
 
 
@@ -516,7 +517,7 @@ def test_old_holds_table_gains_failure_class_and_keeps_its_rows(tmp_path) -> Non
     key = _owner_key(owner)
     # Rebuild screening_holds in the exact pre-change shape (schema v8 without
     # the column: the column is additive and moves no stamp) with a live row.
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("DROP TABLE screening_holds")
         db.execute(_PRE_CHANGE_HOLDS_DDL)
         db.execute(
@@ -559,7 +560,7 @@ def test_old_holds_table_gains_failure_class_and_keeps_its_rows(tmp_path) -> Non
 
 
 def _policy_and_receipt(tmp_path: Path, owner: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.row_factory = sqlite3.Row
         policy = db.execute(
             "SELECT * FROM screening_policy WHERE owner_key = ?", (_owner_key(owner),)
@@ -655,7 +656,7 @@ def test_a_model_outside_the_published_chain_is_still_stale(tmp_path) -> None:
 
 def test_legacy_policy_table_gains_approved_serving_and_keeps_its_row(tmp_path) -> None:
     store, owner = _setup(tmp_path)
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("DROP TABLE screening_policy")
         db.execute(
             "CREATE TABLE screening_policy (owner_key TEXT PRIMARY KEY, version TEXT NOT NULL, "
@@ -1024,7 +1025,7 @@ def test_damaged_serving_set_is_repaired_by_the_next_cycle(tmp_path, monkeypatch
     _cycle(tmp_path, owner, message_id="bmsg_1")
     good = _rows(tmp_path, "SELECT approved_serving, epoch FROM screening_policy")
     assert good[0][0] == '[["deepseek", "deepseek-flash"], ["openai", "gpt-5.4"]]'
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("UPDATE screening_policy SET approved_serving = 'junk'")
 
     _cycle(tmp_path, owner, message_id="bmsg_2")
@@ -1332,7 +1333,7 @@ def test_old_breaker_table_gains_last_failure_class_and_keeps_its_row(tmp_path) 
 
     store, owner = _setup(tmp_path)
     scope = store._account_scope(owner)
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("DROP TABLE screening_breaker")
         db.execute(_PRE_CHANGE_BREAKER_DDL)
         db.execute("INSERT INTO screening_breaker VALUES (?,?,?,?)", (scope, 2, 1e12, 100.0))
@@ -1373,7 +1374,7 @@ def test_breaker_read_never_takes_the_write_lock(tmp_path, monkeypatch) -> None:
     store, owner = _setup(tmp_path)
     scope = store._account_scope(owner)
     # The ONLY case that ever asked for the lock: a file with no column yet.
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("DROP TABLE screening_breaker")
         db.execute(_PRE_CHANGE_BREAKER_DDL)
         db.execute("INSERT INTO screening_breaker VALUES (?,?,?,?)", (scope, 2, 1e12, 100.0))

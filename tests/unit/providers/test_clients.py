@@ -8453,8 +8453,13 @@ def test_an_explicit_override_wins_over_the_router_seed() -> None:
     body = client._build_body(ChatRequest(model=chosen, messages=[Message.user("hi")]))
     assert body["reasoning_effort"] == "low"
 
-    # `max` is not a rung this ladder offers, so it is dropped, not sent.
-    off_ladder = spec.model_copy(update={"reasoning_effort": "max"})
+    # `max` is on Radient's expanded 8-rung router ladder, so it is sent verbatim.
+    chosen_max = spec.model_copy(update={"reasoning_effort": "max"})
+    body_max = client._build_body(ChatRequest(model=chosen_max, messages=[Message.user("hi")]))
+    assert body_max["reasoning_effort"] == "max"
+
+    # A value outside the ladder is still dropped, not sent.
+    off_ladder = spec.model_copy(update={"reasoning_effort": "ultra"})
     dropped = client._build_body(ChatRequest(model=off_ladder, messages=[Message.user("hi")]))
     assert "reasoning_effort" not in dropped
 
@@ -8817,3 +8822,854 @@ async def test_default_stream_clients_configure_300s_keepalive_without_http2() -
     finally:
         for client in clients_to_check:
             await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# OpenRouter `/v1/responses` sticky cache affinity, wire determinism & served_provider
+# ---------------------------------------------------------------------------
+
+
+def _openrouter_responses_spec(
+    *,
+    provider: str = "openrouter",
+    model_id: str = "openai/gpt-6.2-sol",
+    base_url: str | None = None,
+    supports_prompt_cache: bool = True,
+) -> ModelSpec:
+    return ModelSpec(
+        provider=provider,
+        model_id=model_id,
+        base_url=base_url,
+        supports_responses_api=True,
+        supports_prompt_cache=supports_prompt_cache,
+    )
+
+
+@pytest.mark.parametrize(
+    ("base_url", "spec_provider", "client_kwargs"),
+    [
+        ("https://openrouter.ai/api/v1", "openrouter", {}),
+        ("https://openrouter.ai/api/v1", "openrouter", {"provider": "openrouter"}),
+        ("http://127.0.0.1:8080/v1", "openrouter", {}),
+        ("http://localhost:8080/v1", "openrouter", {}),
+        ("http://[::1]:8080/v1", "openrouter", {}),
+        ("http://127.0.0.1:8080/v1", "openai", {"provider": "openrouter"}),
+        (
+            "http://127.0.0.1:8080/v1",
+            "openai",
+            {
+                "extra_headers": {
+                    "X-OpenRouter-Title": "Local Operator",
+                    "X-OpenRouter-Categories": "cli-agent",
+                }
+            },
+        ),
+        (
+            "http://localhost:8080/v1",
+            "openai",
+            {"openrouter_provider_preferences": {"zdr": True}},
+        ),
+    ],
+)
+async def test_openrouter_responses_emits_session_id_sticky_provider_and_omits_24h_retention(
+    base_url: str, spec_provider: str, client_kwargs: dict[str, Any]
+) -> None:
+    """OpenRouter ``/v1/responses`` (direct and loopback proxy) emits
+    ``session_id`` and sticky ``provider`` routing without attaching OpenAI's
+    ``prompt_cache_retention: "24h"``."""
+    client = OpenAICompatClient(base_url, openai_api="responses", **client_kwargs)
+    try:
+        request = ChatRequest(
+            model=_openrouter_responses_spec(provider=spec_provider),
+            system_blocks=["Reusable instructions."],
+            messages=[Message.user("hello")],
+            prompt_cache_key="lineage-or-resp-1",
+            provider_affinity="OpenAI",
+            provider_avoid=["DeepInfra", "Azure"],
+        )
+        body = client._build_responses_body(request)
+        assert body["prompt_cache_key"] == "lineage-or-resp-1"
+        assert body["session_id"] == "lineage-or-resp-1"
+        assert "prompt_cache_retention" not in body
+        expected_provider: dict[str, Any] = {
+            "order": ["OpenAI"],
+            "ignore": ["Azure", "DeepInfra"],
+        }
+        if "openrouter_provider_preferences" in client_kwargs:
+            expected_provider = {
+                **client_kwargs["openrouter_provider_preferences"],
+                **expected_provider,
+            }
+        assert body["provider"] == expected_provider
+    finally:
+        await client.aclose()
+
+
+async def test_openrouter_responses_session_id_length_cap_and_no_key_or_cache_omission() -> None:
+    """Long cache keys are SHA-256-bounded to 256 chars; missing key or
+    ``supports_prompt_cache=False`` omits ``session_id`` and affinity pins."""
+    from local_operator.providers.clients import _openrouter_session_id
+
+    client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1", openai_api="responses", provider="openrouter"
+    )
+    try:
+        long_key = "k" * 280
+        long_body = client._build_responses_body(
+            ChatRequest(
+                model=_openrouter_responses_spec(),
+                messages=[Message.user("hi")],
+                prompt_cache_key=long_key,
+            )
+        )
+        assert long_body["prompt_cache_key"] == long_key
+        assert long_body["session_id"] == _openrouter_session_id(long_key)
+        assert len(long_body["session_id"]) == 256
+        assert "prompt_cache_retention" not in long_body
+        assert "provider" not in long_body
+
+        no_key_body = client._build_responses_body(
+            ChatRequest(
+                model=_openrouter_responses_spec(),
+                messages=[Message.user("hi")],
+                provider_affinity="OpenAI",
+            )
+        )
+        assert "prompt_cache_key" not in no_key_body
+        assert "session_id" not in no_key_body
+        assert "prompt_cache_retention" not in no_key_body
+        assert no_key_body["provider"] == {"order": ["OpenAI"]}
+
+        no_cache_body = client._build_responses_body(
+            ChatRequest(
+                model=_openrouter_responses_spec(supports_prompt_cache=False),
+                messages=[Message.user("hi")],
+                prompt_cache_key="lineage-no-cache",
+                provider_affinity="OpenAI",
+                provider_avoid=["Azure"],
+            )
+        )
+        assert "prompt_cache_key" not in no_cache_body
+        assert "session_id" not in no_cache_body
+        assert "provider" not in no_cache_body
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("pref_key", "pref_value"),
+    [
+        ("order", ["Azure"]),
+        ("only", ["Azure"]),
+        ("ignore", ["Azure"]),
+        ("sort", "throughput"),
+    ],
+)
+async def test_openrouter_responses_user_routing_preferences_win_and_are_deepcopied(
+    pref_key: str, pref_value: Any
+) -> None:
+    """Explicit user routing preferences suppress affinity pins and neither
+    caller nor body mutation can cross-contaminate later requests."""
+    prefs: dict[str, Any] = {pref_key: pref_value, "max_price": {"prompt": 2}}
+    client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openai_api="responses",
+        openrouter_provider_preferences=prefs,
+    )
+    try:
+        req = ChatRequest(
+            model=_openrouter_responses_spec(),
+            messages=[Message.user("hi")],
+            prompt_cache_key="lineage-user-pref",
+            provider_affinity="OpenAI",
+            provider_avoid=["DeepInfra"],
+        )
+        first = client._build_responses_body(req)
+        assert first["provider"] == {pref_key: pref_value, "max_price": {"prompt": 2}}
+        prefs["max_price"]["prompt"] = 99
+        first["provider"]["max_price"]["prompt"] = 77
+        second = client._build_responses_body(req)
+        assert second["provider"] == {pref_key: pref_value, "max_price": {"prompt": 2}}
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("base_url", "spec_provider", "client_kwargs", "expect_retention"),
+    [
+        # Native public OpenAI: no session_id, no provider, no 24h retention.
+        ("https://api.openai.com/v1", "openai", {"provider": "openai"}, False),
+        # Native loopback OpenAI proxy (no OpenRouter markers): preserves legacy 24h retention.
+        ("http://127.0.0.1:8080/v1", "openai", {"provider": "openai"}, True),
+        ("http://localhost:8080/v1", "openai", {}, True),
+        # Failover clone (non-openrouter spec) pointed at OpenRouter URL: fail closed.
+        ("https://openrouter.ai/api/v1", "openai", {}, True),
+        ("https://openrouter.ai/api/v1", "deepseek", {}, True),
+        ("https://openrouter.ai/api/v1", "radient", {}, True),
+        ("https://openrouter.ai/api/v1", "custom-compat", {}, True),
+        # Client explicitly pinned to another provider fails closed even with openrouter spec.
+        ("https://openrouter.ai/api/v1", "openrouter", {"provider": "openai"}, True),
+        ("http://127.0.0.1:8080/v1", "openrouter", {"provider": "openai"}, True),
+        # Unrelated request providers fail closed on loopback even with OpenRouter markers.
+        ("http://127.0.0.1:8080/v1", "deepseek", {"provider": "openrouter"}, True),
+        ("http://127.0.0.1:8080/v1", "xai", {"provider": "openrouter"}, True),
+        (
+            "http://127.0.0.1:8080/v1",
+            "custom-compat",
+            {"extra_headers": {"X-OpenRouter-Title": "Local Operator"}},
+            True,
+        ),
+        (
+            "http://127.0.0.1:8080/v1",
+            "deepseek",
+            {"openrouter_provider_preferences": {"zdr": True}},
+            True,
+        ),
+        # Radient on loopback even with shared openrouter_provider_preferences: fail closed.
+        (
+            "http://127.0.0.1:8080/v1",
+            "radient",
+            {"provider": "radient", "openrouter_provider_preferences": {"zdr": True}},
+            True,
+        ),
+        (
+            "http://127.0.0.1:8080/v1",
+            "radient-key",
+            {"provider": "radient-key", "openrouter_provider_preferences": {"zdr": True}},
+            True,
+        ),
+        # Custom non-loopback gateway or api.openai.com with openrouter spec: fail closed.
+        ("https://custom.example/v1", "openrouter", {"provider": "openrouter"}, True),
+        ("https://api.openai.com/v1", "openrouter", {"provider": "openrouter"}, True),
+        # Adversarial / spoofed URLs: fail closed.
+        ("https://openrouter.ai.evil.com/api/v1", "openrouter", {"provider": "openrouter"}, True),
+        ("http://user:pw@127.0.0.1:8080/v1", "openrouter", {"provider": "openrouter"}, True),
+        ("http://127.0.0.1.evil.invalid/v1", "openrouter", {"provider": "openrouter"}, True),
+    ],
+)
+async def test_openrouter_responses_negative_controls_never_emit_session_id_or_provider(
+    base_url: str,
+    spec_provider: str,
+    client_kwargs: dict[str, Any],
+    expect_retention: bool,
+) -> None:
+    """Negative controls: native OpenAI (public and loopback), failover clones,
+    Radient, non-loopback custom gateways, and spoofed URLs never receive
+    OpenRouter ``session_id`` or ``provider`` affinity fields."""
+    client = OpenAICompatClient(base_url, openai_api="responses", **client_kwargs)
+    try:
+        request = ChatRequest(
+            model=_openrouter_responses_spec(provider=spec_provider, model_id="gpt-6.2-sol"),
+            messages=[Message.user("hi")],
+            prompt_cache_key="lineage-neg",
+            provider_affinity="OpenAI",
+            provider_avoid=["Azure"],
+        )
+        body = client._build_responses_body(request)
+        assert "session_id" not in body
+        assert "provider" not in body
+        if expect_retention:
+            assert body["prompt_cache_retention"] == "24h"
+        else:
+            assert "prompt_cache_retention" not in body
+    finally:
+        await client.aclose()
+
+
+async def test_codex_responses_never_emits_openrouter_fields() -> None:
+    """ChatGPT Codex ``/responses`` never emits OpenRouter ``session_id`` or ``provider``."""
+    client = OpenAICompatClient(
+        "https://api.openai.com/v1", openai_api="responses", provider="openrouter"
+    )
+    try:
+        body = client._build_codex_responses_body(
+            ChatRequest(
+                model=_openrouter_responses_spec(provider="openrouter", model_id="gpt-6.2-sol"),
+                messages=[Message.user("hi")],
+                prompt_cache_key="lineage-codex",
+                provider_affinity="OpenAI",
+                provider_avoid=["Azure"],
+            )
+        )
+        assert "session_id" not in body
+        assert "provider" not in body
+        assert "prompt_cache_retention" not in body
+    finally:
+        await client.aclose()
+
+
+async def test_responses_tool_schemas_are_canonicalized_for_byte_stable_prefixes() -> None:
+    """``_tools_to_openai_responses`` canonicalizes dict key order and
+    deduplicates ``required`` lists (matching ``_tools_to_openai``) without
+    reordering ``enum``/``anyOf`` or mutating the caller's schema."""
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("tool must not execute")
+
+    schema_a = {
+        "required": ["z_field", "a_field", "z_field"],
+        "properties": {
+            "z_field": {
+                "enum": ["second", "first"],
+                "type": "string",
+            },
+            "a_field": {
+                "properties": {"y": {"type": "integer"}, "x": {"type": "string"}},
+                "required": ["y", "x", "y"],
+                "type": "object",
+            },
+        },
+        "type": "object",
+    }
+    schema_b = {
+        "type": "object",
+        "properties": {
+            "a_field": {
+                "type": "object",
+                "required": ["y", "x"],
+                "properties": {"x": {"type": "string"}, "y": {"type": "integer"}},
+            },
+            "z_field": {
+                "type": "string",
+                "enum": ["second", "first"],
+            },
+        },
+        "required": ["z_field", "a_field"],
+    }
+    snapshot_a = json.dumps(schema_a)
+
+    client = OpenAICompatClient("https://openrouter.ai/api/v1", openai_api="responses")
+    try:
+        body_a = client._build_responses_body(
+            ChatRequest(
+                model=_openrouter_responses_spec(),
+                messages=[Message.user("hi")],
+                tools=[
+                    AgentTool(
+                        name="sample",
+                        description="Sample tool",
+                        parameters=schema_a,
+                        execute=_noop,
+                    )
+                ],
+            )
+        )
+        body_b = client._build_responses_body(
+            ChatRequest(
+                model=_openrouter_responses_spec(),
+                messages=[Message.user("hi")],
+                tools=[
+                    AgentTool(
+                        name="sample",
+                        description="Sample tool",
+                        parameters=schema_b,
+                        execute=_noop,
+                    )
+                ],
+            )
+        )
+        assert json.dumps(body_a["tools"]) == json.dumps(body_b["tools"])
+        params = body_a["tools"][0]["parameters"]
+        assert list(params.keys()) == ["properties", "required", "type"]
+        assert params["required"] == ["z_field", "a_field"]
+        assert params["properties"]["a_field"]["required"] == ["y", "x"]
+        # List ordering in enum is preserved verbatim; caller dict is unmutated.
+        assert params["properties"]["z_field"]["enum"] == ["second", "first"]
+        assert body_a["tools"][0]["strict"] is False
+        assert json.dumps(schema_a) == snapshot_a
+    finally:
+        await client.aclose()
+
+
+async def test_stream_responses_extracts_served_provider_and_rejects_abusive_values() -> None:
+    """``_stream_responses`` captures ``served_provider`` from top-level SSE
+    frames or nested ``response.provider`` (last valid carrier wins), refuses
+    abusive values while keeping prior valid attribution, and omits it when
+    absent."""
+
+    async def _run_sse(frames: list[dict[str, Any]]) -> StreamEndEvent:
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, content=_sse(frames), headers={"content-type": "text/event-stream"}
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = OpenAICompatClient(
+                "https://openrouter.ai/api/v1", http_client=http, openai_api="responses"
+            )
+            events = await _collect(
+                client.stream(
+                    ChatRequest(
+                        model=_openrouter_responses_spec(),
+                        messages=[Message.user("hi")],
+                    ),
+                    "sk-or-test",
+                )
+            )
+        return next(e for e in events if isinstance(e, StreamEndEvent))
+
+    # Top-level chunk provider then nested response.provider override; abusive
+    # trailing provider must be ignored without clearing the valid value.
+    end_nested = await _run_sse(
+        [
+            {"type": "response.created", "provider": "Azure", "response": {"id": "resp_1"}},
+            {"type": "response.output_text.delta", "delta": "ok"},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "model": "openai/gpt-6.2-sol",
+                    "provider": "OpenAI",
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok"}],
+                        }
+                    ],
+                },
+            },
+            {"type": "response.metadata", "provider": "Bad\nInjected"},
+        ]
+    )
+    assert end_nested.served_provider == "OpenAI"
+    assert end_nested.served_model == "openai/gpt-6.2-sol"
+    assert "provider" not in (end_nested.provider_payload or {})
+
+    # Top-level provider on response.completed when response object has none.
+    end_top = await _run_sse(
+        [
+            {
+                "type": "response.completed",
+                "provider": "Google AI Studio",
+                "response": {"id": "resp_2", "output": []},
+            }
+        ]
+    )
+    assert end_top.served_provider == "Google AI Studio"
+
+    # Native OpenAI stream without provider field leaves served_provider None.
+    end_none = await _run_sse(
+        [{"type": "response.completed", "response": {"id": "resp_3", "output": []}}]
+    )
+    assert end_none.served_provider is None
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://openrouter.ai/api/v1", "http://127.0.0.1:18080/v1"],
+)
+async def test_openrouter_responses_sticky_affinity_round_trip_through_session_stream(
+    base_url: str, tmp_path: Any
+) -> None:
+    """Real end-to-end round-trip through ``SessionStreamFn`` +
+    ``OpenAICompatClient`` on OpenRouter ``/v1/responses`` (direct and loopback
+    proxy): Turn 1 emits ``session_id`` and captures ``served_provider``; Turn 2
+    pins ``provider.order`` to that host so OpenRouter cannot hop upstreams."""
+    from contextlib import closing
+
+    from local_operator.model.configure import SessionStreamFn
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.clients import openrouter_attribution_headers
+
+    posted: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        posted.append((str(req.url), json.loads(req.content)))
+        return httpx.Response(
+            200,
+            content=_sse(
+                [
+                    {
+                        "type": "response.created",
+                        "response": {"id": f"resp_{len(posted)}", "provider": "OpenAI"},
+                    },
+                    {"type": "response.output_text.delta", "delta": "ok"},
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": f"resp_{len(posted)}",
+                            "model": "openai/gpt-6.2-sol",
+                            "provider": "OpenAI",
+                            "output": [
+                                {
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{"type": "output_text", "text": "ok"}],
+                                }
+                            ],
+                            "usage": {
+                                "input_tokens": 5000,
+                                "output_tokens": 5,
+                                "input_tokens_details": {
+                                    "cached_tokens": 0 if len(posted) == 1 else 4500
+                                },
+                            },
+                        },
+                    },
+                ]
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    spec = _openrouter_responses_spec(base_url=base_url)
+    with closing(AuthStore(tmp_path / "auth.db", config_dir=tmp_path)) as store:
+        store.set_runtime_api_key("openrouter", "sk-or-test")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            stream = SessionStreamFn(store, {}, "sess-or-resp", http_client=http)
+            # Wire a Responses-mode OpenRouter client matching direct/proxy usage.
+            stream._client_for = lambda s: OpenAICompatClient(  # type: ignore[method-assign]
+                base_url=s.base_url or base_url,
+                http_client=http,
+                extra_headers=openrouter_attribution_headers(),
+                openai_api="responses",
+                provider=s.provider,
+            )
+            try:
+                req1 = ChatRequest(
+                    model=spec,
+                    system_blocks=["Stable system instructions."],
+                    messages=[Message.user("turn 1")],
+                )
+                await _collect(stream(req1, None))
+
+                assert stream._provider_affinity == {"openai/gpt-6.2-sol": "OpenAI"}
+
+                req2 = ChatRequest(
+                    model=spec,
+                    system_blocks=["Stable system instructions."],
+                    messages=[
+                        Message.user("turn 1"),
+                        Message.assistant("ok"),
+                        Message.user("turn 2"),
+                    ],
+                )
+                await _collect(stream(req2, None))
+            finally:
+                await stream.close()
+
+    assert len(posted) == 2
+    url1, body1 = posted[0]
+    url2, body2 = posted[1]
+    assert url1 == f"{base_url}/responses"
+    assert url2 == f"{base_url}/responses"
+    assert body1["prompt_cache_key"] == "sess-or-resp"
+    assert body1["session_id"] == "sess-or-resp"
+    assert "provider" not in body1
+    assert "prompt_cache_retention" not in body1
+    assert body2["prompt_cache_key"] == "sess-or-resp"
+    assert body2["session_id"] == "sess-or-resp"
+    assert body2["provider"] == {"order": ["OpenAI"]}
+    assert "prompt_cache_retention" not in body2
+
+
+@pytest.mark.parametrize(
+    ("usage_payload", "expected_reported", "expected_cached"),
+    [
+        (
+            {
+                "input_tokens": 12000,
+                "output_tokens": 5,
+                "input_tokens_details": {"cached_tokens": 0},
+            },
+            True,
+            0,
+        ),
+        (
+            {
+                "input_tokens": 12000,
+                "output_tokens": 5,
+                "input_tokens_details": {"cached_tokens": 4500},
+            },
+            True,
+            4500,
+        ),
+        ({"input_tokens": 12000, "output_tokens": 5, "input_tokens_details": {}}, False, 0),
+        ({"input_tokens": 12000, "output_tokens": 5}, False, 0),
+        (
+            {
+                "input_tokens": 12000,
+                "output_tokens": 5,
+                "input_tokens_details": {"cached_tokens": None},
+            },
+            False,
+            0,
+        ),
+        (
+            {
+                "input_tokens": 12000,
+                "output_tokens": 5,
+                "input_tokens_details": {"cached_tokens": True},
+            },
+            False,
+            0,
+        ),
+        (
+            {
+                "input_tokens": 12000,
+                "output_tokens": 5,
+                "input_tokens_details": {"cached_tokens": -1},
+            },
+            False,
+            0,
+        ),
+    ],
+)
+async def test_stream_responses_sets_cache_read_reported_flag(
+    usage_payload: dict[str, Any], expected_reported: bool, expected_cached: int
+) -> None:
+    """Wave 1 MAJOR-2: ``_stream_responses`` must stamp
+    ``usage._cache_read_reported`` so explicit ``cached_tokens: 0`` counts as
+    measured miss evidence in ``_score_cache_affinity`` while omitted/malformed
+    counters remain unknown."""
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=_sse(
+                [
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_cache_flag",
+                            "provider": "OpenAI",
+                            "output": [],
+                            "usage": usage_payload,
+                        },
+                    }
+                ]
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenAICompatClient(
+            "https://openrouter.ai/api/v1", http_client=http, openai_api="responses"
+        )
+        events = await _collect(
+            client.stream(
+                ChatRequest(model=_openrouter_responses_spec(), messages=[Message.user("hi")]),
+                "sk-or-test",
+            )
+        )
+    usage_ev = next(e for e in events if isinstance(e, StreamUsageEvent))
+    assert usage_ev.usage.cache_read_tokens == expected_cached
+    assert usage_ev.usage._cache_read_reported is expected_reported
+
+
+async def test_openrouter_responses_end_to_end_loopback_via_env_and_settings_retires_bad_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Wave 1 MAJOR-2 & MINOR-3 real loopback HTTP end-to-end proof (no
+    ``_client_for`` monkeypatch):
+    - ``build_model_spec("openrouter", "openai/gpt-6.2-sol")`` honours
+      ``OPENROUTER_BASE_URL`` and ``providers.openrouter.api="responses"``.
+    - Turn 1 hits ``/v1/responses`` with ``role="developer"`` system prompt,
+      ``session_id``, canonicalized tool schema, and no ``prompt_cache_retention``.
+    - Turn 2 pins ``BadHost`` via ``provider.order``; 2 consecutive explicit
+      ``cached_tokens: 0`` misses (14k & 16k input tokens) retire ``BadHost``.
+    - Turn 4 sends ``provider: {"ignore": ["BadHost"]}`` and switches to
+      ``GoodHost``; Turn 5 sends ``{"order": ["GoodHost"], "ignore": ["BadHost"]}``.
+    - Negative control: with default settings (``providers.openrouter.api``
+      unset), the exact same ``build_model_spec`` routes to
+      ``/v1/chat/completions``."""
+    import threading
+    from contextlib import closing
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from local_operator.model.configure import SessionStreamFn, build_model_spec
+    from local_operator.providers.auth_store import AuthStore
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "empty-cfg"))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    received: list[tuple[str, dict[str, Any]]] = []
+    # Responses turns: T1=BadHost(0), T2=BadHost(0, strike 1), T3=BadHost(0, strike 2 -> retire),
+    # T4=GoodHost(15000, warm), T5=GoodHost(17000, warm).
+    responses_plan = [
+        ("BadHost", 12_000, 0),
+        ("BadHost", 14_000, 0),
+        ("BadHost", 16_000, 0),
+        ("GoodHost", 18_000, 15_000),
+        ("GoodHost", 20_000, 17_000),
+    ]
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            received.append((self.path, body))
+            if self.path.endswith("/chat/completions"):
+                payload = _sse(
+                    [
+                        {
+                            "id": "chat_neg",
+                            "provider": "OpenAI",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": "chat-ok"},
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                        }
+                    ]
+                )
+            else:
+                turn_idx = sum(1 for p, _ in received if p.endswith("/responses")) - 1
+                host, inp_tokens, cached_tokens = responses_plan[turn_idx]
+                payload = _sse(
+                    [
+                        {
+                            "type": "response.created",
+                            "response": {"id": f"resp_{turn_idx + 1}", "provider": host},
+                        },
+                        {"type": "response.output_text.delta", "delta": f"reply-{turn_idx + 1}"},
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": f"resp_{turn_idx + 1}",
+                                "model": "openai/gpt-6.2-sol",
+                                "provider": host,
+                                "output": [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [
+                                            {"type": "output_text", "text": f"reply-{turn_idx + 1}"}
+                                        ],
+                                    }
+                                ],
+                                "usage": {
+                                    "input_tokens": inp_tokens,
+                                    "output_tokens": 6,
+                                    "input_tokens_details": {"cached_tokens": cached_tokens},
+                                },
+                            },
+                        },
+                    ]
+                )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    async def _noop_tool(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("tool must not execute")
+
+    tool_a = AgentTool(
+        name="probe",
+        description="Probe tool",
+        parameters={
+            "required": ["z", "a", "z"],
+            "properties": {"z": {"type": "string"}, "a": {"type": "integer"}},
+            "type": "object",
+        },
+        execute=_noop_tool,
+    )
+    tool_b = AgentTool(
+        name="probe",
+        description="Probe tool",
+        parameters={
+            "type": "object",
+            "properties": {"a": {"type": "integer"}, "z": {"type": "string"}},
+            "required": ["z", "a"],
+        },
+        execute=_noop_tool,
+    )
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("OPENROUTER_BASE_URL", f"http://127.0.0.1:{port}/v1")
+        spec = build_model_spec("openrouter", "openai/gpt-6.2-sol")
+        assert spec.base_url == f"http://127.0.0.1:{port}/v1"
+        assert spec.supports_responses_api is False
+        assert spec.supports_prompt_cache is True
+
+        with closing(AuthStore(tmp_path / "or-e2e.db", config_dir=tmp_path)) as store:
+            store.set_runtime_api_key("openrouter", "sk-or-e2e")
+            async with httpx.AsyncClient(trust_env=False) as http:
+                # Positive path: explicit providers.openrouter.api="responses" (no _client_for).
+                resp_stream = SessionStreamFn(
+                    store,
+                    {"providers": {"openrouter": {"api": "responses"}}},
+                    "sess-or-e2e",
+                    http_client=http,
+                )
+                try:
+                    history = [Message.user("turn 1")]
+                    for turn_no in range(5):
+                        if turn_no > 0:
+                            history = [
+                                *history,
+                                Message.assistant(f"reply-{turn_no}"),
+                                Message.user(f"turn {turn_no + 1}"),
+                            ]
+                        req = ChatRequest(
+                            model=spec,
+                            system_blocks=["Standing developer instructions."],
+                            messages=list(history),
+                            tools=[tool_a if turn_no % 2 == 0 else tool_b],
+                        )
+                        await _collect(resp_stream(req, None))
+                    assert resp_stream._provider_retired == {"openai/gpt-6.2-sol": {"BadHost"}}
+                    assert resp_stream._provider_affinity == {"openai/gpt-6.2-sol": "GoodHost"}
+                finally:
+                    await resp_stream.close()
+
+            # Negative control: default settings stay on /v1/chat/completions!
+            async with httpx.AsyncClient(trust_env=False) as chat_http:
+                chat_stream = SessionStreamFn(store, {}, "sess-or-default", http_client=chat_http)
+                try:
+                    await _collect(
+                        chat_stream(
+                            ChatRequest(
+                                model=spec,
+                                system_blocks=["Standing instructions."],
+                                messages=[Message.user("default chat turn")],
+                            ),
+                            None,
+                        )
+                    )
+                finally:
+                    await chat_stream.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert len(received) == 6
+    resp_calls = received[:5]
+    chat_path, _chat_body = received[5]
+    assert chat_path == "/v1/chat/completions"
+    assert [path for path, _ in resp_calls] == ["/v1/responses"] * 5
+
+    b1, b2, b3, b4, b5 = [body for _, body in resp_calls]
+    # (a) Turn 1: developer-role instructions, session_id, canonicalized tools, no 24h retention.
+    assert "instructions" not in b1
+    assert b1["input"][0] == {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Standing developer instructions."}],
+    }
+    assert b1["session_id"] == "sess-or-e2e"
+    assert "provider" not in b1
+    assert "prompt_cache_retention" not in b1
+    assert json.dumps(b1["tools"]) == json.dumps(b2["tools"])
+    assert b1["tools"][0]["parameters"]["required"] == ["z", "a"]
+
+    # (b) Turn 2 & Turn 3 pin BadHost; 2 misses retire BadHost.
+    assert b2["provider"] == {"order": ["BadHost"]}
+    assert b3["provider"] == {"order": ["BadHost"]}
+    # (c) Turn 4 retires BadHost via provider.ignore (no order pin), switches to GoodHost.
+    assert b4["provider"] == {"ignore": ["BadHost"]}
+    # Turn 5 pins GoodHost while keeping BadHost ignored.
+    assert b5["provider"] == {"order": ["GoodHost"], "ignore": ["BadHost"]}
+    assert all("prompt_cache_retention" not in body for _, body in resp_calls)

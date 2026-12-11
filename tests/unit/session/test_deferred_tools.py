@@ -113,6 +113,9 @@ _PARENT_SYSTEM_BLOCKS: tuple[str, ...] = ("stable", "env")
 def _session(tmp_path, stream, tools: Sequence[AgentTool], **kwargs: Any) -> Session:
     if isinstance(stream, ScriptedStream):
         stream.under_test = frozenset(tool.name for tool in tools)
+    # Keep WipCheckpointer off the host git checkout when subagents launch.
+    if not kwargs.get("cwd"):
+        kwargs["cwd"] = str(tmp_path)
     session = Session(
         model=MODEL,
         stream_fn=stream,

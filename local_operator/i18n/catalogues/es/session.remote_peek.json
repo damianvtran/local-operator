@@ -1,3 +1,5 @@
 {
-  "session.remote_peek.display_too_large": "Prueba `head=20` para ver los primeros pasos o `digest` para ver un resumen.\nEl historial más reciente superó el límite de la página de visualización o el del socket de ejecución.\nLímites de la página: en bytes ({bytes}) o en mensajes ({messages}).\nPara ver el historial exacto, abre la conversación en el dispositivo donde se ejecuta."
+  "session.remote_peek.display_too_large": "Prueba `head=20` para ver los primeros pasos o `digest` para ver un resumen.\nEl historial más reciente superó el límite de la página de visualización o el del socket de ejecución.\nLímites de la página: en bytes ({bytes}) o en mensajes ({messages}).\nPara ver el historial exacto, abre la conversación en el dispositivo donde se ejecuta.",
+  "session.remote_peek.journal_fallback": "La página de visualización en vivo era demasiado grande para enviarse, así que estos pasos se leyeron del diario del dispositivo donde se ejecuta. Los pasos largos aparecen recortados; para ver un paso completo, abre la conversación en ese dispositivo.",
+  "session.remote_peek.window_trimmed": "Pasos mostrados: {shown} de {requested} solicitados. El resto superaba el límite de tamaño de la respuesta (en bytes: {limit})."
 }

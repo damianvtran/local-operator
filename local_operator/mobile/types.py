@@ -960,6 +960,12 @@ class TranscriptEntry:
     calls_tools: bool = False
     custom_type: str = ""
     terminal: bool = False
+    # Sparse execution-invocation boundary stamp: ``True`` only on the first
+    # paintable work/trigger row of a new wake, scheduled task, peer, monitor,
+    # or job invocation (derived from journal ``attention_started``, stripped
+    # ``no_reply``, or live ``AgentStartEvent`` / idle delivery). Omitted on the
+    # wire when False so non-opening rows stay byte-identical.
+    invocation_start: bool = False
     # An Ask summary selected from the whole uncompressed argument list.
     # False opts out of question captions; absent means an older/unknown row.
     # Like summary, this must survive a frame cap dropping expansion details.
@@ -969,25 +975,48 @@ class TranscriptEntry:
     _inline_ui_source: str | None = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> dict[str, Any]:
-        data = asdict(self)
-        data.pop("_inline_ui_source", None)
-        if not self.files:
-            data.pop("files", None)
+        # Explicit dict literal rather than ``asdict``: eliminates recursive
+        # deep-copying of multi-kilobyte ``details`` payloads on every 30 Hz
+        # repaint while keeping shallow container copies so downstream frame
+        # capping cannot mutate the source row.
+        data: dict[str, Any] = {
+            "id": self.id,
+            "kind": self.kind,
+            "text": self.text,
+            "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name,
+            "tool_state": self.tool_state,
+            "summary": self.summary,
+            "intent": self.intent,
+            "diff_added": self.diff_added,
+            "diff_removed": self.diff_removed,
+            "elapsed_s": self.elapsed_s,
+            "error": self.error,
+            "details": dict(self.details) if self.details else {},
+            "images": [dict(item) for item in self.images] if self.images else [],
+            "videos": [dict(item) for item in self.videos] if self.videos else [],
+        }
+        if self.files:
+            data["files"] = [dict(item) for item in self.files]
+        data["final"] = self.final
+        data["text_complete"] = self.text_complete
         # SPARSE: each condensation fact goes out only when it differs from its
         # default. The fields are defaulted-and-omitted rather than
         # ``None``-valued because every reader's rule is "unknown is absent",
         # and a key that is always present but empty is the same absence with
         # 75 bytes of wire cost per row on every repaint.
-        if not self.stop_reason:
-            data.pop("stop_reason", None)
-        if not self.calls_tools:
-            data.pop("calls_tools", None)
-        if not self.custom_type:
-            data.pop("custom_type", None)
-        if not self.terminal:
-            data.pop("terminal", None)
-        if self.ask_caption_safe is None:
-            data.pop("ask_caption_safe", None)
+        if self.stop_reason:
+            data["stop_reason"] = self.stop_reason
+        if self.calls_tools:
+            data["calls_tools"] = self.calls_tools
+        if self.custom_type:
+            data["custom_type"] = self.custom_type
+        if self.terminal:
+            data["terminal"] = self.terminal
+        if self.invocation_start:
+            data["invocation_start"] = self.invocation_start
+        if self.ask_caption_safe is not None:
+            data["ask_caption_safe"] = self.ask_caption_safe
         return data
 
 
@@ -998,7 +1027,7 @@ class TodoItem:
     reason: str = ""
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        return {"text": self.text, "status": self.status, "reason": self.reason}
 
 
 #: The name the tool store gives a flat/implicit list — one phase called
@@ -1081,7 +1110,34 @@ class SubagentRow:
     input_ready: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "job_id": self.job_id,
+            "label": self.label,
+            "agent": self.agent,
+            "status": self.status,
+            "progress": self.progress,
+            "elapsed_s": self.elapsed_s,
+            "model_label": self.model_label,
+            "model_fallback": self.model_fallback,
+            "result_text": self.result_text,
+            "error_text": self.error_text,
+            "parent_job_id": self.parent_job_id,
+            "session_id": self.session_id,
+            "prompt": self.prompt,
+            "launch_message_id": self.launch_message_id,
+            "effort": self.effort,
+            "ancestors": list(self.ancestors),
+            "ancestor_ids": list(self.ancestor_ids),
+            "child_ids": list(self.child_ids),
+            "peer_ids": list(self.peer_ids),
+            "transcript": [asdict(row) for row in self.transcript] if self.transcript else [],
+            "todos": [phase.to_json() for phase in self.todos] if self.todos else [],
+            "activity": self.activity,
+            "transcript_seq": self.transcript_seq,
+            "streaming": self.streaming,
+            "queued_steers": self.queued_steers,
+            "input_ready": self.input_ready,
+        }
 
 
 @dataclass
@@ -1102,7 +1158,7 @@ class AskOptionWire:
     description: str = ""
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        return {"label": self.label, "description": self.description}
 
 
 @dataclass
@@ -1590,64 +1646,79 @@ class SessionProjection:
     #: kinds without a tuned cap. SPARSE like ``supplements``: an empty map is
     #: popped so a frame without switches stays byte-identical.
     settings_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Only a live runtime can state its effective identity. An empty team in
+    #: that statement means unbound; omission is unknown (durable/older owner).
+    effective_identity: dict[str, str] | None = None
 
     def to_json(self) -> dict[str, Any]:
-        data = asdict(self)
-        if not self.settings_results:
-            data.pop("settings_results", None)
-        # THE ROWS SERIALISE THROUGH THEIR OWN ``to_json``, not through
-        # ``asdict``'s walk of them. Every dataclass field survives ``asdict``
-        # with its DEFAULT, so the condensation facts came out on every row of
-        # every frame as ``stop_reason: ""``, ``calls_tools: false``,
-        # ``custom_type: ""``, ``terminal: false`` — four keys times up to 120
-        # rows that say nothing, which is exactly the cost ``TranscriptEntry``'s
-        # sparse ``to_json`` exists to avoid, and it moved the frame digest the
-        # offloop cost pin records. Sparse-on-the-wire has to hold on the FRAME
-        # path or it does not hold at all: the frame is the only push form.
-        if self.transcript:
-            data["transcript"] = [row.to_json() for row in self.transcript]
-        if not self.transcript_head_pinned:
-            data.pop("transcript_head_pinned", None)
-        data.pop("transcript_opener_absent", None)
-        if not self.transcript_has_older:
-            data.pop("transcript_has_older", None)
-        if not self.steer_journal_order:
-            data.pop("steer_journal_order", None)
-        if self.peer_cycles is None:
-            data.pop("peer_cycles", None)
-        data["pending"] = self.pending.to_json() if self.pending else None
-        if self.asks is not None:
-            data["asks"] = [row.to_json() for row in self.asks]
-        # N2: absence is the capability proxy, so a None field is POPPED rather
-        # than sent as null — ``asdict`` would otherwise emit both keys on every
-        # projection, which is precisely the false "this runtime has queued asks"
-        # the rule exists to prevent.
-        if self.asks is None:
-            data.pop("asks", None)
-        if self.asks_open is None:
-            data.pop("asks_open", None)
+        # Direct explicit dict literal rather than ``asdict(self)``: previously
+        # ``asdict`` deep-copied every ``TranscriptEntry``, ``TodoPhase`` and
+        # ``SubagentRow`` before ``transcript`` was immediately rebuilt via each
+        # row's own ``to_json()`` (2x recursive copy per frame). Keeps exact key
+        # order, shallow container copies, and every sparse omission rule.
+        data: dict[str, Any] = {
+            "session_id": self.session_id,
+            "pid": self.pid,
+            "kind": self.kind,
+            "conversation_name": self.conversation_name,
+            "cwd": self.cwd,
+            "model_label": self.model_label,
+            "model_selector": self.model_selector,
+            "effort": self.effort,
+            "effort_ladder": list(self.effort_ladder),
+            "streaming": self.streaming,
+            "activity": self.activity,
+            "activity_started_s": self.activity_started_s,
+            "stop_reason": self.stop_reason,
+            "cut_off": self.cut_off,
+            "queued_count": self.queued_count,
+            "ended": self.ended,
+            "degraded": self.degraded,
+        }
         # Same absence rule for the health verdict: ``None`` ("not reported" —
-        # a durable rebuild, a relay that never measured) is POPPED, so a
+        # a durable rebuild, a relay that never measured) is omitted, so a
         # durable frame stays byte-identical to what it was before the field
         # existed and only a live frame the daemon measured carries the key.
-        if self.heartbeat_stale is None:
-            data.pop("heartbeat_stale", None)
-        # The per-channel spend object follows the same absence rule as
-        # ``asks`` above: a None field is POPPED rather than sent as null, so
-        # the key's presence is the capability proxy — an old runtime never
-        # emits it, and a null would read as "this runtime has a channel
-        # ledger and it is empty", which is a different fact.
-        if self.spend_channels is None:
-            data.pop("spend_channels", None)
-        # An EMPTY supplement map is absence, not information: the map exists
-        # only to carry beats, and the reader rebuilds a payload without the key
-        # to the empty default (``_projection_from_json``; pinned by the
-        # loose-wire test). Shipping ``{}`` on every frame grew the wire for
-        # every session without beats — exactly the cost-only inflation the
-        # offloop frame pin (a digest of the emitted frame) exists to catch —
-        # so the key goes out only when it carries beats.
-        if not self.supplements:
-            data.pop("supplements", None)
+        if self.heartbeat_stale is not None:
+            data["heartbeat_stale"] = self.heartbeat_stale
+        data["transcript"] = [row.to_json() for row in self.transcript]
+        if self.transcript_head_pinned:
+            data["transcript_head_pinned"] = self.transcript_head_pinned
+        # ``transcript_opener_absent`` is in-process only and never crosses the wire.
+        if self.transcript_has_older:
+            data["transcript_has_older"] = self.transcript_has_older
+        if self.steer_journal_order:
+            data["steer_journal_order"] = dict(self.steer_journal_order)
+        if self.peer_cycles is not None:
+            data["peer_cycles"] = self.peer_cycles
+        data["todos"] = [phase.to_json() for phase in self.todos]
+        data["subagents"] = [row.to_json() for row in self.subagents]
+        data["pending"] = self.pending.to_json() if self.pending else None
+        data["pending_count"] = self.pending_count
+        # N2: absence is the capability proxy, so None fields are omitted.
+        if self.asks is not None:
+            data["asks"] = [row.to_json() for row in self.asks]
+        if self.asks_open is not None:
+            data["asks_open"] = self.asks_open
+        data["usage"] = dict(self.usage)
+        data["cumulative_parent_cost"] = self.cumulative_parent_cost
+        data["child_costs"] = dict(self.child_costs)
+        data["subagent_cost"] = self.subagent_cost
+        data["subagent_cost_knowledge"] = self.subagent_cost_knowledge
+        data["cost_knowledge"] = self.cost_knowledge
+        data["context_tokens"] = self.context_tokens
+        data["context_window"] = self.context_window
+        data["context_is_estimate"] = self.context_is_estimate
+        if self.spend_channels is not None:
+            data["spend_channels"] = dict(self.spend_channels)
+        data["version"] = self.version
+        data["attention"] = dict(self.attention)
+        if self.supplements:
+            data["supplements"] = {k: dict(v) for k, v in self.supplements.items()}
+        if self.settings_results:
+            data["settings_results"] = {k: dict(v) for k, v in self.settings_results.items()}
+        if self.effective_identity is not None:
+            data["effective_identity"] = dict(self.effective_identity)
         return data
 
     def __post_init__(self) -> None:

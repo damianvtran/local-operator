@@ -359,13 +359,15 @@ CONVERSATION_READ_DEFAULT_LIMIT = 20
 
 #: Per-row fields dropped from the MODEL-FACING copy of a channel read only.
 #: ``body_hash`` is a 64-hex integrity digest the model cannot use (bodies are
-#: verified host-side in ``_restore_own_bodies``); ``sender_delivery_summary``
-#: is the hub's per-recipient delivery rollup for the sender's UI. Nothing reads
-#: either from the model text: the transcript renderers (``harness/rows.py``
-#: ``_bridge_json_tail``) parse ``details["content"]``, which keeps the raw page.
-_MODEL_PAGE_DROPPED_ROW_KEYS = frozenset(
-    {"body_hash", "sender_delivery_summary", "file_read", "files", "files_hash"}
-)
+#: verified host-side in ``_restore_own_bodies``); ``file_read``, ``files``, and
+#: ``files_hash`` are projected separately below. ``sender_delivery_summary`` is
+#: intentionally KEPT on the model copy: agent-server attaches it strictly to the
+#: caller's own sent messages under the S-1/S-2 anti-oracle privacy contract
+#: (``pending_screening`` / ``reported`` / ``not_reviewed_24h`` — never exposing
+#: hold vs bounce vs admit), allowing an agent to detect an offline or jammed
+#: receiver. The transcript renderers (``harness/rows.py`` ``_bridge_json_tail``)
+#: still parse ``details["content"]``, which keeps the full raw page.
+_MODEL_PAGE_DROPPED_ROW_KEYS = frozenset({"body_hash", "file_read", "files", "files_hash"})
 
 # Per-row outcomes keyed by object identity, not by the untrusted page's IDs:
 # a duplicate row ID must not inherit a different row's context-read outcome.
@@ -2130,7 +2132,7 @@ async def _direct_message(
         if isinstance(slot, reply_guard.Skipped):
             return slot.as_result(conversation_id)
         client_ref = str(uuid.uuid4())
-        ledger, outgoing_text = _begin_outbound(
+        ledger = _begin_outbound(
             runtime,
             endpoint_id,
             conversation_id,
@@ -2146,7 +2148,7 @@ async def _direct_message(
             result = await sender(
                 conversation_id,
                 client_ref=client_ref,
-                text=outgoing_text,
+                text=text,
                 tenant_id=runtime.tenant_id,
                 actor_endpoint_id=endpoint_id,
                 origin_session_id=runtime.session_id,
@@ -2631,20 +2633,17 @@ def _begin_outbound(
     text: str,
     thread_root_id: str,
     in_reply_to: str,
-) -> tuple[reply_guard.OutboundRecord | None, str]:
-    """Write the ledger row for a send and return the text to put on the wire.
+) -> reply_guard.OutboundRecord | None:
+    """Record authorship without changing the message body.
 
-    An ASK is a ``dm`` or ``channel_post`` with text and no
-    ``in_reply_to_message_id`` — the tool has no "expects a reply" flag, and an
-    answer to a delivered message is not a new question. Only an ask is given a
-    ``ref`` line. Everything here is best effort (the ledger fails open): when
-    no row could be written the text goes out unchanged, because a reference is
-    never worth a lost message. The line is appended HERE, after the secret scan
-    and the duplicate hash, which both saw the caller's own text.
+    A nonempty unbound ``dm`` or ``channel_post`` counts as an ask because the
+    tool has no "expects a reply" flag. Its ref is metadata for receipts and
+    local attribution, not message prose. The ledger fails open: a missing row
+    must not keep the message from being sent.
     """
 
     ask = bool(text.strip()) and not in_reply_to.strip()
-    record = reply_guard.record_outbound(
+    return reply_guard.record_outbound(
         runtime.config_dir,
         endpoint_id=endpoint_id,
         conversation_id=conversation_id,
@@ -2654,7 +2653,6 @@ def _begin_outbound(
         thread_root_id=thread_root_id,
         ask=ask,
     )
-    return record, (text + record.suffix if record is not None else text)
 
 
 def _post_receipt(
@@ -2700,9 +2698,8 @@ def _post_receipt(
     if mention_account_id:
         content += f" (mentioning {mention_account_id})"
     if ref:
-        # Display only: the line was appended to the text the recipient sees,
-        # and the sender is told so it can name this ask later.
-        content += f"; ref {ref} appended to your message"
+        # The sender can identify this ask later without signing the message.
+        content += f"; tracking ref {ref} (not part of the message)"
     receipt: dict[str, Any] = {
         "ok": True,
         "state": "sent",
@@ -2973,7 +2970,17 @@ def _validate_reply_destination(
     if _CONVERSATION_MESSAGE_ID.fullmatch(message_id) is None:
         return _error("in_reply_to_message_id must be an admitted message id (bcmsg_…)")
     try:
-        row = Store(Path(runtime.config_dir)).admitted_inbound_reservation_readonly(
+        store = Store(Path(runtime.config_dir))
+        edited = store.edit_revision(runtime.owner, message_id)
+        if edited is not None:
+            # A human EDIT's revision id is never a hub reply target (hub §11.2):
+            # posting under it would be refused there, after the binding passed.
+            return _error(
+                f"{message_id} is an edited version of {edited['edit_of']}: reply with "
+                f"in_reply_to_message_id = {edited['edit_of']}; nothing was sent",
+                code="reply_binding_revision",
+            )
+        row = store.admitted_inbound_reservation_readonly(
             runtime.owner,
             in_reply_to_message_id=message_id,
             designated_session=runtime.session_id,
@@ -4799,12 +4806,9 @@ async def execute_bridge(
         # retry re-sends this exact body, so that retry is idempotent on the
         # server; a second tool call mints a second ref and is a second message.
         client_ref = str(uuid.uuid4())
-        # The ledger row and the ask's ref are decided HERE, not in
-        # ``pre_http_guard``: the text is fixed before the client calls the
-        # guard. The duplicate hash is taken from ``params.body`` there, so the
-        # appended ref cannot change it; a duplicate the guard then skips
-        # discards the row below like any send that did not land.
-        ledger, outgoing_text = _begin_outbound(
+        # Track the attempt before dispatch; if ``pre_http_guard`` skips a
+        # duplicate, discard this row like any send that did not land.
+        ledger = _begin_outbound(
             runtime,
             endpoint_id,
             channel_id,
@@ -4826,7 +4830,7 @@ async def execute_bridge(
                 result = await sender(
                     channel_id,
                     client_ref=client_ref,
-                    text=outgoing_text,
+                    text=params.body,
                     tenant_id=runtime.tenant_id,
                     actor_endpoint_id=endpoint_id,
                     origin_session_id=runtime.session_id,
@@ -5006,7 +5010,9 @@ async def execute_bridge(
             restored = await _restore_own_bodies(
                 runtime, channel_id, result["messages"], endpoint_id
             )
+            await _settle_read_bodies(runtime, channel_id, result["messages"], restored)
             await _annotate_body_state(runtime, result["messages"])
+            await _annotate_edit_state(runtime, result["messages"])
             _mark_non_member_senders(result["messages"])
             _label_own_session_posts(runtime, endpoint_id, channel_id, result["messages"])
         else:
@@ -5084,7 +5090,9 @@ async def execute_bridge(
             if isinstance(replies, list):
                 thread_rows.extend(replies)
         restored = await _restore_own_bodies(runtime, channel_id, thread_rows, endpoint_id)
+        await _settle_read_bodies(runtime, channel_id, thread_rows, restored)
         await _annotate_body_state(runtime, thread_rows)
+        await _annotate_edit_state(runtime, thread_rows)
         _mark_non_member_senders(thread_rows)
         _label_own_session_posts(runtime, endpoint_id, channel_id, thread_rows)
         images = await _history_images(
@@ -5311,6 +5319,173 @@ def _hub_body_state(value: Any) -> dict[str, str] | None:
     ):
         kept["since"] = since
     return kept
+
+
+async def _settle_read_bodies(
+    runtime: BridgeRuntime, channel_id: str, rows: list[Any], restored: set[str]
+) -> None:
+    """Retire the pending body reservations for messages this read returned whole.
+
+    WHY: a card that reaches a session mid-turn is read by THAT turn, which calls
+    ``channel_history``/``channel_thread`` and answers. The body follow-up queued
+    behind the turn then serves the same message again in a turn of its own — a
+    second billed turn and a second reply (one mention, two turns). Once the
+    session holds the screened body there is nothing left for that turn to
+    deliver, so the reservation is retired as ``read_in_session``.
+
+    SCREENING BOUNDARY: this only ever SETTLES; it never creates or widens a
+    reservation, card or wake. It acts on a row's own non-null ``body`` — which
+    the hub serves only for a message this endpoint admitted — so an unadmitted
+    row (``body: null``) settles nothing, and an own post restored by
+    :func:`_restore_own_bodies` (never reserved, never screened) is skipped. The
+    store matches each id against the reservation's own digest of the screened
+    text, so only the exact message the session read is touched. Best-effort: a
+    store that cannot answer leaves the reservation pending (a second turn is
+    the safe failure), and a read is never failed or slowed by it.
+    """
+
+    import asyncio
+
+    from .store import Store
+
+    read: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("id") in restored:
+            continue
+        message_id, body = row.get("id"), row.get("body")
+        if (
+            not isinstance(message_id, str)
+            or _CONVERSATION_MESSAGE_ID.fullmatch(message_id) is None
+            or not isinstance(body, str)
+            or row.get("conversation_id", channel_id) != channel_id
+        ):
+            continue
+        # ONLY WHAT THE MODEL SAW, IN FULL. The model-facing page is built with
+        # ``bound_inline_data_payload`` (see ``_model_page_json``), so a body that
+        # carries ``;base64,`` reaches the model as a <=512-char prefix plus a
+        # "body truncated" marker, while the pending body turn would have served
+        # the WHOLE text (request_body/pending_turn never bound it). Retiring such
+        # a row would silently lose its tail, so it stays pending and the body turn
+        # delivers it. The check calls the SAME function the model copy goes
+        # through (it returns its argument by identity when it changes nothing),
+        # so any later change to that bound is followed rather than re-implemented.
+        if bound_inline_data_uris(body) is not body:
+            continue
+        try:
+            read[message_id] = body_digest(body)
+        except UnicodeError:  # a lone surrogate cannot be hashed: not the screened text
+            continue
+    if not read:
+        return
+    try:
+        settled = await asyncio.to_thread(
+            Store(Path(runtime.config_dir)).settle_read_body_reservations,
+            runtime.owner,
+            runtime.session_id,
+            conversation_id=channel_id,
+            read_bodies=read,
+            now=time.time(),
+        )
+    except Exception:  # noqa: BLE001 — settling never fails a read
+        logger.debug("bridge: read-settle unavailable code=store_unavailable")
+        return
+    if settled:
+        # Closed structural line: a count, never a message id or any text.
+        logger.info("bridge: body reservation settled code=read_in_session n=%d", len(settled))
+
+
+#: The closed ``edit_state`` vocabulary an agent may be shown on an edited row.
+#: ``held`` is local only (a hold on the newest revision HERE); the hub may say
+#: the other three. ``rejected`` is never derived on this machine.
+_EDIT_STATES = frozenset({"current", "pending", "held", "rejected"})
+_HUB_EDIT_STATES = frozenset({"current", "pending", "rejected"})
+#: Hub keys that belong to the edit block. Every one of them is removed from a
+#: row and only the reduced, closed shape is put back, so a hub that grows an
+#: edit field (a reason, a prior body, a revision's text) never reaches a model.
+_EDIT_KEY_PREFIXES = ("edit", "revision", "latest_revision", "prior_body")
+
+
+def _revision_number(value: Any) -> int | None:
+    return value if type(value) is int and 1 <= value <= 1_000_000 else None
+
+
+async def _annotate_edit_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
+    """Reduce the hub's edit marker on history/thread rows to a closed shape, in place.
+
+    WHY. A person may edit a message an agent already read. The agent is never
+    silently given different text: the hub serves the newest revision THIS
+    endpoint admitted (hub §7), so ``body`` is what the agent was allowed to
+    read, and the marker only says that a newer version exists and its coarse
+    state. The agent must learn that, and nothing more (the
+    :func:`_annotate_body_state` rule).
+
+    KEPT: ``edited`` (``True`` only), ``edited_at`` (ISO-8601 shape only, as
+    ``body_state.since``), ``revision`` (the body's revision, or ``None``),
+    ``latest_revision`` and ``edit_state`` in :data:`_EDIT_STATES`. ``held`` is
+    a local hold on ``latest_revision_id`` (which is then dropped: a revision id
+    is not a reply target); ``rejected`` only ever comes from the hub. Every
+    other edit-family key is dropped, and a row that is not edited carries none.
+    It never fetches a body.
+    """
+
+    import asyncio
+
+    from .store import Store, StoreRefused
+
+    pending: list[tuple[dict[str, Any], str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw = {key: row.pop(key) for key in list(row) if key.startswith(_EDIT_KEY_PREFIXES)}
+        if raw.get("edited") is not True:
+            continue
+        kept: dict[str, Any] = {"edited": True}
+        edited_at = raw.get("edited_at")
+        if (
+            isinstance(edited_at, str)
+            and len(edited_at) <= _BODY_STATE_SINCE_MAX
+            and _BODY_STATE_SINCE.fullmatch(edited_at) is not None
+        ):
+            kept["edited_at"] = edited_at
+        revision = _revision_number(raw.get("revision"))
+        latest = _revision_number(raw.get("latest_revision"))
+        kept["revision"] = revision
+        if latest is not None:
+            kept["latest_revision"] = latest
+        state = raw.get("edit_state")
+        if state not in _HUB_EDIT_STATES:
+            # No usable hub word: derive only what the numbers prove.
+            state = (
+                "current"
+                if latest is not None and revision is not None and revision >= latest
+                else "pending"
+            )
+        if state == "current" and latest is not None and (revision is None or revision < latest):
+            # "current" with an older body would claim the agent has the newest
+            # text when the numbers say it does not.
+            state = "pending"
+        kept["edit_state"] = state
+        row.update(kept)
+        latest_id = raw.get("latest_revision_id")
+        if (
+            state == "pending"
+            and isinstance(latest_id, str)
+            and _CONVERSATION_MESSAGE_ID.fullmatch(latest_id) is not None
+        ):
+            pending.append((row, latest_id))
+    if not pending:
+        return
+    try:
+        holds = await asyncio.to_thread(
+            Store(Path(runtime.config_dir)).hold_states_readonly,
+            runtime.owner,
+            [latest_id for _row, latest_id in pending],
+        )
+    except (StoreRefused, OSError):
+        return  # no local evidence: the hub's word stands
+    for row, latest_id in pending:
+        if latest_id in holds:
+            row["edit_state"] = "held"
 
 
 async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
@@ -5608,14 +5783,17 @@ async def _history_files(
         FILE_READ_MAX_BYTES_PER_FILE,
         FILE_READ_MAX_BYTES_TOTAL,
         FILE_READ_MAX_FILES,
+        FILES_MAX,
         FileRejected,
         context_caption,
         fetch_plan,
         files_admission_hash,
         model_file_text,
         parse_file_descriptors,
+        release_file_summary,
         withheld_marker,
     )
+    from .store import Store, StoreRefused
 
     if not isinstance(page, dict) or not isinstance(page.get("messages"), list):
         return []
@@ -5629,7 +5807,7 @@ async def _history_files(
             continue
         descriptors = parse_file_descriptors(message.get("files"))
         count = message.get("file_count")
-        count = count if isinstance(count, int) and not isinstance(count, bool) else 0
+        count = count if type(count) is int and 0 < count <= FILES_MAX else 0
         if descriptors is None:
             # A malformed descriptor set (or an id the transport would refuse): the
             # message still reads, the files are stated as unreadable. Never a raise —
@@ -5649,30 +5827,50 @@ async def _history_files(
             continue
         if not descriptors:
             if count > 0:
-                # This history/thread projection supplies only a count, not the
-                # provenance of missing descriptors: capability off, a pending or
-                # refused screen, and a missing file-set grant look alike here.
-                # State availability, never invent a screening verdict or infer
-                # BODY admission (reported separately by body_state). A count
-                # grants no authority to fetch; keep this branch metadata-only.
+                # A count alone grants nothing. Only the same receiving
+                # endpoint's already readable row can show its local outcome.
                 body_state = message.get("body_state")
-                if isinstance(message.get("body"), str):
+                body = message.get("body")
+                reason = None
+                recorded = None
+                if isinstance(body, str):
                     state = "body_readable_files_unavailable"
+                    reason = "no_grant"
+                    owner = getattr(runtime, "owner", None)
+                    config_dir = getattr(runtime, "config_dir", None)
+                    if (
+                        owner is not None
+                        and getattr(owner, "endpoint_id", None) == endpoint_id
+                        and getattr(owner, "tenant_id", None) == runtime.tenant_id
+                        and config_dir is not None
+                        and _CONVERSATION_MESSAGE_ID.fullmatch(message["id"])
+                    ):
+                        try:
+                            recorded = Store(config_dir).file_withholding_readonly(
+                                owner,
+                                channel_id,
+                                message["id"],
+                                history_count=count,
+                                body_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                            )
+                        except (StoreRefused, OSError, UnicodeEncodeError):
+                            recorded = None
+                        if recorded is not None and recorded[0] == count:
+                            reason = recorded[1]
                 elif isinstance(body_state, dict) and body_state.get("state") == "rejected":
                     state = "body_rejected"
                 elif isinstance(body_state, dict) and body_state.get("delay") == "transient":
                     state = "pending"
                 else:
                     state = "unknown"
-                states[id(message)] = {"state": state}
-                blocks.append(
-                    _file_provenance(
-                        channel_id,
-                        message,
-                        [f"[{count} file(s) withheld: unavailable for agent context]"],
-                        [],
-                    )
-                )
+                states[id(message)] = {"state": state, **({"reason": reason} if reason else {})}
+                if recorded is not None and reason is not None:
+                    caption = release_file_summary(count, reason)
+                elif isinstance(body, str):
+                    caption = f"[{count} file(s): no file grant is visible in this read]"
+                else:
+                    caption = f"[{count} file(s) withheld: unavailable for agent context]"
+                blocks.append(_file_provenance(channel_id, message, [caption], []))
             continue
         served = message.get("files_hash")
         if isinstance(served, str) and served:
@@ -5735,11 +5933,17 @@ async def _history_files(
                 if failure.code == FILE_PROJECTION_BLOCKED:
                     blocked = True
                     break
+                if failure.code == "file_projection_too_large":
+                    unread.append((descriptor, "budget_bytes"))
+                    continue
                 # Bytes that do not hash to the descriptor are a tamper signal, not a
                 # size limit; saying "over the budget" here would be a false cause.
                 unread.append((descriptor, "unverified"))
                 continue
-            budget -= item.shown_bytes
+            if item.budget_bytes > budget:
+                unread.append((descriptor, "budget_bytes"))
+                continue
+            budget -= item.budget_bytes
             remaining -= 1
             texts.append(item)
         if blocked:

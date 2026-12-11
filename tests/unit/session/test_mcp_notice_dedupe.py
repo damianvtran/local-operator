@@ -594,11 +594,11 @@ class TestSessionJournalDedupe:
         assert text == format_mcp_unavailable_message(SCREENSHOT_SERVER, SCREENSHOT_REASON)
 
     @pytest.mark.asyncio
-    async def test_every_surface_shows_exactly_one_notice(self, tmp_path: Path) -> None:
-        """Parity: one transcript row -> one model warning -> one TUI block.
+    async def test_prompt_replay_keeps_mcp_guidance_out_of_tui(self, tmp_path: Path) -> None:
+        """One durable row supplies a model warning without painting in the TUI.
 
         Extended for review round 1 (M1): when a compaction drops the card
-        from every replay surface at once, the next identical failure must
+        from the model replay, the next identical failure must
         RE-EMIT — a suppressed silence with no visible card is the defect the
         guard may not produce.
         """
@@ -613,16 +613,18 @@ class TestSessionJournalDedupe:
         # (1) The transcript every surface reads.
         assert len(_unavailable_rows(session_dir)) == 1
 
-        # (2) The model's render pass, over a fresh replay of that transcript.
-        replayed = Transcript(session_dir).build_llm_history()
+        # (2) The same durable row supplies the model's own prompt, not a
+        # separate conversation peek (the CLI and hub share the step projector).
+        from local_operator.harness.comms import _render_transcript_steps
+
+        transcript = Transcript(session_dir)
+        replayed = transcript.build_llm_history()
         injected = _model_warnings(replayed)
         assert len(injected) == 1, f"the model is injected {len(injected)} warnings"
+        assert not _render_transcript_steps(_unavailable_rows(session_dir))
 
-        # (3) The TUI fold, through the real app: one warning NoticeBlock.
-        notices = await _tui_warnings(replayed)
-        assert len(notices) == 1, f"the TUI painted {len(notices)} notices"
-        assert notices[0]._token == "warning"
-        assert notices[0]._text.startswith("[session warning] MCP server 'minerva-qa'")
+        # (3) The TUI fold, through the real app: no warning NoticeBlock.
+        assert await _tui_warnings(replayed) == []
 
         # (4) The cut case (M1): a compaction whose cut keeps only newer rows
         # drops the card from the replay every surface is fed from...
@@ -637,7 +639,7 @@ class TestSessionJournalDedupe:
         assert _model_warnings(replayed) == [], "a pre-cut card must leave the model replay"
         assert await _tui_warnings(replayed) == [], "a pre-cut card must leave the TUI fold"
 
-        # ...so the SAME card's next failure must re-emit on every surface.
+        # ...so the SAME warning must be journaled again for the model.
         resumed = _make_session(session_dir)
         try:
             await _fire(resumed)
@@ -649,6 +651,4 @@ class TestSessionJournalDedupe:
         replayed = Transcript(session_dir).build_llm_history()
         injected = _model_warnings(replayed)
         assert len(injected) == 1, f"the model is injected {len(injected)} warnings"
-        notices = await _tui_warnings(replayed)
-        assert len(notices) == 1, f"the TUI painted {len(notices)} notices"
-        assert notices[0]._text.startswith("[session warning] MCP server 'minerva-qa'")
+        assert await _tui_warnings(replayed) == []

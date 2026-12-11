@@ -1,0 +1,6 @@
+{
+  "wire.settings.heavy_jobs_scope.choice.false.description": "seul le garde-fou mémoire par échantillonnage",
+  "wire.settings.heavy_jobs_scope.choice.true.description": "le noyau impose la limite",
+  "wire.settings.heavy_jobs_scope.help": "Sous Linux, exécute chaque compilation, vérification de types ou exécution de tests lancée par l’outil bash dans sa propre limite de mémoire imposée par le noyau (son budget mémoire plus une marge, au plus la moitié de la RAM de cette machine) : un pic accidentel arrête alors cette commande, et non la machine. C’est un plafond, pas une frontière de sécurité : une commande peut le lever. Désactivé, elles s’exécutent sans cette limite ; le garde-fou mémoire par échantillonnage s’applique toujours. Seul l’opérateur peut désactiver ce paramètre.",
+  "wire.settings.heavy_jobs_scope.label": "Limite RAM des tâches lourdes"
+}

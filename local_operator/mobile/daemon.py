@@ -43,6 +43,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -337,6 +338,10 @@ MAX_RETAINED_SESSION_PROJECTIONS = 64
 #: heartbeat, wake, session death) invalidate the cache outright via
 #: ``notify_list_changed``, so the TTL is only what a quiet machine pays.
 SUMMARIES_CACHE_TTL_S = 1.0
+#: Longer TTL for the expensive durable-session directory walk, guarded by
+#: ``os.stat(sessions_dir).st_mtime_ns`` so newly created/deleted session
+#: directories still trigger an immediate refresh.
+DURABLE_ROWS_TTL_S = 10.0
 
 #: How long ONE built ``GET /api/models`` answer is reused outright.
 #:
@@ -661,6 +666,10 @@ class SessionEntry:
         self.subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         # Monotonic request id for control frames we originate.
         self._req_seq = 0
+        # Last list-visible summary signature published by ``_dial`` /
+        # ``_connect_phone``, so pure token streaming never calls
+        # ``notify_list_changed()``.
+        self._last_list_sig: tuple[Any, ...] | None = None
 
     def live_inline_ui(self) -> dict[str, LiveInlineUiEnvelope]:
         from local_operator.mobile.projection import project_live_inline_ui
@@ -705,13 +714,23 @@ class SessionEntry:
         writer = self.writer
 
         def recover() -> dict[str, LiveInlineUiEnvelope | None]:
-            durable = _durable_projection(self.record.session_id)
-            if durable is None:
+            from local_operator.paths import config_dir
+            from local_operator.session import compression
+
+            directory = config_dir() / "sessions" / self.record.session_id
+            if not compression.has_transcript(directory):
+                return {}
+            try:
+                state = _durable_fold_cache().load(directory)
+            except Exception:  # noqa: BLE001 — inline UI recovery is best-effort
+                logger.debug(
+                    "seed_inline_ui: durable fold failed for %s",
+                    self.record.session_id,
+                    exc_info=True,
+                )
                 return {}
             return read_live_inline_ui(
-                durable_inline_ui(row for row in durable.transcript if row.id in needed).get(
-                    "inline_ui"
-                )
+                durable_inline_ui(row for row in state.render if row.id in needed).get("inline_ui")
             )
 
         messages = await asyncio.to_thread(recover)
@@ -1097,7 +1116,8 @@ class SessionTable:
         # concurrent list consumers pay one scan, not N. The merged summary list
         # is cached separately because the merge itself walks every live entry.
         self._durable_rows_cache: dict[str, Any] | None = None
-        self._durable_rows_at = 0.0
+        self._durable_rows_at: float | None = None
+        self._sessions_dir_mtime_ns: int | None = None
         self._durable_rows_task: asyncio.Task[dict[str, Any]] | None = None
         # The last durable listing that was actually READ, kept SEPARATELY from
         # the cache above because the two stop being the same question the
@@ -1206,22 +1226,38 @@ class SessionTable:
         self._tags_token = marker
         return snapshot
 
-    def invalidate_summaries_cache(self) -> None:
-        """Drop both summaries caches so the next read rescans.
+    def invalidate_merged_summaries(self) -> None:
+        """Drop ONLY the merged summary cache, keeping the durable directory scan warm.
 
-        Called on every structural change (registration, heartbeat, wake,
-        session death — all funnel through ``notify_list_changed``) and when
-        the phone marks a session seen. The TTL alone would heal the same
-        facts within a second; outright invalidation makes the next repaint
-        correct instead of merely eventually correct.
+        Used for non-structural metadata updates (live repaints, pins, tags,
+        seen receipts, attention changes) where the set of durable session
+        directories on disk did not change.
+        """
+        self._summaries_cache = None
+        self._summaries_at = 0.0
+
+    def invalidate_durable_rows(self) -> None:
+        """Drop BOTH the durable directory scan cache and the merged summaries cache.
+
+        Used only on structural session-store changes (create, delete, exit,
+        archive, temporary reap) where on-disk session membership moved.
         """
         self._durable_rows_cache = None
-        self._durable_rows_at = 0.0
+        self._durable_rows_at = None
+        self._sessions_dir_mtime_ns = None
         # ``_durable_rows_last_good`` is deliberately NOT cleared: this method
         # is about the cache being STALE, and a re-read that then fails has to
         # be answerable from the last true listing rather than from nothing.
         self._summaries_cache = None
         self._summaries_at = 0.0
+
+    def invalidate_summaries_cache(self) -> None:
+        """Drop both summaries caches so the next read rescans.
+
+        Alias for :meth:`invalidate_durable_rows` kept for structural callers
+        and direct unit tests.
+        """
+        self.invalidate_durable_rows()
 
     async def _refresh_durable_rows(self) -> dict[str, Any] | None:
         """Single-flight TTL refresh of the durable listing rows.
@@ -1260,8 +1296,12 @@ class SessionTable:
         # heartbeat or by adding filesystem work to the in-memory merge path.
         live_ids = {entry.record.session_id for entry in self.entries.values() if not entry.ended}
 
-        def load() -> tuple[dict[str, Any], dict[str, float]]:
+        def load() -> tuple[dict[str, Any], dict[str, float], int | None]:
             directory = config_dir()
+            try:
+                dir_mtime_ns: int | None = os.stat(directory / "sessions").st_mtime_ns
+            except OSError:
+                dir_mtime_ns = None
             # ``recent_session_rows`` itself pays no creation-metadata reads —
             # it is on the CLI startup path. Each surface that needs birth
             # dates pays for them itself, and the two surfaces differ in HOW
@@ -1312,10 +1352,10 @@ class SessionTable:
             # over the newer one the pass had just announced (review round 7,
             # F1/F2). See ``MobileDaemon._refresh_pins_if_changed``: the pin file
             # has exactly one reader that may publish ``SessionTable.pins``.
-            return rows, dates
+            return rows, dates, dir_mtime_ns
 
         async def _load() -> dict[str, Any]:
-            rows, self._creation_dates = await asyncio.to_thread(load)
+            rows, self._creation_dates, self._sessions_dir_mtime_ns = await asyncio.to_thread(load)
             return rows
 
         task = asyncio.ensure_future(_load())
@@ -1398,17 +1438,39 @@ class SessionTable:
         age, and structural changes invalidate the cache outright.
         """
         now = time.monotonic()
+        if getattr(self, "_summaries_dirty", False):
+            self._summaries_dirty = False
+            self.invalidate_summaries_cache()
         cached = self._summaries_cache
         if cached is not None and now - self._summaries_at < SUMMARIES_CACHE_TTL_S:
             return cached
 
         async def _build() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             rows = self._durable_rows_cache
-            # The timestamp alone decides freshness, and it is stamped by a
-            # FAILED attempt too: a store that cannot be walked must not be
-            # rescanned on every repaint of every phone screen, and the fallback
-            # below is what answers in the meantime.
-            if time.monotonic() - self._durable_rows_at >= SUMMARIES_CACHE_TTL_S:
+            # Refresh the expensive 100-dir durable walk when:
+            # (a) cold / structurally invalidated (`_durable_rows_at` is None/<=0,
+            #     or `rows is None` and not backing off a degraded store read),
+            # (b) `DURABLE_ROWS_TTL_S` (10 s) has elapsed since the last attempt, or
+            # (c) the `sessions/` directory's `st_mtime_ns` moved (session added/removed).
+            needs_durable_refresh = (
+                self._durable_rows_at is None
+                or self._durable_rows_at <= 0.0
+                or (rows is None and not self._durable_listing_degraded)
+                or (time.monotonic() - self._durable_rows_at) >= DURABLE_ROWS_TTL_S
+            )
+            if not needs_durable_refresh and self._sessions_dir_mtime_ns is not None:
+                from local_operator.paths import config_dir as _cfg_dir
+
+                def _dir_mtime() -> int | None:
+                    try:
+                        return os.stat(_cfg_dir() / "sessions").st_mtime_ns
+                    except OSError:
+                        return None
+
+                current_mtime = await asyncio.to_thread(_dir_mtime)
+                if current_mtime != self._sessions_dir_mtime_ns:
+                    needs_durable_refresh = True
+            if needs_durable_refresh:
                 rows = await self._refresh_durable_rows()
             if rows is None:
                 # Nothing was ever read and the read is failing now, so there is
@@ -1735,7 +1797,7 @@ class SessionTable:
 
         set_pin(config_dir(), session_id, pinned)
         self.pins = tuple(read_pins(config_dir()))
-        self.invalidate_summaries_cache()
+        self.invalidate_merged_summaries()
         return session_id in self.pins
 
     def _merge_summaries(
@@ -2913,10 +2975,45 @@ def _durable_projection(
     projection.model_label = identity.selector
     projection.model_selector = identity.selector
     projection.effort = identity.effort or ""
+    from local_operator.cross_session import cross_session_hidden
+
     fold = ProjectionFold(projection)
-    # fold_history reads messages without mutating them, so the cached list
-    # can be shared; the fold builds its own TranscriptEntry rows.
-    fold.fold_history(state.history)
+    hide_cross = cross_session_hidden()
+    cache_key = (state.fingerprint, hide_cross)
+    # Reuse the cached capped fold output when the transcript fingerprint and
+    # display visibility flag have not moved. On a cold fold whose ``state.render``
+    # matches a plain ``fold_messages_to_entries(history)`` (no peer cycles or
+    # >8 KiB tool-output truncation), cap ``state.render`` directly instead of
+    # running a second full fold pass.
+    with state.lock:
+        if state.capped_key == cache_key and state.capped_transcript is not None:
+            projection.transcript = list(state.capped_transcript)
+            projection.transcript_has_older = state.capped_has_older
+            projection.transcript_head_pinned = state.capped_head_pinned
+            projection.transcript_opener_absent = state.capped_opener_absent
+            projection.version = 1
+        elif state.render_matches_plain_fold and state.render_hide_cross == hide_cross:
+            projection.transcript_opener_absent = False
+            projection.transcript_has_older = False
+            projection.transcript = fold._cap_tail(list(state.render))
+            fold._bump()
+            state.capped_key = cache_key
+            state.capped_transcript = list(projection.transcript)
+            state.capped_has_older = projection.transcript_has_older
+            state.capped_head_pinned = projection.transcript_head_pinned
+            state.capped_opener_absent = projection.transcript_opener_absent
+        else:
+            # fold_history reads messages without mutating them, so the cached list
+            # can be shared; the fold builds its own TranscriptEntry rows.
+            fold.fold_history(
+                state.history,
+                invocation_start_message_ids=state.invocation_start_ids,
+            )
+            state.capped_key = cache_key
+            state.capped_transcript = list(projection.transcript)
+            state.capped_has_older = projection.transcript_has_older
+            state.capped_head_pinned = projection.transcript_head_pinned
+            state.capped_opener_absent = projection.transcript_opener_absent
     #: Turn supplements (memo §3.1 row 18): the durable rows are CUSTOM entries,
     #: which fold_history (messages only) never sees, so the sibling map is
     #: copied from the durable fold's own per-anchor collection. Old app builds
@@ -2926,111 +3023,84 @@ def _durable_projection(
     # The persisted roster is the restart-safe ownership record for child
     # routes. Rebuilding from it keeps old session projections useful without
     # retaining every child's unbounded transcript in daemon memory forever.
-    snapshot = state.latest_customs.get("subagent_roster") or {}
-    jobs = {str(row.get("id") or ""): row for row in snapshot.get("jobs") or []}
-    records = [row for row in snapshot.get("records") or [] if row.get("job_id")]
-    # WHICH CHILDREN GET THEIR TODO SNAPSHOT READ COLD (review round 1, F2).
-    # Every child costs one backward byte scan of its transcript — measured ~1 ms
-    # each, which is fine for the rosters this used to see (1 record) and not fine
-    # for the full one the sidecar now supplies: 255 children added ~255 ms to a
-    # projection whose whole base cost was 393-504 ms, against a 300 ms first-paint
-    # target. The snapshot is a FALLBACK (``todo_snapshot(child)`` is tried first
-    # and is a fold lookup), so the budget is spent on the children a user is most
-    # likely looking at: the newest ones, which is what a roster's append order
-    # makes the last rows. Older children still render — with their label, status,
-    # agent and prompt — and simply carry no todo rows, and NOTHING SAYS SO: the
-    # panel cannot tell "this child has no todos" from "this child is past the
-    # budget", which is a silent loss of information the phone used to show
-    # (review round 2, F10 — accepted with the loss recorded here). The follow-up
-    # that removes it is a LAZY per-child read: ``api_subagent_detail`` already
-    # serves one child on demand, so the todo snapshot belongs there rather than in
-    # a cold projection answering for 96 children at once. The alternative measured
-    # worse than the regression it was fixing (2-3x the whole projection).
-    todo_children = {str(record["job_id"]) for record in records[-_COLD_TODO_CHILD_LIMIT:]}
-    by_parent: dict[str | None, list[str]] = {}
-    for record in records:
-        parent = str(record["parent_job_id"]) if record.get("parent_job_id") else None
-        by_parent.setdefault(parent, []).append(str(record["job_id"]))
-    for record in records:
-        job_id = str(record["job_id"])
-        job = jobs.get(job_id, {})
-        raw_dir = record.get("session_dir")
-        child_dir = Path(str(raw_dir)) if raw_dir else None
-        status = str(record.get("outcome") or job.get("status") or "cancelled")
-        if status in ("queued", "starting", "running"):
-            status = "cancelled"
-        elif status in ("paused", "pausing") or record.get("paused"):
-            status = "parked"
-        elif status in ("interrupted", "gone"):
-            status = "cancelled"
-        parent_id = str(record["parent_job_id"]) if record.get("parent_job_id") else None
-        peers = [item for item in by_parent.get(parent_id, []) if item != job_id]
-        ancestors: list[str] = []
-        ancestor_ids: list[str] = []
-        cursor = parent_id
-        record_by_id = {str(item["job_id"]): item for item in records}
-        while cursor and cursor in record_by_id:
-            ancestor = record_by_id[cursor]
-            ancestor_ids.insert(0, cursor)
-            ancestors.insert(0, str(ancestor.get("label") or cursor))
-            cursor = str(ancestor["parent_job_id"]) if ancestor.get("parent_job_id") else None
-        raw_todos = todo_snapshot(child_dir.name) if child_dir else []
-        if (
-            not raw_todos
-            and child_dir is not None
-            and child_dir.is_dir()
-            and job_id in todo_children
-        ):
-            # The child's todo snapshot through the dedicated snapshot cache:
-            # a deep roster used to full-parse every child transcript on every
-            # durable projection, once per child. Routed around the fold cache
-            # so an 80-child roster cannot evict the root's fold.
-            raw_todos = (_custom_snapshot_cache().load(child_dir, "todo_snapshot") or {}).get(
-                "items"
-            ) or []
-        row = SubagentRow(
-            job_id=job_id,
-            label=str(record.get("label") or job_id),
-            agent=str(record.get("agent_role") or job.get("agent_role") or "task"),
-            status=status,  # type: ignore[arg-type] -- normalized persisted literals
-            model_label=str(job.get("model_label") or ""),
-            # Bound the settled text on the wire to match the live fold, and for
-            # the same reasons the two fields differ there (see
-            # SUBAGENT_OUTCOME_CHARS / SUBAGENT_ERROR_CHARS): ``result_text`` is a
-            # preview recoverable from the child transcript the phone fetches
-            # lazily, while ``error_text`` is the parent runner's ``str(exc)``,
-            # never in that transcript, so the wire value is the only copy the
-            # Outcome panel can render and it is carried generously. Newlines
-            # preserved so a multi-line handoff or stack trace stays legible.
-            result_text=_compact_multiline(
-                str(record.get("result_text") or ""), SUBAGENT_OUTCOME_CHARS
-            ),
-            error_text=_compact_multiline(
-                str(record.get("error_text") or job.get("error_text") or ""),
-                SUBAGENT_ERROR_CHARS,
-            ),
-            parent_job_id=parent_id,
-            session_id=child_dir.name if child_dir else None,
-            # Compacted preview only, same bound as the live fold — see
-            # SUBAGENT_PROMPT_PREVIEW_CHARS. Uncapped prompts across a deep
-            # durable roster reintroduce the oversized-frame wedge.
-            prompt=_compact(str(record.get("prompt") or ""), SUBAGENT_PROMPT_PREVIEW_CHARS),
-            launch_message_id=str(record.get("launch_message_id") or ""),
-            effort=str(record.get("effort") or job.get("effort") or ""),
-            ancestors=ancestors,
-            ancestor_ids=ancestor_ids,
-            child_ids=list(by_parent.get(job_id, [])),
-            peer_ids=peers,
-            # A child transcript is NEVER carried on the wire — see
-            # ``ProjectionFold.set_subagent_hydrated_details`` for the full
-            # rationale. The daemon serves it lazily from disk over
-            # ``/api/sessions/{sid}/agents/{job_id}/history`` (this durable row's
-            # ``session_id`` is the child dir the endpoint reads), so even a
-            # reconstructed roster stays small. ``child_transcript`` is still
-            # read above for the durable todo snapshot fallback.
-            transcript=[],
-            todos=fold._todo_phases(raw_todos),
-        )
+    # Child disk ``todo_snapshot`` reads are now lazy inside ``api_subagent_detail``
+    # (``capture_subagent_details`` already strips ``summary_row.todos = []`` from
+    # the aggregate projection), eliminating up to 96 cold disk reads AND removing
+    # the silent ``_COLD_TODO_CHILD_LIMIT`` truncation.
+    with state.lock:
+        if state.roster_fingerprint == state.fingerprint and state.roster_rows is not None:
+            cached_roster = state.roster_rows
+        else:
+            snapshot = state.latest_customs.get("subagent_roster") or {}
+            jobs = {str(row.get("id") or ""): row for row in snapshot.get("jobs") or []}
+            records = [row for row in snapshot.get("records") or [] if row.get("job_id")]
+            by_parent: dict[str | None, list[str]] = {}
+            for record in records:
+                parent = str(record["parent_job_id"]) if record.get("parent_job_id") else None
+                by_parent.setdefault(parent, []).append(str(record["job_id"]))
+            record_by_id = {str(item["job_id"]): item for item in records}
+            built_rows: list[SubagentRow] = []
+            for record in records:
+                job_id = str(record["job_id"])
+                job = jobs.get(job_id, {})
+                raw_dir = record.get("session_dir")
+                child_dir = Path(str(raw_dir)) if raw_dir else None
+                status = str(record.get("outcome") or job.get("status") or "cancelled")
+                if status in ("queued", "starting", "running"):
+                    status = "cancelled"
+                elif status in ("paused", "pausing") or record.get("paused"):
+                    status = "parked"
+                elif status in ("interrupted", "gone"):
+                    status = "cancelled"
+                parent_id = str(record["parent_job_id"]) if record.get("parent_job_id") else None
+                peers = [item for item in by_parent.get(parent_id, []) if item != job_id]
+                ancestors: list[str] = []
+                ancestor_ids: list[str] = []
+                cursor = parent_id
+                while cursor and cursor in record_by_id:
+                    ancestor = record_by_id[cursor]
+                    ancestor_ids.insert(0, cursor)
+                    ancestors.insert(0, str(ancestor.get("label") or cursor))
+                    cursor = (
+                        str(ancestor["parent_job_id"]) if ancestor.get("parent_job_id") else None
+                    )
+                built_rows.append(
+                    SubagentRow(
+                        job_id=job_id,
+                        label=str(record.get("label") or job_id),
+                        agent=str(record.get("agent_role") or job.get("agent_role") or "task"),
+                        status=status,  # type: ignore[arg-type] -- normalized persisted literals
+                        model_label=str(job.get("model_label") or ""),
+                        result_text=_compact_multiline(
+                            str(record.get("result_text") or ""), SUBAGENT_OUTCOME_CHARS
+                        ),
+                        error_text=_compact_multiline(
+                            str(record.get("error_text") or job.get("error_text") or ""),
+                            SUBAGENT_ERROR_CHARS,
+                        ),
+                        parent_job_id=parent_id,
+                        session_id=child_dir.name if child_dir else None,
+                        prompt=_compact(
+                            str(record.get("prompt") or ""), SUBAGENT_PROMPT_PREVIEW_CHARS
+                        ),
+                        launch_message_id=str(record.get("launch_message_id") or ""),
+                        effort=str(record.get("effort") or job.get("effort") or ""),
+                        ancestors=ancestors,
+                        ancestor_ids=ancestor_ids,
+                        child_ids=list(by_parent.get(job_id, [])),
+                        peer_ids=peers,
+                        transcript=[],
+                        todos=[],
+                    )
+                )
+            state.roster_fingerprint = state.fingerprint
+            state.roster_rows = built_rows
+            cached_roster = built_rows
+    for base_row in cached_roster:
+        row = copy.copy(base_row)
+        raw_todos = todo_snapshot(row.session_id) if row.session_id else []
+        if raw_todos:
+            row.todos = fold._todo_phases(raw_todos)
         projection.subagents.append(row)
     # A STOPPED CONVERSATION'S ASKS, from the index that outlives its runtime.
     # The phone's asks sheet lists only the conversation it was opened from, so
@@ -3386,6 +3456,62 @@ def _strip_unsupported_annotation(record: _CapabilityCarrier, frame: dict[str, A
     frame.pop("input_path", None)
 
 
+def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
+    """Compact signature of every field ``_merge_summaries`` reads from ``entry``.
+
+    Used to gate ``notify_list_changed()`` on live projection repaints so pure
+    token streaming (30 Hz text appends that move no list-visible field) never
+    wakes list SSE subscribers or invalidates the merged summary cache.
+    """
+    p = entry.projection
+    rec = entry.record
+    counts = _advertisable_counts(entry)
+    bg = tuple(sorted(_advertisable_background(entry).items()))
+    if p is None:
+        return (
+            entry.ended,
+            entry.degraded,
+            rec.conversation_name,
+            rec.cwd,
+            rec.model_label,
+            str(getattr(rec, "leaving", "") or ""),
+            str(getattr(rec, "updating", "") or ""),
+            counts,
+            bg,
+            None,
+        )
+    todos_open = sum(
+        1 for phase in p.todos for todo in phase.items if todo.status in ("pending", "blocked")
+    )
+    return (
+        entry.ended,
+        entry.degraded,
+        rec.conversation_name,
+        rec.cwd,
+        rec.model_label,
+        str(getattr(rec, "leaving", "") or ""),
+        str(getattr(rec, "updating", "") or ""),
+        counts,
+        bg,
+        p.conversation_name,
+        p.cwd,
+        p.model_label,
+        p.effort,
+        bool(p.streaming),
+        bool(p.pending),
+        p.pending.kind if p.pending else "",
+        p.pending_count,
+        p.asks_open,
+        bool(p.asks),
+        p.ended,
+        p.degraded,
+        p.heartbeat_stale,
+        p.stop_reason,
+        todos_open,
+        tuple(sorted(p.attention.items())) if p.attention else (),
+    )
+
+
 async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
     """Open (or re-open) the control socket to one registrant and pump its
     frames until the connection dies. One task per session."""
@@ -3407,6 +3533,10 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         _mirror_dial_health(entry)
         entry.next_dial_at = time.monotonic() + REDIAL_BACKOFF_S
         return
+    sock = writer.get_extra_info("socket")
+    if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     entry.ready.clear()
     entry.writer = writer
     entry.degraded = False
@@ -3449,6 +3579,10 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
             "key": record.control_key,
             "locality": "remote",
             "origin": "mobile",
+            # Skip full 100-900 KB projection repaints while phone_watchers == 0;
+            # the runtime sends lightweight ``status_meta`` frames on badge/turn
+            # transitions and pushes a fresh projection on watch 0 -> 1.
+            "watch_gated_projections": True,
         }
         if inline_ui:
             # This is a local viewer declaration, not phone/HTTP negotiation.
@@ -3506,7 +3640,7 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
                 _adopt_operator_handshake(entry, frame)
                 try:
                     data = frame.get("data") or {}
-                    incoming = _projection_from_json(data, record)
+                    incoming = await asyncio.to_thread(_projection_from_json, data, record)
                 except (TypeError, ValueError, KeyError):
                     # A malformed push (mid-upgrade registrant, renamed field)
                     # must not tear the dial loop down to the reconnect path —
@@ -3538,11 +3672,27 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
                 # the summaries cache — a streaming session pushes ~30x/s and
                 # each one re-ran the full directory scan.
                 session_id = entry.record.session_id
-                if session_id in daemon.table.provisional_active:
+                provisional_retired = session_id in daemon.table.provisional_active
+                if provisional_retired:
                     daemon.table.provisional_active.discard(session_id)
-                    daemon.table.invalidate_summaries_cache()
-                daemon.table.notify_list_changed()
+                list_sig = _entry_list_sig(entry)
+                if provisional_retired or list_sig != entry._last_list_sig:
+                    entry._last_list_sig = list_sig
+                    daemon.table.invalidate_merged_summaries()
+                    daemon.table.notify_list_changed()
                 _fan_out(entry, daemon)
+            elif op == "status_meta" and entry.ready.is_set():
+                # Lightweight metadata update sent while full projections are
+                # watch-gated (phone_watchers == 0). Keeps list badges, pending
+                # gate indicators, and turn status fresh without a full push.
+                meta = frame.get("data")
+                if _apply_status_meta(entry, meta):
+                    session_id = entry.record.session_id
+                    if session_id in daemon.table.provisional_active:
+                        daemon.table.provisional_active.discard(session_id)
+                    entry._last_list_sig = _entry_list_sig(entry)
+                    daemon.table.invalidate_merged_summaries()
+                    daemon.table.notify_list_changed()
             elif op == "inline_ui" and inline_ui and entry.ready.is_set():
                 data = frame.get("data")
                 reset = (
@@ -3577,6 +3727,39 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         _fan_out(entry, daemon)
 
 
+def _apply_status_meta(entry: Any, meta: Any) -> bool:
+    """Apply a lightweight ``status_meta`` payload onto an unwatched entry's projection."""
+    if not isinstance(meta, dict) or entry.projection is None:
+        return False
+    entry.last_frame_at = time.monotonic()
+    proj = entry.projection
+    proj.heartbeat_stale = False
+    if "streaming" in meta:
+        proj.streaming = bool(meta["streaming"])
+    if "conversation_name" in meta and isinstance(meta["conversation_name"], str):
+        proj.conversation_name = meta["conversation_name"]
+    if "model_label" in meta and isinstance(meta["model_label"], str):
+        proj.model_label = meta["model_label"]
+    if "stop_reason" in meta and isinstance(meta["stop_reason"], str):
+        proj.stop_reason = meta["stop_reason"]
+    if "queued_count" in meta and isinstance(meta["queued_count"], int):
+        proj.queued_count = meta["queued_count"]
+    if "pending" in meta:
+        raw_pending = meta["pending"]
+        if raw_pending in ("approval", "ask"):
+            if proj.pending is None or proj.pending.kind != raw_pending:
+                from local_operator.mobile.types import PendingRequest
+
+                proj.pending = PendingRequest(
+                    request_id="",
+                    kind=raw_pending,
+                    title="",
+                )
+        else:
+            proj.pending = None
+    return True
+
+
 def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> SessionProjection:
     """The daemon's rebuild seam: the shared wire-types rebuild, plus the
     opening-user-message pin (a DAEMON-side repair for older sessions — see
@@ -3588,80 +3771,100 @@ def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> Sessio
     return projection
 
 
+# Bounded LRU memo for ``_pin_opening_user_message``.
+# Positive entries are keyed on ``(path_str, inode)`` because the opening user
+# turn never changes on append. Negative entries (no user message in the first
+# MAX_SCAN lines) also store the observed ``st_size`` so a fresh/bookkeeping-only
+# journal whose first user turn arrives later on the same inode is re-checked
+# once it grows (while a file that already reached MAX_SCAN lines stays negative).
+_OPENING_USER_CACHE: dict[tuple[str, int], tuple[str, str] | tuple[None, int, bool]] = {}
+_OPENING_USER_CACHE_MAX = 512
+_OPENING_USER_LOCK = threading.Lock()
+
+
 def _pin_opening_user_message(projection: SessionProjection, record: SessionRecord) -> None:
     """Guarantee the transcript opens with the conversation's first user
     message, even when the SESSION that folded it is running older code.
 
-    Two independent gaps hid it: the harness never emits MessageStartEvent
-    for user messages (fixed in the handle), and the 80-entry tail cap drops
-    the opening prompt on any long session (fixed in the fold). Both fixes
-    live in the session's own process — so a session on an older binary
-    still pushes a wire projection with no user rows. The daemon can't fix
-    the session's fold, but it CAN repair the view: read the opening user
-    turn from the on-disk transcript (the same store /resume reads) and pin
-    it at the head. Idempotent — a projection that already opens with a user
-    row is left alone.
+    Memoized by ``(path, st_ino)`` (with size-validated negative misses) so
+    repeated repaints do not reopen and scan the transcript head.
     """
     transcript = projection.transcript
     if any(e.kind == "user" for e in transcript):
         return
     try:
+        from local_operator.mobile.types import TranscriptEntry
         from local_operator.paths import config_dir
         from local_operator.session import compression
 
         path = compression.transcript_for_read(config_dir() / "sessions" / record.session_id)
         if path is None:
             return
-        # Read only the head: the opening user turn is within the first few
-        # entries, and a 10 MB transcript should not be replayed per repaint.
-        # ``transcript_for_read`` is what makes this work for a compressed
-        # session too — the materialised copy is byte-identical to the journal.
-        import json as _json
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        cache_key = (str(path), st.st_ino)
+        hit = False
+        found: tuple[str, str] | None = None
+        with _OPENING_USER_LOCK:
+            entry_val = _OPENING_USER_CACHE.get(cache_key)
+            if entry_val is not None:
+                if len(entry_val) == 2:
+                    hit = True
+                    found = entry_val  # type: ignore[assignment]
+                else:
+                    _, neg_size, reached_cap = entry_val
+                    if reached_cap or st.st_size == neg_size:
+                        hit = True
+                        found = None
+        if not hit:
+            import json as _json
 
-        with path.open() as fh:
-            # Scan a bounded head, not the whole file: the opening user turn
-            # is normally within the first few entries, but if it was pruned
-            # or compacted away the first surviving user message can sit
-            # arbitrarily deep, and this runs on every projection reload.
-            # Give up after MAX_SCAN lines — a session whose opening prompt
-            # no longer exists simply has nothing to pin.
-            MAX_SCAN = 400
-            for i, line in enumerate(fh):
-                if i >= MAX_SCAN:
-                    return
-                try:
-                    entry = _json.loads(line)
-                except ValueError:
-                    continue
-                if entry.get("type") != "message":
-                    continue
-                payload = entry.get("payload") or {}
-                if payload.get("role") != "user":
-                    continue
-                # Transcript text blocks are stored as {"text": ...} WITHOUT a
-                # "type" discriminator (the in-memory TextContent adds it), so
-                # match on the text key itself rather than a type field.
-                text = "".join(
-                    block["text"]
-                    for block in payload.get("content", [])
-                    if isinstance(block, dict) and isinstance(block.get("text"), str)
-                )
-                if not text.strip():
-                    continue
-                from local_operator.mobile.types import TranscriptEntry
-
-                projection.transcript = [
-                    TranscriptEntry(
-                        # The transcript persists message.id as the entry id,
-                        # so it is always present — use it, no pid fallback.
-                        id=entry["id"],
-                        kind="user",
-                        text=text,
-                        final=True,
-                    ),
-                    *transcript,
-                ]
-                return
+            reached_cap = False
+            with path.open() as fh:
+                MAX_SCAN = 400
+                for i, line in enumerate(fh):
+                    if i >= MAX_SCAN:
+                        reached_cap = True
+                        break
+                    try:
+                        entry = _json.loads(line)
+                    except ValueError:
+                        continue
+                    if entry.get("type") != "message":
+                        continue
+                    payload = entry.get("payload") or {}
+                    if payload.get("role") != "user":
+                        continue
+                    text = "".join(
+                        block["text"]
+                        for block in payload.get("content", [])
+                        if isinstance(block, dict) and isinstance(block.get("text"), str)
+                    )
+                    if not text.strip():
+                        continue
+                    found = (entry["id"], text)
+                    break
+            store_val: tuple[str, str] | tuple[None, int, bool] = (
+                found if found is not None else (None, st.st_size, reached_cap)
+            )
+            with _OPENING_USER_LOCK:
+                if len(_OPENING_USER_CACHE) >= _OPENING_USER_CACHE_MAX:
+                    _OPENING_USER_CACHE.pop(next(iter(_OPENING_USER_CACHE)))
+                _OPENING_USER_CACHE[cache_key] = store_val
+        if found is None:
+            return
+        entry_id, text = found
+        projection.transcript = [
+            TranscriptEntry(
+                id=entry_id,
+                kind="user",
+                text=text,
+                final=True,
+            ),
+            *transcript,
+        ]
     except Exception:  # noqa: BLE001 — a missing/odd transcript must never break a repaint
         return
 
@@ -3683,7 +3886,10 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     ``cap_projection_frame``); the retained projection object is untouched.
     """
     from local_operator.harness.rows import completion_notice
-    from local_operator.mobile.projection import cap_projection_frame
+    from local_operator.mobile.projection import (
+        cap_projection_frame,
+        is_mcp_guidance_notice,
+    )
     from local_operator.mobile.types import TranscriptEntry, advance_received_age
 
     # RE-DATE BEFORE SERIALIZING. The runtime re-dates its own frames, but this
@@ -3696,6 +3902,17 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     # taken, which is all the arithmetic needs. A projection with no reference
     # (a durable rebuild) is left as it is.
     advance_received_age(projection)
+    # A relay can attach to a runtime that folded its window before this rule
+    # existed. Put the same display filter on its way out, before frame budgeting
+    # and SSE digesting, without changing the retained upstream projection.
+    visible = [
+        row
+        for row in projection.transcript
+        if not is_mcp_guidance_notice(row.kind, row.custom_type, row.details)
+    ]
+    if len(visible) != len(projection.transcript):
+        projection = copy.copy(projection)
+        projection.transcript = visible
     data, degraded = cap_projection_frame(projection)
     attention = projection.attention
     data["attention"] = attention
@@ -4097,8 +4314,9 @@ async def _engage_and_publish(
     Returns the engage's detail; re-raises after settling the claim either way.
     """
     daemon.table.provisional_active.add(session_id)
-    # Structural: the session moves to the active section.
-    daemon.table.invalidate_summaries_cache()
+    # Moves the session to the active section in the merged summary without
+    # re-walking every durable directory on disk.
+    daemon.table.invalidate_merged_summaries()
     daemon.table.notify_list_changed()
     projection = daemon.session_projections.get(session_id)
     if projection is None:
@@ -4128,8 +4346,8 @@ async def _engage_and_publish(
             daemon.retain_provisional_active(session_id)
         else:
             daemon.table.provisional_active.discard(session_id)
-            # Structural: the failed wake moves it back to previous.
-            daemon.table.invalidate_summaries_cache()
+            # Failed wake moves the session back to previous without re-walking disk.
+            daemon.table.invalidate_merged_summaries()
             daemon.table.notify_list_changed()
         raise
     daemon.retain_provisional_active(session_id)
@@ -4511,6 +4729,36 @@ def _forward_page(state: Any, after: str, limit: int) -> tuple[list[Any], bool] 
 _PROJECTION_CLOCK_FIELDS: tuple[str, ...] = ("version", "activity_started_s")
 
 
+def _frame_digest_and_canonical(
+    frame: dict[str, Any], clock_fields: tuple[str, ...] = ()
+) -> tuple[str, str]:
+    """Return ``(digest, canonical_json)`` in a single ``json.dumps`` pass.
+
+    ``canonical_json`` is sorted-keys compact JSON over ``frame`` minus
+    ``clock_fields`` (and any stale ``digest`` key), so callers that emit a
+    stamped SSE frame can splice clock fields + ``digest`` directly into
+    ``canonical_json`` without serializing the frame a second time.
+    """
+    if clock_fields or "digest" in frame:
+        excluded = set(clock_fields)
+        excluded.add("digest")
+        body = {key: value for key, value in frame.items() if key not in excluded}
+    else:
+        body = frame
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32], canonical
+
+
+def _splice_json_fields(canonical_object: str, extra: dict[str, Any]) -> str:
+    """Append ASCII-keyed ``extra`` fields to an already-serialized JSON object."""
+    if not extra:
+        return canonical_object
+    extra_json = json.dumps(extra, separators=(",", ":"))[1:-1]
+    if canonical_object == "{}":
+        return "{" + extra_json + "}"
+    return canonical_object[:-1] + "," + extra_json + "}"
+
+
 def _frame_digest(frame: dict[str, Any], clock_fields: tuple[str, ...] = ()) -> str:
     """The seed-elision digest (delta-sync Phase 2a): cheap and deterministic.
 
@@ -4520,12 +4768,10 @@ def _frame_digest(frame: dict[str, Any], clock_fields: tuple[str, ...] = ()) -> 
     two producers (a live registrant's dict and a durable rebuild) whose key
     ORDER can differ while the content does not. Computed from the CAPPED frame
     — the one the phone actually holds — so a digest match means the phone's
-    copy equals what would have been sent. One extra serialization per frame,
-    and only on connections that opted in with ``?have=``.
+    copy equals what would have been sent.
     """
-    body = {key: value for key, value in frame.items() if key not in clock_fields}
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    digest, _canonical = _frame_digest_and_canonical(frame, clock_fields)
+    return digest
 
 
 def _projection_seed_event(frame: dict[str, Any], have: str | None) -> str:
@@ -4539,14 +4785,16 @@ def _projection_seed_event(frame: dict[str, Any], have: str | None) -> str:
     """
     if have is None:
         return _sse("projection", frame)
-    digest = _frame_digest(frame, _PROJECTION_CLOCK_FIELDS)
+    digest, canonical = _frame_digest_and_canonical(frame, _PROJECTION_CLOCK_FIELDS)
     if have == digest:
         unchanged: dict[str, Any] = {"digest": digest}
         for key in _PROJECTION_CLOCK_FIELDS:
             if key in frame:
                 unchanged[key] = frame[key]
         return _sse("unchanged", unchanged)
-    return _sse("projection", {**frame, "digest": digest})
+    extra: dict[str, Any] = {key: frame[key] for key in _PROJECTION_CLOCK_FIELDS if key in frame}
+    extra["digest"] = digest
+    return f"event: projection\ndata: {_splice_json_fields(canonical, extra)}\n\n"
 
 
 def _projection_live_event(frame: dict[str, Any], have: str | None) -> str:
@@ -4554,32 +4802,72 @@ def _projection_live_event(frame: dict[str, Any], have: str | None) -> str:
     ones so the client always knows the digest of the copy it holds."""
     if have is None:
         return _sse("projection", frame)
-    return _sse(
-        "projection",
-        {**frame, "digest": _frame_digest(frame, _PROJECTION_CLOCK_FIELDS)},
-    )
+    digest, canonical = _frame_digest_and_canonical(frame, _PROJECTION_CLOCK_FIELDS)
+    extra: dict[str, Any] = {key: frame[key] for key in _PROJECTION_CLOCK_FIELDS if key in frame}
+    extra["digest"] = digest
+    return f"event: projection\ndata: {_splice_json_fields(canonical, extra)}\n\n"
+
+
+def _projection_delta_or_live_event(
+    prev: dict[str, Any] | None,
+    curr: dict[str, Any],
+    *,
+    have: str | None,
+    delta: bool,
+) -> str:
+    """Emit ``event: projection_delta`` when smaller than 75% of full, else full."""
+    if not delta or prev is None:
+        return _projection_live_event(curr, have)
+    from local_operator.mobile.projection import build_projection_delta
+
+    digest: str | None = None
+    canonical: str | None = None
+    if have is not None:
+        digest, canonical = _frame_digest_and_canonical(curr, _PROJECTION_CLOCK_FIELDS)
+    delta_payload = build_projection_delta(prev, curr, digest=digest)
+    if delta_payload is None:
+        if canonical is not None and digest is not None:
+            extra: dict[str, Any] = {
+                key: curr[key] for key in _PROJECTION_CLOCK_FIELDS if key in curr
+            }
+            extra["digest"] = digest
+            return f"event: projection\ndata: {_splice_json_fields(canonical, extra)}\n\n"
+        return _sse("projection", curr)
+    delta_json = json.dumps(delta_payload, separators=(",", ":"))
+    if canonical is not None:
+        full_len = len(canonical)
+    else:
+        full_json = json.dumps(curr, separators=(",", ":"))
+        full_len = len(full_json)
+        if len(delta_json) >= 0.75 * full_len:
+            return f"event: projection\ndata: {full_json}\n\n"
+        return f"event: projection_delta\ndata: {delta_json}\n\n"
+    if len(delta_json) >= 0.75 * full_len:
+        assert digest is not None
+        extra = {key: curr[key] for key in _PROJECTION_CLOCK_FIELDS if key in curr}
+        extra["digest"] = digest
+        return f"event: projection\ndata: {_splice_json_fields(canonical, extra)}\n\n"
+    return f"event: projection_delta\ndata: {delta_json}\n\n"
 
 
 class _ListEvent:
-    """One shared session-list build: the legacy wire event plus a lazily
-    built digest-stamped twin for streams that opted in with ``?have=``.
+    """One shared session-list build: a single compact canonical JSON
+    serialization feeds the legacy wire event, the lazy digest, and the
+    digest-stamped twin for ``?have=`` / ``?delta=1`` streams."""
 
-    Shared across subscribers like the string it replaces (see
-    ``_shared_list_event``), so the digest is computed at most once per ring,
-    and never at all while only legacy phones are connected.
-    """
-
-    __slots__ = ("_digest", "event", "frame")
+    __slots__ = ("_canonical", "_digest", "event", "frame")
 
     def __init__(self, frame: dict[str, Any]) -> None:
         self.frame = frame
-        self.event = _sse("sessions", frame)
+        canonical = json.dumps(frame, sort_keys=True, separators=(",", ":"))
+        self._canonical = canonical
+        self.event = f"event: sessions\ndata: {canonical}\n\n"
         self._digest: str | None = None
 
     @property
     def digest(self) -> str:
         if self._digest is None:
-            self._digest = _frame_digest(self.frame)
+            self._digest = hashlib.sha256(self._canonical.encode("utf-8")).hexdigest()[:32]
         return self._digest
 
     def for_have(self, have: str | None, *, seed: bool) -> str:
@@ -4590,7 +4878,8 @@ class _ListEvent:
         digest = self.digest
         if seed and have == digest:
             return _sse("unchanged", {"digest": digest})
-        return _sse("sessions", {**self.frame, "digest": digest})
+        stamped = _splice_json_fields(self._canonical, {"digest": digest})
+        return f"event: sessions\ndata: {stamped}\n\n"
 
 
 def _history_page(
@@ -4721,6 +5010,32 @@ def _image_bytes(record: SessionRecord, entry_id: str, index: int) -> tuple[byte
     return _attachment_bytes(record, entry_id, index, "image")
 
 
+def _retained_image_bytes(
+    root: Path, session_id: str, entry_id: str, index: int
+) -> tuple[bytes, str] | None:
+    from local_operator.session.compression import ArchiveError
+    from local_operator.session.media import session_media
+
+    try:
+        media = session_media(root, session_id, entry_id, index, "image")
+        if media is None:
+            return None
+        # Use the verified read, not the path: a store object can disappear or
+        # change after the resolver checked its digest.
+        data = media.read(0, media.total)
+    except (ArchiveError, OSError):
+        return None
+    if len(data) != media.total:
+        return None
+    # A retained/imported block is not authority to serve a non-image document
+    # from the relay's origin. Keep image subtypes for legacy renderer support;
+    # the route sandboxes even an SVG if opened as a top-level document.
+    mime = media.mime
+    if not re.fullmatch(r"image/[a-z0-9][a-z0-9._+-]*", mime, re.IGNORECASE | re.ASCII):
+        mime = "application/octet-stream"
+    return data, mime
+
+
 def _attachment_bytes(
     record: SessionRecord, entry_id: str, index: int, kind: str
 ) -> tuple[bytes, str] | None:
@@ -4743,20 +5058,18 @@ def _attachment_bytes(
     from local_operator.harness.types import AttachmentContent, ImageContent, Message
     from local_operator.paths import config_dir
     from local_operator.session.attachments import AttachmentStore
-    from local_operator.session.transcript import Transcript
 
-    directory = config_dir() / "sessions" / record.session_id
+    root = config_dir()
+    directory = root / "sessions" / record.session_id
     from local_operator.session import compression
 
     if not compression.has_transcript(directory):
         return None
     try:
-        # READ-ONLY: this fetch folds history and serves one row. A writer
-        # Transcript would restore the archive into a plain file for good, so
-        # viewing one image on the phone would re-inflate the whole transcript
-        # on the serving device (review m2).
-        transcript = Transcript(directory, read_only=True)
-        history = transcript.build_llm_history()
+        # Reuse the incremental durable fold cache rather than instantiating a
+        # fresh read-only ``Transcript`` and re-parsing the entire JSONL on
+        # every image/video/file fetch.
+        history = _durable_fold_cache().load(directory).history
     except Exception:  # noqa: BLE001 — an odd transcript serves no image, not a 500
         logger.exception("image fetch: history fold failed for %s", record.session_id)
         return None
@@ -4784,7 +5097,14 @@ def _attachment_bytes(
                 ),
                 None,
             )
-    if message is None or not isinstance(message.content, list):
+    if message is None:
+        if kind == "image" and index >= 0:
+            # Cursor pages can publish rows older than the replay window.
+            # Resolve that journal identity within this same admitted session;
+            # the retained-media reader also denies explicitly pruned rows.
+            return _retained_image_bytes(root, record.session_id, entry_id, index)
+        return None
+    if not isinstance(message.content, list):
         return None
     # ``index`` is the position among blocks of ``kind`` (what the family's
     # refs walk emits), not among all content blocks — text blocks do not
@@ -4919,6 +5239,37 @@ def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, An
     return {**frame, "inline_ui": envelope} if visible else frame
 
 
+class _DeferredProjectionFrame:
+    """Lazy projection serializer queued by ``_fan_out`` into SSE queues.
+
+    Defers ``_projection_frame()`` from 30 Hz runtime pushes to the rate-capped
+    (10 Hz) SSE emitter so superseded intermediate frames never pay ``to_json``
+    or ``cap_projection_frame``. Holds a shallow copy of ``SessionProjection``
+    so later in-place scalar updates (``heartbeat_stale``, ``degraded``,
+    ``_apply_status_meta``) cannot mutate a queued snapshot, and memoizes the
+    materialized dict so concurrent subscribers share one serialization.
+    """
+
+    __slots__ = ("_frame", "_projection", "version")
+
+    def __init__(self, projection: SessionProjection) -> None:
+        self._projection: SessionProjection | None = copy.copy(projection)
+        self.version: int = projection.version
+        self._frame: dict[str, Any] | None = None
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key == "version":
+            return self.version
+        return self.materialize().get(key, default)
+
+    def materialize(self) -> dict[str, Any]:
+        if self._frame is None:
+            assert self._projection is not None
+            self._frame = _projection_frame(self._projection)
+            self._projection = None
+        return self._frame
+
+
 def _fan_out(
     entry: SessionEntry, daemon: "MobileDaemon | None" = None, *, inline_ui_only: bool = False
 ) -> None:
@@ -4941,11 +5292,14 @@ def _fan_out(
         queues = {queue for queue in queues if isinstance(queue, _InlineUiProjectionQueue)}
         if not queues:
             return
-    frame = _projection_frame(entry.projection)
+    deferred = _DeferredProjectionFrame(entry.projection)
     for queue in queues:
+        item: Any = (
+            deferred if isinstance(queue, _LatestProjectionQueue) else deferred.materialize()
+        )
         while True:
             try:
-                queue.put_nowait(frame)
+                queue.put_nowait(item)
                 break
             except asyncio.QueueFull:
                 try:
@@ -4954,7 +5308,7 @@ def _fan_out(
                     break  # racing consumer drained it; retry the put
 
 
-class _LatestProjectionQueue(asyncio.Queue[dict[str, Any]]):
+class _LatestProjectionQueue(asyncio.Queue[Any]):
     """One pending full snapshot, shared by every producer of projection frames.
 
     Producers also include disk rebuilds and wake/health repaints, not just
@@ -4965,7 +5319,7 @@ class _LatestProjectionQueue(asyncio.Queue[dict[str, Any]]):
     def __init__(self) -> None:
         super().__init__(maxsize=1)
 
-    def put_nowait(self, item: dict[str, Any]) -> None:
+    def put_nowait(self, item: Any) -> None:
         if self.full():
             previous = self.get_nowait()
             if previous.get("version", 0) > item.get("version", 0):
@@ -4977,9 +5331,7 @@ class _InlineUiProjectionQueue(_LatestProjectionQueue):
     """A phone viewer that opted in to an overlay on its projection snapshots."""
 
 
-def _latest_projection_frame(
-    queue: "asyncio.Queue[dict[str, Any]]", frame: dict[str, Any]
-) -> dict[str, Any]:
+def _latest_projection_frame(queue: "asyncio.Queue[Any]", frame: Any) -> dict[str, Any]:
     """Drain ``queue`` and return the one frame the phone would have ended on.
 
     Projection frames are FULL snapshots (``SessionProjection``: repaints, never
@@ -5001,7 +5353,7 @@ def _latest_projection_frame(
         try:
             candidate = queue.get_nowait()
         except asyncio.QueueEmpty:
-            return best
+            return best.materialize() if isinstance(best, _DeferredProjectionFrame) else best
         if candidate.get("version", 0) >= best.get("version", 0):
             best = candidate
 
@@ -5269,6 +5621,13 @@ class MobileDaemon:
         #: daemon, the same reason ``SessionTable.seen_store`` is lazy.
         self._transfer_receipts: TransferReceipts | None = None
         self._start_receipts: StartReceipts | None = None
+        # Single-flight background tasks for detached push tick / heartbeat so
+        # slow outbound push network calls never stall the 2 s registry scan.
+        # Single-flight detached push maintenance task (worker tick followed
+        # sequentially by credentials heartbeat) so slow outbound push HTTP
+        # calls never stall the 2 s registry scan loop while preserving ADR
+        # §3.2 literal 3 ordering.
+        self._push_maintenance_task: asyncio.Task[None] | None = None
 
     def transfer_receipts(self) -> TransferReceipts:
         """The one :class:`TransferReceipts` for this daemon's config root.
@@ -5829,14 +6188,48 @@ class MobileDaemon:
     # -- scanning --------------------------------------------------------------
 
     async def scan_loop(self) -> None:
-        while True:
-            try:
-                await self._scan_once()
-            except Exception:  # noqa: BLE001 — the scan must never die
-                logger.warning("mobile daemon scan failed", exc_info=True)
-            await asyncio.sleep(SCAN_INTERVAL_S)
+        try:
+            while True:
+                try:
+                    await self._scan_once(detach_push=True)
+                except Exception:  # noqa: BLE001 — the scan must never die
+                    logger.warning("mobile daemon scan failed", exc_info=True)
+                await asyncio.sleep(SCAN_INTERVAL_S)
+        finally:
+            await self._cancel_push_tasks()
 
-    async def _scan_once(self) -> None:
+    async def _cancel_push_tasks(self) -> None:
+        task = self._push_maintenance_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._push_maintenance_task = None
+
+    async def _run_push_worker_tick(self, push_worker: Any) -> None:
+        try:
+            await self._maybe_refresh_push_count_on_scan()
+            await asyncio.wait_for(asyncio.to_thread(push_worker.tick), timeout=PUSH_TICK_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 — a push fault must not cost the tick
+            logger.warning("push worker tick failed", exc_info=True)
+
+    async def _run_push_lane_heartbeat(self, push_lane: Any) -> None:
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(push_lane.heartbeat), timeout=PUSH_TICK_TIMEOUT_S
+            )
+        except Exception:  # noqa: BLE001 — a push fault must not cost the tick
+            logger.warning("push heartbeat failed", exc_info=True)
+
+    async def _run_push_maintenance(self, push_worker: Any, push_lane: Any) -> None:
+        if push_worker is not None:
+            await self._run_push_worker_tick(push_worker)
+        # The 15-minute credentials heartbeat (ADR §3.2 literal 3), strictly
+        # after the worker so an emit that just carried the block resets its
+        # clock first.
+        if push_lane is not None:
+            await self._run_push_lane_heartbeat(push_lane)
+
+    async def _scan_once(self, *, detach_push: bool = False) -> None:
         if not getattr(self, "_attention_bootstrapped", False):
             # DETACHED, not awaited: this sweep visits up to 100 conversations
             # and used to sit in front of ``registry.scan`` on the first pass
@@ -6045,38 +6438,34 @@ class MobileDaemon:
         # fault is not a reason to skip anything else the scan does.
         await self._maybe_arm_push_lane()
         push_worker = self.push_worker
-        if push_worker is not None:
-            await self._refresh_push_count()
-            try:
-                # BOUNDED (review round 1, m3). The transport is required to
-                # bound its own call — that is stated where the Protocol is — and
-                # this is the belt to that brace: a transport that ignores the
-                # rule must not hold the whole pass open, because this pass also
-                # paints list frames and repaints sessions. The bound sits ABOVE
-                # the 30 s this repo's outbound Radient calls carry, so a
-                # self-bounding transport is never cut off mid-call. A fired
-                # bound does not kill the thread (Python cannot), which is safe
-                # because the worker admits one pass at a time: a tick that is
-                # still running makes the next one a no-op, never a second pass
-                # over the same queue.
-                await asyncio.wait_for(
-                    asyncio.to_thread(push_worker.tick), timeout=PUSH_TICK_TIMEOUT_S
-                )
-            except Exception:  # noqa: BLE001 — a push fault must not cost the tick
-                logger.warning("push worker tick failed", exc_info=True)
-        # The 15-minute credentials heartbeat (ADR §3.2 literal 3), after the
-        # worker so an emit that just carried the block resets its clock first.
-        # Same off-loop thread and the same bound as the tick: it is one HTTP
-        # call at most, and ``PushLane.heartbeat`` never raises and spaces its
-        # own retries after a failure.
         push_lane = self.push_lane
-        if push_lane is not None:
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(push_lane.heartbeat), timeout=PUSH_TICK_TIMEOUT_S
-                )
-            except Exception:  # noqa: BLE001 — a push fault must not cost the tick
-                logger.warning("push heartbeat failed", exc_info=True)
+        if push_worker is not None or push_lane is not None:
+            if detach_push:
+                if self._push_maintenance_task is None or self._push_maintenance_task.done():
+                    self._push_maintenance_task = asyncio.create_task(
+                        self._run_push_maintenance(push_worker, push_lane)
+                    )
+            else:
+                await self._run_push_maintenance(push_worker, push_lane)
+
+    async def _maybe_refresh_push_count_on_scan(self) -> None:
+        """Scan-loop gate around :meth:`_refresh_push_count`.
+
+        Direct calls to :meth:`_refresh_push_count` execute unconditionally so
+        callers and bare-daemon unit tests get full revision/retry semantics.
+        On the periodic scan loop, when neither ``push_lane`` nor
+        ``push_worker`` is armed and no phone list subscriber is attached, mark
+        summaries dirty and return WITHOUT advancing ``_push_count_revision``
+        so late-arming or a new subscriber rebuilds on the very next tick.
+        """
+        if (
+            self.push_lane is None
+            and getattr(self, "push_worker", None) is None
+            and not self.table.list_subscribers
+        ):
+            self.table._summaries_dirty = True
+            return
+        await self._refresh_push_count()
 
     async def _refresh_push_count(self) -> None:
         """Rebuild the listing snapshot the push count reads, when it can have moved.
@@ -6626,6 +7015,8 @@ class MobileDaemon:
                 # comment above says so — and a silent divergence is exactly how
                 # one of them is forgotten.
                 reason=reply.get("error_reason"),
+                # A refused team's widening reason (``AttachmentUnavailable.detail``).
+                detail=reply.get("error_detail"),
                 # The child-op family's token + resumable flag (contract §3.3),
                 # the same carriage ``attach_client`` performs.
                 child_code=reply.get("code"),
@@ -6663,7 +7054,12 @@ class MobileDaemon:
             or session_id in self._session_starts
         )
 
-    def _schedule_phone_attach(self, record: SessionRecord) -> asyncio.Task[None] | None:
+    def _schedule_phone_attach(
+        self,
+        record: SessionRecord,
+        *,
+        suppress_projections: bool | None = None,
+    ) -> asyncio.Task[None] | None:
         """One real viewer per OPEN phone route, never per adopted runtime.
 
         Modern runtimes count authenticated attach clients for idle residency;
@@ -6687,7 +7083,9 @@ class MobileDaemon:
         if client is not None:
             client.close()
         self._phone_generations[session_id] = generation
-        task = asyncio.create_task(self._connect_phone(record))
+        task = asyncio.create_task(
+            self._connect_phone(record, suppress_projections=suppress_projections)
+        )
         self._phone_attach_tasks[session_id] = task
 
         def finished(done: asyncio.Task[None]) -> None:
@@ -6699,7 +7097,12 @@ class MobileDaemon:
         task.add_done_callback(finished)
         return task
 
-    async def _connect_phone(self, record: SessionRecord) -> None:
+    async def _connect_phone(
+        self,
+        record: SessionRecord,
+        *,
+        suppress_projections: bool | None = None,
+    ) -> None:
         from local_operator.mobile.attach_client import AttachClient
 
         session_id = record.session_id
@@ -6750,11 +7153,39 @@ class MobileDaemon:
             entry.last_frame_at = time.monotonic()
             captured.heartbeat_stale = False
             # AttachClient verifies the welcome's durable identity before this
-            # callback. Retain that first paint before acknowledging creation.
+            # callback. Retain that first paint before acknowledging creation,
+            # while skipping duplicate repaints once ``_dial`` already owns live
+            # streaming (compat guard for older runtimes that ignore
+            # ``suppress_projections=True``).
+            dial_owns_live = (
+                entry.ready.is_set()
+                and entry.writer is not None
+                and entry.projection is not None
+                and entry.projection.version >= captured.version
+            )
+            if dial_owns_live:
+                return
             entry.projection = captured
-            self.table.notify_list_changed()
+            list_sig = _entry_list_sig(entry)
+            if list_sig != entry._last_list_sig:
+                entry._last_list_sig = list_sig
+                self.table.invalidate_merged_summaries()
+                self.table.notify_list_changed()
             _fan_out(entry, self)
 
+        if suppress_projections is None:
+            existing = self.table.entries.get(record.pid)
+            dial_task = self._dial_tasks.get(record.pid)
+            dial_in_flight = (
+                self.dial_registrants and dial_task is not None and not dial_task.done()
+            )
+            dial_active = (
+                existing is not None
+                and existing.record.control_key == record.control_key
+                and not existing.ended
+                and ((existing.ready.is_set() and existing.writer is not None) or dial_in_flight)
+            )
+            suppress_projections = dial_active
         client = AttachClient(
             repaint,
             lambda _reason: None,
@@ -6762,6 +7193,12 @@ class MobileDaemon:
             # ADR 0009: this viewer carries the phone's input (see the control
             # socket's auth frame).
             origin="mobile",
+            # When ``_dial`` already streams (or is connecting to stream) live
+            # projections for this owner, suppress duplicate 30 Hz projection
+            # traffic on the viewer socket while keeping residency, ``welcome``
+            # identity verification, and ``phone_viewer``. Standalone viewer
+            # links without ``_dial`` keep projections enabled.
+            suppress_projections=suppress_projections,
             # A PROMPT RAISED FOR A RELAY'S OWN SIGNATURE NAMES THE SESSION IN THE
             # LOG (UX round 6, U3 = design round 6, D3). There is no human at this
             # process's terminal — the person who asked is on the phone, and the
@@ -6919,9 +7356,13 @@ class MobileDaemon:
             client.close()
         self._phone_attaches.clear()
         self._phone_generations.clear()
+        await self._cancel_push_tasks()
 
     async def _prepare_phone_record(self, record: SessionRecord) -> None:
-        task = self._schedule_phone_attach(record)
+        # ``_prepare_phone_record`` immediately starts ``_dial`` below and awaits
+        # its readiness, so suppress duplicate live broadcasts on the viewer link
+        # while still receiving ``welcome`` to populate ``table.entries``.
+        task = self._schedule_phone_attach(record, suppress_projections=True)
         if task is not None:
             await task
         entry = self.table.entries[record.pid]
@@ -7594,20 +8035,20 @@ def build_app(daemon: MobileDaemon):
                 await _cleanup_stream(getattr(self.body_iterator, "aclose", None))
                 await _cleanup_stream(self._release)
 
-    from local_operator.mobile.remote_sessions import (
-        JOURNAL_HISTORY,
-        RemoteSessionError,
-        RemoteViews,
-    )
+    from local_operator.mobile.remote_sessions import RemoteSessionError, RemoteViews
     from local_operator.mobile.remote_sessions import (
         admit_command as admit_remote_command,
     )
-    from local_operator.mobile.remote_sessions import mesh_read as remote_read
     from local_operator.mobile.remote_sessions import (
         public_error as remote_public_error,
     )
     from local_operator.mobile.remote_sessions import (
         resolve_owner as resolve_remote_owner,
+    )
+    from local_operator.mobile.remote_sessions import visible_mesh_history
+    from local_operator.notifications.team_restore import (
+        TeamRestoreOpen,
+        check_team_restore_item,
     )
     from local_operator.paths import config_dir as _relay_config_dir
 
@@ -8088,6 +8529,9 @@ def build_app(daemon: MobileDaemon):
                 row["tags"] = []
                 row["primary"] = None
             sessions.extend(peers)
+        notifications_frame, feature_flags = await asyncio.to_thread(
+            lambda: (_notifications_frame(), _feature_flags())
+        )
         return {
             "sessions": sessions,
             "degraded": daemon.table.listing_degraded(),
@@ -8101,13 +8545,13 @@ def build_app(daemon: MobileDaemon):
             # STORE OMITS THE KEY (Q4-2): the wire's contract is that a missing
             # block reads as "this relay has no inbox", and a present ``{}``
             # would let a renderer paint a zero over a real badge.
-            **_notifications_frame(),
+            **notifications_frame,
             "capabilities": {
                 # D11: the relay's own inbox receipt door, advertised so native
                 # can turn its receipt feed on instead of probing a refusal.
                 # Sourced from core's feature registry (`notifications_seen`), so
                 # the phone keys on ONE fact rather than a relay-side literal.
-                "features": _feature_flags(),
+                "features": feature_flags,
                 "i18n": {"catalogues": 1},
                 "stt": await stt_availability(),
                 # A RELAY capability, like ``i18n``: it says this build actually
@@ -8221,6 +8665,11 @@ def build_app(daemon: MobileDaemon):
                 # per-computer row only when this key is present; an older
                 # relay 404s the route.
                 "phone_away_after": {"available": True},
+                # Additive wire-protocol performance capabilities (opt-in via
+                # query params ``?delta=1``, ``?tail=<N>``, ``?details=lazy``).
+                "projection_delta": {"available": True, "version": 1},
+                "lazy_tool_details": {"available": True, "version": 1},
+                "list_delta": {"available": True, "version": 1},
                 # Conditional because this build may predate the Library module:
                 # the phone's footer shows the destination iff the key is here,
                 # and a missing key means "this relay cannot serve it".
@@ -8285,11 +8734,12 @@ def build_app(daemon: MobileDaemon):
         denied = gate(request)
         if denied is not None:
             return denied
-        return JSONResponse(
+        return _etag_json_response(
+            request,
             await _list_frame(
                 include_peers=_query_flag(request, "include_peers"),
                 include_temporary=_query_flag(request, "include_temporary"),
-            )
+            ),
         )
 
     async def api_agent_avatar(request: Request) -> Response:
@@ -8444,13 +8894,26 @@ def build_app(daemon: MobileDaemon):
         # and the daemon keeps it off its import path.
         from local_operator.mobile.projection import (
             STEER_JOURNAL_ORDER_PARAM,
+            lazy_tool_details_frame,
+            parse_tail_param,
             steer_journal_order_frame,
+            tail_slice_frame,
         )
 
         steer_order = request.query_params.get(STEER_JOURNAL_ORDER_PARAM) == "1"
+        delta = request.query_params.get("delta") == "1"
+        tail_limit = parse_tail_param(request.query_params.get("tail"))
+        details_lazy = request.query_params.get("details") == "lazy"
 
-        def client_frame(frame: dict[str, Any]) -> dict[str, Any]:
-            return steer_journal_order_frame(frame, declared=steer_order)
+        def client_frame(frame: dict[str, Any], *, allow_lazy: bool = True) -> dict[str, Any]:
+            # Exact pipeline order per wire spec: steer_journal_order -> tail ->
+            # details=lazy, always BEFORE _frame_digest. Remote mesh sessions
+            # never apply details=lazy (allow_lazy=False).
+            out = steer_journal_order_frame(frame, declared=steer_order)
+            out = tail_slice_frame(out, tail=tail_limit)
+            if allow_lazy and details_lazy:
+                out = lazy_tool_details_frame(out, enabled=True)
+            return out
 
         try:
             owner_row = await remote_row(session_id)
@@ -8461,11 +8924,13 @@ def build_app(daemon: MobileDaemon):
                     remote_views.release(view, remote_queue)
 
                 async def remote_stream():
+                    have_remote = request.query_params.get("have")
+                    last_remote: dict[str, Any] | None = None
                     try:
                         if view.frame is not None:
-                            yield _projection_seed_event(
-                                client_frame(view.frame), request.query_params.get("have")
-                            )
+                            prepared = client_frame(view.frame, allow_lazy=False)
+                            yield _projection_seed_event(prepared, have_remote)
+                            last_remote = prepared
                         while True:
                             try:
                                 frame = await asyncio.wait_for(remote_queue.get(), SSE_KEEPALIVE_S)
@@ -8473,7 +8938,7 @@ def build_app(daemon: MobileDaemon):
                                 # locate observes a runtime started elsewhere;
                                 # reading never calls the peer's engage door.
                                 try:
-                                    await view.connect()
+                                    await view.connect(keepalive=True)
                                 except (
                                     RemoteSessionError,
                                     MeshRefusal,
@@ -8484,11 +8949,15 @@ def build_app(daemon: MobileDaemon):
                                 yield ": keepalive\n\n"
                                 continue
                             if frame.get("remote"):
-                                yield "event: remote_error\ndata: " + json.dumps(frame) + "\n\n"
+                                yield "event: remote_error\ndata: " + json.dumps(
+                                    frame, separators=(",", ":")
+                                ) + "\n\n"
                             else:
-                                yield _projection_live_event(
-                                    client_frame(frame), request.query_params.get("have")
+                                prepared = client_frame(frame, allow_lazy=False)
+                                yield _projection_delta_or_live_event(
+                                    last_remote, prepared, have=have_remote, delta=delta
                                 )
+                                last_remote = prepared
                     finally:
                         release_remote()
 
@@ -8539,23 +9008,38 @@ def build_app(daemon: MobileDaemon):
                 # conversation opens meanwhile.
                 daemon.leave_phone_view(session_id)
 
-        temporary_memo: list[Any] = [None, -1.0]
+        temporary_memo: list[Any] = [None, None]
 
-        def stamp_temporary(frame: dict[str, Any]) -> dict[str, Any]:
-            """The frame plus this chat's ``temporary`` object (``null`` if none).
-
-            A COPY, since a broadcast frame is shared by every subscriber. The
-            read (one ``stat`` for an ordinary chat) is memoised for a few
-            seconds: frames are rate-capped, but a countdown needs no fresher.
-            """
+        async def _refresh_temporary() -> None:
+            now = time.monotonic()
+            if temporary_memo[1] is not None and now - temporary_memo[1] <= 5.0:
+                return
             from local_operator.paths import config_dir
             from local_operator.session.temporary import RowProjector
 
-            now = time.monotonic()
-            if now - temporary_memo[1] > 5.0:
-                temporary_memo[0] = RowProjector(config_dir()).info(session_id)
-                temporary_memo[1] = now
-            return {**frame, "temporary": temporary_memo[0]}
+            temporary_memo[0] = await asyncio.to_thread(RowProjector(config_dir()).info, session_id)
+            temporary_memo[1] = time.monotonic()
+
+        def local_client_frame(frame: dict[str, Any]) -> dict[str, Any]:
+            """Prepare a local frame without mutating the cache or broadcast."""
+            frame = {**frame, "temporary": temporary_memo[0]}
+            if "effective_identity" in frame:
+                # The epoch fence can retain an old live payload for history.
+                # A TUI rebind also keeps its PID, so a cached or queued frame
+                # needs the current owner's paint for this conversation, not
+                # merely a process with the same PID. Check after the awaits
+                # and before hashing so reconnects see the omission too.
+                live = _entry_for_session(daemon, session_id)
+                paint = live.projection if live is not None else None
+                if (
+                    paint is None
+                    or paint.session_id != session_id
+                    or frame.get("session_id") != session_id
+                    or frame.get("pid") != paint.pid
+                    or frame["effective_identity"] != paint.effective_identity
+                ):
+                    frame.pop("effective_identity")
+            return client_frame(frame)
 
         async def stream():
             subscribers = daemon.table.session_subscribers.setdefault(session_id, set())
@@ -8603,6 +9087,7 @@ def build_app(daemon: MobileDaemon):
                     )
                 loop = asyncio.get_running_loop()
                 sent_at: float | None = None
+                last_sent: dict[str, Any] | None = None
                 if projection is not None:
                     # Stamp FIRST, digest SECOND (convergence with #3832): the
                     # phone holds the ``temporary``-stamped frame, so the seed
@@ -8625,7 +9110,14 @@ def build_app(daemon: MobileDaemon):
                                     row for row in projection.transcript if row.id in visible
                                 )
                             )
-                    yield _projection_seed_event(client_frame(stamp_temporary(frame)), have)
+                    await _refresh_temporary()
+                    prepared_seed = local_client_frame(frame)
+                    yield _projection_seed_event(prepared_seed, have)
+                    # Record ``last_sent`` on BOTH ``projection`` and ``unchanged``
+                    # seeds: on ``unchanged``, the server just confirmed the client
+                    # holds this exact transformed frame, so subsequent repaints
+                    # can diff incrementally from it immediately.
+                    last_sent = prepared_seed
                     sent_at = loop.time()
                 while True:
                     try:
@@ -8650,7 +9142,12 @@ def build_app(daemon: MobileDaemon):
                         owner = daemon.table.entries.get(pid) if isinstance(pid, int) else None
                         if owner is not None and owner.record.session_id == session_id:
                             frame = _inline_ui_frame(frame, owner)
-                    yield _projection_live_event(client_frame(stamp_temporary(frame)), have)
+                    await _refresh_temporary()
+                    prepared_live = local_client_frame(frame)
+                    yield _projection_delta_or_live_event(
+                        last_sent, prepared_live, have=have, delta=delta
+                    )
+                    last_sent = prepared_live
                     sent_at = loop.time()
             finally:
                 await _cleanup_stream(release)
@@ -8901,6 +9398,8 @@ def build_app(daemon: MobileDaemon):
         # Seed elision for the list (delta-sync Phase 2a): the same ``have``
         # contract as the session stream; see ``api_session_events``.
         have = request.query_params.get("have")
+        # Incremental list deltas (``capabilities.list_delta``).
+        delta = request.query_params.get("delta") == "1"
         # Read once at open, like ``include_peers`` and for the same reason.
         include_temporary = _query_flag(request, "include_temporary")
         queue: asyncio.Queue[None] = asyncio.Queue(maxsize=1)
@@ -8910,11 +9409,19 @@ def build_app(daemon: MobileDaemon):
             daemon.table.list_subscribers.discard(queue)
 
         async def stream():
+            from local_operator.mobile.projection import build_sessions_delta
+
             daemon.table.list_subscribers.add(queue)
             try:
                 loop = asyncio.get_running_loop()
+                # When ``delta=1`` is opted in without ``have=``, still stamp
+                # ``digest`` on the seed so the client has the ``base_digest``
+                # fence for subsequent ``sessions_delta`` events.
+                effective_have = have if have is not None else ("" if delta else None)
                 last = await _shared_list_event(include_peers, None, include_temporary)
-                yield last.for_have(have, seed=True)
+                yield last.for_have(effective_have, seed=True)
+                prev_frame: dict[str, Any] = last.frame
+                prev_digest: str | None = last.digest if delta else None
                 sent_at = wrote_at = loop.time()
                 while True:
                     # The keepalive clock runs from the last WRITE, not from
@@ -8942,12 +9449,30 @@ def build_app(daemon: MobileDaemon):
                         include_peers, daemon.table.list_revision, include_temporary
                     )
                     sent_at = loop.time()
+                    if delta:
+                        curr_digest = event.digest
+                        if curr_digest == prev_digest:
+                            continue
+                        assert prev_digest is not None
+                        delta_payload = build_sessions_delta(
+                            prev_frame, prev_digest, event.frame, curr_digest
+                        )
+                        delta_json = json.dumps(delta_payload, separators=(",", ":"))
+                        prev_frame = event.frame
+                        prev_digest = curr_digest
+                        last = event
+                        if len(delta_json) >= 0.75 * len(event.event):
+                            yield event.for_have(effective_have, seed=False)
+                        else:
+                            yield f"event: sessions_delta\ndata: {delta_json}\n\n"
+                        wrote_at = loop.time()
+                        continue
                     if event.event == last.event:
                         # A ring is "something MAY have changed"; most rings
                         # during streaming move nothing the list renders.
                         continue
                     last = event
-                    yield event.for_have(have, seed=False)
+                    yield event.for_have(effective_have, seed=False)
                     wrote_at = loop.time()
             finally:
                 await _cleanup_stream(release)
@@ -9004,8 +9529,8 @@ def build_app(daemon: MobileDaemon):
             return denied
         session_id = str(request.path_params["session_id"])
         entry = _entry_for_session(daemon, session_id)
-        if entry is None and _durable_user_session_dir(session_id) is None:
-            return _temporary_deleted_response(session_id) or JSONResponse(
+        if entry is None and await asyncio.to_thread(_durable_user_session_dir, session_id) is None:
+            return await asyncio.to_thread(_temporary_deleted_response, session_id) or JSONResponse(
                 {"error": "unknown session"}, status_code=404
             )
         from local_operator.session.attention import (
@@ -9052,8 +9577,9 @@ def build_app(daemon: MobileDaemon):
             )
         except ValueError:
             return JSONResponse({"error": "unknown completion token"}, status_code=409)
-        # The next list paint must already show the authoritative verdict.
-        daemon.table.invalidate_summaries_cache()
+        # The next list paint must already show the authoritative verdict,
+        # without discarding the 100-dir durable scan cache.
+        daemon.table.invalidate_merged_summaries()
         daemon.table.notify_list_changed()
         # S6's nudge (ADR §3.1, step 2), and it is a NUDGE and nothing more: the
         # receipt was written above, so the worker is told which device acted and
@@ -9205,8 +9731,9 @@ def build_app(daemon: MobileDaemon):
             return result
 
         result = await asyncio.to_thread(acknowledge)
-        # The next list paint must already show the authoritative verdicts.
-        daemon.table.invalidate_summaries_cache()
+        # The next list paint must already show the authoritative verdicts,
+        # without discarding the durable scan cache.
+        daemon.table.invalidate_merged_summaries()
         daemon.table.notify_list_changed()
         # S6's nudge, once per conversation the batch actually cleared -- the
         # same advisory half the single route carries, with the same guards
@@ -9390,7 +9917,7 @@ def build_app(daemon: MobileDaemon):
                 ]
             }
 
-        return JSONResponse(await asyncio.to_thread(read))
+        return _etag_json_response(request, await asyncio.to_thread(read))
 
     async def api_session_tags(request: Request) -> Response:
         """``PUT /api/sessions/{session_id}/tags`` -- set ONE conversation's tags.
@@ -9498,7 +10025,7 @@ def build_app(daemon: MobileDaemon):
         # route states): ``notify_list_changed`` puts onto asyncio queues. Every
         # connected client repaints with this row's new tags, and the writer's
         # own optimistic render is replaced by the canonical read-back above.
-        daemon.table.invalidate_summaries_cache()
+        daemon.table.invalidate_merged_summaries()
         daemon.table.notify_list_changed()
         return JSONResponse(state)
 
@@ -9681,6 +10208,37 @@ def build_app(daemon: MobileDaemon):
                 detail = daemon.subagent_details.get((session_id, job_id))
         if detail is None:
             return JSONResponse({"error": "unknown subagent"}, status_code=404)
+        # Lazy per-child todo snapshot read (moved out of cold ``_durable_projection``
+        # so an 80-child roster pays zero child disk reads on root session open and
+        # no older child silently loses its todos past ``_COLD_TODO_CHILD_LIMIT``).
+        child_session_id = detail.get("session_id")
+        if (
+            not detail.get("todos")
+            and isinstance(child_session_id, str)
+            and child_session_id
+            and child_session_id not in (".", "..")
+            and Path(child_session_id).name == child_session_id
+        ):
+
+            def _load_child_todos(cid: str) -> list[dict[str, Any]]:
+                from local_operator.mobile.projection import ProjectionFold
+                from local_operator.paths import config_dir
+
+                child_dir = config_dir() / "sessions" / cid
+                if not child_dir.is_dir():
+                    return []
+                raw = (_custom_snapshot_cache().load(child_dir, "todo_snapshot") or {}).get(
+                    "items"
+                ) or []
+                if not raw:
+                    return []
+                return [phase.to_json() for phase in ProjectionFold._todo_phases(raw)]
+
+            lazy_todos = await asyncio.to_thread(_load_child_todos, child_session_id)
+            if lazy_todos:
+                detail = {**detail, "todos": lazy_todos}
+                if daemon.subagent_details.get((session_id, job_id)) is not None:
+                    daemon.subagent_details[(session_id, job_id)] = detail
         return JSONResponse(detail)
 
     async def api_subagent_history(request: Request) -> Response:
@@ -9741,10 +10299,29 @@ def build_app(daemon: MobileDaemon):
             owner_row = await remote_row(session_id) if entry is None else None
         except (RemoteSessionError, MeshRefusal) as exc:
             return remote_failure(exc)
-        if entry is None and owner_row is None and _durable_user_session_dir(session_id) is None:
-            return _temporary_deleted_response(session_id) or JSONResponse(
+        if (
+            entry is None
+            and owner_row is None
+            and await asyncio.to_thread(_durable_user_session_dir, session_id) is None
+        ):
+            return await asyncio.to_thread(_temporary_deleted_response, session_id) or JSONResponse(
                 {"error": "unknown session"}, status_code=404
             )
+        return await serve_history(request, session_id, owner_row, durable_only=entry is None)
+
+    async def serve_history(
+        request: Request,
+        session_id: str,
+        owner_row: Any,
+        *,
+        durable_only: bool,
+        receipt: TeamRestoreOpen | None = None,
+    ) -> Response:
+        # The receipt reader shares cursor/VIEW/render behavior but never the
+        # generic session resolver or the generic reader's ETag cache.
+        def history_response(data: dict[str, Any]) -> Response:
+            return JSONResponse(data) if receipt else _etag_json_response(request, data)
+
         before = request.query_params.get("before")
         # FORWARD CURSOR (delta-sync Phase 2b, ``capabilities.history_after``):
         # the rows NEWER than the newest one the phone holds, so a resume reads
@@ -9766,25 +10343,27 @@ def build_app(daemon: MobileDaemon):
             limit = 80
         if owner_row is not None:
             try:
-                result = await asyncio.to_thread(
-                    remote_read,
+                result = await visible_mesh_history(
                     relay_root,
                     owner_row,
-                    JOURNAL_HISTORY if journal else "history",
+                    journal=journal,
                     before_id=before,
+                    after_id=after,
                     limit=limit,
-                    **({} if journal else {"after_id": after}),
+                    receipt_source=receipt.view.source if receipt and receipt.view else None,
                 )
             except (RemoteSessionError, MeshRefusal) as exc:
                 return remote_failure(exc)
-            result.pop("mobile_session_read", None)
-            return JSONResponse(result, status_code=409 if result.get("reset") else 200)
+            result = {key: value for key, value in result.items() if key != "mobile_session_read"}
+            if result.get("reset"):
+                return JSONResponse(result, status_code=409)
+            return history_response(result)
         page, has_more = await asyncio.to_thread(
             _history_page,
             session_id,
             before,
             limit,
-            durable_only=entry is None,
+            durable_only=durable_only,
             after=after,
             journal=journal,
         )
@@ -9798,14 +10377,82 @@ def build_app(daemon: MobileDaemon):
                 {"error": "history cursor not found", "reset": True, "reason": reset},
                 status_code=409,
             )
-        return JSONResponse(
+        return history_response(
             _history_response(
                 page,
                 has_more,
                 inline_ui=request.query_params.get("inline_ui") == "1",
                 journal=journal,
-            )
+            ),
         )
+
+    async def api_session_entry_details(request: Request) -> Response:
+        """``GET /api/sessions/{session_id}/entries/{entry_id}/details``.
+
+        On-demand expand payload for tool rows stripped by ``?details=lazy``
+        (``capabilities.lazy_tool_details``). Searches the live tail first, then
+        the cached durable fold off-loop, matching both exact row ids and
+        canonical ``tc-<call>`` / ``<msg>:<call>`` tool call ids.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        session_id = str(request.path_params["session_id"])
+        entry_id = str(request.path_params["entry_id"])
+
+        def _match_entry(rows: list[Any], target_id: str) -> Any | None:
+            for row in rows:
+                if getattr(row, "id", None) == target_id:
+                    return row
+            call_id = ""
+            if target_id.startswith("tc-"):
+                call_id = target_id[3:]
+            elif ":" in target_id:
+                call_id = target_id.rsplit(":", 1)[-1]
+            if call_id:
+                for row in rows:
+                    if getattr(row, "tool_call_id", "") == call_id:
+                        return row
+            return None
+
+        entry = _entry_for_session(daemon, session_id)
+        if entry is not None and entry.projection is not None:
+            matched = _match_entry(entry.projection.transcript, entry_id)
+            if matched is not None:
+                return _etag_json_response(
+                    request,
+                    {
+                        "entry_id": entry_id,
+                        "details": dict(getattr(matched, "details", None) or {}),
+                    },
+                )
+
+        def _load_durable_details() -> tuple[bool, dict[str, Any] | None]:
+            directory = _durable_user_session_dir(session_id)
+            if directory is None:
+                return False, None
+            from local_operator.session import compression
+
+            if not compression.has_transcript(directory):
+                return True, None
+            try:
+                state = _durable_fold_cache().load(directory)
+            except Exception:  # noqa: BLE001 — unreadable journal is 404, not 500
+                logger.debug("entry details: durable fold failed for %s", session_id, exc_info=True)
+                return True, None
+            matched = _match_entry(state.render, entry_id)
+            if matched is None:
+                return True, None
+            return True, dict(getattr(matched, "details", None) or {})
+
+        session_exists, details = await asyncio.to_thread(_load_durable_details)
+        if details is not None:
+            return _etag_json_response(request, {"entry_id": entry_id, "details": details})
+        if entry is None and not session_exists:
+            return await asyncio.to_thread(_temporary_deleted_response, session_id) or JSONResponse(
+                {"error": "unknown session"}, status_code=404
+            )
+        return JSONResponse({"error": "entry not found"}, status_code=404)
 
     async def api_session_checkpoints(request: Request) -> Response:
         """The checkpoint manifest for one conversation: the rail's ticks.
@@ -9843,14 +10490,14 @@ def build_app(daemon: MobileDaemon):
             return denied
         session_id = str(request.path_params["session_id"])
         entry = _entry_for_session(daemon, session_id)
-        if entry is None and _durable_user_session_dir(session_id) is None:
-            return _temporary_deleted_response(session_id) or JSONResponse(
+        if entry is None and await asyncio.to_thread(_durable_user_session_dir, session_id) is None:
+            return await asyncio.to_thread(_temporary_deleted_response, session_id) or JSONResponse(
                 {"error": "unknown session"}, status_code=404
             )
         from local_operator.mobile.checkpoints import manifest_payload
         from local_operator.paths import config_dir
 
-        return JSONResponse(await manifest_payload(config_dir(), session_id))
+        return _etag_json_response(request, await manifest_payload(config_dir(), session_id))
 
     def _ranged_media_response(
         request: Request, data: bytes, media_type: str, headers: dict[str, str]
@@ -9900,9 +10547,9 @@ def build_app(daemon: MobileDaemon):
 
         The projection carries only lightweight image REFERENCES (entry id +
         block index + mime) so a per-token repaint stays small; the pixels are
-        served here on demand. The bytes come from the on-disk transcript
-        (which resolves the attachment store back to inline base64), so this
-        works for history the live fold long dropped as well as the tail.
+        served here on demand. The cached replay handles the tail; on a row
+        miss, the retained journal can still resolve images that cursor pages
+        expose from before compaction.
 
         Cacheable and immutable: the true content key is the ``entry`` id — a
         globally-unique message uuid — plus the image-only ``i``. The ``pid``
@@ -9939,7 +10586,11 @@ def build_app(daemon: MobileDaemon):
         return Response(
             content=data,
             media_type=mime_type,
-            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
         )
 
     async def api_session_bridge_card_body(request: Request) -> Response:
@@ -10574,7 +11225,11 @@ def build_app(daemon: MobileDaemon):
             )
 
             entry = _entry_for_session(daemon, session_id)
-            if op == "prompt" and entry is None and _durable_user_session_dir(session_id) is None:
+            if (
+                op == "prompt"
+                and entry is None
+                and await asyncio.to_thread(_durable_user_session_dir, session_id) is None
+            ):
                 raise KeyError(session_id)
             validate_control_frame({"op": op, "session_id": session_id, **body})
             if op not in (
@@ -10588,7 +11243,7 @@ def build_app(daemon: MobileDaemon):
             ):
                 from local_operator.guard.session_scope import is_session_sealed
 
-                if is_session_sealed(relay_root, session_id):
+                if await asyncio.to_thread(is_session_sealed, relay_root, session_id):
                     return JSONResponse(
                         {
                             "error": (
@@ -11295,25 +11950,24 @@ def build_app(daemon: MobileDaemon):
         # poll's listener fan-out may run on — then handed into the off-loop
         # index walk as a plain int.
         window = lapsed_visible_ms(config_dir(), poll_now=True)
-        rows = await asyncio.to_thread(index_asks, config_dir(), lapsed_visible_ms=window)
-        # PER-ROW LIVENESS (design round 1, D1/D4 = UX U1/U3/U4). The index knows
-        # an ask is durable; it does not know whether answering it will be a warm
-        # round trip or a ~30 s engage. That fact lives in this process's dial
-        # table, so the aggregate carries it and every surface can be honest about
-        # the wait BEFORE the tap rather than after it.
+
+        def _load_asks() -> list[dict[str, Any]]:
+            loaded = index_asks(config_dir(), lapsed_visible_ms=window)
+            durable_cache: dict[str, bool] = {}
+            for row in loaded:
+                sid = str(row.get("session_id") or "")
+                if sid not in durable_cache:
+                    durable_cache[sid] = _durable_user_session_dir(sid) is not None
+                row["durable"] = durable_cache[sid]
+            return loaded
+
+        rows = await asyncio.to_thread(_load_asks)
+        # PER-ROW LIVENESS (design round 1, D1/D4 = UX U1/U3/U4). Read on the
+        # loop from this process's dial table after the off-loop index/durability pass.
         for row in rows:
             session_id = str(row.get("session_id") or "")
             row["runtime_live"] = _session_is_live(daemon, session_id)
-            # DURABILITY IS THE OTHER HALF (design round 2, D6). `runtime_live`
-            # answers "can the relay deliver right now", NOT "will anything ever
-            # read this". Over a conversation with no durable transcript both are
-            # false, and the op is a terminal 409 (`ask_session_gone`) — so a
-            # strip promising a ~30 s bring-up would be a claim about a backend
-            # that does not exist, and a tap it invites cannot work. Same
-            # predicate the refusal itself branches on, so the surface's words
-            # and the route's behaviour stay one statement.
-            row["durable"] = _durable_user_session_dir(session_id) is not None
-        return JSONResponse({"asks": rows})
+        return _etag_json_response(request, {"asks": rows})
 
     async def api_notifications(request: Request) -> Response:
         """``GET /api/notifications``: the inbox reel, the desktop route's answer.
@@ -11350,19 +12004,29 @@ def build_app(daemon: MobileDaemon):
             )
         try:
             window = _lapsed_window(config_dir())
-            page = await asyncio.to_thread(
-                inbox.list_page,
-                config_dir(),
-                state=query.state,
-                source=query.source,
-                priority=query.priority,
-                session_id=query.session_id,
-                cursor=query.cursor,
-                limit=query.limit,
-                lapsed_visible_ms=window,
-                through_seq=query.through_seq,
-                include_session_counts=query.include_session_counts,
-            )
+
+            def _load_notifications() -> dict[str, Any]:
+                loaded = inbox.list_page(
+                    config_dir(),
+                    state=query.state,
+                    source=query.source,
+                    priority=query.priority,
+                    session_id=query.session_id,
+                    cursor=query.cursor,
+                    limit=query.limit,
+                    lapsed_visible_ms=window,
+                    through_seq=query.through_seq,
+                    include_session_counts=query.include_session_counts,
+                )
+                durable_cache: dict[str, bool] = {}
+                for row in list(loaded.get("items") or []) + list(loaded.get("waiting") or []):
+                    skey = _notification_row_session_id(row)
+                    if skey not in durable_cache:
+                        durable_cache[skey] = _durable_user_session_dir(skey) is not None
+                    row["durable"] = durable_cache[skey]
+                return loaded
+
+            page = await asyncio.to_thread(_load_notifications)
         except ValueError:
             return JSONResponse({"error": "invalid cursor"}, status_code=422)
         except Exception as error:  # noqa: BLE001 - classified, never echoed raw
@@ -11375,7 +12039,6 @@ def build_app(daemon: MobileDaemon):
             # so this answer and the DETAIL route cannot disagree again.
             session_key = _notification_row_session_id(row)
             row["runtime_live"] = _session_is_live(daemon, session_key)
-            row["durable"] = _durable_user_session_dir(session_key) is not None
         return JSONResponse(page)
 
     async def api_notification_detail(request: Request) -> Response:
@@ -11391,15 +12054,28 @@ def build_app(daemon: MobileDaemon):
         if not models.valid_item_id(item_id):
             return JSONResponse({"error": "invalid item id"}, status_code=422)
         try:
-            answer = await asyncio.to_thread(
-                inbox.detail,
-                config_dir(),
-                item_id,
-                lapsed_visible_ms=_lapsed_window(config_dir()),
-                # Round-1 R7: the transcript anchor the desktop detail carries.
-                # Without it the phone's detail always showed ``anchor: null``.
-                anchor_excerpt=models.anchor_excerpt,
-            )
+
+            def _load_notification_detail() -> dict[str, Any] | None:
+                loaded = inbox.detail(
+                    config_dir(),
+                    item_id,
+                    lapsed_visible_ms=_lapsed_window(config_dir()),
+                    # Round-1 R7: the transcript anchor the desktop detail carries.
+                    # Without it the phone's detail always showed ``anchor: null``.
+                    anchor_excerpt=models.anchor_excerpt,
+                )
+                if loaded is not None:
+                    item = loaded["item"]
+                    # A bare local ID may name an unrelated conversation. Never
+                    # publish local eligibility for a mirrored typed receipt.
+                    item["durable"] = (
+                        "receipt_open_available" not in item
+                        and _durable_user_session_dir(_notification_row_session_id(item))
+                        is not None
+                    )
+                return loaded
+
+            answer = await asyncio.to_thread(_load_notification_detail)
         except Exception as error:  # noqa: BLE001 - classified, never echoed raw
             refusal = _notification_refusal(error)
             if refusal is not None:
@@ -11411,10 +12087,72 @@ def build_app(daemon: MobileDaemon):
         # it carries a nested `session` block — so the detail answered
         # false/false for EVERY item while the list row said `durable: True`.
         # Same reader, same rules as the list row.
-        session_key = _notification_row_session_id(answer.get("item"))
-        (answer.get("item") or {})["runtime_live"] = _session_is_live(daemon, session_key)
-        (answer.get("item") or {})["durable"] = _durable_user_session_dir(session_key) is not None
+        item = answer["item"]
+        item["runtime_live"] = "receipt_open_available" not in item and _session_is_live(
+            daemon, _notification_row_session_id(item)
+        )
         return JSONResponse(answer)
+
+    async def api_notification_history(request: Request) -> Response:
+        """Explicit typed Open (and older pages) with no bare session-ID route."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.session.peer_rows import refuse_team_restore_view
+
+        # Starlette also maps HEAD to a GET route; it is not a reader action.
+        if request.method != "GET":
+            return Response(status_code=405, headers={"Allow": "GET"})
+        item_id = str(request.path_params["item_id"])
+        if not _notification_models().valid_item_id(item_id):
+            return JSONResponse({"error": "invalid item id"}, status_code=422)
+
+        def unavailable(*, retryable: bool = False) -> Response:
+            code = (
+                RemoteSessionError("remote_unreachable")
+                if retryable
+                else RemoteSessionError("remote_forbidden", 403)
+            )
+            response = remote_failure(code)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        try:
+            target = await asyncio.to_thread(
+                check_team_restore_item, relay_root, item_id, refresh=True
+            )
+            if not isinstance(target, TeamRestoreOpen):
+                return unavailable(retryable=target != "remote_forbidden")
+            view = target.view
+            response = await serve_history(
+                request,
+                target.session_id,
+                view.row if view is not None else None,
+                durable_only=True,
+                receipt=target,
+            )
+            if view is not None and response.status_code in (403, 404):
+                refuse_team_restore_view(view)
+            if response.status_code == 200:
+                current = await asyncio.to_thread(check_team_restore_item, relay_root, item_id)
+                if not isinstance(current, TeamRestoreOpen):
+                    return unavailable(retryable=current != "remote_forbidden")
+                # A move, different source or new conflict vetoes the page.
+                # This re-check is always passive, even on expiry mid-read.
+                if (
+                    current.issuer != target.issuer
+                    or current.session_id != target.session_id
+                    or (current.view.source if current.view is not None else None)
+                    != (view.source if view is not None else None)
+                ):
+                    return unavailable()
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        except Exception as error:  # noqa: BLE001 - use the inbox's storage error surface
+            refusal = _notification_refusal(error)
+            if refusal is not None:
+                return refusal
+            raise
 
     async def api_notifications_patch(request: Request) -> Response:
         """``PATCH /api/notifications``: the desktop write, byte for byte.
@@ -11566,13 +12304,24 @@ def build_app(daemon: MobileDaemon):
         from local_operator.mobile.schedules import list_payload
         from local_operator.paths import config_dir
 
-        return JSONResponse(await asyncio.to_thread(list_payload, config_dir()))
+        payload = await asyncio.to_thread(list_payload, config_dir())
+        # Exclude wall-clock ``generated_at`` from ETag hashing so unchanged
+        # schedules actually hit 304 Not Modified instead of busting every ms.
+        etag_basis = {
+            section: (
+                {k: v for k, v in block.items() if k != "generated_at"}
+                if isinstance(block, dict)
+                else block
+            )
+            for section, block in payload.items()
+        }
+        return _etag_json_response(request, payload, etag_payload=etag_basis)
 
     async def api_commands(request: Request) -> Response:
         denied = gate(request)
         if denied is not None:
             return denied
-        return JSONResponse({"commands": daemon.slash_commands()})
+        return _etag_json_response(request, {"commands": daemon.slash_commands()})
 
     async def api_skills(request: Request) -> Response:
         """``GET /api/skills?session_id=``: the ``$name`` vocabulary for one session.
@@ -11600,14 +12349,19 @@ def build_app(daemon: MobileDaemon):
         if denied is not None:
             return denied
         session_id = str(request.query_params.get("session_id") or "")
-        if _entry_for_session(daemon, session_id) is None and (
-            _durable_user_session_dir(session_id) is None
-        ):
+        live = _entry_for_session(daemon, session_id)
+
+        def _load_skills() -> list[dict[str, Any]] | None:
+            if live is None and _durable_user_session_dir(session_id) is None:
+                return None
+            return _skill_rows(daemon, session_id)
+
+        rows = await asyncio.to_thread(_load_skills)
+        if rows is None:
             return JSONResponse(
                 {"error": "unknown session", "code": "unknown_session"}, status_code=404
             )
-        rows = await asyncio.to_thread(_skill_rows, daemon, session_id)
-        return JSONResponse({"skills": rows})
+        return _etag_json_response(request, {"skills": rows})
 
     async def _mark_started_temporary(session_id: str) -> Response | None:
         """Mark a session temporary BEFORE its runtime spawns; a refusal, or ``None``.
@@ -11971,13 +12725,14 @@ def build_app(daemon: MobileDaemon):
         default = await asyncio.to_thread(_default_start_cwd)
         # ``tmp`` is offered as an explicit scratch start dir beside home and
         # the recents — the spawn gate admits it (see _spawn_dir_allowed).
-        return JSONResponse(
+        return _etag_json_response(
+            request,
             {
                 "home": str(Path.home()),
                 "recent": recent,
                 "tmp": _tmp_dir(),
                 "default": default,
-            }
+            },
         )
 
     async def api_session_directory(request: Request) -> Response:
@@ -12484,7 +13239,7 @@ def build_app(daemon: MobileDaemon):
             payload = await models_memo.get()
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"error": str(exc)[:200]}, status_code=502)
-        return _maybe_gzip(request, JSONResponse(payload))
+        return _etag_json_response(request, payload)
 
     async def api_start_targets(request: Request) -> Response:
         """What a new chat may be bound to: agents and teams, for the phone's
@@ -12495,7 +13250,7 @@ def build_app(daemon: MobileDaemon):
         if denied is not None:
             return denied
         payload = await asyncio.to_thread(_start_targets_payload)
-        return _maybe_gzip(request, JSONResponse(payload))
+        return _etag_json_response(request, payload)
 
     async def api_transcribe(request: Request) -> Response:
         """Record-then-upload speech-to-text for the phone's voice mic.
@@ -12780,7 +13535,11 @@ def build_app(daemon: MobileDaemon):
             return None
         return body if isinstance(body, dict) else None
 
-    async def _project_call(fn: Callable[..., dict[str, Any]], *args: Any) -> Response:
+    async def _project_call(
+        fn: Callable[..., dict[str, Any]],
+        *args: Any,
+        etag_request: Request | None = None,
+    ) -> Response:
         """Run one project-store call off-loop; a refusal answers its JSON body."""
         try:
             payload = await asyncio.to_thread(fn, *args)
@@ -12791,6 +13550,8 @@ def build_app(daemon: MobileDaemon):
             return JSONResponse(
                 {**exc.extra, "error": exc.message, "code": exc.code}, status_code=exc.status
             )
+        if etag_request is not None:
+            return _etag_json_response(etag_request, payload)
         return JSONResponse(payload)
 
     async def api_projects(request: Request) -> Response:
@@ -12802,7 +13563,7 @@ def build_app(daemon: MobileDaemon):
             return denied
         from local_operator.paths import config_dir
 
-        return await _project_call(mobile_projects.list_payload, config_dir())
+        return await _project_call(mobile_projects.list_payload, config_dir(), etag_request=request)
 
     async def api_project_create(request: Request) -> Response:
         """Create one project from ``{name, description?, status?, tags?}``.
@@ -13730,6 +14491,10 @@ def build_app(daemon: MobileDaemon):
             api_subagent_history,
         ),
         Route("/api/sessions/{session_id:str}/history", api_session_history),
+        Route(
+            "/api/sessions/{session_id:str}/entries/{entry_id:str}/details",
+            api_session_entry_details,
+        ),
         # The checkpoint manifest read (mobile parity, read half): one
         # conversation's turn ticks for the transcript rail, EVERY turn -- the
         # phone's own transcript is a bounded tail window, so a rail from
@@ -13795,6 +14560,7 @@ def build_app(daemon: MobileDaemon):
         # item, the token-bound write and the in-view receipt. The SAME module
         # functions the desktop routes call, so the two surfaces cannot drift.
         Route("/api/notifications", api_notifications),
+        Route("/api/notifications/{item_id:str}/history", api_notification_history),
         Route("/api/notifications/{item_id:str}", api_notification_detail),
         Route("/api/notifications", api_notifications_patch, methods=["PATCH"]),
         Route("/api/notifications/seen", api_notifications_seen, methods=["POST"]),
@@ -13999,11 +14765,17 @@ def build_app(daemon: MobileDaemon):
                 stop_temporary_sweeper()
             await daemon.close_phone_views()
 
-    return Starlette(routes=routes, lifespan=lifespan)
+    from starlette.middleware import Middleware
+
+    return Starlette(
+        routes=routes,
+        lifespan=lifespan,
+        middleware=[Middleware(_GzipMiddleware)],
+    )
 
 
 def _sse(event: str, data: dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
 
 
 def _past_sessions(
@@ -14744,7 +15516,7 @@ def _phone_usage_projection(
     """
     import math
 
-    from local_operator.providers.usage import usage_report_state
+    from local_operator.providers.usage import passive_usage_note, usage_report_state
 
     def finite(value: Any) -> float | None:
         # Invalid numeric data is unavailable, never a fake zero or JSON NaN.
@@ -14868,6 +15640,7 @@ def _phone_usage_projection(
                 # it rather than shipping a second id->name map to the SPA.
                 "provider_name": _provider_display_name(provider),
                 "limits": limits,
+                **({"notes": passive_usage_note(report)} if provider == "google-ai-ultra" else {}),
                 "unavailable": report.usage_unavailable,
                 "fetched_at": report.fetched_at,
                 # Login-order numbering; no email or hashed id crosses the
@@ -14976,6 +15749,225 @@ def _provider_display_name(provider_id: str) -> str:
 #: on both ends are not repaid by a few hundred bytes, and every small JSON
 #: response on this daemon is well under it.
 _GZIP_MIN_BYTES = 1024
+
+#: Safety cap for response buffering inside ``_GzipMiddleware`` (16 MiB).
+#: Responses larger than this stream through uncompressed immediately.
+_GZIP_MAX_BUFFER_BYTES = 16 * 1024 * 1024
+
+#: Strict media-type allowlist for ``_GzipMiddleware``. ``text/event-stream``
+#: (SSE) and binary media are explicitly excluded so live streams never buffer
+#: and compressed images/audio/video never waste CPU.
+_GZIP_MEDIA_TYPES = frozenset(
+    {
+        "application/json",
+        "text/html",
+        "text/css",
+        "application/javascript",
+        "text/javascript",
+        "application/manifest+json",
+        "image/svg+xml",
+    }
+)
+
+
+def _merge_vary_accept_encoding(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+    """Append ``Accept-Encoding`` to ``Vary`` without duplicating tokens."""
+    out: list[tuple[bytes, bytes]] = []
+    found = False
+    for name, value in headers:
+        if name.lower() == b"vary":
+            found = True
+            existing = value.decode("latin-1")
+            tokens = [tok.strip().lower() for tok in existing.split(",") if tok.strip()]
+            if "accept-encoding" not in tokens and "*" not in tokens:
+                merged = f"{existing}, Accept-Encoding" if existing.strip() else "Accept-Encoding"
+                out.append((name, merged.encode("latin-1")))
+            else:
+                out.append((name, value))
+        else:
+            out.append((name, value))
+    if not found:
+        out.append((b"vary", b"Accept-Encoding"))
+    return out
+
+
+class _GzipMiddleware:
+    """Pure ASGI gzip middleware that strictly exempts SSE and binary responses.
+
+    Mounted inside ``RequestLog`` so per-request logs observe final status and
+    headers. Any non-allowlisted media type (including ``text/event-stream``),
+    ``HEAD``, non-2xx/204/206/304 status, already-encoded response, or client
+    not accepting ``gzip`` passes straight through with zero buffering.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        is_head = str(scope.get("method") or "GET").upper() == "HEAD"
+        accept_encoding = ", ".join(
+            value.decode("latin-1")
+            for name, value in (scope.get("headers") or ())
+            if name.lower() == b"accept-encoding"
+        )
+        wants_gzip = (not is_head) and _accepts_gzip(accept_encoding)
+
+        passthrough = False
+        start_message: dict[str, Any] | None = None
+        buffer = bytearray()
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal passthrough, start_message
+            msg_type = message.get("type")
+            if msg_type == "http.response.start":
+                status = int(message.get("status", 0))
+                raw_headers = list(message.get("headers") or [])
+                content_type = ""
+                has_encoding = False
+                declared_length: int | None = None
+                for name, value in raw_headers:
+                    lower = name.lower()
+                    if lower == b"content-type":
+                        content_type = value.decode("latin-1")
+                    elif lower == b"content-encoding":
+                        has_encoding = True
+                    elif lower == b"content-length":
+                        try:
+                            declared_length = int(value.decode("latin-1").strip())
+                        except ValueError:
+                            declared_length = None
+                media_type = content_type.split(";", 1)[0].strip().lower()
+                allowlisted = media_type in _GZIP_MEDIA_TYPES
+                if allowlisted and 200 <= status <= 299 and status not in (204, 206):
+                    raw_headers = _merge_vary_accept_encoding(raw_headers)
+                    message = {**message, "headers": raw_headers}
+                should_buffer = (
+                    wants_gzip
+                    and allowlisted
+                    and 200 <= status <= 299
+                    and status not in (204, 206)
+                    and not has_encoding
+                    and (
+                        declared_length is None
+                        or _GZIP_MIN_BYTES <= declared_length <= _GZIP_MAX_BUFFER_BYTES
+                    )
+                )
+                if not should_buffer:
+                    passthrough = True
+                    await send(message)
+                    return
+                start_message = message
+                return
+
+            if msg_type == "http.response.body":
+                if passthrough or start_message is None:
+                    await send(message)
+                    return
+                chunk = bytes(message.get("body") or b"")
+                more_body = bool(message.get("more_body", False))
+                if len(buffer) + len(chunk) > _GZIP_MAX_BUFFER_BYTES:
+                    # Exceeded safety cap: flush buffered bytes uncompressed and
+                    # stream the rest directly without further buffering.
+                    passthrough = True
+                    await send(start_message)
+                    start_message = None
+                    if buffer:
+                        await send(
+                            {"type": "http.response.body", "body": bytes(buffer), "more_body": True}
+                        )
+                        buffer.clear()
+                    await send(message)
+                    return
+                buffer.extend(chunk)
+                if more_body:
+                    return
+                body_bytes = bytes(buffer)
+                buffer.clear()
+                pending_start = start_message
+                start_message = None
+                if len(body_bytes) >= _GZIP_MIN_BYTES:
+                    # Offload large payloads (>=16 KiB) so zlib compression
+                    # (which releases the GIL in C) never stalls the event loop.
+                    if len(body_bytes) >= 16384:
+                        packed = await asyncio.to_thread(gzip.compress, body_bytes, 5)
+                    else:
+                        packed = gzip.compress(body_bytes, compresslevel=5)
+                    if len(packed) < len(body_bytes):
+                        headers = [
+                            (name, value)
+                            for name, value in pending_start["headers"]
+                            if name.lower() != b"content-length"
+                        ]
+                        headers.append((b"content-encoding", b"gzip"))
+                        headers.append((b"content-length", str(len(packed)).encode("ascii")))
+                        pending_start = {**pending_start, "headers": headers}
+                        body_bytes = packed
+                await send(pending_start)
+                await send({"type": "http.response.body", "body": body_bytes, "more_body": False})
+                return
+
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+def _weak_etag_matches(if_none_match: str, etag: str) -> bool:
+    """RFC 9110 §8.8.3.2 weak comparison for ``If-None-Match``."""
+    if not if_none_match:
+        return False
+    target = etag.strip()
+    if target.startswith("W/"):
+        target = target[2:]
+    for part in if_none_match.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:]
+        if token == target:
+            return True
+    return False
+
+
+def _etag_json_response(
+    request: Any,
+    payload: Any,
+    *,
+    headers: dict[str, str] | None = None,
+    etag_payload: Any = None,
+) -> Any:
+    """Compact JSON response with Weak ETag + ``304 Not Modified`` support.
+
+    Uses a weak ETag (``W/"..."``) per RFC 9110 §8.8.3.2 so the same tag stays
+    valid across ``Content-Encoding: gzip`` vs ``identity`` representations.
+    When ``etag_payload`` is provided, the tag hashes that semantic projection
+    (e.g. omitting wall-clock ``generated_at`` stamps) while returning ``payload``.
+    """
+    from starlette.responses import Response
+
+    hash_raw = (
+        json.dumps(etag_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if etag_payload is not None
+        else None
+    )
+    raw = hash_raw if etag_payload is None else None
+    if hash_raw is None:
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        hash_raw = raw
+    etag = f'W/"{hashlib.sha256(hash_raw).hexdigest()[:24]}"'
+    out_headers = dict(headers) if headers else {}
+    out_headers["ETag"] = etag
+    if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
+        out_headers.setdefault("Vary", "Accept-Encoding")
+        return Response(status_code=304, headers=out_headers)
+    if raw is None:
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return Response(content=raw, media_type="application/json", headers=out_headers)
 
 
 def _accepts_gzip(accept_encoding: str) -> bool:

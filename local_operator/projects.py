@@ -48,6 +48,7 @@ import math
 import os
 import re
 import shutil
+import stat as _stat
 import tempfile
 import threading
 import time
@@ -62,6 +63,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     ValidationError,
     field_validator,
     model_validator,
@@ -94,6 +96,11 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 #: Session ids are the UI contract's shape (``src/shared/desktop-contract.ts``),
 #: which is also the transcript directory name the harness generates.
 _SESSION_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+# Recognize the observed external writer's ID solely as display provenance.
+# This is not a supported writer identity or a foreign-session link.
+_ANTIGRAVITY_REPORTER_RE = re.compile(
+    r"antigravity:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+)
 
 #: ``q4``, ``payments-v2`` — short, lowercase, no spaces: a tag is a filter key.
 _TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
@@ -752,6 +759,12 @@ def milestone_state(
     return "overdue" if overdue else "upcoming"
 
 
+class _ProjectReadDegradation(NamedTuple):
+    progress: Literal["truncated", "unavailable"] | None
+    reporter: bool
+    external_reporter: str | None
+
+
 class Project(BaseModel):
     """One project row, as stored in ``<config_dir>/projects/<id>.json``.
 
@@ -762,7 +775,15 @@ class Project(BaseModel):
     or the wire.
     """
 
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True, hide_input_in_errors=True)
+
+    # Read metadata must never cross the persisted/project-view model_dump seam.
+    _read_degradation: _ProjectReadDegradation | None = PrivateAttr(default=None)
+
+    @property
+    def read_degradation(self) -> _ProjectReadDegradation | None:
+        """Losses in the read projection, rendered only by explicit project detail."""
+        return self._read_degradation
 
     schema_version: int = Field(
         default=PROJECT_SCHEMA,
@@ -948,6 +969,52 @@ class Project(BaseModel):
                 "working and coordination lists"
             )
         return self
+
+
+def _validate_stored_project(data: dict[str, Any]) -> Project:
+    """Keep a usable read projection when only the current report is invalid."""
+    try:
+        return Project.model_validate(data)
+    except ValidationError as exc:
+        fields = {error["loc"] for error in exc.errors(include_input=False)}
+        if not fields or fields - {("progress",), ("progress_reported_by",)}:
+            raise
+
+    # Never infer identity from invalid data (or from the history tail, which
+    # need not describe the current report). Validate again so a degraded field
+    # cannot mask a failure in a row-level validator such as disjoint links.
+    recovered = dict(data)
+    progress_issue: Literal["truncated", "unavailable"] | None = None
+    if ("progress",) in fields:
+        progress = data.get("progress")
+        if isinstance(progress, str):
+            recovered["progress"] = progress[: PROGRESS_MAX - 1] + "…"
+            progress_issue = "truncated"
+        else:
+            recovered["progress"] = ""
+            progress_issue = "unavailable"
+    reporter_issue = ("progress_reported_by",) in fields
+    external_reporter = None
+    if reporter_issue:
+        reporter = data.get("progress_reported_by")
+        if isinstance(reporter, str) and _ANTIGRAVITY_REPORTER_RE.fullmatch(reporter):
+            external_reporter = reporter
+        recovered["progress_reported_by"] = ""
+    project = Project.model_validate(recovered)
+    project._read_degradation = _ProjectReadDegradation(
+        progress_issue, reporter_issue, external_reporter
+    )
+    return project
+
+
+def _row_error_summary(exc: Exception) -> str:
+    """Store warnings name the bad fields, never Pydantic inputs or values."""
+    if isinstance(exc, ValidationError):
+        return ", ".join(
+            f"{'.'.join(map(str, error['loc'])) or 'row'} ({error['type']})"
+            for error in exc.errors(include_input=False)
+        )
+    return type(exc).__name__
 
 
 class ProjectEdit(BaseModel):
@@ -2008,20 +2075,26 @@ class ProjectRegistry:
         the documented atomic-publish gap and is skipped, not an error.
         """
         rows: list[_RowFile] = []
-        for child in self.projects_dir.iterdir():
-            if child.name.startswith("."):
-                continue
-            if child.is_symlink() or not child.is_file():
-                continue
-            if not child.name.endswith(".json"):
-                continue
-            try:
-                stat = child.stat()
-            except OSError:
-                continue
-            rows.append(
-                _RowFile(child, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
-            )
+        with os.scandir(self.projects_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or not name.endswith(".json"):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not _stat.S_ISREG(info.st_mode):
+                    continue
+                rows.append(
+                    _RowFile(
+                        Path(entry.path),
+                        info.st_mtime_ns,
+                        info.st_ctime_ns,
+                        info.st_size,
+                        info.st_ino,
+                    )
+                )
         # Descending mtime with a filename tiebreak: the tiebreak only decides
         # between rows written in the same nanosecond, but it makes the page
         # deterministic (two identical loads cannot swap a boundary row in and
@@ -2086,7 +2159,7 @@ class ProjectRegistry:
                 if not isinstance(data, dict):
                     refused += 1
                     continue
-                project = Project.model_validate(data)
+                project = _validate_stored_project(data)
                 if project.id != child.name[: -len(".json")]:
                     logger.warning(
                         "ignoring project row %s: row id %s does not match",
@@ -2113,7 +2186,7 @@ class ProjectRegistry:
                 # documented atomic-publish gap, not a corrupt row.
                 continue
             except Exception as exc:  # noqa: BLE001 — one bad file must not hide the rest
-                logger.warning("invalid project row in %s: %s", child.name, exc)
+                logger.warning("invalid project row in %s: %s", child.name, _row_error_summary(exc))
                 refused += 1
         hidden = len(row_files) - len(page)
         self._projects = loaded
@@ -2292,7 +2365,7 @@ class ProjectRegistry:
                         data = json.load(handle)
                     if not isinstance(data, dict):
                         continue
-                    project = Project.model_validate(data)
+                    project = _validate_stored_project(data)
                     if project.id != child.name[: -len(".json")]:
                         continue
                     parsed.append(project)
@@ -2398,9 +2471,9 @@ class ProjectRegistry:
         if not isinstance(data, dict):
             return None
         try:
-            project = Project.model_validate(data)
+            project = _validate_stored_project(data)
         except Exception as exc:  # noqa: BLE001 — an addressed miss, not a crash
-            logger.warning("could not read project row %s: %s", path.name, exc)
+            logger.warning("could not read project row %s: %s", path.name, _row_error_summary(exc))
             return None
         return project if project.id == project_id else None
 
@@ -2439,7 +2512,7 @@ class ProjectRegistry:
             if not isinstance(stored, str) or stored.strip().casefold() != wanted:
                 continue
             try:
-                project = Project.model_validate(data)
+                project = _validate_stored_project(data)
             except Exception:  # noqa: BLE001 — an unreadable row is not a conflict
                 continue
             if project.id == row.path.stem:
@@ -2664,7 +2737,7 @@ class ProjectRegistry:
             ):
                 continue
             try:
-                project = Project.model_validate(data)
+                project = _validate_stored_project(data)
             except Exception:  # noqa: BLE001 — an unreadable row is invisible
                 continue
             if project.id == stem:
@@ -2712,6 +2785,7 @@ class ProjectRegistry:
         *,
         name_checked: bool = False,
         stored: Project | None = None,
+        replaces_progress: bool = False,
     ) -> Project:
         """Validate and publish ``project`` while ``_persistence_lock`` is held.
 
@@ -2720,6 +2794,9 @@ class ProjectRegistry:
         Without it the guard below rescans the whole store for a name the create
         path has just scanned, because the new row is not in the snapshot yet and
         the by-name fallback cannot see it (m5).
+
+        ``replaces_progress`` is reserved for an explicitly submitted new report,
+        not a refresh or a carried/project metadata update.
         """
         project_id = validate_project_id(project.id)
         # The write guard: a row from the future is readable but never
@@ -2728,6 +2805,11 @@ class ProjectRegistry:
             raise ProjectSchemaGuardError(
                 f"project {project.name!r} was written by a newer local-operator "
                 f"(schema {project.schema_version}); update this build to change it"
+            )
+        if stored is not None and stored.read_degradation is not None and not replaces_progress:
+            raise ValueError(
+                "This project's stored progress needs recovery; explicitly replace progress "
+                "with a new report before saving other changes"
             )
         # The row is written in THIS build's format: stamp the current schema so
         # the guard above protects the fields this build adds — from its first
@@ -2746,6 +2828,10 @@ class ProjectRegistry:
             raise ValueError("refusing to save through a symlinked project row")
         payload = project.model_dump(mode="json", by_alias=True)
         _scrub_free_text(payload)
+        # Validate what readers will load: validating the instance would trust
+        # unchecked assignments and model_copy(update=...). Keep the live text
+        # so output sinks can still mask it and report what they found.
+        Project.model_validate(payload)
         text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         existed = target.exists()
@@ -2763,6 +2849,9 @@ class ProjectRegistry:
                 target.unlink(missing_ok=True)
                 _fsync_dir(self.projects_dir)
             raise
+        # The durable row no longer needs a recovered read projection. Drop
+        # only its transient marker before publishing the live project.
+        project._read_degradation = None
         was_loaded = project_id in self._projects
         self._projects[project_id] = project
         # A save puts its row IN this snapshot, so the counts move with it —
@@ -3072,6 +3161,7 @@ class ProjectRegistry:
             # before anything touches disk (dates order, caps, grammar).
             try:
                 candidate = Project.model_validate(candidate.model_dump(mode="json", by_alias=True))
+                candidate._read_degradation = current.read_degradation
                 if candidate == current:
                     # Pydantic equality covers every field, so "nothing moved" is
                     # provable rather than inferred from the changed flags.
@@ -3082,7 +3172,13 @@ class ProjectRegistry:
                     # diff came from normalisation, which still deserves a write.
                     changed = True
                 candidate.updated_at = now
-                saved = self._save_project_locked(candidate, stored=current)
+                saved = self._save_project_locked(
+                    candidate,
+                    stored=current,
+                    replaces_progress=progress_changed
+                    and not refreshed
+                    and bool(candidate.progress),
+                )
             except BaseException:
                 # A refusal raised BEFORE the row replace (name conflict,
                 # schema guard, validation, a write that never published) must
@@ -3138,6 +3234,9 @@ class ProjectRegistry:
         # clear. There is NO similarity threshold (see _normalize_progress).
         new_normalized = _normalize_progress(new_text)
         stored_normalized = _normalize_progress(current.progress)
+        recovering = current.read_degradation is not None
+        # Echoing the display projection is not a replacement: a caller
+        # saving other fields may send the text it just read back unchanged.
         appends = bool(new_normalized) and new_normalized != stored_normalized
         # The attachment contract, checked BEFORE any mutation: files
         # attach to the entry a NEW line appends, so a refresh, an identical
@@ -3183,11 +3282,15 @@ class ProjectRegistry:
                 # Only text-only entries are dropped, oldest first, and
                 # their count rides the receipt. Order is preserved:
                 # protected parents stay ahead of the kept tail.
-                keep = appended[-UPDATES_MAX:]
-                overflow = appended[:-UPDATES_MAX]
-                protected = [entry for entry in overflow if entry.attachments]
-                candidate.updates = [*protected, *keep]
-                dropped = len(overflow) - len(protected)
+                if recovering:
+                    # A repair supersedes the current report, not its history.
+                    candidate.updates = appended
+                else:
+                    keep = appended[-UPDATES_MAX:]
+                    overflow = appended[:-UPDATES_MAX]
+                    protected = [entry for entry in overflow if entry.attachments]
+                    candidate.updates = [*protected, *keep]
+                    dropped = len(overflow) - len(protected)
                 changed = True
             elif not new_normalized:
                 # An empty (or whitespace-only) snippet IS "no progress
@@ -3493,6 +3596,7 @@ class ProjectRegistry:
                 )
             try:
                 candidate = Project.model_validate(candidate.model_dump(mode="json", by_alias=True))
+                candidate._read_degradation = current.read_degradation
                 if candidate == current:
                     return MilestoneUpdate(
                         current,
@@ -3501,7 +3605,13 @@ class ProjectRegistry:
                         progress_refreshed=progress_refreshed,
                     )
                 candidate.updated_at = now
-                saved = self._save_project_locked(candidate, stored=current)
+                saved = self._save_project_locked(
+                    candidate,
+                    stored=current,
+                    replaces_progress=(
+                        progress_changed and not progress_refreshed and bool(candidate.progress)
+                    ),
+                )
             except BaseException:
                 if stored_attachments and not self._row_references_paths(
                     project_id, [attachment.path for attachment in stored_attachments]
@@ -4180,7 +4290,13 @@ def migrate_coordination_links(
     registry = ProjectRegistry(root)
 
     def plan_row(project: Project) -> dict[str, Any] | None:
-        if project.schema_version != 1 or cos_session_id not in project.sessions:
+        # A startup rewrite must not convert a recovered read projection into
+        # stored data. Skip that row without blocking other migration targets.
+        if (
+            project.read_degradation is not None
+            or project.schema_version != 1
+            or cos_session_id not in project.sessions
+        ):
             return None
         rule = _coordination_keep_rule(
             project, cos_session_id=cos_session_id, cos_display_name=cos_display_name
@@ -4218,7 +4334,8 @@ def migrate_coordination_links(
         targets = [
             project
             for project in registry._projects.values()
-            if project.schema_version == 1
+            if project.read_degradation is None
+            and project.schema_version == 1
             and cos_session_id in project.sessions
             and _coordination_keep_rule(
                 project, cos_session_id=cos_session_id, cos_display_name=cos_display_name

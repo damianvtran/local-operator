@@ -130,10 +130,45 @@ function reportState(report: PhoneUsageReport): NonNullable<PhoneUsageReport["st
 	return report.unavailable || !report.limits.length ? "unavailable" : "available";
 }
 
-/** Group by provider, number accounts by login order, sort providers. */
-export function buildUsageModel(reports: PhoneUsageReport[], collator: Intl.Collator): UsageProvider[] {
-	const groups = new Map<string, PhoneUsageReport[]>();
+function ultraResetAt(limit: PhoneUsageLimit): number | null {
+	return limit.window === "1mo" && limit.shared && limit.exhausted && finite(limit.resets_at_ms)
+		? limit.resets_at_ms : null;
+}
+
+/** Wake an open sheet at the first known Ultra reset, not only at a countdown tick. */
+export function nextUltraResetAt(reports: PhoneUsageReport[], now: number): number | null {
+	let next: number | null = null;
 	for (const report of reports) {
+		if (report.provider !== "google-ai-ultra") continue;
+		for (const limit of report.limits) {
+			const at = ultraResetAt(limit);
+			if (at !== null && at > now && (next === null || at < next)) next = at;
+		}
+	}
+	return next;
+}
+
+function ageUltraReport(report: PhoneUsageReport, now: number): PhoneUsageReport {
+	if (report.provider !== "google-ai-ultra") return report;
+	const limits = report.limits.filter((limit) => {
+		const at = ultraResetAt(limit);
+		return at === null || at > now;
+	});
+	if (limits.length === report.limits.length) return report;
+	// The reset ends the exhausted verdict. Do not infer a new balance, or
+	// change the cached receipt that a later reload might replace.
+	if (limits.length > 0) return { ...report, limits };
+	return {
+		...report, limits, notes: null, fetched_at: 0, unavailable: true,
+		state: reportState(report) === "reauth_required" ? "reauth_required" : "unavailable",
+	};
+}
+
+/** Group by provider, number accounts by login order, sort providers. */
+export function buildUsageModel(reports: PhoneUsageReport[], collator: Intl.Collator, now = Date.now()): UsageProvider[] {
+	const groups = new Map<string, PhoneUsageReport[]>();
+	for (const original of reports) {
+		const report = ageUltraReport(original, now);
 		const list = groups.get(report.provider) ?? [];
 		list.push(report);
 		groups.set(report.provider, list);

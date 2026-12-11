@@ -509,3 +509,7 @@ class ManagedBundleStorage:
                 shutil.rmtree(staged)  # only this operation's own prepared tree
             return
         self.journal.transition(transaction, "blocked", error_class="local-concurrent-edit")
+
+
+# Frozen at import time so class-level monkeypatches bypass the shared empty-journal shortcut.
+_DEFAULT_BUNDLE_RECOVER = ManagedBundleStorage.recover

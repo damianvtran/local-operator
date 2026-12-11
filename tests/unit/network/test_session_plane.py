@@ -3636,6 +3636,46 @@ def test_the_owner_open_frame_strips_and_counts_paintable_rows(peer_pair: Device
     assert "session_spend.v1" in plain_types, plain["entries"]
 
 
+def test_the_owner_plain_peer_history_stamps_invocation_starts(peer_pair: Devices) -> None:
+    """MINOR-1: non-open-frame peer history stamps ``invocation_start`` like local ``/history``."""
+    from local_operator.session.transcript import TranscriptEntry
+
+    _server_a, server_b, _h, _p = peer_pair
+    entries = [
+        TranscriptEntry(
+            id="u-1",
+            ts=100.0,
+            type="message",
+            payload={"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        ),
+        TranscriptEntry(
+            id="att-wake",
+            ts=110.0,
+            type="custom",
+            payload={
+                "custom_type": "attention_started",
+                "details": {"token": "tok-1", "opener": "wake"},
+            },
+        ),
+        TranscriptEntry(
+            id="w-1",
+            ts=111.0,
+            type="message",
+            payload={
+                "kind": "custom",
+                "custom_type": "wake_prompt",
+                "details": {"text": "Scheduled check"},
+            },
+        ),
+    ]
+    _write_frame_journal(server_b.root, SESSION, entries)
+
+    plain = _owner_frame(server_b, limit=10, open_frame=False)
+    by_id = {entry["id"]: entry for entry in plain["entries"]}
+    assert "invocation_start" not in by_id["u-1"]
+    assert by_id["w-1"].get("invocation_start") is True
+
+
 def test_the_owner_open_frame_extends_to_a_runs_head_and_says_when_cut(
     peer_pair: Devices,
 ) -> None:
@@ -4734,6 +4774,122 @@ def _await_frontend_sync(client: _StreamClient, *, cap_s: float = 60.0) -> dict[
     )
 
 
+@pytest.mark.parametrize("remove_view", [False, True], ids=["current-view", "removed-view"])
+def test_team_restore_refusal_stays_generic_except_in_its_view(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch, remove_view: bool
+) -> None:
+    from local_operator.i18n.keys.session_attachment import team_definition_changed
+    from local_operator.session.errors import AttachmentUnavailable
+    from local_operator.session.placement import MeshStamp, write_stamp
+
+    owner, head, host, port = peer_pair
+    network, _, _ = _pair(peer_pair, monkeypatch, role="drive")
+    _seed(owner.root, SESSION)
+    write_stamp(owner.root, MeshStamp(SESSION, network.network_id, owner.identity.device_id))
+    refusal = AttachmentUnavailable(team_restore_copy=team_definition_changed(team="sparrow"))
+    generic = str(AttachmentUnavailable())
+
+    staged = threading.Event()
+    fence_admitted = threading.Event()
+    finish_prompt = threading.Event()
+    view_removed = threading.Event()
+    role_capabilities = relay.PeerLink.role_capabilities
+    accept_frame = owner._accept_stream_frame
+
+    def current_grant(link: relay.PeerLink) -> set[str]:
+        capabilities = role_capabilities(link)
+        if link.server is owner and link.device_id == head.identity.device_id:
+            if view_removed.is_set():
+                return capabilities - {"view"}
+        return capabilities
+
+    def track_fence(link: relay.PeerLink, frame: dict[str, Any], stream_id: str) -> dict[str, Any]:
+        receipt = accept_frame(link, frame, stream_id)
+        if frame["frame"].get("text") == "fence":
+            fence_admitted.set()
+        return receipt
+
+    async def refuse(_handle: _Handle, text: str, **_kwargs: Any) -> None:
+        if text == "fence":
+            raise AttachmentUnavailable()
+        if text == "staged refusal":
+            staged.set()
+            assert await asyncio.to_thread(finish_prompt.wait, 10)
+        raise refusal
+
+    monkeypatch.setattr(relay.PeerLink, "role_capabilities", current_grant)
+    monkeypatch.setattr(owner, "_accept_stream_frame", track_fence)
+    monkeypatch.setattr(_Handle, "prompt", refuse)
+    served = _serve(monkeypatch, owner.root)
+    try:
+        _warm(owner.root, SESSION)
+        _viewer(head)
+        link = _dial_to(head, network, host, port)
+        prompt = {"op": "prompt", "req": 2, "session_id": SESSION, "text": "not admitted"}
+        error = {"op": "error", "req": 2, "message": generic, "error_code": refusal.code}
+        forwarded = link.request({"op": "net_forward", "req": 9, "frame": prompt})
+        assert forwarded == {
+            "op": "error",
+            "req": 9,
+            "message": generic,
+            "detail": {"frame": error},
+        }
+
+        with contextlib.closing(_StreamClient(head.root)) as client:
+            assert (
+                client.open_stream(
+                    owner.identity.device_id, SESSION, frontend_state=True, events=True
+                )["op"]
+                == "ack"
+            )
+            assert (client.recv() or {}).get("op") == "welcome"
+            _await_frontend_sync(client)
+            client.send({**prompt, "text": "staged refusal"})
+            assert staged.wait(10), "the disposable runtime never entered prompt admission"
+            # Admit a chained, generic-only fixture reply while VIEW still
+            # holds. It fences output from the first prompt even after removal.
+            client.send({**prompt, "req": 3, "text": "fence"})
+            assert fence_admitted.wait(10), "the plain refusal fence was not forwarded"
+            if remove_view:
+                view_removed.set()
+            finish_prompt.set()
+            replies = []
+            notices = []
+            for _ in range(40):
+                frame = client.recv()
+                assert frame is not None, (replies, notices)
+                if frame.get("req") in (2, 3):
+                    replies.append(frame)
+                    if frame["req"] == 3:
+                        break
+                elif frame.get("data", {}).get("type") == "notice":
+                    notices.append(frame["data"])
+            assert replies == [error, {**error, "req": 3}]
+            assert notices == (
+                []
+                if remove_view
+                else [
+                    {
+                        "type": "notice",
+                        "text": str(refusal),
+                        "kind": "warning",
+                        "code": "session.attachment.team_definition_changed",
+                        "params": {"team": "sparrow"},
+                        "headline": "",
+                    }
+                ]
+            )
+            if remove_view:
+                fresh = link.request(
+                    {"op": "net_session_history", "req": 10, "session_id": SESSION}
+                )
+                assert fresh is not None
+                assert fresh["op"] == "error" and "'view' capability" in fresh["message"]
+    finally:
+        finish_prompt.set()
+        _stop_all(served)
+
+
 def test_the_stream_is_a_pass_through_and_quitting_it_leaves_the_peer_running(
     peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5689,7 +5845,9 @@ def test_a_peer_in_two_networks_is_asked_once_and_contributes_one_row_per_sessio
     )
     peer = "d_" + "b" * 32
     # TWO networks, the SAME member in both: the shape QA built with two real joins.
-    _admit_a_member_that_cannot_answer(server, name="qa-laptop-b", endpoints=["127.0.0.1:1"])
+    record = _admit_a_member_that_cannot_answer(
+        server, name="qa-laptop-b", endpoints=["127.0.0.1:1"]
+    )
     _admit_a_member_that_cannot_answer(server, name="qa-laptop-b", endpoints=["127.0.0.1:1"])
 
     dials: list[str] = []
@@ -5699,12 +5857,19 @@ def test_a_peer_in_two_networks_is_asked_once_and_contributes_one_row_per_sessio
     ]
 
     class _Link:
+        capabilities: frozenset[str] = frozenset()
+
+        def __init__(self, device_id: str, network_id: str) -> None:
+            self.device_id = device_id
+            self.network_id = network_id
+
         def request(self, frame: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
             return {"op": "ack", "detail": {"sessions": [dict(row) for row in rows]}}
 
     def _ensure(device_id: str, probe_timeout_s: float | None = None) -> tuple[Any, str]:
         dials.append(device_id)
-        return _Link(), ""
+        # A warm link carries its own handshake network, regardless of traversal order.
+        return _Link(device_id, record.network_id), ""
 
     monkeypatch.setattr(server, "_ensure_link_with_reason", _ensure)
     peers, sessions = server._fan_out_catalog()
@@ -5952,6 +6117,58 @@ def test_listing_rows_carry_the_sessions_own_team_binding(root: Path) -> None:
     assert rows[cold]["state"] == "stored", "the cell needs a stored row to mean anything"
     assert rows[cold]["binding"] == {"agent": "coder", "team": None}
     assert rows[bare]["binding"] == {"agent": None, "team": None}, "no sidecar is no claim"
+
+
+def test_listing_rows_carry_the_owners_team_attachment_state(root: Path) -> None:
+    """The owner says whether the NAMED team is in force, or says nothing.
+
+    Remote team-follow lane (2026-12-07): ``attachment.json`` keeps the team's
+    name after a refused restore, so the head listed two detached node2 workers
+    as ``team: lopdev``. The owner now stamps ``team_attached`` from its
+    runtime's own record (``resume.write_team_state``) — and OMITS it when it
+    has no record about that very name, the same no-claim an older owner sends.
+    """
+    from local_operator.resume import write_session_attachment, write_team_state
+
+    def _stored(session_id: str, team: str) -> Path:
+        directory = root / "sessions" / session_id
+        directory.mkdir(parents=True)
+        (directory / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+        write_session_attachment(directory, team=team, agent="", goal="")
+        return directory
+
+    detached, attached, unobserved, renamed, bare = (
+        "de7ac4ed0001",
+        "a77ac4ed0002",
+        "0b5e7ed00003",
+        "7e4a3ed00004",
+        "ba5eba5e0005",
+    )
+    write_team_state(_stored(detached, "lopdev"), "lopdev", attached=False)
+    write_team_state(_stored(attached, "lopdev"), "lopdev", attached=True)
+    _stored(unobserved, "lopdev")
+    # A record about ANOTHER name (an older build re-pointed the attachment)
+    # says nothing about the team now named.
+    write_team_state(_stored(renamed, "lopdev"), "other", attached=False)
+    # A teamless session with a stale record must not grow the key either.
+    write_team_state(_stored(bare, ""), "lopdev", attached=False)
+
+    server = relay.RelayServer(
+        root=root, settings=relay.NetworkSettings(port=0, listen_address="127.0.0.1")
+    )
+    binding = {
+        session_id: server._row_binding(session_id)
+        for session_id in (detached, attached, unobserved, renamed, bare)
+    }
+    assert binding[detached] == {"agent": None, "team": "lopdev", "team_attached": False}
+    assert binding[attached] == {"agent": None, "team": "lopdev", "team_attached": True}
+    assert binding[unobserved] == {"agent": None, "team": "lopdev"}, "no record is no claim"
+    assert binding[renamed] == {"agent": None, "team": "lopdev"}, "another name is no claim"
+    assert binding[bare] == {"agent": None, "team": None}
+    # The real listing carries the same block the helper builds.
+    rows = {item["session_id"]: item for item in server.local_session_rows()}
+    assert rows[detached]["binding"] == binding[detached]
+    assert rows[attached]["binding"] == binding[attached]
 
 
 def test_a_promptless_team_create_carries_its_team_and_level_across_the_link(

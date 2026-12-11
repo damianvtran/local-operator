@@ -33,6 +33,7 @@ from local_operator.harness.approval import (
     ACCOUNT_PROFILE_GATE,
     COMMUNITY_POST_GATE,
     GUARD_CONSENT_GATE,
+    PLUGIN_SEND_CONFIRM_GATE,
     VAULT_SHARE_GATE,
     ApprovalUnavailableError,
     ask_approval,
@@ -48,7 +49,15 @@ from local_operator.session.session import Session
 # consent prompt is not a tool call, but no auto path may answer its name either.
 # VAULT_SHARE_GATE (Vault C4 S-10): sharing a persistent lop secret into a team
 # Vault always requires explicit human confirmation, even under --yolo / auto.
-PERSON_ONLY = [ACCOUNT_PROFILE_GATE, COMMUNITY_POST_GATE, GUARD_CONSENT_GATE, VAULT_SHARE_GATE]
+# PLUGIN_SEND_CONFIRM_GATE: opt-in confirm_before_send=True on built-in plugins
+# requires explicit person confirmation even under --yolo / auto.
+PERSON_ONLY = [
+    ACCOUNT_PROFILE_GATE,
+    COMMUNITY_POST_GATE,
+    GUARD_CONSENT_GATE,
+    PLUGIN_SEND_CONFIRM_GATE,
+    VAULT_SHARE_GATE,
+]
 
 
 @pytest.mark.asyncio

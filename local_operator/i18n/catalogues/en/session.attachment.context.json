@@ -23,5 +23,30 @@
     "role": "error",
     "tone": "direct, factual and actionable",
     "note": "Refusal shown when a message is sent to a session whose team or profile could not be restored. The message was NOT sent. `/team <name>`, `/agent <name>`, `/team clear` and `/agent clear` are literal commands; keep them byte-identical including the angle-bracket placeholder <name>, which is not an ICU argument. Rebuilt on the viewer from an error code, so it never names the team."
+  },
+  "session.attachment.team_definition_changed": {
+    "role": "warning",
+    "tone": "direct, factual and actionable",
+    "note": "A checked definition differs for the same stable team. Does not say the edit was legitimate. {team} is a vetted identifier, never translated. Keep /team {team} literal."
+  },
+  "session.attachment.team_definition_changed_here": {
+    "role": "warning",
+    "tone": "direct, factual and actionable",
+    "note": "Owner-device inbox and restore/adopt notice. A pinned definition of the same team no longer matches. {updated_at} is the fixed UTC date and time this device applied the exact mirrored revision that caused the mismatch, not when or where the author edited it, nor when the session noticed it. It is a preformatted timestamp, not text to translate or a duration. {team} is a vetted identifier; keep /team {team} literal. Only the operator can re-attach. The inbox title may clip; the details keep the whole sentence and command."
+  },
+  "session.attachment.team_definition_missing": {
+    "role": "warning",
+    "tone": "direct, factual and actionable",
+    "note": "A verified identity is missing a definition or dependency here. Do not imply the team was deleted. {team} is a vetted identifier, never translated."
+  },
+  "session.attachment.team_authority_missing": {
+    "role": "warning",
+    "tone": "direct, factual and actionable",
+    "note": "The recorded authorization to use this team in this session could not be verified. Do not claim an edit, missing definition, or a particular failure of the record; there is no date. Only the operator can re-attach. {team} is a vetted identifier, never translated. Keep /team {team} literal."
+  },
+  "session.attachment.team_restore_unverified": {
+    "role": "warning",
+    "tone": "direct, factual and actionable",
+    "note": "Shown when reopening a session cannot verify the carried team attachment or cannot safely name the team. Do not infer a deleted, missing or changed team definition, or imply a message send was attempted. Keep /team byte-identical; only the human operator can re-attach the team. There are no placeholders."
   }
 }

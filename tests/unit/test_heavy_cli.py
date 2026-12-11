@@ -12,6 +12,7 @@ Every cell uses an isolated config dir, one slot, and short bounds.
 from __future__ import annotations
 
 import io
+import json
 import os
 import signal
 import subprocess
@@ -22,7 +23,8 @@ from pathlib import Path
 
 import pytest
 
-from local_operator import heavy_audit, heavy_cli, heavy_lease
+from local_operator import heavy_audit, heavy_cli, heavy_lease, heavy_scope
+from tests.unit import heavy_outer_scope
 
 pytestmark = pytest.mark.skipif(not heavy_lease.supported(), reason="flock is POSIX-only")
 
@@ -62,9 +64,16 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
     return {**clean, "PYTHONPATH": str(ROOT)}
 
 
+@pytest.fixture(autouse=True)
+def _outside_any_outer_heavy_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A suite run inside a ``lop-heavy-*`` scope (node2) must still see a
+    # fresh scope here and in the ``lop`` children (see ``heavy_outer_scope``).
+    heavy_outer_scope.neutralise(monkeypatch)
+
+
 def _lop(env: dict[str, str], *args: str, **kw: object) -> subprocess.Popen[str]:
     return subprocess.Popen(
-        [sys.executable, "-m", "local_operator.cli", "services", "heavy", *args],
+        heavy_outer_scope.lop_argv("services", "heavy", *args),
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -214,20 +223,28 @@ def test_run_propagates_the_exit_code(env: dict[str, str]) -> None:
     assert _slot_free()
 
 
-def test_slot_frees_even_when_the_command_leaves_a_process_behind(
+def test_a_process_the_command_leaves_behind_keeps_the_slot_until_it_ends(
     env: dict[str, str], tmp_path: Path
 ) -> None:
-    # The leftover inherits the lock descriptor; only the explicit release
-    # (LOCK_UN) frees the slot for every duplicate, not just closing ours.
+    # Before heavy_scope, the slot was freed as soon as `sh` exited, while the
+    # leftover kept working (the node-2 early release). Now the run is over
+    # only when the leftover is too. The LOCK_UN-for-every-duplicate property
+    # this cell used to cover moved to test_heavy_scope's setsid-escape cell,
+    # the one case where a leftover can still outlive the hold.
     pid_file = tmp_path / "leftover.pid"
     proc = _lop(env, "run", "--", "sh", "-c", f"sleep 30 >/dev/null 2>&1 & echo $! > {pid_file}")
-    proc.communicate(timeout=60)
-    leftover = int(pid_file.read_text())
     try:
-        assert proc.returncode == 0
-        assert _slot_free()
-    finally:
+        _wait_for(lambda: pid_file.exists() and pid_file.read_text().strip() != "")
+        leftover = int(pid_file.read_text())
+        time.sleep(1.0)  # `sh` has long exited by now
+        assert proc.poll() is None
+        assert not _slot_free()
         os.kill(leftover, signal.SIGKILL)
+        proc.communicate(timeout=30)
+    finally:
+        _reap(proc)
+    assert proc.returncode == 0
+    assert _slot_free()
 
 
 def test_sigterm_releases_the_slot_and_ends_the_child(env: dict[str, str]) -> None:
@@ -246,6 +263,16 @@ def test_sigterm_releases_the_slot_and_ends_the_child(env: dict[str, str]) -> No
     assert _slot_free()
     with pytest.raises(ProcessLookupError):
         os.killpg(child_group, 0)
+    # The SIGTERM lands while the scope may still be starting (the holder
+    # record names the group as soon as systemd-run is spawned). It must be
+    # delivered INSIDE the scope, never by falling back to an uncontained
+    # spawn of the cancelled payload (round-1 F2a).
+    path = heavy_audit.audit_path(heavy_lease.lease_dir())
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    # The run's own release row (the probe in _slot_free() writes a bare one).
+    (row,) = [r for r in rows if r["event"] == "release" and "contained" in r]
+    expected = "scope" if heavy_scope.probe().available else "uncontained"
+    assert row["contained"] == expected
 
 
 def test_run_times_out_without_running(env: dict[str, str], tmp_path: Path) -> None:

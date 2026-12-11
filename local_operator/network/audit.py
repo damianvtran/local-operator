@@ -105,6 +105,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.network.store import audit_path
+from local_operator.paths import config_dir
 
 SCHEMA = "lop.mesh.audit.v1"
 
@@ -192,6 +193,7 @@ EVENT_KINDS: frozenset[str] = frozenset(
         "session.workset.consent",
         # A moved session's working set (move-working-set.md §8.3; workset_move).
         "session.workset.serve",
+        "session.replica.admitted",
         "session.workset.restore",
         "session.workset.departed",
         # transport scope (§7.6 of mesh-transport-identity.md)
@@ -236,6 +238,12 @@ EVENT_KINDS: frozenset[str] = frozenset(
         "link_opened",
         "session_stream_opened",
         "session_stream_closed",
+        # A mesh ``send`` that was QUEUED for a peer whose answer was unknown, or
+        # REFUSED (``network/cli._log_send_outcome``). Written by the sending CLI,
+        # not the relay: a send refused before any stream opened left no row at
+        # all (2026-12-09), so an incident review could not see it happened.
+        "session.send_queued",
+        "session.send_refused",
         "session_file_read_admitted",
         "mentioned_file_read_admitted",
         "link_closed",
@@ -510,6 +518,14 @@ CAUSES: frozenset[str] = frozenset(
         # in this enum is written as "internal" — which would have reported a
         # deliberately-bounded relay as a relay with an internal fault.
         "handshake_cap",
+        # The PER-SOURCE pre-auth bounds (roaming stage 4): one address past its
+        # in-flight share, one address past its attempt rate, and a connection
+        # that sent nothing before the first-byte deadline. Distinct from
+        # ``handshake_cap`` because the remedy differs: these name ONE source
+        # misbehaving, not this device saturated by everyone.
+        "handshake_source_cap",
+        "handshake_source_rate",
+        "first_byte_timeout",
         "policy",
         # A memory handler refused a batch itself (`bad_memory`): a move whose
         # source tombstone would erase an unseen local revision, or an invalid
@@ -612,6 +628,11 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
             # How many identical refusals the relay folded into this row since the
             # last one it wrote (``network.redial.RefusalCoalescer``). Absent = 0.
             "repeats",
+            # The pre-auth per-source rows (roaming stage 4): ``stage`` is where the
+            # connection was dropped (``accept`` or ``first_byte``) and ``source`` the
+            # normalised address the limit was charged to (IP, or IPv6 /64).
+            "stage",
+            "source",
         }
     ),
     # Handler refusals share this event with chokepoint denials. Keep their
@@ -628,6 +649,14 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
     # The close's `cause` is what tells the four ways a viewer goes away apart.
     "session_stream_opened": frozenset({"stream", "peer", "role"}),
     "session_stream_closed": frozenset({"stream", "peer", "role", "cause"}),
+    # ``code`` is the dial/refusal code, ``elapsed_s`` the send's wall time so far.
+    # ``basis`` is a short machine word, never message text: on a queued row why
+    # the owner's answer was unknown; on a refused row why it was refused
+    # (``answered[:<code>]``, ``no_authority``, ``not_queueable:<gate>``, …), so
+    # an incident review can tell an owner's "no" from a queue that would not
+    # take the message (PR #5035 review m2).
+    "session.send_queued": frozenset({"code", "elapsed_s", "basis", "message_id"}),
+    "session.send_refused": frozenset({"code", "elapsed_s", "basis"}),
     # Owner-observed admission, NOT transfer completion. No file contents or
     # caller-asserted identity belong here; actor is the authenticated peer.
     "session_file_read_admitted": frozenset(
@@ -958,6 +987,9 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
     "session.workset.serve": frozenset(
         {"peer", "to_device", "lease_epoch", "artifact", "bytes", "offset", "path", "kind"}
     ),
+    # Session and authenticated requester are the subject and actor. No filenames,
+    # hashes, cursors or transfer data are needed to attribute admission.
+    "session.replica.admitted": frozenset({"phase"}),
     "session.workset.restore": frozenset({"peer", "state", "worktrees"}),
     "session.workset.departed": frozenset({"peer", "marked"}),
 }
@@ -1013,6 +1045,9 @@ DURABLE_EVENTS: frozenset[str] = frozenset(
         # is on disk (``workset_move._audit_workset_serve``, design §8.3): an egress
         # an incident cannot reconstruct is the loss this table exists for.
         "session.workset.serve",
+        # The replica path reports a failed durability acknowledgement instead of
+        # blocking a previously authorized refresh. This does not relax other callers.
+        "session.replica.admitted",
         "panic_raised",
         "panic_received",
         "disconnect_initiated",
@@ -1273,8 +1308,8 @@ class AuditLog:
         registry mirrors, and :meth:`from_config` is the one caller that reads
         them. A caller that passes an explicit value (a test, a probe) still wins.
         """
-        self._root = root
-        self._path = audit_path(root)
+        self._root = config_dir() if root is None else root
+        self._path = audit_path(self._root)
         self._max_bytes = _resolve("max_bytes", max_bytes, AUDIT_MAX_BYTES, int, root)
         self._generations = _resolve("generations", generations, AUDIT_GENERATIONS, int, root)
         self._max_age_s = (
@@ -1462,6 +1497,22 @@ class AuditLog:
         the write lock and proves a row durable.
         """
         return bool(self._enabled) and not self.degraded
+
+    def replica_admission_writer(self) -> AuditLog:
+        """Open a writer to the same log without borrowing the relay's in-process lock.
+
+        Replica admissions may still be in fsync after the source has replied. The
+        relay's normal writer (including shutdown and required peer-file policy)
+        must not join that call via its RLock. Both writers still use the same
+        bounded on-disk lock, sequence allocator and retention policy. Only the
+        replica lane uses this writer, and it never buffers ordinary telemetry.
+        """
+        return AuditLog(
+            self._root,
+            max_bytes=self.max_bytes,
+            generations=self.generations,
+            max_age_days=self.max_age_days,
+        )
 
     def record_required(self, event: AuditEvent, *, expected_file_phase: str = "fetch") -> bool:
         """Commit a durable admission before its caller releases protected bytes.

@@ -620,6 +620,11 @@ class KeyPromptBlock(TranscriptBlock):
             title = f"Paste the value for {self.provider_label}"
         else:
             noun = "API key" if self.secret else "authorization code"
+            if self.secret and self.provider_label.endswith(" API"):
+                # A product that IS an API (``Meta Model API``) would read
+                # ``Paste your Meta Model API API key``: the label already says
+                # "API", so the noun drops it. Same job as ``_short_label``.
+                noun = "key"
             title = f"Paste your {self.provider_label} {noun}"
         lines = [row(("? ", accent), (title, fg))]
         if self.instructions:

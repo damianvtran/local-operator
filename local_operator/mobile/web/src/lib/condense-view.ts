@@ -9,7 +9,7 @@
  * of putting the same interaction behind a second bar.
  */
 import type { TranscriptEntry } from "../types";
-import { rowKey, toCondenseRecords } from "./condense-records";
+import { isInternalMcpNotice, rowKey, toCondenseRecords } from "./condense-records";
 import { buildRows, type Row } from "./condense-rows";
 import { contextualQuietGroupsOf } from "./peer-cycles";
 import type { QuietGroup } from "./quiet-groups";
@@ -31,8 +31,10 @@ export function canonicalQuietGroupsOf(
 	pid: string,
 	peerCycles: boolean,
 ): { groups: QuietGroup[]; quietRowIds: ReadonlySet<string> } {
-	const canonicalIds = new Map(entries.map((entry) => [entry.id, rowKey(entry)]));
-	const groups = contextualQuietGroupsOf(entries, pid, peerCycles).map((group) => ({
+	// Keep wire rows available for paging, but out of both display folds.
+	const visible = entries.filter((entry) => !isInternalMcpNotice(entry));
+	const canonicalIds = new Map(visible.map((entry) => [entry.id, rowKey(entry)]));
+	const groups = contextualQuietGroupsOf(visible, pid, peerCycles).map((group) => ({
 		...group,
 		rowIds: group.rowIds.map((id) => canonicalIds.get(id) ?? id),
 	}));
@@ -83,6 +85,7 @@ export type ComposeCondensedOptions = {
 	live: boolean;
 	activeTurn?: boolean;
 	activeBlocked?: boolean;
+	activeTurnStartedAtMs?: number | null;
 	openRuns?: ReadonlySet<string>;
 	focusHold?: string | null;
 	watchedRunId?: string | null;
@@ -90,6 +93,9 @@ export type ComposeCondensedOptions = {
 	previousRows?: Row[];
 	/** Legacy quiet-group ids: these spans stay on `QuietGroupRow`. */
 	quietRowIds?: ReadonlySet<string>;
+	/** Legacy quiet groups (whole-group membership) so split/active invocations never
+	    yield to a coarser legacy group that spans across distinct invocations. */
+	quietGroups?: readonly QuietGroup[];
 };
 
 /**
@@ -110,6 +116,7 @@ export function composeCondensedEntries(
 		live: options.live,
 		activeTurn: options.activeTurn ?? options.live,
 		activeBlocked: options.activeBlocked === true,
+		activeTurnStartedAtMs: options.activeTurnStartedAtMs ?? null,
 		focusHold: options.focusHold ?? null,
 		watchedRunId: options.watchedRunId ?? null,
 		olderRowsExist: options.olderRowsExist === true,
@@ -122,6 +129,47 @@ export function composeCondensedEntries(
 			ownsMaterialArtifact(record) ||
 			(record.kind === "tool" && record.details?.user_run === true),
 	});
+	const rowIdSet = new Set(rows.map((row) => row.record.id));
+	const legacyQuietSpans: string[][] | null = options.quietGroups
+		? options.quietGroups
+				.map((group) => group.rowIds.filter((id) => rowIdSet.has(id)))
+				.filter((ids) => ids.length > 0)
+		: null;
+	// A legacy `QuietGroupRow` only owns a planned span when no non-quiet tool
+	// work in that span is either live (`active`/`turnActive`) or split across
+	// distinct invocations (`splitSpansForInvocations`). Receipt-only / quiet-call-
+	// only tails (`actions === 0`) still yield as a unit so the working line never
+	// yields to a quiet group (R-MAJOR-3).
+	const eligibleQuietRowIds = new Set<string>();
+	if (legacyQuietSpans !== null) {
+		const allSegments = plan.runs.flatMap((run) =>
+			run.segments.filter((seg) => seg.collapsed),
+		);
+		for (const spanIds of legacyQuietSpans) {
+			const spanSet = new Set(spanIds);
+			const overlapping = allSegments.filter((seg) =>
+				seg.rows.some((row) => spanSet.has(row.record.id)),
+			);
+			const blockedByWorkBar = overlapping.some((seg) => {
+				if (seg.facts.actions <= 0) return false;
+				if (seg.active || seg.turnActive) return true;
+				return !(
+					seg.rows.length === spanIds.length &&
+					seg.rows.every((row, idx) => row.record.id === spanIds[idx])
+				);
+			});
+			if (!blockedByWorkBar) {
+				for (const id of spanIds) eligibleQuietRowIds.add(id);
+			}
+		}
+	}
+	const matchesLegacyQuietGroup = (segment: SegmentPlan): boolean => {
+		const activeSet = legacyQuietSpans !== null ? eligibleQuietRowIds : quietRowIds;
+		return (
+			activeSet.size > 0 &&
+			segment.rows.every((row) => activeSet.has(row.record.id))
+		);
+	};
 
 	const rowFor = (row: Row, condensed = false): CondenseEntry => ({
 		kind: "row",
@@ -156,8 +204,7 @@ export function composeCondensedEntries(
 				// eligible Ask: that row already opens its details in one tap.
 				// Use the plan's membership, not raw neighbours or a tool count,
 				// so partial pages and genuine groups retain their disclosure.
-				const quiet = quietRowIds.size > 0 &&
-					segment.rows.every((row) => quietRowIds.has(row.record.id));
+				const quiet = matchesLegacyQuietGroup(segment);
 				const loneAsk = segment.rows.length === 1 && !segment.facts.partial &&
 					segment.facts.group === null && !segment.internal && isCalmAskTool(byId.get(segment.firstId));
 				return quiet || loneAsk ? { ...segment, collapsed: false, active: false } : segment;

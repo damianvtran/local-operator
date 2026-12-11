@@ -439,6 +439,7 @@ def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
         "has_mcps_line",
         bool(seed["has_resources_catalog"] or has_deferred_mcps),
     )
+    seed.setdefault("has_desktop_deliverables", bool(seed["has_workspace"]))
     return seed
 
 
@@ -1384,6 +1385,7 @@ def build_system_blocks(
     renamed_to: str = "",
     include_resources_catalog: bool = True,
     has_deferred_mcps: bool | None = None,
+    include_absence_notes: bool | None = None,
 ) -> list[str]:
     """Build the system prompt blocks; see the module docstring.
 
@@ -1580,6 +1582,21 @@ def build_system_blocks(
         if has_deferred_mcps is None
         else bool(has_resources and has_deferred_mcps)
     )
+    tool_names_list = [tool.name for tool in tools]
+    gated_flags = tool_gated_prose_flags(tool_names_list)
+    # Headless SDK / autonomous sessions that opt out of interactive catalogs
+    # and hold no ``ask`` tool run outside the Local Operator desktop app;
+    # suppress desktop-app browser/console absence notes (which otherwise claim
+    # screenshots or terminals are unavailable) and desktop UI deliverable
+    # callouts unless the caller explicitly requests absence notes.
+    effective_include_absence_notes = (
+        bool(include_resources_catalog or gated_flags["has_ask"])
+        if include_absence_notes is None
+        else bool(include_absence_notes)
+    )
+    has_desktop_deliverables = bool(
+        gated_flags["has_workspace"] and (include_resources_catalog or gated_flags["has_ask"])
+    )
     instructions = render_template(
         "system.md",
         # The setup playbook is gated on the HOST, never on this role's list.
@@ -1588,9 +1605,9 @@ def build_system_blocks(
         # `_resolve_system_md_flags` exists to make loud.
         {
             "has_browser": has_browser,
-            "no_browser": not host_has_browser,
+            "no_browser": (not host_has_browser) if effective_include_absence_notes else False,
             "has_console": has_console,
-            "no_console": not host_has_console,
+            "no_console": (not host_has_console) if effective_include_absence_notes else False,
             # The inbox clause (docs/design/notifications-inbox.md §4): a
             # SINGLE flag, not a pair — absent means "no clause", which is the
             # true state of every session without the tool (children, hidden
@@ -1624,7 +1641,8 @@ def build_system_blocks(
             ),
             # Prose about one tool ships only with that tool (deferred counts);
             # see ``TOOL_GATED_PROSE_FLAGS`` for the why and the constraints.
-            **tool_gated_prose_flags([tool.name for tool in tools]),
+            **gated_flags,
+            "has_desktop_deliverables": has_desktop_deliverables,
             "has_resources_catalog": has_resources_catalog,
             "has_deferred_mcps": effective_has_deferred_mcps,
             # The ``i`` narration rule is about a PROPERTY of the schemas, so
@@ -1713,6 +1731,7 @@ def build_system_blocks(
         host_has_browser=host_has_browser,
         host_has_console=host_has_console,
         deferred=deferred_tools,
+        include_absence_notes=effective_include_absence_notes,
     )
     env_block = f"Today is {date_str}."
     if env_details:

@@ -572,16 +572,26 @@ def match_choices(query: str, choices: Sequence[ChoiceT]) -> list[tuple[str, Cho
     An empty ``query`` returns everything in the given order, because "I typed
     the command and stopped" is a request to see the whole set, not a failed
     match.
+
+    At equal score, a choice whose OWN NAME is exactly the query outranks one
+    that only reached that score through an alias. The tie used to fall to list
+    order, and the picker's highlighted row is what Enter completes to: with
+    ``meta-muse`` carrying the search alias ``meta`` and listed first,
+    ``/login meta`` + Enter opened the Muse Code subscription login instead of
+    the ``meta`` provider the user typed by its exact id. An alias exists to
+    FIND a choice, never to shadow another choice's real name.
     """
     if not query:
         return [(choice.name, choice) for choice in choices]
-    scored: list[tuple[int, int, ChoiceT]] = []
+    lowered = query.lower()
+    scored: list[tuple[int, bool, int, ChoiceT]] = []
     for order, choice in enumerate(choices):
         best = max(
             (score_command_text_match(query, alias) for alias in choice.names),
             default=0,
         )
         if best > 0:
-            scored.append((-best, order, choice))
-    scored.sort(key=lambda item: (item[0], item[1]))
-    return [(choice.name, choice) for _, _, choice in scored]
+            # ``False`` sorts first: the exact-name choice leads its score tier.
+            scored.append((-best, choice.name.lower() != lowered, order, choice))
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [(choice.name, choice) for _, _, _, choice in scored]

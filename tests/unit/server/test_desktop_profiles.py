@@ -656,9 +656,30 @@ async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, c
                 and "Original chain briefing." not in state
                 for state in states
             )
-        else:
-            assert resumed.active_team is None and resumed.attachment_restore_notice
+        elif case == "widened-peer":
+            # A tool gained on a surviving role is a widening: still refused,
+            # now naming it and the one-step repair.
+            notice = resumed.attachment_restore_notice
+            assert resumed.active_team is None and "gained tool pins: browser" in notice, notice
             assert not stream.requests and binding.read_bytes() == saved_binding
+        else:
+            # Unproved (missing/modified/autonomous/unattributed receipt) but
+            # prose-only or narrowing: a local binding re-derives from the
+            # current definition, journals it and says so once (move_team
+            # "Local re-derivation"). No permission moved.
+            from local_operator.network.move_team import REDERIVATION_JOURNAL_NAME
+
+            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+            # The one-time notice is queued for ``async_init`` to journal.
+            assert resumed._pending_team_rederivation is not None
+            assert not resumed.attachment_restore_notice
+            assert binding.read_bytes() != saved_binding
+            journal = binding.parent / REDERIVATION_JOURNAL_NAME
+            assert len(journal.read_text().splitlines()) == 1
+            authority = resumed._team_authority
+            assert authority is not None
+            profile = authority.roles[lead.name][1]
+            assert profile is not None and profile.tools == ("read",)
     finally:
         await resumed.dispose()
 
@@ -783,6 +804,15 @@ async def test_desktop_receipt_cannot_authorize_a_different_already_resolved_pro
         return original(receipts, image, include_proposals=include_proposals)
 
     monkeypatch.setattr(profile_proposals.LocalRoleProseReceipts, "preimages", interleave)
+    # This pins the RECEIPT proof's lock discipline; keep the local
+    # re-derivation (which would adopt this prose-only drift) out of the way.
+    from local_operator.network import move_team
+
+    monkeypatch.setattr(
+        move_team,
+        "_rederivation_widening",
+        lambda *_args, **_kwargs: ("re-derivation refused by this fixture", []),
+    )
     resumed, _ = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
     try:
         assert not resumed.active_team_name and resumed.attachment_restore_notice

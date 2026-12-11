@@ -365,12 +365,16 @@ async def _test_search(args: argparse.Namespace) -> int:
             forced_provider=args.provider,
         )
     except Exception as error:
-        # The human boundary. A ProviderRefusedError's text is MODEL-FACING English
-        # with a stable code; a person at the terminal gets the same refusal from the
-        # whole-message catalogue entry in their language. Machine-readable behaviour
-        # is unchanged: the exit status is the same and the model-facing text on the
-        # service is untouched.
-        if isinstance(error, ProviderRefusedError) and error.code == PROVIDER_OPT_IN_REQUIRED:
+        # The human boundary is the non-JSON path only. A ProviderRefusedError's text
+        # is MODEL-FACING English with a stable code; a person at the terminal gets
+        # the same refusal from the whole-message catalogue entry in their language.
+        # `--json` is the machine path: it keeps the pre-existing `error: <text>`
+        # line in English whatever the locale, with the same exit status.
+        if (
+            not args.json
+            and isinstance(error, ProviderRefusedError)
+            and error.code == PROVIDER_OPT_IN_REQUIRED
+        ):
             from local_operator.i18n.resolve import resolve_language
 
             print(

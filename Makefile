@@ -145,9 +145,49 @@ check-changed: ## Run the CI gates this branch's diff can affect
 # .github/workflows/full-suite.yml), so this is the targeted run a PR records
 # under `## Targeted test evidence`. Same merge-base rule as check-changed;
 # the selection rules and the always-on guard list live in the script.
+#
+# The pytest interpreter is $TEST_PYTHON, else this checkout's own .venv; the
+# script refuses (exit 2, printing the uv commands that build it) when it is
+# missing, too old, lacks pytest/xdist, or imports another checkout's
+# local_operator. Every worktree owns its venv (AGENTS.md): no fallback to the
+# primary checkout's. `PYTHON` is taken above, hence TEST_PYTHON. The script is
+# stdlib-only, so it is launched with the first of $TEST_PYTHON, .venv and
+# python3 that exists — only so that refusal can print.
+#
+# RESUME=1 continues an interrupted run from its per-test record (same head and
+# selection only; the record path is printed at start). MEMORY_MB=N sets the
+# run_bounded guard ceiling explicitly (0 = off); without it a missing or zero
+# inherited budget defaults to the cgroup's memory.max (see the script).
+#
+# The run goes under `lop services heavy run` (the `lop` on PATH, never this
+# checkout's own): it takes the node's heavy-job slot, queueing behind any
+# holder, and runs in a `lop-heavy-*` systemd scope whose MemoryMax is the run's
+# memory budget. Without that CLI or a usable scope it runs as before, on
+# run_bounded's sampled guard, and says "not under heavy run: <reason>". HEAVY=0
+# opts out of the wrapper for one run (--no-heavy-run).
+#
+# All three are honoured ONLY from the make command line ($(origin) "command
+# line"): a RESUME, MEMORY_MB or HEAVY exported by a shell profile, CI job or
+# wrapper must not silently reuse an old record's results, move the guard
+# ceiling, or drop the node's slot and kernel ceiling. RESUME and HEAVY take
+# exactly 1 (on) or 0 (off); anything else is refused, never read as either.
+AFFECTED_RESUME = $(if $(filter command line,$(origin RESUME)),$(RESUME))
+AFFECTED_MEMORY_MB = $(if $(filter command line,$(origin MEMORY_MB)),$(MEMORY_MB))
+AFFECTED_HEAVY = $(if $(filter command line,$(origin HEAVY)),$(HEAVY))
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
+	$(if $(filter-out 0 1,$(AFFECTED_RESUME)),@echo "test-affected: RESUME must be 1 or 0 (got '$(AFFECTED_RESUME)')" >&2; exit 2)
+	$(if $(filter-out 0 1,$(AFFECTED_HEAVY)),@echo "test-affected: HEAVY must be 1 or 0 (got '$(AFFECTED_HEAVY)')" >&2; exit 2)
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
-	.venv/bin/python scripts/affected_tests.py --since "$$base" --python .venv/bin/python --evidence
+	launcher=python3; \
+	for candidate in "$$TEST_PYTHON" .venv/bin/python; do \
+		if [ -n "$$candidate" ] && command -v "$$candidate" >/dev/null 2>&1; then \
+			launcher="$$candidate"; break; \
+		fi; \
+	done; \
+	"$$launcher" scripts/affected_tests.py --since "$$base" --evidence \
+		$(if $(filter 1,$(AFFECTED_RESUME)),--resume) \
+		$(if $(filter 0,$(AFFECTED_HEAVY)),--no-heavy-run) \
+		$(if $(AFFECTED_MEMORY_MB),--memory-mb "$(AFFECTED_MEMORY_MB)")
 
 # Run unit tests with content-addressed cross-branch caching (shared across local
 # worktrees in ~/.cache/local-operator/test-cache/v1/). Pure in-process unit test

@@ -1,0 +1,699 @@
+"""``scripts/affected_tests.py``: the TREE-SCAN guards ride along with product changes.
+
+A unit test that scans a product root (``(ROOT / "local_operator").rglob("*.py")``)
+and asserts a shape over every file breaks when ANY file under that root changes,
+yet imports and names none of them, so the import/name/text rules never selected
+it. Two merge gates went red on exactly that after a green ``make test-affected``:
+``tests/unit/test_notification_isolation.py`` on #5024 (a ``scripts/`` change) and
+``tests/unit/network/test_reason_surfaces.py`` on #5026 (a ``tools/builtin.py``
+change). These cases pin the detection that now selects them, its narrowing, its
+fail-closed default, and a ratchet over the real tree.
+
+The regression cases copy the REAL scanner files into a synthetic tree, so a
+rewrite of how either spells its scan is still exercised here. The real
+``test_reason_surfaces.py`` now NAMES ``local_operator/tools/builtin.py`` in its
+ledger (so the data-as-text rule reaches it for that one file); its escape class
+is a module the ledger does not name yet, which only the scan reaches, so the
+real-file case changes such a module and a replica of its scan pins builtin.py.
+"""
+
+from __future__ import annotations
+
+import ast
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+
+from scripts import affected_tests
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+REASON_SURFACES = "tests/unit/network/test_reason_surfaces.py"
+NOTIFICATION_ISOLATION = "tests/unit/test_notification_isolation.py"
+
+#: The product and non-product files every synthetic tree carries.
+_BASE_FILES = {
+    "local_operator/__init__.py": "",
+    "local_operator/other.py": "X = 1\n",
+    "local_operator/tools/__init__.py": "",
+    "local_operator/tools/builtin.py": "def tool(): pass\n",
+    "local_operator/tools/fresh_surface.py": "def read(x): return x.reason\n",
+    "local_operator/tools/notes.md": "# notes\n",
+    "scripts/__init__.py": "",
+    "scripts/affected_tests.py": "pass\n",
+    "docs/guide.md": "# docs\n",
+    "tests/unit/other/test_other.py": "def test_o(): pass\n",
+}
+
+
+def _tree(root: Path, files: dict[str, str]) -> Path:
+    for rel, body in {**_BASE_FILES, **files}.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+    return root
+
+
+@pytest.fixture(autouse=True)
+def _no_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real guard list names files these trees lack; the tree-scan rule
+    is independent of it, and `tree_scans` excludes guard entries anyway."""
+    monkeypatch.setattr(affected_tests, "GUARD_TESTS", ())
+
+
+@pytest.fixture
+def real_scanners(tmp_path: Path) -> Path:
+    return _tree(
+        tmp_path,
+        {
+            rel: (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for rel in (REASON_SURFACES, NOTIFICATION_ISOLATION)
+        },
+    )
+
+
+#: `test_reason_surfaces.py`'s scan, as it spells it (`_ROOT` at module level,
+#: the walk inside a test), WITHOUT the ledger rows that name builtin.py.
+_REASON_SURFACES_SCAN = """
+import local_operator
+from pathlib import Path
+
+_ROOT = Path(local_operator.__file__).parent
+
+
+def test_every_reason_read_is_declared():
+    for path in sorted(_ROOT.rglob("*.py")):
+        assert ".reason" not in path.read_text() or True
+"""
+
+
+def test_a_builtin_change_selects_the_scanner_that_5026_missed(tmp_path: Path) -> None:
+    root = _tree(tmp_path, {REASON_SURFACES: _REASON_SURFACES_SCAN})
+    sel = affected_tests.select(root, ["local_operator/tools/builtin.py"])
+    assert REASON_SURFACES in sel.targets
+    assert sel.reasons[REASON_SURFACES] == "tree-scan guard (scans local_operator/)"
+    assert sel.tree_scans == (REASON_SURFACES,)
+
+
+def test_a_new_product_module_selects_the_real_reason_surfaces_scanner(real_scanners: Path) -> None:
+    # The real file names builtin.py, but not a module that starts reading
+    # `.reason` today: only its scan reaches that change.
+    sel = affected_tests.select(real_scanners, ["local_operator/tools/fresh_surface.py"])
+    assert REASON_SURFACES in sel.targets
+    assert sel.reasons[REASON_SURFACES] == "tree-scan guard (scans local_operator/)"
+    assert REASON_SURFACES in sel.tree_scans
+
+
+def test_a_scripts_change_selects_the_scanner_that_5024_missed(real_scanners: Path) -> None:
+    sel = affected_tests.select(real_scanners, ["scripts/affected_tests.py"])
+    assert NOTIFICATION_ISOLATION in sel.targets
+    # It also scans local_operator/ and tests/e2e; the reason names the place
+    # the changed path is actually under.
+    assert sel.reasons[NOTIFICATION_ISOLATION] == "tree-scan guard (scans scripts/)"
+    # Narrow: test_reason_surfaces scans local_operator/ only.
+    assert REASON_SURFACES not in sel.targets
+    assert sel.tree_scans == (NOTIFICATION_ISOLATION,)
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        pytest.param(["docs/guide.md"], id="docs-only"),
+        pytest.param(["tests/unit/other/test_other.py"], id="test-only"),
+        pytest.param(["local_operator/tools/notes.md"], id="non-python-product-file"),
+    ],
+)
+def test_docs_and_test_only_changes_select_no_scanner(
+    real_scanners: Path, paths: list[str]
+) -> None:
+    sel = affected_tests.select(real_scanners, paths)
+    assert sel.tree_scans == ()
+    # (A `.md` under tools/ may still select a test that names `tools/` in a
+    # path literal: that is the data-as-text rule, not this one.)
+    assert not [r for r in sel.reasons.values() if r.startswith("tree-scan")]
+    if paths != ["local_operator/tools/notes.md"]:
+        assert REASON_SURFACES not in sel.targets
+        assert NOTIFICATION_ISOLATION not in sel.targets
+
+
+def test_a_root_conftest_change_selects_every_product_scanner(real_scanners: Path) -> None:
+    sel = affected_tests.select(real_scanners, ["tests/conftest.py"])
+    assert sel.tree_scans == (REASON_SURFACES, NOTIFICATION_ISOLATION)
+
+
+def test_a_changed_scanner_keeps_its_changed_test_reason(real_scanners: Path) -> None:
+    sel = affected_tests.select(real_scanners, [REASON_SURFACES, "local_operator/other.py"])
+    assert sel.reasons[REASON_SURFACES] == "changed test file"
+    assert REASON_SURFACES in sel.tree_scans, "still counted: the rule reached it too"
+
+
+# A NEW scanner is picked up with no list edit. Each shape is a spelling found
+# on the tree (or the trap the shared `ci_scope` evaluator falls into); `hit` is
+# a path that must select it and `miss` one that must not.
+_SCANNERS = {
+    "literal-root": (
+        """
+        from pathlib import Path
+        ROOT = Path(__file__).resolve().parents[3]
+        def test_scan():
+            for path in (ROOT / "local_operator").rglob("*.py"):
+                path.read_text()
+        """,
+        "local_operator/other.py",
+        "scripts/affected_tests.py",
+        "local_operator/",
+    ),
+    "module-file-subpackage": (
+        """
+        from pathlib import Path
+        import local_operator.tools
+        def test_scan():
+            for path in Path(local_operator.tools.__file__).parent.glob("*.py"):
+                path.read_text()
+        """,
+        "local_operator/tools/builtin.py",
+        "local_operator/other.py",
+        "local_operator/tools/",
+    ),
+    "os-walk-filtering-py": (
+        """
+        import os
+        from pathlib import Path
+        SCRIPTS = os.path.join(os.path.dirname(__file__), "..", "..", "..", "scripts")
+        def test_scan():
+            for top, _dirs, names in os.walk(SCRIPTS):
+                assert all(n for n in names if n.endswith(".py"))
+        """,
+        "scripts/affected_tests.py",
+        "local_operator/other.py",
+        "scripts/",
+    ),
+    "loop-over-roots": (
+        """
+        from pathlib import Path
+        REPO = Path(__file__).resolve().parents[3]
+        STAGES = (REPO / "tests" / "e2e", REPO / "scripts")
+        def _population(stages=None):
+            for stage in STAGES if stages is None else stages:
+                yield from stage.rglob("*.py")
+        def test_scan():
+            assert list(_population()) is not None
+        """,
+        "scripts/affected_tests.py",
+        "local_operator/other.py",
+        "scripts/",
+    ),
+    "per-function-binding": (
+        # `ci_scope`'s evaluator maps `root` to its FIRST binding in the file
+        # (tests/), which would place the second scan outside the product.
+        """
+        from pathlib import Path
+        REPO = Path(__file__).resolve().parents[3]
+        def test_tests_tree():
+            root = REPO / "tests"
+            assert list(root.rglob("*.py"))
+        def test_product_tree():
+            root = REPO / "local_operator"
+            assert list(root.rglob("*.py"))
+        """,
+        "local_operator/other.py",
+        "docs/guide.md",
+        "local_operator/",
+    ),
+    "unresolved-fixture-fails-closed": (
+        """
+        def test_scan(product_root):
+            assert list(product_root.rglob("*.py"))
+        """,
+        "scripts/affected_tests.py",
+        "local_operator/tools/notes.md",
+        "an unresolved *.py root, read as local_operator/ and scripts/",
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_SCANNERS))
+def test_a_new_scanner_is_detected_without_a_list_edit(tmp_path: Path, shape: str) -> None:
+    body, hit, miss, place = _SCANNERS[shape]
+    new = "tests/unit/fresh/test_new_scanner.py"
+    root = _tree(tmp_path, {new: textwrap.dedent(body)})
+    sel = affected_tests.select(root, [hit])
+    assert sel.reasons.get(new) == f"tree-scan guard (scans {place})"
+    assert sel.tree_scans == (new,)
+    assert new not in affected_tests.select(root, [miss]).targets
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            "def test_t(tmp_path):\n    assert not list(tmp_path.rglob('*.py'))\n", id="tmp_path"
+        ),
+        pytest.param(
+            "from pathlib import Path\n"
+            "def test_t():\n"
+            "    assert list((Path(__file__).parent).rglob('*.py'))\n",
+            id="its-own-test-dir",
+        ),
+        pytest.param(
+            "def test_t(somewhere):\n    assert list(somewhere.iterdir())\n",
+            id="unresolved-any-file-walk",
+        ),
+        pytest.param(
+            "import ast\ndef test_t():\n    assert list(ast.walk(ast.parse('x = 1')))\n",
+            id="ast-walk",
+        ),
+    ],
+)
+def test_scans_outside_the_product_are_not_tree_scan_guards(tmp_path: Path, body: str) -> None:
+    root = _tree(tmp_path, {"tests/unit/fresh/test_t.py": body})
+    sel = affected_tests.select(root, ["local_operator/other.py", "scripts/affected_tests.py"])
+    assert sel.tree_scans == ()
+
+
+def test_the_evidence_and_listing_name_the_tree_scan_count(
+    real_scanners: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sel = affected_tests.select(real_scanners, ["local_operator/tools/fresh_surface.py"])
+    md = affected_tests.evidence_markdown(
+        base="a" * 40,
+        head="b" * 40,
+        selection=sel,
+        command=["pytest"],
+        rc=0,
+        counts={"passed": 1},
+        wall=1.0,
+    )
+    assert "(guards included: 0/0; tree-scan guards: 2)" in md
+    rc = affected_tests.main(
+        [
+            "--root",
+            str(real_scanners),
+            "--python",
+            sys.executable,
+            "local_operator/tools/fresh_surface.py",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "(tree-scan guards: 2)" in out
+    assert f"{REASON_SURFACES}  # tree-scan guard (scans local_operator/)" in out
+
+
+# --- review round 1 on #5042: Python scans that do not spell `*.py` ---------
+#
+# Each shape reads product Python without a `*.py` pattern. At a2026b271 all
+# four were dropped by the detector AND passed by the text ratchet. `hits` must
+# select it, `miss` must not; `place` is the reason's place.
+_ANY = "an unresolved *.py root, read as local_operator/ and scripts/"
+_PY_SCANS_WITHOUT_A_PY_PATTERN = {
+    "any-file-walk-filtering-py-suffix": (
+        """
+        def test_scan(product_root):
+            for p in product_root.rglob("*"):
+                if p.suffix == ".py":
+                    p.read_text()
+        """,
+        ["local_operator/tools/builtin.py", "scripts/tool.py"],
+        "local_operator/tools/notes.md",
+        _ANY,
+    ),
+    "helper-root-glob-endswith-py": (
+        """
+        from tests.unit.helpers import PRODUCT
+        def test_scan():
+            for p in PRODUCT.glob("**/*"):
+                if str(p).endswith(".py"):
+                    p.read_text()
+        """,
+        ["local_operator/tools/builtin.py", "scripts/tool.py"],
+        "local_operator/tools/notes.md",
+        _ANY,
+    ),
+    "bare-walk-from-os": (
+        """
+        from os import walk
+        from pathlib import Path
+        ROOT = Path(__file__).resolve().parents[3]
+        def test_scan():
+            for top, _dirs, names in walk(ROOT / "local_operator"):
+                assert all(n.endswith(".py") for n in names) or True
+        """,
+        ["local_operator/tools/builtin.py"],
+        "scripts/tool.py",
+        "local_operator/",
+    ),
+    "pkgutil-walk-packages-importing-each": (
+        """
+        import importlib
+        import pkgutil
+        import local_operator
+        def test_scan():
+            for info in pkgutil.walk_packages(local_operator.__path__, "local_operator."):
+                importlib.import_module(info.name)
+        """,
+        ["local_operator/tools/builtin.py"],
+        "scripts/tool.py",
+        "local_operator/",
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_PY_SCANS_WITHOUT_A_PY_PATTERN))
+def test_a_python_scan_without_a_py_pattern_is_selected(tmp_path: Path, shape: str) -> None:
+    body, hits, miss, place = _PY_SCANS_WITHOUT_A_PY_PATTERN[shape]
+    new = "tests/unit/fresh/test_new_scanner.py"
+    root = _tree(tmp_path, {new: textwrap.dedent(body)})
+    for hit in hits:
+        sel = affected_tests.select(root, [hit])
+        assert sel.reasons.get(new) == f"tree-scan guard (scans {place})", hit
+        assert sel.tree_scans == (new,)
+    assert new not in affected_tests.select(root, [miss]).targets
+    # Placed, so the ratchet has nothing to report.
+    assert affected_tests.tree_scan_audit(new, textwrap.dedent(body), root) == []
+
+
+@pytest.mark.parametrize("shape", sorted(_PY_SCANS_WITHOUT_A_PY_PATTERN))
+def test_the_ratchet_flags_each_python_scan_the_detector_misplaces(
+    tmp_path: Path, shape: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ratchet audits the detector's own scan list, so a scan it fails to
+    place (simulated: every directory evaluates to tests/) is REPORTED, never
+    passed because its spelling is not `rglob("*.py")`."""
+    body = textwrap.dedent(_PY_SCANS_WITHOUT_A_PY_PATTERN[shape][0])
+    new = "tests/unit/fresh/test_new_scanner.py"
+    root = _tree(tmp_path, {new: body})
+    monkeypatch.setattr(affected_tests._TreeScans, "places", lambda self, expr, hops=8: {"tests"})
+    assert affected_tests.select(root, ["local_operator/tools/builtin.py"]).tree_scans == ()
+    flagged = affected_tests.tree_scan_audit(new, body, root)
+    assert [place for _line, _api, place in flagged] == ["tests"]
+
+
+def test_a_local_walk_helper_and_ast_walk_are_not_scans(tmp_path: Path) -> None:
+    body = textwrap.dedent("""
+        from ast import walk as ast_walk
+        from ast import walk
+        import ast
+        def walk_tree(x):
+            return x
+        def test_t():
+            tree = ast.parse("import os")
+            assert list(walk(tree)) and list(ast_walk(tree))
+            assert walk_tree(".py")
+        """)
+    new = "tests/unit/fresh/test_t.py"
+    root = _tree(tmp_path, {new: body})
+    assert affected_tests.select(root, ["local_operator/tools/builtin.py"]).tree_scans == ()
+    assert affected_tests.tree_scan_audit(new, body, root) == []
+
+
+GUIDES = "tests/unit/guides/test_guides.py"
+
+
+def test_a_skill_markdown_change_selects_the_guides_scan_of_md_beside_py(tmp_path: Path) -> None:
+    """m1: one loop scans `*.py` AND `*.md` from an unresolved root; the
+    detector failed it closed for `.py` but dropped `.md`, so a SKILL.md edit
+    with a dangling `guide://` reference never selected test_guides.py."""
+    root = _tree(tmp_path, {GUIDES: (REPO_ROOT / GUIDES).read_text(encoding="utf-8")})
+    skill = "local_operator/skills/builtin/browser-qa/SKILL.md"
+    sel = affected_tests.select(root, [skill])
+    assert sel.reasons.get(GUIDES) == f"tree-scan guard (scans {_ANY})"
+    assert GUIDES in sel.tree_scans
+    # Narrow still: a docs/ markdown change is not under a product root.
+    assert GUIDES not in affected_tests.select(root, ["docs/guide.md"]).targets
+
+
+def test_an_unresolved_scan_of_only_non_python_files_is_still_dropped(tmp_path: Path) -> None:
+    body = textwrap.dedent("""
+        def test_t(somewhere):
+            assert not list(somewhere.glob("*.json"))
+            assert "x.py"
+        """)
+    root = _tree(tmp_path, {"tests/unit/fresh/test_t.py": body})
+    sel = affected_tests.select(root, ["local_operator/tools/builtin.py", "local_operator/a.json"])
+    assert sel.tree_scans == ()
+
+
+def test_the_ratchet_checks_each_scan_call_not_each_file(tmp_path: Path) -> None:
+    """m2: one placed scan used to exempt the whole file."""
+    body = textwrap.dedent("""
+        from pathlib import Path
+        REPO = Path(__file__).resolve().parents[3]
+        def test_product():
+            assert list((REPO / "local_operator").rglob("*.py"))
+        def test_elsewhere():
+            assert list((REPO / "tests" / "e2e").rglob("*.py"))
+        """)
+    new = "tests/unit/fresh/test_t.py"
+    root = _tree(tmp_path, {new: body})
+    assert affected_tests.select(root, ["local_operator/other.py"]).tree_scans == (new,)
+    assert affected_tests.tree_scan_audit(new, body, root) == [(7, "rglob", "tests/e2e")]
+
+
+@pytest.mark.parametrize(
+    ("root_expr", "scanner"),
+    [
+        pytest.param("Path(pwd.getpwuid(os.getuid()).pw_dir) / 'w'", False, id="pw_dir"),
+        pytest.param("Path.home() / 'w'", False, id="home"),
+        pytest.param("Path(os.environ['OSWORLD_INPUTS_ROOT'])", False, id="environ-item"),
+        pytest.param(
+            "Path(os.environ.get('OSWORLD_INPUTS_ROOT', Path.home() / 'w'))",
+            False,
+            id="environ-get-home-default",
+        ),
+        pytest.param("Path(os.getenv('X') or '/srv/w')", False, id="getenv-absolute"),
+        pytest.param(
+            "Path(os.environ.get('ROOT', REPO / 'scripts'))", True, id="environ-get-product-default"
+        ),
+    ],
+)
+def test_machine_roots_are_outside_the_product(
+    tmp_path: Path, root_expr: str, scanner: bool
+) -> None:
+    """m3: the osworld tests read a checkout under the user's home (or an env
+    override), never the repository; an env override whose DEFAULT is a
+    product root is still a product scanner."""
+    body = (
+        "import os\nimport pwd\nfrom pathlib import Path\n"
+        "REPO = Path(__file__).resolve().parents[3]\n"
+        f"def test_t():\n    root = {root_expr}\n    assert list(root.rglob('*.py'))\n"
+    )
+    new = "tests/unit/fresh/test_t.py"
+    root = _tree(tmp_path, {new: body})
+    sel = affected_tests.select(root, ["scripts/affected_tests.py"])
+    assert sel.tree_scans == ((new,) if scanner else ())
+    assert affected_tests.tree_scan_audit(new, body, root) == []
+
+
+# --- N3 (review round 2 on #5042): filters the detector could not see --------
+#
+# Each walk's root is unresolved (an imported helper constant) and its `.py`
+# filter is spelled where f1e7b3544 did not look: a module constant, or a
+# same-file caller of the function that walks. Each was dropped (`None, []`).
+# A filter in an imported predicate or another file's caller is still unseen:
+# `test_the_unseen_walks_in_tests_unit_are_pinned` counts those walks.
+_PY_CONSTANT = 'from tests.unit.helpers import PRODUCT\nPY = ".py"\n'
+_CLASSIFIED_PY_FILTERS = {
+    "constant-suffix-eq": _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            for p in PRODUCT.rglob("*"):
+                if p.suffix == PY:
+                    p.read_text()
+        """),
+    "constant-endswith": _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            assert [p for p in PRODUCT.glob("**/*") if str(p).endswith(PY)]
+        """),
+    "constant-fstring-pattern": _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            assert list(PRODUCT.rglob(f"*{PY}"))
+        """),
+    "constant-concat-pattern": _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            assert list(PRODUCT.rglob("*" + PY))
+        """),
+    "filter-in-the-caller": textwrap.dedent("""
+        from tests.unit.helpers import PRODUCT
+        def _files(root):
+            return list(root.rglob("*"))
+        def test_scan():
+            for p in _files(PRODUCT):
+                if p.suffix == ".py":
+                    p.read_text()
+        """),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_CLASSIFIED_PY_FILTERS))
+def test_a_py_filter_through_a_constant_or_a_caller_is_a_python_scan(
+    tmp_path: Path, shape: str
+) -> None:
+    body = _CLASSIFIED_PY_FILTERS[shape]
+    new = "tests/unit/fresh/test_new_scanner.py"
+    root = _tree(tmp_path, {new: body})
+    for hit in ("local_operator/tools/builtin.py", "scripts/tool.py"):
+        sel = affected_tests.select(root, [hit])
+        assert sel.reasons.get(new) == f"tree-scan guard (scans {_ANY})", hit
+        assert sel.tree_scans == (new,)
+    # Classified as `*.py`, not merely failed closed as any file: a product
+    # markdown change is not one it reads.
+    assert new not in affected_tests.select(root, ["local_operator/tools/notes.md"]).targets
+    assert affected_tests.tree_scan_audit(new, body, root) == []
+
+
+# --- what the `+` fold must not read (N3 delta check on 8e738746b) -----------
+#
+# A `+` of lists or tuples is no string: 8e738746b folded `("*.py",) +
+# ("*.md",)` into the one pattern "*.py*.md", which matches no file, so these
+# scans of local_operator/ (selected at f1e7b3544, the pattern unread as `*`)
+# stopped being selected.
+_SEQUENCE_JOINS = {
+    "tuple-join-constant": """
+        import local_operator
+        from pathlib import Path
+        PKG = Path(local_operator.__file__).parent
+        PATTERNS = ("*.py",) + ("*.md",)
+        def test_scan():
+            for pattern in PATTERNS:
+                for p in PKG.rglob(pattern):
+                    p.read_text()
+        """,
+    "list-join-loop": """
+        import local_operator
+        from pathlib import Path
+        PKG = Path(local_operator.__file__).parent
+        def test_scan():
+            for pattern in ["*.py"] + ["*.md"]:
+                for p in PKG.rglob(pattern):
+                    p.read_text()
+        """,
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_SEQUENCE_JOINS))
+def test_a_list_or_tuple_join_is_not_folded_into_one_pattern(tmp_path: Path, shape: str) -> None:
+    new = "tests/unit/fresh/test_new_scanner.py"
+    root = _tree(tmp_path, {new: textwrap.dedent(_SEQUENCE_JOINS[shape])})
+    sel = affected_tests.select(root, ["local_operator/tools/builtin.py"])
+    assert sel.reasons.get(new) == "tree-scan guard (scans local_operator/)"
+    assert sel.tree_scans == (new,)
+
+
+def test_a_string_loop_variable_still_folds(tmp_path: Path) -> None:
+    """The loop target is an ELEMENT of `(PY, ".md")`, a string: the guard
+    above must not read it as the tuple itself."""
+    body = _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            for ext in (PY, ".md"):
+                assert list(PRODUCT.rglob("*" + ext))
+        """)
+    rel = "tests/unit/fresh/test_new_scanner.py"
+    (scan,) = affected_tests._TreeScans(rel, ast.parse(body), tmp_path).scans()
+    assert sorted(glob for _places, glob in scan.entries) == ["*.md", "*.py"]
+
+
+def test_a_fold_past_its_limit_falls_back_fast(tmp_path: Path) -> None:
+    """8 values doubled three times is 8**8 strings (past 1 GiB at
+    8e738746b): past `_FOLD_LIMIT` the pattern is unread, so it keeps `*`."""
+    bindings = "".join(f'A = "{i}"\n' for i in range(8))
+    body = (
+        "from tests.unit.helpers import ROOT\n"
+        + bindings
+        + "B = A + A\nC = B + B\nD = C + C\n"
+        + "def test_scan():\n    assert list(ROOT.rglob(D))\n"
+    )
+    rel = "tests/unit/fresh/test_new_scanner.py"
+    started = time.monotonic()
+    scans = affected_tests._TreeScans(rel, ast.parse(body), tmp_path).scans()
+    assert time.monotonic() - started < 1.0
+    assert [scan.entries for scan in scans] == [((frozenset({affected_tests._UNRESOLVED}), "*"),)]
+    # At the limit (8 x 8 = 64) the fold is still read.
+    tree = ast.parse(bindings + "B = A + A\n")
+    last = tree.body[-1]
+    assert isinstance(last, ast.Assign)
+    folded = affected_tests._TreeScans(rel, tree, tmp_path)._strings(last.value)
+    assert folded is not None and len(folded) == affected_tests._FOLD_LIMIT
+
+
+# --- the ratchet over the real tree -------------------------------------------
+
+#: Python scans (`tree_scan_audit`: per CALL, on the detector's own scan list)
+#: the detector places outside the product, as `(file, place)`, each reviewed.
+#: A new entry needs the same review: a scanner the detector misplaces would
+#: otherwise never be selected by a product change.
+_REVIEWED_NON_PRODUCT = {
+    (
+        "tests/unit/evaluation/adapters/osworld/test_dependencies.py",
+        "benchmarks/osworld_v2_adapter/src/evaluation_examples",
+    ): "the vendored OSWorld task corpus",
+    ("tests/unit/test_no_select_select.py", "tests/unit"): "its tests/unit half",
+    ("tests/unit/test_notification_isolation.py", "tests"): "its tests/e2e half",
+    # `parents[2]` is tests/.
+    ("tests/unit/tools/test_ask_tool.py", "tests"): "the test tree",
+    (
+        "tests/unit/tui/test_host_speed_settings_rendered.py",
+        "test-artifacts/tui-proof",
+    ): "its own rendered SVG/JSON proof artifacts",
+    # `Path(__file__).parent.parent.parent` is tests/, so this scans
+    # tests/local_operator/tui, which does not exist (the guard is vacuous;
+    # reported, out of scope here).
+    ("tests/unit/tui/test_liveness_reader.py", "tests/local_operator/tui"): "missing directory",
+}
+
+
+def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
+    root = REPO_ROOT.resolve()
+    unplaced: set[tuple[str, str]] = set()
+    for rel in affected_tests._unit_test_files(root):
+        text = (root / rel).read_text(encoding="utf-8")
+        for _line, _api, place in affected_tests.tree_scan_audit(rel, text, root):
+            unplaced.add((rel, place))
+    # Equality, so a reviewed entry that starts being placed (or is deleted)
+    # is removed here rather than silently exempting its replacement.
+    assert sorted(unplaced) == sorted(_REVIEWED_NON_PRODUCT)
+
+
+#: Walks (scan calls) the detector drops unseen: an unresolved root, no `.py`
+#: filter it can see, an open name pattern (`*`). A `.py` filter in an imported
+#: predicate or another file's caller would make one a product scanner (see
+#: the section comment in scripts/affected_tests.py). Counted 2026-12-10.
+#: 415 -> 416 after main's #5035: tests/unit/network/test_mesh_send_queue.py
+#: `self.root.rglob("audit.jsonl*")` reads the test's own isolated config root
+#: (a tmp dir), not product code -- checked, so re-pinned rather than selected.
+_UNSEEN_WALKS = 416
+
+
+def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
+    root, unseen = REPO_ROOT.resolve(), 0
+    for rel in affected_tests._unit_test_files(root):
+        source = (root / rel).read_text(encoding="utf-8")
+        if affected_tests._TREE_SCAN_HINT.search(source):
+            for scan in affected_tests._TreeScans(rel, ast.parse(source), root).scans():
+                unseen += not scan.python and any(
+                    affected_tests._UNRESOLVED in places and glob.endswith("*")
+                    for places, glob in scan.entries
+                )
+    assert unseen == _UNSEEN_WALKS, (
+        f"{unseen} unresolved-root walks with no visible .py filter, pinned at "
+        f"{_UNSEEN_WALKS}: a new such walk needs someone to check whether it scans "
+        "product code (then select it or re-pin); a removed one just re-pins"
+    )
+
+
+@pytest.mark.parametrize(
+    ("rel", "changed", "place"),
+    [
+        (REASON_SURFACES, "local_operator/tools/builtin.py", "local_operator/"),
+        (NOTIFICATION_ISOLATION, "scripts/affected_tests.py", "scripts/"),
+    ],
+)
+def test_the_two_missed_gates_are_detected_on_the_real_tree(
+    rel: str, changed: str, place: str
+) -> None:
+    root = REPO_ROOT.resolve()
+    scans = affected_tests._index(rel, (root / rel).read_text(encoding="utf-8"), root)[2]
+    hit = affected_tests._tree_scan_hit(scans, [changed])
+    assert hit is not None and affected_tests._describe_place(hit) == place

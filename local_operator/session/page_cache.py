@@ -246,6 +246,7 @@ class PageKey:
     limit: int
     mtime: float = 0.0
     archive_generation: compression.ArchiveGeneration | None = None
+    visible_only: bool = False
 
 
 def page_key(
@@ -257,6 +258,7 @@ def page_key(
     before: int | None = None,
     after: int | None = None,
     limit: int = 100,
+    visible_only: bool = False,
 ) -> PageKey | None:
     """``directory``'s current page key, or ``None`` when its journal is absent.
 
@@ -285,6 +287,7 @@ def page_key(
         after=after,
         limit=limit,
         archive_generation=(path.name, compression.journal_file_stamp(stat)) if codec else None,
+        visible_only=visible_only,
     )
 
 
@@ -491,6 +494,7 @@ async def _read_and_publish(
     before: int | None,
     after: int | None,
     limit: int,
+    visible_only: bool,
 ) -> TranscriptPage:
     """The one read behind a key, published only if the file did not move.
 
@@ -527,6 +531,7 @@ async def _read_and_publish(
             after=after,
             limit=limit,
             cursor_offset_hint=offset_hint,
+            visible_only=visible_only,
         )
         if key is None:
             return page, None
@@ -547,6 +552,7 @@ async def _read_and_publish(
             before=before,
             after=after,
             limit=limit,
+            visible_only=visible_only,
         )
         == key
     ):
@@ -563,6 +569,7 @@ async def load_transcript_page(
     before: int | None = None,
     after: int | None = None,
     limit: int = 100,
+    visible_only: bool = False,
 ) -> TranscriptPage:
     """A cached, single-flighted :func:`read_transcript_page`.
 
@@ -590,6 +597,7 @@ async def load_transcript_page(
         before=before,
         after=after,
         limit=limit,
+        visible_only=visible_only,
     )
     if key is not None:
         cached = _PAGE_CACHE.get(key)
@@ -615,7 +623,17 @@ async def load_transcript_page(
         return await asyncio.shield(flight[1])
     read_at = time.monotonic()
     task = asyncio.create_task(
-        _read_and_publish(key, directory, before_id, through_id, around_id, before, after, limit)
+        _read_and_publish(
+            key,
+            directory,
+            before_id,
+            through_id,
+            around_id,
+            before,
+            after,
+            limit,
+            visible_only,
+        )
     )
     if key is not None:
         _FLIGHTS[key] = (loop, task)

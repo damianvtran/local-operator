@@ -40,9 +40,33 @@ def test_the_envelope_names_id_counts_clock_and_cancel() -> None:
     lines = text.splitlines()
     assert lines[0] == (f"(monitor) 'loom-pr-1710' m1 (via bash): 3 changes at {clock} — check 41.")
     assert lines[1] == 'Cancel with monitor({op:"cancel",id:"m1"}) once its goal is met.'
-    assert lines[2] == ""
-    assert lines[3] == "Diff vs the previous check:"
-    assert lines[4].startswith("+2/-1 changed lines")
+    assert lines[2] == (
+        "Quiet monitor (notify: false): handle in chat or call no_reply(); "
+        'call notify(key="monitor:m1") only on failures or operator-actionable issues.'
+    )
+    assert lines[3] == ""
+    assert lines[4] == "Diff vs the previous check:"
+    assert lines[5].startswith("+2/-1 changed lines")
+
+
+def test_posture_cues_reflect_notify_flag_and_strip_from_human_headline() -> None:
+    from local_operator.harness.rows import monitor_receipt_headline
+
+    quiet_text = format_monitor_delivery_text(delivery(notify=False))
+    assert "Quiet monitor (notify: false):" in quiet_text
+    assert 'notify(key="monitor:m1")' in quiet_text
+    quiet_headline = monitor_receipt_headline(quiet_text)
+    assert "Quiet monitor" not in quiet_headline
+    assert "no_reply" not in quiet_headline
+    assert "'loom-pr-1710' m1" in quiet_headline
+
+    notifying_text = format_monitor_delivery_text(delivery(notify=True))
+    assert "Notifying monitor: call no_reply() if no action is needed;" in notifying_text
+    assert 'notify(key="monitor:m1")' in notifying_text
+    notifying_headline = monitor_receipt_headline(notifying_text)
+    assert "Notifying monitor" not in notifying_headline
+    assert "no_reply" not in notifying_headline
+    assert "'loom-pr-1710' m1" in notifying_headline
 
 
 def test_a_bash_named_monitor_omits_the_source_note() -> None:

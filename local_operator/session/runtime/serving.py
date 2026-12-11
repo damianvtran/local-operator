@@ -93,7 +93,11 @@ if TYPE_CHECKING:
     from local_operator.session.runtime.publication import PublicationGate
 
 from local_operator.mobile.command_reservation import CommandReservations
-from local_operator.mobile.projection import ProjectionFold
+from local_operator.mobile.projection import (
+    ProjectionFold,
+    bind_owner_identity,
+    effective_owner_identity,
+)
 from local_operator.mobile.types import (
     PendingRequest,
     SessionProjection,
@@ -425,7 +429,7 @@ _ASK_REFRESH_MIN_S = 1.0
 #: connection's switch costs milliseconds, and a deeper pool would mostly hold
 #: idle threads. Lazy because most runtimes never switch, and the test suite
 #: builds hundreds of handles that never do.
-_SWITCH_EXECUTOR_WORKERS = 2
+_SWITCH_EXECUTOR_WORKERS = 6
 
 #: One queue-plus-resolution budget, shorter than the attach ACK deadline.
 #: HTTP read timeouts bound idle reads, not a trickling complete listing, and
@@ -1347,6 +1351,32 @@ class ServingSessionHandle(SessionHandle):
     #: Keeping this explicit also lets the capability-surface audit distinguish
     #: an intentional disabled capability from a handle that forgot to answer.
     live_inbox_drain: bool = False
+    #: True when ``prompt``/``steer`` resolve pre-staged ``AttachmentStore`` image
+    #: digest refs via ``stat`` at admission and hydrate bytes post-admission.
+    supports_image_refs: bool = True
+
+    def _unresolved_attachment_error(self) -> ValueError:
+        """The admission refusal for a stored attachment that did not resolve.
+
+        A widened team definition names what widened and its one-step repair
+        (``Session.attachment_refusal_detail``, move_team "Local
+        re-derivation"), so exec, the desktop and an attached viewer can show
+        it. Other verified held-team refusals use localized copy, never in
+        place of widening detail.
+        """
+        from local_operator.session.errors import AttachmentUnavailable
+
+        detail = getattr(self._session, "attachment_refusal_detail", "")
+        copy = (
+            getattr(self._session, "_unresolved_team_restore_copy", None)
+            if getattr(self._session, "active_team", None) is None
+            and not getattr(self._session, "_unresolved_agent", "")
+            and getattr(self._session, "_unresolved_team", "")
+            else None
+        )
+        return AttachmentUnavailable(
+            detail=detail if isinstance(detail, str) else "", team_restore_copy=copy
+        )
 
     def __init__(
         self,
@@ -1518,6 +1548,7 @@ class ServingSessionHandle(SessionHandle):
             model_selector=_selector(session),
             effort=_current_effort(session),
             effort_ladder=_ladder(session),
+            effective_identity=effective_owner_identity(session),
         )
         # THE ASK GATE's mode, read where the session is at hand (design
         # docs/design/ask-gate.md §3 row 8): the serving layer that builds the
@@ -1614,6 +1645,11 @@ class ServingSessionHandle(SessionHandle):
         self._rehome_retry_task: asyncio.Task[None] | None = None
         # request_id -> Future the gate/ask call is parked on.
         self._pending_futures: dict[str, asyncio.Future[Any]] = {}
+        # request_id -> gate kind ("approval" | "ask") for local inbox rows
+        # minted by this runtime handle so teardown/exit can dismiss any row
+        # whose gate did not finish its own ``finally`` block.
+        self._active_gate_items: dict[str, str] = {}
+        self._gate_clear_task: asyncio.Task[None] | None = None
         #: Set by :meth:`refuse_gates_for_exit` once a SIGNAL has committed this
         #: runtime to leaving: every gate opened afterwards answers at once with
         #: the deny/escape answer instead of parking. See that method for why;
@@ -1857,6 +1893,16 @@ class ServingSessionHandle(SessionHandle):
         from local_operator.network.credentials import effective as _effective
 
         self._remove_access_listener = _effective.add_listener(self._on_access_receipt)
+        # Unsubscribe and reap handle-owned background work automatically if the
+        # underlying session is disposed directly without going through
+        # ``ServingSessionHandle.dispose()``: otherwise ``effective._listeners``
+        # and the supplements sweep task retain strong references to this handle
+        # (and through it the disposed ``Session`` and ``Transcript``).
+        add_dispose_hook = getattr(self._session, "add_dispose_hook", None)
+        if callable(add_dispose_hook):
+            add_dispose_hook(self.close_access_listener)
+            add_dispose_hook(self.close_secret_registration)
+            add_dispose_hook(self._supplements.cancel)
         # Last, so a handle that could not be fully built never leaves a live
         # registration behind (see :meth:`_register_secret_session`). The call
         # is synchronous and can stall the loop for up to ``STARTUP_TIMEOUT_S``
@@ -1943,12 +1989,14 @@ class ServingSessionHandle(SessionHandle):
             # second one after the operator dismissed the first, or a parallel
             # batch opening two at once — are two waits, and keying on the tool
             # collapsed them into one row that could never come back.
-            await self._raise_gate_item("approval", tool_name, description, request_id)
-            # Read ONCE, here: `asyncio.wait_for` fixes its deadline when the
-            # wait begins, so this is the wait that applies even if a surface
-            # attaches later and flips the policy (see `_record_gate_timeout`).
-            timeout_s = self._gate_timeout_s()
+            self._active_gate_items[request_id] = "approval"
+            timeout_s: float | None = None
             try:
+                await self._raise_gate_item("approval", tool_name, description, request_id)
+                # Read ONCE, here: `asyncio.wait_for` fixes its deadline when the
+                # wait begins, so this is the wait that applies even if a surface
+                # attaches later and flips the policy (see `_record_gate_timeout`).
+                timeout_s = self._gate_timeout_s()
                 return await asyncio.wait_for(future, timeout=timeout_s)
             except TimeoutError:
                 await self._record_gate_timeout(tool_name, description, waited_s=timeout_s or 0.0)
@@ -1958,6 +2006,8 @@ class ServingSessionHandle(SessionHandle):
                 self._fold.pop_pending(request_id)
                 self._notify()
                 self._announce_settled()
+                await self._clear_gate_item("approval", request_id)
+                self._active_gate_items.pop(request_id, None)
 
         async def ask_gate(questions: list[Any]) -> dict[str, list[str]] | None:
             if not questions:
@@ -2041,11 +2091,13 @@ class ServingSessionHandle(SessionHandle):
                 # with the SAME empty detail a secret question gets — the
                 # shared vocabulary names the wait, never the credential. The
                 # per-question ``request_id`` is the wait this row belongs to.
-                await self._raise_gate_item("ask", prose, announced, request_id)
-                # Read once per question, for the same reason as the approval
-                # gate: the deadline `wait_for` enforces is fixed right here.
-                timeout_s = self._gate_timeout_s()
+                self._active_gate_items[request_id] = "ask"
+                timeout_s: float | None = None
                 try:
+                    await self._raise_gate_item("ask", prose, announced, request_id)
+                    # Read once per question, for the same reason as the approval
+                    # gate: the deadline `wait_for` enforces is fixed right here.
+                    timeout_s = self._gate_timeout_s()
                     answer = await asyncio.wait_for(future, timeout=timeout_s)
                 except TimeoutError:
                     await self._record_gate_timeout(
@@ -2061,6 +2113,8 @@ class ServingSessionHandle(SessionHandle):
                     self._fold.pop_pending(request_id)
                     self._notify()
                     self._announce_settled()
+                    await self._clear_gate_item("ask", request_id)
+                    self._active_gate_items.pop(request_id, None)
                 if not answer:
                     # The user answered nothing on this question. On the FIRST
                     # question that is "escaped" — fall back to the model's
@@ -2357,6 +2411,21 @@ class ServingSessionHandle(SessionHandle):
         if self._unsubscribe_config_watch is not None:
             return
         self._unsubscribe_config_watch = watcher.subscribe(self._on_config_change)
+        # Unsubscribe if the session is disposed directly without going through
+        # ``ServingSessionHandle.dispose()``, matching the access listener above.
+        add_dispose_hook = getattr(self._session, "add_dispose_hook", None)
+        if callable(add_dispose_hook):
+            add_dispose_hook(self._close_config_watch)
+
+    def _close_config_watch(self) -> None:
+        """Detach the config watcher subscription. Idempotent and non-raising."""
+        unsubscribe = self._unsubscribe_config_watch
+        self._unsubscribe_config_watch = None
+        if unsubscribe is not None:
+            try:
+                unsubscribe()
+            except Exception:  # noqa: BLE001 — teardown must not fail on an unsubscribe
+                logger.debug("config watcher unsubscribe failed", exc_info=True)
 
     def _on_config_change(self, change: Any) -> None:
         """Move the gate to the mode on disk; the next DECISION sees it.
@@ -2714,9 +2783,7 @@ class ServingSessionHandle(SessionHandle):
         self.close_secret_registration()
         if self._goal_loop is not None:
             await self._goal_loop.cancel()
-        if self._unsubscribe_config_watch is not None:
-            self._unsubscribe_config_watch()
-            self._unsubscribe_config_watch = None
+        self._close_config_watch()
         drain = self._prompt_drain_task
         if drain is not None and not drain.done():
             drain.cancel()
@@ -2749,6 +2816,12 @@ class ServingSessionHandle(SessionHandle):
         self._unsubscribe_admitted_commands()
         self._command_reservations.clear()
         self._accepted_steers.clear()
+        self._deny_pending_gates()
+        gate_clear = self._gate_clear_task
+        if gate_clear is not None and not gate_clear.done():
+            await asyncio.gather(gate_clear, return_exceptions=True)
+        self._gate_clear_task = None
+        await self._clear_active_gate_items()
         await self._session.dispose()
 
     def is_busy(self, *, _exclude_task: asyncio.Task[Any] | None = None) -> bool:
@@ -4101,7 +4174,12 @@ class ServingSessionHandle(SessionHandle):
         settled, for the log.
         """
         self._gates_closed_for_exit = True
-        return self._deny_pending_gates()
+        denied = self._deny_pending_gates()
+        if self._active_gate_items and not self._loop.is_closed():
+            # Schedule dismissal for any runtime-minted gate rows whose wait
+            # may not unwind before exit; ``dispose`` awaits completion.
+            self._loop.call_soon_threadsafe(self._schedule_exit_gate_clear)
+        return denied
 
     def reopen_gates_after_yield(self) -> None:
         """Let gates park again: an unattended signal drain admitted the owner's prompt.
@@ -4323,6 +4401,26 @@ class ServingSessionHandle(SessionHandle):
     # The class docstring states the contract and which method is served by
     # which mechanism; :meth:`_check_loop_thread` states what happens when a hop
     # is impossible.
+
+    def attention_revision(self) -> tuple[int, int, int] | None:
+        """Read-only, thread-safe change token for ``RuntimeServer._attention_loop``.
+
+        Invoked off-loop via ``asyncio.to_thread`` so an idle runtime avoids
+        hopping to the session loop when ``attention.db`` is unchanged.
+        ``AttentionStore.revision()`` opens and closes a dedicated ``mode=ro``
+        SQLite connection per call (no file creation, mutation, or FD retention)
+        and tracks publishes, receipt acknowledgements, and heal mutations.
+        Returns ``None`` while a session has a deferred republish due so the
+        caller falls through to :meth:`refresh_attention` and wakes the ladder.
+        """
+        session = getattr(self, "_session", None)
+        if getattr(session, "_attention_republish_due", False):
+            return None
+        from local_operator.session.attention import AttentionStore
+
+        cfg = getattr(self, "_config_dir", None)
+        path = Path(cfg) / "attention.db" if cfg is not None else None
+        return AttentionStore(path).revision()
 
     @_on_session_loop
     async def refresh_attention(self) -> dict[str, Any]:
@@ -4651,14 +4749,21 @@ class ServingSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, self._session, self._notify, self._loop
         )
+        unsubscribe_identity = bind_owner_identity(self._fold, self._session, on_projection)
         unsubscribe_events = self._session.subscribe(handler)
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_identity()
             unsubscribe_events()
 
         try:
-            self._fold.fold_history(self._session.history())
+            from local_operator.mobile.durable import invocation_start_ids_for_session
+
+            self._fold.fold_history(
+                self._session.history(),
+                invocation_start_message_ids=invocation_start_ids_for_session(self._session),
+            )
         except Exception:  # noqa: BLE001 — history is a convenience, not a gate
             logger.debug("owned session history fold failed", exc_info=True)
         self._seed_supplements()
@@ -4740,6 +4845,7 @@ class ServingSessionHandle(SessionHandle):
         wait_complete: bool = False,
         harness_injected: bool = False,
         wait_for_turn: bool = True,
+        auto_steer: bool = False,
         owner_typed: bool = True,
         mesh_origin: Mapping[str, Any] | None = None,
         _goal_context: tuple[str, int] | None = None,
@@ -4892,12 +4998,9 @@ class ServingSessionHandle(SessionHandle):
         # different: executing a plain assistant under a stored profile label
         # would silently change the task. Check the owner's resolved state, not
         # just HTTP's earlier preflight (the profile can disappear during boot).
-        from local_operator.session.errors import (
-            AttachmentUnavailable,
-            ProfileRegistryUnavailable,
-        )
+        from local_operator.session.errors import ProfileRegistryUnavailable
 
-        def check_attachment() -> None:
+        def check_attachment(*, retry_standalone_agent: bool = False) -> None:
             registry = getattr(self._session, "agent_registry", None)
             complete = getattr(registry, "require_complete_metadata", None)
             try:
@@ -4907,6 +5010,8 @@ class ServingSessionHandle(SessionHandle):
                     or getattr(self._session, "_unresolved_agent", "")
                     or getattr(self._session, "_unresolved_team", "")
                 ):
+                    if retry_standalone_agent:
+                        self._session._retry_standalone_agent_for_admission()
                     complete()
             except ProfileRegistryUnavailable:
                 self._command_reservations.reject(command_id)
@@ -4921,21 +5026,26 @@ class ServingSessionHandle(SessionHandle):
                     unresolved = team.manager
             if unresolved:
                 self._command_reservations.reject(command_id)
-                raise AttachmentUnavailable()
+                raise self._unresolved_attachment_error()
 
-        # Retain the old read-only refusal (and its precedence) for anything
-        # that could close, hand over or queue instead of starting a local turn.
-        # Only defer it for a held bound attachment this owner could run now.
-        # The recovery below the early-return gates rechecks the actual proof.
-        # Mobile's local relay is stamped non-local for account-write consent;
-        # the authenticated input surface distinguishes it from a mesh peer.
-        recover_bound_team = False
-        if getattr(self._session, "_pending_moved_team", None) is not None or (
+        # Retain the read-only refusal for anything that could close, hand over
+        # or queue instead of starting a turn. Only the idle owner may finish
+        # an attachment restore, and the recovery rechecks the actual proof.
+        # Mobile's relay exception applies only to the existing bound-team path.
+        pending_bound_team = getattr(self._session, "_pending_moved_team", None) is not None or (
             (mesh_origin is None or input_surface == "mobile")
             and getattr(self._session, "_pending_local_instructions", None) is not None
-        ):
+        )
+        pending_standalone_agent = (
+            mesh_origin is None
+            and owner_typed
+            and not harness_injected
+            and getattr(self._session, "_standalone_agent_recovery", None) == "pending"
+        )
+        recover_attachment = False
+        if pending_bound_team or pending_standalone_agent:
             turn_lock = getattr(self._session, "_turn_lock", None)
-            recover_bound_team = not (
+            recover_attachment = not (
                 self._disposing
                 or self._retiring_cause
                 or self._updating
@@ -4945,7 +5055,7 @@ class ServingSessionHandle(SessionHandle):
                 or (turn_lock is not None and turn_lock.locked())
                 or (_goal_context is not None and not self._goal_prompt_current(_goal_context))
             )
-        if not recover_bound_team:
+        if not recover_attachment:
             check_attachment()
         if self._disposing:
             self._command_reservations.reject(command_id)
@@ -4953,7 +5063,7 @@ class ServingSessionHandle(SessionHandle):
         from local_operator.session.file_provenance import admitted_ticket
 
         file_capture = None
-        if not recover_bound_team:
+        if not recover_attachment:
             file_capture = admitted_ticket(
                 self._session, text, command_id, _file_admission, harness_injected
             )
@@ -5071,9 +5181,30 @@ class ServingSessionHandle(SessionHandle):
                 return receipt
             self._refuse_admitted(command_id)
             raise self._retiring_refusal()
-        if not wait_for_turn and (
+        if (not wait_for_turn or auto_steer) and (
             getattr(self._session, "is_streaming", False) or self._prompt_queue
         ):
+            if auto_steer:
+                # 1-RTT busy prompt -> steer handoff (``auto-steer-v1``): release the
+                # ``prompt`` reservation and delegate directly to ``steer`` under the
+                # same ``command_id`` with already-resolved blocks.
+                self._refuse_admitted(command_id)
+                return await self.steer(
+                    text,
+                    images=blocks,
+                    command_id=command_id,
+                    input_mode=input_mode,
+                    input_path=input_path,
+                    audio=audio_blocks_decoded,
+                    files=files,
+                    harness_injected=harness_injected,
+                    owner_typed=owner_typed,
+                    delivery=delivery,
+                    mesh_origin=mesh_origin,
+                    _file_admission=_file_admission,
+                    input_surface=input_surface,
+                    inline_ui=inline_ui,
+                )
             # A CALLER THAT ASKED NOT TO WAIT IS TOLD NOW, not after the turn
             # ahead of it. Queueing here would park this receipt behind every
             # command already in ``_prompt_queue`` -- the drain resolves
@@ -5108,16 +5239,17 @@ class ServingSessionHandle(SessionHandle):
             raise RuntimeError(
                 f"prompt queue is full ({MAX_QUEUED_PROMPTS}); wait for an admitted turn to start"
             )
-        if recover_bound_team:
+        if recover_attachment:
             # Nothing awaited on this route: the same owner is still idle and
             # eligible. Do not freeze a file ticket until attachment admission
             # succeeds, just as on the preflight path above.
-            try:
-                self._session._retry_bound_team_for_admission()
-            except ProfileRegistryUnavailable:
-                self._command_reservations.reject(command_id)
-                raise
-            check_attachment()
+            if pending_bound_team:
+                try:
+                    self._session._retry_bound_team_for_admission()
+                except ProfileRegistryUnavailable:
+                    self._command_reservations.reject(command_id)
+                    raise
+            check_attachment(retry_standalone_agent=pending_standalone_agent)
             file_capture = admitted_ticket(
                 self._session, text, command_id, _file_admission, harness_injected
             )
@@ -7184,13 +7316,27 @@ class ServingSessionHandle(SessionHandle):
         # lookup of its own: a warm check against one cache followed by a build
         # that resolves through another is how a "warm" switch used to run the
         # cold body on the loop anyway (review round 2, R2-1).
-        from local_operator.model.configure import warm_model_info
+        from local_operator.model import configure as _configure_mod
+        from local_operator.model.configure import (
+            cached_model_info_stale_ok,
+            refresh_model_info_background,
+            warm_model_info,
+        )
         from local_operator.model.deadline import run_before
+        from local_operator.providers.local import LOCAL_PROVIDER_IDS
 
         # Captured before submission: queueing cannot earn another network
         # budget when a worker finally becomes available. run_in_executor does
         # not propagate contextvars, so install the shared budget explicitly.
         resolution_deadline = time.monotonic() + _MODEL_SWITCH_RESOLVE_S
+        canonical_provider = (
+            "test" if provider.strip().lower() == "noop" else provider.strip().lower()
+        )
+        is_account_or_local = (
+            canonical_provider in ("openai", "meta-muse")
+            or canonical_provider in LOCAL_PROVIDER_IDS
+        )
+        needs_bg_refresh = False
         async with _model_resolution_window(resolution_deadline):
             from local_operator.providers.shared_catalogue import prepare_selection
 
@@ -7198,23 +7344,51 @@ class ServingSessionHandle(SessionHandle):
             # under an explicit root carries its own native login/overrides, and
             # reading the ambient store would miss them and reach the owner.
             warm_info = warm_model_info(provider, model_id)
-            await prepare_selection(
-                provider,
-                self._config_dir,
-                deadline=resolution_deadline,
-                # Caller-supplied "this pair already resolves locally", which
-                # preparation honours by returning before any owner RPC. It is
-                # inert for this provider today (warm_model_info answers None for
-                # it), so the explicit-override half stays deferred until a host
-                # can observe a store-instance override.
-                local_ready=warm_info is not None,
-            )
+            if warm_info is not None:
+                needs_bg_refresh = is_account_or_local
+            elif (
+                getattr(_configure_mod.warm_model_info, "__module__", None)
+                == _configure_mod.__name__
+            ):
+                # Stale-while-revalidate: check prior-bucket memo, cached local
+                # discovery documents (peek_listing / shared_catalogue.cached),
+                # and exact static registry rows off-loop with zero network IO.
+                # Unknown IDs and uncached mesh borrowers return None and keep
+                # the full synchronous resolution path below.
+                warm_info = await self._loop.run_in_executor(
+                    _switch_executor(),
+                    functools.partial(
+                        cached_model_info_stale_ok,
+                        provider,
+                        model_id,
+                        base=self._config_dir,
+                    ),
+                )
+                if warm_info is not None:
+                    needs_bg_refresh = True
+            prepare_kwargs: dict[str, Any] = {
+                "deadline": resolution_deadline,
+                "local_ready": warm_info is not None,
+            }
+            if "executor" in inspect.signature(prepare_selection).parameters:
+                prepare_kwargs["executor"] = _switch_executor()
+            await prepare_selection(provider, self._config_dir, **prepare_kwargs)
             if offered_only:
                 await self._loop.run_in_executor(
                     _switch_executor(), _require_offered, provider, model_id, self._config_dir
                 )
             if warm_info is not None:
                 spec = build_model_spec(provider, model_id, info=warm_info)
+                if needs_bg_refresh:
+                    # Coalesced single-flight refresh off the default executor
+                    # so account/mesh metadata catches up without blocking <300ms switches.
+                    refresh_model_info_background(
+                        provider,
+                        model_id,
+                        base=self._config_dir,
+                        executor=_switch_executor(),
+                        refresh_shared_catalogue=(canonical_provider == "openai"),
+                    )
             else:
                 spec = await self._loop.run_in_executor(
                     _switch_executor(),
@@ -8724,6 +8898,29 @@ class ServingSessionHandle(SessionHandle):
         if raiser is None:
             return
         await raiser(kind, gate_title, gate_detail, wait_id)
+
+    async def _clear_gate_item(self, kind: str, wait_id: str) -> None:
+        """Dismiss the inbox row raised for a local gate once it settles."""
+        clearer: Callable[[str, str], Awaitable[None]] | None = getattr(
+            self._session, "clear_gate_item", None
+        )
+        if clearer is None:
+            return
+        await clearer(kind, wait_id)
+
+    async def _clear_active_gate_items(self) -> None:
+        """Dismiss any still-open local gate rows minted by this handle."""
+        for request_id, kind in list(self._active_gate_items.items()):
+            await self._clear_gate_item(kind, request_id)
+            self._active_gate_items.pop(request_id, None)
+
+    def _schedule_exit_gate_clear(self) -> None:
+        """Loop-thread helper triggered by :meth:`refuse_gates_for_exit`."""
+        if not self._active_gate_items or self._loop.is_closed():
+            return
+        if self._gate_clear_task is not None and not self._gate_clear_task.done():
+            return
+        self._gate_clear_task = self._loop.create_task(self._clear_active_gate_items())
 
     def reannounce_pending(self) -> None:
         """Re-run the announcement for a gate that is STILL parked.
@@ -13775,6 +13972,7 @@ class ServingSessionHandle(SessionHandle):
             self._fold.set_subagent_details(comms)
 
     def _refresh_state(self, *, roster: bool = True) -> None:
+        self._fold.set_effective_identity(effective_owner_identity(self._session))
         self._fold.set_state(
             model_label=_effective_label(self._session),
             model_selector=_selector(self._session),

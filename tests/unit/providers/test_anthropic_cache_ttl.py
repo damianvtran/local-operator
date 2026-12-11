@@ -1479,3 +1479,568 @@ async def test_keepalive_end_to_end_through_real_anthropic_client_sse_wire(
     assert all(not obs[2] for obs in ping_obs)
     assert [_ttls(body) for body in ping_bodies] == [{None}] * 5
     assert all("ttl" not in json.dumps(body) for body in ping_bodies)
+
+
+# -- automation _had_long_gap self-correction & warm-hit recovery --------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        # Long gap (not previously latched) with real >= 150k cold miss -> latch stays True.
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": False,
+                "gap_was_long": True,
+                "warm_5m_streak": 0,
+                "prompt_tokens": 160_000,
+                "cache_read_tokens": 0,
+                "warm_cache_hit": False,
+            },
+            (True, 0),
+        ),
+        # Long gap (not previously latched) with partial stable_head hit (< 50%) at >= 150k -> True.
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": False,
+                "gap_was_long": True,
+                "warm_5m_streak": 0,
+                "prompt_tokens": 180_000,
+                "cache_read_tokens": 15_000,
+                "warm_cache_hit": False,
+            },
+            (True, 0),
+        ),
+        # Early small-context (< 150k) long gap miss -> unlatches False!
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": False,
+                "gap_was_long": True,
+                "warm_5m_streak": 0,
+                "prompt_tokens": 35_000,
+                "cache_read_tokens": 0,
+                "warm_cache_hit": False,
+            },
+            (False, 0),
+        ),
+        # Non-expiring 245s gap at >= 150k (5m cache survived with warm hit) -> unlatches False!
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": False,
+                "gap_was_long": True,
+                "warm_5m_streak": 0,
+                "prompt_tokens": 180_000,
+                "cache_read_tokens": 175_000,
+                "warm_cache_hit": True,
+            },
+            (False, 0),
+        ),
+        # Already latched + another long gap with warm 1h hit -> stays True (1h doing its job).
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": True,
+                "gap_was_long": True,
+                "warm_5m_streak": 1,
+                "prompt_tokens": 180_000,
+                "cache_read_tokens": 175_000,
+                "warm_cache_hit": True,
+            },
+            (True, 0),
+        ),
+        # Continuous (< 240s) warm hit #1 while latched -> streak increments to 1, still True.
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": True,
+                "gap_was_long": False,
+                "warm_5m_streak": 0,
+                "prompt_tokens": 160_000,
+                "cache_read_tokens": 158_000,
+                "warm_cache_hit": True,
+            },
+            (True, 1),
+        ),
+        # Continuous (< 240s) warm hit #2 while latched -> clears latch to False!
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": True,
+                "gap_was_long": False,
+                "warm_5m_streak": 1,
+                "prompt_tokens": 160_000,
+                "cache_read_tokens": 158_000,
+                "warm_cache_hit": True,
+            },
+            (False, 0),
+        ),
+        # Continuous turn with cold miss resets streak and stays latched.
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": True,
+                "gap_was_long": False,
+                "warm_5m_streak": 1,
+                "prompt_tokens": 160_000,
+                "cache_read_tokens": 0,
+                "warm_cache_hit": False,
+            },
+            (True, 0),
+        ),
+        # Continuous turn with partial <50% read resets streak and stays latched.
+        (
+            {
+                "had_long_gap": True,
+                "previously_latched": True,
+                "gap_was_long": False,
+                "warm_5m_streak": 1,
+                "prompt_tokens": 160_000,
+                "cache_read_tokens": 15_000,
+                "warm_cache_hit": False,
+            },
+            (True, 0),
+        ),
+    ],
+)
+def test_update_automation_long_gap_table(
+    kwargs: dict[str, Any], expected: tuple[bool, int]
+) -> None:
+    assert policy.update_automation_long_gap(**kwargs) == expected
+
+
+@pytest.mark.asyncio
+async def test_early_small_context_long_gap_does_not_permanently_latch_1h_ttl(
+    monkeypatch,
+) -> None:
+    """An early ``>= 240 s`` gap below 150k tokens (e.g. 30k where 5m keep-alive
+    was skipped) must NOT permanently latch ``_had_long_gap = True`` and force
+    later ``>= 150k`` turns onto 1h writes."""
+    stream = _session_stream("s-early-small-gap")
+    stream.mark_automation()
+    try:
+        calls = await _run_spaced_calls(
+            stream,
+            [
+                _request(context_tokens_hint=30_000),
+                _request(context_tokens_hint=30_000),
+                _request(context_tokens_hint=160_000),
+                _request(context_tokens_hint=165_000),
+            ],
+            [0.0, 310.0, 10.0, 10.0],
+            monkeypatch,
+            usages=[
+                Usage(input_tokens=100, cache_write_tokens=30_000, cache_read_tokens=0),
+                Usage(input_tokens=100, cache_write_tokens=30_000, cache_read_tokens=0),
+                Usage(input_tokens=100, cache_read_tokens=158_000, cache_write_tokens=2_000),
+                Usage(input_tokens=100, cache_read_tokens=163_000, cache_write_tokens=2_000),
+            ],
+        )
+        assert stream._had_long_gap is False
+    finally:
+        await stream.close()
+    # Turn 2 saw the 310 s gap at dispatch, stayed 5m on API key (<150k), and
+    # unlatched on completion because prompt_tokens (30,100) < 150,000.
+    assert [c.cache_after_long_gap for c in calls] == [False, True, False, False]
+    assert [_wire_ttls(c, oauth=False) for c in calls] == [{None}, {None}, {None}, {None}]
+    # Even OAuth returns to 5m on Turns 3-4 once the small-context gap unlatches.
+    assert _wire_ttls(calls[2], oauth=True) == {None}
+    assert _wire_ttls(calls[3], oauth=True) == {None}
+
+
+@pytest.mark.asyncio
+async def test_non_expiring_245s_gap_with_warm_cache_hit_unlatches_immediately(
+    monkeypatch,
+) -> None:
+    """A 245 s gap (inside Anthropic's 300 s 5m TTL) that still observes a warm
+    cache hit proves the 5m cache never expired; ``_had_long_gap`` must unlatch
+    so Turn 3+ return to 5m."""
+    stream = _session_stream("s-245s-warm")
+    stream.mark_automation()
+    try:
+        calls = await _run_spaced_calls(
+            stream,
+            [
+                _request(context_tokens_hint=160_000),
+                _request(context_tokens_hint=160_000),
+                _request(context_tokens_hint=162_000),
+            ],
+            [0.0, 245.0, 10.0],
+            monkeypatch,
+            usages=[
+                Usage(input_tokens=100, cache_read_tokens=158_000, cache_write_tokens=2_000),
+                Usage(
+                    input_tokens=100,
+                    cache_read_tokens=160_000,
+                    cache_write_tokens=1_500,
+                    cache_write_1h_tokens=1_500,
+                ),
+                Usage(input_tokens=100, cache_read_tokens=161_500, cache_write_tokens=500),
+            ],
+        )
+        assert stream._had_long_gap is False
+    finally:
+        await stream.close()
+    assert [c.cache_after_long_gap for c in calls] == [False, True, False]
+    assert _wire_ttls(calls[2], oauth=False) == {None}
+    assert _wire_ttls(calls[2], oauth=True) == {None}
+
+
+@pytest.mark.asyncio
+async def test_latched_long_gap_recovers_after_continuous_warm_5m_hits_and_guards_negatives(
+    monkeypatch,
+) -> None:
+    """After a genuine >= 150k cache miss latches ``_had_long_gap``, another long
+    gap or partial/cold miss resets the recovery streak and keeps it latched,
+    whereas two consecutive continuous (< 240 s) warm-hit turns clear the latch
+    back to 5m even when incremental tail writes were billed at 1h while latched."""
+    stream = _session_stream("s-warm-recovery")
+    stream.mark_automation()
+    try:
+        calls = await _run_spaced_calls(
+            stream,
+            [
+                _request(context_tokens_hint=160_000),  # 0: initial warm 5m
+                _request(context_tokens_hint=160_000),  # 1: 350s gap -> real >=150k miss (latches)
+                _request(context_tokens_hint=162_000),  # 2: 10s gap, warm hit #1 (streak=1)
+                _request(context_tokens_hint=164_000),  # 3: 350s gap -> resets streak, stays True
+                _request(context_tokens_hint=166_000),  # 4: 10s gap, warm hit #1 (streak=1)
+                _request(context_tokens_hint=168_000),  # 5: 10s gap, partial <50% -> resets streak
+                _request(context_tokens_hint=170_000),  # 6: 10s gap, warm 1h-tail hit #1 (streak=1)
+                _request(context_tokens_hint=172_000),  # 7: 10s gap, warm 1h-tail hit #2 -> clears!
+                _request(context_tokens_hint=174_000),  # 8: >= 150k -> back on 5m!
+            ],
+            [0.0, 350.0, 10.0, 350.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+            monkeypatch,
+            usages=[
+                Usage(input_tokens=100, cache_read_tokens=158_000, cache_write_tokens=2_000),
+                Usage(input_tokens=100, cache_read_tokens=0, cache_write_tokens=160_000),
+                Usage(
+                    input_tokens=100,
+                    cache_read_tokens=160_000,
+                    cache_write_tokens=2_000,
+                    cache_write_1h_tokens=2_000,
+                ),
+                Usage(
+                    input_tokens=100,
+                    cache_read_tokens=162_000,
+                    cache_write_tokens=2_000,
+                    cache_write_1h_tokens=2_000,
+                ),
+                Usage(
+                    input_tokens=100,
+                    cache_read_tokens=164_000,
+                    cache_write_tokens=2_000,
+                    cache_write_1h_tokens=2_000,
+                ),
+                Usage(input_tokens=100, cache_read_tokens=15_000, cache_write_tokens=153_000),
+                Usage(
+                    input_tokens=100,
+                    cache_read_tokens=168_000,
+                    cache_write_tokens=2_000,
+                    cache_write_1h_tokens=2_000,
+                ),
+                Usage(
+                    input_tokens=100,
+                    cache_read_tokens=170_000,
+                    cache_write_tokens=2_000,
+                    cache_write_1h_tokens=2_000,
+                ),
+                Usage(input_tokens=100, cache_read_tokens=172_000, cache_write_tokens=2_000),
+            ],
+        )
+        assert stream._had_long_gap is False
+    finally:
+        await stream.close()
+    assert [c.cache_after_long_gap for c in calls] == [
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert _wire_ttls(calls[2], oauth=False) == {"1h"}
+    assert _wire_ttls(calls[8], oauth=False) == {None}
+    assert _wire_ttls(calls[8], oauth=True) == {None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["error", "aborted", "incomplete", "raise"])
+async def test_failed_or_zero_token_turn_does_not_falsely_unlatch_long_gap(
+    monkeypatch, ending: str
+) -> None:
+    """An errored, aborted, incomplete, or zero-usage turn must never falsely
+    clear ``_had_long_gap``."""
+    stream = _session_stream(f"s-fail-{ending}")
+    stream.mark_automation()
+    try:
+        calls = await _run_spaced_calls(
+            stream,
+            [
+                _request(context_tokens_hint=160_000),
+                _request(context_tokens_hint=160_000),
+                _request(context_tokens_hint=160_000),
+            ],
+            [0.0, 350.0, 10.0],
+            monkeypatch,
+            usages=[
+                Usage(input_tokens=100, cache_read_tokens=158_000, cache_write_tokens=2_000),
+                Usage(input_tokens=100, cache_read_tokens=160_000, cache_write_tokens=500),
+                Usage(),
+            ],
+            endings=["stop", ending, "stop"],
+        )
+        assert stream._had_long_gap is True
+    finally:
+        await stream.close()
+    assert calls[1].cache_after_long_gap is True
+    assert calls[2].cache_after_long_gap is True
+
+
+@pytest.mark.asyncio
+async def test_early_small_context_gap_stays_5m_on_real_anthropic_http_wire(
+    monkeypatch, tmp_path
+) -> None:
+    """Real HTTP wire proof: an early ``>= 240 s`` gap at 30k tokens unlatches
+    on completion so once the conversation grows past 150k tokens, the actual
+    posted Anthropic JSON body still carries 5m markers (no ``ttl`` field)."""
+    from contextlib import closing
+
+    from local_operator.model import configure
+    from local_operator.model.configure import SessionStreamFn
+    from local_operator.providers.auth_store import AuthStore
+
+    clock = _Clock()
+    monkeypatch.setattr(configure, "time", clock)
+
+    def _turn_sse(msg_id: str, *, inp: int, write: int, read: int) -> bytes:
+        return _sse(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "usage": {
+                        "input_tokens": inp,
+                        "cache_creation_input_tokens": write,
+                        "cache_read_input_tokens": read,
+                    },
+                },
+            },
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 10},
+            },
+            {"type": "message_stop"},
+        )
+
+    m1 = [Message.user("step 1")]
+    m2 = [*m1, Message.assistant("a1"), Message.user("step 2")]
+    m3 = [*m2, Message.assistant("a2"), Message.user("step 3")]
+    m4 = [*m3, Message.assistant("a3"), Message.user("step 4")]
+
+    sse_responses = [
+        _turn_sse("msg_e1", inp=100, write=30_000, read=0),
+        _turn_sse("msg_e2", inp=100, write=30_000, read=0),
+        _turn_sse("msg_e3", inp=130_000, write=0, read=30_000),
+        _turn_sse("msg_e4", inp=100, write=1_000, read=160_000),
+    ]
+    posted_bodies: list[dict[str, Any]] = []
+
+    def handler(http_req: httpx.Request) -> httpx.Response:
+        posted_bodies.append(json.loads(http_req.content))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_responses.pop(0),
+        )
+
+    settings = {"providers": {"anthropic": {"cache_ttl_1h_min_context_tokens": 150_000}}}
+    with closing(AuthStore(tmp_path / "early-wire.db", config_dir=tmp_path)) as store:
+        store.set_runtime_api_key("anthropic", "sk-ant-test")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            stream = SessionStreamFn(store, settings, "s-early-wire", http_client=http)
+            stream.mark_automation()
+            try:
+                for gap, msgs in [(0.0, m1), (310.0, m2), (10.0, m3), (10.0, m4)]:
+                    clock.offset += gap
+                    async for _ in stream(_request(messages=list(msgs)), None):
+                        pass
+                assert stream._had_long_gap is False
+            finally:
+                await stream.close()
+
+    assert len(posted_bodies) == 4
+    assert [_ttls(body) for body in posted_bodies] == [{None}] * 4
+    assert all("ttl" not in json.dumps(body) for body in posted_bodies)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_kind", ["api_key", "oauth_compacted"])
+async def test_real_loopback_http_recovers_from_latched_1h_ttl_despite_1h_tail_writes(
+    auth_kind: str, monkeypatch, tmp_path
+) -> None:
+    """Wave 1 MAJOR-1 regression on real loopback HTTP: once latched on a genuine
+    ``>= 150k`` cold miss, Anthropic bills incremental tail writes under
+    ``cache_creation.ephemeral_1h_input_tokens`` whenever the request carries
+    ``"ttl": "1h"``. Both API-key (``>= 150k``) and OAuth (even compacted to 80k)
+    automation sessions must clear ``_had_long_gap -> False`` and revert to 5m on
+    the wire after ``AUTOMATION_LONG_GAP_RECOVERY_TURNS`` consecutive fast warm
+    hits instead of deadlocking permanently on 1h."""
+    import threading
+    import time
+    from contextlib import closing
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from local_operator.model import configure
+    from local_operator.model.configure import SessionStreamFn
+    from local_operator.providers.auth_store import AuthStore
+
+    clock = _Clock()
+    monkeypatch.setattr(configure, "time", clock)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "empty-cfg"))
+    for env_key in ("ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # Server mirrors real Anthropic billing: any incoming request whose markers
+    # carry "ttl": "1h" bills cache_creation under ephemeral_1h_input_tokens.
+    if auth_kind == "api_key":
+        turn_plan = [
+            # (gap_s, hint, inp, write, read)
+            (0.0, 160_000, 100, 160_000, 0),  # T0: 5m initial write (160k)
+            (350.0, 160_000, 100, 160_000, 0),  # T1: 350s gap -> cold miss at 160k (latches!)
+            (10.0, 162_000, 100, 2_000, 160_000),  # T2: 1h wire, 1h tail write, warm hit #1
+            (
+                10.0,
+                164_000,
+                100,
+                2_000,
+                162_000,
+            ),  # T3: 1h wire, 1h tail write, warm hit #2 -> unlatch
+            (10.0, 166_000, 100, 2_000, 164_000),  # T4: reverted to 5m on wire!
+        ]
+    else:
+        # OAuth sends 1h at ANY size while latched, including after compaction to 80k.
+        turn_plan = [
+            (0.0, 160_000, 100, 160_000, 0),  # T0: 5m initial write (160k)
+            (350.0, 160_000, 100, 160_000, 0),  # T1: 350s gap -> cold miss at 160k (latches!)
+            (10.0, 80_000, 100, 1_500, 80_000),  # T2: compacted 80k, OAuth 1h wire, warm hit #1
+            (10.0, 81_500, 100, 1_500, 81_500),  # T3: OAuth 1h wire, warm hit #2 -> unlatch
+            (10.0, 83_000, 100, 1_500, 83_000),  # T4: reverted to 5m on wire!
+        ]
+
+    posted_bodies: list[dict[str, Any]] = []
+    observed_1h_writes: list[int] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            idx = len(posted_bodies)
+            posted_bodies.append(body)
+            _gap, _hint, inp, write, read = turn_plan[idx]
+            has_1h = "1h" in _ttls(body)
+            creation = (
+                {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": write}
+                if has_1h
+                else {"ephemeral_5m_input_tokens": write, "ephemeral_1h_input_tokens": 0}
+            )
+            observed_1h_writes.append(creation["ephemeral_1h_input_tokens"])
+            sse_bytes = _sse(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": f"msg_{auth_kind}_{idx}",
+                        "usage": {
+                            "input_tokens": inp,
+                            "cache_creation_input_tokens": write,
+                            "cache_read_input_tokens": read,
+                            "cache_creation": creation,
+                        },
+                    },
+                },
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 8},
+                },
+                {"type": "message_stop"},
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse_bytes)))
+            self.end_headers()
+            self.wfile.write(sse_bytes)
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        spec = ModelSpec(
+            provider="anthropic",
+            model_id="claude-opus-5",
+            base_url=base_url,
+            context_window=1_000_000,
+        )
+        settings = {"providers": {"anthropic": {"cache_ttl_1h_min_context_tokens": 150_000}}}
+        with closing(AuthStore(tmp_path / f"{auth_kind}.db", config_dir=tmp_path)) as store:
+            if auth_kind == "api_key":
+                store.set_runtime_api_key("anthropic", "sk-ant-loopback-test")
+            else:
+                store.upsert_credential(
+                    "anthropic",
+                    {
+                        "type": "oauth",
+                        "access": "oauth-loopback-tok",
+                        "refresh": "oauth-refresh-tok",
+                        "expires": int(time.time() * 1000) + 3_600_000,
+                        "account_id": f"acct-{auth_kind}",
+                    },
+                )
+            async with httpx.AsyncClient(trust_env=False) as http:
+                stream = SessionStreamFn(store, settings, f"s-loop-{auth_kind}", http_client=http)
+                stream.mark_automation()
+                try:
+                    msgs = [Message.user("start")]
+                    for step_idx, (gap, hint, _inp, _write, _read) in enumerate(turn_plan):
+                        clock.offset += gap
+                        if step_idx > 0:
+                            msgs = [
+                                *msgs,
+                                Message.assistant(f"a{step_idx}"),
+                                Message.user(f"u{step_idx}"),
+                            ]
+                        req = _request(
+                            model=spec,
+                            messages=list(msgs),
+                            context_tokens_hint=hint,
+                        )
+                        async for _ in stream(req, None):
+                            pass
+                    assert stream._had_long_gap is False
+                finally:
+                    await stream.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert len(posted_bodies) == 5
+    # T0: 5m -> T1 (350s miss): 1h -> T2 & T3 (latched, billed as 1h tail writes): 1h -> T4: 5m!
+    assert [_ttls(b) for b in posted_bodies] == [{None}, {"1h"}, {"1h"}, {"1h"}, {None}]
+    # Confirm T2 & T3 actually billed positive ephemeral_1h_input_tokens yet still recovered.
+    assert observed_1h_writes[2] > 0 and observed_1h_writes[3] > 0
+    assert observed_1h_writes[4] == 0
+    assert "ttl" not in json.dumps(posted_bodies[4])

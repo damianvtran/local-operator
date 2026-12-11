@@ -1,0 +1,86 @@
+{
+ "schema": 1,
+ "kind": "independent i18n audit, round 2 (Wave 2 delta)",
+ "status": "passed (all 7 locales); ledger NOT appended, nothing committed — commit gate red on base divergence",
+ "auditor": {
+  "agent": "reviewer subagent",
+  "session": "e851351fefaf",
+  "model": "anthropic/claude-opus-5-5",
+  "date": "2026-12-09",
+  "fallback": "none observed"
+ },
+ "translator": {
+  "agent": "coder subagent",
+  "session": "4b81a3d86b51",
+  "model": "anthropic/claude-opus-5-5",
+  "date": "2026-12-09"
+ },
+ "independence": "Auditor e851351fefaf is distinct from translator 4b81a3d86b51 and round-1 auditor 42d017d55874; same model family, disclosed. No catalogue value edited.",
+ "pr": "local-operator#5036 (feat/meta-model-api)",
+ "scope": "3b2bc4632312580b8dd1134cb4fe17ad02c873df..dd82f1f057f01c3dd9d1c2f837a89aab59d33771",
+ "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771",
+ "namespace": "providers.meta_model_api",
+ "hashes": {
+  "en_source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45",
+  "en_context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa",
+  "en_unchanged_since_round1": true,
+  "targets": {
+   "es": "37427b1bf78628f03f745c15d07bd9398e25d90e348bdb1b4e672a076aea5bbd",
+   "fr": "723c7391d0513eb82be04ff1471d009d8caa0413033051c9071a723e6f816f86",
+   "hi": "0a29d2d06c9e4aa1c994c9a1146bf1f9b4e741d8d8c024cfefe216b7c4273d44",
+   "ru": "753e83a4966e0beb451081ac4dbfbc040801daefab5f635bb57656eead7ce67f",
+   "ur": "91934d00be47f8837bd5e5e40118c0a4cb3df453d21723647f460a8ab78c563d",
+   "vi": "4cbb7e5e52e5882c631f64363922c468b787150136eba4e4cede498712942de2",
+   "zh-CN": "edb35d9eb317defe7fb79e0144807965691e2868f0e4142e23d5aaadb63012f2"
+  },
+  "ru_vi_byte_identical_to_round1": true
+ },
+ "delta_verification": {
+  "diff_paths_in_i18n_scope": [
+   "i18n/receipts/meta-model-api-audit-round1-42d017d55874.json (round-1 record)",
+   "catalogues/{es,fr,hi,ur,zh-CN}/providers.meta_model_api.json"
+  ],
+  "per_finding": {
+   "I18N-1 es inference.rate_limited": "exact, idiomatic (tú; 'límite de peticiones' = tui.review; 'modelos de respaldo' = tui.guard)",
+   "I18N-2 zh-CN request_rejected(+_details)": "exact, idiomatic (请勿 per zh-CN guide 'Prohibitions'; {details} preserved)",
+   "I18N-3 hi inference.rate_limited": "exact, idiomatic (रेट-लिमिट, feminine agreement as in tui.review)",
+   "I18N-4 ur inference.rate_limited": "exact, idiomatic (ریٹ لِمٹ as in tui.usage/relay.usage_reset)",
+   "I18N-5 fr login.description": "exact, idiomatic (vous imperative; U+2019; matches key.subscription_key)"
+  },
+  "other_values_changed": 0,
+  "mechanical": "16/16 keys per locale, placeholders exact, NFC, no bidi controls, locale punctuation rules hold on changed values",
+  "runtime_render": "Msg.envelope(locale=...) renders the new text for es/hi/ur/fr/zh-CN, details param interpolated"
+ },
+ "new_findings": [],
+ "verdicts": {
+  "es": "PASS",
+  "fr": "PASS",
+  "hi": "PASS",
+  "ru": "PASS (bytes unchanged)",
+  "ur": "PASS",
+  "vi": "PASS (bytes unchanged)",
+  "zh-CN": "PASS"
+ },
+ "commit_gate": {
+  "check_audit_base_origin_main": "rc=1 'audit history: audit suffix file deletion is forbidden' — branch merge-base f284194c is 2 commits behind origin/main 2d7abbc6, which added i18n/audit-history/*/relay.notifications.json. Independent of these receipts.",
+  "check_audit_base_merge_base": "rc=0 'check.py: ok — 264 file(s) scanned ...'",
+  "generate_check_before_append": "rc=1 stale shipped.json, bundled.gen.ts; 7 bundled.<locale>.gen.ts orphaned (expected until receipts land)",
+  "ledger_dry_run": "all 7 rows: ledger.py append --dry-run rc=0, expected history sha 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945 (empty)",
+  "action": "Brief required all three green before committing; check.py --audit-base origin/main cannot go green without converging the base, which is the PR owner's call. No --apply, no generate.py write, no commit, no push."
+ },
+ "next_step": "PR owner converges origin/main (or the delegator accepts --audit-base <merge-base>, matching CI's merge-ref base), then appends ledger_rows verbatim (re-run history-sha; re-audit only if a target hash moved), runs generate.py, generate.py --check, check.py --audit-base origin/main, and commits 'chore(i18n): record independent audit receipts for providers.meta_model_api'.",
+ "limitations": [
+  "No native-speaker certification.",
+  "No rendered TUI frame or Urdu shaping check.",
+  "generate.py after append not exercised (would write into the frozen worktree)."
+ ],
+ "ledger_rows": {
+  "es": {"locale": "es", "namespace": "providers.meta_model_api", "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45", "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa", "target_sha256": "37427b1bf78628f03f745c15d07bd9398e25d90e348bdb1b4e672a076aea5bbd", "translator": {"agent": "coder subagent (session 4b81a3d86b51)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09"}, "auditor": {"agent": "reviewer subagent (session e851351fefaf)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09", "result": "passed", "findings": 0, "unresolved_blocker_major": 0}, "status": "passed", "note": "Round 2 independent delta audit at head dd82f1f057f0. Round 1 (reviewer subagent, session 42d017d55874) raised I18N-1 (MAJOR); the replacement is applied byte-exactly and reads idiomatically against the glossary and the es style guide. No other value in the namespace changed since the round-1-audited bytes (3b2bc46); round 1 passed those. en source and context hashes unchanged. Not a native-speaker certification.", "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771", "keys_reviewed": ["providers.meta_model_api.inference.rate_limited"]},
+  "fr": {"locale": "fr", "namespace": "providers.meta_model_api", "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45", "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa", "target_sha256": "723c7391d0513eb82be04ff1471d009d8caa0413033051c9071a723e6f816f86", "translator": {"agent": "coder subagent (session 4b81a3d86b51)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09"}, "auditor": {"agent": "reviewer subagent (session e851351fefaf)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09", "result": "passed", "findings": 0, "unresolved_blocker_major": 0}, "status": "passed", "note": "Round 2 independent delta audit at head dd82f1f057f0. Round 1 (reviewer subagent, session 42d017d55874) raised I18N-5 (MINOR); the replacement is applied byte-exactly and reads idiomatically against the glossary and the fr style guide. No other value in the namespace changed since the round-1-audited bytes (3b2bc46); round 1 passed those. en source and context hashes unchanged. Not a native-speaker certification.", "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771", "keys_reviewed": ["providers.meta_model_api.login.description"]},
+  "hi": {"locale": "hi", "namespace": "providers.meta_model_api", "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45", "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa", "target_sha256": "0a29d2d06c9e4aa1c994c9a1146bf1f9b4e741d8d8c024cfefe216b7c4273d44", "translator": {"agent": "coder subagent (session 4b81a3d86b51)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09"}, "auditor": {"agent": "reviewer subagent (session e851351fefaf)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09", "result": "passed", "findings": 0, "unresolved_blocker_major": 0}, "status": "passed", "note": "Round 2 independent delta audit at head dd82f1f057f0. Round 1 (reviewer subagent, session 42d017d55874) raised I18N-3 (MINOR); the replacement is applied byte-exactly and reads idiomatically against the glossary and the hi style guide. No other value in the namespace changed since the round-1-audited bytes (3b2bc46); round 1 passed those. en source and context hashes unchanged. Not a native-speaker certification.", "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771", "keys_reviewed": ["providers.meta_model_api.inference.rate_limited"]},
+  "ru": {"locale": "ru", "namespace": "providers.meta_model_api", "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45", "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa", "target_sha256": "753e83a4966e0beb451081ac4dbfbc040801daefab5f635bb57656eead7ce67f", "translator": {"agent": "coder subagent (session 4b81a3d86b51)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09"}, "auditor": {"agent": "reviewer subagent (session e851351fefaf)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09", "result": "passed", "findings": 0, "unresolved_blocker_major": 0}, "status": "passed", "note": "Round 2 independent audit at head dd82f1f057f0. Target bytes are identical to the bytes round 1 (reviewer subagent, session 42d017d55874) passed with 0 findings; round 2 re-read all 16 values and concurs. en source and context hashes unchanged. Not a native-speaker certification.", "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771"},
+  "ur": {"locale": "ur", "namespace": "providers.meta_model_api", "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45", "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa", "target_sha256": "91934d00be47f8837bd5e5e40118c0a4cb3df453d21723647f460a8ab78c563d", "translator": {"agent": "coder subagent (session 4b81a3d86b51)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09"}, "auditor": {"agent": "reviewer subagent (session e851351fefaf)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09", "result": "passed", "findings": 0, "unresolved_blocker_major": 0}, "status": "passed", "note": "Round 2 independent delta audit at head dd82f1f057f0. Round 1 (reviewer subagent, session 42d017d55874) raised I18N-4 (MINOR); the replacement is applied byte-exactly and reads idiomatically against the glossary and the ur style guide. No other value in the namespace changed since the round-1-audited bytes (3b2bc46); round 1 passed those. en source and context hashes unchanged. Not a native-speaker certification.", "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771", "keys_reviewed": ["providers.meta_model_api.inference.rate_limited"]},
+  "vi": {"locale": "vi", "namespace": "providers.meta_model_api", "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45", "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa", "target_sha256": "4cbb7e5e52e5882c631f64363922c468b787150136eba4e4cede498712942de2", "translator": {"agent": "coder subagent (session 4b81a3d86b51)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09"}, "auditor": {"agent": "reviewer subagent (session e851351fefaf)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09", "result": "passed", "findings": 0, "unresolved_blocker_major": 0}, "status": "passed", "note": "Round 2 independent audit at head dd82f1f057f0. Target bytes are identical to the bytes round 1 (reviewer subagent, session 42d017d55874) passed with 0 findings; round 2 re-read all 16 values and concurs. en source and context hashes unchanged. Not a native-speaker certification.", "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771"},
+  "zh-CN": {"locale": "zh-CN", "namespace": "providers.meta_model_api", "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45", "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa", "target_sha256": "edb35d9eb317defe7fb79e0144807965691e2868f0e4142e23d5aaadb63012f2", "translator": {"agent": "coder subagent (session 4b81a3d86b51)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09"}, "auditor": {"agent": "reviewer subagent (session e851351fefaf)", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09", "result": "passed", "findings": 0, "unresolved_blocker_major": 0}, "status": "passed", "note": "Round 2 independent delta audit at head dd82f1f057f0. Round 1 (reviewer subagent, session 42d017d55874) raised I18N-2 (MINOR); the replacement is applied byte-exactly and reads idiomatically against the glossary and the zh-CN style guide. No other value in the namespace changed since the round-1-audited bytes (3b2bc46); round 1 passed those. en source and context hashes unchanged. Not a native-speaker certification.", "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771", "keys_reviewed": ["providers.meta_model_api.inference.request_rejected", "providers.meta_model_api.inference.request_rejected_details"]}
+ }
+}

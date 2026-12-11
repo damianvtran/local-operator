@@ -26,9 +26,11 @@
 import { messageRuntime } from "../store";
 import {
 	dedupeIntents,
+	latestToolIntent,
 	normalizeIntent,
 	type ActiveToolFacts,
 } from "./condense-plan";
+import type { QuietGroupFamily, SegmentLabelKind } from "./condense-segments";
 
 export { dedupeIntents, normalizeIntent };
 
@@ -56,13 +58,20 @@ export type ToolGroupHeaderInput = {
 	 */
 	turnActive?: boolean;
 	intents: readonly string[];
+	/**
+	 * Explicit latest intent override (e.g. `null` when a close live wake is
+	 * thinking before its first tool so `intents` from a prior lumped wake are
+	 * not resurrected). Omitted (`undefined`) falls back to `latestToolIntent(intents)`.
+	 */
+	latestIntent?: string | null;
 	activeTool?: ActiveToolFacts | null;
 	actionCount: number;
 	partial?: boolean;
 	durationS?: number | null;
 	singleFamily?: { family: ToolFamily; count: number } | null;
 	label?: string | null;
-	group?: { count: number; spanS: number | null } | null;
+	labelKind?: SegmentLabelKind["kind"] | null;
+	group?: { count: number; spanS: number | null; family?: QuietGroupFamily } | null;
 	receiptCount?: number | null;
 	receiptSender?: string | null;
 	locale?: string;
@@ -206,6 +215,13 @@ export function buildToolGroupHeader(
 ): ToolGroupHeaderResult {
 	const partial = input.partial === true;
 	const uniqueIntents = dedupeIntents(input.intents);
+	// Respect explicit `null` (e.g. a close live wake thinking before its first
+	// tool while `intents` retains the prior lumped wake's intents for tooltips),
+	// falling back to `intents` only when `latestIntent` is omitted (`undefined`).
+	const latestIntent =
+		input.latestIntent !== undefined
+			? normalizeIntent(input.latestIntent)
+			: latestToolIntent(input.intents);
 	const activeTool = input.activeTool ?? null;
 
 	let text = "";
@@ -240,22 +256,48 @@ export function buildToolGroupHeader(
 		input.turnActive === true &&
 		input.actionCount > 0 &&
 		input.group == null &&
-		uniqueIntents.length > 0
+		latestIntent !== null
 	) {
 		// Earlier settled bar inside a STILL-RUNNING turn: dimmed (no shimmer,
 		// no live timer), keeps its latest present-tense intent until the turn ends.
-		text = uniqueIntents[uniqueIntents.length - 1];
+		text = latestIntent;
 		kind = "intent";
 	} else if (input.group != null) {
 		const receipts = input.receiptCount ?? input.group.count;
 		const lead = input.label ?? messageRuntime.t("relay.transcript.label.messages");
 		const countText = partial ? `${receipts}+` : `${receipts}`;
 		const parts = [lead, countText];
-		if (!partial && input.group.spanS != null && input.group.spanS >= 1) {
+		if (input.group.family === "wake") {
+			// Wake groups display honest cumulative worked duration (never wall-
+			// clock idle span across periodic wakes). Reuses existing localized
+			// keys so all locale catalogues stay aligned.
+			if (!partial && input.actionCount > 0 && input.durationS != null && input.durationS >= 1) {
+				parts.push(
+					messageRuntime.t("relay.transcript.tool_group.worked_for", {
+						duration: formatWorkedDuration(input.durationS),
+					}),
+				);
+			} else if (!partial && input.actionCount > 0) {
+				parts.push(formatWorkedSteps(input.actionCount, false));
+			}
+		} else if (!partial && input.group.spanS != null && input.group.spanS >= 1) {
 			parts.push(formatCompactDuration(input.group.spanS));
 		}
 		text = parts.join(UNIT_SEP);
 		kind = "receipt";
+	} else if (input.labelKind === "wake" && input.actionCount > 0) {
+		const wakeLead = input.label ?? messageRuntime.t("relay.transcript.label.wake");
+		if (!partial && input.durationS != null && input.durationS >= 1) {
+			text = withOptionalPrefix(
+				wakeLead,
+				messageRuntime.t("relay.transcript.tool_group.worked_for", {
+					duration: formatWorkedDuration(input.durationS),
+				}),
+			);
+		} else {
+			text = withOptionalPrefix(wakeLead, formatWorkedSteps(input.actionCount, partial));
+		}
+		kind = "summary";
 	} else if (input.actionCount === 0) {
 		if (input.receiptSender) {
 			text = messageRuntime.t("relay.transcript.tool_group.message_from", {

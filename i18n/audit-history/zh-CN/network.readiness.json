@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "network.readiness",
+  "history_sha256": "c8f115b064d80f3c29a449c12fdd732b56aa34892c4d8ebcc5793359cb49cfdc",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "network.readiness",
+      "source_sha256": "5a8a552f0376a46fcb05a93d21c6ffb652ed0d242bcd97d53fc6bb738f5bbfbb",
+      "translation_sha256": "6c3025a76b35111be7b85567b130690692a63a5cfdfb4fc9bfbf038abb134c2b",
+      "context_sha256": "5d7eda61f7ab896d91df9d180fbd6552ccda4922022d0b3370adcd517d19570f",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "run_id": "9f1d0276e549"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "run_id": "8d53d4ef4363",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "findings": 1,
+        "minor": 1
+      },
+      "status": "passed",
+      "note": "Independent one-key audit: references present only, usability unverified. Synthetic readiness row, false/unknown controls and catalogue check passed. Optional idiom: use existential 有 instead of 在…上存在."
+    }
+  ]
+}

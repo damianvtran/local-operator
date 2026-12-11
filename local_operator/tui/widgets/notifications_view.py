@@ -36,20 +36,26 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from rich.text import Text
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.content import Content
 from textual.message import Message
+from textual.selection import Selection
 from textual.timer import Timer
 from textual.widgets import Static
 
 from local_operator.i18n import keys as i18n_keys
+from local_operator.notification_claims import mirrored_team_restore_issuer
 from local_operator.paths import config_dir
 from local_operator.tui import notifications_model as model
 from local_operator.tui import notifications_render as render
-from local_operator.tui.i18n_status import display_tr
+from local_operator.tui.i18n_status import display_tr, strip_display_controls
+
+if TYPE_CHECKING:
+    from local_operator.notifications.team_restore import TeamRestoreOpen
 
 _t = display_tr(
     "tui.notifications",
@@ -85,9 +91,13 @@ class NotificationsViewAnswerRequested(Message):
 class NotificationsViewOpenConversation(Message):
     """``o``: switch to the item's conversation (the page closes first)."""
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(
+        self, session_id: str, *, receipt_id: str = "", target: TeamRestoreOpen | None = None
+    ) -> None:
         super().__init__()
         self.session_id = session_id
+        self.receipt_id = receipt_id
+        self.target = target
 
 
 class NotificationsViewOpenNetwork(Message):
@@ -100,6 +110,16 @@ class NotificationsViewCountsChanged(Message):
     def __init__(self, counts: dict[str, int]) -> None:
         super().__init__()
         self.counts = counts
+
+
+class _InboxText(Static):
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        # The list/detail may paint zero-cell bidi isolates around local copy.
+        # Remove them before applying the selection offsets, as the transcript does.
+        visual = self._render()
+        if isinstance(visual, Content):
+            return selection.extract(strip_display_controls(visual.plain)), "\n"
+        return super().get_selection(selection)
 
 
 class _Body(ScrollableContainer):
@@ -183,10 +203,10 @@ class NotificationsView(Vertical):
         self._now = now_ms or (lambda: int(time.time() * 1000))
         self._title = Static(classes="settings-view-title notifications-view-header")
         self._rule = Static(classes="settings-view-rule")
-        self._list_text = Static(classes="notifications-view-text")
+        self._list_text = _InboxText(classes="notifications-view-text")
         self._list = _Body(self._list_text, classes="settings-view-body notifications-view-list")
         self._edge = Static(classes="notifications-view-edge")
-        self._detail_text = Static(classes="notifications-view-text")
+        self._detail_text = _InboxText(classes="notifications-view-text")
         self._detail = _Body(
             self._detail_text, classes="settings-view-body notifications-view-detail"
         )
@@ -202,6 +222,7 @@ class NotificationsView(Vertical):
         #: :meth:`_conversation_target`), resolved off-thread with each load so a
         #: hint repaint never touches the disk.
         self._no_conversation: frozenset[str] = frozenset()
+        self._peer_open_pending = False
         self.cursor_id = ""
         #: True while the detail pane owns the keys (DT3). In the wide layout the
         #: detail is a second scrollable pane next to the list; without a mode
@@ -381,7 +402,9 @@ class NotificationsView(Vertical):
         from local_operator.notifications import items as inbox
 
         token = (str(row["id"]), int(row.get("revision") or 1))
-        if row.get("source") == "notify" and token not in self._details:
+        if row.get("source") == "notify" and (
+            token not in self._details or self._conversation_target(row) == "receipt"
+        ):
             try:
                 payload = await asyncio.to_thread(inbox.detail, self._root, token[0])
             except Exception:  # noqa: BLE001 - the detail falls back to the row
@@ -687,7 +710,7 @@ class NotificationsView(Vertical):
         return (str(row["id"]), int(row.get("revision") or 1))
 
     def _conversation_target(self, row: dict[str, Any] | None) -> str:
-        """Where ``o`` goes for ``row``: ``conversation``, ``network`` or ``""`` (nowhere).
+        """Where ``o`` goes: local ``conversation``, ``receipt``, ``network`` or nowhere.
 
         THE FIRST ITEMS WITH NO CONVERSATION BEHIND THEM (#3522 D1/U2). An owner's
         credential-repair item (``credentials/repair_inbox``) is filed under a
@@ -695,8 +718,8 @@ class NotificationsView(Vertical):
         is no longer available" — untrue (nothing was removed) and it threw away
         the operator's place on the one item that asks them to act. That item's
         full rows live in the ``/network`` panel, and its source label already
-        says ``/network``, so ``o`` opens it. Any OTHER row whose session has no
-        conversation directory here offers no ``o`` (and no ``a``) at all.
+        says ``/network``, so ``o`` opens it. A typed peer receipt instead uses
+        the peer's VIEW read. Other rows still need a local conversation.
         """
         session_id = str(((row or {}).get("session") or {}).get("id") or "")
         if not session_id:
@@ -707,6 +730,8 @@ class NotificationsView(Vertical):
 
         if session_id == REPAIR_SESSION_ID:
             return "network"
+        if mirrored_team_restore_issuer((row or {}).get("key"), session_id) is not None:
+            return "receipt"
         return "" if session_id in self._no_conversation else "conversation"
 
     def _open_hint(self, row: dict[str, Any]) -> list[tuple[str, str]]:
@@ -714,7 +739,11 @@ class NotificationsView(Vertical):
         target = self._conversation_target(row)
         if target == "network":
             return [("o", "/network")]  # i18n: ignore a slash command is a technical identifier
-        if target == "conversation":
+        if target == "receipt":
+            payload = self._details.get(self._token_key(row)) or {}
+            if not (payload.get("item") or {}).get("receipt_open_available"):
+                return []
+        if target in ("conversation", "receipt"):
             return [("o", _t(_k.hint_conversation()))]
         return []
 
@@ -725,9 +754,58 @@ class NotificationsView(Vertical):
         target = self._conversation_target(row)
         if target == "network":
             self.post_message(NotificationsViewOpenNetwork())
-        elif target == "conversation":
-            session_id = str(((row or {}).get("session") or {}).get("id") or "")
-            self.post_message(NotificationsViewOpenConversation(session_id))
+        elif target in ("conversation", "receipt"):
+            assert row is not None
+            if target == "conversation":
+                session_id = str((row.get("session") or {}).get("id") or "")
+                self.post_message(NotificationsViewOpenConversation(session_id))
+            elif not self._peer_open_pending:
+                self._peer_open_pending = True
+                self.run_worker(self._open_receipt(str(row["id"])))
+
+    async def _open_receipt(self, item_id: str) -> None:
+        from local_operator.mobile.remote_sessions import RemoteSessionError, mesh_read
+        from local_operator.network.types import MeshRefusal
+        from local_operator.notifications.team_restore import team_restore_open_item
+        from local_operator.session.peer_rows import refuse_team_restore_view
+
+        def check() -> TeamRestoreOpen | None:
+            target = team_restore_open_item(self._root, item_id)
+            if target is not None and (view := target.view) is not None:
+                # Reauthorize the explicit gesture through the exact owner's
+                # normal VIEW read. The probe's content never enters detail.
+                try:
+                    mesh_read(self._root, view.row, "history", receipt_source=view.source, limit=1)
+                except (RemoteSessionError, MeshRefusal):
+                    refuse_team_restore_view(view)
+                    return None
+            return target
+
+        try:
+            opened = await asyncio.to_thread(check)
+        except OSError:
+            opened = None
+        finally:
+            self._peer_open_pending = False
+        # A slow peer must not open over a different choice or a closed inbox.
+        if not self.is_mounted or (self.detail_row or {}).get("id") != item_id:
+            return
+        if opened is None:
+            self.receipt_unavailable()
+            return
+        self.post_message(
+            NotificationsViewOpenConversation(opened.session_id, receipt_id=item_id, target=opened)
+        )
+
+    def receipt_unavailable(self) -> None:
+        row = self.detail_row
+        if row is not None:
+            payload = self._details.get(self._token_key(row)) or {}
+            if (item := payload.get("item")) is not None:
+                item["receipt_open_available"] = False
+        refused = display_tr("wire.errors.desktop")
+        self.notice = refused(i18n_keys.wire_errors_desktop.runtime_unreachable())
+        self._paint()
 
     def action_cycle(self, attribute: str) -> None:
         if self._confirm is not None or self.view_mode == "detail":
@@ -1074,11 +1152,12 @@ class NotificationsView(Vertical):
                 # from `hint_read`+`filter_all` to avoid invalidating seven
                 # audited rows for two words; the copy round owns the real one).
                 snapshot = self.snapshot
-                if (
-                    snapshot is not None
-                    and (snapshot.unread_count + snapshot.waiting_unread_count) > 0
-                ):
-                    labels.append(("A", _t(_k.hint_mark_all())))
+                if snapshot is not None:
+                    visible_unread = snapshot.unread_count + snapshot.waiting_unread_count
+                    if self.filters.priority == "any":
+                        visible_unread += snapshot.low_unread_count
+                    if visible_unread > 0:
+                        labels.append(("A", _t(_k.hint_mark_all())))
                 labels.append(("u", read_label))
                 labels.extend(self._open_hint(row))
                 labels.append(("f", _t(_k.hint_filter())))

@@ -39,3 +39,11 @@ def more_body(*, count: int | float) -> Msg:
 
 def more_title() -> Msg:
     return Msg("cli.team_bridge_hold.more.title", {})
+
+
+def review_body() -> Msg:
+    return Msg("cli.team_bridge_hold.review.body", {})
+
+
+def superseded_body() -> Msg:
+    return Msg("cli.team_bridge_hold.superseded.body", {})

@@ -53,6 +53,12 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Stat-keyed cache for push-handle.key bytes so hot calls (e.g. summaries/unread
+# rebuilds) avoid re-opening the file while still observing deletion or rotation
+# immediately. Keyed by ``str(path)`` -> ``(st_dev, st_ino, st_size, st_mtime_ns, key)``.
+_KEY_CACHE: dict[str, tuple[int, int, int, int, bytes]] = {}
+_KEY_CACHE_LOCK = threading.Lock()
+
 #: The key file, directly under ``config_dir()`` beside the daemon's other
 #: owner-private state (``mobile-seen.json``, ``mobile-push-devices.json``).
 PUSH_HANDLE_KEY_NAME = "push-handle.key"
@@ -185,12 +191,32 @@ def _read_key(path: Path) -> bytes | None:
     A key file with any other width is refused rather than truncated or
     padded: either would silently change every handle it mints.
     """
+    key_str = str(path)
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        with _KEY_CACHE_LOCK:
+            _KEY_CACHE.pop(key_str, None)
+        return None
+    sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    with _KEY_CACHE_LOCK:
+        cached = _KEY_CACHE.get(key_str)
+        if cached is not None and cached[:4] == sig:
+            return cached[4]
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
+        with _KEY_CACHE_LOCK:
+            _KEY_CACHE.pop(key_str, None)
         return None
     if len(raw) != _KEY_BYTES:
+        with _KEY_CACHE_LOCK:
+            _KEY_CACHE.pop(key_str, None)
         raise PushHandleKeyCorrupt(f"{path} holds {len(raw)} bytes, not {_KEY_BYTES}")
+    with _KEY_CACHE_LOCK:
+        if len(_KEY_CACHE) >= 64:
+            _KEY_CACHE.clear()
+        _KEY_CACHE[key_str] = (*sig, raw)
     return raw
 
 

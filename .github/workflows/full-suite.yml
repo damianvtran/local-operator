@@ -78,16 +78,18 @@ jobs:
       release_bump_batch: ${{ steps.gate.outputs.release_bump_batch }}
       release_bump_base: ${{ steps.gate.outputs.release_bump_base }}
       release_bump_parent: ${{ steps.gate.outputs.release_bump_parent }}
-      tier: ${{ steps.gate.outputs.tier }}
-      lane: ${{ steps.gate.outputs.lane }}
-      lane_reason: ${{ steps.gate.outputs.lane_reason }}
-      run_unit: ${{ steps.gate.outputs.run_unit }}
-      shards_json: ${{ steps.gate.outputs.shards_json }}
-      e2e_mode: ${{ steps.gate.outputs.e2e_mode }}
-      run_e2e: ${{ steps.gate.outputs.run_e2e }}
-      e2e_shards_json: ${{ steps.gate.outputs.e2e_shards_json }}
-      run_serial_controls: ${{ steps.gate.outputs.run_serial_controls }}
+      tier: ${{ steps.plan_bump.outputs.tier || steps.gate.outputs.tier }}
+      lane: ${{ steps.plan_bump.outputs.lane || steps.gate.outputs.lane }}
+      lane_reason: ${{ steps.plan_bump.outputs.reason || steps.gate.outputs.lane_reason }}
+      run_unit: ${{ steps.plan_bump.outputs.run_unit || steps.gate.outputs.run_unit }}
+      shards_json: ${{ steps.plan_bump.outputs.shards_json || steps.gate.outputs.shards_json }}
+      e2e_mode: ${{ steps.plan_bump.outputs.e2e_mode || steps.gate.outputs.e2e_mode }}
+      run_e2e: ${{ steps.plan_bump.outputs.run_e2e || steps.gate.outputs.run_e2e }}
+      e2e_shards_json: ${{ steps.plan_bump.outputs.e2e_shards_json || steps.gate.outputs.e2e_shards_json }}
+      run_serial_controls: ${{ steps.plan_bump.outputs.run_serial_controls || steps.gate.outputs.run_serial_controls }}
+      planner_blob: ${{ steps.plan_bump.outputs.planner_blob }}
       pinned_test_cache_keys: ${{ steps.pin_test_cache.outputs.keys || '[]' }}
+      uv_exclude_newer: ${{ steps.pin_test_cache.outputs.uv_exclude_newer || '' }}
     steps:
       - name: Fetch the cost-gate helper from a trusted tree
         env:
@@ -142,13 +144,137 @@ jobs:
             "${non_pr_flags[@]}" \
             --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
+      # On verified 1-line release-bump pushes to `main` (strictly post-gate,
+      # never on pull_request), plan the cumulative delta against the last green
+      # full `main` anchor with the authoritative `merge_gate_plan.py` instead of
+      # relying on `fast_gate_check.py`'s coarse pure-API allowlist/shard guess.
+      # Avoids false 6-shard fallbacks on `local_operator/guides/**/*.md`,
+      # `local_operator/i18n/catalogues/**/*.json`, hub files, and intermediate
+      # 1-line version-bump `pyproject.toml` commits, and gives Tier 3A deltas
+      # their real duration-balanced shard count (instead of 1 overloaded shard).
+      # Fails strictly closed to the full 6-shard 3.13/Linux batch on any error.
+      - name: Checkout trusted main commit for release-bump delta planning
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.gate.outputs.ok == 'true' &&
+          steps.gate.outputs.release_bump_batch == 'true' &&
+          steps.gate.outputs.release_bump_base != '' &&
+          steps.gate.outputs.lane != 'skip'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      - name: Plan release-bump incremental delta via merge_gate_plan
+        id: plan_bump
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.gate.outputs.ok == 'true' &&
+          steps.gate.outputs.release_bump_batch == 'true' &&
+          steps.gate.outputs.release_bump_base != '' &&
+          steps.gate.outputs.lane != 'skip'
+        env:
+          RELEASE_BUMP_BASE: ${{ steps.gate.outputs.release_bump_base }}
+          RELEASE_BUMP_PARENT: ${{ steps.gate.outputs.release_bump_parent }}
+        run: |
+          set -uo pipefail
+          emit_full() {
+            {
+              echo "tier=full"
+              echo "lane=full"
+              echo "reason=$1"
+              echo "run_unit=true"
+              echo "shards_json=[0, 1, 2, 3, 4, 5]"
+              echo "e2e_mode=full"
+              echo "run_e2e=true"
+              echo "e2e_shards_json=[0, 1]"
+              echo "run_serial_controls=true"
+              echo "planner_blob="
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "### Merge gate plan: FULL (release-bump fallback)"
+              echo
+              echo "$1"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "release-bump exact planner fallback -> full: $1"
+          }
+          if ! printf '%s' "$RELEASE_BUMP_BASE" | grep -Eq '^[0-9a-f]{40}$'; then
+            emit_full "release-bump base SHA invalid; falling back to full 3.13/Linux batch"
+            exit 0
+          fi
+          parent="$RELEASE_BUMP_PARENT"
+          if ! printf '%s' "$parent" | grep -Eq '^[0-9a-f]{40}$'; then
+            parent="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+          fi
+          if ! printf '%s' "$parent" | grep -Eq '^[0-9a-f]{40}$'; then
+            emit_full "could not resolve release-bump parent commit; falling back to full 3.13/Linux batch"
+            exit 0
+          fi
+          if ! git cat-file -e "${parent}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$parent" || true
+          fi
+          if ! git cat-file -e "${RELEASE_BUMP_BASE}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_BASE" || true
+          fi
+          if ! git cat-file -e "${parent}^{commit}" 2>/dev/null || ! git cat-file -e "${RELEASE_BUMP_BASE}^{commit}" 2>/dev/null; then
+            emit_full "could not fetch release-bump delta commits; falling back to full 3.13/Linux batch"
+            exit 0
+          fi
+          blob="$(git rev-parse HEAD:scripts/merge_gate_plan.py 2>/dev/null || true)"
+          tmp_out="$RUNNER_TEMP/release-bump-plan-outputs.txt"
+          tmp_summary="$RUNNER_TEMP/release-bump-plan-summary.md"
+          plan_file="$RUNNER_TEMP/merge-gate-plan.json"
+          rm -f "$tmp_out" "$tmp_summary" "$plan_file"
+          # Requires system python3 >= 3.11 (pyright_scope imports stdlib tomllib;
+          # ubuntu-latest ships >= 3.12, and older Python fails closed to emit_full).
+          if python3 scripts/merge_gate_plan.py \
+            --event pull_request \
+            --base "$RELEASE_BUMP_BASE" \
+            --head "$parent" \
+            --allow-version-only-pyproject \
+            --root "$GITHUB_WORKSPACE" \
+            --labels-json '[]' \
+            --planner-blob "$blob" \
+            --plan-out "$plan_file" \
+            --github-output "$tmp_out" \
+            --summary "$tmp_summary" \
+            && [ -s "$plan_file" ] \
+            && grep -Eq '^lane=(tiered|full|skip)$' "$tmp_out"; then
+            all_keys=true
+            for k in tier lane reason run_unit shards_json e2e_mode run_e2e e2e_shards_json run_serial_controls; do
+              if ! grep -Eq "^${k}=.+" "$tmp_out"; then
+                all_keys=false
+                break
+              fi
+            done
+            if [ "$all_keys" = "true" ]; then
+              cat "$tmp_out" >> "$GITHUB_OUTPUT"
+              [ -f "$tmp_summary" ] && cat "$tmp_summary" >> "$GITHUB_STEP_SUMMARY"
+            else
+              emit_full "merge_gate_plan output missing required key; falling back to full 3.13/Linux batch"
+            fi
+          else
+            emit_full "merge_gate_plan failed on release-bump delta; falling back to full 3.13/Linux batch"
+          fi
+
+      - name: Upload release-bump merge-gate plan
+        if: steps.plan_bump.outputs.lane == 'tiered'
+        uses: actions/upload-artifact@v7
+        with:
+          name: merge-gate-plan
+          path: ${{ runner.temp }}/merge-gate-plan.json
+          retention-days: 7
+          overwrite: true
+
       # Pin the exact immutable shared main test-cache keys ONCE before matrix
       # fan-out so parallel Python 3.13 shards all restore the bit-for-bit same
       # cache generation and can safely rebalance surviving tests (filter-then-shard)
       # with zero split-brain even if a concurrent main run publishes a newer cache.
       - name: Pin shared main test-cache keys
         id: pin_test_cache
-        if: steps.gate.outputs.ok == 'true' && steps.gate.outputs.lane != 'skip'
+        if: steps.gate.outputs.ok == 'true' && (steps.plan_bump.outputs.lane || steps.gate.outputs.lane) != 'skip'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -173,8 +299,10 @@ jobs:
           PY
           )"
           fi
+          uv_exclude_newer="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           printf 'keys=%s\n' "$keys" >> "$GITHUB_OUTPUT"
-          echo "test-cache pin: $keys"
+          printf 'uv_exclude_newer=%s\n' "$uv_exclude_newer" >> "$GITHUB_OUTPUT"
+          echo "test-cache pin: $keys (uv_exclude_newer=$uv_exclude_newer)"
 
   # Resolves the run's main tip (`gate_base`), classifies the diff via trusted
   # `ci_scope.py`, and plans the risk-tiered PR merge gate via trusted
@@ -389,13 +517,21 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: pyproject.toml
 
       - name: Install dependencies
-        run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
+        # Pin PyPI resolution to the workflow run's precondition timestamp so
+        # parallel shards resolve bit-identical third-party package versions
+        # (preventing mid-run PyPI release skew during multi-shard rebalance
+        # and update-test-cache fragment merging). Use a non-UV env var name so
+        # an empty fallback never exports UV_EXCLUDE_NEWER="" (which makes uv
+        # exit 2 when parsing its native env var).
+        env:
+          PIN_UV_EXCLUDE_NEWER: ${{ needs.precondition.outputs.uv_exclude_newer || '' }}
+        run: uv pip install --system --python "$(command -v python)" ${PIN_UV_EXCLUDE_NEWER:+--exclude-newer "$PIN_UV_EXCLUDE_NEWER"} -e ".[dev]"
 
       - name: Install ripgrep
         timeout-minutes: 3
@@ -637,7 +773,7 @@ jobs:
         env:
           # actions/cache defaults to a 10-minute segment timeout; fail fast instead.
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.test_cache_prep.outputs.cache_path }}
           key: ${{ steps.test_cache_prep.outputs.restore_key }}
@@ -888,7 +1024,7 @@ jobs:
             test-artifacts/tui-proof/**/*.svg
             test-artifacts/tui-proof/**/*.geometry.json
             test-artifacts/tui-proof/manifest.json
-            test-artifacts/quiet-proof/*.json
+            test-artifacts/quiet-proof/**/*.json
             test-artifacts/process-proof/*.json
           retention-days: 7
           if-no-files-found: ignore
@@ -983,7 +1119,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: pyproject.toml
@@ -1094,7 +1230,7 @@ jobs:
         env:
           # actions/cache defaults to a 10-minute segment timeout; fail fast instead.
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.env_key.outputs.cache_path }}
           key: test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-merge-base
@@ -1142,7 +1278,7 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.merge.outputs.changed == 'true'
         continue-on-error: true
         timeout-minutes: 3
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.env_key.outputs.cache_path }}
           key: test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1199,7 +1335,7 @@ jobs:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: pyproject.toml
@@ -1334,7 +1470,7 @@ jobs:
           E2E_MODE: ${{ needs.precondition.outputs.e2e_mode || needs.changes.outputs.e2e_mode }}
           REASON: ${{ needs.precondition.outputs.lane_reason || needs.changes.outputs.lane_reason }}
           PLANNER_BASE: ${{ needs.precondition.outputs.release_bump_base || needs.changes.outputs.lane_planner_base }}
-          PLANNER_BLOB: ${{ needs.changes.outputs.lane_planner_blob }}
+          PLANNER_BLOB: ${{ needs.precondition.outputs.planner_blob || needs.changes.outputs.lane_planner_blob }}
           PRECONDITION_RESULT: ${{ needs.precondition.result }}
           RELEASE_BUMP_SKIP: ${{ needs.precondition.outputs.release_bump_skip }}
           TEST_RESULT: ${{ needs.test.result }}

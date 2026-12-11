@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -128,39 +130,37 @@ async def test_r2_held_lock_does_not_spend_access_validity(remaining: float) -> 
         path = auth_mod._oauth_refresh_lock_path(SERVER_URL)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
-
-        async def release() -> None:
-            await asyncio.sleep(1.5)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-
-        releasing = asyncio.create_task(release())
-        start = time.monotonic()
+        # Hold the flock until AFTER ``_resource_request`` returns so the wait
+        # can only end by the early-refresh budget expiring, never by a timed
+        # release racing CI runner overhead (the timeout stays well below
+        # ``LOCK_ACQUIRE_TIMEOUT_S = 15s`` so a regression still fails fast).
         try:
-            headers = await _resource_request(provider)
-            elapsed = time.monotonic() - start
+            headers = await asyncio.wait_for(_resource_request(provider), timeout=5.0)
         finally:
-            await releasing
+            fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
         assert headers == ["Bearer access-0"]
-        assert elapsed < 1.0, "early refresh must not wait for the held flock"
         assert provider.context.current_tokens.refresh_token == "refresh-0"
         assert endpoint.requests == []
 
 
 @pytest.mark.asyncio
 async def test_r2_slow_exchange_detaches_before_access_expires() -> None:
-    async with FakeTokenEndpoint(response_delay_s=1.5) as endpoint:
+    release_response = asyncio.Event()
+    async with FakeTokenEndpoint(response_gate=release_response) as endpoint:
         provider, storage, _ = await _connected_provider(endpoint, remaining=1)
-        start = time.monotonic()
         try:
-            headers = await _resource_request(provider)
-            elapsed = time.monotonic() - start
+            # The token endpoint withholds its HTTP response until AFTER the
+            # resource request returns, proving detachment deterministically
+            # without a wall-clock race against CI client/loop overhead.
+            headers = await asyncio.wait_for(_resource_request(provider), timeout=5.0)
             assert headers == ["Bearer access-0"]
-            assert elapsed < 0.8
             assert provider.context.current_tokens.refresh_token == "refresh-0"
+            await asyncio.wait_for(endpoint.rotation_applied.wait(), timeout=5.0)
         finally:
-            # Do not abandon our detached exchange or socket at test teardown:
-            # it must keep its lock and persist the eventual rotation.
+            # Release the gated response and drain the detached exchange so it
+            # keeps its lock and persists the eventual rotation before teardown.
+            release_response.set()
             await auth_mod.drain_refresh_exchanges(timeout_s=5)
         assert len(endpoint.requests) == 1
         assert (await storage.get_tokens()).refresh_token == "refresh-1"
@@ -282,3 +282,54 @@ async def test_r5_outside_lead_guard_rejects_m9_mutation(
     monkeypatch.setattr(auth_mod, "build_oauth_provider", mutated_provider)
     with pytest.raises(pytest.fail.Exception, match="must not lock or re-read"):
         await test_outside_lead_does_not_lock_or_reread(monkeypatch)
+
+
+def test_acquire_locked_fd_cancellation_wakes_immediately_without_stealing_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelled lock waiters must exit promptly without stealing a newly freed lock."""
+    lock_path = tmp_path / "oauth_cancel.lock"
+    holder_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    assert auth_mod._try_lock_exclusive(holder_fd)
+
+    entered_wait = threading.Event()
+    real_try = auth_mod._try_lock_exclusive
+
+    def observe_try(fd: int) -> bool:
+        acquired = real_try(fd)
+        if not acquired and fd != holder_fd:
+            entered_wait.set()
+        return acquired
+
+    monkeypatch.setattr(auth_mod, "_try_lock_exclusive", observe_try)
+    monkeypatch.setattr(auth_mod, "_LOCK_RETRY_SLEEP_S", 5.0)
+    monkeypatch.setattr(auth_mod, "_LOCK_RETRY_SLEEP_MAX_S", 5.0)
+
+    cancelled = threading.Event()
+    result: list[int | None] = []
+    worker = threading.Thread(
+        target=lambda: result.append(auth_mod._acquire_locked_fd(str(lock_path), cancelled))
+    )
+    worker.start()
+    try:
+        assert entered_wait.wait(timeout=5.0), "worker never attempted lock acquisition"
+        start = time.monotonic()
+        cancelled.set()
+        # Unlock right after cancellation: pre-fix ``time.sleep`` slept 5s and
+        # then stole the newly freed flock before re-checking ``cancelled``.
+        auth_mod._unlock(holder_fd)
+        worker.join(timeout=2.0)
+        elapsed = time.monotonic() - start
+        assert not worker.is_alive(), "cancelled worker did not wake from retry wait"
+        assert elapsed < 1.0, f"cancelled worker took {elapsed:.2f}s instead of waking immediately"
+        assert result == [None], f"cancelled worker stole/leaked lock fd: {result!r}"
+        # Re-locking confirms no abandoned fd still holds the exclusive lock.
+        assert auth_mod._try_lock_exclusive(holder_fd)
+        auth_mod._unlock(holder_fd)
+    finally:
+        cancelled.set()
+        worker.join(timeout=2.0)
+        for leaked_fd in result:
+            if leaked_fd is not None:
+                os.close(leaked_fd)
+        os.close(holder_fd)

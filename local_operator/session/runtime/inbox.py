@@ -303,6 +303,11 @@ class InboxLine:
     wake_fires: int = 1
     #: See the class docstring: an OWNER row's mesh origin stamp, else ``None``.
     mesh_origin: dict[str, Any] | None = None
+    #: Optional pre-staged ``AttachmentStore`` image/file references carried on
+    #: ``SOURCE_USER`` rows so busy image/file sends spool in ~300 B instead of
+    #: returning ``503 runtime_busy`` (``inbox-image-refs-v1``).
+    image_refs: tuple[dict[str, Any], ...] = ()
+    file_refs: tuple[dict[str, Any], ...] = ()
 
     @classmethod
     def from_json(cls, payload: dict[str, Any]) -> "InboxLine":
@@ -335,6 +340,8 @@ class InboxLine:
             wake_fires=_fire_count(payload.get("wake_fires", 1)),
             mesh_origin=_owner_mesh_origin(payload),
             inline_ui=(payload.get("source") == SOURCE_USER and payload.get("inline_ui") is True),
+            image_refs=_owner_attachment_refs(payload, "image_refs"),
+            file_refs=_owner_attachment_refs(payload, "file_refs"),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -358,7 +365,27 @@ class InboxLine:
             # ABSENT, never null, when there is no stamp: every peer and local row
             # keeps the exact bytes older builds wrote.
             **({"mesh_origin": self.mesh_origin} if self.mesh_origin is not None else {}),
+            **(
+                {"image_refs": [dict(ref) for ref in self.image_refs]}
+                if self.source == SOURCE_USER and self.image_refs
+                else {}
+            ),
+            **(
+                {"file_refs": [dict(ref) for ref in self.file_refs]}
+                if self.source == SOURCE_USER and self.file_refs
+                else {}
+            ),
         }
+
+
+def _owner_attachment_refs(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], ...]:
+    """Attachment digest refs on a spooled row, honoured on ``SOURCE_USER`` rows only."""
+    if _known_source(payload.get("source")) != SOURCE_USER:
+        return ()
+    raw = payload.get(key)
+    if not isinstance(raw, list):
+        return ()
+    return tuple(dict(item) for item in raw if isinstance(item, dict))
 
 
 def _owner_mesh_origin(payload: dict[str, Any]) -> dict[str, Any] | None:

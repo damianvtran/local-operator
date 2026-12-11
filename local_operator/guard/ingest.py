@@ -632,13 +632,100 @@ def _valid_decision_optional_field(key: str, value: Any) -> bool:
     return False
 
 
+#: Public first-party model ids Guard may upload that the registry has no
+#: ``static_models`` row for, keyed by the hosting whose catalogue they belong to.
+#:
+#: Why a supplement and not ``registry.py``: a registry row is a user-facing
+#: model with a price, a window and a place in the pickers, and each of these is
+#: reachable today only through a fallback (the Anthropic family resolver) or a
+#: provider's live listing. Adding a picker row to unblock an observability label
+#: would change what users can select and what the session band prices, on the
+#: strength of a dashboard gap. This set changes ONLY which ids Guard will name.
+#:
+#: Entry bar (the privacy rule is unchanged): the id is published in the
+#: vendor's OWN catalogue, confirmed in two independent places -- the vendor's
+#: first-party listing on models.dev (``anthropic``, ``openai``, ``google`` and
+#: ``google-vertex`` keys, fetched 2026-12-08) plus either a product table that
+#: already ships it (``BEDROCK_1H_CACHE_EXTRA_ANTHROPIC_IDS`` for the two Claude
+#: ids) or the operator's measured sessions on it (``usage_daily``, 14 days).
+#: An id that only an aggregator lists is NOT eligible: ``deepseek-v4.1-flash``
+#: and ``kimi-k2`` have no first-party entry, so they stay out.
+#:
+#: ``tests/unit/guard/test_guard_model_catalogue_drift.py`` fails when a row here
+#: is also in ``static_models`` (the registry caught up, delete it) and when a
+#: product-known id is neither accepted nor listed with a reason.
+_GUARD_PUBLIC_MODEL_SUPPLEMENT: Final[Mapping[str, frozenset[str]]] = {
+    "anthropic": frozenset({"claude-fable-5-1", "claude-fable-5-2"}),
+    "openai": frozenset({"gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra"}),
+    "google": frozenset({"gemini-4-carbon", "gemini-4-hydrogen"}),
+    "google-vertex": frozenset({"gemini-4-carbon", "gemini-4-hydrogen"}),
+}
+
+#: An aggregator spells a dotted version where the vendor ships a dashed one
+#: (``anthropic/claude-sonnet-5.5`` for ``claude-sonnet-5-5``); only a dot BETWEEN
+#: two digits is rewritten, the same shape ``model.ids`` uses for the reverse.
+_DOTTED_VERSION_TO_DASH_RE: Final = re.compile(r"(?<=\d)\.(?=\d)")
+
+
+def _catalogue_ids(hosting: str) -> frozenset[str]:
+    """Every id Guard may name for ``hosting``: the registry's rows plus the supplement."""
+
+    from local_operator.model.registry import static_models
+
+    return frozenset(static_models(hosting)) | _GUARD_PUBLIC_MODEL_SUPPLEMENT.get(
+        hosting, frozenset()
+    )
+
+
 @lru_cache(maxsize=1)
 def _shipped_model_ids() -> frozenset[str]:
-    from local_operator.model.registry import STATIC_MODEL_HOSTINGS, static_models
+    from local_operator.model.registry import STATIC_MODEL_HOSTINGS
 
-    return frozenset(
-        model for provider in STATIC_MODEL_HOSTINGS for model in static_models(provider)
-    )
+    hostings = set(STATIC_MODEL_HOSTINGS) | set(_GUARD_PUBLIC_MODEL_SUPPLEMENT)
+    return frozenset(model for hosting in hostings for model in _catalogue_ids(hosting))
+
+
+@lru_cache(maxsize=1)
+def _gateway_namespace_catalogues() -> Mapping[str, frozenset[str]]:
+    """Vendor namespace an aggregator uses (``openai``, ``x-ai``) -> that vendor's catalogue ids.
+
+    Built from ``prices.OPENROUTER_NAMESPACE`` rather than a second hand-written
+    map: its renames (``x-ai``, ``qwen``, ``moonshotai``, ``z-ai``) were verified
+    against OpenRouter's live listing, and a guessed namespace would let an id
+    claim a vendor that does not own it. ``google`` and ``google-vertex`` share
+    one namespace and one Gemini catalogue, so their ids are unioned.
+    """
+
+    from local_operator.model.prices import OPENROUTER_NAMESPACE
+
+    merged: dict[str, set[str]] = {}
+    for hosting, namespace in OPENROUTER_NAMESPACE.items():
+        merged.setdefault(namespace, set()).update(_catalogue_ids(hosting))
+    return {namespace: frozenset(ids) for namespace, ids in merged.items()}
+
+
+def _gateway_catalogue_spellings(candidate: str) -> list[str]:
+    """Catalogue ids a ``<vendor>/<model>`` aggregator spelling names, else ``[]``.
+
+    The RESULT is always an exact id from that vendor's own catalogue, so the set
+    of strings Guard can upload does not grow; only the accepted spellings do.
+    That is what keeps ``openai/ft:...``, ``acme/gpt-6.2-sol``,
+    ``openai/claude-sonnet-5-5`` (wrong vendor) and multi-segment paths out: each
+    either has no namespace entry, is not in THAT vendor's catalogue, or carries
+    a second ``/``.
+    """
+
+    vendor, slash, model = candidate.partition("/")
+    if not slash or "/" in model:
+        return []
+    catalogue = _gateway_namespace_catalogues().get(vendor)
+    if catalogue is None:
+        return []
+    return [
+        spelling
+        for spelling in (model, _DOTTED_VERSION_TO_DASH_RE.sub("-", model))
+        if spelling in catalogue
+    ]
 
 
 def canonical_observability_model(raw: Any) -> str | None:
@@ -656,6 +743,10 @@ def canonical_observability_model(raw: Any) -> str | None:
         if version is not None and len(version) == 8:
             candidates.append(f"{base}-{version}")
         candidates.append(base)
+    # Aggregators (OpenRouter, the Radient gateway) report ``<vendor>/<model>``.
+    # Upload the vendor's own catalogue id, never the namespaced spelling: that
+    # is the form the dashboard's label catalogue is keyed by.
+    candidates.extend(_gateway_catalogue_spellings(candidate))
     for candidate in candidates:
         if candidate in _shipped_model_ids() and _valid_trace_optional_field("model_id", candidate):
             return candidate

@@ -16,6 +16,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import closing
 from pathlib import Path
@@ -74,6 +75,14 @@ def _adopt_wal(db: sqlite3.Connection) -> None:
         db.execute(f"PRAGMA busy_timeout={_RECEIPT_BUSY_TIMEOUT_MS}")
 
 
+def _close_sqlite_connection(conn: sqlite3.Connection) -> None:
+    """Close ``conn`` quietly; used by both ``close()`` and refcount finalizers."""
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
 class ReceiptConflict(ValueError):
     pass
 
@@ -122,6 +131,7 @@ class DesktopReceipts:
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._conn_key: tuple[int, int] | None = None
+        self._conn_finalizer: weakref.finalize[Any, Any] | None = None
 
     def _stat_key(self) -> tuple[int, int] | None:
         try:
@@ -131,14 +141,15 @@ class DesktopReceipts:
         return (st.st_dev, st.st_ino)
 
     def _close_locked(self) -> None:
+        finalizer = self._conn_finalizer
+        self._conn_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
         conn = self._conn
         self._conn = None
         self._conn_key = None
         if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+            _close_sqlite_connection(conn)
 
     def close(self) -> None:
         """Close the persistent SQLite connection if open. Safe to call repeatedly."""
@@ -194,6 +205,16 @@ class DesktopReceipts:
             raise
         self._conn = db
         self._conn_key = conn_key
+        # Close the WAL connection deterministically when this instance is
+        # dropped without an explicit `close()` (e.g. ASGI clients that skip
+        # lifespan shutdown or one-shot callers). CPython's `sqlite3.Connection`
+        # sits in a reference cycle with its own statement cache, so dropping
+        # `DesktopReceipts` without a finalizer leaves 3 WAL descriptors open
+        # until a generation-2 GC. Keep `atexit=False` so interpreter shutdown
+        # never closes a handle without `self._lock` while daemon threads run.
+        finalizer = weakref.finalize(self, _close_sqlite_connection, db)
+        finalizer.atexit = False
+        self._conn_finalizer = finalizer
         return db
 
     def _claim(

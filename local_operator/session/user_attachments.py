@@ -73,10 +73,12 @@ MAX_ITEMS = 2000
 #: The same cheap user-row probe as session_files/scan.py. Whitespace is not fixed:
 #: hand-built journals and older tools can use either compact or spaced JSON.
 _USER_ROW = re.compile(r'"role"\s*:\s*"user"')
+_USER_ROW_BYTES = re.compile(rb'"role"\s*:\s*"user"')
 
 #: Quoted keys, one of which every media block carries. ``"mime_type"`` alone is NOT enough: an
 #: inline PNG whose mime defaulted has no ``mime_type`` key on the durable row at all.
 _MEDIA_NEEDLES = ('"data"', '"attachment"', '"mime_type"')
+_MEDIA_NEEDLES_BYTES = (b'"data"', b'"attachment"', b'"mime_type"')
 
 #: Keys whose presence marks a content block as MEDIA rather than text. Mirrors
 #: ``transcript._externalize_attachments``: identify by ``data``/``attachment``, never by
@@ -100,6 +102,16 @@ def _maybe_user_row(line: str) -> bool:
     if not _USER_ROW.search(line):
         return False
     return any(needle in line for needle in _MEDIA_NEEDLES)
+
+
+def _maybe_user_row_bytes(raw: bytes) -> bool:
+    """Raw-bytes equivalent of :func:`_maybe_user_row` (all needles are pure ASCII).
+
+    Skips UTF-8 decoding on non-matching tool/assistant rows inside huge journals.
+    """
+    if not _USER_ROW_BYTES.search(raw):
+        return False
+    return any(needle in raw for needle in _MEDIA_NEEDLES_BYTES)
 
 
 def _str_or_none(value: Any) -> str | None:
@@ -289,7 +301,7 @@ def items_from_row(row: Any, store: AttachmentStore) -> list[dict[str, Any]]:
 #: open after an append costs the appended bytes. Anything else - a shrink, a replaced inode
 #: (``compact_file`` rewrites through ``os.replace``), an archive - is a full rescan, exactly
 #: as before.
-_CACHE_SIZE = 8
+_CACHE_SIZE = 64
 
 
 class _Scanned:
@@ -393,6 +405,19 @@ def _tail_verifies(path: Path, offset: int, length: int, digest: str) -> bool:
 
 _INVENTORY_CACHE: OrderedDict[str, _Scanned] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
+_SESSION_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _session_lock(key: str) -> threading.Lock:
+    with _CACHE_LOCK:
+        lock = _SESSION_LOCKS.get(key)
+        if lock is None:
+            if len(_SESSION_LOCKS) > 512:
+                for stale in [k for k, v in _SESSION_LOCKS.items() if not v.locked()][:256]:
+                    _SESSION_LOCKS.pop(stale, None)
+            lock = threading.Lock()
+            _SESSION_LOCKS[key] = lock
+        return lock
 
 
 def _inventory(session_dir: Path) -> _Inventory:
@@ -414,26 +439,41 @@ def _inventory(session_dir: Path) -> _Inventory:
             _INVENTORY_CACHE.move_to_end(key)
     if entry is not None and entry.current(str(path), st):
         return entry.listing
-    if codec is None and entry is not None and entry.resumable(str(path), st, path):
-        assert entry.offset is not None  # resumable() checked it; narrows for pyright
-        scanned = _scan_plain(
-            session_dir,
-            path,
-            st,
-            start=entry.offset,
-            base=entry.consumed[0],
-            tail=(entry.tail_len, entry.tail_digest),
-        )
-    elif codec is None:
-        scanned = _scan_plain(session_dir, path, st, start=0, base=(), tail=(0, ""))
-    else:
-        scanned = _Scanned(str(path), st, None, _scan_user_attachments(session_dir))
-    with _CACHE_LOCK:
-        _INVENTORY_CACHE[key] = scanned
-        _INVENTORY_CACHE.move_to_end(key)
-        while len(_INVENTORY_CACHE) > _CACHE_SIZE:
-            _INVENTORY_CACHE.popitem(last=False)
-    return scanned.listing
+    # Single-flight per session so concurrent opens of one large journal scan once.
+    with _session_lock(key):
+        path, codec = compression.transcript_source(session_dir)
+        try:
+            st = path.stat()
+        except OSError:
+            with _CACHE_LOCK:
+                _INVENTORY_CACHE.pop(key, None)
+            return _scan_user_attachments(session_dir)
+        with _CACHE_LOCK:
+            entry = _INVENTORY_CACHE.get(key)
+            if entry is not None:
+                _INVENTORY_CACHE.move_to_end(key)
+        if entry is not None and entry.current(str(path), st):
+            return entry.listing
+        if codec is None and entry is not None and entry.resumable(str(path), st, path):
+            assert entry.offset is not None  # resumable() checked it; narrows for pyright
+            scanned = _scan_plain(
+                session_dir,
+                path,
+                st,
+                start=entry.offset,
+                base=entry.consumed[0],
+                tail=(entry.tail_len, entry.tail_digest),
+            )
+        elif codec is None:
+            scanned = _scan_plain(session_dir, path, st, start=0, base=(), tail=(0, ""))
+        else:
+            scanned = _Scanned(str(path), st, None, _scan_user_attachments(session_dir))
+        with _CACHE_LOCK:
+            _INVENTORY_CACHE[key] = scanned
+            _INVENTORY_CACHE.move_to_end(key)
+            while len(_INVENTORY_CACHE) > _CACHE_SIZE:
+                _INVENTORY_CACHE.popitem(last=False)
+        return scanned.listing
 
 
 def list_user_attachments(
@@ -543,6 +583,7 @@ def _scan_plain(
     truncated = False
     offset = start
     tail_len, tail_digest = tail
+    last_raw: bytes | None = None
     unterminated = b""
     with path.open("rb") as handle:
         handle.seek(start)
@@ -551,7 +592,9 @@ def _scan_plain(
                 unterminated = raw
                 break
             offset += len(raw)
-            tail_len, tail_digest = len(raw), _digest(raw)
+            last_raw = raw
+            if not _maybe_user_row_bytes(raw):
+                continue
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             for item in _items_from_line(line, store):
                 if len(items) >= MAX_ITEMS:
@@ -560,9 +603,12 @@ def _scan_plain(
                 items.append(item)
             if truncated:
                 break
+    # Hash only the final consumed line once instead of SHA-256 on every row.
+    if last_raw is not None:
+        tail_len, tail_digest = len(last_raw), _digest(last_raw)
     consumed: _Inventory = (tuple(items), truncated)
     listing = consumed
-    if unterminated and not truncated:
+    if unterminated and not truncated and _maybe_user_row_bytes(unterminated):
         extra = _items_from_line(unterminated.decode("utf-8", "replace"), store)
         if extra:
             room = MAX_ITEMS - len(items)

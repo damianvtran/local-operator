@@ -27,6 +27,7 @@ import re
 import ssl
 import time
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -1048,6 +1049,25 @@ class ProviderError(RenderedStreamError):
     #: Stamped only by the SSE parser for the code-less HTTP/2 body-read report.
     #: This is evidence from the gateway, not a local socket error (`transport`).
     in_band_h2_body_read_failure: bool = False
+
+    #: TYPED FAILURE EVIDENCE for ``agent_end.provider_failure``
+    #: (``providers/failure_evidence.py`` says why and who reads it). Each is
+    #: written where its fact is observed and never parsed from ``message``:
+    #: the provider's own ``error.type``/``error.code`` strings (raw here,
+    #: allowlisted on the way out) and whether the error WAS the HTTP status
+    #: line (``clients.raise_for_status``); the socket phase of a transport
+    #: failure (``failure_evidence.transport_phase_of``); whether the request's
+    #: stream had produced any event, and that the error belongs to a request
+    #: the failover walk actually dispatched (``failure_evidence.stamp_attempt``);
+    #: and, on the error ``stream_with_failover`` finally raises, the LAST
+    #: dispatched request's own error, which the ranked reported error need not be.
+    wire_error_type: str | None = None
+    wire_error_code: str | None = None
+    response_status_error: bool = False
+    transport_phase: str = ""
+    accepted: bool | None = None
+    attempt_observed: bool = False
+    last_attempt: "ProviderError | None" = None
 
     def __init__(
         self,
@@ -2952,6 +2972,17 @@ def _attribute_failure(
     return error
 
 
+def _note_attempt_failure(
+    ledger: "_AttemptLedger | None", error: ProviderError, *, events_seen: bool
+) -> None:
+    """Stamp ``error`` as one dispatched request's failure and remember it as the last."""
+    from local_operator.providers.failure_evidence import stamp_attempt
+
+    stamp_attempt(error, events_seen=events_seen)
+    if ledger is not None:
+        ledger.last = error
+
+
 def error_report_score(error: ProviderError, *, primary: bool) -> int:
     """Rank a failure for the reported-error slot; higher wins.
 
@@ -3236,7 +3267,11 @@ def expand_fallback_targets(
         is_speech_only,
     )
 
-    _, _, bare_id = selector.partition("/")
+    primary_provider, _, bare_id = selector.partition("/")
+    # A subscription choice is explicit. Neither an unrelated fallback into
+    # Ultra nor silently leaving its pooled allowance is consent to that spend.
+    if primary_provider == "google-ai-ultra":
+        return []
     targets: list[FallbackTarget] = []
     for entry in chain:
         target = _fallback_target(entry)
@@ -3244,7 +3279,8 @@ def expand_fallback_targets(
             continue
         entry_provider = parse_selector(target.selector)[0]
         if (
-            is_decision_only(entry_provider)
+            entry_provider == "google-ai-ultra"
+            or is_decision_only(entry_provider)
             or is_speech_only(entry_provider)
             or is_media_only(entry_provider)
         ):
@@ -3775,14 +3811,22 @@ class FailoverRouteState:
     primary_retry_at_ms: int = 0
     on_settle: RouteSettleHandler | None = None
     #: Set when the pin was placed by a QUOTA verdict (the usage-aware
-    #: preflight), not a transport failure. Quota resets on a schedule the
-    #: usage endpoint can answer definitively, so a quota pin is re-probed at
-    #: every message boundary regardless of ``primary_retry_at_ms`` — a
-    #: cooldown sized to a 24h advertised reset would otherwise glue the
-    #: session to a fallback for a day after the primary's 5-hour window
-    #: (where the account reports one) reopened. Transport pins keep the
-    #: cooldown: their recovery is not cheaply observable.
+    #: preflight or a quota-class failover), not a transport failure. When
+    #: ``retry.usageAwareFallback`` is true, the usage endpoint can answer
+    #: quota resets definitively, so a quota pin is re-probed at every message
+    #: boundary regardless of ``primary_retry_at_ms`` — a cooldown sized to a
+    #: 24h advertised reset would otherwise glue the session to a fallback for
+    #: a day after the primary's 5-hour window (where the account reports one)
+    #: reopened. When ``retry.usageAwareFallback`` is false (no live usage
+    #: probe), and for transport pins, ``primary_retry_at_ms`` stays in effect.
     quota_pinned: bool = False
+    #: One-shot flag set by boundary preflight when the primary looks eligible
+    #: to retry while a fallback is still pinned. Keeping ``active`` intact
+    #: until the primary actually completes a non-error stream prevents
+    #: premature ``on_settle(None)`` / ``session_model_switch`` churn when the
+    #: primary still fails (clock skew, stale usage cache, 429, or 5xx).
+    primary_probe_pending: bool = False
+    primary_probe_reason: str = "primary model recovered"
     #: The selector a CHILD was launched on when the launch resolved an
     #: explicit model (a role tier, or a resumed child's recorded tier) —
     #: ``None`` on every parent session and every inherit-child, which is the
@@ -3845,6 +3889,60 @@ class FailoverRouteState:
         else:
             self.fast_refused.discard(selector)
 
+    def schedule_primary_probe(self, reason: str = "primary model recovered") -> bool:
+        """Arm a one-shot primary probe for the next stream walk without settling.
+
+        Returns ``False`` when no fallback is pinned. Leaves ``active``,
+        ``primary_retry_at_ms``, and ``quota_pinned`` untouched and does NOT
+        fire ``on_settle``: the primary earns the recovery transition only once
+        it serves a non-error response.
+        """
+        if self.active is None:
+            return False
+        self.primary_probe_pending = True
+        self.primary_probe_reason = reason or "primary model recovered"
+        return True
+
+    def consume_primary_probe(self) -> str | None:
+        """Consume a pending primary probe, returning its settle reason."""
+        if not self.primary_probe_pending:
+            return None
+        reason = self.primary_probe_reason
+        self.primary_probe_pending = False
+        self.primary_probe_reason = "primary model recovered"
+        return reason
+
+    def cancel_primary_probe(self) -> None:
+        """Clear any pending primary probe without changing the active route."""
+        self.primary_probe_pending = False
+        self.primary_probe_reason = "primary model recovered"
+
+    def rearm_primary_cooldown(
+        self,
+        cooldown_ms: int,
+        *,
+        quota: bool = False,
+        now_ms: int | None = None,
+    ) -> None:
+        """Extend ``primary_retry_at_ms`` after a primary probe failed again.
+
+        Ordinary sticky fallback traffic enters :meth:`activate` with
+        ``self.active == target`` and intentionally never bumps the deadline so
+        cooldowns cannot become a sliding window. Call this ONLY when a primary
+        probe was actually attempted and failed.
+
+        Replaces ``quota_pinned`` with the probe failure's actual origin rather
+        than ORing with the stale flag: if a previously quota-pinned session
+        saw a healthy usage report under ``usageAwareFallback: true`` and then
+        hit a non-quota fault (e.g. HTTP 503), keeping ``quota_pinned=True``
+        would bypass ``USAGE_CHECK_TTL_S`` and ``primary_retry_due()`` and
+        hammer the broken primary on every turn.
+        """
+        if cooldown_ms > 0:
+            now = int(time.time() * 1000) if now_ms is None else now_ms
+            self.primary_retry_at_ms = max(self.primary_retry_at_ms, now + cooldown_ms)
+        self.quota_pinned = quota
+
     async def activate(
         self,
         target: FallbackTarget,
@@ -3853,6 +3951,10 @@ class FailoverRouteState:
         cooldown_ms: int = 0,
         quota: bool = False,
     ) -> None:
+        # Cancel any pending boot/boundary probe even when re-confirming the
+        # already-active fallback so a stale probe cannot linger after a fresh
+        # depleted/failure verdict.
+        self.cancel_primary_probe()
         if self.active == target:
             # Already on this route: nothing changed, so nothing is re-armed.
             # The cooldown MUST NOT be bumped here. `stream_with_failover`
@@ -3924,6 +4026,7 @@ class FailoverRouteState:
         self.active = None
         self.primary_retry_at_ms = 0
         self.quota_pinned = False
+        self.cancel_primary_probe()
 
     async def clear_settled(self, reason: str) -> None:
         """Return the route to the primary and NOTIFY ``on_settle``.
@@ -4563,6 +4666,17 @@ def wrap_transport_error(exc: BaseException) -> ProviderError:
     timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
         marker in haystack for marker in _TIMEOUT_MARKERS
     )
+    from local_operator.providers.failure_evidence import stamp_transport
+
+    # The socket PHASE rides beside the classification (typed, from the
+    # exception's type and cause chain): a dns/connect/tls failure also proves
+    # the request was never sent, which ``agent_end.provider_failure`` reports.
+    return stamp_transport(_wrapped_transport_error(exc, name, detail, timed_out), exc)
+
+
+def _wrapped_transport_error(
+    exc: BaseException, name: str, detail: str, timed_out: bool
+) -> ProviderError:
     return ProviderError(
         None,
         f"{name}: {detail}" if detail else name,
@@ -4788,6 +4902,48 @@ def _one_turn_scrub_stream_event(request: ChatRequest, event: StreamEvent) -> St
     return event
 
 
+@dataclasses.dataclass
+class _PrimaryProbeTracker:
+    """In-flight primary probe state observed at the ``stream_with_failover`` boundary.
+
+    Tracking primary probe attempts outside ``_stream_with_failover_events``
+    lets ``stream_with_failover`` re-arm ``primary_retry_at_ms`` on every
+    non-abort escaping exception (``request``/``billing``, ``fail_closed``,
+    mid-stream ``forwarded_any``, ``not retry.enabled``, spent connectivity
+    budget) without duplicating guards across every ``raise`` site or catching
+    consumer-injected exceptions.
+    """
+
+    active: bool = False
+    in_primary: bool = False
+    retry_after_ms: int = 0
+    quota_failure: bool = False
+    rearmed: bool = False
+
+
+@dataclasses.dataclass
+class _AttemptLedger:
+    """The LAST dispatched request's failure, kept across the whole walk.
+
+    The walk RAISES the most diagnostic failure it saw (``record()`` ranks
+    them), which need not be the last request it sent; an external supervisor
+    deciding whether that last request could have started work needs exactly
+    that request. Kept outside ``_stream_with_failover_events`` for the same
+    reason as :class:`_PrimaryProbeTracker`: one stamp at the boundary instead
+    of one at every ``raise`` site.
+    """
+
+    last: ProviderError | None = None
+
+
+def _is_abort_error(exc: BaseException, signal: AbortSignal | None) -> bool:
+    if isinstance(exc, asyncio.CancelledError):
+        return True
+    if signal is not None and signal.aborted:
+        return True
+    return isinstance(exc, ProviderError) and exc.kind == "aborted"
+
+
 async def stream_with_failover(
     request: ChatRequest,
     auth: FailoverAuthStore,
@@ -4799,7 +4955,9 @@ async def stream_with_failover(
     route_state: FailoverRouteState | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Forward ordinary events unchanged; contain armed metadata at the boundary."""
-    async for event in _stream_with_failover_events(
+    probe_tracker = _PrimaryProbeTracker()
+    attempts = _AttemptLedger()
+    stream = _stream_with_failover_events(
         request,
         auth,
         settings,
@@ -4807,10 +4965,52 @@ async def stream_with_failover(
         session_id=session_id,
         signal=signal,
         route_state=route_state,
-    ):
-        yield (
-            _one_turn_scrub_stream_event(request, event) if request.has_one_turn_secrets else event
-        )
+        _probe_tracker=probe_tracker,
+        _attempts=attempts,
+    )
+    try:
+        while True:
+            try:
+                event = await anext(stream)
+            except StopAsyncIteration:
+                break
+            except Exception as exc:
+                # The LAST dispatched request rides on whichever error escapes
+                # (``agent_end.provider_failure`` describes that request, not the
+                # ranked report). Never a self-reference: the reported error IS
+                # the last attempt in the common single-request case.
+                if (
+                    isinstance(exc, ProviderError)
+                    and exc.last_attempt is None
+                    and attempts.last is not None
+                    and attempts.last is not exc
+                ):
+                    exc.last_attempt = attempts.last
+                if (
+                    route_state is not None
+                    and route_state.active is not None
+                    and probe_tracker.active
+                    and probe_tracker.in_primary
+                    and not probe_tracker.rearmed
+                    and not _is_abort_error(exc, signal)
+                ):
+                    exc_retry_after = (
+                        (exc.retry_after_ms or 0) if isinstance(exc, ProviderError) else 0
+                    )
+                    exc_quota = isinstance(exc, ProviderError) and exc.kind == "quota"
+                    route_state.rearm_primary_cooldown(
+                        max(60_000, probe_tracker.retry_after_ms, exc_retry_after),
+                        quota=exc_quota,
+                    )
+                    probe_tracker.rearmed = True
+                raise
+            yield (
+                _one_turn_scrub_stream_event(request, event)
+                if request.has_one_turn_secrets
+                else event
+            )
+    finally:
+        await stream.aclose()
 
 
 async def _stream_with_failover_events(
@@ -4822,7 +5022,9 @@ async def _stream_with_failover_events(
     session_id: str | None = None,
     signal: AbortSignal | None = None,
     route_state: FailoverRouteState | None = None,
-) -> AsyncIterator[StreamEvent]:
+    _probe_tracker: _PrimaryProbeTracker | None = None,
+    _attempts: _AttemptLedger | None = None,
+) -> AsyncGenerator[StreamEvent, None]:
     """Stream one provider call with tier-1 + tier-2 failover.
 
     ONE rotation path (PR-04/05): failures are classified here, but every
@@ -4848,6 +5050,13 @@ async def _stream_with_failover_events(
     retry = RetrySettings.from_settings(settings)
     primary_selector = _selector_for_request(request)
     primary_target = FallbackTarget(primary_selector, request.model.reasoning_effort)
+
+    if request.model.provider == "google-ai-ultra":
+        # Unlike metered provider pools, this grant pays from one chosen
+        # account's allowance. A failed resolve must not trigger any rotation,
+        # downgrade, or an earlier request's pinned fallback.
+        retry = dataclasses.replace(retry, enabled=False)
+        route_state = None
 
     if request.isolated:
         # DECORATION: at most one attempt on the model it named — with one
@@ -4964,8 +5173,32 @@ async def _stream_with_failover_events(
     # strict pin's cross-vendor exclusions are already applied by construction
     # above, so the sweep cannot be a back door around the pin policy.
     full_targets = list(targets)
-    if route_state is not None and route_state.active in targets:
-        targets = targets[targets.index(route_state.active) :]
+    probing_primary = False
+    probe_reason = "primary model recovered"
+    if route_state is not None:
+        # Non-turn helpers (compaction, aside, clearance, project_sync,
+        # compaction_advisor) run with ``isolated=False`` to share the active
+        # route, but must NOT consume a pending primary probe or emit recovery
+        # switches from inside a background helper call.
+        consumed_probe = route_state.consume_primary_probe() if request.purpose == "turn" else None
+        if route_state.active in targets:
+            active_idx = targets.index(route_state.active)
+            if consumed_probe is not None:
+                probing_primary = True
+                probe_reason = consumed_probe
+                if active_idx > 0:
+                    # Probe the primary first; if it still fails, resume the
+                    # already-settled fallback directly without churning
+                    # through intermediate hops above the pin. ``full_targets``
+                    # still keeps them for the loop-back sweep if active fails.
+                    targets = [primary_target, *targets[active_idx:]]
+            else:
+                targets = targets[active_idx:]
+        elif consumed_probe is not None:
+            probe_reason = consumed_probe
+            probing_primary = route_state.active is not None
+    if _probe_tracker is not None:
+        _probe_tracker.active = probing_primary
 
     reported: ProviderError | None = None
     reported_score = -1
@@ -5081,6 +5314,12 @@ async def _stream_with_failover_events(
     while pending:
         target = pending.pop(0)
         selector = target.selector
+        if _probe_tracker is not None:
+            _probe_tracker.in_primary = target == primary_target
+            if target == primary_target:
+                _probe_tracker.retry_after_ms = 0
+                _probe_tracker.quota_failure = False
+                _probe_tracker.rearmed = False
         if signal is not None and signal.aborted:
             raise ProviderError(None, signal.reason or "aborted", retryable=False, kind="aborted")
 
@@ -5137,19 +5376,28 @@ async def _stream_with_failover_events(
             current_request = current_request.with_model(
                 current_request.model.model_copy(update={"fast_mode": False})
             )
-        if route_state is not None and target != primary_target:
+        if (
+            route_state is not None
+            and target != primary_target
+            and not (request.purpose != "turn" and route_state.active == target)
+        ):
             cooldown_ms = max(60_000, reported.retry_after_ms or 0) if reported else 60_000
+            # When resuming the already-pinned fallback after a failed primary
+            # probe, pass the primary probe's own quota flag so a fallback hop's
+            # ``reported`` error during loop-back cannot re-set ``quota_pinned``.
+            pin_quota = (
+                _probe_tracker.quota_failure
+                if probing_primary and _probe_tracker is not None and route_state.active == target
+                else (reported is not None and reported.kind == "quota")
+            )
             # A pin placed on quota evidence (a 429 walk, not a transport
-            # outage) is re-probed at every message boundary: the usage
-            # endpoint answers definitively whether the primary recovered,
-            # and a cooldown sized to an advertised 24h reset would otherwise
-            # glue the session to this fallback a whole day past the
-            # primary's window reopening. Transport pins keep the cooldown.
+            # outage) is re-probed at every message boundary when
+            # ``usageAwareFallback`` is enabled. Transport pins keep the cooldown.
             await route_state.activate(
                 target,
                 settle_reason_for_target(route_state, target, reported),
                 cooldown_ms=cooldown_ms,
-                quota=reported is not None and reported.kind == "quota",
+                quota=pin_quota,
             )
         state = AuthRetryKeyState()
         error: BaseException | None = None
@@ -5199,6 +5447,17 @@ async def _stream_with_failover_events(
         # which keeps the most diagnostic error of the WHOLE walk and would
         # bench this target for another provider's quota reset.
         target_retry_after_ms = 0
+        target_quota_failure = False
+        target_non_abort_failure = False
+
+        def _note_target_error(err: ProviderError) -> None:
+            nonlocal target_retry_after_ms, target_quota_failure, target_non_abort_failure
+            target_retry_after_ms = max(target_retry_after_ms, err.retry_after_ms or 0)
+            target_quota_failure = target_quota_failure or err.kind == "quota"
+            target_non_abort_failure = target_non_abort_failure or err.kind != "aborted"
+            if _probe_tracker is not None and target == primary_target:
+                _probe_tracker.retry_after_ms = target_retry_after_ms
+                _probe_tracker.quota_failure = target_quota_failure
 
         while state.attempts <= AUTH_RETRY_MAX_ATTEMPTS:
             if signal is not None and signal.aborted:
@@ -5329,6 +5588,7 @@ async def _stream_with_failover_events(
                         refused = _borrowed_refresh_refusal(auth, provider)
                         if refused is not None:
                             record(refused, primary=is_primary, target=target)
+                            _note_target_error(refused)
                         break  # rotation exhausted for this provider
                 if access is None and not _provider_allows_missing(provider):
                     # "No API key configured" is only true when the provider has
@@ -5359,7 +5619,7 @@ async def _stream_with_failover_events(
                     # hop that is benched below waits it out like a local 429's
                     # advertised reset, instead of re-asking a resting pool each
                     # message. Errors without one leave the bench floor as it was.
-                    target_retry_after_ms = max(target_retry_after_ms, missing.retry_after_ms or 0)
+                    _note_target_error(missing)
                     if missing.retryable:
                         # Retryable means blocked-not-absent: backoffs expire on
                         # their own (and other processes release credentials),
@@ -5377,6 +5637,21 @@ async def _stream_with_failover_events(
             if access is not None:
                 last_access = access
             key = access.access_token if access is not None else None
+            if provider == "google-ai-ultra" and access is not None:
+                from local_operator.providers.google_ai_ultra_client import (
+                    allowance_error,
+                )
+                from local_operator.providers.usage import google_ai_ultra_observation
+
+                observation = google_ai_ultra_observation(access.raw or {})
+                if observation is not None and observation[1] is not None:
+                    remaining_ms = observation[1] - int(time.time() * 1000)
+                    if remaining_ms > 0:
+                        raise _attribute_failure(
+                            allowance_error(remaining_ms, request_sent=False),
+                            target,
+                            primary_selector,
+                        )
             if current_request.model.auth_route_default:
                 from local_operator.model.configure import auth_route_spec
 
@@ -5423,6 +5698,10 @@ async def _stream_with_failover_events(
                     yield StreamModelEvent(model=spec)
 
             forwarded_any = False
+            # Every event THIS request's stream produced, forwarded or buffered:
+            # the proof the provider started answering (``accepted``), which
+            # ``forwarded_any`` is not (a replayable call buffers everything).
+            attempt_events = 0
             # A replayable call holds its events back so a failed attempt can be
             # discarded whole. Bounded by the errand's own output (a summary, a
             # title), which the caller was going to hold in full regardless.
@@ -5438,6 +5717,7 @@ async def _stream_with_failover_events(
             sent_monotonic = time.monotonic()
             successful_terminal = False
             failed_terminal = False
+            error_terminal = False
             # A violated caller invariant is not a provider outage: do not
             # rotate credentials, silently change models, or retry it.
             current_request.validate_required_images()
@@ -5455,6 +5735,7 @@ async def _stream_with_failover_events(
                 async for event in capture_wire_stream(
                     client.stream(current_request, key, oauth_access=access), attempt_hint
                 ):
+                    attempt_events += 1
                     if receipt_pending:
                         # The encoder has run, even when its wire has no native
                         # opener. For an unsupported adapter this fresh capture
@@ -5474,6 +5755,14 @@ async def _stream_with_failover_events(
                             event.stop_reason in ("stop", "length", "toolUse") and not event.error
                         )
                         failed_terminal = failed_terminal or not successful_terminal
+                        if not successful_terminal and event.stop_reason != "aborted":
+                            error_terminal = True
+                    if (
+                        provider == "google-ai-ultra"
+                        and successful_terminal
+                        and isinstance(event, StreamEndEvent)
+                    ):
+                        await _retain_ultra_outcome(auth, access, sent_at_ms)
                     if spec.provider == "meta-muse" and isinstance(event, StreamEndEvent):
                         # Muse's quota arrives passively on the serving stream.
                         # Keep it on this store/account, never a default-home
@@ -5516,11 +5805,28 @@ async def _stream_with_failover_events(
                 # a naming call's 200 is exactly as much proof the id exists.
                 note_selector_served(spec)
                 if route_state is not None and target == primary_target:
-                    # Settled, not silent: while a fallback was pinned the front
-                    # end has been displaying THAT model, so the primary serving
-                    # again is exactly the edge its display needs. A no-op when
-                    # nothing was pinned (see `clear_settled`).
-                    await route_state.clear_settled("primary model recovered")
+                    if not failed_terminal:
+                        # Settled, not silent: while a fallback was pinned the front
+                        # end has been displaying THAT model, so the primary serving
+                        # again is exactly the edge its display needs. An error or
+                        # abort StreamEndEvent is not recovery and keeps the pin
+                        # intact. A no-op when nothing was pinned (see
+                        # `clear_settled`).
+                        await route_state.clear_settled(probe_reason)
+                    elif (
+                        error_terminal
+                        and probing_primary
+                        and not (signal is not None and signal.aborted)
+                    ):
+                        # Non-abort in-band error terminal: keep the pin active
+                        # and re-arm cooldown so the next boundary does not
+                        # immediately hammer the primary with an expired deadline.
+                        # User aborts (``stop_reason == "aborted"``) leave it alone.
+                        route_state.rearm_primary_cooldown(60_000, quota=False)
+                        if _probe_tracker is not None:
+                            _probe_tracker.rearmed = True
+                if _probe_tracker is not None and target == primary_target:
+                    _probe_tracker.in_primary = False
                 if route_state is not None:
                     # Serving a request is the affirmative signal that ends a
                     # bench: whatever exhausted this target's provider has
@@ -5576,6 +5882,9 @@ async def _stream_with_failover_events(
                 # further along. Stamping here rather than at each `raise` is
                 # what keeps the next exit someone adds from inheriting it.
                 exc = _attribute_failure(exc, target, primary_selector)
+                _note_attempt_failure(_attempts, exc, events_seen=attempt_events > 0)
+                if provider == "google-ai-ultra" and exc.request_sent:
+                    await _retain_ultra_outcome(auth, access, sent_at_ms, error=exc)
                 if not request.isolated:
                     _invalidate_account_affinity(auth, provider, session_id, access, sent_at_ms)
                 if exc.fail_closed:
@@ -5783,7 +6092,7 @@ async def _stream_with_failover_events(
                     record(exc, primary=is_primary, target=target)
                     raise exc
                 record(exc, primary=is_primary, target=target)
-                target_retry_after_ms = max(target_retry_after_ms, exc.retry_after_ms or 0)
+                _note_target_error(exc)
                 # A pre-wrapped connectivity loss (a client that turns httpx into
                 # a ProviderError itself) takes the PATIENT path, ahead of the
                 # server-fault ledger below. An offline machine's failure is not
@@ -6020,6 +6329,7 @@ async def _stream_with_failover_events(
                 if not request.isolated:
                     _invalidate_account_affinity(auth, provider, session_id, access, sent_at_ms)
                 wrapped = _attribute_failure(wrap_transport_error(exc), target, primary_selector)
+                _note_attempt_failure(_attempts, wrapped, events_seen=attempt_events > 0)
                 if forwarded_any:
                     # Partial output already reached the caller, so this attempt
                     # cannot be retried — but the failure still has to arrive
@@ -6041,6 +6351,7 @@ async def _stream_with_failover_events(
                     _mark_mid_stream_connectivity(wrapped)
                     raise wrapped from exc
                 record(wrapped, primary=is_primary, target=target)
+                _note_target_error(wrapped)
                 # This is the arm a CONNECTIVITY LOSS actually arrives on: no
                 # client in clients.py catches httpx, so a DNS/route/connect
                 # failure on a closed-then-reconnecting laptop reaches here raw
@@ -6119,6 +6430,29 @@ async def _stream_with_failover_events(
                 return
 
         # Provider exhausted — walk on to the next fallback selector.
+
+        if (
+            route_state is not None
+            and target == primary_target
+            and probing_primary
+            and target_non_abort_failure
+            and not (signal is not None and signal.aborted)
+        ):
+            # The boundary probe failed again (non-abort). Re-arm
+            # ``primary_retry_at_ms`` using ONLY this primary target's own
+            # errors (not ``reported``, which on a loop-back sweep can belong
+            # to a same-model lower-effort fallback hop). Resuming the
+            # already-pinned fallback below hits ``activate``'s
+            # ``self.active == target`` fast path (zero route churn, zero
+            # settle edge, and deliberately no cooldown bump).
+            route_state.rearm_primary_cooldown(
+                max(60_000, target_retry_after_ms),
+                quota=target_quota_failure,
+            )
+            if _probe_tracker is not None:
+                _probe_tracker.rearmed = True
+        if _probe_tracker is not None and target == primary_target:
+            _probe_tracker.in_primary = False
 
         if route_state is not None and target != primary_target:
             # Bench the exhausted fallback so the next message boundary does
@@ -6222,6 +6556,39 @@ async def _stream_with_failover_events(
             )
         raise reported
     raise ProviderError(None, f"Failover exhausted for '{primary_selector}'", retryable=False)
+
+
+async def _retain_ultra_outcome(
+    auth: FailoverAuthStore,
+    access: "OAuthAccess | None",
+    sent_at_ms: int,
+    *,
+    error: ProviderError | None = None,
+) -> None:
+    from local_operator.providers.google_ai_ultra_client import ALLOWANCE_EXHAUSTED
+
+    record = getattr(auth, "record_google_ai_ultra_outcome", None)
+    if access is None or not callable(record):
+        return
+    if error is None:
+        outcome = "served"
+    elif error.error_code == ALLOWANCE_EXHAUSTED:
+        outcome = "exhausted"
+    elif error.status == 401:
+        outcome = "unauthorized"
+    else:
+        return
+    try:
+        await asyncio.to_thread(
+            record,
+            access,
+            outcome,
+            sent_at_ms=sent_at_ms,
+            retry_after_ms=error.retry_after_ms if error is not None else None,
+        )
+    except Exception:
+        # An observation write must not replay a served turn or expose SQL.
+        logger.warning("Google AI Ultra account observation could not be retained")
 
 
 def _rotate_sibling(
@@ -6940,6 +7307,35 @@ def _no_credential_error(
             rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
         except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
             rows = []
+    if provider == "google-ai-ultra":
+        from local_operator.i18n.keys import providers_google_ai_ultra, wire_errors_auth
+        from local_operator.i18n.messages import render_resolved
+        from local_operator.providers.auth_store import AuthStore
+        from local_operator.providers.oauth.callback_server import ConfigurationError
+        from local_operator.providers.oauth.google_ai_ultra import DesktopClient
+
+        selected = AuthStore.google_ai_ultra_account(rows)
+        if selected is None:
+            return _mark_prewire_refusal(
+                ProviderError(
+                    None,
+                    render_resolved(wire_errors_auth.credentials_missing()),
+                    request_sent=False,
+                )
+            )
+        try:
+            configured = DesktopClient.configured().client_id
+        except ConfigurationError as exc:
+            return _mark_prewire_refusal(ProviderError(None, str(exc), request_sent=False))
+        if selected.data.get("client_id") != configured:
+            return _mark_prewire_refusal(
+                ProviderError(
+                    None,
+                    render_resolved(providers_google_ai_ultra.oauth_client_changed()),
+                    request_sent=False,
+                )
+            )
+        rows = [selected]
     if not rows:
         return _mark_prewire_refusal(
             ProviderError(None, f"No API key configured for provider '{provider}'", retryable=False)
@@ -7153,6 +7549,11 @@ def dead_grant_reason(auth: Any, provider: str) -> tuple[bool, str | None]:
         return False, None
     try:
         rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
+        if provider == "google-ai-ultra":
+            from local_operator.providers.auth_store import AuthStore
+
+            selected = AuthStore.google_ai_ultra_account(rows)
+            rows = [selected] if selected is not None else []
         if not rows or not all(row.credential_type == "oauth" and is_dead(row.id) for row in rows):
             return False, None
         reason_of = getattr(auth, "grant_dead_reason", None)

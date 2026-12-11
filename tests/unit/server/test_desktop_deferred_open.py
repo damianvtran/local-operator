@@ -681,6 +681,7 @@ async def test_recovered_checkpoint_preserves_first_records_on_both_routes(
         replay_cache.replay_cache().clear()
         _reset_replay_calls()
     assert wire[0] == wire[1] and saved_records[0] == saved_records[1]
+    open_trace.flush()
     [recovered] = [
         row
         for row in map(json.loads, trace_path.read_text().splitlines())

@@ -5362,9 +5362,9 @@ def test_the_inbox_tick_reports_unknown_instead_of_ending_the_loop(tmp_path: Pat
     feed._notifications_pending = True
     _tick(feed)  # must not raise
 
-    # THE PREVIOUS STATE IS KEPT: the healthy baseline read (0, 0, 0, 0) stands,
+    # THE PREVIOUS STATE IS KEPT: the healthy baseline read (0, 0, 0, 0, 0) stands,
     # because an unreadable store is "unknown", not "the operator has nothing".
-    assert feed._notifications_seen == (0, 0, 0, 0)
+    assert feed._notifications_seen == (0, 0, 0, 0, 0)
     assert feed._notifications_pending is True, "the retry must survive the failure"
 
     # An attention frame published afterwards still reaches the subscriber.

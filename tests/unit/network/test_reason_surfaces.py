@@ -835,7 +835,7 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     # Carried into the catalog row (a ``str()`` coercion, not a render). The row is
     # painted by ``network_cli._peer_line`` and the TUI panel, both through the gloss.
-    ("local_operator/network/projection.py", "RelayPeerCatalog.peers", "reason"): (
+    ("local_operator/network/projection.py", "RelayPeerCatalog._parse_peers", "reason"): (
         1,
         "carried into the row; its renderers are glossed",
     ),
@@ -1054,9 +1054,11 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         "never a mesh value",
     ),
     ("local_operator/tools/builtin.py", "execute_bash", "reason"): (
-        2,
+        3,
         "``AbortSignal.reason``: the abort's own reason, authored in this process by "
-        "the canceller for the abort line of the tool result, never a peer's prose",
+        "the canceller for the abort line of the tool result, never a peer's prose; "
+        "the third read is _scoped_start_abort_line, the local canceller's own reason "
+        "for a call aborted during a failed scoped start, not a mesh- or peer-supplied code",
     ),
     # The todo store's own blocked-item reason, read by ``todo_fingerprint`` to
     # build the guardrail's latch fingerprint: authored on this device by the

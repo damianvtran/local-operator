@@ -1,0 +1,3 @@
+{
+  "network.readiness.mcp.references_present": "{server}的凭据引用在{peer}上存在；未验证凭据能否使用"
+}

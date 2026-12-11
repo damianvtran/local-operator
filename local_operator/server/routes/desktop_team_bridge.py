@@ -97,6 +97,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from local_operator.config import ConfigManager
 from local_operator.config_watch import process_watcher
+from local_operator.i18n.keys import cli_team_bridge_hold as _hold_copy
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.desktop import require_desktop
 from local_operator.server.features import feature_flags
@@ -930,6 +931,7 @@ async def status(
         default_on_in_force,
         files_capability,
         get_status_discipline,
+        message_edit_capability,
         selected_tenant_id,
         surface_projection,
         trial_ended_tenant,
@@ -1071,7 +1073,9 @@ async def status(
         # ``attachment_ids``), so it passes through the client's ONE capability
         # reading (review R1-06) — malformed/disabled/no usable type is
         # removed, never forwarded for the UI to second-guess. Absent = off.
-        "status": _status_with_attachments(check.payload, attachments_capability, files_capability),
+        "status": _status_with_attachments(
+            check.payload, attachments_capability, files_capability, message_edit_capability
+        ),
         "consent": (
             {"version": consent[0], "text": consent[1], "source": consent[2]}
             if consent is not None
@@ -2090,6 +2094,21 @@ class ConversationUpdateIn(ConversationOwnerIn):
     topic: str | None = None
 
 
+class MessageEditIn(ConversationOwnerIn):
+    """The signed-in person's edit of their own message (hub contract §2).
+
+    No ``actor_endpoint_id``/``endpoint_id``: ``_Strict`` refuses either, so this
+    route can never act as an agent endpoint. ``body`` carries no transport bound
+    beyond the hub's own send-equivalent checks, which answer with their coded
+    refusal rather than a local 422 (the rename rule above).
+    """
+
+    body: str
+    expected_revision: int = Field(ge=1, strict=True)
+    client_ref: str = Field(min_length=1, max_length=128)
+    expected_body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
 class ConversationSendIn(ConversationOwnerIn):
     client_ref: str = Field(min_length=1, max_length=128)
     #: Empty only for an image-only message (``attachment_ids`` non-empty).
@@ -2647,6 +2666,43 @@ async def conversation_update(
         await _conversation_reply(
             _conversation_client(config_manager).conversation_update(
                 conversation_id, **body.model_dump(exclude_unset=True)
+            )
+        )
+    )
+
+
+@router.patch(
+    "/v1/desktop/team-bridge/conversations/{conversation_id}/messages/{message_id}",
+    response_model=CRUDResponse[Any],
+)
+async def conversation_message_edit(
+    conversation_id: str,
+    message_id: str,
+    request: Request,
+    body: MessageEditIn,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Relay a HUMAN edit of the signed-in person's own message; store nothing.
+
+    Human-only is local, not a wire claim: the router-level ``require_desktop``
+    bearer arrives by descriptor, never by environment, so an agent's tool call
+    cannot reach this route, and the bridge tool has no edit op (the hold-release
+    posture). The hub decides authorship, window and concurrency; its refusals
+    (403 ``edit_not_permitted``, 409 ``edit_window_closed`` / ``edit_conflict``)
+    pass through unchanged. Nothing is cached here: the edited body reaches any
+    agent only as a new revision that is screened like a fresh message.
+    """
+    _require_conversation_id(conversation_id)
+    _require_message_id(message_id)
+    _refuse_write_scope(request)
+    if {"tenant_id", "expected_account_id"} & set(request.query_params):
+        # The receipt belongs in the body (as on update/rename): a query copy
+        # would be silently ignored and the edit would skip the owner guard.
+        _raise_read("invalid_request")
+    return reply(
+        await _conversation_reply(
+            _conversation_client(config_manager).conversation_message_edit(
+                conversation_id, message_id, **body.model_dump(exclude_unset=True)
             )
         )
     )
@@ -3289,7 +3345,10 @@ async def send_conversation_message(
 
 
 def _status_with_attachments(
-    payload: Any, read_capability: Any, read_files: Any | None = None
+    payload: Any,
+    read_capability: Any,
+    read_files: Any | None = None,
+    read_message_edit: Any | None = None,
 ) -> Any:
     """``payload`` with ``attachments`` (and ``files``) replaced by their normalized readings.
 
@@ -3301,16 +3360,22 @@ def _status_with_attachments(
     attachment service is wired, ``enabled: false`` in every deployment today,
     and a renderer must not have to second-guess a raw block — so anything but a
     usable version-1, enabled block is REMOVED. ``read_files=None`` leaves the
-    key alone (callers that predate files).
+    key alone (callers that predate files). ``message_edit`` is the same through
+    ``read_message_edit`` (``client.message_edit_capability``): served only when
+    on, so a renderer that sees no key keeps every edit affordance hidden.
     """
 
     if not isinstance(payload, dict):
         return payload
-    normalize_files = read_files is not None and "files" in payload
-    if "attachments" not in payload and not normalize_files:
+    readers = (
+        ("attachments", read_capability),
+        ("files", read_files),
+        ("message_edit", read_message_edit),
+    )
+    if not any(key in payload and reader is not None for key, reader in readers):
         return payload
     out = dict(payload)
-    for key, reader in (("attachments", read_capability), ("files", read_files)):
+    for key, reader in readers:
         if key not in payload or reader is None:
             continue
         capability = reader(payload)
@@ -4707,12 +4772,10 @@ async def owner_audit_attachment(
 # writes sign a write-once local record and NEVER call the hub; the connector
 # consumes the record on its next pass (``server/utils/desktop_team_bridge_holds``).
 #
-# GATES. The router's desktop bearer (the chief of staff's ``bash`` has none);
-# the captured-owner receipt ``expected_account_id`` on every call, checked
-# against the SIGNED-IN account and the committed owner by the read slice's
-# resolver; the operator key's signature; and ``team_bridge.hold_release``
-# (off by default: the list answers ``enabled: false`` and writes refuse with
-# ``hold_release_off``). Every answer is ``private, no-store``.
+# GATES. The desktop bearer authenticates the transport, not human presence
+# or isolation from same-user code. The captured account must match the signed-in
+# account and committed owner; the operator key signs the decision. Hold release
+# and review default on. Every answer is private, no-store.
 
 #: Machine codes → status for the hold routes. A code not listed is a bug here.
 _HOLD_REFUSALS: dict[str, tuple[int, str]] = {
@@ -4727,6 +4790,19 @@ _HOLD_REFUSALS: dict[str, tuple[int, str]] = {
     ),
     "state_unavailable": (409, STATE_UNREADABLE),
     "invalid_request": (422, "the request is malformed"),
+    # Human message edit (client design §5.8). Its sentence is catalogued (below);
+    # this entry only fixes the status, like every row in this table.
+    "hold_superseded": (409, ""),
+}
+
+#: Hold refusals whose sentence comes from the i18n catalogue, rendered in the
+#: language the config resolves now (``render_resolved``); the machine ``code``
+#: rides verbatim either way. New hold copy goes here, never into the table.
+#: The copy lives with the other held-message copy (``cli.team_bridge_hold``,
+#: also rendered server-side by ``hold_release``): it crosses the wire as a
+#: FINISHED string, so it need not ride the eager ``wire.errors.*`` bundle.
+_HOLD_REFUSAL_COPY: dict[str, Callable[[], Any]] = {
+    "hold_superseded": _hold_copy.superseded_body,
 }
 
 HOLDS_QUERY_PARAMS = frozenset({"expected_account_id"})
@@ -4762,6 +4838,11 @@ class TeamBridgeHoldDecision(_Strict):
 
 def _raise_hold(code: str) -> NoReturn:
     status, message = _HOLD_REFUSALS.get(code, (409, "the held-message request was refused"))
+    copy = _HOLD_REFUSAL_COPY.get(code)
+    if copy is not None:
+        from local_operator.i18n.messages import render_resolved
+
+        message = render_resolved(copy())
     raise HTTPException(status, {"code": code, "message": message})
 
 
@@ -5469,12 +5550,14 @@ async def list_decisions(
     )
 
 
-# -- Desktop Vault metadata proxy (S-10) -------------------------------------
+# -- Desktop Vault metadata proxy (S-10, RFC v2 §3.2.6 / §3.5) ---------------
 #
 # Four authenticated metadata-only endpoints for the desktop renderer's Vault
-# pills, Vault picker, and entitlement status. NEVER expose reveal or item-write
-# endpoints here: secret plaintext stays out of the desktop backend, and human
-# reveals happen in the signed-in Radient Console. Every route pins
+# pills, Vault picker, and entitlement status, plus ONE monotone-reducing
+# emergency card-freeze proxy (``POST .../freeze-card``). NEVER expose reveal,
+# unfreeze, cancel, ephemeral-key, or item-write endpoints here: secret
+# plaintext and raw PAN/CVC stay out of the desktop backend, and human reveals
+# happen in the signed-in Radient Console. Every route pins
 # ``Depends(require_desktop)`` explicitly and validates path/query parameters
 # against strict regexes before touching ``VaultClient`` (imported
 # function-locally to preserve boot time).
@@ -5592,8 +5675,127 @@ async def desktop_vault_status(
 
 
 _VAULT_SECRET_RESPONSE_FIELDS: frozenset[str] = frozenset(
-    {"value", "username", "mac_key", "value_mac_key", "sealed"}
+    {
+        "value",
+        "username",
+        "mac_key",
+        "value_mac_key",
+        "sealed",
+        "number",
+        "pan",
+        "cvc",
+        "cvv",
+        "card_id",
+        "stripe_account_id",
+        "stripe_issuing_card_id",
+        "stripe_connect_account_id",
+        "stripe_cardholder_id",
+        "billing_address",
+        "cardholder_name",
+        "ephemeral_key_secret",
+    }
 )
+
+#: Closed 11-field payment-card pill metadata allowlist (RFC v2 §3.2.6, R-7).
+#: Raw Stripe IDs (``ic_...``, ``acct_...``, ``ich_...``), billing PII, and
+#: cardholder data are strictly excluded at this proxy boundary.
+_VAULT_PAYMENT_CARD_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "brand",
+        "last4",
+        "exp_month",
+        "exp_year",
+        "currency",
+        "card_status",
+        "single_use",
+        "spending_limit_minor",
+        "spending_interval",
+        "spending_remaining_minor",
+        "allowed_sites_label",
+    }
+)
+
+#: Vault-level non-disclosing states where ``payment_card`` MUST be omitted
+#: completely so card kind and details stay undisclosed (RFC v2 §3.2.6).
+_VAULT_PAYMENT_CARD_NON_DISCLOSING_STATES: frozenset[str] = frozenset(
+    {"no_access", "not_found", "frozen", "vault_frozen", "paused"}
+)
+
+#: Closed response fields for ``POST /v1/desktop/vault/items/{v}/{i}/freeze-card``.
+_VAULT_CARD_FREEZE_RESPONSE_FIELDS: frozenset[str] = frozenset(
+    {"card_status", "frozen_at", "state", "kind", "name", "payment_card"}
+)
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _normalize_payment_card_metadata(raw: Any) -> dict[str, Any] | None:
+    """Project strictly the closed 11-field ``payment_card`` allowlist (RFC v2 §3.2.6).
+
+    Strips every unknown key (including raw Stripe IDs ``ic_...``, ``acct_...``,
+    ``ich_...`` and any PAN/CVC fields) and enforces field types. Omits
+    ``spending_remaining_minor`` when ``single_use`` is true or
+    ``spending_interval == "per_authorization"`` per RFC v2 §3.2.6.
+    """
+
+    if not isinstance(raw, Mapping):
+        return None
+    normalized: dict[str, Any] = {}
+    for key in _VAULT_PAYMENT_CARD_ALLOWED_FIELDS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if key == "brand":
+            if isinstance(value, str) and value.strip():
+                normalized[key] = value.strip()
+        elif key == "last4":
+            if isinstance(value, str) and len(value) == 4 and value.isascii() and value.isdigit():
+                normalized[key] = value
+        elif key == "exp_month":
+            if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 12:
+                normalized[key] = value
+        elif key == "exp_year":
+            if isinstance(value, int) and not isinstance(value, bool) and 2000 <= value <= 2199:
+                normalized[key] = value
+        elif key == "currency":
+            if (
+                isinstance(value, str)
+                and len(value.strip()) == 3
+                and value.strip().isascii()
+                and value.strip().isalpha()
+            ):
+                normalized[key] = value.strip().lower()
+        elif key == "card_status":
+            if isinstance(value, str) and value.strip():
+                normalized[key] = value.strip().lower()
+        elif key == "single_use":
+            if isinstance(value, bool):
+                normalized[key] = value
+        elif key in ("spending_limit_minor", "spending_remaining_minor"):
+            if value is None or _is_non_negative_int(value):
+                normalized[key] = value
+        elif key == "spending_interval":
+            if value is None:
+                normalized[key] = None
+            elif isinstance(value, str) and value.strip():
+                normalized[key] = value.strip().lower()
+        elif key == "allowed_sites_label":
+            if value is None:
+                normalized[key] = None
+            elif isinstance(value, str):
+                cleaned_sites = value.strip()
+                normalized[key] = cleaned_sites if cleaned_sites else None
+
+    if normalized.get("single_use") is True or (
+        normalized.get("spending_interval") == "per_authorization"
+    ):
+        normalized.pop("spending_remaining_minor", None)
+
+    if not any(v is not None for v in normalized.values()):
+        return None
+    return normalized
 
 
 def _normalize_vault_item_metadata(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -5601,15 +5803,71 @@ def _normalize_vault_item_metadata(item: Mapping[str, Any]) -> dict[str, Any]:
 
     Agent-shared Gen 2 items classify ``name`` as secret and return ``name: null``
     (or omit ``name``) alongside ``origin: "agent"``. Normalize missing/blank
-    ``name`` cleanly to ``None`` and strip any unexpected secret fields so the
-    desktop metadata proxy can never fail or leak plaintext.
+    ``name`` cleanly to ``None``, strip any unexpected secret/Stripe/PII fields,
+    and enforce the closed 11-field ``payment_card`` allowlist (omitting
+    ``payment_card`` entirely on non-disclosing ``state``/``availability``
+    values or non-card items).
     """
 
-    cleaned = {k: v for k, v in item.items() if k not in _VAULT_SECRET_RESPONSE_FIELDS}
+    cleaned = {
+        k: v
+        for k, v in item.items()
+        if k not in _VAULT_SECRET_RESPONSE_FIELDS
+        and not (isinstance(k, str) and k.startswith("stripe_"))
+    }
     raw_name = cleaned.get("name")
     if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip()):
         cleaned["name"] = None
+
+    raw_state = cleaned.get("state")
+    state_str = raw_state.strip().lower() if isinstance(raw_state, str) else ""
+    raw_availability = cleaned.get("availability")
+    availability_str = raw_availability.strip().lower() if isinstance(raw_availability, str) else ""
+    if (
+        state_str in _VAULT_PAYMENT_CARD_NON_DISCLOSING_STATES
+        or availability_str in _VAULT_PAYMENT_CARD_NON_DISCLOSING_STATES
+        or cleaned.get("kind") != "payment_card"
+    ):
+        cleaned.pop("payment_card", None)
+    elif "payment_card" in cleaned:
+        card = _normalize_payment_card_metadata(cleaned["payment_card"])
+        if card is None:
+            cleaned.pop("payment_card", None)
+        else:
+            cleaned["payment_card"] = card
+
     return cleaned
+
+
+def _normalize_vault_card_freeze_response(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip Stripe IDs/secrets and keep only closed fields from a card-freeze reply."""
+
+    closed: dict[str, Any] = {}
+    for key in _VAULT_CARD_FREEZE_RESPONSE_FIELDS:
+        if key not in result or key == "payment_card":
+            continue
+        value = result[key]
+        if key == "name":
+            closed[key] = value.strip() if isinstance(value, str) and value.strip() else None
+        elif key == "card_status":
+            if isinstance(value, str) and value.strip():
+                closed[key] = value.strip().lower()
+        elif key in ("frozen_at", "state", "kind"):
+            if value is None or (isinstance(value, str) and value.strip()):
+                closed[key] = value.strip() if isinstance(value, str) else None
+
+    if "payment_card" in result:
+        card = _normalize_payment_card_metadata(result["payment_card"])
+        if card is not None:
+            closed["payment_card"] = card
+
+    if "card_status" not in closed:
+        nested = closed.get("payment_card")
+        nested_status = nested.get("card_status") if isinstance(nested, Mapping) else None
+        closed["card_status"] = (
+            nested_status if isinstance(nested_status, str) and nested_status else "frozen"
+        )
+    return closed
 
 
 @router.get(
@@ -5634,6 +5892,36 @@ async def desktop_vault_item_status(
     )
     if isinstance(result, Mapping):
         result = _normalize_vault_item_metadata(result)
+    return reply(result)
+
+
+@router.post(
+    "/v1/desktop/vault/items/{vault_id}/{item_id}/freeze-card",
+    response_model=CRUDResponse[Any],
+    dependencies=[Depends(require_desktop)],
+)
+async def desktop_vault_freeze_card(
+    vault_id: str,
+    item_id: str,
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Monotone-reducing emergency freeze for one Vault virtual card (RFC v2 §3.5).
+
+    Proxies ``POST /v1/vaults/{vault_id}/cards/{item_id}/freeze`` using the
+    signed-in person's bearer. No MFA step-up (strictly reduces spend authority),
+    and strictly strips any raw Stripe identifiers from the response.
+    """
+
+    if request.query_params:
+        _vault_bad_request("unexpected query parameter")
+    if _VAULT_ID.fullmatch(vault_id) is None or _VAULT_ITEM_ID.fullmatch(item_id) is None:
+        _vault_bad_request("invalid vault_id or item_id")
+    result = await _desktop_vault_call(
+        config_manager, lambda client: client.freeze_card(vault_id=vault_id, item_id=item_id)
+    )
+    if isinstance(result, Mapping):
+        result = _normalize_vault_card_freeze_response(result)
     return reply(result)
 
 

@@ -163,6 +163,11 @@ _SIDECAR_NAMES = frozenset(
         ".guard-private",
         ".guard-sealed",
         ".guard-work-scope.json",
+        # The owner runtime's team-attachment observation
+        # (``resume.TEAM_STATE_SIDECAR_NAME``): rewritten by a restore or an
+        # attach, which is not the user working here, and written with the
+        # directory mtime restored. Bookkeeping, never activity or content.
+        "team-state.json",
     }
 )
 

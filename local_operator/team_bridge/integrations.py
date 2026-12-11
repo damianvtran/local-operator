@@ -61,6 +61,7 @@ from local_operator.team_bridge.client import (
     _envelope_result,
     _refusal,
 )
+from local_operator.team_bridge.display_receipt import SESSION_DISPLAY_BIDI_CONTROLS
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,16 @@ SCOPES: tuple[str, ...] = ("alerts:ingest", "chat:write", "chat:write.thread", "
 #: Sources (wire field ``vendor``) the server accepts for an automation.
 HOOK_VENDORS: tuple[str, ...] = ("datadog", "grafana", "alertmanager", "incidentio", "generic")
 
+#: Allowed ``wake_min_severity`` values ordered from narrowest (0: wakes nothing)
+#: to widest (4: wakes sev1-sev4). Matches agent-server ``wakeSeverityWidthRank``
+#: (empty/missing defaults to ``"sev2"``).
+WAKE_MIN_SEVERITIES: tuple[str, ...] = ("none", "sev1", "sev2", "sev3", "sev4")
+_WAKE_SEVERITY_RANK: dict[str, int] = {sev: idx for idx, sev in enumerate(WAKE_MIN_SEVERITIES)}
+
+#: Maximum configured mention endpoint ids per channel installation (matches
+#: agent-server ``integrationMaxMentions``).
+MAX_CONFIGURED_MENTIONS = 20
+
 #: Show-once credential prefixes (RFC §4.1). Sealing refuses anything else: a
 #: value of an unexpected shape is a protocol surprise, not something to store.
 SEALABLE_PREFIXES: tuple[str, ...] = ("rdi_at_", "rdi_hk_", "rdi_whs_", "whsec_")
@@ -107,6 +118,7 @@ _ID_RE = {
     "token": re.compile(r"^itk_[0-9a-f]{32}$"),
     "hook": re.compile(r"^ihk_[0-9a-f]{32}$"),
     "conversation": re.compile(r"^bcv_[0-9a-f]{32}$"),
+    "endpoint": re.compile(r"^bep_[A-Za-z0-9_\-]{1,60}$"),
     "tenant": re.compile(r"^[A-Za-z0-9_\-]{1,64}$"),
 }
 
@@ -157,6 +169,103 @@ def check_scopes(scopes: Sequence[str] | None) -> list[str]:
             f"unknown scope(s) {unknown}; the closed v1 vocabulary is {list(SCOPES)}.",
         )
     return out
+
+
+def wake_severity_rank(value: str | None) -> int:
+    """Widening rank for ``wake_min_severity`` (``none``=0 .. ``sev4``=4; empty=``sev2``=2)."""
+
+    text = str(value or "").strip()
+    if not text:
+        return _WAKE_SEVERITY_RANK["sev2"]
+    return _WAKE_SEVERITY_RANK.get(text, _WAKE_SEVERITY_RANK["sev2"])
+
+
+def check_wake_min_severity(value: Any) -> str:
+    text = str(value or "").strip()
+    if text not in _WAKE_SEVERITY_RANK:
+        raise IntegrationRefusal(
+            "invalid",
+            f"unknown wake_min_severity {text!r}; expected one of {list(WAKE_MIN_SEVERITIES)}.",
+        )
+    return text
+
+
+def check_configured_mentions(values: Sequence[str]) -> list[str]:
+    """Validate, deduplicate, and sort channel agent ``bep_…`` endpoint ids (``[]`` clears)."""
+
+    checked = sorted({check_id("endpoint", raw) for raw in values})
+    if len(checked) > MAX_CONFIGURED_MENTIONS:
+        raise IntegrationRefusal(
+            "invalid",
+            f"configured_mentions accepts at most {MAX_CONFIGURED_MENTIONS} endpoint ids.",
+        )
+    return checked
+
+
+def sanitize_configured_mentions(values: Any) -> list[str]:
+    """Keep only exact endpoint ids in server metadata; omitted/null means no mentions."""
+    if not isinstance(values, list):
+        return []
+    endpoint = _ID_RE["endpoint"]
+    return [v for v in values if isinstance(v, str) and endpoint.fullmatch(v)]
+
+
+def effective_installation_settings(
+    inst: Mapping[str, Any],
+) -> tuple[str, list[str], bool]:
+    """Return canonical ``(wake_min_severity, configured_mentions, runbooks)``."""
+
+    raw_wake = str(inst.get("wake_min_severity") or "").strip()
+    wake = raw_wake or "sev2"
+    mentions = sorted(
+        {str(m).strip() for m in (inst.get("configured_mentions") or ()) if str(m).strip()}
+    )
+    runbooks = bool(inst.get("allow_deterministic_runbooks"))
+    return wake, mentions, runbooks
+
+
+def classify_installation_update(
+    inst: Mapping[str, Any], payload: Mapping[str, Any]
+) -> tuple[str, tuple[str, list[str], bool], tuple[str, list[str], bool]]:
+    """Classify an installation PATCH as ``'widen'``, ``'narrow'``, or ``'noop'``.
+
+    Matches agent-server ``installationPatchWidens`` and
+    ``installationPatchStrictlyNarrows``:
+    - Any axis widening (higher severity rank, adding a mention, runbooks false -> true)
+      is ``'widen'`` even if another axis narrows in the same request.
+    - Otherwise, at least one axis strictly narrowing is ``'narrow'``.
+    - Otherwise (including ``"" -> "sev2"`` and ``None/[] -> []``) is ``'noop'``.
+    """
+
+    cur_wake, cur_mentions, cur_runbooks = effective_installation_settings(inst)
+    next_wake = str(payload["wake_min_severity"]) if "wake_min_severity" in payload else cur_wake
+    next_mentions = (
+        list(payload["configured_mentions"]) if "configured_mentions" in payload else cur_mentions
+    )
+    next_runbooks = (
+        bool(payload["allow_deterministic_runbooks"])
+        if "allow_deterministic_runbooks" in payload
+        else cur_runbooks
+    )
+
+    cur_set = set(cur_mentions)
+    next_set = set(next_mentions)
+    widens = (
+        wake_severity_rank(next_wake) > wake_severity_rank(cur_wake)
+        or (next_runbooks and not cur_runbooks)
+        or any(m not in cur_set for m in next_set)
+    )
+    if widens:
+        kind = "widen"
+    elif (
+        wake_severity_rank(next_wake) < wake_severity_rank(cur_wake)
+        or (not next_runbooks and cur_runbooks)
+        or any(m not in next_set for m in cur_set)
+    ):
+        kind = "narrow"
+    else:
+        kind = "noop"
+    return kind, (cur_wake, cur_mentions, cur_runbooks), (next_wake, next_mentions, next_runbooks)
 
 
 #: The coded 404s the integration service itself answers
@@ -282,6 +391,16 @@ class IntegrationsClient:
             {"status": "off"},
         )
 
+    async def patch_installation(
+        self, tenant_id: str, app_id: str, conversation_id: str, body: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Apply a strict-narrowing channel settings change immediately (server ungates it)."""
+        return await self._call(
+            "PATCH",
+            f"/tenants/{tenant_id}/integrations/apps/{app_id}/installations/{conversation_id}",
+            body,
+        )
+
     async def revoke(self, tenant_id: str, app_id: str, kind: str, target_id: str) -> None:
         segment = "tokens" if kind == "token" else "hooks"
         await self._call(
@@ -290,7 +409,7 @@ class IntegrationsClient:
 
 
 def gated_method(op: str) -> str:
-    if op == "enable_hook":
+    if op in ("enable_hook", "update_channel"):
         return "PATCH"
     if op in ("publish_app", "mint_token", "rotate_token", "create_hook", "add_to_channel"):
         return "POST"
@@ -311,6 +430,8 @@ def gated_path(tenant_id: str, op: str, target: Mapping[str, str]) -> str:
         return f"{base}/hooks/{target['hook_id']}"
     if op == "add_to_channel":
         return f"{base}/installations"
+    if op == "update_channel":
+        return f"{base}/installations/{target['conversation_id']}"
     raise IntegrationRefusal("invalid", f"op {op!r} is not a gated op.")
 
 
@@ -481,6 +602,46 @@ def seal_from_response(
 # Consent ask copy (user-facing: keyed, see i18n catalogue wire.team_integrations)
 # ---------------------------------------------------------------------------
 
+# Remove whole escape sequences before replacing remaining controls, so neither
+# terminal commands nor their parameters become part of the label.
+_DISPLAY_ESCAPE_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI
+    # Terminal strings must end in BEL or ST; a stray introducer should
+    # not erase the rest of a label. Stop scanning at another introducer.
+    r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])"
+    r"[^\x07\x1b\x90\x98\x9c-\x9f]*(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[ -/]*[0-~]"  # other ESC sequences
+)
+_DISPLAY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_DISPLAY_BIDI_DELETE = dict.fromkeys(map(ord, SESSION_DISPLAY_BIDI_CONTROLS))
+_DISPLAY_LABEL_MAX_LEN = 80
+
+
+def _single_line_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = _DISPLAY_ESCAPE_RE.sub("", value)
+    text = _DISPLAY_CONTROL_RE.sub(" ", text).translate(_DISPLAY_BIDI_DELETE)
+    return " ".join(text.split())
+
+
+def sanitize_display_label(
+    value: Any, *, fallback: str = "", max_len: int = _DISPLAY_LABEL_MAX_LEN
+) -> str:
+    """Keep remote labels on one card line, using the identifier if no name survives."""
+    text = _single_line_text(value) or _single_line_text(fallback)
+    return text[:max_len].rstrip()
+
+
+def format_channel_label(value: Any, *, fallback: str = "") -> str:
+    """Prefix names, not fallback ids, and never render an empty channel as bare '#'."""
+    name = sanitize_display_label(value)
+    if not name.strip("# "):
+        return sanitize_display_label(fallback)
+    if name.startswith("#") or _ID_RE["conversation"].fullmatch(name):
+        return name
+    return "#" + name[: _DISPLAY_LABEL_MAX_LEN - 1].rstrip()
+
 
 @dataclass
 class AskCopy:
@@ -495,6 +656,7 @@ class AskCopy:
     secret_name: str = ""
     detail: str = ""  # op-specific subject: channel name, token id, source
     hook_name: str = ""  # enable_hook: automation name shown in the ask heading
+    settings_summary: str = ""  # update_channel: exact before -> after setting changes
 
 
 def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
@@ -502,25 +664,37 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
 
     from local_operator.i18n.keys import wire_team_integrations as k
     from local_operator.i18n.text import tr
+    from local_operator.secrets.crypto import MAX_NAME_LENGTH
 
     _t = tr("wire.team_integrations")
-    app, org = copy.app_name, copy.org_name
+    # Protect the host-owned card rows at the point of interpolation, even
+    # when a caller didn't build the display labels through the tool.
+    app = sanitize_display_label(copy.app_name)
+    org = sanitize_display_label(copy.org_name)
+    detail = sanitize_display_label(copy.detail)
+    secret_name = sanitize_display_label(copy.secret_name, max_len=MAX_NAME_LENGTH)
+    rendered_channels = [label for c in copy.channels if (label := format_channel_label(c))]
     if copy.op == "publish_app":
         head = _t(k.ask_publish_question(app_name=app, org_name=org))
     elif copy.op == "mint_token":
         head = _t(k.ask_mint_token_question(app_name=app, org_name=org))
     elif copy.op == "rotate_token":
-        head = _t(k.ask_rotate_token_question(app_name=app, org_name=org, token_id=copy.detail))
+        head = _t(k.ask_rotate_token_question(app_name=app, org_name=org, token_id=detail))
     elif copy.op == "create_hook":
-        head = _t(k.ask_create_hook_question(app_name=app, org_name=org, source=copy.detail))
+        head = _t(k.ask_create_hook_question(app_name=app, org_name=org, source=detail))
     elif copy.op == "enable_hook":
+        hook_name = sanitize_display_label(copy.hook_name)
         head = _t(
             k.ask_enable_hook_question(
-                source=copy.detail, hook_name=copy.hook_name, app_name=app, org_name=org
+                source=detail, hook_name=hook_name, app_name=app, org_name=org
             )
         )
+    elif copy.op == "update_channel":
+        channel = format_channel_label(detail)
+        head = _t(k.ask_update_channel_question(channel=channel, app_name=app, org_name=org))
     else:
-        head = _t(k.ask_add_to_channel_question(app_name=app, org_name=org, channel=copy.detail))
+        channel = format_channel_label(detail)
+        head = _t(k.ask_add_to_channel_question(app_name=app, org_name=org, channel=channel))
     scope_words = {
         "alerts:ingest": _t(k.scope_alerts_ingest()),
         "chat:write": _t(k.scope_chat_write()),
@@ -531,26 +705,31 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
     if copy.op in (
         "publish_app",
         "add_to_channel",
+        "update_channel",
         "create_hook",
         "enable_hook",
         "mint_token",
         "rotate_token",
     ):
-        channels = ", ".join(f"#{c}" for c in copy.channels) or _t(k.ask_details_none())
+        channels = ", ".join(rendered_channels) or _t(k.ask_details_none())
         lines.append(_t(k.ask_details_channels(channels=channels)))
-    if copy.scopes:
-        perms = "; ".join(f"{s} ({scope_words.get(s, s)})" for s in copy.scopes)
+    # This is a complete settings diff, not a label: don't truncate a grant.
+    if settings := _single_line_text(copy.settings_summary):
+        lines.append(_t(k.ask_details_settings(settings=settings)))
+    scopes = [scope for s in copy.scopes if (scope := sanitize_display_label(s))]
+    if scopes:
+        perms = "; ".join(f"{s} ({scope_words.get(s, s)})" for s in scopes)
         lines.append(_t(k.ask_details_permissions(permissions=perms)))
     if copy.credential == "app_token":
-        lines.append(_t(k.ask_details_credential_token(secret_name=copy.secret_name)))
+        lines.append(_t(k.ask_details_credential_token(secret_name=secret_name)))
     elif copy.credential == "hook_secret":
-        lines.append(_t(k.ask_details_credential_hook(secret_name=copy.secret_name)))
+        lines.append(_t(k.ask_details_credential_hook(secret_name=secret_name)))
     else:
         lines.append(_t(k.ask_details_credential_none()))
     if copy.op == "publish_app":
         affirm = _t(k.option_approve_publish())
         affirm_desc = (
-            _t(k.option_approve_publish_description(secret_name=copy.secret_name))
+            _t(k.option_approve_publish_description(secret_name=secret_name))
             if copy.credential
             else _t(k.option_approve_publish_description_no_credential())
         )
@@ -583,17 +762,27 @@ __all__ = [
     "HOOK_VENDORS",
     "IntegrationRefusal",
     "IntegrationsClient",
+    "MAX_CONFIGURED_MENTIONS",
     "QUESTION_ID",
     "SCOPES",
     "SealedCredential",
+    "WAKE_MIN_SEVERITIES",
     "action_key",
     "ask_question",
     "ask_ref_for",
+    "check_configured_mentions",
     "check_id",
     "check_scopes",
+    "check_wake_min_severity",
+    "classify_installation_update",
+    "effective_installation_settings",
+    "format_channel_label",
     "gated_method",
     "gated_path",
     "map_refusal",
     "preflight_secret_name",
+    "sanitize_configured_mentions",
+    "sanitize_display_label",
     "seal_from_response",
+    "wake_severity_rank",
 ]

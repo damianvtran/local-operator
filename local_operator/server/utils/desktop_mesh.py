@@ -630,12 +630,33 @@ def remote_session_rows(
             "binding": {
                 "agent": str(getattr(row, "agent", "") or "") or None,
                 "team": str(getattr(row, "team", "") or "") or None,
+                # WHETHER THAT TEAM IS IN FORCE ON THE OWNER (operator decision,
+                # 2026-12-07: a remote session that dropped its team after the
+                # definition was edited must show it). The owner keeps the team's
+                # NAME after a refused restore, so ``team`` alone painted a
+                # detached worker as attached. OMITTED — never ``null`` — when the
+                # owner made no claim (an older build, or no team): the renderer
+                # merges rows with "an absent key is not a claim", and an older
+                # owner's row must read exactly as it did before this key existed.
+                **_team_attached_claim(row),
             },
         }
         if last_user_at > 0:
             emitted["last_user_at"] = last_user_at
         rows.append(emitted)
     return rows
+
+
+def _team_attached_claim(row: Any) -> dict[str, bool]:
+    """``{"team_attached": <bool>}`` for a row whose owner reported it, else ``{}``.
+
+    ``getattr`` with a default: a test double or an older ``SessionRow`` has no
+    field, which is no claim. A non-bool is no claim either (never ``bool(x)``).
+    """
+    value = getattr(row, "team_attached", None)
+    if not isinstance(value, bool) or not str(getattr(row, "team", "") or ""):
+        return {}
+    return {"team_attached": value}
 
 
 def _remote_status_code(row: Any) -> str:

@@ -1760,6 +1760,41 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Sweeps terminal queue records past the TTL out of <config>/network/queue/ "
         "(the glob's own move-*.json matches); the directory is a sibling of sessions/",
     ),
+    # -- the mesh send queue (PR #4956): every op via a no-follow directory fd --
+    # ``network/mailqueue.py`` opens ``<config>/network/mailqueue`` and each
+    # ``<device>`` directory with O_DIRECTORY|O_NOFOLLOW (a symlink is refused, so
+    # no fd here can be a directory under sessions/) and names entries relative
+    # to that fd only.
+    (
+        "local_operator/network/mailqueue.py::_unlink_record",
+        "os.unlink",
+        "regular `peer-<hex>.json` only, via a no-follow directory fd under "
+        "`<config>/network/mailqueue/<safe device>/`; cannot reach `sessions/` "
+        "(lstat-checked regular file, name matched against peer-<32 hex>.json; a link "
+        "or directory with that name is skipped, never followed)",
+    ),
+    (
+        "local_operator/network/mailqueue.py::_write_file",
+        "os.rename",
+        "renames this call's own O_EXCL dot-stage onto one `peer-<hex>.json` record or "
+        "the `.flusher` marker, both names relative to the same no-follow directory fd "
+        "under `<config>/network/mailqueue/`; cannot reach `sessions/`",
+    ),
+    (
+        "local_operator/network/mailqueue.py::_write_file",
+        "os.unlink",
+        "removes only this call's own O_EXCL `.<name>.<random>.tmp` stage, relative to "
+        "the no-follow directory fd under `<config>/network/mailqueue/`, on the failure "
+        "path; cannot reach `sessions/`",
+    ),
+    (
+        "local_operator/network/mailqueue.py::_sweep_stages",
+        "os.unlink",
+        "removes a crashed write's `.peer-<32 hex>.json.<16 hex>.tmp` stage (exact name "
+        "match, lstat-checked regular file; a link or directory is skipped) relative to "
+        "the no-follow device directory fd under `<config>/network/mailqueue/`, while "
+        "holding that directory's flock; cannot reach `sessions/` (PR #4956 W2-n1)",
+    ),
     # -- the onboarding runner's OWN temp dirs -------------------------------
     # Every target below is a `tempfile.mkdtemp` directory this code created
     # moments earlier — a random name under the system temp, held only as long as
@@ -1847,10 +1882,10 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "local_operator/session/cleanup.py::_drop_session_sidecars",
         "<path>.unlink",
         "Unlinks the removed session's own file-scan cache entry, prewarm settlement "
-        "record and held spool lock — regular files named by the owning modules' path "
-        "helpers, never a directory, and only for a session whose directory this "
-        "removal just deleted",
-        3,
+        "record, code-request dirty mark (stem validated by cache_path) and held spool "
+        "lock — regular files named by the owning modules' path helpers, never a "
+        "directory, and only for a session whose directory this removal just deleted",
+        4,
     ),
     # -- transcript compression ----------------------------------------------
     # The compression pass RENAMES nothing and REMOVES nothing but the two files
@@ -2473,6 +2508,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "local_operator/mcp/config.py::_write_bytes_atomic",
         "os.unlink",
         "that temp FILE, only while the write above is failing",
+    ),
+    (
+        "local_operator/mcp/config.py::_McpScopeSavepoint.restore",
+        "<path>.unlink",
+        "only the new mcp.json FILE named by _scope_path, after matching its published bytes "
+        "under the profile lock and proving there was no previous file",
     ),
     # The daemon's file-descriptor limits record (`mobile/fdlimit.py`), read back
     # by `lop mobile doctor`. `record` writes `<path>.tmp` then atomically replaces
@@ -4373,6 +4414,37 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "WebP under <config>/cache/library/thumbs); never sessions/",
     ),
     (
+        "local_operator/library/store.py::LibraryStore.ensure_thumbnail",
+        "<path>.rmdir",
+        "non-recursive rmdir of the empty 2-char shard dir created under "
+        "<config>/cache/library/thumbs/<shard>/ on a failed encode; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.save_ooxml_thumbnail",
+        "os.replace",
+        "publishes atomic.unique_temp OOXML thumbnail FILE under "
+        "<config>/cache/library/thumbs/<shard>/; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.save_ooxml_thumbnail",
+        "<path>.unlink",
+        "removes only its OWN failed-encode temp (atomic.unique_temp) under "
+        "<config>/cache/library/thumbs/<shard>/; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.prune_orphan_thumbnails",
+        "<path>.unlink",
+        "removes only non-symlink unreferenced thumbnail files whose resolved path "
+        "stays strictly inside <config>/cache/library/thumbs and older than grace_s; "
+        "never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.prune_orphan_thumbnails",
+        "<path>.rmdir",
+        "non-recursive rmdir of empty non-symlink 2-char shard directories strictly "
+        "inside <config>/cache/library/thumbs; never sessions/",
+    ),
+    (
         "local_operator/library/store.py::LibraryStore._swap_in_database",
         "os.replace",
         "a fresh copy of <config>/library/library.sqlite3 replaces the unreadable "
@@ -5374,6 +5446,27 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Atomically publishes this call's sibling .outcome.json.<pid>.<tid>.<rand>.tmp FILE onto "
         "<output_dir>/outcome.json in the episode output root; never sessions/.",
     ),
+    (
+        "local_operator/session/open_trace.py::_maybe_rotate_locked",
+        "os.replace",
+        "Rotates the operator-configured regular JSONL trace FILE (LOP_OPEN_TRACE) to <path>.1 "
+        "once it exceeds 16 MiB, guarded by stat.S_ISREG(st.st_mode); never renames directories "
+        "or touches sessions/.",
+    ),
+    (
+        "local_operator/plugins/marketplaces.py::MarketplaceStore._remove_cloned_marketplace_dir",
+        "shutil.rmtree",
+        "Deletes only a cloned Git marketplace subdir directly under <config_root>/marketplaces/ "
+        "after MARKETPLACE_ID_RE slug validation, parent == marketplaces_dir check, non-symlink "
+        "check, and resolved containment inside marketplaces_dir; never touches sessions/.",
+    ),
+    (
+        "local_operator/plugins/marketplaces.py::MarketplaceStore._remove_cached_marketplace_json",
+        "<path>.unlink",
+        "Unlinks only the cached manifest JSON <config_root>/marketplaces/<id>.json after "
+        "MARKETPLACE_ID_RE validation, parent == marketplaces_dir, non-symlink, and is_file() "
+        "checks; never deletes directories or touches sessions/.",
+    ),
 )
 
 
@@ -5671,6 +5764,8 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/approval_policy.py::write_override",
         # verified staging part (<root>/network/staging/files/) -> attachments/<d>.bin
         "local_operator/session/attachments.py::AttachmentStore.adopt_file",
+        # regular JSONL trace FILE (LOP_OPEN_TRACE) -> <path>.1 once > 16 MiB (S_ISREG-guarded)
+        "local_operator/session/open_trace.py::_maybe_rotate_locked",
     }
 )
 

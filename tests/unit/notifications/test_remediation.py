@@ -274,13 +274,13 @@ async def test_factory_prompt_uses_session_notify_membership(tmp_path):
     from tests.unit.session.test_session import ScriptedStream, make_session
 
     provider = _make_system_blocks_provider([], Transcript(tmp_path / "prompt"), _KnowledgeHooks())
-    assert "Before ending a turn, `notify`" not in "\n".join(await provider())
+    assert "Use `notify` sparingly" not in "\n".join(await provider())
     session = make_session(tmp_path, ScriptedStream([]), system_blocks_provider=provider)
     blocks = await provider()
     assert any(tool.name == "notify" for tool in session._tools)
-    assert "Before ending a turn, `notify`" in "\n".join(blocks)
+    assert "Use `notify` sparingly" in "\n".join(blocks)
     session.declare_one_shot_exit()
-    assert "Before ending a turn, `notify`" not in "\n".join(await provider())
+    assert "Use `notify` sparingly" not in "\n".join(await provider())
 
 
 def test_detail_anchor_reads_archived_transcript(tmp_path):

@@ -107,6 +107,24 @@ BILLING_LINKS: dict[str, BillingLink] = {
             "your plan / Billing cycle); no signed-in checkout was exercised"
         ),
     ),
+    # The PAYG Meta Model API: a separate entry from ``meta-muse`` above, because
+    # the remedy differs by product -- a subscription is managed in Accounts
+    # Center, while a Model API team pays per token by card (charged at a
+    # payment threshold and on the 1st of each month,
+    # https://dev.meta.ai/help/billing/api-bill) from the team Billing page.
+    "meta": BillingLink(
+        kind="balance",
+        url="https://dev.meta.ai/billing",
+        dashboard="the Meta Model API Billing page",
+        verified=True,
+        note=(
+            "2026-12-09: the official help article "
+            "https://dev.meta.ai/help/billing/set-up-billing names /billing; "
+            "opened signed in to a Model API business team, it rendered the "
+            "team's 'Billing' page (signed out it redirects to /, which alone "
+            "proves nothing). No payment was exercised."
+        ),
+    ),
     "radient": BillingLink(
         kind="radient",
         url="https://console.radienthq.com/dashboard/billing",
@@ -219,6 +237,24 @@ BILLING_LINKS: dict[str, BillingLink] = {
         note=(
             "ai.google.dev/gemini-api/docs/billing answered 200; "
             "aistudio.google.com/billing is not discriminating"
+        ),
+    ),
+    "google-ai-ultra": BillingLink(
+        kind="subscription",
+        url="https://one.google.com/settings",
+        dashboard="Google One settings",
+        # Checked 2026-12-08 with curl -I: redirects 302 to Google sign-in
+        # (accounts.google.com/ServiceLogin?continue=https://one.google.com/settings),
+        # while a bogus sibling (/settings-bogus-xyz) answers 404. Kept
+        # verified=False because no signed-in subscription management screen was
+        # exercised. Subscription-only provider: never route to Gemini API or
+        # Vertex AI PAYG billing.
+        verified=False,
+        note=(
+            "2026-12-08: one.google.com/settings returned 302 to Google sign-in while "
+            "bogus sibling /settings-bogus-xyz returned 404 (unverified behind sign-in); "
+            "public plan overview https://one.google.com/about/google-ai-plans/ answered "
+            "200 with 404 on bogus sibling"
         ),
     ),
     "google-vertex": BillingLink(

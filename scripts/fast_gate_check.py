@@ -872,8 +872,89 @@ def _has_full_verdict(jobs: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _sha_is_covered(fetch: Fetch, repo: str, sha: str, run_id: int) -> tuple[bool, str]:
+def _matrix_axis_values(jobs: list[dict[str, Any]], prefix: str) -> set[str]:
+    """Return the first matrix axis values seen in ``<prefix> (<axis>, ...)`` job names."""
+    return {
+        str(j.get("name"))[len(prefix) + 2 :].split(",")[0].rstrip(")").strip()
+        for j in _matrix_jobs(jobs, prefix)
+    }
+
+
+_INACTIVE_LIVE_CONCLUSIONS = frozenset({"skipped", "cancelled", "timed_out"})
+
+
+def _live_run_covers_batch(run: dict[str, Any], jobs: list[dict[str, Any]]) -> bool:
+    """Whether a live run with expanded matrix jobs covers a full 6-hourly batch.
+
+    ``schedule`` and ``workflow_dispatch`` runs never take the 1-2 shard
+    ``release_bump_tiered`` path, so any active expanded matrix job proves
+    full-batch coverage is in flight. A ``push`` run only covers the batch when
+    its active expanded matrix includes full-matrix legs (Python 3.12 or macOS)
+    or all 6 Python 3.13 unit shards and both Linux E2E shards; a 1-2 shard
+    incremental ``release_bump_tiered`` push must never trigger ``HOURLY SKIP``.
+    """
+    tests = [
+        j
+        for j in _matrix_jobs(jobs, "test")
+        if j.get("conclusion") not in _INACTIVE_LIVE_CONCLUSIONS
+    ]
+    e2es = [
+        j
+        for j in _matrix_jobs(jobs, "tui-e2e")
+        if j.get("conclusion") not in _INACTIVE_LIVE_CONCLUSIONS
+    ]
+    if not tests and not e2es:
+        return False
+    if run.get("event") in ("schedule", "workflow_dispatch"):
+        return True
+    # Full-matrix release/tagged push (tiered runs are 3.13 + ubuntu-latest only).
+    if "3.12" in _matrix_axis_values(tests, "test") or "macos-latest" in _matrix_axis_values(
+        e2es, "tui-e2e"
+    ):
+        return True
+    # Full 3.13/Linux release-bump batch fallback: requires all 6 unit + both Linux e2e shards.
+    unit_shards = _matrix_shards(tests, "test", "3.13")
+    e2e_shards = _matrix_shards(e2es, "tui-e2e", "ubuntu-latest")
+    return _REQUIRED_BATCH_UNIT_SHARDS <= unit_shards and _REQUIRED_BATCH_E2E_SHARDS <= e2e_shards
+
+
+def _live_run_already_declined(jobs: list[dict[str, Any]]) -> bool:
+    """Whether a live run's precondition already failed or skipped all heavy matrix jobs."""
+    precond = [j for j in jobs if j.get("name") == "precondition"]
+    if precond and any(
+        j.get("conclusion") in ("failure", "cancelled", "timed_out", "skipped") for j in precond
+    ):
+        return True
+    skipped_bare = {
+        str(j.get("name"))
+        for j in jobs
+        if j.get("name") in ("test", "tui-e2e") and j.get("conclusion") == "skipped"
+    }
+    return skipped_bare == {"test", "tui-e2e"}
+
+
+def _fetch_commit_cached(
+    fetch: Fetch, repo: str, sha: str, cache: dict[str, dict[str, Any] | None]
+) -> dict[str, Any] | None:
+    """Fetch ``/repos/<repo>/commits/<sha>`` once per SHA; return ``None`` on API doubt."""
+    if sha not in cache:
+        try:
+            loaded = fetch(f"/repos/{repo}/commits/{sha}")
+            cache[sha] = loaded if isinstance(loaded, dict) else None
+        except ApiError:
+            cache[sha] = None
+    return cache[sha]
+
+
+def _sha_is_covered(
+    fetch: Fetch,
+    repo: str,
+    sha: str,
+    run_id: int,
+    commit_cache: dict[str, dict[str, Any] | None] | None = None,
+) -> tuple[bool, str]:
     """Check whether ``sha`` already has a full verdict or a live covering run on ``main``."""
+    cache = commit_cache if commit_cache is not None else {}
     for run in sorted(_main_runs(fetch, repo, sha), key=lambda r: -int(r.get("id") or 0)):
         rid = run.get("id")
         if rid == run_id:
@@ -893,11 +974,25 @@ def _sha_is_covered(fetch: Fetch, repo: str, sha: str, run_id: int) -> tuple[boo
             continue
         jobs = _attempt_jobs(fetch, repo, run)
         if _matrix_jobs(jobs, "test") or _matrix_jobs(jobs, "tui-e2e"):
-            return True, f"HOURLY SKIP: full-suite run {rid} is already testing {sha}"
+            if _live_run_covers_batch(run, jobs):
+                return True, f"HOURLY SKIP: full-suite run {rid} is already testing {sha}"
+            # Expanded matrix is an incremental release-bump subset (1-2 shards)
+            # or already cancelled/skipped; never fall through to deciding.
+            continue
+        if _live_run_already_declined(jobs):
+            continue
         message = str((run.get("head_commit") or {}).get("message") or "")
-        deciding = run.get("event") == "schedule" or (
-            run.get("event") == "push" and is_release_message(message)
-        )
+        deciding = run.get("event") == "schedule"
+        if not deciding and run.get("event") == "push" and is_release_message(message):
+            # Only a non-bump release commit is guaranteed to run the full matrix;
+            # a verified 1-line pyproject.toml bump may run a 1-2 shard
+            # ``release_bump_tiered`` subset (or skip if HEAD^ is already covered,
+            # which check_hourly handles via the parent check). Fail safe on API
+            # doubt: if the commit cannot be inspected, do not skip the batch.
+            commit = _fetch_commit_cached(fetch, repo, sha, cache)
+            if commit is not None:
+                is_bump, _ = is_release_bump_commit(commit)
+                deciding = not is_bump
         if deciding and isinstance(rid, int) and rid < run_id:
             return (
                 True,
@@ -915,26 +1010,28 @@ def check_hourly(fetch: Fetch, repo: str, sha: str, run_id: int) -> tuple[bool, 
         batch re-run of an unchanged red tip would burn runner-minutes
         re-proving a verdict owners already have (fix forward moves the tip,
         which the next batch tests; the nightly re-runs it once a day);
-      * a live run whose matrix jobs are already expanded (heavy work in flight);
-      * an OLDER (lower id) live schedule or release-push run still deciding --
-        each runs in full or itself defers to a real verdict. Only OLDER ones:
-        two runs deciding at once must not each wait for the other.
+      * a live run whose expanded matrix covers the full batch/matrix (a 1-2
+        shard incremental ``release_bump_tiered`` push never suppresses the
+        6-hourly batch);
+      * an OLDER (lower id) live schedule or non-bump release-push run still
+        deciding -- each runs in full or itself defers to a real verdict. Only
+        OLDER ones: two runs deciding at once must not each wait for the other.
     Anything else, including every API doubt, runs in full.
     """
     try:
-        covered, why = _sha_is_covered(fetch, repo, sha, run_id)
+        commit_cache: dict[str, dict[str, Any] | None] = {}
+        covered, why = _sha_is_covered(fetch, repo, sha, run_id, commit_cache)
         if covered:
             return True, why
         # If the main tip is a verified 1-line release bump whose parent HEAD^
         # is already covered, skip re-running the batch on unchanged product code.
-        try:
-            commit = fetch(f"/repos/{repo}/commits/{sha}")
-        except ApiError:
-            commit = None
+        commit = _fetch_commit_cached(fetch, repo, sha, commit_cache)
         if isinstance(commit, dict):
             is_bump, parent_sha = is_release_bump_commit(commit)
             if is_bump and parent_sha:
-                parent_covered, parent_why = _sha_is_covered(fetch, repo, parent_sha, run_id)
+                parent_covered, parent_why = _sha_is_covered(
+                    fetch, repo, parent_sha, run_id, commit_cache
+                )
                 if parent_covered:
                     return (
                         True,
@@ -959,10 +1056,7 @@ def _axis_problems(
         if red:
             problems.append(f"{prefix} not green: {', '.join(sorted(red))}")
         # The first matrix value in the job name, e.g. `test (3.12, 0)` -> 3.12.
-        seen = {
-            str(j.get("name"))[len(prefix) + 2 :].split(",")[0].rstrip(")").strip()
-            for j in expanded
-        }
+        seen = _matrix_axis_values(expanded, prefix)
         missing = [value for value in axis if value not in seen]
         if missing:
             problems.append(f"{prefix} never ran for {', '.join(missing)} (skipped or batched)")

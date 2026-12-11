@@ -37,6 +37,8 @@ import asyncio
 import base64
 import json
 import logging
+import socket
+import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
@@ -76,6 +78,7 @@ from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
 from local_operator.paths import config_dir
 from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.runtime import registry as _registry
 from local_operator.session.runtime.registry import scan
 from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_CAPABILITY,
@@ -86,6 +89,7 @@ from local_operator.session.runtime.types import (
     DESKTOP_WATCH_CAPABILITY,
     EVENT_MUTE_CAPABILITY,
     EXCLUSIVE_MOVE_CAPABILITY,
+    HEARTBEAT_TIMEOUT_S,
     MESH_PEER_MESSAGE_CAPABILITY,
     OPERATOR_SIGNATURE_CAPABILITY,
     drain_phrase_for_frame,
@@ -99,12 +103,18 @@ try:
     # which is the same rule the relay's strip-gate (``MobileDaemon.request``)
     # follows.
     from local_operator.session.runtime.types import (
+        AUTO_STEER_CAPABILITY,
         DOCUMENT_ATTACHMENTS_CAPABILITY,
+        IMAGE_REFS_CAPABILITY,
+        INBOX_IMAGE_REFS_CAPABILITY,
         INPUT_MODE_CAPABILITY,
     )
 except ImportError:  # pragma: no cover — only on a pre-carriage tree
     INPUT_MODE_CAPABILITY = ""
     DOCUMENT_ATTACHMENTS_CAPABILITY = ""
+    IMAGE_REFS_CAPABILITY = ""
+    INBOX_IMAGE_REFS_CAPABILITY = ""
+    AUTO_STEER_CAPABILITY = ""
 
 #: Capability token advertised on ``SessionRecord.capabilities`` (alongside
 #: ``welcome["capabilities"]["ask_lane"] = True``) when the runtime routes
@@ -985,6 +995,9 @@ def _decode_quietly(data_b64: str) -> bytes:
         return b""
 
 
+_DEFAULT_REGISTRY_SCAN = scan
+
+
 def find_runtime_record(
     config_dir: Path, session_id: str, *, check_zombie: bool = True
 ) -> tuple[SessionRecord | None, int | None]:
@@ -1011,9 +1024,34 @@ def find_runtime_record(
     """
     from local_operator.resume import live_runtime_pid
 
+    # Keep ``check_zombie`` strict upfront: ``live_runtime_pid`` verifies both
+    # zombie state and the ``.execution-lease`` birth token (on macOS via
+    # ``sysctl(KERN_PROC_PID)``, ~90 us without spawning ``ps`` unless sysctl
+    # fails), which non-dialing callers depend on. Passing ``check_zombie=False``
+    # skips that probe for callers that explicitly opt out. Then read
+    # ``run/mobile/<owner>.json`` directly in O(1) to avoid globbing/parsing
+    # the entire run directory and probing unrelated quiet siblings; any miss,
+    # mismatch, stale heartbeat, or monkeypatched ``scan`` falls back to
+    # ``scan(config_dir)``.
     owner = live_runtime_pid(config_dir, session_id, check_zombie=check_zombie)
     if owner is None:
         return None, None
+    if scan is _DEFAULT_REGISTRY_SCAN:
+        try:
+            raw_record = json.loads(_registry.record_path(owner, root=config_dir).read_text())
+            direct: SessionRecord | None = SessionRecord.from_json(raw_record)
+        except Exception:  # noqa: BLE001 — fall back to scan on miss/torn/unparseable
+            direct = None
+        if (
+            direct is not None
+            and direct.pid == owner
+            and direct.session_id == session_id
+            and direct.control_port > 0
+        ):
+            now = time.time()
+            age = max(0.0, now - direct.heartbeat_at)
+            if age <= HEARTBEAT_TIMEOUT_S and _registry.pid_alive(owner, check_zombie=False):
+                return (direct, owner) if direct.protocol >= 2 else (None, owner)
     best: SessionRecord | None = None
     fallback: SessionRecord | None = None
     try:
@@ -1144,10 +1182,12 @@ class AttachClient:
         on_operator_prompt: Callable[[str], None] | None = None,
         origin: str = "",
         inline_ui: bool = False,
+        suppress_projections: bool = False,
     ) -> None:
         self._surface = surface
         self._wants_inline_ui = inline_ui
         self._inline_ui_supported = False
+        self._suppress_projections = bool(suppress_projections)
         #: ADR 0009: ``"mobile"`` when this client carries the PHONE's human
         #: input (declared by the mobile daemon only), else ``""``. Sent as the
         #: auth frame's ``origin`` key, which the owner reads once at auth time
@@ -1295,6 +1335,9 @@ class AttachClient:
         self._exclusive_move_supported = False
         self._ask_attachments_supported = False
         self._busy_delivery_supported = False
+        self._image_refs_supported = False
+        self._inbox_image_refs_supported = False
+        self._auto_steer_supported = False
         #: Whether the owner takes a relayed ``peer_message`` and stamps the
         #: sending device (``MESH_PEER_MESSAGE_CAPABILITY``). False until a dial.
         self._mesh_peer_message_supported = False
@@ -1442,6 +1485,15 @@ class AttachClient:
         self._document_attachments_supported = bool(DOCUMENT_ATTACHMENTS_CAPABILITY) and (
             DOCUMENT_ATTACHMENTS_CAPABILITY in record.capabilities
         )
+        self._image_refs_supported = bool(IMAGE_REFS_CAPABILITY) and (
+            IMAGE_REFS_CAPABILITY in record.capabilities
+        )
+        self._inbox_image_refs_supported = bool(INBOX_IMAGE_REFS_CAPABILITY) and (
+            INBOX_IMAGE_REFS_CAPABILITY in record.capabilities
+        )
+        self._auto_steer_supported = bool(AUTO_STEER_CAPABILITY) and (
+            AUTO_STEER_CAPABILITY in record.capabilities
+        )
         # The supplements twin: this build renders the family, and only an
         # owner that advertises ``supplements-v1`` (a handle that honours
         # ``supplements_for``) is told so — the viewer's half of the two-half
@@ -1472,6 +1524,12 @@ class AttachClient:
             )
         except OSError as exc:
             raise ConnectionError(f"owner socket unreachable: {exc}") from exc
+        sock = writer.get_extra_info("socket")
+        if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         self._reader = reader
         self._writer = writer
         # The owner needs both facts and they answer different questions:
@@ -1491,6 +1549,11 @@ class AttachClient:
         # keeps catching every other retirement exactly as before.
         if self._cwd_adoption:
             auth["cwd_adoption"] = True
+        if self._suppress_projections:
+            # Additive: asks the runtime to still send ``welcome`` (for the
+            # identity check and residency registration) while skipping later
+            # ``projection`` broadcasts already delivered on the daemon dial.
+            auth["suppress_projections"] = True
         if self._surface == "desktop":
             auth["surface"] = "desktop"
         # The caller declares it understands v1; the selected record decides
@@ -1908,6 +1971,8 @@ class AttachClient:
             # field carriage as ``error_model``: the sentence is rebuilt here
             # around the sanitised value.
             filename=reply.get("error_name"),
+            # A refused team's widening reason (``AttachmentUnavailable.detail``).
+            detail=reply.get("error_detail"),
             # The child-op family's token and resumable flag (contract §3.3),
             # rebuilt into ``ChildInputRefused`` from the closed set.
             child_code=reply.get("code"),

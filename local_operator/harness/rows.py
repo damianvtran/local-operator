@@ -580,18 +580,48 @@ def is_binding_notice_row(row: Any) -> bool:
     )
 
 
+def is_internal_mcp_notice(custom_type: Any) -> bool:
+    """Whether a typed notice is MCP availability guidance, not conversation.
+
+    The harness still journals and replays the warning to the agent. Human
+    status/recovery UI reads MCP health independently; don't infer this marker
+    from warning text or from a real tool result.
+    """
+    if not isinstance(custom_type, str):
+        return False
+    from local_operator.harness.message_types import (
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+    )
+
+    return custom_type == SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE
+
+
+def is_internal_mcp_notice_row(row: Any) -> bool:
+    """Recognize both journal envelopes that have carried the typed notice."""
+    if not isinstance(row, Mapping) or row.get("type") not in ("message", "custom"):
+        return False
+    payload = row.get("payload")
+    return isinstance(payload, Mapping) and is_internal_mcp_notice(payload.get("custom_type"))
+
+
+def is_visible_transcript_row(row: Any) -> bool:
+    """Whether a journal row counts toward the human-facing transcript page."""
+    if is_binding_notice_row(row) or is_internal_mcp_notice_row(row):
+        return False
+    payload = row.get("payload") if isinstance(row, Mapping) else None
+    if isinstance(payload, Mapping) and is_hidden_wake_delivery(payload):
+        return False
+    return not (is_hidden_tool_row(row) or is_ask_gate_divert_row(row))
+
+
 def visible_transcript_rows(rows: list[Any]) -> list[Any]:
     """Drop the rows a human transcript must never serve.
 
-    THREE classes, one predicate each: a hidden wake delivery (a patience fire —
-    ``mesh-session-mobility`` §8.2.2 item 4), a hidden tool row (the ``patience``
-    arm's ledger pair — UX round 1, U2), and a diverted ask's result (the ask
-    gate's marker — design ``docs/design/ask-gate.md`` §3 row 5). Filtering at
-    the SOURCE is the point: the desktop client reducer has no filter of its own,
-    so an older build would paint exactly what a current one hides (agent review
-    round 1, R1 / QA round 1, Q1).
+    Hidden wake deliveries, hidden tool rows, diverted ask results and
+    display-internal notices are removed at the source so older clients honor
+    the same visibility rules.
 
-    It lives HERE, beside the three predicates it composes, rather than in the
+    It lives HERE, beside the predicates it composes, rather than in the
     desktop server module that used to own it: a second caller arrived with the
     peer-stored history read (``network/relay.py``'s ``net_session_history``),
     which serves the same journal rows a peer's own ``/history`` serves and must
@@ -604,19 +634,7 @@ def visible_transcript_rows(rows: list[Any]) -> list[Any]:
     Rows arrive here in their serialized shape (``{type, payload}``), which is
     what the predicates duck-type.
     """
-    out: list[Any] = []
-    for row in rows:
-        if is_binding_notice_row(row):
-            continue
-        payload = row.get("payload") if isinstance(row, Mapping) else None
-        if isinstance(payload, Mapping) and is_hidden_wake_delivery(payload):
-            continue
-        if is_hidden_tool_row(row):
-            continue
-        if is_ask_gate_divert_row(row):
-            continue
-        out.append(row)
-    return out
+    return [row for row in rows if is_visible_transcript_row(row)]
 
 
 def is_ask_gate_divert_message(message: Any) -> bool:
@@ -1474,6 +1492,8 @@ def wake_receipt_headline(text: str) -> str:
     # the stripper and the formatter cannot drift apart.
     from local_operator.harness.wake import WAKE_SCRATCH_CLAUSE
 
+    # ``format_wake_delivery_text`` places any trailing runtime posture clause
+    # right after ``WAKE_SCRATCH_CLAUSE``, so this single split drops both.
     head = head.split(WAKE_SCRATCH_CLAUSE, 1)[0]
     # Strip EVERY leading marker, not one. A single strip leaves a doubled
     # prefix ("(alarm) (alarm) …") leaking model-facing markup onto a human
@@ -1661,11 +1681,12 @@ def monitor_receipt_headline(text: str) -> str:
             head = head[len(MONITOR_ENVELOPE_PREFIX) :]
         return head.strip()
 
+    from local_operator.monitors.delivery import MONITOR_POSTURE_LINE_PREFIXES
+
     head, _, _ = text.partition("\n\n")
+    dropped_prefixes = (_MONITOR_CANCEL_LINE_PREFIX, *MONITOR_POSTURE_LINE_PREFIXES)
     lines = [
-        line
-        for line in head.splitlines()
-        if not line.strip().lower().startswith(_MONITOR_CANCEL_LINE_PREFIX)
+        line for line in head.splitlines() if not line.strip().lower().startswith(dropped_prefixes)
     ]
     head = " ".join(" ".join(lines).split())  # collapse any envelope whitespace
     head = head.split(" — cancel with monitor(", 1)[0]

@@ -372,6 +372,17 @@ class VaultClient:
             action="list Vault items",
         )
 
+    def freeze_card(self, *, vault_id: str, item_id: str) -> dict[str, Any]:
+        """``POST /v1/vaults/:vaultid/cards/:itemid/freeze`` (monotone-reducing; no step-up)."""
+
+        if not VAULT_ID_RE.fullmatch(vault_id) or not ITEM_ID_RE.fullmatch(item_id):
+            raise ValueError("vault_id/item_id are not Vault ids")
+        return self._call(
+            "POST",
+            f"/vaults/{vault_id}/cards/{item_id}/freeze",
+            action="freeze a Vault virtual card",
+        )
+
     # -- Agent Delegate v2.1 opaque relay routes (Spec §5.2) -----------------
 
     def agent_bootstrap(self) -> dict[str, Any]:

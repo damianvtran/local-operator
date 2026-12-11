@@ -8,10 +8,12 @@ properties follow, and each one dictates a shape:
 * **Truth: ``<config_dir>/sessions/<sid>/asks.jsonl``, append-only.**
   The writers are several processes and not all of them hold the transcript
   lease (a desktop server, the phone daemon, ``lop`` in another terminal), so
-  the log is append-only events under ``O_APPEND`` plus a bounded ``LOCK_NB``
-  flock — the ``session/runtime/inbox.py`` discipline, for the same reason: on
-  macOS/BSD a blocking flock makes ``close()`` block too, and a lock held by an
-  unrelated process must never freeze a surface that is painting.
+  the log is append-only events written by :class:`AskLogWriter`: a REQUIRED
+  bounded ``LOCK_NB`` flock (a sidecar byte lock on Windows), a framing check
+  and a synced single write. The retry is bounded — on macOS/BSD a blocking
+  flock makes ``close()`` block too, and a lock held by an unrelated process
+  must never freeze a surface that is painting — but running out of it now
+  REFUSES the write instead of appending unlocked.
 * **Status is a PURE FOLD of ``(events, now)``**, with no ``timed_out`` event.
   A written timeout would race the answer it is deciding against; a fold has
   exactly one answer for every input and no write to lose in a crash.
@@ -300,97 +302,387 @@ def asks_log_path(session_directory: Path | str) -> Path:
 
 _O_BINARY = getattr(os, "O_BINARY", 0)
 
-#: Bounded retry when another writer holds the lock. Deliberately small: the
-#: append below is ``O_APPEND`` on a line-sized write (atomic on every platform
-#: we run on), so a contended writer proceeds unlocked rather than waiting.
+#: Sidecar byte-lock file for Windows, where ``flock`` does not exist and a
+#: byte-range lock on the log itself would also block READERS of the locked
+#: byte. Per-device runtime state, never copied (``network.sync.EXCLUDED_ENTRIES``).
+ASKS_LOCK_NAME = "asks.jsonl.lock"
+
+#: Bounded retry for the writer lock (~95 ms). Measured against the one caller
+#: that holds it longest (``enqueue_idempotent``: one read of this log plus one
+#: row), the budget is generous; what changed is that running out of it is now a
+#: REFUSAL, never an unlocked write.
 _LOCK_ATTEMPTS = 20
 _LOCK_RETRY_S = 0.005
 
 
-class _NonBlockingLock:
-    """``LOCK_EX | LOCK_NB`` with a bounded retry, or nothing at all.
-
-    Mirrors ``session/runtime/inbox.py``'s helper deliberately rather than
-    importing it: this module must stay stdlib-only (see the module docstring)
-    and that one carries a ``local_operator.procstate`` import. The trade is
-    the same one it documents — the lock protects the read-then-rewrite in a
-    drain, and for a writer it is belt-and-braces over the atomic append.
-    """
-
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
-        self.acquired = False
-
-    def __enter__(self) -> "_NonBlockingLock":
-        if os.name == "nt":
-            return self
-        import fcntl
-
-        for attempt in range(_LOCK_ATTEMPTS):
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self.acquired = True
-                return self
-            except OSError:
-                if attempt == _LOCK_ATTEMPTS - 1:
-                    break
-                time.sleep(_LOCK_RETRY_S)
-        logger.debug("ask log lock contended; proceeding on the atomic append")
-        # TB-10: this branch is the WRITE path's reading — a single O_APPEND
-        # line write is atomic, so proceeding unlocked cannot interleave a
-        # line. Callers whose DECISION needs the lock (the keyed bridge door)
-        # check ``acquired`` and refuse instead (fail closed).
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        if not self.acquired or os.name == "nt":
-            return
-        import fcntl
-
-        try:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+class AskLogOpenError(OSError):
+    """The log (or its directory/sidecar) could not be opened for a checked append."""
 
 
 def append_flags() -> int:
-    """The append flags every asks-log WRITER opens with (TB-15, PR #2378).
+    """Flags for opening the log WRITE-ONLY in append mode (TB-15, PR #2378).
 
-    Public so the keyed bridge door opens the ONE log the same way
-    ``append_event`` does — including ``O_BINARY``, which the reader tolerates
-    but the single-writer discipline should not have to.
+    The checked writer below opens ``O_RDWR`` instead (it must read the last
+    byte before it appends); this stays public for callers and tests that need
+    the plain append open.
     """
 
     return os.O_CREAT | os.O_WRONLY | os.O_APPEND | _O_BINARY
 
 
-def append_event(session_directory: Path | str, event: Mapping[str, Any]) -> bool:
-    """Append one event row. True when it was written.
+def _try_lock(fd: int) -> bool:
+    """One non-blocking exclusive attempt. ``False`` = held by someone else."""
+    if os.name == "nt":  # pragma: no cover - needs a Windows kernel
+        import msvcrt
 
-    ``O_APPEND`` with ONE ``write()`` per row, so concurrent writers interleave
-    whole lines rather than overwriting each other at a shared offset.
-    """
-    directory = Path(session_directory)
+        # The sidecar must have a byte to lock; the byte's content is irrelevant.
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        logger.warning("could not create %s for an ask event", directory, exc_info=True)
-        return False
-    payload = json.dumps(dict(event), separators=(",", ":"), sort_keys=True).encode() + b"\n"
-    try:
-        fd = os.open(asks_log_path(directory), append_flags(), 0o600)
-    except OSError:
-        logger.warning("could not open the ask log in %s", directory, exc_info=True)
-        return False
-    try:
-        with _NonBlockingLock(fd):
-            os.write(fd, payload)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError:
-        logger.warning("ask-log append failed in %s", directory, exc_info=True)
         return False
-    finally:
-        os.close(fd)
+
+
+def _unlock(fd: int) -> None:
+    try:
+        if os.name == "nt":  # pragma: no cover - needs a Windows kernel
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+# What a checked append knows (see :meth:`AskLogWriter.append_outcome`).
+APPEND_OK = "appended"
+APPEND_REFUSED = "refused"  # verified zero-write: nothing reached the log
+APPEND_UNCONFIRMED = "unconfirmed"  # bytes may be present; durability not proven
+
+
+class AskLogWriter:
+    """The ONE way a row reaches ``asks.jsonl``: an acquired lock plus a checked append.
+
+    WHY (review 7446951850 on #4847). The old discipline was "bounded ``LOCK_NB``
+    retry, then append UNLOCKED because one ``O_APPEND`` write is atomic". That
+    holds only until a write is SHORT (a full disk, a signal, a crash mid-row):
+    the torn bytes then have no trailing newline, so the NEXT row is glued onto
+    them and BOTH are unreadable — an acknowledged answer lost behind a dead
+    writer's debris. Atomicity of a single write does not give framing across
+    writes; a lock plus a framing check does.
+
+    Contract, all while the lock is HELD:
+
+    * the lock is required — contention past the bounded retry makes
+      :attr:`acquired` ``False`` and every :meth:`append` refuse. There is no
+      unlocked success.
+    * the log's current tail must be empty or end in ``\\n``. Any other tail is
+      an unknown torn row: refuse, change nothing. This module never truncates
+      or "repairs" bytes it did not write (a repair would need proof that no
+      live legacy writer owns the region, which an advisory lock cannot give).
+    * the row is ONE ``write()`` that must report the full length — no
+      continuation call, because a partial row followed by a remainder is the
+      very interleaving this prevents — and is ``fsync``ed before success.
+    * the path must still name the inode the lock is held on (a session move or
+      a replaced log would otherwise accept a row into an orphan).
+
+    Callers that must DECIDE under the lock (``AskQueue.enqueue_idempotent``,
+    ``add_context``) hold one writer across the read and the append; ``append``
+    never re-acquires, so they cannot deadlock on themselves. A decision that
+    ACKNOWLEDGES a row (the keyed replay, the bridge's ``found``) is taken on
+    :meth:`read_events` — the held descriptor's own framed rows — and proven
+    with :meth:`confirm_current`, never on a pathname read.
+
+    ROLLOUT LIMIT: the lock is advisory. A process still running the previous
+    build appends unlocked, so mixed-version writers stay unsolved until every
+    runtime is upgraded.
+    """
+
+    def __init__(self, session_directory: Path | str) -> None:
+        self._directory = Path(session_directory)
+        self._path = asks_log_path(self._directory)
+        self._fd: int | None = None
+        self._lock_fd: int | None = None
+        #: ``(st_dev, st_ino, st_size)`` of the bytes :meth:`read_events` last
+        #: returned, or ``None`` when no whole, framed read of the held
+        #: descriptor stands. :meth:`confirm_current` vouches only for this.
+        self._snapshot: tuple[int, int, int] | None = None
+        self.acquired = False
+
+    def __enter__(self) -> "AskLogWriter":
+        # R1-4: ``__exit__`` never runs when ``__enter__`` itself raises, so an
+        # interruption (SIGINT, a cancelled task) between the open and the end
+        # of lock acquisition would leak the descriptor — and on POSIX the flock
+        # lives exactly as long as that descriptor, leaving the journal locked
+        # for every later writer. ``BaseException`` (not ``Exception``) because
+        # ``KeyboardInterrupt`` is the case that matters.
+        try:
+            self._acquire()
+        except BaseException:
+            self._release()
+            raise
+        return self
+
+    def _acquire(self) -> None:
+        try:
+            self._directory.mkdir(parents=True, exist_ok=True)
+            flags = (append_flags() & ~os.O_WRONLY) | os.O_RDWR
+            self._fd = os.open(self._path, flags, 0o600)
+            if os.name == "nt":  # pragma: no cover - needs a Windows kernel
+                self._lock_fd = os.open(
+                    self._directory / ASKS_LOCK_NAME,
+                    os.O_CREAT | os.O_RDWR | _O_BINARY,
+                    0o600,
+                )
+        except OSError as exc:
+            self._release()
+            raise AskLogOpenError(str(exc)) from exc
+        lock_fd = self._lock_target()
+        for attempt in range(_LOCK_ATTEMPTS):
+            try:
+                locked = _try_lock(lock_fd)
+            except OSError:
+                locked = False
+            if locked:
+                self.acquired = True
+                break
+            if attempt < _LOCK_ATTEMPTS - 1:
+                time.sleep(_LOCK_RETRY_S)
+        if not self.acquired:
+            logger.debug("ask log lock contended; refusing rather than appending unlocked")
+
+    def __exit__(self, *_exc: object) -> None:
+        self._release()
+
+    def _release(self) -> None:
+        """Unlock (when held) and close, in a ``finally`` so neither can skip the other."""
+        try:
+            if self.acquired and self._fd is not None:
+                _unlock(self._lock_target())
+        finally:
+            self.acquired = False
+            self._snapshot = None
+            self._close()
+
+    def _lock_target(self) -> int:
+        """POSIX locks the log's own descriptor; Windows locks the sidecar's."""
+        fd = self._lock_fd if self._lock_fd is not None else self._fd
+        assert fd is not None
+        return fd
+
+    def _close(self) -> None:
+        for name in ("_fd", "_lock_fd"):
+            fd = getattr(self, name)
+            setattr(self, name, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _on_current_inode(self) -> bool:
+        # ``is None``, never truthiness: descriptor 0 is a valid fd when the
+        # process has closed stdin, and ``0 or -1`` would call it a replaced log.
+        if self._fd is None:
+            return False
+        try:
+            return os.path.samestat(os.fstat(self._fd), os.stat(self._path))
+        except OSError:
+            return False
+
+    def read_events(self) -> list[dict[str, Any]] | None:
+        """The LOCKED log's rows, read from the held descriptor — or ``None``.
+
+        R2-1/R2-2 (#4858): a decision taken under this lock must be about the
+        inode the lock is on, and only about rows that are whole. A pathname
+        read (``read_events(session_dir)``, the queue's stat cache) can name a
+        different file for the length of the read and be back before the sync,
+        and the tolerant reader happily parses a row that is missing only its
+        ``\n`` — the very row :meth:`append_outcome` reported as unconfirmed.
+        So this reads the descriptor itself and answers ``None`` (INDETERMINATE:
+        the caller must neither acknowledge nor append) when the lock is not
+        held, the path no longer names this inode, the read fails or the file
+        changes size under it, or the bytes do not end in ``\n``. It never
+        writes: an unframed tail is left exactly as found.
+
+        Rows are parsed like :func:`read_events` (same stamp handling; a damaged
+        line that IS newline-terminated is still skipped, as everywhere else) —
+        what differs is which bytes are read and that the final row is framed.
+        A non-``None`` answer is remembered so :meth:`confirm_current` can prove
+        those same bytes current and synced.
+        """
+        self._snapshot = None
+        fd = self._fd
+        if fd is None or not self.acquired:
+            return None
+        try:
+            if not self._on_current_inode():
+                logger.warning("ask log %s was replaced under the lock; not reading", self._path)
+                return None
+            before = os.fstat(fd)
+            # ``O_APPEND`` keeps every write at the end whatever this offset is.
+            os.lseek(fd, 0, os.SEEK_SET)
+            chunks: list[bytes] = []
+            remaining = before.st_size
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            after = os.fstat(fd)
+        except OSError:
+            logger.warning("ask-log locked read failed in %s", self._path, exc_info=True)
+            return None
+        if len(raw) != before.st_size or after.st_size != before.st_size:
+            # Only an unlocked (previous-build) writer can move the size while
+            # this lock is held; whatever it is doing, this is not a snapshot.
+            logger.warning("ask log %s changed while it was read under the lock", self._path)
+            return None
+        if raw and not raw.endswith(b"\n"):
+            logger.warning(
+                "ask log %s ends in an unterminated row; its state is indeterminate", self._path
+            )
+            return None
+        self._snapshot = (before.st_dev, before.st_ino, before.st_size)
+        return _events_from_bytes(raw)
+
+    def _snapshot_holds(self) -> bool:
+        """Whether the held descriptor is still exactly what :meth:`read_events` returned."""
+        fd, snapshot = self._fd, self._snapshot
+        if fd is None or snapshot is None:
+            return False
+        now = os.fstat(fd)
+        return (now.st_dev, now.st_ino, now.st_size) == snapshot
+
+    def confirm_current(self) -> bool:
+        """``True`` only when the rows :meth:`read_events` returned are current and fsynced.
+
+        R1-1: a keyed retry that finds its row already in the log must not
+        acknowledge it ("existing" / "found") on visibility alone — a row can be
+        readable yet never have reached disk (the first writer's ``fsync``
+        failed). R2-1: nor may it sync one inode while the row came from
+        another, so this vouches ONLY for a snapshot taken from the held
+        descriptor: without one (no :meth:`read_events`, or an indeterminate
+        one) the answer is ``False``. The snapshot's inode must be what the path
+        names and unchanged in size before the sync, the SAME descriptor must
+        sync cleanly, and both must still hold afterwards. It never writes.
+        """
+        fd = self._fd
+        if fd is None or not self.acquired or self._snapshot is None:
+            return False
+        try:
+            if not self._on_current_inode():
+                logger.warning("ask log %s was replaced under the lock; not confirming", self._path)
+                return False
+            if not self._snapshot_holds():
+                logger.warning("ask log %s changed since it was read; not confirming", self._path)
+                return False
+            os.fsync(fd)
+            return self._on_current_inode() and self._snapshot_holds()
+        except OSError:
+            logger.warning("ask-log sync check failed in %s", self._path, exc_info=True)
+            return False
+
+    def append(self, event: Mapping[str, Any]) -> bool:
+        """Append one framed row. ``True`` only when it is whole, on the current log, and synced."""
+        return self.append_outcome(event) == APPEND_OK
+
+    def append_outcome(self, event: Mapping[str, Any]) -> str:
+        """Append one framed row and say what is known about it.
+
+        R1-2: ``False`` used to cover two different facts. ``APPEND_REFUSED``
+        means NOTHING reached the log (no lock, replaced inode, torn tail, the
+        write itself raised): the caller may truthfully say "not recorded".
+        ``APPEND_UNCONFIRMED`` means bytes may be there — the write was short, or
+        the full row landed and the sync/inode check after it failed — so a
+        reader may already see the row. The caller must not claim either "not
+        recorded" or "durable", and must never append it again.
+        """
+        fd = self._fd
+        if fd is None or not self.acquired:
+            return APPEND_REFUSED
+        payload = json.dumps(dict(event), separators=(",", ":"), sort_keys=True).encode() + b"\n"
+        try:
+            if not self._on_current_inode():
+                logger.warning("ask log %s was replaced under the lock; not appending", self._path)
+                return APPEND_REFUSED
+            size = os.fstat(fd).st_size
+            if self._snapshot is not None and size != self._snapshot[2]:
+                # A caller that DECIDED on ``read_events`` must not append on a
+                # log that has moved since (only an unlocked previous-build
+                # writer can do that): a verified zero-write, retryable.
+                logger.warning(
+                    "ask log %s changed since it was read under the lock; not appending",
+                    self._path,
+                )
+                return APPEND_REFUSED
+            if size:
+                os.lseek(fd, size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    logger.warning(
+                        "ask log %s ends in an unterminated row; refusing to append behind it",
+                        self._path,
+                    )
+                    return APPEND_REFUSED
+        except OSError:
+            logger.warning("ask-log pre-append check failed in %s", self._path, exc_info=True)
+            return APPEND_REFUSED
+        # From here the log is about to differ from any earlier ``read_events``:
+        # that snapshot must not be confirmed (or decided on) again.
+        self._snapshot = None
+        try:
+            written = os.write(fd, payload)
+        except OSError:
+            # ``write(2)`` raising means it stored nothing.
+            logger.warning("ask-log write failed in %s", self._path, exc_info=True)
+            return APPEND_REFUSED
+        if written != len(payload):
+            # The log now ends in a torn row. Do NOT continue or truncate:
+            # the tail check above refuses later appends until an operator
+            # looks at it, and readers already skip a torn final line (but a
+            # row missing only its newline can still parse, hence UNCONFIRMED).
+            logger.warning("short ask-log write in %s (%d/%d)", self._path, written, len(payload))
+            return APPEND_UNCONFIRMED
+        try:
+            os.fsync(fd)
+            if not self._on_current_inode():
+                logger.warning("ask log %s was replaced during the append", self._path)
+                return APPEND_UNCONFIRMED
+        except OSError:
+            logger.warning("ask-log sync failed in %s", self._path, exc_info=True)
+            return APPEND_UNCONFIRMED
+        return APPEND_OK
+
+
+def append_event_outcome(session_directory: Path | str, event: Mapping[str, Any]) -> str:
+    """One checked append: ``APPEND_OK`` / ``APPEND_REFUSED`` / ``APPEND_UNCONFIRMED``."""
+    try:
+        with AskLogWriter(session_directory) as log:
+            return log.append_outcome(event)
+    except AskLogOpenError:
+        logger.warning("could not open the ask log in %s", session_directory, exc_info=True)
+        return APPEND_REFUSED
+
+
+def append_event(session_directory: Path | str, event: Mapping[str, Any]) -> bool:
+    """Append one event row. True only when the checked append succeeded."""
+    return append_event_outcome(session_directory, event) == APPEND_OK
 
 
 def read_events(session_directory: Path | str, *, strict: bool = False) -> list[dict[str, Any]]:
@@ -411,6 +703,11 @@ def read_events(session_directory: Path | str, *, strict: bool = False) -> list[
             raise
         logger.warning("ask log unreadable at %s", path, exc_info=True)
         return []
+    return _events_from_bytes(raw)
+
+
+def _events_from_bytes(raw: bytes) -> list[dict[str, Any]]:
+    """The ask rows in ``raw`` — the ONE parser for the path read and the locked read."""
     # ONE STRICT STAMP PARSER (mesh-origin-stamp review R3-1): this log carries
     # ``by.mesh_origin`` stamps the fold publishes, so its rows go through the
     # same parser the import downgrade uses; a stamp on a line that parser
@@ -845,7 +1142,13 @@ def fold(
             relayed = index.first(ask_id, EVENT_RELAYED)
             if relayed is None:
                 continue
-            relay_row = _relay_record(ask_id, relayed, events, session_id=session_id)
+            relay_row = _relay_record(
+                ask_id,
+                relayed,
+                events,
+                session_id=session_id,
+                present_ids=present_ids,
+            )
             if relay_row is not None:
                 records.append(relay_row)
             continue
@@ -1093,6 +1396,7 @@ def _relay_record(
     events: Sequence[Mapping[str, Any]],
     *,
     session_id: str,
+    present_ids: Iterable[str] = (),
 ) -> dict[str, Any] | None:
     """The fold's record for a watcher's relay row (#2520), or ``None``.
 
@@ -1135,7 +1439,7 @@ def _relay_record(
         "expires_at": 0,
         "timeout_s": 0,
         "urgent": False,
-        "tool_call_id": "",
+        "tool_call_id": str(relayed.get("tool_call_id") or ""),
         "questions": [],
         "status": STATUS_OPEN,
         "delivered": False,
@@ -1150,6 +1454,8 @@ def _relay_record(
         record["relay_withdrawn_at"] = int(withdrawn.get("at") or 0)
         if dismissed is None:
             record["status"] = STATUS_WITHDRAWN
+    if record["status"] in (STATUS_DISMISSED, STATUS_WITHDRAWN):
+        record["delivered"] = relay_row_id(ask_id) in set(present_ids)
     return record
 
 
@@ -1784,6 +2090,13 @@ __all__ = [
     "STATUS_TIMED_OUT",
     "STATUS_WITHDRAWN",
     "append_event",
+    "append_event_outcome",
+    "APPEND_OK",
+    "APPEND_REFUSED",
+    "APPEND_UNCONFIRMED",
+    "AskLogWriter",
+    "AskLogOpenError",
+    "ASKS_LOCK_NAME",
     "ask_ids",
     "asks_dir",
     "asks_log_path",

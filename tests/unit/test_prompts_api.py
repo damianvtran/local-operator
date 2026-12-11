@@ -2344,7 +2344,7 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
         "; arm a monitor (or one wake) only\n"
         "when waiting on a real external event — never loop wakes over blocked work."
     )
-    ask_clause = "or what you `ask` (ask notifies)"
+    ask_clause = ", or what you `ask`"
 
     held = render_template("system.md", {**base, "has_notify": True})
     assert wake in held and ask_clause in held
@@ -2355,8 +2355,8 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     assert "arm a monitor" not in bare
     assert "Re-check each `block`ed item before finishing." in bare
     assert "state it in your first closing on that gate" in bare
-    assert "(ask notifies)" not in bare
-    assert "never progress. Its title must say what happened" in bare
+    assert ask_clause not in bare
+    assert "healthy checks, progress. Nothing actionable means `no_reply`." in bare
 
 
 # ---------------------------------------------------------------------------

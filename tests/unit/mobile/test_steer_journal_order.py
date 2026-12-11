@@ -18,7 +18,9 @@ must never reach them.
 
 from __future__ import annotations
 
+import gc
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -259,18 +261,44 @@ def test_reorder_cost_is_linear_on_a_large_transcript() -> None:
             moves[f"s{i}"] = f"r{min(i + 5, n - 1)}"
         return {"transcript": rows, "steer_journal_order": moves}
 
-    def best(n: int) -> float:
-        frame = frame_of(n)
-        samples = []
-        for _ in range(5):
-            start = time.perf_counter()
-            steer_journal_order_frame(frame, declared=True)
-            samples.append(time.perf_counter() - start)
-        return min(samples)
+    small_frame = frame_of(2_000)
+    large_frame = frame_of(20_000)
+    # Warm up before timing and verify the large reorder preserves every row.
+    steer_journal_order_frame(small_frame, declared=True)
+    assert len(steer_journal_order_frame(large_frame, declared=True)["transcript"]) == 20_000
 
-    small, large = best(2_000), best(20_000)
-    assert len(steer_journal_order_frame(frame_of(20_000), declared=True)["transcript"]) == 20_000
-    assert large / small < 30, (small, large)
+    # Compare equal total row work (10x 2_000 vs 1x 20_000) interleaved with
+    # cyclic GC paused: a 20_000-row call allocates ~4,000 containers (crossing
+    # Python's 700-object gen-0 threshold every call), which on a populated
+    # xdist worker heap triggers gen-1/gen-2 scans only inside the large run and
+    # pushes large/small past 30x even for O(n) code. Use CPU time on POSIX so
+    # sibling xdist workers cannot skew wall clock; keep perf_counter on Windows
+    # where process_time ticks at ~15.6 ms.
+    clock = time.perf_counter if sys.platform == "win32" else time.process_time
+    small_samples: list[float] = []
+    large_samples: list[float] = []
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(7):
+            start = clock()
+            for _ in range(10):
+                steer_journal_order_frame(small_frame, declared=True)
+            small_samples.append(clock() - start)
+
+            start = clock()
+            steer_journal_order_frame(large_frame, declared=True)
+            large_samples.append(clock() - start)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+    small_10x = min(small_samples)
+    large_1x = min(large_samples)
+    # Equal total rows processed: O(n) stays near ~1x (~1.1-1.4x with L3 miss);
+    # O(n^2) scales ~10x. Threshold 3.0 matches the original 30x raw-call bound.
+    assert small_10x > 0, (small_samples, large_samples)
+    assert large_1x / small_10x < 3.0, (small_10x, large_1x, small_samples, large_samples)
 
 
 # --- the stream: declaration, capability, byte identity --------------------

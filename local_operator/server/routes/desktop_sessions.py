@@ -204,6 +204,9 @@ if TYPE_CHECKING:
     class _EventsSessionOptions(TypedDict, total=False):
         ingress_trace: open_trace.DesktopEventsIngressTrace
 
+    class _DeltaResumeOptions(TypedDict, total=False):
+        delta_resume: bool
+
 
 logger = logging.getLogger(__name__)
 
@@ -413,7 +416,9 @@ def _admission_failure_detail(error: BaseException) -> str:
             RuntimeRetiring,
         ),
     ):
-        # Safe by construction: these carry no owner-supplied text.
+        # Safe by construction: these carry no owner-supplied text, except
+        # ``AttachmentUnavailable.detail`` -- a widened team's reason, built from
+        # local definition names and sanitised/capped by ``admission_error``.
         return f"failed; {error}"
     if isinstance(error, TimeoutError):
         # BEFORE the ConnectionError arm: ``OwnerAckTimeout`` subclasses both,
@@ -1324,28 +1329,40 @@ class Image(Input):
         return value
 
 
-class PromptImage(Image):
-    """An image on the MESSAGE route, with optional file provenance.
+class PromptImage(Input):
+    """An image on the MESSAGE route: either legacy inline ``data_b64`` OR a
+    content-addressed ``digest`` pre-staged via ``POST /v1/desktop/attachments``.
 
-    Separate from :class:`Image` rather than a field on it because the ANSWER
-    route's body is compared key-for-key with what was sent (its own tests pin
-    ``model_dump`` equality), and a new null key on every answer image would
-    change a wire shape that has nothing to do with documents. The wrap
-    serializer drops the key when unset, so a composer that pasted a
-    screenshot sends the exact frame it always did.
-
-    ``origin_path`` is the client's absolute path for a dropped/picked file:
-    provenance and display only (``ImageContent.path``). No serializer reads
-    it.
+    Separate from :class:`Image` and :class:`AnswerImage` so the ANSWER route's
+    strict ``model_dump`` equality contract stays untouched. Exactly one of
+    ``data_b64`` or ``digest`` must be provided. Absent optional keys are
+    omitted on dump so legacy inline payloads remain byte-identical.
     """
 
+    data_b64: str | None = Field(default=None, max_length=1_000_000)
+    digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    mime_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+    bytes: int | None = Field(default=None, ge=1)
     origin_path: str | None = Field(default=None, max_length=4096)
 
+    @model_validator(mode="after")
+    def _require_exactly_one_source(self) -> "PromptImage":
+        has_data = self.data_b64 is not None
+        has_digest = self.digest is not None
+        if has_data == has_digest:
+            raise ValueError("Provide exactly one of data_b64 or digest")
+        if self.data_b64 is not None:
+            if not self.data_b64 or not base64.b64decode(self.data_b64, validate=True):
+                raise ValueError("An image must contain base64 data")
+        return self
+
     @model_serializer(mode="wrap")
-    def _omit_absent_origin(self, handler: Any, info: Any) -> Any:
+    def _omit_absent_fields(self, handler: Any, info: Any) -> Any:
         data = handler(self)
-        if isinstance(data, dict) and data.get("origin_path") is None:
-            data.pop("origin_path", None)
+        if isinstance(data, dict):
+            for key in ("data_b64", "digest", "bytes", "origin_path"):
+                if data.get(key) is None:
+                    data.pop(key, None)
         return data
 
 
@@ -2263,7 +2280,8 @@ async def _queue_or_refuse(
         # this send would answer "queued" for a message delivered urgently.
         # Refuse, never downgrade.
         raise error
-    if body.images or body.files or body.audio:
+    if body.audio:
+        # Audio stays unspooled (see attached.py contract).
         raise error
     from local_operator.session.runtime.inbox import (
         SOURCE_USER,
@@ -2272,12 +2290,62 @@ async def _queue_or_refuse(
         append_for_successor,
         live_inbox_owner,
     )
+    from local_operator.session.runtime.types import INBOX_IMAGE_REFS_CAPABILITY
     from local_operator.wakes.spooled import await_spool_write
 
     root = store_root(request)
     owner = await asyncio.to_thread(live_inbox_owner, root, session_id)
     if owner is None:
         raise error
+    image_refs: tuple[dict[str, Any], ...] = ()
+    file_refs: tuple[dict[str, Any], ...] = ()
+    if body.images or body.files:
+        owner_caps = getattr(owner, "capabilities", ()) or ()
+        if INBOX_IMAGE_REFS_CAPABILITY not in owner_caps:
+            raise error
+
+        def _stage_refs() -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]] | None:
+            from local_operator.session.attachments import AttachmentStore
+
+            allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+            store = AttachmentStore(root / "attachments")
+            staged_images: list[dict[str, Any]] = []
+            for img in body.images:
+                if img.digest is not None:
+                    if not store.has(img.digest):
+                        return None
+                    stored_mime = (store.mime_type_for(img.digest) or "").strip().lower()
+                    if stored_mime not in allowed_image_mimes:
+                        return None
+                    entry: dict[str, Any] = {
+                        "digest": img.digest,
+                        "mime_type": stored_mime,
+                    }
+                    size = img.bytes or store.size_for(img.digest)
+                    if size is not None:
+                        entry["bytes"] = size
+                    if img.origin_path:
+                        entry["origin_path"] = img.origin_path
+                    staged_images.append(entry)
+                elif img.data_b64 is not None:
+                    ref = store.put(img.data_b64, img.mime_type)
+                    if ref is None:
+                        return None
+                    entry = {
+                        "digest": ref.digest,
+                        "mime_type": ref.mime_type,
+                        "bytes": ref.bytes,
+                    }
+                    if img.origin_path:
+                        entry["origin_path"] = img.origin_path
+                    staged_images.append(entry)
+            staged_files = [f.model_dump() for f in body.files]
+            return tuple(staged_images), tuple(staged_files)
+
+        staged = await asyncio.to_thread(_stage_refs)
+        if staged is None:
+            raise error
+        image_refs, file_refs = staged
     line = InboxLine(
         text=body.text,
         sender={"input_surface": "desktop"},
@@ -2291,6 +2359,8 @@ async def _queue_or_refuse(
         source=SOURCE_USER,
         command_id=body.request_id,
         inline_ui=body.inline_ui,
+        image_refs=image_refs,
+        file_refs=file_refs,
     )
     try:
         written = await await_spool_write(
@@ -2780,6 +2850,8 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
         # 503 RATHER THAN 409, because every code it carries is a RETRY condition
         # (``session.relay_unavailable``: no answer came back inside the engage
         # bound, so a first send to a cold session is worth sending again;
+        # ``session.peer_unreachable``: this device's relay had no link to the
+        # peer, or asked and heard no answer (PR #4956);
         # ``session.peer_refused``: the peer would not start the session). The 409
         # ``session_is_remote`` above is the UNOPENABLE case, where retrying changes
         # nothing; a link that is down is the opposite of that.
@@ -4985,6 +5057,7 @@ async def upload_attachment(
     file: UploadFile = File(...),
     name: str | None = Form(default=None),
     origin_path: str | None = Form(default=None),
+    kind: Literal["file", "image"] = Form(default="file"),
 ):
     """Store one composer attachment and return its digest-bearing reference.
 
@@ -5043,9 +5116,40 @@ async def upload_attachment(
                 )
             ).envelope(code="attachment_too_large"),
         )
-    mime_type = sniff_document_mime(raw, display_name)
     store = AttachmentStore()
-    ref = await asyncio.to_thread(store.put_bytes, raw, mime_type)
+    width: int | None = None
+    height: int | None = None
+    if kind == "image":
+        allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+        def _normalize_and_store() -> tuple[Any, int | None, int | None, str | None]:
+            from local_operator.imaging import bound_image_for_model
+            from local_operator.media import sniff_image
+
+            info = sniff_image(raw)
+            if info is None or info.mime_type not in allowed_image_mimes:
+                return None, None, None, "unsupported_image_type"
+            try:
+                bounded, wire_mime, _summary = bound_image_for_model(raw, info)
+            except ValueError:
+                return None, None, None, "invalid_image"
+            if wire_mime not in allowed_image_mimes:
+                return None, None, None, "unsupported_image_type"
+            out_info = sniff_image(bounded)
+            out_w = out_info.width if out_info is not None else info.width
+            out_h = out_info.height if out_info is not None else info.height
+            stored = store.put_bytes(bounded, wire_mime)
+            return stored, out_w, out_h, None
+
+        ref, width, height, err_code = await asyncio.to_thread(_normalize_and_store)
+        if err_code is not None:
+            raise HTTPException(
+                400,
+                _wd.desktop_refusal(error=err_code).envelope(code=err_code),
+            )
+    else:
+        mime_type = sniff_document_mime(raw, display_name)
+        ref = await asyncio.to_thread(store.put_bytes, raw, mime_type)
     if ref is None:
         raise HTTPException(
             503,
@@ -5061,6 +5165,8 @@ async def upload_attachment(
             bytes=ref.bytes,
             path=origin_path or None,
             stored_path=str(store.path_for(ref.digest)),
+            width=width,
+            height=height,
         )
     )
 
@@ -5370,9 +5476,22 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                         # owner will, stages THOSE bytes, and returns the list to
                         # admit — the owner journals what it receives, so sending
                         # anything else is the defect. Local sessions are untouched.
-                        images = await bridge.prepare_peer_images(
-                            [image.model_dump() for image in body.images]
-                        )
+                        raw_images = [image.model_dump() for image in body.images]
+                        if (
+                            raw_images
+                            and getattr(bridge, "remote_row", None) is not None
+                            and any(
+                                img.get("digest") and not img.get("data_b64") for img in raw_images
+                            )
+                        ):
+                            from local_operator.session.attached import (
+                                _hydrate_image_refs_inline,
+                            )
+
+                            raw_images = await _hydrate_image_refs_inline(
+                                raw_images, root=store_root(request)
+                            )
+                        images = await bridge.prepare_peer_images(raw_images)
                         detail, duplicate = await bridge.remote.admit_prompt(
                             body.text,
                             command_id=body.request_id,
@@ -7996,6 +8115,11 @@ async def events(
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
+    # Opt-in snapshot-free delta resume on warm revisit when epoch + after_seq
+    # match the bridge's replay ring buffer (gap == False). Annotated default
+    # ``False`` keeps direct Python calls to ``routes.events(...)`` falsy
+    # instead of receiving a truthy ``Query`` sentinel.
+    delta_resume: Annotated[bool, Query()] = False,
 ):
     scope = getattr(request, "scope", None)
     ingress_trace = (
@@ -8112,6 +8236,17 @@ async def events(
         release_paint()
         await context.__aexit__(None, None, None)
 
+    query_params = getattr(request, "query_params", None)
+    # On real HTTP requests, require ``after_seq`` to be present in query params.
+    # For direct Python calls without ``query_params``, require an explicit ``int``
+    # (never ``None`` or an un-injected ``fastapi.params.Query`` sentinel).
+    is_explicit_int = isinstance(after_seq, int) and not isinstance(after_seq, bool)
+    has_after_seq = ("after_seq" in query_params) if query_params is not None else is_explicit_int
+    effective_after_seq = after_seq if is_explicit_int else 0
+    delta_resume_opts: _DeltaResumeOptions = (
+        {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
+    )
+
     async def stream():
         # One HTTP request owns the correlation; the bridge and its cold/attach
         # tasks may be reused by another stream of this same session.
@@ -8143,7 +8278,7 @@ async def events(
                 bridge.events(
                     sub,
                     epoch=epoch,
-                    after_seq=after_seq,
+                    after_seq=effective_after_seq,
                     entry_times=bool(entry_ts),
                     open_frame=bool(open_frame),
                     condensed=bool(condensed),
@@ -8151,6 +8286,7 @@ async def events(
                     hide_cross_session=bool(hide_cross_session),
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     **inline_ui_opt_in(inline_ui),
+                    **delta_resume_opts,
                     peer_journal_source=bool(peer_journal_source),
                     trace_open_id=wire_open_id,
                 )
@@ -8191,9 +8327,14 @@ async def events(
                                 **fields,
                             )
                         yield text
-                        if is_snapshot:
-                            # Written: the first paint no longer needs the GIL to
-                            # itself, so a deferred scan may start now.
+                        if is_snapshot or (
+                            kind == "open"
+                            and isinstance(frame, dict)
+                            and bool((frame.get("payload") or {}).get("delta_resumed"))
+                        ):
+                            # Written: the first paint (or snapshot-free delta
+                            # resume) no longer needs the GIL to itself, so a
+                            # deferred scan may start now.
                             release_paint()
                 finally:
                     # STAMPED BEFORE THE GENERATOR IS CLOSED, AND THE ORDER IS

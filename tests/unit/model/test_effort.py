@@ -450,13 +450,13 @@ class TestTheRadientRouterLadder:
 
     #: The ladder the Radient router route builds, spelled here so the assertions
     #: read as the exact tuple the source ships.
-    LADDER = ("auto", "low", "medium", "high")
+    LADDER = ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max")
 
     def test_the_cycle_moves_up_out_of_the_sentinel(self) -> None:
-        """A press on the dial from ``auto`` steps to ``low`` -- the sentinel is
+        """A press on the dial from ``auto`` steps to ``none`` -- the sentinel is
         the floor of the cycle (index 0), and ``next_effort`` uses ``index+1``,
         which is safe on an unrankable member."""
-        assert next_effort(self.LADDER, "auto") == "low"
+        assert next_effort(self.LADDER, "auto") == "none"
 
     def test_a_bare_press_starts_on_a_real_rung(self) -> None:
         """Nothing selected starts on ``medium`` -- a real rung, never ``auto``,
@@ -476,11 +476,13 @@ class TestTheRadientRouterLadder:
         assert resolve_effort_in(self.LADDER, "auto", "turbo") == "auto"
 
     def test_a_rankable_request_is_kept_or_clamped_to_a_real_rung(self) -> None:
-        """A real requested level is honoured; from a real level the clamp skips
-        the unrankable ``auto`` and lands on another real rung."""
-        assert resolve_effort_in(self.LADDER, "auto", "high") == "high"
-        # `xhigh` is not on this ladder; the nearest rankable rung is `high`.
-        assert resolve_effort_in(self.LADDER, "auto", "xhigh") == "high"
+        """Every real level on Radient's 8-rung ladder is honoured verbatim; on
+        a narrower sentinel-led ladder the clamp skips ``auto`` and lands on the
+        nearest real rung."""
+        for rung in self.LADDER:
+            assert resolve_effort_in(self.LADDER, "auto", rung) == rung
+        # Narrower sentinel-led ladder: `xhigh` clamps to `high`, never `auto`.
+        assert resolve_effort_in(("auto", "low", "medium", "high"), "auto", "xhigh") == "high"
 
 
 class TestClampingAgainstAnExplicitLadder:

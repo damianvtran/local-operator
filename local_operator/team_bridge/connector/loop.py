@@ -158,6 +158,10 @@ _RETRY_ALONE_HOLD_CODES = frozenset(
         "bounce_without_category",
         # B4b: a converted work-scope bounce is the message's own doing too.
         "work_scope_hold",
+        # Per-message terminal screener failure: never batch with innocent
+        # neighbours. ``write_once_conflict`` is server-state-driven (not
+        # content-poisoning) and intentionally stays batchable when no_batch=0.
+        "screening_failed",
     }
 )
 
@@ -177,8 +181,39 @@ STALE_CLAIM_REDRIVE_CODE = "stale_claim_retry"
 #: cleared, review m6). ``retry_due_holds`` deletes the row on each of these
 #: (PR #3063 review B1/M2).
 _TERMINAL_REDRIVE_ACTIONS = frozenset(
-    {"delivered", "delivered_unadmitted", "bounce", "rejected", "duplicate"}
+    # ``superseded``: a human edit replaced this subject (or a newer revision
+    # replaced this one); it is never screened or delivered again.
+    {"delivered", "delivered_unadmitted", "bounce", "rejected", "duplicate", "superseded"}
 )
+
+
+def _newest_revisions_only(
+    refs: tuple[ConversationFeedRef, ...],
+) -> tuple[list[ConversationFeedRef], list[ConversationFeedRef]]:
+    """Split one drained batch into (refs to handle, older revisions to retire).
+
+    Order is preserved. Only edit refs are compared, per (conversation, original):
+    every revision below the newest one in THIS batch is retired unscreened.
+    """
+
+    newest: dict[tuple[str, str], int] = {}
+    for ref in refs:
+        if ref.edit_of is not None and ref.revision is not None:
+            key = (ref.conversation_id, ref.edit_of)
+            newest[key] = max(newest.get(key, 0), int(ref.revision))
+    kept: list[ConversationFeedRef] = []
+    stale: list[ConversationFeedRef] = []
+    for ref in refs:
+        if (
+            ref.edit_of is not None
+            and ref.revision is not None
+            and int(ref.revision) < newest[(ref.conversation_id, ref.edit_of)]
+        ):
+            stale.append(ref)
+        else:
+            kept.append(ref)
+    return kept, stale
+
 
 #: Slack past the lease expiry before the parked message comes due, so the
 #: re-drive's claim lands strictly after ``expires_at`` (``claim`` refuses a
@@ -385,6 +420,382 @@ def _release_engaged_holds(store: Any, owner: Any, config_dir: Path, *, now: flo
         return
 
 
+def _verified_local_terminal(
+    store: Any,
+    owner: Any,
+    bare_id: str,
+    release: dict[str, Any],
+    spki: bytes | None,
+) -> bool:
+    """Whether ``release`` is a cryptographically verified local-terminal Discard
+    corroborated by its audit row for this live enrollment generation."""
+
+    from local_operator.team_bridge import hold_release as hr
+    from local_operator.team_bridge.store import OWNER_RELEASE_LOCAL_TERMINAL
+
+    if str(release.get("outcome") or "") != OWNER_RELEASE_LOCAL_TERMINAL:
+        return False
+    if release.get("word") != "discard":
+        return False
+    if not hr.verify_row(release, spki):
+        return False
+    audit = store.owner_release_local_terminal(owner, bare_id)
+    if audit is None:
+        return False
+    return str(audit.get("outcome") or "") == OWNER_RELEASE_LOCAL_TERMINAL and int(
+        audit.get("creator_generation") or -1
+    ) == int(owner.enrollment_generation)
+
+
+def _unpark_stale_review_holds(store: Any, owner: Any, config_dir: Path, *, now: float) -> None:
+    """Wake parked holds whose reason for staying parked has changed.
+
+    Cheap on ordinary passes (single read-only query; exits immediately when no
+    parked rows exist). Keeps verified local-terminal discards and verified
+    ``refused:body_hash_mismatch`` holds parked, while waking any hold whose
+    owner just signed a decision, whose setting turned off, whose policy moved,
+    whose decision row vanished, or whose 7-day ``sender_budget`` bounce is now
+    due for settlement. Never trusts an unverified ``owner_releases`` row.
+    """
+
+    from local_operator.team_bridge import hold_release as hr
+    from local_operator.team_bridge.store import (
+        OWNER_RELEASE_LOCAL_TERMINAL,
+        StoreRefused,
+        screening_hold_message_id,
+    )
+
+    try:
+        parked = store.parked_screening_holds(owner)
+    except (StoreRefused, OSError):
+        return
+    if not parked:
+        return
+    spki, _key_id = hr.anchor_spki(config_dir)
+    try:
+        policy = store.current_screening_policy(owner)
+    except StoreRefused:
+        policy = None
+    seen_bare: set[str] = set()
+    for row in parked:
+        bare_id = screening_hold_message_id(str(row.get("message_id") or ""))
+        if not bare_id or bare_id in seen_bare:
+            continue
+        seen_bare.add(bare_id)
+        release = store.owner_release(owner, bare_id)
+        keep_parked = False
+        if release is not None:
+            outcome = str(release.get("outcome") or "")
+            if outcome == OWNER_RELEASE_LOCAL_TERMINAL:
+                keep_parked = _verified_local_terminal(store, owner, bare_id, release, spki)
+            elif outcome == "refused:body_hash_mismatch":
+                keep_parked = hr.verify_row(release, spki)
+        else:
+            decision = store.work_scope_decision(owner, bare_id)
+            if decision is not None:
+                d_code = str(decision.get("hold_code") or "")
+                row_code = str(row.get("hold_code") or "")
+                if (
+                    d_code == hr.WORK_SCOPE_HOLD
+                    and not decision.get("eligible")
+                    and decision.get("ineligible_reason") == hr.INELIGIBLE_BUDGET
+                ):
+                    categories = tuple(hr.decoded_categories(decision))
+                    bounce_origin = (
+                        decision.get("screener_verdict") == "bounce"
+                        and "<damaged>" not in categories
+                        and store.find_intent_state(owner, bare_id, "read") != "confirmed"
+                    )
+                    past_window = (
+                        now > float(decision.get("created_at") or now) + hr.DELIVER_WINDOW_S
+                    )
+                    # Hold-origin or confirmed-read budget holds past 7d stay
+                    # parked while hold_release is on; bounce-origin ones wake
+                    # so the pre-hub pass settles them.
+                    keep_parked = not bounce_origin and past_window and hr.enabled(config_dir)
+                elif d_code == hr.WORK_SCOPE_HOLD and decision.get("eligible"):
+                    keep_parked = d_code == row_code and hr.enabled(config_dir)
+                elif (
+                    d_code in hr.REVIEW_HOLD_CODES
+                    and d_code != hr.WRITE_ONCE_CONFLICT_HOLD
+                    and decision.get("eligible")
+                ):
+                    policy_same = policy is not None and (
+                        int(decision.get("policy_epoch") or -1) == int(policy["epoch"])
+                        and str(decision.get("template_sha256") or "")
+                        == str(policy["template_sha256"] or "")
+                    )
+                    keep_parked = (
+                        d_code == row_code and hr.review_enabled(config_dir) and policy_same
+                    )
+        if not keep_parked:
+            try:
+                store.make_message_hold_due(owner, bare_id, now=now)
+            except StoreRefused:
+                pass
+
+
+async def _settle_expired_budget_hold(
+    store: Any,
+    owner: Any,
+    *,
+    message_id: str,
+    bare_id: str,
+    parsed: ConversationFeedRef | None,
+    hold_code: str,
+    decision: dict[str, Any],
+    config_dir: Path,
+    access: Any,
+    auth_store: Any,
+    now: float,
+) -> dict[str, Any] | None:
+    """Settle an ineligible ``sender_budget`` hold past the 7-day window pre-hub.
+
+    Bounce-origin (without damaged categories and without a confirmed read
+    intent) commits the reject receipt locally and posts hub ``reject`` without
+    fetching ``/body``; hold-origin or confirmed-read parks locally with no hub
+    reject while keeping ``work_scope_decisions`` intact. Returns the outcome
+    dict if handled pre-hub, or ``None`` to fall through to normal re-drive.
+    """
+
+    from local_operator.team_bridge import hold_release as hr
+    from local_operator.team_bridge.client import BridgeRefusal
+    from local_operator.team_bridge.connector import conversation as _conv
+    from local_operator.team_bridge.store import StoreRefused, refusal_class
+    from local_operator.team_bridge.types import ScreeningReceipt
+
+    categories = tuple(hr.decoded_categories(decision))
+    bounce_origin = (
+        decision.get("screener_verdict") == "bounce"
+        and "<damaged>" not in categories
+        and store.find_intent_state(owner, bare_id, "read") != "confirmed"
+    )
+    if not bounce_origin:
+        try:
+            store.park_holds_for_message(owner, bare_id)
+        except StoreRefused:
+            return None
+        _RETRY_ATTEMPTS.pop(message_id, None)
+        return {"message_id": message_id, "action": "parked"}
+
+    # Pair messages have no conversation_admit route; only conversation refs
+    # settle their hub reject here.
+    if parsed is None:
+        return None
+
+    committed = store.receipt_for_message(owner, bare_id)
+    if (
+        committed is not None
+        and committed.get("verdict") == "reject"
+        and committed.get("body_sha256") == decision.get("body_sha256")
+    ):
+        reject_categories = tuple(committed.get("categories") or categories)
+    else:
+        try:
+            policy = store.current_screening_policy(owner)
+        except StoreRefused:
+            return None
+        if policy is None:
+            return None
+        receipt = ScreeningReceipt(
+            verdict="reject",
+            model=str(decision.get("screener_model") or ""),
+            prompt_version=str(decision.get("prompt_version") or ""),
+            template_sha256=str(decision.get("template_sha256") or ""),
+            body_sha256=str(decision.get("body_sha256") or ""),
+            categories=categories,
+        )
+        try:
+            store.commit_owner_release(
+                owner,
+                bare_id,
+                receipt=receipt,
+                envelope_digest=str(decision.get("envelope_digest") or ""),
+                expected_epoch=int(policy["epoch"]),
+            )
+        except StoreRefused:
+            # Write-once conflict (e.g. an allow receipt exists) or transient
+            # policy/generation fence: fall through to normal spine handling.
+            return None
+        reject_categories = categories
+
+    try:
+        client = await _conv._wire_for(owner, config_dir, auth_store)
+        await client.conversation_admit(
+            parsed.conversation_id,
+            bare_id,
+            verdict="reject",
+            body_hash=str(decision.get("body_sha256") or ""),
+            tenant_id=owner.tenant_id,
+            endpoint_id=owner.endpoint_id,
+            refusal_class=refusal_class(reject_categories),
+            access=access,
+        )
+    except asyncio.CancelledError:
+        raise
+    except BridgeRefusal as refusal:
+        if refusal.http_status not in (404, 409):
+            attempts = _RETRY_ATTEMPTS.get(message_id, 0)
+            gap = min(RETRY_BASE_S * (2**attempts), RETRY_MAX_S)
+            _write_hold(
+                store,
+                owner,
+                message_id,
+                hold_code,
+                due=now + gap,
+                attempts=attempts,
+                now=now,
+            )
+            _RETRY_ATTEMPTS[message_id] = min(attempts + 1, RETRY_MAX_ATTEMPTS)
+            return {"message_id": message_id, "action": "hold"}
+    except Exception:  # noqa: BLE001 — transient transport error; retry later
+        attempts = _RETRY_ATTEMPTS.get(message_id, 0)
+        gap = min(RETRY_BASE_S * (2**attempts), RETRY_MAX_S)
+        _write_hold(
+            store,
+            owner,
+            message_id,
+            hold_code,
+            due=now + gap,
+            attempts=attempts,
+            now=now,
+        )
+        _RETRY_ATTEMPTS[message_id] = min(attempts + 1, RETRY_MAX_ATTEMPTS)
+        return {"message_id": message_id, "action": "hold"}
+
+    try:
+        store.delete_holds_for_message(owner, bare_id)
+    except StoreRefused:
+        pass
+    _RETRY_ATTEMPTS.pop(message_id, None)
+    return {"message_id": message_id, "action": "rejected"}
+
+
+async def _pre_hub_hold_disposition(
+    store: Any,
+    owner: Any,
+    due: list[dict[str, Any]],
+    *,
+    config_dir: Path,
+    access: Any,
+    auth_store: Any,
+    now: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Terminate or park settled/idle review holds BEFORE any hub ``GET /body``.
+
+    Runs ahead of batch prescreening and spine dispatch so:
+    * verified local-terminal Discards (``write_once_conflict`` or past-window
+      receipt-bound Discard) and verified ``refused:body_hash_mismatch`` rows
+      park with zero hub calls;
+    * ``sender_budget`` holds past 7 days settle (bounce -> reject; hold -> park)
+      without re-fetching ``/body``;
+    * idle undecided ``eligible == 1`` review holds (excluding undecided
+      ``write_once_conflict``, which must keep daily re-drive) park instead of
+      looping hourly ``GET /body`` + ``PUT /delivery-state`` until woken by an
+      owner decision, policy change, or setting change.
+    """
+
+    from local_operator.team_bridge import hold_release as hr
+    from local_operator.team_bridge.store import (
+        OWNER_RELEASE_LOCAL_TERMINAL,
+        StoreRefused,
+    )
+
+    spki, _key_id = hr.anchor_spki(config_dir)
+    try:
+        policy = store.current_screening_policy(owner)
+    except StoreRefused:
+        policy = None
+    remaining: list[dict[str, Any]] = []
+    outcomes: list[dict[str, Any]] = []
+    for row in due:
+        message_id = row["message_id"]
+        if is_conversation_message_id(message_id) or row["hold_code"] == HOLD_STALE_CLAIM:
+            remaining.append(row)
+            continue
+        parsed = _conversation_hold_ref(message_id)
+        bare_id = parsed.message_id if parsed is not None else message_id
+        release = store.owner_release(owner, bare_id)
+        if release is not None:
+            outcome = str(release.get("outcome") or "")
+            if outcome == OWNER_RELEASE_LOCAL_TERMINAL and _verified_local_terminal(
+                store, owner, bare_id, release, spki
+            ):
+                try:
+                    store.park_holds_for_message(owner, bare_id)
+                except StoreRefused:
+                    remaining.append(row)
+                    continue
+                _RETRY_ATTEMPTS.pop(message_id, None)
+                outcomes.append({"message_id": message_id, "action": "parked"})
+                continue
+            if outcome == "refused:body_hash_mismatch" and hr.verify_row(release, spki):
+                try:
+                    store.park_holds_for_message(owner, bare_id)
+                except StoreRefused:
+                    remaining.append(row)
+                    continue
+                _RETRY_ATTEMPTS.pop(message_id, None)
+                outcomes.append({"message_id": message_id, "action": "parked"})
+                continue
+            remaining.append(row)
+            continue
+        decision = store.work_scope_decision(owner, bare_id)
+        if decision is None:
+            remaining.append(row)
+            continue
+        d_code = str(decision.get("hold_code") or "")
+        if (
+            d_code == hr.WORK_SCOPE_HOLD
+            and not decision.get("eligible")
+            and decision.get("ineligible_reason") == hr.INELIGIBLE_BUDGET
+            and now > float(decision.get("created_at") or now) + hr.DELIVER_WINDOW_S
+        ):
+            settled = await _settle_expired_budget_hold(
+                store,
+                owner,
+                message_id=message_id,
+                bare_id=bare_id,
+                parsed=parsed,
+                hold_code=str(row["hold_code"]),
+                decision=decision,
+                config_dir=config_dir,
+                access=access,
+                auth_store=auth_store,
+                now=now,
+            )
+            if settled is not None:
+                outcomes.append(settled)
+                continue
+            remaining.append(row)
+            continue
+        if (
+            decision.get("eligible")
+            and d_code == str(row["hold_code"])
+            and d_code != hr.WRITE_ONCE_CONFLICT_HOLD
+        ):
+            idle_work_scope = d_code == hr.WORK_SCOPE_HOLD and hr.enabled(config_dir)
+            idle_review = (
+                d_code in hr.REVIEW_HOLD_CODES
+                and hr.review_enabled(config_dir)
+                and policy is not None
+                and int(decision.get("policy_epoch") or -1) == int(policy["epoch"])
+                and str(decision.get("template_sha256") or "")
+                == str(policy["template_sha256"] or "")
+            )
+            if idle_work_scope or idle_review:
+                try:
+                    store.park_holds_for_message(owner, bare_id)
+                except StoreRefused:
+                    remaining.append(row)
+                    continue
+                _RETRY_ATTEMPTS.pop(message_id, None)
+                outcomes.append({"message_id": message_id, "action": "parked"})
+                continue
+        remaining.append(row)
+    return remaining, outcomes
+
+
 async def retry_due_holds(
     owner: Any,
     *,
@@ -446,12 +857,14 @@ async def retry_due_holds(
     # decision or a window, never on this machine catching up.
     review_codes = REVIEW_HOLD_CODES | {WORK_SCOPE_HOLD}
     store = Store(config_dir)
-    _release_engaged_holds(store, owner, config_dir, now=_time.time())
+    pass_now = _time.time()
+    _release_engaged_holds(store, owner, config_dir, now=pass_now)
+    _unpark_stale_review_holds(store, owner, config_dir, now=pass_now)
     # The screener's bare ``bcmsg_`` duplicates go BEFORE the bounded read:
     # retired inside it, they took half the slots and halved the drain (see
     # ``Store.retire_due_bare_conversation_holds``). Reported as before.
     try:
-        bare_retired = store.retire_due_bare_conversation_holds(owner, now=_time.time())
+        bare_retired = store.retire_due_bare_conversation_holds(owner, now=pass_now)
     except StoreRefused:
         bare_retired = []  # fenced owner: the next live pass owns the rows
     for message_id in bare_retired:
@@ -462,6 +875,16 @@ async def retry_due_holds(
         limit=limit,
         only_codes=review_codes if review_holds == "only" else None,
         skip_codes=review_codes if review_holds == "skip" else (),
+    )
+    due_count = len(due)
+    due, pre_outcomes = await _pre_hub_hold_disposition(
+        store,
+        owner,
+        due,
+        config_dir=config_dir,
+        access=access,
+        auth_store=auth_store,
+        now=_time.time(),
     )
     # HELD MESSAGES ARE RE-SCREENED IN BATCHES TOO (PR #3400). A budget refill
     # makes a whole backlog due at once; re-driving it one model call per
@@ -503,6 +926,7 @@ async def retry_due_holds(
     outcomes: list[dict[str, Any]] = [
         {"message_id": message_id, "action": "retired"} for message_id in bare_retired
     ]
+    outcomes.extend(pre_outcomes)
     for row in due:
         message_id = row["message_id"]
         if is_conversation_message_id(message_id):
@@ -594,7 +1018,7 @@ async def retry_due_holds(
             # Anything else is held on the same backoff.
             if refusal.http_status == 404:
                 try:
-                    store.delete_hold(owner, message_id)
+                    store.delete_holds_for_message(owner, message_id)
                 except StoreRefused:
                     pass
                 _RETRY_ATTEMPTS.pop(message_id, None)
@@ -628,7 +1052,7 @@ async def retry_due_holds(
             # pass. The same delete also retires a pre-upgrade conversation
             # row under its seven-part key, which the spine never clears.
             try:
-                store.delete_hold(owner, message_id)
+                store.delete_holds_for_message(owner, message_id)
             except StoreRefused:
                 pass
             _RETRY_ATTEMPTS.pop(message_id, None)
@@ -702,7 +1126,7 @@ async def retry_due_holds(
     store.close_budget_episode_if_drained(owner)
     # ``due`` keeps counting every due row the pass handled, retired duplicates
     # included, as it did when they were read inside the bounded slots.
-    return {"due": len(bare_retired) + len(due), "outcomes": outcomes}
+    return {"due": len(bare_retired) + due_count, "outcomes": outcomes}
 
 
 def _stale_claim_disposition(
@@ -1209,6 +1633,19 @@ async def _run_iteration_inner(
             # R2-3: the ref is consumed below, so a claim left by a connector
             # that died mid-spine must leave a durable retry behind.
             _park_stale_claim(store, owner, message_id, message_id, outcome)
+    # NEWEST REVISION ONLY (client design §5.7): N rapid edits of one message
+    # drained together cost one screening per agent, not N. The older revisions
+    # were never screened here, so nothing of theirs needs superseding; their
+    # refs are consumed with the batch below like any handled ref.
+    conversation_deliveries, stale_revisions = _newest_revisions_only(plan.conversation_deliveries)
+    handled.extend(
+        {
+            "action": "superseded",
+            "message_id": stale.message_id,
+            "conversation_id": stale.conversation_id,
+        }
+        for stale in stale_revisions
+    )
     # BATCH SCREENING (connector/batch_screen.py): one model call per wake
     # batch, one verdict per message, before the per-message handlers below
     # consume those verdicts. Best effort: anything it cannot cover is
@@ -1216,7 +1653,7 @@ async def _run_iteration_inner(
     try:
         await prescreen_conversation_refs(
             owner,
-            list(plan.conversation_deliveries),
+            list(conversation_deliveries),
             config_dir=config_dir,
             access=access,
             auth_store=auth_store,
@@ -1224,7 +1661,7 @@ async def _run_iteration_inner(
         )
     except Exception as failure:  # noqa: BLE001 — never starves the handlers
         _log_delivery_failure("batch_screen", failure)
-    for conversation_ref in plan.conversation_deliveries:
+    for conversation_ref in conversation_deliveries:
         # Conversation deliveries have their OWN card path; the pair inbox
         # reader above must never see one.
         try:

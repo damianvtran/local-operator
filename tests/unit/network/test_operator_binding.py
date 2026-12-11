@@ -572,6 +572,7 @@ def test_r1_m1_a_downgraded_mac_gets_the_node_only_sentence(rig: Rig) -> None:
 def test_r1_m2_two_bound_devices_keep_separate_slots(rig: Rig, tmp_path: Path) -> None:
     """Each device's link-up stores into its own slot; neither displaces the other."""
     _bind(rig)
+    assert ob.unique_operator_device(rig.node, NET) == rig.mac_id
     second = tmp_path / "second"
     second.mkdir()
     rig.monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(second))
@@ -605,6 +606,11 @@ def test_r1_m2_two_bound_devices_keep_separate_slots(rig: Rig, tmp_path: Path) -
         assert ob.is_operator_link(rig.node, rig.link(second_id))
     assert ob.load_stored(rig.node, NET, rig.mac_id) is not None
     assert ob.load_stored(rig.node, NET, second_id) is not None
+    # Typed delivery never ranks the two valid candidates by proof time.
+    assert ob.unique_operator_device(rig.node, NET) == ""
+    record.removed_ids.append(second_id)
+    net_store.save(record, rig.node)
+    assert ob.unique_operator_device(rig.node, NET) == rig.mac_id
 
 
 def test_r1_m3_concurrent_stores_never_collide(rig: Rig) -> None:

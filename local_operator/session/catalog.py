@@ -8,13 +8,15 @@ The catalog has no acknowledgement path: listing a conversation is not reading i
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
 import json
 import logging
 import os
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -800,6 +802,19 @@ def delegating_label(running: int, queued: int, jobs: int = 0) -> str:
 #: The product language last resolved, with the cheap stamp it was resolved
 #: under. Read and written only by :func:`_label_locale`.
 _label_locale_memo: tuple[tuple[Any, ...], str] | None = None
+_batch_locale_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "catalog_batch_label_locale", default=None
+)
+
+
+@contextlib.contextmanager
+def batch_label_locale(locale: str) -> Iterator[None]:
+    """Pin the already-resolved product locale for one batch (zero per-row stat)."""
+    token = _batch_locale_var.set(locale)
+    try:
+        yield
+    finally:
+        _batch_locale_var.reset(token)
 
 
 def _label_locale_stamp() -> tuple[Any, ...]:
@@ -842,6 +857,9 @@ def _label_locale() -> str:
     "the locale resolver and display locale are different seams").
     """
     global _label_locale_memo
+    pinned = _batch_locale_var.get()
+    if pinned is not None:
+        return pinned
     stamp = _label_locale_stamp()
     if _label_locale_memo is not None and _label_locale_memo[0] == stamp:
         return _label_locale_memo[1]
@@ -1016,7 +1034,7 @@ def status_and_order_keys(
     for it the dedupe pair is the entry's own pair.
     """
     entry = entry_for(row, attention)
-    if row.heartbeat_age_s is None:
+    if row.live_state != "wedged" or row.heartbeat_age_s is None:
         return (entry.status_code, entry.status, row.background_counts), entry.rank
     return status_dedupe_key(row, attention), entry.rank
 
@@ -1984,6 +2002,27 @@ def _row_stat_key(session_dir: Path) -> tuple[float, int] | None:
     except OSError:
         return None
     return (stat.st_mtime, stat.st_size)
+
+
+def session_activity_mtime(session_dir: Path) -> float | None:
+    """Return the mtime of a session's transcript (plain or archive) or legacy log.
+
+    Delegates archive resolution to :func:`compression.transcript_source` so
+    ``.zst``/``.gz`` compressed journals are handled identically to catalog
+    scans, falling back to legacy ``events.jsonl`` when absent. Keeping this
+    read-only probe inside :mod:`local_operator.session.catalog` ensures
+    network modules never name transcript files directly.
+    """
+    from local_operator.session import compression
+
+    try:
+        return compression.transcript_source(session_dir)[0].stat().st_mtime
+    except OSError:
+        pass
+    try:
+        return (session_dir / "events.jsonl").stat().st_mtime
+    except OSError:
+        return None
 
 
 def cached_session_rows(

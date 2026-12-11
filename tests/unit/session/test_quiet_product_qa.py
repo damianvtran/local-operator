@@ -11,6 +11,8 @@ import asyncio
 import hashlib
 import json
 import os
+import re
+import uuid
 from pathlib import Path
 
 import pytest
@@ -96,6 +98,27 @@ def serialized(value):
 # may remain temporary for assertions; only this allowlisted projection uploads.
 PROOF_LIMIT = 96 * 1024
 _PROOF_SERIAL = {}
+# Fallback run id for a non-xdist (-n0) session: one pytest process is the whole
+# run there, so a per-process value created once at import is per-run.
+_PROCESS_RUN_ID = uuid.uuid4().hex
+_RUN_ID_SHAPE = re.compile(r"[0-9A-Za-z_-]{1,64}")
+
+
+def _proof_run_id():
+    """Directory name shared by every writer of ONE pytest session, fresh per session.
+
+    xdist exports PYTEST_XDIST_TESTRUNUID to all workers of one controller run (a
+    new uuid4 per run unless --testrunuid pins it), so workers share a directory
+    and O_EXCL still catches cross-worker collisions inside it. The value may be
+    operator-supplied via --testrunuid; anything that is not a plain token is
+    hashed rather than interpolated into a path.
+    """
+    run_id = os.environ.get("PYTEST_XDIST_TESTRUNUID", "").strip() or _PROCESS_RUN_ID
+    if not _RUN_ID_SHAPE.fullmatch(run_id):
+        run_id = hashlib.sha256(run_id.encode()).hexdigest()[:32]
+    return run_id
+
+
 _SENTINELS = (
     "QA_FINAL_SENTINEL",
     "PROBE_UNWANTED_FINAL",
@@ -340,7 +363,14 @@ def emit_proof(label, report):
             sort_keys=True,
         ).encode()
     assert len(encoded) <= PROOF_LIMIT, "bounded proof projection exceeded its byte limit"
-    directory = WT / "test-artifacts" / "quiet-proof"
+    # Why a per-run subdirectory: names are deterministic (node digest + an
+    # in-process serial), so a second session in the same checkout (a rerun, or a
+    # retry after an OOM-killed run) hit FileExistsError on every proof. Scoping by
+    # run id makes reruns safe while "xb" (O_EXCL) still guarantees that no two
+    # writes within ONE run silently overwrite each other. Old run directories are
+    # deliberately left in place (never auto-deleted); CI uploads
+    # test-artifacts/quiet-proof/**/*.json.
+    directory = WT / "test-artifacts" / "quiet-proof" / _proof_run_id()
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / (key + "-" + str(serial) + ".json")).open("xb") as output:
         output.write(encoded)
@@ -450,6 +480,7 @@ async def run_case(case, tmp_path, monkeypatch):
     expected_quiet = case in {
         "direct",
         "wrapped",
+        "wake-required",
         "wake-quiet",
         "batch-quiet-final",
         "parallel-two-effects",
@@ -761,7 +792,15 @@ async def run_case(case, tmp_path, monkeypatch):
             assert (
                 reopened_attention.get("unseen") is False
             ), "quiet restart created an unseen notification"
-        if case.startswith("user-") or case == "wake-required":
+        if case == "wake-required":
+            # Deliberate no_reply() succeeds silently on notify=True wakes:
+            # notify=False on the end event, 0 attention.db rows, 0 inbox rows.
+            from local_operator.notifications.store import NotificationStore
+
+            assert ends[0].notify is False
+            assert snapshot.get("completion_token") is None
+            assert NotificationStore(session._config_dir).list_items()[0] == []
+        if case.startswith("user-"):
             results = [e for e in events if isinstance(e, ToolExecutionEndEvent)]
             assert any(e.is_error for e in results), "real Session door did not refuse"
     finally:
@@ -779,3 +818,86 @@ async def run_case(case, tmp_path, monkeypatch):
             await asyncio.wait_for(kernel.process.wait(), 3)
             kernel_proof[-1]["after"] = kernel.process.returncode
         emit_proof(case + "-cleanup", {"owned_kernels": kernel_proof})
+
+
+# Regression rows for proof-artifact naming (rerun FileExistsError on a reused
+# worktree). They redirect WT so nothing lands in the real test-artifacts tree.
+def _proof_files(root):
+    return sorted(p.relative_to(root) for p in (root / "test-artifacts").rglob("*.json"))
+
+
+def test_quiet_proof_consecutive_sessions_do_not_collide(tmp_path, monkeypatch):
+    import tests.unit.session.test_quiet_product_qa as module
+
+    monkeypatch.setattr(module, "WT", tmp_path)
+    monkeypatch.setenv("CI", "1")
+    for run_id in ("run-one", "run-two"):
+        # A new session restarts the in-process serial at 0: same deterministic name.
+        monkeypatch.setattr(module, "_PROOF_SERIAL", {})
+        monkeypatch.setenv("PYTEST_XDIST_TESTRUNUID", run_id)
+        module.emit_proof("rerun-label", {"effects": [1]})
+    files = _proof_files(tmp_path)
+    assert [f.parts[:3] for f in files] == [
+        ("test-artifacts", "quiet-proof", "run-one"),
+        ("test-artifacts", "quiet-proof", "run-two"),
+    ]
+    assert files[0].name == files[1].name and files[0].name.endswith("-0.json")
+
+
+def test_quiet_proof_duplicate_within_one_run_still_refuses(tmp_path, monkeypatch):
+    import tests.unit.session.test_quiet_product_qa as module
+
+    monkeypatch.setattr(module, "WT", tmp_path)
+    monkeypatch.setenv("CI", "1")
+    monkeypatch.setenv("PYTEST_XDIST_TESTRUNUID", "one-run")
+    module.emit_proof("dup-label", {"effects": [1]})
+    module.emit_proof("dup-label", {"effects": [1, 2]})  # same process: next serial
+    (first,) = [f for f in _proof_files(tmp_path) if f.name.endswith("-0.json")]
+    before = (tmp_path / first).read_bytes()
+    # Another writer of the SAME run (e.g. a second xdist worker) reusing a key
+    # must fail loudly, never overwrite: O_EXCL is the guarantee being kept.
+    monkeypatch.setattr(module, "_PROOF_SERIAL", {})
+    with pytest.raises(FileExistsError):
+        module.emit_proof("dup-label", {"effects": [9, 9, 9]})
+    assert (tmp_path / first).read_bytes() == before
+    assert len(_proof_files(tmp_path)) == 2
+
+
+def test_quiet_proof_run_id_is_never_a_path_fragment(tmp_path, monkeypatch):
+    import tests.unit.session.test_quiet_product_qa as module
+
+    monkeypatch.setattr(module, "WT", tmp_path)
+    monkeypatch.setenv("CI", "1")
+    monkeypatch.setenv("PYTEST_XDIST_TESTRUNUID", "../../escape")
+    module.emit_proof("unsafe-run-id", {})
+    (written,) = _proof_files(tmp_path)
+    assert written.parts[:2] == ("test-artifacts", "quiet-proof")
+    assert re.fullmatch(r"[0-9a-f]{32}", written.parts[2])
+
+
+def test_quiet_proof_two_real_processes_without_xdist_do_not_collide(tmp_path):
+    # Real reproduction shape: two separate interpreter processes (two -n0 runs)
+    # writing the same node/label into one checkout. No xdist run id is present.
+    import subprocess
+    import sys
+
+    script = (
+        "import sys\nfrom pathlib import Path\n"
+        "import tests.unit.session.test_quiet_product_qa as m\n"
+        "m.WT = Path(sys.argv[1])\nm.emit_proof('two-process-label', {'effects': []})\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_XDIST_TESTRUNUID"}
+    env.update(CI="1", PYTEST_CURRENT_TEST="tests/fixed.py::node (call)", PYTHONPATH=str(WT))
+    for _ in range(2):
+        done = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path)],
+            cwd=WT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert done.returncode == 0, done.stderr[-2000:]
+    files = _proof_files(tmp_path)
+    assert len(files) == 2 and files[0].parts[2] != files[1].parts[2]
+    assert files[0].name == files[1].name

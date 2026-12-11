@@ -89,6 +89,14 @@ _NOT_FORWARDED: dict[str, str] = {
         "locality is never taken from the frame that arrived). Forwarding it would "
         "let a viewer claim to be local."
     ),
+    "suppress_projections": (
+        "Local-only deduplication hint set by MobileDaemon._connect_phone() when "
+        "this host's parallel _dial connection already streams live projections "
+        "from the runtime (local_operator/mobile/daemon.py). A remote mesh viewer "
+        "reaching an owner through dial_owner has no parallel _dial socket on that "
+        "owner, so forwarding suppress_projections across the mesh would silently "
+        "drop live repaints for remote viewers."
+    ),
 }
 
 #: The floor for the scan's own health, PER CLIENT (agent review round 3, R3-2).

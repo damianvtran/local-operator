@@ -50,7 +50,6 @@ import asyncio
 import copy
 import hashlib
 import inspect
-import json
 import logging
 import os
 import re
@@ -184,6 +183,27 @@ def _fold_validity_window(records: Sequence[Mapping[str, Any]], now_ms: int) -> 
             elif boundary < high:
                 high = boundary
     return low, high
+
+
+def _append_failure(outcome: str, refused: str, noun: str) -> dict[str, Any]:
+    """The caller-facing result for a checked append that did not return OK.
+
+    A verified zero-write refusal keeps its established sentence. An UNCONFIRMED
+    append (the bytes may be in the log but the sync/inode check failed) must
+    not say "not recorded": a reader may already see the row and deliver it. It
+    is reported as uncertain, with ``unconfirmed`` set, and the caller is told
+    to check before retrying — nothing here ever appends the row a second time.
+    """
+    if outcome == store.APPEND_UNCONFIRMED:
+        return {
+            "ok": False,
+            "unconfirmed": True,
+            "error": (
+                f"the {noun} may have been recorded but could not be confirmed on disk; "
+                "check its state before trying again."
+            ),
+        }
+    return {"ok": False, "error": refused}
 
 
 class AskQueue:
@@ -394,10 +414,29 @@ class AskQueue:
         events = self._read_local_events()
         present = self._present_row_ids(events)
         records = self._fold_local_events(events, present, now_ms)
-        self._apply_relay_derivation(records, now_ms)
+        self._apply_relay_derivation(records, now_ms, present)
         return records, present
 
-    def _apply_relay_derivation(self, records: list[dict[str, Any]], now_ms: int) -> None:
+    def _fold_events(
+        self, events: Sequence[Mapping[str, Any]], now_ms: int
+    ) -> list[dict[str, Any]]:
+        """Fold rows the CALLER read (``AskLogWriter.read_events``), bypassing both caches.
+
+        The same three steps as :meth:`_fold_state`, minus the pathname read and
+        the stat-keyed caches: those are keyed on what the PATH names, which is
+        exactly what a decision under the log's lock must not depend on (R2-1).
+        """
+        present = self._present_row_ids(events)
+        records = store.fold(events, now_ms, present_ids=present)
+        self._apply_relay_derivation(records, now_ms, present)
+        return records
+
+    def _apply_relay_derivation(
+        self,
+        records: list[dict[str, Any]],
+        now_ms: int,
+        present: Iterable[str] = (),
+    ) -> None:
         """Fill each relay record in from its ORIGIN's fold (#2520).
 
         ONE hop only, deliberately. A relay of a relay is refused at creation
@@ -423,6 +462,7 @@ class AskQueue:
         card was closed before the pointer broke, and re-opening it to say the
         origin is gone would be the same dropped decision R1-1 fixed.
         """
+        present_ids = present if isinstance(present, (set, frozenset)) else set(present)
         for record in records:
             ref = record.get("relay")
             if not isinstance(ref, Mapping):
@@ -461,33 +501,43 @@ class AskQueue:
                 relay["origin_status"] = "missing"
                 record["relay"] = relay
                 record["status"] = local_settle or store.STATUS_EXPIRED
-                continue
-            record["questions"] = [
-                dict(question)
-                for question in (origin.get("questions") or ())
-                if isinstance(question, Mapping)
-            ]
-            record["expires_at"] = int(origin.get("expires_at") or 0)
-            record["timeout_s"] = int(origin.get("timeout_s") or 0)
-            record["urgent"] = bool(origin.get("urgent"))
-            # Copied rather than referenced so a later read of this record cannot
-            # see the origin mutate under it; only keys the origin actually holds
-            # travel, so a still-open relay carries no empty ``answers``.
-            for key in ("answers", "answered_at", "answered_by", "attachments"):
-                if key in origin:
-                    value = origin[key]
-                    record[key] = dict(value) if isinstance(value, Mapping) else value
-            origin_status = str(origin.get("status") or "")
-            relay["origin_status"] = origin_status
-            record["relay"] = relay
-            record["status"] = origin_status
-            if local_settle and origin_status not in _RELAY_USER_ACT_TERMINALS:
-                # A USER ACT ON THE ORIGIN WINS (design §12, across the pair): an
-                # answer, decline, dismissal or late answer there is what
-                # happened to the QUESTION, so the watcher's own closed card must
-                # not hide it. Anything else — the origin merely lapsed, expired
-                # or still open — leaves the local settle standing.
-                record["status"] = local_settle
+            else:
+                record["questions"] = [
+                    dict(question)
+                    for question in (origin.get("questions") or ())
+                    if isinstance(question, Mapping)
+                ]
+                record["expires_at"] = int(origin.get("expires_at") or 0)
+                record["timeout_s"] = int(origin.get("timeout_s") or 0)
+                record["urgent"] = bool(origin.get("urgent"))
+                # Copied rather than referenced so a later read of this record cannot
+                # see the origin mutate under it; only keys the origin actually holds
+                # travel, so a still-open relay carries no empty ``answers``.
+                for key in ("answers", "answered_at", "answered_by", "attachments"):
+                    if key in origin:
+                        value = origin[key]
+                        record[key] = dict(value) if isinstance(value, Mapping) else value
+                origin_status = str(origin.get("status") or "")
+                relay["origin_status"] = origin_status
+                record["relay"] = relay
+                record["status"] = origin_status
+                if local_settle and origin_status not in _RELAY_USER_ACT_TERMINALS:
+                    # A USER ACT ON THE ORIGIN WINS (design §12, across the pair): an
+                    # answer, decline, dismissal or late answer there is what
+                    # happened to the QUESTION, so the watcher's own closed card must
+                    # not hide it. Anything else — the origin merely lapsed, expired
+                    # or still open — leaves the local settle standing.
+                    record["status"] = local_settle
+            # A relay's delivery marker is its ``ask-relay-<id>`` settle note in
+            # this session's transcript (never the origin's response row). Computing
+            # it here from the resolved final status ensures settled relays flip to
+            # ``delivered=True`` once reconciled instead of staying stuck False.
+            ask_id = str(record.get("ask_id") or "")
+            record["delivered"] = bool(
+                ask_id
+                and record["status"] in _RELAY_SETTLED_STATUSES
+                and store.relay_row_id(ask_id) in present_ids
+            )
 
     def records(self, now_ms: int | None = None) -> list[dict[str, Any]]:
         """The folded queue, newest-last, each with its ``delivered`` flag."""
@@ -594,11 +644,13 @@ class AskQueue:
         if browser_ref:
             record["browser_ref"] = {k: str(browser_ref.get(k, "")) for k in ("origin", "surface")}
         event = {"v": store.EVENT_SCHEMA, "kind": store.EVENT_QUEUED, "at": now, **record}
-        if not store.append_event(self.session_dir, event):
-            return {
-                "ok": False,
-                "error": "the ask could not be recorded on this session's ask log.",
-            }
+        outcome = store.append_event_outcome(self.session_dir, event)
+        if outcome != store.APPEND_OK:
+            return _append_failure(
+                outcome,
+                "the ask could not be recorded on this session's ask log.",
+                "ask",
+            )
         # F2 Part C: this process minted it, so a capability proof presented
         # by whoever started this runtime may vouch for it; an ask inherited
         # from an earlier runtime is never added here (``asks/surfaces``).
@@ -662,31 +714,40 @@ class AskQueue:
         if bounds_error is not None:
             return {"ok": False, "error": bounds_error}
         now = self._now()
-        # The lock fd must be opened on the log itself, so the per-session
-        # directory has to exist first — the same discipline as
-        # ``store.append_event`` for every other writer. A first-ever ask for a
-        # session (the bridge's usual shape) otherwise died on FileNotFoundError.
+        # ``AskLogWriter`` creates the per-session directory and opens the log
+        # itself — the same discipline as ``store.append_event`` for every other
+        # writer — so a first-ever ask for a session (the bridge's usual shape)
+        # does not die on FileNotFoundError. It is the ONE locked/checked append
+        # path: the decision below and the ``queued`` row share one lock and
+        # ``log.append`` never re-acquires it.
         try:
-            self.session_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(
-                store.asks_log_path(self.session_dir),
-                store.append_flags(),
-                0o600,
-            )
-        except OSError:
-            logger.warning("could not open the ask log in %s", self.session_dir, exc_info=True)
-            return {"ok": False, "error": "the ask log could not be opened; not enqueuing."}
-        try:
-            lock = store._NonBlockingLock(fd)
-            with lock:
+            with store.AskLogWriter(self.session_dir) as lock:
                 if not lock.acquired:
                     # TB-10: the lookup+mint DECISION needs the lock — the
                     # atomic append alone only protects the write — so under
                     # contention this door fails closed (retryable) instead of
                     # deciding on a read it cannot prove exclusive.
                     return {"ok": False, "error": "the ask log is contended; retry shortly."}
+                # R2-1/R2-2: decide on the LOCKED descriptor's own framed rows,
+                # never on ``self.records()`` — that goes through the pathname
+                # and the stat cache, so it can describe a file this lock is
+                # not on, and it parses a row whose newline never landed.
+                # ``None`` is indeterminate (replaced, unreadable, or ending in
+                # an unterminated row that may be this very ask): neither
+                # "existing" nor "absent", so nothing is acknowledged, nothing
+                # is appended, and the bytes are left as found.
+                events = lock.read_events()
+                if events is None:
+                    return {
+                        "ok": False,
+                        "unconfirmed": True,
+                        "error": (
+                            "the ask log could not be confirmed on disk; "
+                            "not enqueuing, retry shortly."
+                        ),
+                    }
                 try:
-                    rows = self.records()
+                    rows = self._fold_events(events, now)
                 except Exception:  # noqa: BLE001 — unreadable is its own answer
                     return {
                         "ok": False,
@@ -708,6 +769,21 @@ class AskQueue:
                             ),
                         }
                     row = exact[0]
+                    # R1-1: visible is not durable. The row may be readable only
+                    # because an earlier writer's fsync failed. Acknowledge
+                    # "existing" only after the SAME locked inode that supplied
+                    # ``events`` is proven current, unchanged and synced;
+                    # otherwise stay retryable — and never append a duplicate
+                    # behind it.
+                    if not lock.confirm_current():
+                        return {
+                            "ok": False,
+                            "unconfirmed": True,
+                            "error": (
+                                "the ask log could not be confirmed on disk; "
+                                "not acknowledging the existing ask yet, retry shortly."
+                            ),
+                        }
                     # SAME key + SAME fingerprint: the SAME ask, even when it
                     # has since been answered/consumed — a crash retry or a
                     # live+cold duplicate must never mint a second one.
@@ -775,13 +851,20 @@ class AskQueue:
                     "questions": shapes,
                 }
                 event = {"v": store.EVENT_SCHEMA, "kind": store.EVENT_QUEUED, "at": now, **record}
-                os.write(
-                    fd,
-                    json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
-                    + b"\n",
-                )
-        finally:
-            os.close(fd)
+                outcome = lock.append_outcome(event)
+                if outcome != store.APPEND_OK:
+                    # An I/O or framing failure is NOT a semantic refusal. A
+                    # verified zero-write says the ask was never queued; an
+                    # UNCONFIRMED one may have left the row visible, which the
+                    # key's retry then confirms (R1-1) rather than duplicates.
+                    return _append_failure(
+                        outcome,
+                        "the ask log could not be written; not enqueuing.",
+                        "ask",
+                    )
+        except store.AskLogOpenError:
+            logger.warning("could not open the ask log in %s", self.session_dir, exc_info=True)
+            return {"ok": False, "error": "the ask log could not be opened; not enqueuing."}
         self._arm_deadline_wake(record)
         self._refresh(now)
         receipt = render.receipt_text(record, self._reach())
@@ -886,18 +969,22 @@ class AskQueue:
                 "error": render.RELAY_CAP_REFUSAL.format(cap=policy.RELAY_CAP),
             }
         ask_id = self._mint_ask_id({record["ask_id"] for record in records})
-        event = {
+        event: dict[str, Any] = {
             "v": store.EVENT_SCHEMA,
             "kind": store.EVENT_RELAYED,
             "ask_id": ask_id,
             "at": now,
             "relay": {"session_id": origin_session, "ask_id": origin_ask},
         }
-        if not store.append_event(self.session_dir, event):
-            return {
-                "ok": False,
-                "error": "the relay could not be recorded on this session's ask log.",
-            }
+        if tool_call_id:
+            event["tool_call_id"] = str(tool_call_id)
+        outcome = store.append_event_outcome(self.session_dir, event)
+        if outcome != store.APPEND_OK:
+            return _append_failure(
+                outcome,
+                "the relay could not be recorded on this session's ask log.",
+                "relay",
+            )
         surfaced = {
             "v": store.EVENT_SCHEMA,
             "kind": store.EVENT_RELAY_SURFACED,
@@ -1208,8 +1295,14 @@ class AskQueue:
             # own id is the fallback: the caller that answers a question asked in
             # an EARLIER turn has no tool call of its own to name.
             payload["tool_call_id"] = str(tool_call_id or record.get("tool_call_id") or "")
-        if not store.append_event(self.session_dir, payload):
-            return {"ok": False, "error": "the answer could not be recorded."}
+        outcome = store.append_event_outcome(self.session_dir, payload)
+        if outcome != store.APPEND_OK:
+            failure = _append_failure(outcome, "the answer could not be recorded.", "answer")
+            if outcome == store.APPEND_REFUSED:
+                # Nothing reached the log and the ask is still answerable: the
+                # legacy per-cell draft may keep its earlier cells (``answer_one``).
+                failure["retryable"] = True
+            return failure
         self._settled(ask_id)
         return {"ok": True}
 
@@ -1303,8 +1396,9 @@ class AskQueue:
             # a reader can walk rather than a pile of claims about one moment.
             "supersedes": int(record.get("revised_at") or record.get("answered_at") or 0),
         }
-        if not store.append_event(self.session_dir, payload):
-            return {"ok": False, "error": "the revision could not be recorded."}
+        outcome = store.append_event_outcome(self.session_dir, payload)
+        if outcome != store.APPEND_OK:
+            return _append_failure(outcome, "the revision could not be recorded.", "revision")
         self._settled(ask_id)
         return {"ok": True, "revised": True}
 
@@ -1630,11 +1724,26 @@ class AskQueue:
         settle_by = weakest_surface(*(cells_by.get(qid, UNVERIFIED) for qid in ids))
         from local_operator.network.origin import fold_answer_origin
 
-        origins = self._draft_origins.pop(ask_id, {})
+        origins = dict(self._draft_origins.get(ask_id, {}))
+        self._draft_origins.pop(ask_id, None)
         cell_origins = [origins.get(qid) for qid in ids]
         settle_origin = fold_answer_origin(cell_origins[0], cell_origins[1:]) if ids else None
         outcome = self.respond(ask_id, draft, by=settle_by, mesh_origin=settle_origin)
         if not outcome.get("ok"):
+            if outcome.get("retryable"):
+                # R1-3: a verified zero-write refusal (the log lock was
+                # contended, say) while the ask is still answerable is not a
+                # settle: earlier accepted cells stay, and only the LAST cell is
+                # given back so the same tap can be retried. A lost race or a
+                # secret refusal never carries ``retryable`` and still discards.
+                self._drafts.get(ask_id, {}).pop(key, None)
+                self._draft_surfaces.get(ask_id, {}).pop(key, None)
+                self._draft_origins[ask_id] = {
+                    qid: origin for qid, origin in origins.items() if qid != key
+                }
+                outcome = {k: v for k, v in outcome.items() if k != "retryable"}
+                self._refresh(now)
+                return outcome
             # A refusal at settle time (a lost race against another surface)
             # discards the draft with it: keeping it would let the next tap
             # settle an ask the log has already closed.
@@ -1673,8 +1782,9 @@ class AskQueue:
             "at": now,
             "by": by_record(by),
         }
-        if not store.append_event(self.session_dir, payload):
-            return {"ok": False, "error": "the decline could not be recorded."}
+        outcome = store.append_event_outcome(self.session_dir, payload)
+        if outcome != store.APPEND_OK:
+            return _append_failure(outcome, "the decline could not be recorded.", "decline")
         self._settled(ask_id)
         return {"ok": True}
 
@@ -1726,8 +1836,9 @@ class AskQueue:
             "by": by_record(by),
             "reason": reason or store.DISMISS_REASON_DEFAULT,
         }
-        if not store.append_event(self.session_dir, payload):
-            return {"ok": False, "error": "the dismissal could not be recorded."}
+        outcome = store.append_event_outcome(self.session_dir, payload)
+        if outcome != store.APPEND_OK:
+            return _append_failure(outcome, "the dismissal could not be recorded.", "dismissal")
         self._settled(ask_id)
         return {"ok": True}
 
@@ -1821,8 +1932,11 @@ class AskQueue:
                 "at": now,
                 "by": {"surface": by},
             }
-            if not store.append_event(self.session_dir, payload):
-                return {"ok": False, "error": "the withdrawal could not be recorded."}
+            outcome = store.append_event_outcome(self.session_dir, payload)
+            if outcome != store.APPEND_OK:
+                return _append_failure(
+                    outcome, "the withdrawal could not be recorded.", "withdrawal"
+                )
             self._settled(ask_id)
             return {
                 "ok": True,
@@ -1869,8 +1983,9 @@ class AskQueue:
             # The same carry as :meth:`respond`: a card can link the answer to
             # the tool call that queued the ask.
             payload["tool_call_id"] = str(record.get("tool_call_id"))
-        if not store.append_event(self.session_dir, payload):
-            return {"ok": False, "error": "the answer could not be recorded."}
+        outcome = store.append_event_outcome(self.session_dir, payload)
+        if outcome != store.APPEND_OK:
+            return _append_failure(outcome, "the answer could not be recorded.", "answer")
         self._settled(ask_id)
         return {
             "ok": True,
@@ -1908,12 +2023,11 @@ class AskQueue:
         3. After the append the fold is read AGAIN, still under the lock, and a
            settled ask returns ``False`` so the update is delivered as well.
 
-        Guard 3 exists because the lock is advisory for the settling writers:
-        ``store.append_event`` gives up after its ~95 ms retry budget and appends
-        UNLOCKED (deliberately — an answer must never be lost to a busy log), so
-        a settle can land while this method holds the lock. Making settles wait
-        or fail instead would change every answer path's contract to fix a
-        dedupe edge, so the cheaper and safer fix is here: detect it and deliver.
+        Guard 3 exists because the lock is advisory: current writers refuse rather
+        than append unlocked (``store.AskLogWriter``), but a process still running
+        a build from before that change appends unlocked, so a settle can land
+        while this method holds the lock. The cheaper and safer fix for that
+        dedupe edge is here: detect it and deliver.
         A settle that lands only after guard 3 is the ordinary "context settles
         with its ask" case (part c of the design). The cost of a detected race
         is a duplicate (the context row plus the delivered update), never a
@@ -1936,29 +2050,21 @@ class AskQueue:
                     return record.get("status") == store.STATUS_OPEN
             return False
 
+        # One checked, locked append (``store.AskLogWriter``). Any failure —
+        # open, contention, framing, short write, sync — answers ``False``, which
+        # is also the "closed ask" answer: the caller then delivers the update
+        # as its own item, so a failed write is a duplicate, never a loss.
         try:
-            self.session_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(store.asks_log_path(self.session_dir), store.append_flags(), 0o600)
-        except OSError:
-            logger.debug("ask context: could not open the ask log", exc_info=True)
-            return False
-        try:
-            lock = store._NonBlockingLock(fd)
-            with lock:
+            with store.AskLogWriter(self.session_dir) as lock:
                 if not lock.acquired or not is_open():
                     return False
                 event["at"] = self._now()
-                os.write(
-                    fd,
-                    json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
-                    + b"\n",
-                )
+                if not lock.append(event):
+                    return False
                 still_open = is_open()
-        except OSError:
-            logger.debug("ask context: append failed", exc_info=True)
+        except store.AskLogOpenError:
+            logger.debug("ask context: could not open the ask log", exc_info=True)
             return False
-        finally:
-            os.close(fd)
         self._refresh()
         return still_open
 

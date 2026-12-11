@@ -38,9 +38,10 @@ import re
 import threading
 import time
 import weakref
+from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Generic, TypeVar
 
 from local_operator import resume
 from local_operator.library import identity
@@ -455,6 +456,39 @@ def _log_worker_failure(headline: str, error: BaseException, store: LibraryStore
     )
 
 
+_T = TypeVar("_T")
+
+
+class _DequeQueue(Generic[_T]):
+    """Thread-safe deque with front-priority insertion and ``Queue``-compatible probes."""
+
+    def __init__(self, cond: threading.Condition) -> None:
+        self._cond = cond
+        self._items: deque[_T] = deque()
+
+    def put(self, item: _T, *, priority: bool = False) -> None:
+        with self._cond:
+            if priority:
+                self._items.appendleft(item)
+            else:
+                self._items.append(item)
+            self._cond.notify()
+
+    def pop_nowait_locked(self) -> _T:
+        return self._items.popleft()
+
+    def qsize(self) -> int:
+        with self._cond:
+            return len(self._items)
+
+    def empty(self) -> bool:
+        with self._cond:
+            return not self._items
+
+    def __len__(self) -> int:
+        return self.qsize()
+
+
 class LibraryIndexer:
     """One background worker per config root. Use :func:`ensure_started`."""
 
@@ -463,10 +497,13 @@ class LibraryIndexer:
         self.home = home or str(Path.home())
         self.store = LibraryStore(self.config_dir)
         self._queue: queue.Queue[str] = queue.Queue()
-        self._thumb_queue: queue.Queue[tuple[str, int]] = queue.Queue()
+        self._media_cond = threading.Condition()
+        self._thumb_queue: _DequeQueue[tuple[str, int]] = _DequeQueue(self._media_cond)
+        self._preview_queue: _DequeQueue[str] = _DequeQueue(self._media_cond)
         #: ``(asset_id, width)`` already queued: a grid asks for the same tile on
         #: every poll and the queue must not grow by one entry per request.
         self._thumb_pending: set[tuple[str, int]] = set()
+        self._preview_pending: set[str] = set()
         self._thumb_pending_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -486,6 +523,8 @@ class LibraryIndexer:
         self.observer_failed = False
         #: One fallback warning per indexer, not one per failed session add.
         self._watch_warned = False
+        #: Guard orphan thumbnail pruning to at most once per idle reconcile pass.
+        self._pruned_thumbs_once = False
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -550,8 +589,8 @@ class LibraryIndexer:
         self._stop.set()
         # Unblock both queue waits without inventing work.
         self._queue.put("")
-        # Same unblock, in the queue's own item type; the worker skips an empty id.
-        self._thumb_queue.put(("", 0))
+        with self._media_cond:
+            self._media_cond.notify_all()
         survivors: list[str] = []
         for thread in (self._thread, self._thumb_thread):
             if thread is not None and thread.is_alive():
@@ -616,6 +655,29 @@ class LibraryIndexer:
             # ``stop`` that already ran its teardown.
             return
         self._start_observer()
+        # One-time safe compaction of legacy pure-derived stubs in authoritative
+        # ``assets``; chunked with short yields and stop-aware so it never stalls
+        # startup or normal requests.
+        try:
+            removed = MetadataStore(self.config_dir).compact_derived_stubs(stop_event=self._stop)
+            if removed:
+                logger.info("library: compacted %d orphaned derived metadata stubs", removed)
+        except Exception:  # noqa: BLE001 - compaction is best-effort hygiene
+            logger.debug("library: derived stub compaction failed", exc_info=True)
+        if self._stop.is_set():
+            self._stop_observer()
+            return
+        # Kick off the startup preview sweep AFTER initial reconcile and a short
+        # settle delay so cold startup reads never race or contend with bulk
+        # background preview writes.
+        if not self._stop.wait(0.25):
+            try:
+                for asset_id in self.store.preview_candidates(limit=200):
+                    if self._stop.is_set():
+                        break
+                    self._queue_preview(asset_id)
+            except Exception:  # noqa: BLE001 - previews are cosmetic
+                logger.debug("library: preview sweep failed", exc_info=True)
         try:
             while not self._stop.is_set():
                 try:
@@ -970,12 +1032,6 @@ class LibraryIndexer:
         title = str(entry.get("title") or "") or title_key or session_id
         rows = _occurrence_rows(session_id, entry, title)
         assets = {row["asset_id"]: (row["key"], row["name"]) for row in rows if row["asset_id"]}
-        # Outside the write transaction on purpose: MetadataStore opens its own
-        # connection, and a writer waiting on its own lock is a deadlock, not a
-        # slow write.
-        MetadataStore(self.config_dir).ensure_assets(
-            (asset_id, assets[asset_id][0], assets[asset_id][1] or None) for asset_id in assets
-        )
         with self.store.write() as connection:
             # Only the assets whose occurrence rows actually changed are
             # recomputed: a rescan that found the same records (a roster
@@ -1012,6 +1068,8 @@ class LibraryIndexer:
             else:
                 revision = self.store._revision(connection)
         self._enqueue_thumbs(assets)
+        if affected:
+            self._enqueue_previews(affected)
         # The revision ``bump_revision`` returned, not a fresh read: that would
         # open another connection per session (623 of them on a cold backfill).
         logger.info(
@@ -1142,14 +1200,20 @@ class LibraryIndexer:
                 return
             self._forget(session_id)
             self._cwd_cache.pop(session_id, None)
+        from local_operator.session import transcript_index
+
+        yield_to = transcript_index.yield_to_any_open()
         dirty = 0
+        scannable = 0
         for session_id, _mtime, _title, _flag in visible:
             if self._interrupted():
                 return
+            yield_to()
             session_dir = self.config_dir / "sessions" / session_id
             signature = library_index._signature(session_dir)
             if signature is None:
                 continue
+            scannable += 1
             row = known.get(session_id)
             if row is not None and row.get("complete") and self._same_signature(row, signature):
                 continue
@@ -1161,7 +1225,7 @@ class LibraryIndexer:
             self.store.set_state(
                 connection,
                 **{
-                    STATE_SESSIONS_TOTAL: _scannable(self.config_dir, visible),
+                    STATE_SESSIONS_TOTAL: scannable,
                     STATE_LAST_RECONCILE: time.time(),
                 },
             )
@@ -1176,6 +1240,19 @@ class LibraryIndexer:
             remote_feed.feed(self)
         except Exception:  # noqa: BLE001 — the remote feed never fails a local reconcile
             logger.warning("library: remote feed failed", exc_info=True)
+        if (
+            not self._pruned_thumbs_once
+            and dirty == 0
+            and not self._interrupted()
+            and self.store.state().get(STATE_BACKFILL_DONE) == "1"
+        ):
+            self._pruned_thumbs_once = True
+            try:
+                pruned = self.store.prune_orphan_thumbnails()
+                if pruned:
+                    logger.info("library: pruned %d orphan thumbnail cache file(s)", pruned)
+            except Exception:  # noqa: BLE001 - cache pruning is cosmetic
+                logger.debug("library: orphan thumbnail prune failed", exc_info=True)
         logger.debug(
             "library: reconciled %d visible sessions (%d dirty, %d removed)",
             len(visible),
@@ -1183,9 +1260,11 @@ class LibraryIndexer:
             len(vanished),
         )
 
-    # -- thumbnails ---------------------------------------------------------
+    # -- thumbnails & derived previews --------------------------------------
 
-    def enqueue_thumbnail(self, asset_id: str, width: int = THUMB_MAX_WIDTH) -> None:
+    def enqueue_thumbnail(
+        self, asset_id: str, width: int = THUMB_MAX_WIDTH, *, priority: bool = True
+    ) -> None:
         """Ask for one thumbnail at one width. Called from a read.
 
         Never blocks, and never queues the same ``(asset, width)`` twice: a grid
@@ -1197,15 +1276,37 @@ class LibraryIndexer:
         if self._thumb_thread is None:
             # Reader-only right now; the thread starts if we take the lock.
             return
-        self._queue_thumb(asset_id, width)
+        self._queue_thumb(asset_id, width, priority=priority)
 
-    def _queue_thumb(self, asset_id: str, width: int) -> None:
+    def _queue_thumb(self, asset_id: str, width: int, *, priority: bool = False) -> None:
         key = (asset_id, int(width))
         with self._thumb_pending_lock:
             if key in self._thumb_pending:
                 return
             self._thumb_pending.add(key)
-        self._thumb_queue.put(key)
+        self._thumb_queue.put(key, priority=priority)
+
+    def enqueue_previews(self, asset_ids: Iterable[str], *, priority: bool = False) -> None:
+        """Ask the background worker to populate ``idx_previews`` for ``asset_ids``."""
+        if not self.running or not writer_available(self.config_dir):
+            return
+        if self._thumb_thread is None:
+            return
+        ids = [aid for aid in asset_ids if aid]
+        if priority:
+            # Push in reverse order so the first visible card pops first from left.
+            ids.reverse()
+        for asset_id in ids:
+            self._queue_preview(asset_id, priority=priority)
+
+    def _queue_preview(self, asset_id: str, *, priority: bool = False) -> None:
+        if not asset_id:
+            return
+        with self._thumb_pending_lock:
+            if asset_id in self._preview_pending:
+                return
+            self._preview_pending.add(asset_id)
+        self._preview_queue.put(asset_id, priority=priority)
 
     def _enqueue_thumbs(self, assets: Iterable[str]) -> None:
         """Queue freshly indexed images at the card width; stale ones are skipped."""
@@ -1214,6 +1315,31 @@ class LibraryIndexer:
                 self._queue_thumb(asset_id, width)
         except Exception:  # noqa: BLE001 - thumbnails are cosmetic
             logger.debug("library: thumbnail enqueue failed", exc_info=True)
+
+    def _enqueue_previews(self, assets: Iterable[str]) -> None:
+        """Queue freshly indexed previewable non-images for ``idx_previews``."""
+        try:
+            for asset_id in self.store.preview_candidates(assets):
+                self._queue_preview(asset_id)
+        except Exception:  # noqa: BLE001 - previews are cosmetic
+            logger.debug("library: preview enqueue failed", exc_info=True)
+
+    def _next_media_work(self, timeout: float = 60.0) -> tuple[str, str, int] | None:
+        """Pop next thumbnail or preview task, prioritizing thumbnails & front nudges."""
+        with self._media_cond:
+            if not self._thumb_queue._items and not self._preview_queue._items:
+                if self._stop.is_set():
+                    return None
+                self._media_cond.wait(timeout=timeout)
+            if self._stop.is_set():
+                return None
+            if self._thumb_queue._items:
+                asset_id, width = self._thumb_queue.pop_nowait_locked()
+                return ("thumb", asset_id, width)
+            if self._preview_queue._items:
+                asset_id = self._preview_queue.pop_nowait_locked()
+                return ("preview", asset_id, 0)
+            return None
 
     def _run_thumbnails(self) -> None:
         # The startup sweep covers the CARD width only, kept images first: a
@@ -1228,23 +1354,40 @@ class LibraryIndexer:
                 self._queue_thumb(asset_id, width)
         except Exception:  # noqa: BLE001 - a startup miss is retried per session
             logger.debug("library: thumbnail sweep failed", exc_info=True)
+        from local_operator.session import transcript_index
+
+        yield_to = transcript_index.yield_to_any_open()
+        deny = self._deny or files_service.make_deny(self.config_dir)
         while not self._stop.is_set():
-            try:
-                item = self._thumb_queue.get(timeout=60.0)
-            except queue.Empty:
+            work = self._next_media_work(timeout=60.0)
+            if work is None or self._stop.is_set():
                 continue
-            if self._stop.is_set() or not item or not item[0]:
+            kind, asset_id, width = work
+            if not asset_id:
                 continue
-            asset_id, width = item
-            with self._thumb_pending_lock:
-                self._thumb_pending.discard((asset_id, int(width)))
-            if not writer_available(self.config_dir):
-                # Ownership moved (or was never ours): stop writing, keep reading.
-                continue
-            try:
-                self.store.ensure_thumbnail(asset_id, width=int(width), quality=THUMB_QUALITY)
-            except Exception:  # noqa: BLE001 - one bad image must not stop the queue
-                logger.debug("library: thumbnail failed for %s", asset_id, exc_info=True)
+            if kind == "thumb":
+                with self._thumb_pending_lock:
+                    self._thumb_pending.discard((asset_id, int(width)))
+                if not writer_available(self.config_dir):
+                    # Ownership moved (or was never ours): stop writing, keep reading.
+                    continue
+                yield_to()
+                try:
+                    self.store.ensure_thumbnail(asset_id, width=int(width), quality=THUMB_QUALITY)
+                except Exception:  # noqa: BLE001 - one bad image must not stop the queue
+                    logger.debug("library: thumbnail failed for %s", asset_id, exc_info=True)
+            else:
+                with self._thumb_pending_lock:
+                    self._preview_pending.discard(asset_id)
+                if not writer_available(self.config_dir):
+                    continue
+                yield_to()
+                try:
+                    self.store.ensure_preview(
+                        asset_id, deny=deny, width=THUMB_MAX_WIDTH, quality=THUMB_QUALITY
+                    )
+                except Exception:  # noqa: BLE001 - one bad file must not stop the queue
+                    logger.debug("library: preview failed for %s", asset_id, exc_info=True)
 
     # -- synchronous entry points -------------------------------------------
 

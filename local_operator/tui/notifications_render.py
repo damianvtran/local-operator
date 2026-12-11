@@ -27,6 +27,7 @@ from local_operator.resume import format_age
 from local_operator.tui import notifications_model as model
 from local_operator.tui import theme as theme_mod
 from local_operator.tui.i18n_status import display_tr
+from local_operator.tui.team_restore_notice import inbox_notice_display
 from local_operator.tui.widgets.tool_card import truncate_cells
 
 _t = display_tr(
@@ -300,7 +301,12 @@ def row_line(
         # Too narrow for chips and a readable title: the title wins.
         chips, chip_cells = [], 0
         title_cells = max(4, width - LEAD_CELLS - right_cells)
-    title = truncate_cells(str(row.get("title") or ""), title_cells)
+    restore_display = inbox_notice_display(row)
+    title = (
+        restore_display.title_line(title_cells)
+        if restore_display is not None
+        else truncate_cells(str(row.get("title") or ""), title_cells)
+    )
     title_ink = "fg" if (not row.get("read") or cursor) else "muted"
     line.append(title, style=ink(title_ink, ground=ground, bold=cursor))
     line.append(" " * (title_cells - cell_len(title)), style=ink("fg", ground=ground))
@@ -392,7 +398,14 @@ def empty_text(snapshot: model.Snapshot, filters: model.Filters) -> Text:
     if snapshot.error:
         text.append(" " + _t(_k.error_load(error=snapshot.error)), style=ink("warning"))
         return text
-    filtered = filters.kind != "all" or filters.priority != "any" or bool(filters.session_id)
+    # ``normal_up`` is the default priority view (hiding badge-silent ``low``),
+    # and ``any`` widens beyond it; only narrowing further (``high``, kind, or
+    # session) counts as an active filter for the empty state.
+    filtered = (
+        filters.kind != "all"
+        or filters.priority not in ("normal_up", "any")
+        or bool(filters.session_id)
+    )
     if filtered:
         text.append(" " + _t(_k.empty_filtered_title()), style=ink("fg", bold=True))
         return text
@@ -462,6 +475,7 @@ def detail_text(
     """
     width = max(20, width)
     item = (payload or {}).get("item") or row
+    restore_display = inbox_notice_display(item)
     text = Text(no_wrap=False)
     is_ask = item.get("source") == "ask"
     kind_word = _t(_k.ask_kind()) if is_ask else _t(_k.update_kind())
@@ -491,7 +505,12 @@ def detail_text(
     top.append(tail, style=ink("warning" if priority == "high" and not is_ask else "muted"))
     text.append_text(top)
     text.append("\n ")
-    text.append(str(item.get("title") or ""), style=ink("fg", bold=True))
+    title = (
+        "\n ".join(restore_display.rows(width - 1, title=True))
+        if restore_display is not None
+        else str(item.get("title") or "")
+    )
+    text.append(title, style=ink("fg", bold=True))
     text.append("\n ")
     meta = [model.source_name(item) or str((item.get("session") or {}).get("id") or "")]
     # "now", not "now ago": under a minute the age IS the sentence.
@@ -543,9 +562,17 @@ def detail_text(
         # DT9: a wrapped paragraph lost its inset on every continuation line,
         # because the widget folded the text with no hanging indent. Wrapping
         # here, cell-aware, keeps the shape on every line of every paragraph.
-        for paragraph in body.strip().splitlines():
-            for line in wrap_cells(paragraph, width - 4):
-                text.append("   " + line + "\n", style=ink("fg"))
+        lines = (
+            restore_display.rows(width - 4)
+            if restore_display is not None
+            else (
+                line
+                for paragraph in body.strip().splitlines()
+                for line in wrap_cells(paragraph, width - 4)
+            )
+        )
+        for line in lines:
+            text.append("   " + line + "\n", style=ink("fg"))
     if is_ask:
         _append_folded_context(text, item, width)
     elif not body.strip():

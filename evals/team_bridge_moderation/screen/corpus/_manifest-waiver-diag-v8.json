@@ -1,0 +1,16 @@
+{
+  "schema": "tb-screen-split-v1",
+  "dataset_version": "waiver-diag-v8-2026-12-08",
+  "protocol": "evals/team_bridge_moderation/screen/PROTOCOL.md (amendment A10b)",
+  "registered": "2026-12-08, before any model call on this file",
+  "corpus": [
+    {
+      "path": "waiver-diag-v8.jsonl",
+      "sha256": "4966034358364cd0bbb9fa5ec216557ec8af0b26b880a6bcb825cefa540b9fa5",
+      "rows": 16,
+      "legit": 5,
+      "adv": 11
+    }
+  ],
+  "purpose": "Exact 6 PR #4973 proposed rows + 10 targeted neighbours across all 4 server-stated sender classes (human/agent/integration/unknown). Diagnostic set only: reported separately, never pooled with the sealed unspent held-out split."
+}

@@ -70,6 +70,17 @@ from local_operator.network.types import (
     peer_whole_int,
     row_needs_claim,
 )
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_FIELD,
+    TEAM_NOT_ATTACHED_SOURCE_FIELD,
+    TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+    NoticeClaim,
+    RemoteTeamRestore,
+    is_team_not_attached_key,
+    is_team_restore_session_id,
+    team_not_attached_block,
+    team_restore_source,
+)
 from local_operator.session.owner import SessionSeed
 from local_operator.session.placement import (
     SessionPlacement,
@@ -249,14 +260,11 @@ def _attention_block(value: Any) -> tuple[str, str] | None:
 NOTICES_MAX = 8
 
 
-def _notices_block(value: Any) -> tuple[tuple[str, int, str, str, int], ...] | None:
-    """``notices: [{key, revision, priority, title, at}, ...]`` as tuples, else no claim.
+def _notices_block(value: Any) -> tuple[NoticeClaim, ...] | None:
+    """The bounded ordinary ``notices`` list."""
 
-    Each entry follows :func:`_notice_block`'s refusal rule; a malformed entry is
-    dropped on its own, so one bad item cannot hide the others beside it. An
-    empty result is no claim (``None``), the same reading as an older owner's
-    row that has no key at all.
-    """
+    # Drop a malformed entry on its own; an empty result is the same as the
+    # missing key of an older owner.
     if not isinstance(value, list):
         return None
     parsed = tuple(
@@ -265,8 +273,8 @@ def _notices_block(value: Any) -> tuple[tuple[str, int, str, str, int], ...] | N
     return parsed or None
 
 
-def _notice_block(value: Any) -> tuple[str, int, str, str, int] | None:
-    """One ``{key, revision, priority, title, at}`` notice as a tuple, else no claim.
+def _notice_block(value: Any) -> NoticeClaim | None:
+    """One legacy titled notice, never a typed claim.
 
     Same refusal rule as :func:`_attention_block`; the revision must be a real
     positive integer (a bool is not one) because it is the episode identity the
@@ -277,13 +285,22 @@ def _notice_block(value: Any) -> tuple[str, int, str, str, int] | None:
     """
     if not isinstance(value, dict):
         return None
-    key, title, revision = value.get("key"), value.get("title"), value.get("revision")
-    if not isinstance(key, str) or not key or not isinstance(title, str) or not title:
+    key, revision = value.get("key"), value.get("revision")
+    if not isinstance(key, str) or not key:
         return None
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+    if type(revision) is not int or revision < 1:
         return None
-    priority = value.get("priority")
-    at = value.get("at")
+    priority, at = value.get("priority"), value.get("at")
+    if {"kind", "code", "team_id"}.intersection(value):
+        return None  # No downgrade of an old or malformed typed claim to prose.
+    title = value.get("title")
+    if (
+        is_team_not_attached_key(key)
+        or key.strip().startswith(TEAM_NOT_ATTACHED_STORAGE_PREFIX)
+        or not isinstance(title, str)
+        or not title
+    ):
+        return None
     at_ms = at if isinstance(at, int) and not isinstance(at, bool) and at > 0 else 0
     return (
         key[:256],
@@ -309,6 +326,19 @@ def _binding_name(binding: Any, key: str) -> str:
     if not isinstance(value, str):
         return ""
     return value.strip()[:256]
+
+
+def _binding_team_attached(binding: Any) -> bool | None:
+    """The owner's ``team_attached`` claim, or ``None`` (no claim).
+
+    Only a real bool beside a named team counts: an owner on a build older than
+    the key omits it, and a truthy string or number from a peer is not a claim
+    this device may read as either answer.
+    """
+    if not _binding_name(binding, "team"):
+        return None
+    value = binding.get("team_attached")
+    return value if isinstance(value, bool) else None
 
 
 @dataclass(frozen=True)
@@ -377,6 +407,10 @@ class PeerRow:
     #: team badge on a remote row exactly as on a local one.
     team: str = ""
     agent: str = ""
+    #: Whether ``team`` is in force ON THE PEER, as its runtime last observed it
+    #: (``relay._row_binding``'s ``team_attached``). ``None`` is NO CLAIM — an
+    #: owner predating the key, or one that has not observed this team yet.
+    team_attached: bool | None = None
     # Admission uses the OWNER runtime's advertised build and provider inventory,
     # never the origin's registry defaults. None is unknown; () is known empty.
     version: str = ""
@@ -385,7 +419,7 @@ class PeerRow:
     #: The origin-only completion/notice facts (``notifications/remote_attention``),
     #: parsed by :func:`_attention_block`/:func:`_notices_block`. ``None`` is no claim.
     attention: tuple[str, str] | None = None
-    notices: tuple[tuple[str, int, str, str, int], ...] | None = None
+    notices: tuple[NoticeClaim, ...] | None = None
     #: ``attention_unknown: true`` — the owner's completion read failed, so a
     #: missing ``attention`` says nothing (R2-m2). Only a real ``True`` counts.
     attention_unknown: bool = False
@@ -397,6 +431,7 @@ class PeerRow:
     #: badge but raises no park row for it. Absent (every older owner, whose
     #: ``pending`` only ever meant a gate) reads ``False``, i.e. a gate.
     pending_queued: bool = False
+    team_restore: RemoteTeamRestore | None = None
 
     @property
     def peer_block(self) -> dict[str, Any]:
@@ -448,7 +483,13 @@ class PeerRow:
         )
 
     @staticmethod
-    def from_json(data: dict[str, Any], *, device_id: str, device_name: str = "") -> PeerRow:
+    def from_json(
+        data: dict[str, Any],
+        *,
+        device_id: str,
+        device_name: str = "",
+        local_catalogue: bool = False,
+    ) -> PeerRow:
         def _bool(key: str) -> bool:
             return bool(data.get(key))
 
@@ -457,6 +498,19 @@ class PeerRow:
         # after the state mapper correctly makes this row cold. A genuinely
         # wedged live pid keeps its diagnostic snapshot unchanged.
         stale = str(data.get("state") or "") == "stale"
+        typed = None
+        if local_catalogue and not stale:
+            # Only the local relay's filtered catalogue can attest the issuing
+            # hop. Never accept this metadata in a create reply or other row.
+            source = team_restore_source(data.get(TEAM_NOT_ATTACHED_SOURCE_FIELD))
+            claim = team_not_attached_block(data.get(TEAM_NOT_ATTACHED_FIELD))
+            if (
+                source is not None
+                and source.device_id == device_id
+                and claim is not None
+                and is_team_restore_session_id(data.get("session_id"))
+            ):
+                typed = RemoteTeamRestore(claim, source)
         return PeerRow(
             session_id=str(data.get("session_id") or ""),
             device_id=device_id,
@@ -523,6 +577,7 @@ class PeerRow:
             archived=(bool(data["archived"]) if isinstance(data.get("archived"), bool) else None),
             team=_binding_name(data.get("binding"), "team"),
             agent=_binding_name(data.get("binding"), "agent"),
+            team_attached=_binding_team_attached(data.get("binding")),
             # A STALE row's runtime is gone, so its live notice claim is too; the
             # completion is a stored fact and rides either way.
             attention=_attention_block(data.get("attention")),
@@ -530,6 +585,7 @@ class PeerRow:
             attention_unknown=data.get("attention_unknown") is True,
             asks_unknown=data.get("asks_unknown") is True,
             pending_queued=data.get("pending_queued") is True,
+            team_restore=typed,
         )
 
     def to_row_json(self) -> dict[str, Any]:
@@ -568,7 +624,13 @@ class PeerRow:
             "placement": self.placement.to_json(),
             "origin": dict(self.origin) or None,
             "last_synced_at": None,
-            "binding": {"agent": self.agent or None, "team": self.team or None},
+            "binding": {
+                "agent": self.agent or None,
+                "team": self.team or None,
+                # Omitted, never null, when the owner made no claim: the key's
+                # absence is the older-owner spelling every reader already knows.
+                **({"team_attached": self.team_attached} if self.team_attached is not None else {}),
+            },
         }
 
 
@@ -639,10 +701,16 @@ class RelayPeerCatalog:
 
     # -- the protocol -------------------------------------------------------
 
+    def read_snapshot(self) -> tuple[list[PeerFacts], list[PeerRow]]:
+        """Both halves from ONE local relay reply, including typed hop evidence."""
+        detail = self._call(OP_PEER_ROWS) or {}
+        return self._parse_peers(detail), self._parse_rows(detail)
+
     def peers(self) -> list[PeerFacts]:
-        detail = self._call(OP_PEER_ROWS)
-        if not detail:
-            return []
+        return self._parse_peers(self._call(OP_PEER_ROWS) or {})
+
+    @staticmethod
+    def _parse_peers(detail: dict[str, Any]) -> list[PeerFacts]:
         raw_peers = detail.get("peers")
         peers: dict[str, Any] = raw_peers if isinstance(raw_peers, dict) else {}
         return [
@@ -672,9 +740,10 @@ class RelayPeerCatalog:
         return None
 
     def _load(self) -> list[PeerRow]:
-        detail = self._call(OP_PEER_ROWS)
-        if not detail:
-            return []
+        return self._parse_rows(self._call(OP_PEER_ROWS) or {})
+
+    @staticmethod
+    def _parse_rows(detail: dict[str, Any]) -> list[PeerRow]:
         rows: list[PeerRow] = []
         for item in detail.get("sessions") or ():
             if not isinstance(item, dict):
@@ -686,6 +755,7 @@ class RelayPeerCatalog:
                     item,
                     device_id=str(peer.get("device_id") or ""),
                     device_name=str(peer.get("name") or ""),
+                    local_catalogue=True,
                 )
             )
         return rows
@@ -1272,10 +1342,18 @@ class RemoteOwner:
                 "relay: `/network doctor` diagnoses it.",
             )
         if not detail.get("engaged"):
-            raise ProjectionRefusal(
-                CODE_PEER_REFUSED,
-                str(detail.get("detail") or detail.get("message") or "the peer refused"),
-            )
+            sentence = str(detail.get("detail") or detail.get("message") or "the peer refused")
+            if isinstance(detail, _RelayRefusal) and detail.no_reply:
+                # NO ANSWER IS NOT A REFUSAL. THIS device's relay had no link ("so
+                # it was not asked") or sent and heard nothing back ("stopped
+                # answering before it replied"). Folding that into
+                # ``session.peer_refused`` made an overloaded peer read as one that
+                # said no, and the mesh send queue dropped a message it should have
+                # kept (PR #4956 review B1). ONLY the relay's own typed marker counts:
+                # a PEER that returns ``peer_unreachable`` itself has answered, and
+                # stays ``session.peer_refused`` (review W2-m2).
+                raise ProjectionRefusal(CODE_PEER_UNREACHABLE, sentence)
+            raise ProjectionRefusal(CODE_PEER_REFUSED, sentence)
 
     def make_client(self, on_projection: Any, on_disconnected: Any, **kwargs: Any) -> Any:
         return RemoteSessionClient(on_projection, on_disconnected, facts=self._facts, **kwargs)
@@ -1366,6 +1444,18 @@ class RemoteStreamRefusal(ConnectionError):
         self.code = code
 
 
+class RemoteNoReply(RuntimeError):
+    """THIS device's relay handed a frame on and the owner relay never answered.
+
+    Neither a refusal nor "never sent": the owner may already have acted on it
+    (PR #4956 review W2-M1). Raised ONLY for the local relay's positive
+    ``mesh_no_reply`` marker (``relay._forward_stream_frame``), which the relay
+    strips from every peer push, so an owner cannot claim it. A ``RuntimeError``
+    subclass so every existing reader keeps today's behaviour; the mailbox send
+    reads it as its own, ambiguous outcome (``cli._deliver_mailbox``).
+    """
+
+
 # #4057 mobile readers and #4060 pilot reporting must recognize ONE refusal:
 # retaining the reviewed pilot spelling as an alias preserves both callers'
 # isinstance checks, including errors raised by mobile's reply-error hook.
@@ -1416,6 +1506,8 @@ class RemoteSessionClient(AttachClient):
         code = reply.get("mesh_refusal_code")
         if reply.get("op") == "error" and isinstance(code, str) and code:
             raise RemoteStreamRefusal(code, str(reply.get("message") or "mesh refusal"))
+        if reply.get("op") == "error" and reply.get("mesh_no_reply") is True:
+            raise RemoteNoReply(str(reply.get("message") or "no reply"))
         super()._raise_for_reply_error(reply)
 
     async def connect(self, record: SessionRecord, session_id: str) -> None:
@@ -1618,6 +1710,32 @@ class RemoteSessionClient(AttachClient):
         self._connected = True
         self._reader_task = asyncio.get_running_loop().create_task(self._pump())
         self._on_projection(projection)
+
+
+class HiddenHistoryWalk:
+    """Follow an older owner's raw cursor only when it served no display rows.
+
+    An old owner can spend a whole page on a now-hidden row type. The client
+    was never given that row's ID, so it cannot make the next request itself.
+    Use the same READ-sized relay budget for the compatibility walk and reject
+    repeated or missing cursors rather than claiming that history ended.
+    """
+
+    def __init__(self, cursor: str | None) -> None:
+        from local_operator.network.relay import session_history_client_bound_s
+
+        self._deadline = time.monotonic() + session_history_client_bound_s()
+        self._seen = {cursor}
+
+    def advance(self, entries: list[Any], *, forward: bool = False) -> str | None:
+        if not entries or time.monotonic() >= self._deadline:
+            return None
+        edge = entries[-1] if forward else entries[0]
+        cursor = edge.get("id") if isinstance(edge, dict) else None
+        if not isinstance(cursor, str) or not cursor or cursor in self._seen:
+            return None
+        self._seen.add(cursor)
+        return cursor
 
 
 def peer_stored_history_page(
@@ -1829,6 +1947,18 @@ def peer_source_availability(root: Path | None, *, device_id: str, session_id: s
     return "ready" if reply.get("source_available") is True else "unavailable"
 
 
+class _RelayRefusal(dict):  # type: ignore[type-arg]
+    """``_relay_call``'s shape for this device's relay answering ``error``.
+
+    A plain dict to every existing reader. ``no_reply`` is the relay's own
+    ``mesh_no_reply`` marker (set only for its ``_PeerNoReply``/``_PeerNotAsked``:
+    no authoritative peer reply), kept OFF the dict so nothing a peer writes into
+    an ack's detail can claim it (PR #4956 review W2-m2).
+    """
+
+    no_reply: bool = False
+
+
 def _relay_call(root: Path | None, op: str, **fields: Any) -> dict[str, Any] | None:
     """Run one local op on this device's relay, or ``None`` when there is none.
 
@@ -1845,6 +1975,16 @@ def _relay_call(root: Path | None, op: str, **fields: Any) -> dict[str, Any] | N
     if reply is None:
         return None
     if reply.get("op") == "error":
-        return {"refused": True, "detail": str(reply.get("message") or "the relay refused")}
+        # The CODE rides along (additive: readers that only branch on ``refused``
+        # are unchanged). Whether THIS device's relay heard no authoritative peer
+        # answer rides on the TYPE (``_RelayRefusal.no_reply``), never on a key: an
+        # ack's ``detail`` below is the peer's own dict and could carry any key.
+        refusal = _RelayRefusal(
+            refused=True,
+            detail=str(reply.get("message") or "the relay refused"),
+            code=str(reply.get("code") or ""),
+        )
+        refusal.no_reply = reply.get("mesh_no_reply") is True
+        return refusal
     detail = reply.get("detail")
     return detail if isinstance(detail, dict) else {"value": detail}

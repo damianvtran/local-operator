@@ -48,6 +48,7 @@ focused with the approval still unanswered.
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -408,23 +409,28 @@ async def test_a_dock_click_does_not_steal_focus_from_the_login_key_prompt(
     from .test_login_key_prompt import _LoginSession, _run_login
 
     monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
-    app = OperatorApp(
-        lambda: _factory(_LoginSession()),
-        provider_controller=ProviderController(AuthStore(tmp_path / "auth.db")),
-    )
-    async with app.run_test(size=(100, 30)) as pilot:
-        await _boot(pilot, app)
-        await _run_login(pilot, app, "alibaba")
-        assert app._key_prompt is not None, "premise: the key prompt is up"
-
-        await pilot.click(offset=_dock_pad(app))
-        for _ in range(3):
-            await pilot.pause()
-
-        assert not app.query_one(Editor).has_focus, (
-            "a dock click took the keyboard off the login key prompt; the key the "
-            "user types next lands unmasked in the composer buffer"
+    with contextlib.ExitStack() as stack:
+        auth_store = AuthStore(tmp_path / "auth.db")
+        stack.callback(auth_store.close)
+        controller = ProviderController(auth_store)
+        stack.callback(controller.close)
+        app = OperatorApp(
+            lambda: _factory(_LoginSession()),
+            provider_controller=controller,
         )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _boot(pilot, app)
+            await _run_login(pilot, app, "alibaba")
+            assert app._key_prompt is not None, "premise: the key prompt is up"
+
+            await pilot.click(offset=_dock_pad(app))
+            for _ in range(3):
+                await pilot.pause()
+
+            assert not app.query_one(Editor).has_focus, (
+                "a dock click took the keyboard off the login key prompt; the key the "
+                "user types next lands unmasked in the composer buffer"
+            )
 
 
 # WITHDRAWN: `test_a_key_in_flight_does_not_land_where_a_click_moved_focus`.

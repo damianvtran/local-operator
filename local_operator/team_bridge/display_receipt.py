@@ -32,7 +32,10 @@ def validated_display_receipt(carriage: dict[str, Any], *, owner: Any) -> dict[s
         "message_ids",
         "conversation_seq",
     }
-    if set(source) != source_keys:
+    # A REVISION card (human message edit) also names the original it revises
+    # and its revision number; both or neither, on a single-message card only.
+    edit_keys = {"edit_of", "revision"}
+    if set(source) not in (source_keys, source_keys | edit_keys):
         return {}
     for key in ("account_id", "tenant_id", "endpoint_id", "conversation_id"):
         value = source[key]
@@ -48,6 +51,13 @@ def validated_display_receipt(carriage: dict[str, Any], *, owner: Any) -> dict[s
     ):
         return {}
     if not _count(source["conversation_seq"]):
+        return {}
+    if edit_keys <= set(source) and (
+        not _label(source["edit_of"], 240)
+        or not _count(source["revision"])
+        or source["revision"] < 2
+        or len(mids) != 1
+    ):
         return {}
     sender = receipt.get("sender", {})
     conversation = receipt.get("conversation", {})

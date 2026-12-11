@@ -83,6 +83,7 @@ from local_operator.model.registry import (
     bedrock_family_model_info,
     bedrock_supports_1h_cache,
     get_model_info,
+    meta_model_api_family_model_info,
     meta_muse_family_model_info,
     unknown_model_info,
 )
@@ -171,6 +172,9 @@ _FAMILY_MODEL_RESOLVERS: dict[str, Callable[[str], ModelInfo | None]] = {
     # registry has not been taught (a new Spark point release, Wonder
     # Full). Limits are inherited, prices are not — see the resolver.
     "meta-muse": meta_muse_family_model_info,
+    # The PAYG Meta Model API: same tier inheritance, its own (public API)
+    # limits, never a contributor id, never a borrowed price.
+    "meta": meta_model_api_family_model_info,
 }
 
 #: Per-provider fallback templates for an id neither the registry nor a family
@@ -632,9 +636,15 @@ _DEEPSEEK_DIRECT_MODELS = frozenset(
 #:
 #: WHY A ROUTE-KEYED RULE AT ALL, not an id-keyed ``model.effort`` table row:
 #: see ``aggregator_router_effort_ladder``.
+#: Radient exposes the full ``auto`` + ``EFFORT_ORDER`` ladder because
+#: ``agent-server`` accepts every rung on ``radient/auto`` and clamps rungs an
+#: underlying routed model does not support (e.g. ``none``/``minimal`` -> ``low``
+#: and ``max`` -> ``xhigh`` on Vertex Gemini 4 Neon, ``minimal`` -> ``low`` on
+#: Bedrock Terra/Haiku, ``medium`` -> ``high`` on Together DeepSeek).
+#: OpenRouter keeps its three canonical rungs.
 ROUTER_EFFORT_LADDERS: dict[str, tuple[str, ...]] = {
-    "radient": ("auto", "low", "medium", "high"),
-    "radient-key": ("auto", "low", "medium", "high"),
+    "radient": ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "radient-key": ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "openrouter": ("low", "medium", "high"),
 }
 
@@ -988,6 +998,13 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         # discovered model with no bundled row (not a fabricated Full alias).
         supports_responses_api = True
         supports_cache = False
+    if canonical == "meta":
+        # The PAYG client (``meta_model_api_client``) speaks only the Responses
+        # dialect -- stateless ``store: false`` with encrypted reasoning replay,
+        # which is what a Zero Data Retention team requires -- so a discovered
+        # id with no bundled row must not fall back to Chat Completions.
+        # Caching stays as the row states: PAYG publishes a cached-input rate.
+        supports_responses_api = True
     if canonical == "openai" and _OPENAI_RESPONSES_API.search(model_name.lower()):
         supports_responses_api = True
         supports_cache = True
@@ -1543,6 +1560,9 @@ VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
         "https://generativelanguage.googleapis.com/v1/models", header_style="x-goog-api-key"
     ),
     "mistral": ValidationDescriptor("https://api.mistral.ai/v1/models"),
+    # Authenticated listing (``GET /v1/models`` answers 401 to a bad key, verified
+    # 2026-12-09); costs no inference.
+    "meta": ValidationDescriptor("https://api.meta.ai/v1/models"),
     "ollama": ValidationDescriptor("http://localhost:11434/api/tags", header_style="none"),
     "xai": ValidationDescriptor("https://api.x.ai/v1/models"),
     # Validated against the coding-plan base so a key that works here is a key
@@ -2083,6 +2103,8 @@ def _oauth_listing_token(
         from local_operator.providers.registry import credential_provider_id
 
         storage = credential_provider_id(provider)
+        if storage == "google-ai-ultra":
+            return "", False, None  # The fixed plan catalogue needs no credentials.
         store = (
             shared_auth_store(db_path=base / "auth.db", config_dir=base)
             if base is not None
@@ -2836,6 +2858,7 @@ def invalidate_model_info_cache() -> None:
     _degraded_until.clear()
     _degraded_generation.clear()
     _paint_refreshing.clear()
+    _switch_refreshing.clear()
     _paint_memo.clear()
     # The ladder memo is fed by the same resolution, so it degrades for the same
     # fixable reasons: a listing read with no credential yet states nothing, and
@@ -2984,6 +3007,8 @@ def resolve_model_info(
 #: has landed (or definitively failed) is the reason to stop gating: the next
 #: paint miss after an invalidation SHOULD spawn a fresh fetch.
 _paint_refreshing: set[tuple[str, str]] = set()
+_switch_refreshing: set[tuple[str, str, str]] = set()
+_switch_refresh_lock = threading.Lock()
 
 #: What the full resolver last answered, keyed with the same TTL bucket as
 #: ``_resolve_model_info_cached``. The paint path reads this dict and NEVER
@@ -3037,12 +3062,15 @@ def warm_model_info(provider: str, model_id: str) -> ModelInfo | None:
     so the row is the one the build would have resolved. A deep copy, the same
     contract :func:`resolve_model_info` keeps: the memo row is shared.
     """
-    from local_operator.providers.local import LOCAL_PROVIDER_IDS
-
     try:
+        from local_operator.providers.local import LOCAL_PROVIDER_IDS
+
         bare = _hosting_qualified_bare_id(provider, model_id)
         name = bare if bare is not None else model_id
         canonical = "test" if provider.strip().lower() == "noop" else provider.strip().lower()
+        # Account-, mesh-, and endpoint-scoped providers cannot safely read the
+        # unscoped process-global ``_paint_memo`` (no ``base`` or credential key):
+        # callers pass ``base`` into ``cached_model_info_stale_ok`` instead.
         if canonical in ("openai", "meta-muse") or canonical in LOCAL_PROVIDER_IDS:
             return None
         bucket = int(time.time() // DEFAULT_TTL_S)
@@ -3060,6 +3088,137 @@ def warm_model_info(provider: str, model_id: str) -> ModelInfo | None:
         info = _paint_memo.get((canonical, name, bucket))
         return None if info is None else info.model_copy(deep=True)
     except Exception:  # noqa: BLE001 — "not warm" is always a safe answer
+        return None
+
+
+def cached_model_info_stale_ok(
+    provider: str, model_id: str, *, base: Path | None = None
+) -> ModelInfo | None:
+    """Best local/cached ``ModelInfo`` with ZERO live network IO, or ``None``.
+
+    Supports stale-while-revalidate on live model switches (especially
+    ``openai``, ``meta-muse``, and local providers) so switching to a known
+    model never blocks 5.5-8.0 s on sync WAN relay RPCs or HTTP discovery:
+
+    1. For ``openai``, checks ``shared_catalogue.source(base, strict=True)`` and
+       ``shared_catalogue.approved(base)`` FIRST (before any memo or static row).
+       If the root is mesh-borrowed or share-latched, ONLY a validated
+       ``shared_catalogue.cached(base)`` receipt may answer — a latched share
+       (``approved(base)`` without active ``source``) or missing receipt returns
+       ``None`` so ``prepare_selection`` runs the authoritative owner RPC.
+    2. Prior-bucket ``_paint_memo`` hit (when not degraded) for non-account,
+       non-local providers only (``_paint_memo`` is unscoped across ``base``).
+    3. Disk-cached discovery listing via ``cached_available_models`` (zero HTTP,
+       uses ``peek_listing`` only; accepts ``status == "cached"``, or
+       ``status == "static"`` for non-mesh, non-local providers).
+    4. Exact shipped static registry row (``get_model_info`` !=
+       ``unknown_model_info``) for non-mesh-borrowed, non-local providers.
+
+    Genuinely unknown model IDs return ``None`` so the caller runs the normal
+    off-loop resolution / refusal path.
+    """
+    from local_operator.providers.local import LOCAL_PROVIDER_IDS
+
+    try:
+        bare = _hosting_qualified_bare_id(provider, model_id)
+        name = bare if bare is not None else model_id
+        canonical = "test" if provider.strip().lower() == "noop" else provider.strip().lower()
+        # Reject unknown / decision-only / speech-only / media-only providers.
+        if canonical in ("", "unknown"):
+            return None
+
+        wanted_norm = _normalised_id(name)
+
+        def _match_row(rows: list[Any]) -> Any | None:
+            hit = next((c for c in rows if c.id == name), None)
+            if hit is not None:
+                return hit
+            return next((c for c in rows if _normalised_id(c.id) == wanted_norm), None)
+
+        # 1. Mesh-borrowed or share-latched OpenAI MUST check root-scoped share
+        #    state before any memo or static fallback (prevents cross-root leaks
+        #    and latched-share static catalogue bypass).
+        is_mesh_openai = False
+        if canonical == "openai":
+            from local_operator.providers import shared_catalogue
+
+            try:
+                src = shared_catalogue.source(base, strict=True)
+            except TypeError:
+                src = shared_catalogue.source(base)
+            is_approved = bool(shared_catalogue.approved(base))
+            if src is not None or is_approved:
+                is_mesh_openai = True
+                if src is None:
+                    return None
+                receipt = shared_catalogue.cached(base)
+                if receipt is None:
+                    return None
+                row = _match_row(shared_catalogue.rows(receipt))
+                if row is None:
+                    return None
+                return info_from_discovered_model(
+                    canonical, name, row, _registry_fallback(canonical, name)
+                )
+
+        # 2. Prior-bucket in-memory _paint_memo (stale-while-revalidate) only
+        #    for providers that are not account-, mesh-, or endpoint-scoped.
+        is_scoped_provider = canonical in ("openai", "meta-muse") or canonical in LOCAL_PROVIDER_IDS
+        if not is_scoped_provider:
+            degraded_keys = set(list(_degraded_until))
+            best_bucket = -1
+            best_info: ModelInfo | None = None
+            for (mp, mm, mb), minfo in list(_paint_memo.items()):
+                if mp == canonical and mm == name and mb > best_bucket:
+                    if any(dk[:3] == (canonical, name, mb) for dk in degraded_keys):
+                        continue
+                    best_bucket = mb
+                    best_info = minfo
+            if best_info is not None:
+                return best_info.model_copy(deep=True)
+
+        # 3. Account- or provider-scoped cached discovery document on disk (zero HTTP).
+        account_id: str | None = None
+        if canonical in ("openai", "meta-muse"):
+            try:
+                secret, _is_oauth, cred_acct = _catalogue_credential(canonical, base=base)
+                account_id = cred_acct or None
+                if canonical == "meta-muse" and not account_id and secret:
+                    import hashlib
+
+                    account_id = "credential:" + hashlib.sha256(secret.encode()).hexdigest()
+            except Exception:  # noqa: BLE001
+                account_id = None
+        try:
+            from local_operator.model.discovery import cached_available_models
+
+            rows, status = cached_available_models(
+                canonical,
+                account_id=account_id,
+                config_dir=base,
+                allow_shared=False,
+            )
+            if status == "cached" or (
+                status == "static" and not is_mesh_openai and canonical not in LOCAL_PROVIDER_IDS
+            ):
+                row = _match_row(rows)
+                if row is not None:
+                    return info_from_discovered_model(
+                        canonical, name, row, _registry_fallback(canonical, name)
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 4. Exact shipped static registry row (never fabricates unknown IDs).
+        if not is_mesh_openai and canonical not in LOCAL_PROVIDER_IDS:
+            try:
+                static = get_model_info(canonical, name)
+            except (ValueError, KeyError):
+                static = None
+            if static is not None and static is not unknown_model_info:
+                return static.model_copy(deep=True)
+        return None
+    except Exception:  # noqa: BLE001 — falling back to cold resolution is always safe
         return None
 
 
@@ -3335,54 +3494,86 @@ def _remember_listing_sampling_support(provider: str, model_id: str, entry: Base
         logger.debug("could not read %s sampling support for %s: %s", provider, model_id, exc)
 
 
-def refresh_model_info_background(provider: str, model_id: str) -> None:
-    """Resolve one model off-loop so the NEXT paint sees the real price.
+def refresh_model_info_background(
+    provider: str,
+    model_id: str,
+    *,
+    base: Path | None = None,
+    executor: Any = None,
+    refresh_shared_catalogue: bool = False,
+) -> None:
+    """Resolve one model off-loop so the NEXT paint/switch sees fresh metadata.
 
-    Fired by the paint path on a miss (see :func:`resolve_model_info_paint`'s
-    callers): the full resolver runs in a thread and lands in the shared memo,
-    so the following tick prices from the warm cache. Gated per model by
-    :data:`_paint_refreshing` — the 1 Hz poller re-misses until the fetch
-    lands, and without the gate that is one thread per tick per model.
+    Fired by the paint path on a miss or by stale-while-revalidate live model
+    switches. Single-flight gated per ``(provider, model_id)`` (or
+    ``(provider, model_id, str(base))`` when ``base`` is supplied) so bursts do
+    not pile up duplicate discovery fetches.
 
-    Fire-and-forget BY CONTRACT: the caller is a renderer and must never
-    wait on or observe this. A failure inside is logged and otherwise
-    swallowed; the memo keeps the degraded row, the paint path keeps
-    returning it, and the next TTL bucket or an explicit invalidation gets
-    to try again. That is also why the flag is cleared in a ``finally":
-    a refresh that died must not pin the gate shut forever.
+    Fire-and-forget BY CONTRACT: errors are logged and swallowed.
     """
     import asyncio
 
-    key = (provider, model_id)
-    if key in _paint_refreshing:
-        return
-    _paint_refreshing.add(key)
+    if base is None and not refresh_shared_catalogue:
+        key = (provider, model_id)
+        if key in _paint_refreshing:
+            return
+        _paint_refreshing.add(key)
 
-    def _refresh() -> None:
-        try:
-            resolve_model_info(provider, model_id)
-        except Exception:  # noqa: BLE001 — a refresh is never worth surfacing
-            logger.debug("paint-triggered model refresh failed", exc_info=True)
-        finally:
+        def _refresh() -> None:
+            try:
+                resolve_model_info(provider, model_id)
+            except Exception:  # noqa: BLE001 — a refresh is never worth surfacing
+                logger.debug("paint-triggered model refresh failed", exc_info=True)
+            finally:
+                _paint_refreshing.discard(key)
+
+        def _release() -> None:
             _paint_refreshing.discard(key)
+
+    else:
+        skey = (provider.strip().lower(), model_id, str(base) if base is not None else "")
+        with _switch_refresh_lock:
+            if skey in _switch_refreshing:
+                return
+            _switch_refreshing.add(skey)
+
+        def _refresh() -> None:
+            try:
+                if refresh_shared_catalogue and provider.strip().lower() == "openai":
+                    from local_operator.providers import shared_catalogue
+
+                    if shared_catalogue.source(base) is not None:
+                        try:
+                            shared_catalogue.refresh(base, fresh=True)
+                        except Exception:  # noqa: BLE001
+                            logger.debug(
+                                "background shared_catalogue refresh failed", exc_info=True
+                            )
+                resolve_model_info(provider, model_id, base=base)
+            except Exception:  # noqa: BLE001 — a refresh is never worth surfacing
+                logger.debug("background model refresh failed", exc_info=True)
+            finally:
+                with _switch_refresh_lock:
+                    _switch_refreshing.discard(skey)
+
+        def _release() -> None:
+            with _switch_refresh_lock:
+                _switch_refreshing.discard(skey)
 
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        # No running loop. Refuse rather than run inline: the full resolver
-        # is the discovery path (measured up to 13 s for an unlisted model),
-        # and a synchronous caller adopting this "paint-safe" API has made
-        # exactly the mistake the API exists to prevent. Better a loud no-op
-        # with a log line than a silent multi-second block that the next
-        # reader blames on the caller's own code.
         logger.warning(
             "refresh_model_info_background called off-loop for %s/%s; skipping",
             provider,
             model_id,
         )
-        _paint_refreshing.discard(key)
+        _release()
         return
-    loop.run_in_executor(None, _refresh)
+    try:
+        loop.run_in_executor(executor, _refresh)
+    except RuntimeError:
+        _release()
 
 
 # ---------------------------------------------------------------------------
@@ -3575,11 +3766,12 @@ def configure_model(
 
 
 def _resolve_env_base_url(canonical: str) -> str | None:
-    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` override.
+    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` / ``OPENROUTER_BASE_URL``.
 
     Keyed through :func:`credential_provider_id` so login flavours
     (``anthropic-key``, ``openai-api-key``, ``openai-device``) honour the same
-    SDK base-URL overrides as canonical ``anthropic`` / ``openai`` and match
+    SDK base-URL overrides as canonical ``anthropic`` / ``openai`` /
+    ``openrouter`` and match
     :func:`local_operator.evaluation.guest_worker._provider_base_url_env`.
     """
     from local_operator.providers.registry import credential_provider_id
@@ -3589,6 +3781,8 @@ def _resolve_env_base_url(canonical: str) -> str | None:
         return _validated_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
     if cred_provider == "openai":
         return _validated_http_base_url(os.environ.get("OPENAI_BASE_URL"))
+    if cred_provider == "openrouter":
+        return _validated_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
     return None
 
 
@@ -3763,6 +3957,16 @@ def _openai_api_mode(settings: Mapping[str, Any] | None) -> str:
     # Only the explicit opt-out disables Responses. Old config files have no
     # providers block, and malformed values must not accidentally change route.
     return "chat_completions" if configured == "chat_completions" else "responses"
+
+
+def _openrouter_api_mode(settings: Mapping[str, Any] | None) -> str:
+    """Resolve the OpenRouter wire route, defaulting safely to Chat Completions."""
+    providers = settings.get("providers") if isinstance(settings, Mapping) else None
+    openrouter = providers.get("openrouter") if isinstance(providers, Mapping) else None
+    configured = openrouter.get("api") if isinstance(openrouter, Mapping) else None
+    # Only an explicit opt-in enables Responses so existing OpenRouter sessions
+    # stay on ``/chat/completions`` unchanged.
+    return "responses" if configured == "responses" else "chat_completions"
 
 
 #: Default for ``providers.anthropic.cache_ttl_1h_min_context_tokens`` when the
@@ -4346,6 +4550,7 @@ class SessionStreamFn:
         self._automation = False
         self._last_turn_started: float | None = None
         self._had_long_gap = False
+        self._warm_5m_streak = 0
         # -- Opt-in request observation (local_operator.session.request_observation).
         #
         # ``_observation_root`` is a reference to the ROOT stream of this fork
@@ -4605,6 +4810,7 @@ class SessionStreamFn:
             spec,
             http_client=self._http,
             openai_api=_openai_api_mode(self._settings),
+            openrouter_api=_openrouter_api_mode(self._settings),
             anthropic_cache_ttl_1h_min_context_tokens=_anthropic_cache_ttl_1h_min_context_tokens(
                 self._settings
             ),
@@ -5468,6 +5674,8 @@ class SessionStreamFn:
         from local_operator.providers.failover import FallbackTarget
 
         self._route_state.active = FallbackTarget(selector, effort)
+        self._route_state.quota_pinned = False
+        self._route_state.cancel_primary_probe()
         # The same minimum grace the live driver gives a fresh pin (60s):
         # without it the TUI's boot-time quota preflight — which runs seconds
         # after this and probes only that the primary HAS AUTH, not that it
@@ -5798,35 +6006,47 @@ class SessionStreamFn:
         """
         self._automation = True
 
-    def _observe_turn_gap(self, request: ChatRequest) -> bool:
-        """Record a turn request's start; whether a long start-to-start gap was ever seen.
+    def _observe_turn_gap_detail(self, request: ChatRequest) -> tuple[bool, bool, bool]:
+        """Record a turn start; return ``(after_long_gap, gap_was_long, previously_latched)``.
 
         START to START because the 5m entry is refreshed when a request starts:
         a gap past five minutes is an expiry whether it went into a long
-        stream or a long tool. Measured here, before dispatch, so the request
-        that ends a long gap is already sent at the main-thread TTL; it pays
-        the one rewrite either way, and its fresh write then survives the next
-        gap. Turn requests advance the anchor unconditionally at dispatch; a
-        completed, non-isolated ``cache_keepalive`` ping with a warm cache hit
-        (``>= 50%`` of prompt context read from cache, matching the keep-alive
-        loops' circuit breaker) advances ``_last_turn_started`` to its
-        ``started_at`` in ``_record_stream`` once the hit is proven (failed,
-        incomplete, aborted, cold-miss, or partial ``stable_head``-only pings
-        leave the anchor untouched so a genuine expiry still trips
-        ``_had_long_gap``). Isolated errands and other auxiliary purposes do
-        not refresh this conversation's prefix.
+        stream or a long tool. Measured here, before dispatch, so a request
+        that ends a long gap can already request the main-thread TTL; when the
+        turn completes in ``_record_stream`` with provider usage,
+        :func:`anthropic_cache_ttl.update_automation_long_gap` reconciles the
+        latch so early small-context gaps (``< 150k``), non-expiring 240-300 s
+        gaps that still hit cache, and sessions returning to continuous warm 5m
+        hits do not stay permanently pinned to 1h. Turn requests advance the
+        anchor unconditionally at dispatch; a completed, non-isolated
+        ``cache_keepalive`` ping with a warm cache hit (``>= 50%`` of prompt
+        context read from cache, matching the keep-alive loops' circuit
+        breaker) advances ``_last_turn_started`` to its ``started_at`` in
+        ``_record_stream`` once the hit is proven (failed, incomplete, aborted,
+        cold-miss, or partial ``stable_head``-only pings leave the anchor
+        untouched so a genuine expiry still trips ``_had_long_gap``). Isolated
+        errands and other auxiliary purposes do not refresh this conversation's
+        prefix.
         """
+        previously_latched = bool(getattr(self, "_had_long_gap", False))
         if request.purpose != "turn" or request.isolated:
-            return self._had_long_gap
+            return (previously_latched, False, previously_latched)
         from local_operator.providers.anthropic_cache_ttl import (
             AUTOMATION_LONG_GAP_1H_THRESHOLD_S,
         )
 
         now = time.monotonic()
-        previous, self._last_turn_started = self._last_turn_started, now
-        if previous is not None and now - previous >= AUTOMATION_LONG_GAP_1H_THRESHOLD_S:
+        previous = getattr(self, "_last_turn_started", None)
+        self._last_turn_started = now
+        gap_was_long = previous is not None and now - previous >= AUTOMATION_LONG_GAP_1H_THRESHOLD_S
+        if gap_was_long:
             self._had_long_gap = True
-        return self._had_long_gap
+            self._warm_5m_streak = 0
+        return (bool(getattr(self, "_had_long_gap", False)), gap_was_long, previously_latched)
+
+    def _observe_turn_gap(self, request: ChatRequest) -> bool:
+        """Record a turn request's start; whether a long start-to-start gap is active."""
+        return self._observe_turn_gap_detail(request)[0]
 
     def bind_saver_session(self, session: Any) -> None:
         """Read the owning session's live choice without sharing stream state.
@@ -6170,12 +6390,37 @@ class SessionStreamFn:
         from local_operator.providers.failover import parse_selector
         from local_operator.providers.registry import get_provider_definition
 
-        provider, _model_id = parse_selector(target.selector)
+        provider, model_id = parse_selector(target.selector)
         definition = get_provider_definition(provider)
         if definition is not None and definition.allows_missing_api_key:
             return True
+        # Pass read_only=True and model_id so model-scoped quota caps/blocks
+        # (e.g. ``anthropic:7d:fable`` or ``model:fable``) are evaluated without
+        # mutating session stickiness. Inspect the callable signature so narrow
+        # test doubles declaring only ``(provider, session_id)`` keep working
+        # without swallowing internal TypeErrors.
+        get_key = self._auth_store.get_api_key
+        kwargs: dict[str, Any] = {}
         try:
-            return bool(await self._auth_store.get_api_key(provider, self._session_id))
+            params = inspect.signature(get_key).parameters
+        except (TypeError, ValueError):
+            kwargs["read_only"] = True
+            if model_id:
+                kwargs["model_id"] = model_id
+        else:
+            accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw_kinds = (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+            if accepts_var_kw or ("read_only" in params and params["read_only"].kind in kw_kinds):
+                kwargs["read_only"] = True
+            if model_id and (
+                accepts_var_kw or ("model_id" in params and params["model_id"].kind in kw_kinds)
+            ):
+                kwargs["model_id"] = model_id
+        try:
+            return bool(await get_key(provider, self._session_id, **kwargs))
         except Exception:
             return False
 
@@ -6649,43 +6894,53 @@ class SessionStreamFn:
         if recheck_due:
             self._quota_recheck_for = None
 
+        retry = RetrySettings.from_settings(self._settings)
+        # Bypassing the TTL memo and ``primary_retry_at_ms`` cooldown on a
+        # quota pin assumes a live usage endpoint can answer definitively and
+        # cheaply. When ``usageAwareFallback`` is disabled no usage probe runs,
+        # so quota pins must honor both guards just like transport pins.
+        live_quota_reprobe = retry.usage_aware_fallback and self._route_state.quota_pinned
+
         now = time.monotonic()
         if (
             selector == self._usage_checked_selector
             and now - self._usage_checked_at < self.USAGE_CHECK_TTL_S
-            and not self._route_state.quota_pinned
+            and not live_quota_reprobe
         ):
             # The memo dedupes the several requests ONE message makes; a
-            # quota-pinned route is re-probed at every boundary regardless,
-            # or a session could sit on a fallback for a whole memo window
-            # past the primary's recovery.
+            # quota-pinned route with live usage probing is re-probed at every
+            # boundary regardless, or a session could sit on a fallback for a
+            # whole memo window past the primary's recovery.
             return
         self._usage_checked_selector = selector
         self._usage_checked_at = now
 
-        retry = RetrySettings.from_settings(self._settings)
         # Credential blocks are scoped to the model family that spent them,
         # so a spent family cap never takes the account out of rotation for
         # models of another family; the reads below are model-scoped.
         if (
             self._route_state.active is not None
             and not self._route_state.primary_retry_due()
-            and not self._route_state.quota_pinned
+            and not live_quota_reprobe
         ):
-            # A quota pin is re-probed at every boundary: the usage endpoint
-            # answers definitively and cheaply, and its cooldown can be hours
-            # long (a 24h advertised reset), which would otherwise glue the
-            # session to a fallback past the primary's window reopening.
-            # Transport pins keep the cooldown — their recovery is not
-            # observable without re-paying the failure.
+            # Under ``usageAwareFallback: true``, a quota pin is re-probed at
+            # every boundary: the usage endpoint answers definitively and
+            # cheaply, and its cooldown can be hours long (a 24h advertised
+            # reset), which would otherwise glue the session to a fallback past
+            # the primary's window reopening. Transport pins — and quota pins
+            # when usage-aware fallback is off — keep the cooldown because
+            # recovery is not observable without retrying the primary.
             return
         if not retry.usage_aware_fallback:
-            if self._route_state.active is not None and await self._primary_has_auth(model):
-                # A real recovery edge, not bookkeeping: a fallback was pinned
-                # and requests are about to return to the primary, so the
-                # host's model display has to hear about it (settled, not
-                # silent — same reasoning as the stream driver's clear).
-                await self._route_state.clear_settled("primary model recovered")
+            if self._route_state.active is not None:
+                if await self._primary_has_auth(model):
+                    # Arm a one-shot probe rather than settling ahead of wire
+                    # proof: having an unblocked credential does not guarantee
+                    # the primary can serve, and clearing early persists fake
+                    # recovery switches on clock skew, stale cache, 429, or 5xx.
+                    self._route_state.schedule_primary_probe("primary model recovered")
+                else:
+                    self._route_state.cancel_primary_probe()
             return
 
         attempted_ids: set[int] = set()
@@ -6780,19 +7035,23 @@ class SessionStreamFn:
                             f"{model.provider} credentials temporarily unavailable",
                             quota=True,
                         )
-                    elif (
-                        self._route_state.launch_pin is not None
-                        and retry.pinned_fallback == PINNED_FALLBACK_SAME_FAMILY
-                    ):
-                        # Pinned + the explicit same-family opt-in: a route
-                        # with no same-family target ANNOUNCES and stays put;
-                        # entering a cross-vendor target is exactly what this
-                        # policy exists to prevent.
-                        await self._announce_pinned_strand(
-                            selector,
-                            f"{model.provider} credentials temporarily unavailable",
-                            self._route_state.launch_pin,
-                        )
+                    else:
+                        self._route_state.cancel_primary_probe()
+                        if (
+                            self._route_state.launch_pin is not None
+                            and retry.pinned_fallback == PINNED_FALLBACK_SAME_FAMILY
+                        ):
+                            # Pinned + the explicit same-family opt-in: a route
+                            # with no same-family target ANNOUNCES and stays put;
+                            # entering a cross-vendor target is exactly what this
+                            # policy exists to prevent.
+                            await self._announce_pinned_strand(
+                                selector,
+                                f"{model.provider} credentials temporarily unavailable",
+                                self._route_state.launch_pin,
+                            )
+                else:
+                    self._route_state.cancel_primary_probe()
                 return
             if access.kind != "oauth" or access.credential_id in attempted_ids:
                 return
@@ -6824,13 +7083,14 @@ class SessionStreamFn:
                 reserve_percent=retry.usage_reserve_percent,
             )
             if health.state == "healthy":
-                # Settled for the same reason as the auth-only path above: this
-                # clear is the moment a pinned fallback stops serving requests.
-                # Also drop the quota-notice latch: recovery means the next
-                # slide back to low/exhausted is a real new transition to
-                # announce, not a duplicate of what we said before recovery.
+                # Arm a one-shot probe rather than settling ahead of wire proof;
+                # ``stream_with_failover`` calls ``clear_settled`` once the
+                # primary completes a non-error stream. Also drop the
+                # quota-notice latch: recovery means the next slide back to
+                # low/exhausted is a real new transition to announce, not a
+                # duplicate of what we said before recovery.
                 self._clear_quota_latch(selector)
-                await self._route_state.clear_settled("primary model recovered")
+                self._route_state.schedule_primary_probe("primary model recovered")
                 return
             if health.state == "unknown":
                 # Fail-open, indeterminate: NOT a transition. Leave the latch as
@@ -6909,7 +7169,9 @@ class SessionStreamFn:
                                     f"for {model.model_id} — resuming {model.provider}",
                                     "info",
                                 )
-                                await self._route_state.clear_settled("recovered account has quota")
+                                self._route_state.schedule_primary_probe(
+                                    "recovered account has quota"
+                                )
                             return
                         # Recovered but depleted for this model: the shared
                         # policy re-blocks and activates the fallback, naming
@@ -6970,7 +7232,7 @@ class SessionStreamFn:
                         "— staying on this account to keep the prompt cache warm",
                         "info",
                     )
-                    await self._route_state.clear_settled("primary model still has quota")
+                    self._route_state.schedule_primary_probe("primary model still has quota")
                     return
                 if health.state == "reserve":
                     # Last account, still holding this model's quota. Same
@@ -6989,7 +7251,7 @@ class SessionStreamFn:
                         f"— continuing until {model.provider} quota is exhausted",
                         "info",
                     )
-                    await self._route_state.clear_settled("primary model still has quota")
+                    self._route_state.schedule_primary_probe("primary model still has quota")
                     return
                 # The last account's family depletion is still a definite
                 # verdict even when no fallback exists. Persist only its binding
@@ -7009,6 +7271,7 @@ class SessionStreamFn:
                     usage_memo=usage_memo,
                 )
                 if fallback is None:
+                    self._route_state.cancel_primary_probe()
                     if (
                         self._route_state.launch_pin is not None
                         and retry.pinned_fallback == PINNED_FALLBACK_SAME_FAMILY
@@ -7258,7 +7521,7 @@ class SessionStreamFn:
                             f"— resuming {model.provider}",
                             "info",
                         )
-                        await self._route_state.clear_settled("recovered account has quota")
+                        self._route_state.schedule_primary_probe("recovered account has quota")
                     return False
                 # Recovered but depleted: the shared policy re-blocks and
                 # activates the fallback; whether a sibling then takes over
@@ -7280,6 +7543,7 @@ class SessionStreamFn:
         if not siblings and fallback is None:
             from local_operator.providers.failover import PINNED_FALLBACK_SAME_FAMILY
 
+            self._route_state.cancel_primary_probe()
             if (
                 self._route_state.launch_pin is not None
                 and retry.pinned_fallback == PINNED_FALLBACK_SAME_FAMILY
@@ -7330,7 +7594,10 @@ class SessionStreamFn:
                 "— continuing until shared windows are exhausted",
                 "info",
             )
-            self._route_state.clear()
+            # Probe-before-settle (no-op when active is None) so recovering from
+            # an active fallback through this tier-spent branch also notifies
+            # ``on_settle`` once the primary actually serves.
+            self._route_state.schedule_primary_probe("primary model still has quota")
             return False
 
         if health.state == "reserve" and on_warm_account:
@@ -7453,7 +7720,7 @@ class SessionStreamFn:
         await self._announce_quota_change(
             f"{model.provider}/{model.model_id}", "account:reserve", text, "info"
         )
-        await self._route_state.clear_settled("primary model still has quota")
+        self._route_state.schedule_primary_probe("primary model still has quota")
 
     def _demote_fresh_pick(self, model: ModelSpec, credential_id: int) -> None:
         """Deprioritize a reserve row the walk only just resolved onto.
@@ -7734,7 +8001,10 @@ class SessionStreamFn:
                 f"{model.provider} account quota recovered — resuming {model.provider}",
                 "info",
             )
-            self._route_state.clear()
+            # Probe-before-settle (no-op when active is None) so an active
+            # fallback banner clears via ``on_settle`` only once the recovered
+            # primary actually serves a response.
+            self._route_state.schedule_primary_probe("primary model recovered")
         access = OAuthAccess(
             access_token=token,
             credential_id=row.id,
@@ -7869,6 +8139,9 @@ class SessionStreamFn:
             else None
         )
         hint = reconciled[0] if reconciled is not None else None
+        after_long_gap, gap_was_long, previously_latched_long_gap = self._observe_turn_gap_detail(
+            request
+        )
         request = request.model_copy(
             update={
                 # A restored session's scalar remains useful for the optional
@@ -7900,7 +8173,7 @@ class SessionStreamFn:
                 ),
                 "cache_after_long_call": self._had_long_call,
                 "cache_automation": self._automation,
-                "cache_after_long_gap": self._observe_turn_gap(request),
+                "cache_after_long_gap": after_long_gap,
                 "preparation_ms": request.preparation_ms
                 + (time.perf_counter() - preparation_started) * 1000,
             }
@@ -8107,6 +8380,8 @@ class SessionStreamFn:
                 route_state=self._route_state,
             ),
             admission,
+            gap_was_long=gap_was_long,
+            previously_latched_long_gap=previously_latched_long_gap,
         ):
             usage = getattr(event, "usage", None)
             if tracks_context and usage is not None:
@@ -8175,13 +8450,28 @@ class SessionStreamFn:
         admission: tuple[str, AsyncExitStack] | None,
         *,
         signal: AbortSignal | None = None,
+        gap_was_long: bool = False,
+        previously_latched_long_gap: bool = False,
     ) -> AsyncGenerator[StreamEvent, None]:
         # ``signal`` lets the recorder classify an aborted evidence companion
         # as "aborted" (matching its durable receipt) on either path.
         if admission is None:
-            return self._record_stream(request, stream, signal=signal)
+            return self._record_stream(
+                request,
+                stream,
+                signal=signal,
+                gap_was_long=gap_was_long,
+                previously_latched_long_gap=previously_latched_long_gap,
+            )
         request_id, exit_stack = admission
-        recorder = self._record_stream(request, stream, request_id=request_id, signal=signal)
+        recorder = self._record_stream(
+            request,
+            stream,
+            request_id=request_id,
+            signal=signal,
+            gap_was_long=gap_was_long,
+            previously_latched_long_gap=previously_latched_long_gap,
+        )
         # If the consumer closes at a yield, settle the existing observation
         # before the cleanup callback checks for a missing final. Also close
         # the upstream iterator on this owned path rather than relying on GC.
@@ -8198,6 +8488,8 @@ class SessionStreamFn:
         *,
         request_id: str | None = None,
         signal: AbortSignal | None = None,
+        gap_was_long: bool = False,
+        previously_latched_long_gap: bool = False,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Forward a provider stream unchanged, then record its usage analytics.
 
@@ -8581,6 +8873,7 @@ class SessionStreamFn:
                 # early (paying the 1h premium, never losing a cache), and the
                 # prefix's write already started ageing at the first attempt.
                 self._had_long_call = True
+            last_turn_started = getattr(self, "_last_turn_started", None)
             if (
                 ok
                 and outcome != "incomplete"
@@ -8589,7 +8882,7 @@ class SessionStreamFn:
                 and not usage_estimated
                 and final_usage is not None
                 and _is_warm_keepalive_cache_hit(final_usage, request.model.provider)
-                and (self._last_turn_started is None or started_at > self._last_turn_started)
+                and (last_turn_started is None or started_at > last_turn_started)
             ):
                 # A completed, non-isolated keep-alive with a provider-reported
                 # warm cache hit (>= 50% of prompt context read from cache,
@@ -8604,6 +8897,45 @@ class SessionStreamFn:
                 # ``_last_turn_started`` untouched so a genuine expiry still
                 # flips ``_had_long_gap``.
                 self._last_turn_started = started_at
+            if (
+                ok
+                and outcome != "incomplete"
+                and request.purpose == "turn"
+                and not request.isolated
+                and not usage_estimated
+                and final_usage is not None
+            ):
+                prompt_tokens = _usage_prompt_tokens(final_usage, request.model.provider)
+                if prompt_tokens > 0:
+                    from local_operator.providers.anthropic_cache_ttl import (
+                        AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS,
+                        update_automation_long_gap,
+                    )
+
+                    # Bare ``SessionStreamFn.__new__`` test stubs omit ``__init__``
+                    # attributes such as ``_settings`` / ``_had_long_gap`` /
+                    # ``_warm_5m_streak``; read defensively so recorder tests
+                    # exercising ``_record_stream`` directly never raise.
+                    configured_min = _anthropic_cache_ttl_1h_min_context_tokens(
+                        getattr(self, "_settings", None)
+                    )
+                    min_context = (
+                        configured_min
+                        if configured_min > 0
+                        else AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS
+                    )
+                    self._had_long_gap, self._warm_5m_streak = update_automation_long_gap(
+                        had_long_gap=bool(getattr(self, "_had_long_gap", False)),
+                        previously_latched=previously_latched_long_gap,
+                        gap_was_long=gap_was_long,
+                        warm_5m_streak=int(getattr(self, "_warm_5m_streak", 0)),
+                        prompt_tokens=prompt_tokens,
+                        cache_read_tokens=int(final_usage.cache_read_tokens or 0),
+                        warm_cache_hit=_is_warm_keepalive_cache_hit(
+                            final_usage, request.model.provider
+                        ),
+                        min_context_tokens=min_context,
+                    )
             self._record_usage(
                 request,
                 component_chars,
@@ -9200,6 +9532,19 @@ def _cache_tokens_are_inside_input(provider: str) -> bool:
     return not (definition is not None and is_anthropic_messages_wire(definition.wire))
 
 
+def _usage_prompt_tokens(usage: Usage, provider: str) -> int:
+    """Best provider-reported total prompt context tokens for ``usage``."""
+    if usage.context_tokens and usage.context_tokens > 0:
+        return int(usage.context_tokens)
+    raw_inp = int(usage.input_tokens or 0)
+    read = int(usage.cache_read_tokens or 0)
+    write = int(usage.cache_write_tokens or 0)
+    serving_provider = usage.provider or provider
+    if _cache_tokens_are_inside_input(str(serving_provider)):
+        return max(raw_inp, read + write)
+    return raw_inp + read + write
+
+
 def _is_warm_keepalive_cache_hit(usage: Usage, provider: str) -> bool:
     """True when a keep-alive ping read at least half of its prompt context from cache.
 
@@ -9215,16 +9560,7 @@ def _is_warm_keepalive_cache_hit(usage: Usage, provider: str) -> bool:
     read = int(usage.cache_read_tokens or 0)
     if read <= 0:
         return False
-    if usage.context_tokens and usage.context_tokens > 0:
-        total = int(usage.context_tokens)
-    else:
-        raw_inp = int(usage.input_tokens or 0)
-        write = int(usage.cache_write_tokens or 0)
-        serving_provider = usage.provider or provider
-        if _cache_tokens_are_inside_input(str(serving_provider)):
-            total = max(raw_inp, read + write)
-        else:
-            total = raw_inp + read + write
+    total = _usage_prompt_tokens(usage, provider)
     return total > 0 and read * 2 >= total
 
 

@@ -41,7 +41,11 @@ from typing import Any, Mapping, Protocol, cast
 from urllib.parse import urlsplit
 
 from local_operator.providers.auth_store import OAuthAccess
-from local_operator.team_bridge.client import TeamBridgeClient
+from local_operator.team_bridge.client import (
+    MESSAGE_EDITED_EVENT,
+    TeamBridgeClient,
+    message_edit_advertised,
+)
 from local_operator.team_bridge.store import (
     ACK_CONFIRMED,
     ACK_CONFLICT,
@@ -50,6 +54,8 @@ from local_operator.team_bridge.store import (
     StoreRefused,
 )
 from local_operator.team_bridge.types import (
+    CONVERSATION_FEED_KIND,
+    CONVERSATION_FEED_TYPE,
     DELIVERY_STATES,
     RECEIPT_ACK_TARGETS,
     AckTarget,
@@ -61,6 +67,7 @@ from local_operator.team_bridge.types import (
     ScreeningObservation,
     ScreeningReceipt,
     TeamBridgeTypeError,
+    parse_conversation_ref_value,
     project_events_batch,
     project_inbox_page,
     project_message_ref,
@@ -104,6 +111,8 @@ __all__ = [
 #: Server caps the inbox page at 100; 50 is the contract default. A caller
 #: may go lower, never higher.
 _MAX_PAGE = 100
+
+_CONVERSATION_REF_PREFIX = f"{CONVERSATION_FEED_TYPE}:{CONVERSATION_FEED_KIND}="
 
 #: The ACK route's KNOWN terminal 409 codes, derived from the frozen server
 #: (internal/controllers/messaging_ack.go @ 24b0067a: "screening_required …
@@ -623,6 +632,11 @@ async def events(
     # ``wait`` is forwarded only when set, so a wire double (or an older
     # client) without the keyword keeps working for plain one-shot reads.
     extra: dict[str, Any] = {} if wait is None else {"wait": int(wait)}
+    # ``accept`` likewise: forwarded only when the hub advertises message edit,
+    # so a dark hub (and every wire double) sees the unchanged pre-edit request.
+    accept_edits = await _message_edit_on(wire, access)
+    if accept_edits:
+        extra["accept"] = (MESSAGE_EDITED_EVENT,)
     result = await wire.events(
         tenant_id=owner.tenant_id,
         after=None if after is None else int(after),
@@ -635,10 +649,51 @@ async def events(
         cursor, refs, resync = project_events_batch(result)
     except TeamBridgeTypeError as failure:
         raise PullRefused("malformed_events", str(failure)) from failure
+    if not accept_edits:
+        # Capability off = dark: an edit ref the hub sent without being asked is
+        # never queued, so nothing downstream (screening, cards, wakes) can act on
+        # it. The cursor still advances past it like any other event.
+        refs = tuple(ref for ref in refs if not _is_edit_ref(ref))
     if not _generation_intact(store, owner):
         raise PullRefused("stale_generation", "owner changed while the feed read was in flight")
     store.record_feed_batch(owner, cursor, refs, resync_required=resync)
     return {"cursor": int(cursor), "refs": list(refs), "resync": resync}
+
+
+async def _message_edit_on(wire: WireClient, access: OAuthAccess | None) -> bool:
+    """Whether this hub's last status read advertised ``message_edit`` (hub §9).
+
+    Read from the per-origin memo every status read primes
+    (``client.note_message_edit_status``), so a long poll costs no extra request.
+    Unknown (no status read yet in this process) asks status ONCE: without it the
+    first polls of a fresh process would run without ``accept`` and the cursor
+    would move past edits this endpoint was owed. Any failure, or a wire that
+    does not prime the memo, reads as off: dark is the safe direction.
+    """
+
+    base_url = getattr(wire, "base_url", None)
+    if not isinstance(base_url, str) or not base_url:
+        return False
+    known = message_edit_advertised(base_url)
+    if known is None:
+        # Not on ``WireClient``: the Protocol stays the four methods every double
+        # implements, and a double without ``status`` simply reads as dark.
+        status: Any = getattr(wire, "status", None)
+        if status is None:
+            return False
+        try:
+            await status(access=access)
+        except Exception:  # noqa: BLE001 — cannot ask the hub => off (fail closed)
+            return False
+        known = message_edit_advertised(base_url)
+    return known is True
+
+
+def _is_edit_ref(ref: str) -> bool:
+    if not ref.startswith(_CONVERSATION_REF_PREFIX):
+        return False
+    parsed = parse_conversation_ref_value(ref[len(_CONVERSATION_REF_PREFIX) :])
+    return parsed is not None and parsed.edit_of is not None
 
 
 def drain_feed_refs(owner: OwnerSnapshot, *, config_dir: Path, upto_seq: int) -> list[str]:

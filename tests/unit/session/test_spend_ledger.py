@@ -1635,6 +1635,25 @@ def test_every_plan_sibling_labels_as_subscription() -> None:
             "catalogue",
         ), f"{provider}: a receipt does not turn plan quota into a bill"
 
-    for provider in ("openai-api-key", "anthropic-key", "radient-key", "openrouter", "anthropic"):
+    for provider in (
+        "openai-api-key",
+        "anthropic-key",
+        "radient-key",
+        "radient",
+        "google",
+        "google-vertex",
+        "bedrock",
+        "openrouter",
+        "anthropic",
+    ):
         assert inference_billing_labels(provider, None) == ("billed", "catalogue"), provider
         assert inference_billing_labels(provider, 0.5) == ("billed", "provider_reported"), provider
+
+    # Cloud-SSO / aggregator OAuth stays billed; self-hosted local stays not_tracked/local.
+    for provider in ("google-vertex", "radient"):
+        assert inference_billing_labels(provider, None, credential_kind="oauth") == (
+            "billed",
+            "catalogue",
+        ), provider
+    for provider in ("ollama", "lmstudio", "vllm", "llamacpp", "llama-cpp", "local"):
+        assert inference_billing_labels(provider, None) == ("not_tracked", "local"), provider

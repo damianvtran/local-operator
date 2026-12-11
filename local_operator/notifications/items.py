@@ -444,10 +444,22 @@ class SharedProjectRegistry:
             # Clear the invalidation flag BEFORE reading disk so a concurrent
             # mutation arriving mid-reload re-sets it and triggers a follow-up
             # refresh rather than being lost.
+            was_invalidated = self._invalidated
             self._invalidated = False
             dir_mtime = self._dir_mtime()
             row_sigs = self._scan_row_sigs()
             max_rows = int(getattr(projects_mod, "_MAX_ROWS", 0))
+            if (
+                not was_invalidated
+                and getattr(self._registry, "_load_error", None) is None
+                and dir_mtime == self._snapshot[1]
+                and max_rows == self._snapshot_max_rows
+                and row_sigs == self._row_sigs
+            ):
+                # Nothing on disk changed (including st_ctime_ns for chmod repairs):
+                # advance the refresh clock without forcing ProjectRegistry.refresh().
+                self._snapshot = (self._snapshot[0], dir_mtime, time.monotonic())
+                return
             try:
                 # ``refresh`` is the registry's forced reload; its stat-keyed
                 # row cache re-parses only files whose (mtime, ctime, size,
@@ -587,6 +599,8 @@ def notify_item(
     row: Mapping[str, Any],
     sessions: SessionFacts,
     projects: ProjectFacts,
+    *,
+    receipt_only: bool = False,
 ) -> dict[str, Any]:
     """One ``notify`` row in the normalized §2.2 shape."""
     session_id = str(row.get("session_id") or "")
@@ -612,12 +626,22 @@ def notify_item(
         "repeat_count": int(row.get("repeat_count") or 1),
         "key": str(row.get("key") or ""),
         "anchor_id": str(row.get("anchor_id") or ""),
-        "session": sessions.get(
-            session_id,
-            fallback_title=str(row.get("session_title") or ""),
-            agent_id=str(row.get("agent_id") or ""),
+        "session": (
+            {
+                "id": session_id,
+                "title": str(row.get("session_title") or ""),
+                "agent_id": "",
+                "live": False,
+                "live_state": "",
+            }
+            if receipt_only
+            else sessions.get(
+                session_id,
+                fallback_title=str(row.get("session_title") or ""),
+                agent_id=str(row.get("agent_id") or ""),
+            )
         ),
-        "projects": projects.get(session_id),
+        "projects": [] if receipt_only else projects.get(session_id),
         "ask": None,
         "actions": {"dismiss": not dismissed, "answer": False, "read": True},
         # ADDED KEY, present only when true (shared wire contract with the
@@ -790,18 +814,24 @@ def counts(
     rows = list(asks) if asks is not None else open_asks(config_dir)
     refs = [ask_ref(str(r.get("session_id") or ""), str(r.get("ask_id") or "")) for r in rows]
     if isinstance(store, NotificationStore):
-        unread, high_water, marks = store.counts_and_ref_states(refs)
+        unread, low_unread, high_water, marks = store.counts_with_low_and_ref_states(refs)
     else:
+        combined_with_low: Any = getattr(store, "counts_with_low_and_ref_states", None)
         combined: Any = getattr(store, "counts_and_ref_states", None)
-        if callable(combined):
+        if callable(combined_with_low):
+            unread, low_unread, high_water, marks = combined_with_low(refs)
+        elif callable(combined):
             unread, high_water, marks = combined(refs)
+            low_unread = 0
         else:
             unread, high_water = store.counts()
+            low_unread = 0
             marks = store.ref_states(refs)
     waiting = len(refs)
     waiting_unread = sum(1 for ref in refs if (marks.get(ref) or {}).get("read_at") is None)
     return {
         "unread_count": unread,
+        "low_unread_count": low_unread,
         "waiting_count": waiting,
         "waiting_unread_count": waiting_unread,
         "high_water": high_water,
@@ -858,7 +888,7 @@ def list_page(
     next_cursor = None
     # Capture BEFORE rows: concurrent changes must never enlarge what this
     # response authorizes. The explicit observed set also bounds filters/pages.
-    unread, high_water = store.counts()
+    unread, low_unread, high_water = store.counts_with_low()
     if through_seq is not None:
         high_water = min(high_water, through_seq)
     if source in (None, "", "notify"):
@@ -879,6 +909,7 @@ def list_page(
         "items": items,
         "next_cursor": next_cursor,
         "unread_count": unread,
+        "low_unread_count": low_unread,
         # Counted from the UNFILTERED open set, so a filter on this page never
         # shrinks the badge figure the same answer carries.
         "waiting_count": waiting_count,
@@ -930,6 +961,7 @@ def detail(
     ``anchor: null`` — honest absence rather than a guessed line.
     """
     from local_operator.asks import store as ask_store
+    from local_operator.notification_claims import mirrored_team_restore_issuer
 
     store = NotificationStore(config_dir)
     sessions = SessionFacts(config_dir)
@@ -963,9 +995,35 @@ def detail(
         row = store.get(item_id)
         if row is None:
             return None
-        item = notify_item(row, sessions, projects)
         session_id = str(row.get("session_id") or "")
+        issuer = mirrored_team_restore_issuer(row.get("key"), session_id)
+        item = notify_item(row, sessions, projects, receipt_only=issuer is not None)
         history = store.history(item_id)
+        if issuer is not None:
+            from local_operator.notifications.team_restore import (
+                TeamRestoreOpen,
+                check_team_restore_open,
+            )
+
+            # Detail is a local receipt, not a request for the conversation's
+            # anchor, asks or workspace. A same-ID local folder may be unrelated.
+            item["body_md"] = str(row.get("body_md") or "")
+            checked = check_team_restore_open(Path(config_dir), session_id, issuer)
+            available = isinstance(checked, TeamRestoreOpen)
+            item["receipt_open_available"] = available  # Existing TUI/relay contract.
+            item["receipt_open_status"] = (
+                "available"
+                if available
+                else "denied" if checked == "remote_forbidden" else "unverified"
+            )
+            return {
+                "item": item,
+                "history": history,
+                "session": item["session"],
+                "anchor": None,
+                "projects": [],
+                "asks": [],
+            }
         anchor = None
         anchor_id = str(row.get("anchor_id") or "")
         if anchor_id and callable(anchor_excerpt):

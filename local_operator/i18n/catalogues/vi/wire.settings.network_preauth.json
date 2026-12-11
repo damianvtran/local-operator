@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_preauth.first_byte_timeout_s.help": "Số giây một kết nối mới được phép im lặng trước khi bị đóng. Khoảng chờ này tính trong giới hạn thời gian bắt tay, không cộng thêm vào đó. 0 để tắt hạn chờ byte đầu tiên.",
+  "wire.settings.network_preauth.first_byte_timeout_s.label": "Hết giờ chờ byte đầu tiên",
+  "wire.settings.network_preauth.max_handshakes_per_source.help": "Số kết nối chưa xác thực mà một địa chỉ có thể giữ cùng lúc. Giới hạn này luôn thấp hơn trần bắt tay đồng thời để không một địa chỉ đơn lẻ nào chiếm kín được; phần vượt giới hạn này bị loại ngay khi chấp nhận, không có khung hồi đáp.",
+  "wire.settings.network_preauth.max_handshakes_per_source.label": "Bắt tay mỗi nguồn"
+}

@@ -6252,3 +6252,92 @@ async def test_a_richer_same_id_receipt_restates_the_child_group_facts(tmp_path)
         assert bar.group.steered == 1
         assert "reply requested" not in bar._summary_text()
         assert "steered" in bar._summary_text()
+
+
+@pytest.mark.asyncio
+async def test_completed_subagent_view_keeps_message_pump_running_for_landing_wake() -> None:
+    """Settled child state must not clobber Textual's MessagePump._running.
+
+    SubagentView previously stored job-running state in ``self._running``,
+    overwriting ``MessagePump._running`` (which backs ``is_running``). For any
+    completed job whose initial layout still had an unmapped row,
+    ``_wake_landing_on_row_publication`` then raised ``SignalError`` when
+    subscribing to ``screen_layout_refresh_signal``.
+    """
+    from textual.errors import NoWidget
+
+    job = _job_with(TRAJECTORY, status="completed")
+    job.prompt = "Do work"
+    session = FakeSession()
+    session.jobs = _fake_jobs(job)
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        view = await _open(pilot, app, job)
+        assert view.is_mounted
+        assert view.is_running is True
+        assert view._job_running is False
+
+        # Force the unpublished-row branch so _wake_landing_on_row_publication
+        # actually subscribes to screen.screen_layout_refresh_signal.
+        orig_find = view.screen.find_widget
+
+        def _missing(_widget: Any) -> Any:
+            raise NoWidget("unmapped")
+
+        view.screen.find_widget = _missing  # type: ignore[method-assign]
+        try:
+            view._wake_landing_on_row_publication()
+            assert view._cancel_landing_wake is not None
+        finally:
+            view.screen.find_widget = orig_find  # type: ignore[method-assign]
+            view._stop_landing_wake()
+        assert view._cancel_landing_wake is None
+
+
+@pytest.mark.asyncio
+async def test_settled_subagent_row_keeps_message_pump_running() -> None:
+    """Painting a settled SubagentRow must not clobber MessagePump._running."""
+    job = _job_with(TRAJECTORY, status="completed")
+    session = FakeSession()
+    session.jobs = _fake_jobs(job)
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        workers = [w for w in app.workers if w.group == "session"]
+        if workers:
+            await app.workers.wait_for_complete(workers)
+        app._refresh_band()
+        await pilot.pause()
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        rows = list(app.query(SubagentRow))
+        assert rows
+        assert all(
+            row.is_mounted and row.is_running is True and row.running is False for row in rows
+        )
+
+
+@pytest.mark.asyncio
+async def test_wake_landing_on_row_publication_skips_when_view_not_running() -> None:
+    """Shutdown/unmount can stop the widget's message pump before callbacks drain."""
+    from textual.errors import NoWidget
+
+    job = _job_with(TRAJECTORY, status="completed")
+    job.prompt = "Do work"
+    session = FakeSession()
+    session.jobs = _fake_jobs(job)
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        view = await _open(pilot, app, job)
+        orig_find = view.screen.find_widget
+
+        def _missing(_widget: Any) -> Any:
+            raise NoWidget("unmapped")
+
+        view.screen.find_widget = _missing  # type: ignore[method-assign]
+        view._running = False
+        try:
+            view._wake_landing_on_row_publication()
+            assert view._cancel_landing_wake is None
+        finally:
+            view._running = True
+            view.screen.find_widget = orig_find  # type: ignore[method-assign]

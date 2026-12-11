@@ -198,6 +198,19 @@ def test_a_bare_true_or_a_made_up_token_is_not_a_confirmation(tmp_path) -> None:
     assert "keenable" not in load_search_settings(ConfigManager(tmp_path)).providers
 
 
+@pytest.mark.parametrize("malformed", ["not-a-token", "jà-oui-é", "\u202e", "x" * 5000])
+def test_a_malformed_confirmation_is_a_stale_refusal_not_a_crash(tmp_path, malformed) -> None:
+    manager = ConfigManager(tmp_path)
+    setting = settings_io.BY_KEY[PROVIDERS]
+    with pytest.raises(settings_io.KeenableActivationUnconfirmed) as refused:
+        settings_io.write_setting(
+            manager, setting, ["duckduckgo", "keenable"], keenable_confirmation=malformed
+        )
+    assert refused.value.stale is True
+    assert refused.value.token
+    assert "keenable" not in load_search_settings(ConfigManager(tmp_path)).providers
+
+
 def test_the_first_refusal_is_not_stale_and_carries_the_token_that_confirms(tmp_path) -> None:
     manager = ConfigManager(tmp_path)
     setting = settings_io.BY_KEY[PROVIDERS]
@@ -677,7 +690,7 @@ def test_config_edit_clear_that_would_activate_needs_its_own_yes(
 # -- `lop search test` (the human boundary) ------------------------------------
 
 
-def _search_test(monkeypatch, tmp_path, *, locale: str | None = None):
+def _search_test(monkeypatch, tmp_path, *, locale: str | None = None, as_json: bool = False):
     from local_operator.web_search.cli import search_command
     from local_operator.cli import build_cli_parser
 
@@ -686,7 +699,10 @@ def _search_test(monkeypatch, tmp_path, *, locale: str | None = None):
         monkeypatch.setattr(
             "local_operator.i18n.resolve.resolve_language", lambda *_a, **_k: locale
         )
-    args = build_cli_parser().parse_args(["search", "test", "hello", "--provider", "keenable"])
+    argv = ["search", "test", "hello", "--provider", "keenable"]
+    if as_json:
+        argv.append("--json")
+    args = build_cli_parser().parse_args(argv)
     return search_command(args)
 
 
@@ -720,6 +736,32 @@ def test_search_test_renders_the_refusal_in_the_resolved_language(
     assert _search_test(monkeypatch, tmp_path, locale="fr") == 1
     # The human boundary asked the catalogue for the user's language ...
     assert seen == ["fr"]
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("locale", [None, "fr"])
+def test_search_test_json_keeps_the_english_error_line_and_exit_status(
+    tmp_path, monkeypatch, capsys, locale
+) -> None:
+    # Machine mode is not the human boundary: whatever the locale, `--json` prints the
+    # model-facing English refusal behind the same `error:` prefix it always had and
+    # exits 1, so scripts that match on it keep working.
+    assert _search_test(monkeypatch, tmp_path, locale=locale, as_json=True) == 1
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("error: Search provider 'keenable' is opt-in only")
+    assert "n'est pas" not in out and "opt-in only" in out
+
+
+def test_search_test_json_does_not_ask_the_catalogue_for_a_language(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from local_operator.web_search import providers
+
+    def boom(*_a, **_k):
+        raise AssertionError("the --json path must not localize")
+
+    monkeypatch.setattr(providers, "provider_refusal", boom)
+    assert _search_test(monkeypatch, tmp_path, locale="fr", as_json=True) == 1
     capsys.readouterr()
 
 

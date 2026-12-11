@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "session.remote_peek",
-  "history_sha256": "ef2bb772ec3f9de419dc7ab7002dfdfd73841ac180e6ba28d459df241f56ab4d",
+  "history_sha256": "907cec6a7fc172c4583aa5e3a9d947211d25d99b39b58e3180874f9730b2527b",
   "entries": [
     {
       "locale": "ru",
@@ -41,6 +41,25 @@
       },
       "status": "passed",
       "note": "PR #4478 round 2; 0d9893bf26cd85d47c53103337f569856d69480e, one of one keys. Original English author: coder (fc728feacd6c); translator: separate coder (6052aeaa5e38); round-1 independent auditor: translation-auditor (2c42b87648f0). Those runs and the round-2 implementer used openai/gpt-6.2-sol after anthropic/claude-opus-5-5 HTTP 402 quota failure (original provenance from round-1 comment; implementer fallback from round-2 brief). Round-2 independent auditor: translation-auditor (07ba56c3e660), radient/auto lane, served openai/gpt-6.2-sol after anthropic/claude-opus-5-5 quota failure (runtime model-switch notice). Professional plural imperatives (Попробуйте/откройте); история/беседа. Prepositional в байтах / в сообщениях plus a dash express the page caps independently of the counts; 87/110 cells. Existing minor сокета среды выполнения vs house сокета рантайма is unchanged and deferred. Repository ICU formatter passed 1/1, 2/2, 1000000/999999, 999999/1000000 and production 524288/120; no new semantic or style defect. Exact backticked commands and one of each argument; remedies first, owning device last. No second audit required for this exceptional, reversible recovery copy."
+    },
+    {
+      "locale": "ru",
+      "namespace": "session.remote_peek",
+      "source_sha256": "3652d6c5a6327871c4121ddf1b32f891a1879711c26fed0e1c23791323edfd94",
+      "translator": {
+        "agent": "coder",
+        "model": "not disclosed in the audit brief (commit 30b4e9cab carries no model trailer)",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "PR #4952 round 1 at 30b4e9cab (scope 0a1a565a0..30b4e9cab): two new keys journal_fallback and window_trimmed audited against en + context sidecar, i18n/glossary.md and i18n/style-guides/ru.md; display_too_large value byte-identical to base 0a1a565a0 (previously passed). Translator: coder subagent (commit 30b4e9cab; served model not disclosed in the audit brief, commit carries no model trailer). Independent auditor: reviewer session 5eab0eb65bc1 (pr1-w1-i18n-audit), anthropic/claude-opus-5-5, no fallback; not the translator. Mechanical: check.py ok; placeholders shown/requested/limit in en order, journal_fallback argument-free; NFC; no Cf/Cc or manual bidi controls; rendered through i18n.messages.render at shown=1/requested=2 and production shown=5/requested=50/limit=2,097,152. Count-neutral label phrasing, so no plural agreement with {shown}/{requested}/{limit}. No maxCells declared; both lines wrap in the 110-cell lane as en does. вы imperative (откройте); шаги/страница просмотра/беседа/устройство, где запущена беседа consistent with display_too_large; журнал matches cli.team_bridge; 'Показано шагов: N, запрошено: M' and 'в байтах — {limit}' are count-neutral like the audited row. Widths: note 228, footer 104."
     }
   ]
 }

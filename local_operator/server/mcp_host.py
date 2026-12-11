@@ -64,6 +64,11 @@ from local_operator.mcp.desktop import (
     grant_operation,
 )
 from local_operator.mcp.tool_cache import config_digest
+from local_operator.server.plugin_catalog import (
+    DesktopPlugins,
+    desktop_plugins,
+    install_desktop_plugin,
+)
 
 #: The session id a sessionless write is attributed to in the secret store's
 #: audit column. Not a real session: a stable label saying "Settings wrote this".
@@ -202,7 +207,22 @@ class McpHost:
             )
         )
 
+    async def plugins(self, cwd: str) -> DesktopPlugins:
+        return await asyncio.to_thread(desktop_plugins, cwd, self._base())
+
     # -- controls ----------------------------------------------------------
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise MCPRefusal("grant_running", "The MCP host is shutting down")
+
+    async def install_plugin(self, plugin_id: str, cwd: str) -> DesktopPlugins:
+        # An install is an MCP config write, not an authorization operation.
+        # Serialize with existing controls without starting a server or grant.
+        async with self.ops.lock:
+            self._ensure_open()
+            self.ops.ensure_idle()
+            return await asyncio.to_thread(install_desktop_plugin, plugin_id, cwd, self._base())
 
     async def execute(self, body: MCPControl, cwd: str) -> dict[str, Any] | None:
         """Run one control; return the operation it started or named, if any.
@@ -211,14 +231,7 @@ class McpHost:
         always gets the rows it must repaint and never a bare op record.
         Raises :class:`MCPRefusal` (or ``MCPConfigWriteError``) on refusal.
         """
-        if self._closed:
-            # ``grant_running`` rather than a code of its own: the bounded set is
-            # the published contract, and the only thing a client could do about
-            # a host that is shutting down is nothing — the daemon is leaving and
-            # every reading client is about to re-home. The MESSAGE below is not
-            # what crosses HTTP either (``refusal_detail`` owns the copy per
-            # code), which is why it can be the honest sentence here.
-            raise MCPRefusal("grant_running", "The MCP host is shutting down")
+        self._ensure_open()
         if body.action not in SESSIONLESS_ACTIONS:
             raise MCPRefusal(
                 "operation_unavailable", "connect/disconnect/reload are session controls"

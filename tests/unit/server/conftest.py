@@ -6,6 +6,7 @@ including mock clients, executors, and dependencies needed for API testing.
 """
 
 import uuid
+import weakref
 from typing import List
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -246,9 +247,12 @@ def test_app_client(temp_dir):
     # Store original values to restore later
     original_state = {}
     original_desktop_auth = getattr(app.state, "desktop_auth", None)
-    # These clients bypass lifespan. A shared provider store must follow this
-    # fixture's config root rather than survive into the next test's managers.
+    original_desktop_receipts = getattr(app.state, "desktop_receipts", None)
+    # These clients bypass lifespan. A shared provider store and persistent
+    # receipts handle must follow this fixture's config root rather than
+    # survive into the next test's managers.
     app.state.desktop_auth = None
+    app.state.desktop_receipts = None
     if hasattr(app.state, "config_manager"):
         original_state["config_manager"] = app.state.config_manager
     if hasattr(app.state, "agent_registry"):
@@ -317,8 +321,43 @@ def test_app_client(temp_dir):
     if created_auth is not None:
         created_auth.store.close()
     app.state.desktop_auth = original_desktop_auth
+    created_receipts = getattr(app.state, "desktop_receipts", None)
+    if created_receipts is not None and created_receipts is not original_desktop_receipts:
+        created_receipts.close()
+    app.state.desktop_receipts = original_desktop_receipts
     for key, value in original_state.items():
         setattr(app.state, key, value)
+
+
+@pytest.fixture(autouse=True)
+def _close_desktop_receipts_on_teardown(monkeypatch: pytest.MonkeyPatch):
+    """Close any ``DesktopReceipts`` WAL handles created during a server unit test.
+
+    Many server route tests mount routers on a fresh ``FastAPI()`` and drive it
+    through ``httpx.ASGITransport``, which skips ASGI lifespan teardown. Because
+    ``FastAPI`` holds internal reference cycles, ``app.state.desktop_receipts``
+    can outlive the test until a generation-2 GC, keeping 3 WAL descriptors open
+    per test. Tracking weak references to instances created during each test
+    preserves refcount-drop behavior inside the test body while closing any
+    still-reachable handle deterministically at teardown.
+    """
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+
+    created: list[weakref.ref[DesktopReceipts]] = []
+    orig_init = DesktopReceipts.__init__
+
+    def _tracked_init(self: DesktopReceipts, *args, **kwargs) -> None:
+        orig_init(self, *args, **kwargs)
+        created.append(weakref.ref(self))
+
+    monkeypatch.setattr(DesktopReceipts, "__init__", _tracked_init)
+    try:
+        yield
+    finally:
+        for ref in created:
+            inst = ref()
+            if inst is not None:
+                inst.close()
 
 
 @pytest.fixture

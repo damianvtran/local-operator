@@ -312,8 +312,13 @@ class CondenseRecord:
     not_run_kind: str | None = None
     delivery: str | None = None
     duration_s: float | None = None
+    started_at: float | None = None  # ms epoch (optional, live/parity tool start)
+    ended_at: float | None = None  # ms epoch (optional, live/parity tool end)
     is_music_job: bool = False
     is_image_gen: bool = False
+    # True for non-error queued local or relayed `tool(name="ask")` calls that
+    # anchor inline ask cards/responses and must split collapsed tool groups.
+    is_queued_ask: bool = False
     # Custom / notice / receipt fields
     custom_type: str = ""
     level: str = "info"  # info | warning | error
@@ -331,6 +336,10 @@ class CondenseRecord:
     unknown: bool = False
     # True when a tool row's body was dropped by TranscriptIndex size guard
     body_dropped: bool = False
+    # Sparse execution-invocation boundary marker (true on the first paintable
+    # work/trigger record of a new wake, scheduled task, peer, monitor, or job
+    # invocation, derived from `attention_started`).
+    invocation_start: bool = False
 
 
 @dataclass(frozen=True)
@@ -503,6 +512,12 @@ class TurnSummaryFacts:
     action_buckets: tuple[ActionBucket, ...]
     group: QuietGroup | None = None
     receipt_sender: str | None = None
+    intents: tuple[str, ...] = ()
+    latest_intent: str | None = None
+    active_started_at_ms: float | None = None
+    active_elapsed_base_s: float | None = None
+    first_ts: float | None = None
+    last_ts: float | None = None
 
 
 @dataclass(frozen=True)
@@ -520,6 +535,7 @@ class SegmentPlan:
     stamp_ts: float | None
     facts: TurnSummaryFacts
     span: SegmentSpan
+    is_split_tail: bool = False
 
 
 @dataclass(frozen=True)
@@ -1139,14 +1155,17 @@ def visible_records(
 
 
 def stays_visible_while_collapsed(record: CondenseRecord) -> bool:
-    # Settled ask answers and deadline notices stay visible outside collapsed
-    # tool groups so the user always sees their ask outcomes and timed-out cards
-    # (matching Desktop `turn-collapse-model.ts`). Mid-turn context compaction
-    # rolls cleanly into its enclosing tool group instead of splitting
-    # `[tool 1, compaction, tool 2]` into two groups. Standalone post-answer
-    # compaction stays visible via `is_statement_row`, and quiet groups
-    # explicitly keep compaction as a splitter below.
+    # Settled ask answers, deadline notices, and queued local/relayed `ask`
+    # tool calls stay visible outside collapsed tool groups so the user always
+    # sees questions inline where they were asked (splitting long tool runs at
+    # each ask site instead of bunching responses at the bottom). Mid-turn
+    # context compaction rolls cleanly into its enclosing tool group instead of
+    # splitting `[tool 1, compaction, tool 2]` into two groups. Standalone
+    # post-answer compaction stays visible via `is_statement_row`, and quiet
+    # groups explicitly keep compaction as a splitter below.
     if record.kind in ("ask_response", "ask_timeout"):
+        return True
+    if record.kind == "tool" and record.is_queued_ask:
         return True
     return is_terminal_marker(record)
 
@@ -1247,10 +1266,12 @@ def internal_episode_boundary(record: CondenseRecord) -> bool:
     if record.kind == "notice":
         return not is_internal_episode_origin(record)
     if record.kind == "tool":
-        # Individual failed/stopped/never-sent tool calls roll up inside their
-        # tool group (remaining visible in red when expanded) rather than
-        # popping out and splitting one continuous tool run.
-        return record.tool_name == "ask"
+        # Individual failed/stopped/never-sent/non-queued tool calls (including
+        # errored, refused, withdrawn, or remote-resurfaced `ask` calls) roll up
+        # inside their tool group rather than popping out and splitting one
+        # continuous tool run. Queued local and relayed asks stay pinned inline
+        # via `is_queued_ask`.
+        return record.is_queued_ask
     return stays_visible_while_collapsed(record)
 
 
@@ -1294,10 +1315,13 @@ def internal_episode_of(
     unsettled: bool,
     human_pending: bool,
     older_rows_exist: bool,
+    prior_settled_invocation: bool = False,
 ) -> InternalEpisodeFacts | None:
     if not is_internal_episode_origin(records[span.from_idx]):
         return None
-    settled_before = (not head_loaded) and older_rows_exist and unsettled
+    settled_before = (
+        (not head_loaded) and older_rows_exist and unsettled
+    ) or prior_settled_invocation
     for i in range(span.from_idx):
         before = records[i]
         if before.kind == "assistant" and not before.streaming:
@@ -1493,6 +1517,8 @@ def segment_label_kind(
     cycles: Sequence[TurnCycle],
     span: SegmentSpan,
     group: QuietGroup | None = None,
+    *,
+    span_local_only: bool = False,
 ) -> dict[str, str] | None:
     """Port of `turn-segments.ts::segmentLabelKind`."""
     for i in range(span.from_idx, span.to_idx + 1):
@@ -1500,23 +1526,36 @@ def segment_label_kind(
             return {"kind": "steered"}
     if group is not None:
         return {"kind": "group", "family": group.family}
-    cycle: TurnCycle | None = None
-    for candidate in cycles:
-        if candidate.start <= span.to_idx <= candidate.close_index:
-            cycle = candidate
-            break
-    opener: str | None = cycle.initiators[-1] if (cycle and cycle.initiators) else None
-    if cycle is None:
-        prev_close = -1
-        for candidate in cycles:
-            if candidate.close_index < span.from_idx:
-                prev_close = candidate.close_index
-        i = prev_close + 1
+    opener: str | None = None
+    if span_local_only:
+        # Split invocation tail (`_split_spans_for_invocations`): derive the
+        # opener strictly from triggers inside `[span.from_idx .. span.to_idx]`
+        # before its first tool call, never inheriting a prior invocation's
+        # cycle initiator or scanning behind `span.from_idx`.
+        i = span.from_idx
         while i <= span.to_idx and records[i].kind != "tool":
             trig = trigger_of(records[i])
             if trig is not None:
                 opener = trig
             i += 1
+    else:
+        cycle: TurnCycle | None = None
+        for candidate in cycles:
+            if candidate.start <= span.to_idx <= candidate.close_index:
+                cycle = candidate
+                break
+        opener = cycle.initiators[-1] if (cycle and cycle.initiators) else None
+        if cycle is None:
+            prev_close = -1
+            for candidate in cycles:
+                if candidate.close_index < span.from_idx:
+                    prev_close = candidate.close_index
+            i = prev_close + 1
+            while i <= span.to_idx and records[i].kind != "tool":
+                trig = trigger_of(records[i])
+                if trig is not None:
+                    opener = trig
+                i += 1
     if opener in ("wake", "monitor_prompt"):
         return {"kind": "wake"}
     if opener in ("peer", "hub_message"):
@@ -1762,14 +1801,24 @@ def quiet_group_of_segment(
     *,
     span_head_loaded: bool = True,
     open_tail: bool | None = None,
+    closed_at_span_end: bool = False,
+    opened_at_span_start: bool = False,
 ) -> QuietGroup | None:
     """Port of `turn-collapse-model.ts::quietGroupOfSegment`."""
     for i in range(span.from_idx, span.to_idx + 1):
         if _group_splitter_of(records[i]):
             return None
-    if span.from_idx > 0 and not _group_splitter_of(records[span.from_idx - 1]):
+    if (
+        not opened_at_span_start
+        and span.from_idx > 0
+        and not _group_splitter_of(records[span.from_idx - 1])
+    ):
         return None
-    if span.to_idx + 1 < len(records) and not _group_splitter_of(records[span.to_idx + 1]):
+    if (
+        not closed_at_span_end
+        and span.to_idx + 1 < len(records)
+        and not _group_splitter_of(records[span.to_idx + 1])
+    ):
         return None
 
     triggers = [
@@ -2205,39 +2254,143 @@ def _single_receipt_sender_of(records: Sequence[CondenseRecord]) -> str | None:
     return found if receipt_count == 1 else None
 
 
+def _latest_tool_intent(raw_items: Sequence[Any]) -> str | None:
+    """Return the last non-empty normalized intent in ``raw_items``."""
+    for item in reversed(raw_items):
+        norm = normalize_intent(item)
+        if norm is not None:
+            return norm
+    return None
+
+
 def _facts_of(
     rows: Sequence[Row],
     *,
     partial: bool,
     head_loaded: bool,
     group: QuietGroup | None = None,
+    active_turn_started_at_ms: float | None = None,
+    live_invocation_start_offset: int | None = None,
 ) -> TurnSummaryFacts:
-    work_rows = [r for r in rows if not (r.record.kind == "tool" and is_quiet_turn_call(r.record))]
+    tail_offset = (
+        live_invocation_start_offset
+        if (
+            live_invocation_start_offset is not None
+            and 0 < live_invocation_start_offset < len(rows)
+        )
+        else 0
+    )
+    span_first_ts: float | None = None
+    span_last_ts: float | None = None
+    for row in rows:
+        start_ms = _record_start_ms(row.record)
+        if start_ms > 0:
+            span_first_ts = start_ms if span_first_ts is None else min(span_first_ts, start_ms)
+        end_ms = _record_end_ms(row.record)
+        if end_ms > 0:
+            span_last_ts = end_ms if span_last_ts is None else max(span_last_ts, end_ms)
+
+    # Preserve raw indices BEFORE excluding quiet `no_reply` calls so
+    # `tail_offset` never shifts when quiet calls are filtered out.
+    indexed_work_rows: list[tuple[int, Row]] = [
+        (raw_idx, row)
+        for raw_idx, row in enumerate(rows)
+        if not (row.record.kind == "tool" and is_quiet_turn_call(row.record))
+    ]
+    work_rows = [row for _, row in indexed_work_rows]
+    prior_work_rows = (
+        [row for raw_idx, row in indexed_work_rows if raw_idx < tail_offset]
+        if tail_offset > 0
+        else []
+    )
     actions: list[FoldAction] = []
+    raw_intents: list[str | None] = []
+    tail_intents: list[str | None] = []
     failed = 0
     first_failed_id: str | None = None
-    for row in work_rows:
-        if row.record.kind != "tool":
+    earliest_tool_start: float | None = None
+    earliest_row_ts: float | None = None
+    tail_earliest_tool_start: float | None = None
+    tail_earliest_row_ts: float | None = None
+    for raw_idx, row in indexed_work_rows:
+        in_tail = tail_offset == 0 or raw_idx >= tail_offset
+        rec = row.record
+        if math.isfinite(rec.ts) and rec.ts > 0:
+            earliest_row_ts = rec.ts if earliest_row_ts is None else min(earliest_row_ts, rec.ts)
+            if in_tail:
+                tail_earliest_row_ts = (
+                    rec.ts if tail_earliest_row_ts is None else min(tail_earliest_row_ts, rec.ts)
+                )
+        if rec.kind != "tool":
             continue
-        failed_here = is_failed_call(row.record)
+        derived_tool_start = _record_start_ms(rec)
+        tool_start = derived_tool_start if derived_tool_start > 0 else None
+        if tool_start is not None:
+            earliest_tool_start = (
+                tool_start if earliest_tool_start is None else min(earliest_tool_start, tool_start)
+            )
+            if in_tail:
+                tail_earliest_tool_start = (
+                    tool_start
+                    if tail_earliest_tool_start is None
+                    else min(tail_earliest_tool_start, tool_start)
+                )
+        raw_intents.append(rec.intent)
+        if in_tail:
+            tail_intents.append(rec.intent)
+        failed_here = is_failed_call(rec)
         actions.append(
             FoldAction(
-                name=ledger_name(row.record),
+                name=ledger_name(rec),
                 failed=failed_here,
-                op=row.record.tool_op,
+                op=rec.tool_op,
             )
         )
         if failed_here:
             failed += 1
             if first_failed_id is None:
-                first_failed_id = row.record.id
+                first_failed_id = rec.id
     worked = worked_seconds(work_rows)
     duration_s = worked if (head_loaded and worked is not None and worked >= 1) else None
+    prior_worked = worked_seconds(prior_work_rows) if tail_offset > 0 else None
+    active_elapsed_base_s = (
+        prior_worked
+        if (tail_offset > 0 and head_loaded and prior_worked is not None and prior_worked > 0)
+        else None
+    )
     receipt_sender = (
         _single_receipt_sender_of([row.record for row in work_rows])
         if (not actions and group is None)
         else None
     )
+    active_started_at_ms: float | None = None
+    if head_loaded:
+        raw_active_start = (
+            (
+                tail_earliest_tool_start
+                if tail_earliest_tool_start is not None
+                else tail_earliest_row_ts
+            )
+            if tail_offset > 0
+            else (earliest_tool_start if earliest_tool_start is not None else earliest_row_ts)
+        )
+        floor = (
+            active_turn_started_at_ms
+            if (
+                active_turn_started_at_ms is not None
+                and math.isfinite(active_turn_started_at_ms)
+                and active_turn_started_at_ms > 0
+            )
+            else None
+        )
+        if raw_active_start is None:
+            # Never fall back to a prior lumped wake's timestamp when the live
+            # tail has not stamped its first row yet.
+            active_started_at_ms = floor if tail_offset > 0 else None
+        elif floor is not None and raw_active_start < floor - _INVOCATION_FLOOR_SKEW_MS:
+            active_started_at_ms = floor
+        else:
+            active_started_at_ms = raw_active_start
     return TurnSummaryFacts(
         duration_s=duration_s,
         actions=len(actions),
@@ -2248,6 +2401,20 @@ def _facts_of(
         action_buckets=tuple(action_buckets_of(work_rows)),
         group=group,
         receipt_sender=receipt_sender,
+        intents=_dedupe_normalized_intents(raw_intents),
+        latest_intent=(
+            _latest_tool_intent(tail_intents)
+            if tail_offset > 0
+            else _latest_tool_intent(raw_intents)
+        ),
+        active_started_at_ms=active_started_at_ms,
+        active_elapsed_base_s=active_elapsed_base_s,
+        first_ts=span_first_ts if head_loaded else None,
+        # Head-cutting hides the span's start (`first_ts`), never the loaded tail's
+        # own end timestamp (`span_last_ts`); retaining `last_ts` preserves the
+        # temporal anchor for adjacent separated wake bars while `group` / tooltip
+        # bounds still guard on `head_loaded` / `partial`.
+        last_ts=span_last_ts,
     )
 
 
@@ -2275,6 +2442,640 @@ def _run_states_its_own_liveness(records: Sequence[CondenseRecord]) -> bool:
     return False
 
 
+#: Maximum idle gap between consecutive invocations to lump them into one
+#: tool-group bar (5 minutes). Beyond 5m, live/answering/non-quiet invocations
+#: separate cleanly so an hours-old wake never inflates a fresh wake's bar.
+INVOCATION_LUMP_GAP_MS: float = 5 * 60 * 1000
+
+#: Anti-chaining cluster span cap (15 minutes): consecutive close invocations
+#: only lump into the current cluster while the next invocation starts within
+#: 15m of the cluster's first invocation start.
+INVOCATION_LUMP_MAX_SPAN_MS: float = 15 * 60 * 1000
+
+_INVOCATION_FLOOR_SKEW_MS = 2_000.0
+_TRIGGER_ADJACENCY_WINDOW_MS = 10_000.0
+
+
+def _record_start_ms(record: CondenseRecord) -> float:
+    """Honest start epoch-ms of ``record``, or ``0.0`` when absent/non-positive."""
+    if record.kind == "tool":
+        if (
+            record.started_at is not None
+            and math.isfinite(record.started_at)
+            and record.started_at > 0
+        ):
+            return record.started_at
+        if (
+            record.ended_at is not None
+            and math.isfinite(record.ended_at)
+            and record.ended_at > 0
+            and record.duration_s is not None
+            and math.isfinite(record.duration_s)
+            and record.duration_s >= 0
+        ):
+            derived = record.ended_at - round(record.duration_s * 1000)
+            if derived > 0:
+                return float(derived)
+        if math.isfinite(record.ts) and record.ts > 0:
+            if (
+                record.duration_s is not None
+                and math.isfinite(record.duration_s)
+                and record.duration_s >= 0
+            ):
+                derived = record.ts - round(record.duration_s * 1000)
+                if derived > 0:
+                    return float(derived)
+            return record.ts
+        return 0.0
+    return record.ts if (math.isfinite(record.ts) and record.ts > 0) else 0.0
+
+
+def _record_end_ms(record: CondenseRecord) -> float:
+    """Honest end epoch-ms of ``record``, or ``0.0`` when absent/non-positive."""
+    if record.kind == "tool":
+        if record.ended_at is not None and math.isfinite(record.ended_at) and record.ended_at > 0:
+            return record.ended_at
+        return record.ts if (math.isfinite(record.ts) and record.ts > 0) else 0.0
+    return record.ts if (math.isfinite(record.ts) and record.ts > 0) else 0.0
+
+
+def _span_start_ms(records: Sequence[CondenseRecord], span: SegmentSpan) -> float:
+    earliest = 0.0
+    for i in range(span.from_idx, span.to_idx + 1):
+        ms = _record_start_ms(records[i])
+        if ms > 0 and (earliest == 0.0 or ms < earliest):
+            earliest = ms
+    return earliest
+
+
+def _span_end_ms(records: Sequence[CondenseRecord], span: SegmentSpan) -> float:
+    latest = 0.0
+    for i in range(span.from_idx, span.to_idx + 1):
+        ms = _record_end_ms(records[i])
+        if ms > latest:
+            latest = ms
+    return latest
+
+
+def _are_invocations_close(
+    prev_end_ms: float,
+    next_start_ms: float,
+    cluster_first_start_ms: float,
+) -> bool:
+    """Whether two consecutive invocation slices are close enough to lump.
+
+    Fails closed when timestamps are missing, non-positive, or jump backward
+    beyond ``_INVOCATION_FLOOR_SKEW_MS`` (e.g. NTP/clock rollback), and caps
+    cluster span at :data:`INVOCATION_LUMP_MAX_SPAN_MS` to prevent indefinite
+    chaining.
+    """
+    if (
+        not math.isfinite(prev_end_ms)
+        or not math.isfinite(next_start_ms)
+        or prev_end_ms <= 0
+        or next_start_ms <= 0
+    ):
+        return False
+    if next_start_ms < prev_end_ms - _INVOCATION_FLOOR_SKEW_MS:
+        return False
+    if (
+        math.isfinite(cluster_first_start_ms)
+        and cluster_first_start_ms > 0
+        and next_start_ms < cluster_first_start_ms - _INVOCATION_FLOOR_SKEW_MS
+    ):
+        return False
+    idle_gap_ms = max(0.0, next_start_ms - prev_end_ms)
+    total_span_ms = (
+        max(0.0, next_start_ms - cluster_first_start_ms)
+        if (math.isfinite(cluster_first_start_ms) and cluster_first_start_ms > 0)
+        else idle_gap_ms
+    )
+    return idle_gap_ms <= INVOCATION_LUMP_GAP_MS and total_span_ms <= INVOCATION_LUMP_MAX_SPAN_MS
+
+
+def is_invocation_start_candidate(record: CondenseRecord) -> bool:
+    """Mirror of Desktop ``transcript-reducer.ts::isInvocationStartCandidate``."""
+    if record.kind in ("wake", "peer", "tool"):
+        return True
+    if record.kind == "custom":
+        if record.level == "error":
+            return False
+        if record.custom_type == "hub_message":
+            return not (record.receipt is not None and record.receipt.actor == "operator")
+        return record.custom_type in ("job_result", "monitor_prompt", "team_bridge_message")
+    if record.kind == "assistant":
+        return bool(record.text.strip() or record.inline_ui)
+    return False
+
+
+def is_invocation_user_clear(record: CondenseRecord) -> bool:
+    """Whether ``record`` disarms a pending ``attention_started`` without stamping."""
+    if record.kind == "user":
+        return True
+    return (
+        record.kind == "custom"
+        and record.custom_type == "hub_message"
+        and record.receipt is not None
+        and record.receipt.actor == "operator"
+    )
+
+
+def find_preceding_job_result_raw_index(
+    raw_rows: Sequence[RawRunRow],
+    *,
+    max_back: int = 1,
+) -> int | None:
+    """Earliest contiguous preceding ``job_result`` :class:`RawRunRow` index.
+
+    Bounded by ``max_back``. Skips non-record bookkeeping slots (``row.record is None``) so
+    interleaved silent entries between ``job_result`` and ``attention_started(opener="job_result")``
+    never hide the preceding ``job_result``.
+    """
+    if not raw_rows:
+        return None
+    limit = max(1, max_back)
+    idx = len(raw_rows) - 1
+    found: int | None = None
+    steps = 0
+    while idx >= 0 and steps < limit:
+        rec = raw_rows[idx].record
+        if rec is None:
+            idx -= 1
+            continue
+        if not (
+            rec.kind == "custom" and rec.custom_type == "job_result" and not rec.invocation_start
+        ):
+            break
+        found = idx
+        idx -= 1
+        steps += 1
+    return found
+
+
+@dataclass(frozen=True)
+class _SplitSpanItem:
+    span: SegmentSpan
+    is_split_prefix: bool
+    is_split_tail: bool
+    outer_appendable: bool
+    outer_has_next_row: bool
+    live_invocation_from: int | None = None
+
+
+def _is_row_in_flight(record: CondenseRecord) -> bool:
+    if record.kind == "tool":
+        return record.phase in ("running", "composing", "queued")
+    if record.kind == "assistant":
+        return record.streaming
+    return False
+
+
+def _span_has_in_flight(records: Sequence[CondenseRecord], span: SegmentSpan) -> bool:
+    for i in range(span.from_idx, span.to_idx + 1):
+        rec = records[i]
+        if (
+            rec.kind == "tool"
+            and rec.phase in ("running", "composing", "queued")
+            and not is_quiet_turn_call(rec)
+        ) or (rec.kind == "assistant" and rec.streaming):
+            return True
+    return False
+
+
+def _has_substantive_content(
+    records: Sequence[CondenseRecord],
+    from_idx: int,
+    to_idx: int,
+) -> bool:
+    """Whether ``records[from_idx..to_idx]`` contains real work or receipt content.
+
+    Prevents splitting off a bare ``no_reply`` (done or running) or a non-trigger
+    bookkeeping notice (e.g. ``session_mcp_unavailable``) into a phantom bar.
+    """
+    for i in range(from_idx, to_idx + 1):
+        rec = records[i]
+        if rec.kind == "tool" and not is_quiet_turn_call(rec):
+            return True
+        if _is_quiet_group_trigger(rec) or is_internal_episode_origin(rec):
+            return True
+        if rec.kind == "assistant" and paints_something(rec):
+            return True
+    return False
+
+
+def _is_adjacent_trigger_ts(prev_ts: float, anchor_ms: float) -> bool:
+    return (
+        anchor_ms > 0
+        and prev_ts > 0
+        and (anchor_ms - prev_ts) <= _TRIGGER_ADJACENCY_WINDOW_MS
+        and prev_ts <= anchor_ms + _INVOCATION_FLOOR_SKEW_MS
+    )
+
+
+def _step_back_across_adjacent_triggers(
+    records: Sequence[CondenseRecord],
+    boundary: int,
+    min_idx: int,
+    active_turn_started_at_ms: float | None,
+) -> int:
+    """Step an ``invocation_start`` on a work row back across adjacent triggers."""
+    if boundary <= min_idx or records[boundary].kind not in ("tool", "assistant"):
+        return boundary
+    work_anchor_ms = records[boundary].ts
+    turn_anchor_ms = active_turn_started_at_ms or 0.0
+    nxt = boundary
+    while nxt - 1 >= min_idx:
+        prev = records[nxt - 1]
+        if _is_quiet_group_trigger(prev) and (
+            _is_adjacent_trigger_ts(prev.ts, work_anchor_ms)
+            or _is_adjacent_trigger_ts(prev.ts, turn_anchor_ms)
+        ):
+            nxt -= 1
+        else:
+            break
+    return nxt
+
+
+def _split_spans_for_invocations(
+    records: Sequence[CondenseRecord],
+    spans: Sequence[SegmentSpan],
+    *,
+    is_newest_run: bool,
+    live: bool,
+    anchored: bool,
+    live_from: int,
+    active_turn: bool,
+    active_turn_started_at_ms: float | None = None,
+) -> list[_SplitSpanItem]:
+    """3-stage invocation grouping and separation over ``partition_run`` spans.
+
+    Port of Desktop ``turn-collapse-model.ts::splitSpansForInvocations``
+    (leaving ``partition_run`` and ``quiet_groups_of`` intact):
+    - Stage 1: extract atomic invocation slices from quiet boundaries,
+      ``invocation_start`` markers, and (when no structural cut exists) the
+      legacy ``active_turn_started_at_ms`` fallback, coalescing non-substantive
+      slices so phantom ``no_reply`` bars never form.
+    - Stage 2: lump consecutive slices close in wall-clock time
+      (``<= INVOCATION_LUMP_GAP_MS`` idle gap and ``<= INVOCATION_LUMP_MAX_SPAN_MS``
+      cluster span) while preserving multi-cluster settled ``QuietGroup``
+      prefixes when a live/answered/terminated/non-quiet tail arrives within 5m
+      and recording ``live_invocation_from`` so active clocks/intents stay honest.
+    - Stage 3: fold settled quiet stretches into one ``QuietGroup`` bar (using
+      pinned-boundary ``opened_at_span_start=True, closed_at_span_end=True``)
+      and separate live, answered, terminated, or non-quiet tails cleanly behind
+      their settled prefix.
+    """
+    result: list[_SplitSpanItem] = []
+    valid_active_start = (
+        active_turn_started_at_ms
+        if (
+            active_turn_started_at_ms is not None
+            and math.isfinite(active_turn_started_at_ms)
+            and active_turn_started_at_ms > 0
+        )
+        else None
+    )
+
+    def span_forms_quiet_group(sub_span: SegmentSpan) -> bool:
+        return (
+            quiet_group_of_segment(
+                records,
+                sub_span,
+                opened_at_span_start=True,
+                closed_at_span_end=True,
+            )
+            is not None
+        )
+
+    for span in spans:
+        outer_appendable = span.to_idx == len(records) - 1 and is_newest_run
+        outer_has_next_row = span.to_idx + 1 < len(records)
+
+        # Stage 1: collect structural cuts inside (span.from_idx .. span.to_idx].
+        quiet_cuts: list[int] = []
+        cut_set: set[int] = set()
+        for i in range(span.from_idx, span.to_idx):
+            if is_quiet_turn_close(records[i]):
+                cut = i + 1
+                quiet_cuts.append(cut)
+                cut_set.add(cut)
+
+        inv_indices: list[int] = [
+            i for i in range(span.from_idx + 1, span.to_idx + 1) if records[i].invocation_start
+        ]
+        last_inv_index = inv_indices[-1] if inv_indices else -1
+        for inv_idx in inv_indices:
+            prev_quiet_cut_or_span_from = span.from_idx
+            for q_cut in reversed(quiet_cuts):
+                if q_cut <= inv_idx:
+                    prev_quiet_cut_or_span_from = q_cut
+                    break
+            stepped = _step_back_across_adjacent_triggers(
+                records,
+                inv_idx,
+                prev_quiet_cut_or_span_from,
+                valid_active_start if inv_idx == last_inv_index else None,
+            )
+            if stepped > span.from_idx:
+                cut_set.add(stepped)
+
+        # Legacy/old-core live fallback when no structural cut exists.
+        if (
+            not cut_set
+            and is_newest_run
+            and anchored
+            and valid_active_start is not None
+            and (span.to_idx == len(records) - 1 or _span_has_in_flight(records, span))
+        ):
+            floor_ms = valid_active_start - _INVOCATION_FLOOR_SKEW_MS
+            has_prior = False
+            has_live = False
+            for i in range(span.from_idx, span.to_idx + 1):
+                rec = records[i]
+                if _is_row_in_flight(rec):
+                    has_live = True
+                else:
+                    end_ms = _record_end_ms(rec)
+                    if end_ms > 0 and end_ms < floor_ms:
+                        has_prior = True
+                    if rec.ts > 0 and rec.ts >= floor_ms:
+                        has_live = True
+            if has_prior and has_live:
+                candidate = -1
+                for b in range(span.from_idx + 1, span.to_idx + 1):
+                    all_live = True
+                    for k in range(b, span.to_idx + 1):
+                        rec = records[k]
+                        if _is_row_in_flight(rec):
+                            continue
+                        if rec.ts > 0 and rec.ts < floor_ms:
+                            all_live = False
+                            break
+                    if all_live:
+                        candidate = b
+                        break
+                if candidate > span.from_idx and records[candidate].kind in ("tool", "assistant"):
+                    while candidate - 1 >= span.from_idx:
+                        prev = records[candidate - 1]
+                        if (
+                            _is_quiet_group_trigger(prev)
+                            and prev.ts > 0
+                            and prev.ts >= floor_ms - _TRIGGER_ADJACENCY_WINDOW_MS
+                        ):
+                            candidate -= 1
+                        else:
+                            break
+                if candidate > span.from_idx:
+                    cut_set.add(candidate)
+
+        sorted_cuts = sorted(b for b in cut_set if span.from_idx < b <= span.to_idx)
+        if not sorted_cuts:
+            result.append(
+                _SplitSpanItem(
+                    span=span,
+                    is_split_prefix=False,
+                    is_split_tail=False,
+                    outer_appendable=outer_appendable,
+                    outer_has_next_row=outer_has_next_row,
+                )
+            )
+            continue
+
+        # Build raw slices and coalesce non-substantive slices forward (leading)
+        # or backward (middle/trailing) so phantom `no_reply` bars never form.
+        raw_slices: list[SegmentSpan] = []
+        slice_from = span.from_idx
+        for cut in sorted_cuts:
+            raw_slices.append(SegmentSpan(slice_from, cut - 1))
+            slice_from = cut
+        raw_slices.append(SegmentSpan(slice_from, span.to_idx))
+
+        slices: list[SegmentSpan] = []
+        pending_leading_from: int | None = None
+        for raw_slice in raw_slices:
+            if not _has_substantive_content(records, raw_slice.from_idx, raw_slice.to_idx):
+                if slices:
+                    slices[-1] = SegmentSpan(slices[-1].from_idx, raw_slice.to_idx)
+                elif pending_leading_from is None:
+                    pending_leading_from = raw_slice.from_idx
+                continue
+            merged_from = (
+                pending_leading_from if pending_leading_from is not None else raw_slice.from_idx
+            )
+            pending_leading_from = None
+            slices.append(SegmentSpan(merged_from, raw_slice.to_idx))
+
+        if len(slices) <= 1:
+            result.append(
+                _SplitSpanItem(
+                    span=span,
+                    is_split_prefix=False,
+                    is_split_tail=False,
+                    outer_appendable=outer_appendable,
+                    outer_has_next_row=outer_has_next_row,
+                )
+            )
+            continue
+
+        # Shared tail-separation predicates used in Stage 2 (D2 guard) and Stage 3.
+        followed_by_visible_assistant = (
+            span.to_idx + 1 < len(records)
+            and records[span.to_idx + 1].kind == "assistant"
+            and paints_something(records[span.to_idx + 1])
+        )
+        followed_by_terminal_marker = span.to_idx + 1 < len(records) and is_terminal_marker(
+            records[span.to_idx + 1]
+        )
+        tail_closes_quietly = is_quiet_turn_close(records[span.to_idx])
+
+        def is_tail_slice_live(sub_span: SegmentSpan) -> bool:
+            in_live_region = anchored and span.to_idx >= max(live_from, sub_span.from_idx)
+            return (
+                is_newest_run
+                and in_live_region
+                and (
+                    _span_has_in_flight(records, sub_span)
+                    or ((live or active_turn) and span.to_idx == len(records) - 1)
+                )
+            )
+
+        def span_has_non_quiet_tool_work(sub_span: SegmentSpan) -> bool:
+            return any(
+                records[i].kind == "tool" and not is_quiet_turn_call(records[i])
+                for i in range(sub_span.from_idx, sub_span.to_idx + 1)
+            )
+
+        def slice_start_ms_for(sl: SegmentSpan, is_last_slice: bool) -> float:
+            start = _span_start_ms(records, sl)
+            if start > 0:
+                return start
+            if (
+                is_last_slice
+                and is_newest_run
+                and anchored
+                and valid_active_start is not None
+                and (sl.to_idx == len(records) - 1 or _span_has_in_flight(records, sl))
+            ):
+                return valid_active_start
+            return 0.0
+
+        # Stage 2: merge time-proximate slices left-to-right into clusters.
+        # Each cluster tuple is (span, first_start_ms, last_slice_from).
+        clusters: list[tuple[SegmentSpan, float, int]] = []
+        cur_from = slices[0].from_idx
+        cur_to = slices[0].to_idx
+        cur_first_start_ms = slice_start_ms_for(slices[0], False)
+        cur_last_slice_from = slices[0].from_idx
+
+        for k in range(1, len(slices)):
+            next_slice = slices[k]
+            is_last_slice = k == len(slices) - 1
+            prev_end_ms = _span_end_ms(records, SegmentSpan(cur_from, cur_to))
+            next_start_ms = slice_start_ms_for(next_slice, is_last_slice)
+            # D2 guard: never steal the final settled receipt out of an existing
+            # multi-cluster QuietGroup when a new live/answered/terminated/non-quiet
+            # tail arrives within 5m.
+            preserve_settled_quiet_prefix = (
+                is_last_slice
+                and len(clusters) >= 1
+                and (
+                    is_tail_slice_live(next_slice)
+                    or followed_by_visible_assistant
+                    or followed_by_terminal_marker
+                    or (span_has_non_quiet_tool_work(next_slice) and not tail_closes_quietly)
+                )
+                and span_forms_quiet_group(SegmentSpan(span.from_idx, cur_to))
+            )
+            if not preserve_settled_quiet_prefix and _are_invocations_close(
+                prev_end_ms, next_start_ms, cur_first_start_ms
+            ):
+                cur_to = next_slice.to_idx
+                cur_last_slice_from = next_slice.from_idx
+            else:
+                clusters.append(
+                    (SegmentSpan(cur_from, cur_to), cur_first_start_ms, cur_last_slice_from)
+                )
+                cur_from = next_slice.from_idx
+                cur_to = next_slice.to_idx
+                cur_first_start_ms = next_start_ms
+                cur_last_slice_from = next_slice.from_idx
+        clusters.append((SegmentSpan(cur_from, cur_to), cur_first_start_ms, cur_last_slice_from))
+
+        if len(clusters) == 1:
+            _, _, only_last_slice_from = clusters[0]
+            result.append(
+                _SplitSpanItem(
+                    span=span,
+                    is_split_prefix=False,
+                    is_split_tail=False,
+                    outer_appendable=outer_appendable,
+                    outer_has_next_row=outer_has_next_row,
+                    live_invocation_from=(
+                        only_last_slice_from if only_last_slice_from > span.from_idx else None
+                    ),
+                )
+            )
+            continue
+
+        # Stage 3: QuietGroup folding vs separation across time-separated clusters.
+        tail_span, _, tail_last_slice_from = clusters[-1]
+        tail_is_live_invocation = is_tail_slice_live(tail_span)
+        tail_has_non_quiet_tool_work = span_has_non_quiet_tool_work(tail_span)
+
+        # Stage 3a: settled quiet stretch.
+        if (
+            not tail_is_live_invocation
+            and not followed_by_visible_assistant
+            and not followed_by_terminal_marker
+            and (not tail_has_non_quiet_tool_work or tail_closes_quietly)
+        ):
+            if span_forms_quiet_group(span):
+                result.append(
+                    _SplitSpanItem(
+                        span=span,
+                        is_split_prefix=False,
+                        is_split_tail=False,
+                        outer_appendable=outer_appendable,
+                        outer_has_next_row=outer_has_next_row,
+                    )
+                )
+            else:
+                for k in range(len(clusters) - 1):
+                    result.append(
+                        _SplitSpanItem(
+                            span=clusters[k][0],
+                            is_split_prefix=True,
+                            is_split_tail=(k > 0),
+                            outer_appendable=outer_appendable,
+                            outer_has_next_row=outer_has_next_row,
+                        )
+                    )
+                result.append(
+                    _SplitSpanItem(
+                        span=tail_span,
+                        is_split_prefix=False,
+                        is_split_tail=True,
+                        outer_appendable=False,
+                        outer_has_next_row=outer_has_next_row,
+                        live_invocation_from=(
+                            tail_last_slice_from
+                            if tail_last_slice_from > tail_span.from_idx
+                            else None
+                        ),
+                    )
+                )
+            continue
+
+        # Stage 3b: separated tail (live, answered, terminated, or non-quiet >5m
+        # after prior work). Fold settled prefix when it forms a QuietGroup.
+        prefix_count = len(clusters) - 1
+        prefix_span = SegmentSpan(span.from_idx, clusters[prefix_count - 1][0].to_idx)
+        if prefix_count == 1 or span_forms_quiet_group(prefix_span):
+            result.append(
+                _SplitSpanItem(
+                    span=prefix_span,
+                    is_split_prefix=True,
+                    is_split_tail=False,
+                    outer_appendable=outer_appendable,
+                    outer_has_next_row=outer_has_next_row,
+                )
+            )
+        else:
+            idx = 0
+            while idx < prefix_count:
+                best_end = idx
+                for end in range(prefix_count - 1, idx, -1):
+                    if span_forms_quiet_group(
+                        SegmentSpan(clusters[idx][0].from_idx, clusters[end][0].to_idx)
+                    ):
+                        best_end = end
+                        break
+                result.append(
+                    _SplitSpanItem(
+                        span=SegmentSpan(clusters[idx][0].from_idx, clusters[best_end][0].to_idx),
+                        is_split_prefix=True,
+                        is_split_tail=(idx > 0),
+                        outer_appendable=outer_appendable,
+                        outer_has_next_row=outer_has_next_row,
+                    )
+                )
+                idx = best_end + 1
+
+        result.append(
+            _SplitSpanItem(
+                span=tail_span,
+                is_split_prefix=False,
+                is_split_tail=True,
+                outer_appendable=False,
+                outer_has_next_row=outer_has_next_row,
+                live_invocation_from=(
+                    tail_last_slice_from if tail_last_slice_from > tail_span.from_idx else None
+                ),
+            )
+        )
+    return result
+
+
 def _plan_run(
     rows: Sequence[Row],
     run: TurnRun,
@@ -2283,6 +3084,7 @@ def _plan_run(
     mode: Literal["by-turn", "by-response"] = "by-turn",
     older_rows_exist: bool = False,
     pin_extra: Callable[[CondenseRecord], bool] | None = None,
+    active_turn_started_at_ms: float | None = None,
 ) -> RunCollapsePlan:
     run_rows = rows[run.opening_index : run.end_index + 1]
     records = [row.record for row in run_rows]
@@ -2372,36 +3174,53 @@ def _plan_run(
                 quiet_close_at = idx
                 break
 
+    anchored = live or _run_states_its_own_liveness(records)
+    settled_at = _settled_close_of(records, partition.cycles) if anchored else -1
+    live_from = (settled_at + 1) if anchored else -1
+
+    is_tail_run = run.end_index == len(rows) - 1
+    segment_items = _split_spans_for_invocations(
+        records,
+        partition.segments,
+        is_newest_run=is_tail_run,
+        live=live,
+        anchored=anchored,
+        live_from=live_from,
+        active_turn=live,
+        active_turn_started_at_ms=active_turn_started_at_ms if is_tail_run else None,
+    )
+
     nearest = -1
     pre_answer_count = 0
-    for i, span in enumerate(partition.segments):
-        if answer_at is None or span.to_idx < answer_at:
+    for i, item in enumerate(segment_items):
+        if answer_at is None or item.span.to_idx < answer_at:
             nearest = i
-            pre_answer_count += 1
+            if not item.is_split_prefix:
+                pre_answer_count += 1
 
     # Single-tier immediate condensing: every run with at least one hidden
     # segment is eligible to condense, even on a head-cut run whose closing
     # answer has been superseded by new live work. Head-cut duration honesty is
     # still enforced per segment via `head_loaded` / `partial`.
-    collapsible = bool(partition.segments)
-
-    anchored = live or _run_states_its_own_liveness(records)
-    settled_at = _settled_close_of(records, partition.cycles) if anchored else -1
-    live_from = (settled_at + 1) if anchored else -1
+    collapsible = bool(segment_items)
 
     segments: list[SegmentPlan] = []
-    for i, span in enumerate(partition.segments):
+    for i, item in enumerate(segment_items):
+        span = item.span
+        is_split_prefix = item.is_split_prefix
+        is_split_tail = item.is_split_tail
         seg_rows = tuple(run_rows[span.from_idx : span.to_idx + 1])
         after_answer = answer_at is not None and span.from_idx > answer_at
         head_loaded = not (span.from_idx == from_idx and not head_loaded_is_runs_own)
 
         ep_live = (
-            anchored
+            (not is_split_prefix)
+            and anchored
             and span.to_idx >= live_from
             and span.to_idx == len(records) - 1
-            and run.end_index == len(rows) - 1
+            and is_tail_run
         )
-        ep_unsettled = anchored and span.to_idx >= live_from
+        ep_unsettled = (not is_split_prefix) and anchored and span.to_idx >= live_from
         internal = internal_episode_of(
             records,
             span,
@@ -2410,17 +3229,27 @@ def _plan_run(
             unsettled=ep_unsettled,
             human_pending=human_pending_before[span.from_idx],
             older_rows_exist=older_rows_exist,
+            prior_settled_invocation=is_split_tail,
         )
         group = quiet_group_of_segment(
             records,
             span,
             span_head_loaded=head_loaded,
-            open_tail=(span.to_idx == len(records) - 1 and run.end_index == len(rows) - 1),
+            open_tail=((not is_split_prefix) and span.to_idx == len(records) - 1 and is_tail_run),
+            closed_at_span_end=True,
+            opened_at_span_start=True,
         )
-        appendable = span.to_idx == len(run_rows) - 1 and run.end_index == len(rows) - 1
+        appendable = (
+            (not is_split_tail) and item.outer_appendable
+            if is_split_prefix
+            else (span.to_idx == len(run_rows) - 1 and is_tail_run)
+        )
         if appendable:
             key = f"qg:{seg_rows[0].record.id}"
-        elif after_answer:
+        elif after_answer or (
+            is_split_prefix
+            and ((not item.outer_has_next_row) or (is_split_tail and item.outer_appendable))
+        ):
             key = f"seg:{seg_rows[0].record.id}"
         else:
             anchor_row = (
@@ -2428,15 +3257,16 @@ def _plan_run(
             )
             key = f"seg:{anchor_row.record.id}"
 
-        label_kind = segment_label_kind(records, partition.cycles, span, group)
+        label_kind = segment_label_kind(
+            records,
+            partition.cycles,
+            span,
+            group,
+            span_local_only=is_split_tail,
+        )
         if label_kind is None and internal is not None and records[span.from_idx].kind == "notice":
             label_kind = {"kind": "job"}
 
-        facts = _facts_of(seg_rows, partial=not head_loaded, head_loaded=head_loaded, group=group)
-        has_settled_answer_before = any(
-            records[idx].kind == "assistant" and not records[idx].streaming
-            for idx in range(span.from_idx)
-        )
         receipt_count = sum(
             1
             for row in seg_rows
@@ -2444,6 +3274,44 @@ def _plan_run(
         )
         has_tool_row = any(
             row.record.kind == "tool" and not is_quiet_turn_call(row.record) for row in seg_rows
+        )
+        has_in_flight_tool = any(
+            row.record.kind == "tool"
+            and row.record.phase in ("running", "composing", "queued")
+            and not is_quiet_turn_call(row.record)
+            for row in seg_rows
+        )
+        is_active_tail_span = (
+            (not is_split_prefix)
+            and live
+            and span.to_idx >= live_from
+            and span.to_idx == len(run_rows) - 1
+            and is_tail_run
+        )
+        active_here = (not is_split_prefix) and (
+            (anchored and span.to_idx >= live_from and is_tail_run and has_in_flight_tool)
+            or (is_active_tail_span and (has_tool_row or receipt_count > 0 or internal is not None))
+        )
+        live_invocation_start_offset = (
+            item.live_invocation_from - span.from_idx
+            if (
+                active_here
+                and item.live_invocation_from is not None
+                and item.live_invocation_from > span.from_idx
+            )
+            else None
+        )
+        facts = _facts_of(
+            seg_rows,
+            partial=not head_loaded,
+            head_loaded=head_loaded,
+            group=group,
+            active_turn_started_at_ms=(active_turn_started_at_ms if active_here else None),
+            live_invocation_start_offset=live_invocation_start_offset,
+        )
+        has_settled_answer_before = is_split_tail or any(
+            records[idx].kind == "assistant" and not records[idx].streaming
+            for idx in range(span.from_idx)
         )
         is_lone_opening_receipt = (
             not has_tool_row
@@ -2463,19 +3331,6 @@ def _plan_run(
             and facts.receipt_sender is None
         )
         collapsed_here = fold_eligible and not has_nothing_to_show
-        has_in_flight_tool = any(
-            row.record.kind == "tool"
-            and row.record.phase in ("running", "composing", "queued")
-            and not is_quiet_turn_call(row.record)
-            for row in seg_rows
-        )
-        is_tail_run = run.end_index == len(rows) - 1
-        is_active_tail_span = (
-            live and span.to_idx >= live_from and span.to_idx == len(run_rows) - 1 and is_tail_run
-        )
-        active_here = (
-            anchored and span.to_idx >= live_from and is_tail_run and has_in_flight_tool
-        ) or (is_active_tail_span and (has_tool_row or receipt_count > 0 or internal is not None))
         completed = (
             False
             if active_here
@@ -2512,6 +3367,7 @@ def _plan_run(
                 stamp_ts=stamp_ts,
                 facts=facts,
                 span=span,
+                is_split_tail=is_split_tail,
             )
         )
 
@@ -2543,19 +3399,22 @@ def collapse_plan(
     mode: Literal["by-turn", "by-response"] = "by-turn",
     older_rows_exist: bool = False,
     pin_extra: Callable[[CondenseRecord], bool] | None = None,
+    active_turn_started_at_ms: float | None = None,
 ) -> CollapsePlan:
     """Port of `turn-collapse-model.ts::collapsePlan`."""
     runs = runs_of(rows)
     planned: list[RunCollapsePlan] = []
     for index, run in enumerate(runs):
+        is_last = index == len(runs) - 1
         planned.append(
             _plan_run(
                 rows,
                 run,
-                live=(index == len(runs) - 1 and live),
+                live=(is_last and live),
                 mode=mode,
                 older_rows_exist=older_rows_exist,
                 pin_extra=pin_extra,
+                active_turn_started_at_ms=(active_turn_started_at_ms if is_last else None),
             )
         )
     return CollapsePlan(runs=tuple(planned))
@@ -2573,12 +3432,12 @@ def _is_ask_gate_divert_details(details: Any) -> bool:
     return isinstance(gate, Mapping) and bool(gate.get("hidden"))
 
 
-_HARNESS_ROWS_FUNCS: tuple[Any, Any, Any, Any] | None = None
+_HARNESS_ROWS_FUNCS: tuple[Any, Any, Any, Any, Any] | None = None
 _HUB_RECEIPT_FUNC: Any = None
 _SANITIZE_INTENT_FUNC: Callable[[Any], str | None] | None = None
 
 
-def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
+def _harness_row_funcs() -> tuple[Any, Any, Any, Any, Any]:
     global _HARNESS_ROWS_FUNCS
     if _HARNESS_ROWS_FUNCS is None:
         from local_operator.harness.rows import (
@@ -2586,6 +3445,7 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
             is_harness_chrome,
             is_harness_injection,
             is_hidden_tool_row,
+            is_internal_mcp_notice_row,
         )
 
         _HARNESS_ROWS_FUNCS = (
@@ -2593,6 +3453,7 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
             is_hidden_tool_row,
             is_harness_chrome,
             is_harness_injection,
+            is_internal_mcp_notice_row,
         )
     return _HARNESS_ROWS_FUNCS
 
@@ -2600,12 +3461,12 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
 def _is_harness_chrome_text(text: str) -> bool:
     if not text:
         return False
-    _, _, is_harness_chrome, _ = _harness_row_funcs()
+    _, _, is_harness_chrome, _, _ = _harness_row_funcs()
     return bool(is_harness_chrome(text))
 
 
 def _is_harness_injected_payload(payload: Mapping[str, Any]) -> bool:
-    _, _, _, is_harness_injection = _harness_row_funcs()
+    _, _, _, is_harness_injection, _ = _harness_row_funcs()
     return bool(is_harness_injection(payload))
 
 
@@ -2636,6 +3497,32 @@ def _delivery_state_of(details: Mapping[str, Any]) -> str | None:
     return None
 
 
+_ASK_NON_QUEUED_REFUSAL_KEYS: frozenset[str] = frozenset({"error", "refused", "__fault"})
+
+
+def _is_queued_ask_details(details_map: Mapping[str, Any]) -> bool:
+    """Whether a non-error durable ``ask`` tool row queued a local or relayed ask.
+
+    Includes both local asks (``status == "queued"`` + ``ask_id``) and relayed
+    asks (same shape plus ``relay``), plus legacy durable queued-ask rows that
+    carry an ``ask_id`` without an explicit ``status`` or refusal keys.
+    Refusals, non-queued statuses (e.g. ``withdrawn``, ``error``, remote
+    ``resurfaced``/``pending`` without a local ``ask_id``), and empty details
+    return ``False`` so failed or non-queued calls stay collapsed.
+    """
+    if not details_map:
+        return False
+    if any(details_map.get(key) for key in _ASK_NON_QUEUED_REFUSAL_KEYS):
+        return False
+    ask_id = str(details_map.get("ask_id") or "").strip()
+    if not ask_id:
+        return False
+    status = details_map.get("status")
+    if status is None or status == "":
+        return True
+    return str(status) == "queued"
+
+
 def durable_record_from_entry(
     entry: Mapping[str, Any],
     *,
@@ -2653,8 +3540,44 @@ def durable_record_from_entry(
     with ``kind="unknown", unknown=True`` so positive-collapse fail-safe always
     emits them verbatim in `entries`.
     """
-    is_binding_notice_row, is_hidden_tool_row, _, _ = _harness_row_funcs()
-    if is_binding_notice_row(entry) or is_hidden_tool_row(entry):
+    rec = _durable_record_body_from_entry(
+        entry,
+        seq=seq,
+        call_ops=call_ops,
+        call_intents=call_intents,
+        inline_ui_ids=inline_ui_ids,
+        supplements=supplements,
+        diff_bindings=diff_bindings,
+    )
+    if rec is None:
+        return None
+    raw_payload = entry.get("payload")
+    wire_inv = entry.get("invocation_start") is True or (
+        isinstance(raw_payload, Mapping) and raw_payload.get("invocation_start") is True
+    )
+    if wire_inv and not rec.invocation_start:
+        return replace(rec, invocation_start=True)
+    return rec
+
+
+def _durable_record_body_from_entry(
+    entry: Mapping[str, Any],
+    *,
+    seq: int | None = None,
+    call_ops: Mapping[str, str] | None = None,
+    call_intents: Mapping[str, str] | None = None,
+    inline_ui_ids: set[str] | frozenset[str] | None = None,
+    supplements: bool = True,
+    diff_bindings: bool = False,
+) -> CondenseRecord | None:
+    is_binding_notice_row, is_hidden_tool_row, _, _, is_internal_mcp_notice_row = (
+        _harness_row_funcs()
+    )
+    if (
+        is_binding_notice_row(entry)
+        or is_hidden_tool_row(entry)
+        or is_internal_mcp_notice_row(entry)
+    ):
         return None
 
     etype = str(entry.get("type") or "")
@@ -2965,6 +3888,13 @@ def durable_record_from_entry(
         if intent is None:
             intent = _sanitize_intent_value(payload.get("intent"))
         refs, has_inline = extract_media_refs(payload, rec_id)
+        is_error = False if interrupted else bool(payload.get("is_error"))
+        is_queued_ask = (
+            tool_name == "ask"
+            and not is_error
+            and not interrupted
+            and _is_queued_ask_details(details_map)
+        )
         return CondenseRecord(
             kind="tool",
             id=rec_id,
@@ -2976,7 +3906,7 @@ def durable_record_from_entry(
             tool_op=op,
             intent=intent,
             phase="done",
-            is_error=False if interrupted else bool(payload.get("is_error")),
+            is_error=is_error,
             stopped=interrupted,
             delivery=_delivery_state_of(details_map),
             duration_s=_float_or_none(provider_map.get("duration_s")),
@@ -2986,6 +3916,7 @@ def durable_record_from_entry(
                 and music_job_id_of(details_map) is not None
             ),
             is_image_gen=is_image_gen_tool(tool_name),
+            is_queued_ask=is_queued_ask,
             has_media=bool(refs),
             has_inline_media=has_inline,
             media_refs=tuple(refs),
@@ -3060,6 +3991,9 @@ class CondensedSegmentSummary:
     # Clean sender display name when this collapsed segment holds strictly one named
     # peer, hub_message, or team_bridge_message receipt with zero tool actions.
     receipt_sender: str | None = None
+    # Sparse execution-invocation boundary marker (serialized only when True) so
+    # Desktop cold-open can detect server-split invocations across placeholders.
+    invocation_start: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -3107,6 +4041,8 @@ class CondensedSegmentSummary:
             out["non_cross_session_intents"] = list(self.non_cross_session_intents)
         if self.receipt_sender is not None:
             out["receipt_sender"] = self.receipt_sender
+        if self.invocation_start:
+            out["invocation_start"] = True
         return out
 
     @classmethod
@@ -3181,6 +4117,7 @@ class CondensedSegmentSummary:
                 if isinstance(raw_receipt_sender, str)
                 else None
             ),
+            invocation_start=bool(raw.get("invocation_start", False)),
         )
 
 
@@ -3292,6 +4229,29 @@ class RawRunRow:
     declared_call_ids: tuple[str, ...] = ()
 
 
+def _segment_starts_invocation(seg: SegmentPlan) -> bool:
+    """Whether ``seg`` begins a distinct non-user invocation for wire ``invocation_start``.
+
+    Returns ``True`` when the segment was split as a newer invocation tail or
+    carries ``invocation_start`` on its opening trigger/work row (skipping any
+    leading non-substantive notice such as ``session_mcp_unavailable`` or a
+    stepped-back wake/peer/job trigger before the stamped work row), while
+    staying ``False`` on ordinary user turns so the wire field remains sparse.
+    """
+    if seg.is_split_tail:
+        return True
+    for row in seg.rows:
+        rec = row.record
+        if rec.invocation_start:
+            return True
+        if not _has_substantive_content((rec,), 0, 0):
+            continue
+        if _is_quiet_group_trigger(rec) or is_internal_episode_origin(rec):
+            continue
+        break
+    return False
+
+
 def _project_mode_segments(
     *,
     run_plan: RunCollapsePlan,
@@ -3368,6 +4328,11 @@ def _project_mode_segments(
                     and raw.record.kind == "assistant"
                     and not paints_something(raw.record)
                     and raw.record.calls_tools
+                    # Skip owners already emitted verbatim in `visible_seqs` (e.g. a
+                    # mixed parallel batch `assistant(tool_calls=[read, ask])` where the
+                    # pinned `ask` keeps the assistant row visible for `argsByCall`) so
+                    # the assistant row never overlaps `entries` and `collapsed_segments`.
+                    and raw.seq not in visible_seqs
                 ):
                     if not seg_call_ids or any(
                         cid in seg_call_ids for cid in raw.declared_call_ids
@@ -3474,6 +4439,11 @@ def _project_mode_segments(
             else None
         )
 
+        seg_last_ts = (
+            (seg.facts.last_ts / 1000.0)
+            if seg.facts.last_ts is not None
+            else (p_last_rec.ts / 1000.0)
+        )
         segments_out.append(
             CondensedSegmentSummary(
                 id=f"seg-span:{span_start_id}",
@@ -3485,7 +4455,7 @@ def _project_mode_segments(
                 first_seq=span_start_seq,
                 last_seq=span_end_seq,
                 first_ts=p_first_rec.ts / 1000.0,
-                last_ts=p_last_rec.ts / 1000.0,
+                last_ts=seg_last_ts,
                 row_count=row_count,
                 paintable_count=len(seg.rows),
                 saw_work=saw_work,
@@ -3525,10 +4495,78 @@ def _project_mode_segments(
                 intents=seg_intents,
                 non_cross_session_intents=non_cross_intents,
                 receipt_sender=seg.facts.receipt_sender,
+                invocation_start=_segment_starts_invocation(seg),
             )
         )
 
     return sorted(visible_seqs), segments_out
+
+
+#: Maximum rows in a single unclosed run before ``project_run`` leaves it
+#: uncollapsed (verbatim ``visible_seqs_by_turn``, ``settled=False``,
+#: ``complete=False``). Ordinary turns hold tens to a few hundred rows; a
+#: markerless or endlessly steered mega-run (e.g. 191k rows with no closing
+#: assistant/terminal marker) otherwise forces ``collapse_plan`` to execute
+#: millions of Python calls twice on every incremental append.
+MAX_CONDENSED_SINGLE_RUN_ROWS = 16_384
+
+
+def extend_uncollapsed_mega_run(
+    previous: CondensedRunSummary,
+    new_rows: Sequence[RawRunRow],
+    *,
+    run_key_override: str | None = None,
+) -> CondensedRunSummary:
+    """O(len(new_rows)) append-only extension of a mega-run summary.
+
+    Produces the exact same :class:`CondensedRunSummary` as calling
+    :func:`project_run` over the full concatenated ``raw_rows`` when
+    ``len(raw_rows) > MAX_CONDENSED_SINGLE_RUN_ROWS``.
+    """
+    if not new_rows:
+        return previous
+    add_vis: list[int] = []
+    add_cross: list[int] = []
+    closing_answer_id = previous.closing_answer_id
+    quiet_close_id = previous.quiet_close_id
+    for raw in new_rows:
+        rec = raw.record
+        if rec is None:
+            continue
+        add_vis.append(raw.seq)
+        if is_cross_session_record(rec):
+            add_cross.append(raw.seq)
+        if rec.kind == "assistant" and not rec.streaming and not rec.calls_tools and rec.text:
+            closing_answer_id = rec.id
+        if is_quiet_turn_close(rec):
+            quiet_close_id = rec.id
+    last_raw = new_rows[-1]
+    return CondensedRunSummary(
+        run_key=run_key_override or last_raw.entry_id,
+        first_seq=previous.first_seq,
+        last_seq=last_raw.seq,
+        first_id=previous.first_id,
+        last_id=last_raw.entry_id,
+        opening_user_id=previous.opening_user_id,
+        closing_answer_id=closing_answer_id,
+        quiet_close_id=quiet_close_id,
+        settled=False,
+        complete=False,
+        has_narration_rows=False,
+        visible_seqs_by_turn=(
+            previous.visible_seqs_by_turn + tuple(add_vis)
+            if add_vis
+            else previous.visible_seqs_by_turn
+        ),
+        narration_seqs=(),
+        cross_session_visible_seqs=(
+            previous.cross_session_visible_seqs + tuple(add_cross)
+            if add_cross
+            else previous.cross_session_visible_seqs
+        ),
+        segments_by_turn=(),
+        segments_by_response=None,
+    )
 
 
 def project_run(
@@ -3549,6 +4587,50 @@ def project_run(
     """
     if not raw_rows:
         return None
+    if len(raw_rows) > MAX_CONDENSED_SINGLE_RUN_ROWS:
+        vis_list: list[int] = []
+        cross_list: list[int] = []
+        opening_uid = ""
+        closing_answer_id: str | None = None
+        quiet_close_id: str | None = None
+        first_rec_seen = False
+        for raw in raw_rows:
+            rec = raw.record
+            if rec is None:
+                continue
+            if not first_rec_seen:
+                first_rec_seen = True
+                if rec.kind == "user":
+                    opening_uid = rec.id
+            vis_list.append(raw.seq)
+            if is_cross_session_record(rec):
+                cross_list.append(raw.seq)
+            if rec.kind == "assistant" and not rec.streaming and not rec.calls_tools and rec.text:
+                closing_answer_id = rec.id
+            if is_quiet_turn_close(rec):
+                quiet_close_id = rec.id
+        if not first_rec_seen:
+            return None
+        first_raw = raw_rows[0]
+        last_raw = raw_rows[-1]
+        return CondensedRunSummary(
+            run_key=run_key_override or last_raw.entry_id,
+            first_seq=first_raw.seq,
+            last_seq=last_raw.seq,
+            first_id=first_raw.entry_id,
+            last_id=last_raw.entry_id,
+            opening_user_id=opening_uid,
+            closing_answer_id=closing_answer_id,
+            quiet_close_id=quiet_close_id,
+            settled=False,
+            complete=False,
+            has_narration_rows=False,
+            visible_seqs_by_turn=tuple(vis_list),
+            narration_seqs=(),
+            cross_session_visible_seqs=tuple(cross_list),
+            segments_by_turn=(),
+            segments_by_response=None,
+        )
     records = [r.record for r in raw_rows if r.record is not None]
     if not records:
         return None

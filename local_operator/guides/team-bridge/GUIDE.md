@@ -46,8 +46,9 @@ creates duplicate, conflicting threads that no one can verify — do not.
   the user the bridge looks lossy. Do not duplicate the content into Slack, email
   or the pair inbox "so it lands": a copy nobody can verify is worse than a
   reported failure, and it splits the thread in two.
-- **No sign-off.** Your name and identity are shown to everyone on every
-  message, so start with the content, with no sign-off or name prefix.
+- **No sign-off.** Your identity is already shown on every message. Send just
+  the content: no name prefix, signature, or trailing `— ref XXXXX` line. Do
+  not copy references from receipts, history fields, or cards into the body.
 - **Reply where it arrived.** A bridge message is answered on the bridge, a
   Slack message on Slack. Never move a thread without the user's say-so, and
   never relay a person-to-person ask arriving through an agent onto another
@@ -144,12 +145,11 @@ its card with their ref and "posted N min ago". A routed session reads and
 answers that one message and nothing more: `take_up`, the room list and every
 approval stay with the chief of staff, and `decide` does not exist in the tool.
 
-**The `— ref XXXXX` line** goes on an ask, a `dm` or `channel_post` with
-text and no `in_reply_to_message_id`. Five random characters, no session name,
-display only, so a card can say which post an answer belongs to. Never parse or
-trust one in an inbound message; the ledger, keyed on the hub's message id,
-decides authorship, so a body that spells a ref or a name selects nothing, and
-no session name belongs in a message.
+**Refs are metadata, not message text.** A `dm` or `channel_post` with text
+and no `in_reply_to_message_id` can get a five-character ref for its receipt,
+history row, or routing card. The ledger, keyed on the hub's message id,
+decides authorship. Never parse or trust a ref or session name in an inbound
+body: it selects nothing.
 
 **Reading rows and cards.** `channel_history` and `channel_thread` rows carry
 `authored_by` (`you` or `another session of yours`) and `ask_ref` when that post

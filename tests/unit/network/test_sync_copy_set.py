@@ -320,6 +320,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "It is never an entry of a session directory, so nothing under this name "
         "belongs in the session copy set.",
     ),
+    "local_operator/network/team_follow_publisher.py": (
+        1,
+        "``OUTBOX_FILE`` ('.follow-outbox.json') is the signed publication outbox in "
+        "the owner's registry row under ``<config>/teams/<team-id>/``. The team row "
+        "transaction commits it beside the team definition; it is not a session "
+        "directory entry and does not travel with session transfer.",
+    ),
     "local_operator/team_bridge/responders/pinned_credentials.py": (
         2,
         "``RESPONDER_ROLE_NAME`` ('radient-responder-readonly') is an IAM role name and "
@@ -332,6 +339,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "home, never a direct entry of a session directory. The file is a per-run copy "
         "of the public system trust store, rewritten by ``prepare_home`` for every run, "
         "so it must not travel with a session.",
+    ),
+    "local_operator/providers/google_ai_ultra_credentials.py": (
+        1,
+        "``_REF_PREFIX`` is the namespace of opaque references in the device's encrypted "
+        "provider credential store, not a file name. None of these keys travel with sessions.",
     ),
     "local_operator/providers/clients.py": (
         2,
@@ -556,6 +568,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "beside the slot locks it records, never an entry of a session directory. It is "
         "this machine's serialization evidence: a copy on another device would describe "
         "slots that device never held.",
+    ),
+    "local_operator/heavy_scope.py": (
+        1,
+        "``UNIT_PREFIX`` ('lop-heavy-') is the systemd transient unit-name prefix of "
+        "every heavy-job scope (``lop-heavy-<slot>-<pid>-<ms>.scope``) and what the "
+        "nested-scope check matches in /proc/self/cgroup. It names a unit in the "
+        "user's systemd manager, never a file, and is never an entry of a session "
+        "directory, so no session copy carries it.",
     ),
     "local_operator/notifications/sound.py": (
         2,
@@ -1188,6 +1208,18 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "and the tool name whose rows the desktop hides when display.hide_cross_session is "
         "on, a comparison word rather than a path",
     ),
+    "local_operator/session/index_read_model.py": (
+        2,
+        "``_BUILD_LOCK_FILENAME`` ('.build.lock') and ``_LATEST_FILENAME`` ('latest.json'): "
+        "derived companion read-model sidecars written under the store cache root "
+        "(``read-models/<sid>/``), never inside a session directory",
+    ),
+    "local_operator/session/prefix_cache.py": (
+        2,
+        "``_CACHE_DIRNAME`` ('transcript_prefix') and ``_SUFFIX`` ('.prefix.v1.bin'): "
+        "derived transcript prefix boot-cache directory and suffix under the store cache root, "
+        "never inside a session directory",
+    ),
     "local_operator/session/condensed_projection.py": (
         2,
         "``CROSS_SESSION_TOOL_NAME`` ('send') and ``_MCP_PREFIX`` ('mcp__'): tool-name "
@@ -1424,6 +1456,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``QUEUE_DIRNAME``: the queued move's directory under ``network/queue/`` — the "
         "relay-owned record keyed by session id (design note §5.4), deliberately "
         "outside ``sessions/`` and never copied",
+    ),
+    "local_operator/network/mailqueue.py": (
+        2,
+        "``QUEUE_DIRNAME`` ('mailqueue') and ``FLUSHER_MARKER`` ('.flusher'): the mesh "
+        "send queue's directory under ``network/`` and its relay-instance marker — "
+        "local-only derived metadata, referenced only inside mailqueue.py, outside "
+        "``sessions/``, and named by nothing in sync, the wire, mobility or the relay; "
+        "never copied",
     ),
     "local_operator/network/readiness.py": (
         1,

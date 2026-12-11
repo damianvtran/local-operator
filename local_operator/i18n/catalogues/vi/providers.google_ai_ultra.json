@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Đăng nhập bằng Google",
+  "providers.google_ai_ultra.oauth.client_not_configured": "Bản dựng Local Operator này chưa được cấu hình để đăng nhập Google AI Ultra.",
+  "providers.google_ai_ultra.oauth.client_changed": "Phiên đăng nhập Google AI Ultra này thuộc về một ứng dụng khách OAuth khác. Hãy đăng nhập lại.",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google không thể hoàn tất việc đăng nhập Google AI Ultra. Hãy thử lại.",
+  "providers.google_ai_ultra.inference.plan_unavailable": "Google AI Ultra không khả dụng cho tài khoản Google này. Hãy kiểm tra tài khoản và gói đăng ký.",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "Tài khoản Google này đã chạm hạn mức Google AI Ultra dành cho ứng dụng bên thứ ba. Bạn có thể tiếp tục trong Antigravity: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra không thể hoàn tất yêu cầu (HTTP {status}).",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra đã kết thúc phản hồi trước khi hoàn chỉnh.",
+  "providers.google_ai_ultra.accounts.select_help": "Chọn một tài khoản Google AI Ultra đã lưu theo ID. Tìm ID bằng lop login-status.",
+  "providers.google_ai_ultra.accounts.remove_help": "Chỉ xóa tài khoản Google AI Ultra đã lưu có ID này.",
+  "providers.google_ai_ultra.accounts.actions": "Dùng /accounts select ID để chuyển tài khoản Google AI Ultra, hoặc /accounts remove ID để đăng xuất khỏi một tài khoản.",
+  "providers.google_ai_ultra.accounts.selected": "đã chọn",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google đã báo rằng tài khoản này đã chạm hạn mức hằng tháng. Chưa rõ hạn mức hiện tại và thời điểm đặt lại.",
+  "providers.google_ai_ultra.usage.allowance_unknown": "Google không cung cấp hạn mức còn lại trước khi chạm hạn mức.",
+  "providers.google_ai_ultra.usage.monthly_allowance": "Hạn mức hằng tháng"
+}

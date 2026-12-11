@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.team_integrations",
-  "history_sha256": "9947343f4343dfe5ca8c55f2222dd101a5041317347c46ea1f06489b6b2180a9",
+  "history_sha256": "bdbdb81a0394b55274251fc47238fd65a205c57caaa2b20754e589907cd6b547",
   "entries": [
     {
       "locale": "ur",
@@ -106,6 +106,35 @@
       "status": "passed",
       "keys_audited": 24,
       "note": "Independent i18n audit of wire.team_integrations at 7b45c02e660f908d3e295b7347a488b2710ff380 (1 new key: wire.team_integrations.ask.enable_hook.question; 23 prior keys verified byte-identical to base 6c6a69162e7f). Semantic fidelity verified: 'کیا {source} آٹومیشن “{hook_name}” کو “{app_name}” کے لیے {org_name} میں آن کیا جائے؟' accurately conveys turning on the named automation for the app/org, matches sibling passive subjunctive 'کیا … کو … کیا جائے؟' frame (masculine singular 'کیا جائے' grammatically agrees with کو-marked object), matches corpus 'آن' ('turn on') and sibling 'آٹومیشن', uses typographic quotes “ ” and Urdu question mark '؟' (U+061F) per ur.md, preserves all 4 ICU placeholders ({source}, {hook_name}, {app_name}, {org_name}) with sample render verified, is NFC-normalized in logical order with 0 manual bidi controls; TUI localized_display projection verified balanced RLI/LRI/PDI and byte-identical strip_display_controls round-trip. 0 BLOCKER, 0 MAJOR, 0 MINOR, 0 NIT. No rendered RTL UI frame or native-speaker review claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "2c6ebcacccd4dd5550f86e193aec7763e2f726290dbde81953b11e384f4c993c",
+      "target_sha256": "322a81883dd9f4aecc625e8cb5e3c08704d29452b618bd12a08ccef30352d234",
+      "context_sha256": "223c51a67e239cc3d6bbe9fd03ae77270be70998b7c8e24a67f8616b791a0f9a",
+      "translator": {
+        "agent": null,
+        "model": null,
+        "date": "2026-12-06",
+        "provenance": "Translated in commit c3738c6078f7e862407a41e51da05376d18e9ce8 on feat/team-integrations-update-channel (2026-12-06); translator agent/session and model were not named in the commit message or audit brief. The auditor authored no catalogue bytes."
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev, acting as independent i18n auditor; fresh context, wrote no catalogue bytes)",
+        "session": "dae2f1ad31c9",
+        "model": "openai/gpt-6.2-sol",
+        "fallback": "none observed in this session",
+        "date": "2026-12-06",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_audited": 26,
+      "note": "Independent delta audit at c3738c6078f7e862407a41e51da05376d18e9ce8: ask.details.settings and ask.update_channel.question; 24 prior message values equal to base ca02db929c4. Both preserve exact ICU arguments, channel/app/org scope, neutral decision wording, and the unchanged technical diff; NFC and no manual bidi controls. Neutral sibling کیا … کی جائیں؟ with feminine plural agreement on ترتیبات, Urdu question mark and typographic app quotes. Explicit localized_display projection gave 4 RLI, 4 LRI and 8 PDI across the four card lines; each line balanced, stripping restored the original UTF-8 bytes, and the English-source control was unchanged. Verified render_message and actual ask_question(AskCopy(op=\"update_channel\", ...)) for localized titles, settings and cancel-first options in a synthetic isolated process with preview eligibility. No native speaker review or rendered terminal shaping claimed."
     }
   ]
 }

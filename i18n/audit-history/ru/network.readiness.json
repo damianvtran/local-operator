@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "network.readiness",
+  "history_sha256": "592929aacc50f7c764b4466d11a9b52ed9250d573db24d9c2667de785e88e7dc",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "network.readiness",
+      "source_sha256": "5a8a552f0376a46fcb05a93d21c6ffb652ed0d242bcd97d53fc6bb738f5bbfbb",
+      "translation_sha256": "9c85ace663e4b6a02276ee0073edecc51fa6c026b185acedfcd0cedf1749f95d",
+      "context_sha256": "5d7eda61f7ab896d91df9d180fbd6552ccda4922022d0b3370adcd517d19570f",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "run_id": "9f1d0276e549"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "run_id": "8d53d4ef4363",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "findings": 0,
+        "minor": 0
+      },
+      "status": "passed",
+      "note": "Independent one-key audit: references present only, usability unverified. Synthetic readiness row, false/unknown controls and catalogue check passed."
+    }
+  ]
+}

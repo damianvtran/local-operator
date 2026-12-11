@@ -58,13 +58,14 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from local_operator.atomic_files import atomic_write_text
 from local_operator.session.approval_policy import OVERRIDE_FILENAME
 from local_operator.session.runtime.artefact_names import SIGNAL_REFUSALS_NAME
 
 if TYPE_CHECKING:
+    from local_operator.network.audit import AuditLog
     from local_operator.network.relay import RelayServer
 
 logger = logging.getLogger(__name__)
@@ -428,6 +429,11 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # them lazily, so they are never copied.
     ".inbox-write.lock": "a transport lock owned by this device's spool writers",
     ".inbox-reader.lock": "a transport lock owned by this device's spool reader",
+    # THE ASK LOG'S WINDOWS WRITER LOCK (``asks/store.ASKS_LOCK_NAME``): a sidecar
+    # whose single locked byte is the cross-process claim "a writer on THIS device
+    # is inside the append". Only created where ``flock`` does not exist; copying
+    # it would carry a claim with no owner.
+    "asks.jsonl.lock": "a per-device ask-log writer lock, meaningful only where it was taken",
     # ``mobility.ARRIVAL_NOTE_MARKER``: "this device already spooled the arrival
     # note for move <epoch>". A fact about THIS device's inbox, keyed by one move's
     # lease epoch; carried on, it would only be a stale epoch the next device's own
@@ -500,6 +506,16 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # device's.
     "mesh.json": "the ownership stamp, rewritten by whoever adopts the copy",
     "local-team-binding.json": "local authority journal, never inherited from a peer",
+    # ``resume.TEAM_STATE_SIDECAR_NAME``: whether THIS device's runtime last saw the
+    # named team in force. An observation about a run here, like the run records
+    # above: a destination re-verifies the team on adopt and journals its own,
+    # and a carried "attached" would vouch for a restore that never ran there.
+    "team-state.json": "this device's runtime's team-attachment observation; re-observed on adopt",
+    # ``move_team.REDERIVATION_JOURNAL_NAME``: the audit trail of re-derivations
+    # of that local binding. It describes a binding that does not travel, and an
+    # arrival is re-attested strictly (never re-derived), so a copy would audit
+    # nothing the destination holds.
+    "team-rederivations.jsonl": "audit of this device's local team binding re-derivations",
     # Describes a replica, means nothing inside a session.
     REPLICA_CURSOR_NAME: "the replica cursor, which is about this device's copy",
     # The DESKTOP sidebar's destination layout (``server.sidebar_layout``): which
@@ -3757,6 +3773,22 @@ def sync_from(
     a copy to a device that had already been handed the id, and made a REFUSED move
     mutate the source's stamp (review round 1, MINOR 1).
     """
+    # Include every reply, even an abandoned/replanned attempt: a later recovery
+    # cannot retroactively make a degraded span durable. A wholly silent old owner
+    # is distinct from an upgraded owner that could not account for some replies.
+    statuses: set[str] = set()
+
+    def ask_replica(frame: dict[str, Any]) -> dict[str, Any]:
+        reply = ask(frame)
+        status = reply.get("audit_status")
+        if "audit_status" not in reply:
+            statuses.add("legacy")
+        elif isinstance(status, str) and status in _REPLICA_AUDIT_STATUSES:
+            statuses.add(status)
+        else:
+            statuses.add("unconfirmed")
+        return reply
+
     _session_component(session_id)
     destination = Path(into) if into is not None else replica_dir(root, session_id)
     blobs = Path(attachments_root) if attachments_root is not None else destination
@@ -3782,7 +3814,7 @@ def sync_from(
             result = pull(
                 root,
                 session_id,
-                ask=ask,
+                ask=ask_replica if purpose == "replica" else ask,
                 dest_dir=destination,
                 attachments_root=blobs,
                 have=have,
@@ -3798,6 +3830,17 @@ def sync_from(
             last = exc
             cursor = None
             continue
+        audit_result: dict[str, str] = {}
+        if purpose == "replica":
+            if "degraded" in statuses:
+                status = "degraded"
+            elif statuses == {"audited"}:
+                status = "audited"
+            elif statuses == {"legacy"}:
+                status = "legacy"
+            else:
+                status = "unconfirmed"
+            audit_result["audit_status"] = status
         if write_cursor:
             write_replica_cursor(
                 root,
@@ -3811,6 +3854,7 @@ def sync_from(
                     "attachments": result.attachments,
                     "transcript_mode": result.transcript_mode,
                     "last_synced_at": time.time(),
+                    **audit_result,
                     # WHAT THIS DEVICE CAN ATTEST TO, member by member, and the digest of
                     # that set. The cursor used to record the transcript alone, so a
                     # recovery promoted a replica with a CORRUPTED ``title.json`` (review
@@ -3832,6 +3876,7 @@ def sync_from(
             "attachments": result.attachments,
             "mode": result.transcript_mode,
             "cursor": result.cursor,
+            **audit_result,
         }
     raise last or SyncRefused("stale_plan", "the conversation kept changing while it was copied")
 
@@ -4726,6 +4771,231 @@ def _release_registration(kind: str, server: "RelayServer", thread: threading.Th
 # ---------------------------------------------------------------------------
 
 
+_REPLICA_AUDIT_EVENT = "session.replica.admitted"
+_REPLICA_AUDIT_STATUSES = ("audited", "degraded", "unconfirmed")
+# audit.py's reference writer measurements: 115 ms max durable append (n=200)
+# and 32 ms max full rotation (n=5). Leave headroom for both plus host/CI fsync
+# and thread-scheduling jitter so healthy writers do not spuriously degrade,
+# while staying well below audit.py's 5 s file lock wait and the 60 s sync RPC.
+_REPLICA_AUDIT_WAIT_S = 1.5
+
+
+def _replica_audit_eligible(server: RelayServer, session_id: str) -> bool:
+    from local_operator.session.placement import (
+        HandoffJournalUnreadable,
+        handoff_in_flight,
+    )
+
+    # A whole move plan can hash to the same id as a replica plan (no torn tail).
+    # The source's own handoff state, not that digest or a peer's purpose claim,
+    # excludes moves, including one that starts after the replica plan was issued.
+    try:
+        return handoff_in_flight(server.root, session_id) is None
+    except (HandoffJournalUnreadable, UnicodeError):
+        # A journal we cannot interpret cannot substantiate replica coverage.
+        return False
+
+
+@dataclass
+class _ReplicaAdmission:
+    starts: dict[str, int]
+    plan_audited: bool
+    healthy: bool
+    next_span: tuple[str, int] | None = None
+    span_audited: bool = False
+    missed: bool = False
+    retry_after: float = 0.0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _replica_audit_healthy(server: RelayServer) -> bool:
+    try:
+        return server.audit.admits_required()
+    except Exception:  # noqa: BLE001 — an unavailable writer is not an authorization failure
+        return False
+
+
+class _ReplicaAuditSlot:
+    """One in-flight admission per source handler, with no waiting work queue."""
+
+    def __init__(self, server: RelayServer) -> None:
+        self._server = server
+        self._slot = threading.Lock()
+        self._writer: AuditLog | None = None
+
+    def healthy(self) -> bool:
+        writer = self._writer
+        return _replica_audit_healthy(self._server) and (writer is None or writer.admits_required())
+
+    def record(self, peer: str, session_id: str, phase: Literal["plan", "fetch", "verify"]) -> bool:
+        from local_operator.network.audit import AuditEvent
+
+        if not self._slot.acquire(blocking=False):
+            return False
+        confirmed = threading.Event()
+        finished = threading.Event()
+
+        def write() -> None:
+            try:
+                if self._writer is None:
+                    self._writer = self._server.audit.replica_admission_writer()
+                if self.healthy() and self._writer.record_required(
+                    AuditEvent(
+                        event=_REPLICA_AUDIT_EVENT,
+                        actor=peer,
+                        subject=session_id,
+                        outcome="ok",
+                        detail={"phase": phase},
+                    )
+                ):
+                    confirmed.set()
+            except Exception:  # noqa: BLE001 — audit loss cannot refuse an authorized refresh
+                logger.warning("sync: replica admission audit could not be confirmed")
+            finally:
+                self._slot.release()
+                finished.set()
+
+        # A filesystem call can stay pending past the reply deadline. Keep that
+        # call off the shared relay pool and retain its slot until it really ends.
+        # A daemon is deliberate: an uninterruptible write must not join at exit.
+        try:
+            threading.Thread(target=write, name="mesh-replica-audit", daemon=True).start()
+        except RuntimeError:
+            self._slot.release()
+            return False
+        # The outcome belongs to this reply alone; a late row cannot upgrade it.
+        return finished.wait(_REPLICA_AUDIT_WAIT_S) and confirmed.is_set()
+
+
+def _replica_link_id(link: Any) -> str | None:
+    link_id = getattr(link, "link_id", None)
+    return link_id if isinstance(link_id, str) and link_id else None
+
+
+def _replica_actor_id(link: Any) -> str | None:
+    device_id = getattr(link, "device_id", None)
+    return device_id if isinstance(device_id, str) and device_id else None
+
+
+class _ReplicaAdmissions:
+    """Evidence only, never authority to serve. Auth runs before the sync handler.
+
+    Only an owner-built replica plan, scoped to its authenticated link and session,
+    can provide continuation evidence. Eviction loses evidence, not availability.
+    The existing transfer-plan cache already bounds the number of retained plans.
+    """
+
+    def __init__(self, server: RelayServer) -> None:
+        self.server = server
+        self.writer = _ReplicaAuditSlot(server)
+        self.plans: OrderedDict[tuple[str, str, str], _ReplicaAdmission] = OrderedDict()
+        self.lock = threading.Lock()
+
+    def plan(self, link: Any, frame: dict[str, Any], reply: dict[str, Any]) -> None:
+        session_id = str(frame["session_id"])
+        purpose = str(frame.get("purpose") or "replica")
+        link_id = _replica_link_id(link)
+        actor = _replica_actor_id(link)
+        if link_id is None:
+            # A caller without a link identity cannot scope continuation evidence.
+            if purpose == "replica":
+                reply["audit_status"] = "unconfirmed"
+            return
+        key = (link_id, session_id, str(reply["plan_id"]))
+        if (
+            purpose != "replica"
+            or actor is None
+            or not _replica_audit_eligible(self.server, session_id)
+        ):
+            with self.lock:
+                self.plans.pop(key, None)
+            if purpose == "replica":
+                reply["audit_status"] = "unconfirmed"
+            return
+        transcript = reply["transcript"]
+        starts = {str(item["name"]): 0 for item in (*reply["items"], *reply["attachments"])}
+        starts[TRANSCRIPT_NAME] = int(transcript["prefix_bytes"])
+        audited = self.writer.healthy() and self.writer.record(actor, session_id, "plan")
+        healthy = self.writer.healthy()
+        state = _ReplicaAdmission(
+            starts, audited and healthy, healthy, missed=healthy and not audited
+        )
+        with self.lock:
+            self.plans[key] = state
+            self.plans.move_to_end(key)
+            while len(self.plans) > _PLAN_CACHE_MAX:
+                self.plans.popitem(last=False)
+        reply["audit_status"] = "audited" if state.plan_audited else "degraded"
+
+    def span(
+        self,
+        link: Any,
+        frame: dict[str, Any],
+        reply: dict[str, Any],
+        phase: Literal["fetch", "verify"],
+    ) -> None:
+        link_id = _replica_link_id(link)
+        if link_id is None:
+            return
+        session_id = str(frame["session_id"])
+        key = (link_id, session_id, str(frame.get("plan_id") or ""))
+        with self.lock:
+            state = self.plans.get(key)
+        if state is None:
+            # Nobody proved this was a replica plan. Do not apply its audit policy
+            # or change the move/legacy reply. A new holder sees missing evidence.
+            return
+        name = str(frame.get("name") or "")
+        actor = _replica_actor_id(link)
+        with state.lock:
+            if (
+                actor is None
+                or name not in state.starts
+                or not _replica_audit_eligible(self.server, session_id)
+                or _plan_whole_transcript(self.server.root, session_id, key[2])
+            ):
+                with self.lock:
+                    if self.plans.get(key) is state:
+                        del self.plans[key]
+                reply["audit_status"] = "unconfirmed"
+                return
+            healthy = self.writer.healthy()
+            if not healthy:
+                state.missed = False
+                state.retry_after = 0.0
+            if phase == "fetch":
+                offset = int(reply["offset"])
+                previous = state.next_span
+                contiguous = previous == (name, offset)
+                planned = (previous is None or previous[0] != name) and state.starts[name] == offset
+                state.next_span = (name, offset + int(reply["bytes"]))
+            else:
+                # The prefix answer itself discloses evidence. Give each resume a
+                # receipt, then let it cover the contiguous bytes after that prefix.
+                contiguous = planned = False
+                state.next_span = (
+                    (name, int(frame.get("prefix_bytes") or 0)) if reply["matches"] else None
+                )
+            # A fresh resume receipt covers its continuation, not a different
+            # member whose initial plan failed. Missing evidence, even with a
+            # healthy writer, is a recovery trigger. Try the first follow-up
+            # immediately, then pace repeated misses without sleeping in the relay.
+            covered = (contiguous and state.span_audited) or (planned and state.plan_audited)
+            now = time.monotonic()
+            audited = healthy and state.healthy and covered
+            if healthy and not audited and now >= state.retry_after:
+                audited = self.writer.record(actor, session_id, phase)
+                state.retry_after = (
+                    time.monotonic() + _REPLICA_AUDIT_WAIT_S
+                    if state.missed and not audited
+                    else 0.0
+                )
+                state.missed = not audited
+            state.healthy = self.writer.healthy()
+            state.span_audited = audited and state.healthy
+            reply["audit_status"] = "audited" if state.span_audited else "degraded"
+
+
 def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[str, Any]]:
     """The ``net_sync`` handler for one relay.
 
@@ -4735,17 +5005,29 @@ def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[
     deadlock ``PeerLink.request`` refuses (build plan §0 finding 4).
     """
 
+    admissions = _ReplicaAdmissions(server)
+
     def _handle(link: Any, frame: dict[str, Any]) -> dict[str, Any]:
         phase = str(frame.get("phase") or "")
         session_id = str(frame.get("session_id") or "")
         if not session_id:
             raise _refusal("bad_request", "a sync needs a conversation id")
+        # The relay has already authorized the request against current membership
+        # and session scope. Content I/O runs off the event loop; replica audit
+        # has its own bounded admission slot and cannot hold this worker indefinitely.
+        # Only annotate successful source replies; nothing here can authorize egress.
         if phase == "plan":
-            return _plan(server, link, frame)
+            reply = _plan(server, link, frame)
+            admissions.plan(link, frame, reply)
+            return reply
         if phase == "fetch":
-            return _fetch(server, frame)
+            reply = _fetch(server, frame)
+            admissions.span(link, frame, reply, "fetch")
+            return reply
         if phase == "verify":
-            return _verify(server, frame)
+            reply = _verify(server, frame)
+            admissions.span(link, frame, reply, "verify")
+            return reply
         if phase == "available":
             # A NOTIFICATION, not a request: the holder decides whether to pull, and
             # the ack is the whole handler. IT IS NO LONGER THE WHOLE BEHAVIOUR: the

@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "providers.google_ai_ultra",
+  "history_sha256": "cc1118be5472019dbd6084a5b5436aec8d06477935f26aa9868c44d7e987cb30",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "providers.google_ai_ultra",
+      "source_sha256": "9a5d50d5fa8e79e78906d270ba8f73ce7b02b0ca220e6b7f6f3510771eb0751c",
+      "target_sha256": "8dac62d0a9dcb9301e71dcb65d2c3f71a862d359ac1f8c747c3104e892b38c8a",
+      "context_sha256": "bd5ceca29f0985a43daec0be24b74fcef0ac6b58e259b5ca8c6a5fa5392c168c",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google-vertex/gemini-4-neon",
+        "date": "2026-12-08"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session 11c6e018ae76)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "0 findings. NFC, hạn mức precedent, ứng dụng khách OAuth, tokens and placeholders verified.",
+      "head": "4377ee95bbc285b59ebe2f9023c8620b34507e87",
+      "keys_reviewed": [
+        "providers.google_ai_ultra.login.description",
+        "providers.google_ai_ultra.oauth.client_not_configured",
+        "providers.google_ai_ultra.oauth.client_changed",
+        "providers.google_ai_ultra.oauth.exchange_failed",
+        "providers.google_ai_ultra.inference.plan_unavailable",
+        "providers.google_ai_ultra.inference.allowance_exhausted",
+        "providers.google_ai_ultra.inference.request_failed",
+        "providers.google_ai_ultra.inference.stream_incomplete",
+        "providers.google_ai_ultra.accounts.select_help",
+        "providers.google_ai_ultra.accounts.remove_help",
+        "providers.google_ai_ultra.accounts.actions",
+        "providers.google_ai_ultra.accounts.selected",
+        "providers.google_ai_ultra.usage.exhaustion_observed",
+        "providers.google_ai_ultra.usage.allowance_unknown",
+        "providers.google_ai_ultra.usage.monthly_allowance"
+      ]
+    }
+  ]
+}

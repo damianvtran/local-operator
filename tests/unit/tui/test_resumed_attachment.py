@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from local_operator.agents import AgentEditFields, AgentRegistry
+from local_operator.harness.message_types import TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE
 from local_operator.resume import write_session_attachment
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
@@ -32,6 +33,7 @@ from local_operator.teams import Team, TeamRegistry
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.transcript import NoticeBlock
 from tests.unit.session.test_session import MODEL, ScriptedStream
+from tests.unit.tui.test_app_pilot import _transcript_text
 
 
 def _role_fields(**overrides: Any) -> AgentEditFields:
@@ -147,7 +149,9 @@ async def _with_history(session: Session, turns: int) -> None:
 #: renamed or deleted"; ``test_attachment_persistence.py`` pins the same string
 #: at the session layer. Pinned here too so a TUI that drops or rewrites the
 #: session's notice on adopt fails loudly instead of matching nothing.
-STALE_TEAM_NOTICE = "lopdev: team definition is unavailable; re-attach via /team"
+STALE_TEAM_NOTICE = (
+    "Team lopdev isn’t available here yet — wait for definitions to sync, then try again."
+)
 
 
 def _restore_notice(app: OperatorApp, session: Session) -> Any:
@@ -235,7 +239,8 @@ async def test_a_name_only_team_is_not_painted_and_says_why(tmp_path) -> None:
     from local_operator.session.placement import MeshStamp, write_stamp_into
 
     agents, teams = _registries(tmp_path)
-    _session(tmp_path, agents, teams)  # creates tmp_path/sess, nothing bound
+    first = _session(tmp_path, agents, teams)  # creates tmp_path/sess, nothing bound
+    await _with_history(first, 20)
     write_session_attachment(tmp_path / "sess", team="lopdev", agent="auditor", goal="")
     write_stamp_into(tmp_path / "sess", MeshStamp(session_id="sess", origin={}))
 
@@ -245,15 +250,18 @@ async def test_a_name_only_team_is_not_painted_and_says_why(tmp_path) -> None:
         return resumed
 
     app = OperatorApp(factory)
-    async with app.run_test(size=(120, 24)) as pilot:
+    async with app.run_test(size=(100, 26)) as pilot:
         await _adopted(app, pilot, resumed)
         assert app._status is not None
         assert app._status._team == ""
         assert app._status._agent_profile == ""
         assert resumed.attachment_restore_notice == (
-            "lopdev: recorded authority is unavailable; re-attach via /team"
+            "Team lopdev isn’t active here because its recorded authority couldn’t be verified. "
+            "Only the operator can re-attach it with /team lopdev."
         )
-        assert _restore_notice(app, resumed) is not None
+        # The typed copy may wrap; check the actual viewport, not string length.
+        notice = _restore_notice(app, resumed)
+        assert notice is not None and _is_on_screen(app, notice)
 
 
 @pytest.mark.asyncio
@@ -303,7 +311,7 @@ async def test_a_stale_team_leaves_the_segment_blank_and_says_why(tmp_path) -> N
         assert app._status is not None
         assert app._status._team == ""
         notices = [(n.text() or "") for n in app.query(NoticeBlock)]
-        assert any("lopdev" in text and "re-attach" in text for text in notices), notices
+        assert notices.count(STALE_TEAM_NOTICE) == 1, notices
 
 
 @pytest.mark.asyncio
@@ -678,3 +686,60 @@ async def test_the_team_listing_footer_advertises_the_detach_verb(tmp_path) -> N
             await pilot.pause()
 
         assert app._team_listing_footer() == "Send: /team <name> <message>" + authoring
+
+
+@pytest.mark.asyncio
+async def test_a_rederived_team_binding_is_announced_once_in_the_transcript(tmp_path) -> None:
+    """A team whose manager prose was rewritten after binding restores by
+    re-deriving its local binding (move_team "Local re-derivation"). The user
+    hears about it ONCE, as a durable transcript notice (so a viewer, the
+    desktop and the phone replay it too, review round 1 R1 on #4983), painted
+    by the owning TUI at ``note`` weight -- news, not a fault."""
+    agents = AgentRegistry(tmp_path)
+    lead = agents.create_agent(_role_fields(name="lead", description="Leads", tags=["role"]))
+    agents.set_agent_system_prompt(lead.id, "Original lead brief.")
+    teams = TeamRegistry(tmp_path)
+    teams.save_team(
+        Team(id="t-drift", name="drift", created_date=datetime.now(timezone.utc), manager="lead")
+    )
+
+    def stored() -> Session:
+        # Only a session stored under ``<config>/sessions/<id>`` is a local
+        # continuation candidate; ``_session``'s ``sess`` dir is not.
+        return Session(
+            model=MODEL,
+            stream_fn=ScriptedStream([[]]),
+            tools=[],
+            transcript=Transcript(tmp_path / "sessions" / "00000000d71f"),
+            system_blocks_provider=lambda: [],
+            agent_registry=agents,
+            team_registry=teams,
+        )
+
+    first = stored()
+    first.attach_team(teams.get_team_by_name("drift"))
+    agents.set_agent_system_prompt(lead.id, "Rewritten lead brief.")
+
+    resumed = stored()
+    assert resumed.active_team_name == "drift" and not resumed.attachment_restore_notice
+
+    async def factory() -> Session:
+        await resumed.async_init()
+        return resumed
+
+    app = OperatorApp(factory)
+    async with app.run_test(size=(160, 30)) as pilot:
+        await _adopted(app, pilot, resumed)
+        shown = " ".join(_transcript_text(app).split())
+    assert shown.count("Team 'drift' now uses its current local definition") == 1, shown
+    await resumed.dispose()
+
+    again = stored()
+    await again.async_init()
+    notices = [
+        m
+        for m in again.history()
+        if getattr(m, "custom_type", None) == TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE
+    ]
+    assert len(notices) == 1  # the matching reopen journals nothing new
+    await again.dispose()

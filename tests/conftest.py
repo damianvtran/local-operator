@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable
 
@@ -115,6 +115,19 @@ _AMBIENT_VARS = (
     # it can only fail verification here, but a cell asserting the queue must
     # not depend on that. Scrubbed; the re-entrancy cells set their own.
     "LOCAL_OPERATOR_HEAVY_LEASE",
+    # The heavy-scope escape hatch (``heavy_scope.SCOPE_ENV``): an inherited
+    # ``off`` would skip the scope in every cell (and ``require`` would refuse
+    # them), silently changing the containment the heavy cells assert. Scrubbed;
+    # the off/require cells set their own.
+    "LOCAL_OPERATOR_HEAVY_SCOPE",
+    # The bash tool's granted memory ceiling (``memory_guard.RESOLVED_MEMORY_MB_ENV``),
+    # which ``heavy_scope.resolve_limits`` reuses as the scope's MemoryMax. A
+    # suite launched through the bash tool or ``run_bounded`` inherits the REAL
+    # machine's grant (e.g. 3926), so a limits cell would assert the operator's
+    # ceiling instead of its own. Nothing else scrubbed it (``run_bounded`` cells
+    # only ``delenv`` it locally), so it is scrubbed here; the inherited-ceiling
+    # cells pass their own mapping or ``setenv``.
+    "LOCAL_OPERATOR_RESOLVED_MEMORY_MB",
     # The SIGINFO sensor's off-switch (``siginfo``): an inherited ``off`` would
     # disable the sensor in every cell, silently waiving what the sensor cells
     # assert. Scrubbed; the sensor-specific cells set it explicitly via
@@ -553,13 +566,15 @@ _AMBIENT_VARS = (
     "LOCAL_OPERATOR_SKILL_MAX_DEPTH",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
-    # SDK base-URL overrides read by ``model/configure.py`` for Anthropic and
-    # OpenAI (including login flavours such as ``anthropic-key`` /
-    # ``openai-api-key``). Inherited from a developer's shell or an active
-    # matched-evaluation proxy, they would redirect unit-test specs away from
-    # the registry defaults; tests covering the overrides set them explicitly.
+    # SDK base-URL overrides read by ``model/configure.py`` for Anthropic,
+    # OpenAI, and OpenRouter (including login flavours such as
+    # ``anthropic-key`` / ``openai-api-key``). Inherited from a developer's
+    # shell or an active matched-evaluation proxy, they would redirect
+    # unit-test specs away from the registry defaults; tests covering the
+    # overrides set them explicitly.
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
+    "OPENROUTER_BASE_URL",
     # The provider registry's ONLY callable ``env_keys`` resolver prefers this
     # over the API key, so leaving it ambient can flip both the value a test
     # resolves and the credential KIND reported for it.
@@ -583,6 +598,9 @@ _AMBIENT_VARS = (
     "GOOGLE_VERTEX_TOKEN_URI",
     "GOOGLE_VERTEX_OAUTH_TOKEN_URI",
     "GOOGLE_VERTEX_ALLOW_CUSTOM_TOKEN_URI",
+    # Connect with Gemini uses a distinct Desktop registration and binding.
+    "LOP_GOOGLE_AI_ULTRA_OAUTH_CLIENT_ID",
+    "LOP_GOOGLE_AI_ULTRA_OAUTH_CLIENT_SECRET",
     "XAI_API_KEY",
     # Amazon Bedrock (``providers/bedrock``). The bearer token is a live
     # credential; ``LOP_BEDROCK_AUTH`` is an ESCAPE HATCH that forces the auth
@@ -706,6 +724,10 @@ _AMBIENT_VARS = (
     # cell read the shell's value instead of the one it sets. Scrubbed, like
     # the bearer it describes.
     "LOCAL_OPERATOR_GITHUB_DIAGNOSTIC_SCOPE",
+    # Attachment store layout toggle (``session/attachments.py``): enables 2-hex-prefix
+    # shard directories on write. Inherited from an operator shell it would make flat-layout
+    # default tests write into sharded subdirectories instead.
+    "LOP_SHARD_ATTACHMENTS",
     # The OSC 8 hyperlink capability markers of the REAL terminal the suite is
     # run from (``terminals.py::is_hyperlinked``, the supplement file callouts'
     # paint decision): ``VTE_VERSION`` is exported by every VTE-based terminal
@@ -729,6 +751,15 @@ _AMBIENT_VARS = (
     # branch pass it in their own env map (``test_link_targets.py`` pins both
     # directions that way), which keeps the opt-in visible.
     "LOCAL_OPERATOR_HYPERLINKS",
+    # Built-in plugin OAuth endpoints and client overrides (``plugins/oauth.py``).
+    # Inherited from a developer's shell they would point tests at a real broker
+    # or real GCP/Entra OAuth clients and secrets; tests that exercise overrides
+    # set them explicitly via monkeypatch.
+    "LOCAL_OPERATOR_OAUTH_BROKER_URL",
+    "LOCAL_OPERATOR_GOOGLE_OAUTH_CLIENT_ID",
+    "LOCAL_OPERATOR_GOOGLE_OAUTH_CLIENT_SECRET",
+    "LOCAL_OPERATOR_MS_OAUTH_CLIENT_ID",
+    "LOCAL_OPERATOR_MS_OAUTH_TENANT_ID",
 )
 
 #: The two escape hatches that keep a test from reaching the developer's real
@@ -1455,6 +1486,19 @@ def warm_tiktoken_encoding() -> None:
         pass
 
 
+def _suspend_test_cache_recording(module_name: str) -> AbstractContextManager[None]:
+    """Pause `ci_test_cache` during `sys.modules`-gated cross-test state resets.
+
+    Suspends only when ``module_name`` is purely ambient (not already imported
+    or executed by the current test). Looks up ``tests.ci_test_cache`` lazily
+    so ordinary runs never import it.
+    """
+    mod: Any = sys.modules.get("tests.ci_test_cache")
+    if mod is None:
+        return nullcontext()
+    return mod.suspend_recording(module_name)
+
+
 @pytest.fixture(autouse=True)
 def restore_active_locale() -> Iterator[None]:
     """Give every worker's next test English copy, including cached constants.
@@ -1478,13 +1522,15 @@ def restore_active_locale() -> Iterator[None]:
     """
     text: Any = sys.modules.get("local_operator.i18n.text")
     if text is not None:
-        text.set_active_locale("en")
+        with _suspend_test_cache_recording("local_operator.i18n.text"):
+            text.set_active_locale("en")
     try:
         yield
     finally:
         text = sys.modules.get("local_operator.i18n.text")
         if text is not None:
-            text.set_active_locale("en")
+            with _suspend_test_cache_recording("local_operator.i18n.text"):
+                text.set_active_locale("en")
 
 
 @pytest.fixture(autouse=True)
@@ -1859,13 +1905,15 @@ def reset_store_maintenance() -> Iterator[None]:
     """
     mod: Any = sys.modules.get("local_operator.session_factory")
     if mod is not None:
-        mod.reset_store_maintenance_for_tests()
+        with _suspend_test_cache_recording("local_operator.session_factory"):
+            mod.reset_store_maintenance_for_tests()
     try:
         yield
     finally:
         mod = sys.modules.get("local_operator.session_factory")
         if mod is not None:
-            mod.reset_store_maintenance_for_tests()
+            with _suspend_test_cache_recording("local_operator.session_factory"):
+                mod.reset_store_maintenance_for_tests()
 
 
 @pytest.fixture(autouse=True)
@@ -1930,13 +1978,15 @@ def reset_page_cache_between_tests() -> Iterator[None]:
     """
     mod: Any = sys.modules.get("local_operator.session.page_cache")
     if mod is not None:
-        mod.reset_page_cache()
+        with _suspend_test_cache_recording("local_operator.session.page_cache"):
+            mod.reset_page_cache()
     try:
         yield
     finally:
         mod = sys.modules.get("local_operator.session.page_cache")
         if mod is not None:
-            mod.reset_page_cache()
+            with _suspend_test_cache_recording("local_operator.session.page_cache"):
+                mod.reset_page_cache()
 
 
 def _redaction_filter() -> logging.Filter | None:
@@ -2863,6 +2913,58 @@ def _capability_api() -> (
 
 
 @pytest.fixture(autouse=True)
+def _close_shared_auth_stores_after_test() -> Iterator[None]:
+    """Close process-wide shared AuthStores after each test so fds do not pile up.
+
+    ``shared_auth_store()`` caches up to ``_SHARED_STORES_MAX`` open SQLite
+    connections (each holding ``auth.db`` plus WAL/SHM descriptors) until
+    ``atexit``. Because ``isolate_environment`` gives every test a fresh config
+    root, a single xdist worker accumulates up to 32-48 descriptors across tests
+    that never reopen the same root again.
+
+    Checks ``sys.modules`` lazily and suspends ``ci_test_cache`` recording for
+    ambient hits so unrelated tests never pick up a dependency on ``auth_store``.
+    """
+    yield
+    auth_store: Any = sys.modules.get("local_operator.providers.auth_store")
+    if auth_store is not None and getattr(auth_store, "_SHARED_STORES", None):
+        with _suspend_test_cache_recording("local_operator.providers.auth_store"):
+            auth_store.close_shared_auth_stores()
+
+
+@pytest.fixture(autouse=True)
+def _reset_library_indexer_after_test() -> Iterator[None]:
+    """Stop lazily started LibraryIndexers and release idle library store keepers.
+
+    ``library.service.list_assets()`` lazily starts the process-global
+    ``LibraryIndexer`` (two daemon threads, an ``indexer.lock`` fd, and WAL
+    keeper connections on ``library.sqlite3``). ``tests/unit/library/conftest.py``
+    resets it inside that package, but tests outside it (e.g. librarian or
+    server tests) reach ``service.list_assets()`` too and otherwise leak the
+    lock fd, keeper connections, and daemon threads for the rest of the worker.
+
+    Checks ``sys.modules`` lazily and suspends ``ci_test_cache`` recording so
+    tests that never touched the library subsystem pay nothing and record no
+    spurious dependency.
+    """
+    yield
+    indexer: Any = sys.modules.get("local_operator.library.indexer")
+    if indexer is not None and (
+        getattr(indexer, "_INSTANCES", None) or getattr(indexer, "_LIVE", None)
+    ):
+        with _suspend_test_cache_recording("local_operator.library.indexer"):
+            indexer.reset_for_tests()
+    library_store: Any = sys.modules.get("local_operator.library.store")
+    if library_store is not None and getattr(library_store, "_KEEPERS", None):
+        with _suspend_test_cache_recording("local_operator.library.store"):
+            library_store.release_keepers()
+    library_metadata: Any = sys.modules.get("local_operator.library.metadata")
+    if library_metadata is not None and getattr(library_metadata, "_KEEPERS", None):
+        with _suspend_test_cache_recording("local_operator.library.metadata"):
+            library_metadata.release_keepers()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_operator_caps() -> Iterator[None]:
     """The operator capability table is process-global (issue #1310).
 
@@ -2878,13 +2980,15 @@ def _isolated_operator_caps() -> Iterator[None]:
     """
     approval: Any = sys.modules.get("local_operator.harness.approval")
     if approval is not None:
-        approval.reset_operator_caps_for_tests()
+        with _suspend_test_cache_recording("local_operator.harness.approval"):
+            approval.reset_operator_caps_for_tests()
     try:
         yield
     finally:
         approval = sys.modules.get("local_operator.harness.approval")
         if approval is not None:
-            approval.reset_operator_caps_for_tests()
+            with _suspend_test_cache_recording("local_operator.harness.approval"):
+                approval.reset_operator_caps_for_tests()
 
 
 @pytest.fixture

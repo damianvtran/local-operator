@@ -616,7 +616,7 @@ const WIRE: Record<string, WireToken> = {
 	Bi: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "team_bridge_message" }),
 	X: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "monitor_prompt" }),
 	Q: (id) =>
-		wireEntry({ id, kind: "notice", text: "t", custom_type: "session_mcp_unavailable" }),
+		wireEntry({ id, kind: "notice", text: "t", custom_type: "session_model_switch" }),
 	I: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "session_incident" }),
 	M: (id) =>
 		wireEntry({ id, kind: "notice", text: "n", details: { severity: "error" }, terminal: true }),
@@ -624,6 +624,22 @@ const WIRE: Record<string, WireToken> = {
 	O: (id) => wireEntry({ id, kind: "notice", text: "n" }),
 	C: (id) => wireEntry({ id, kind: "compaction", text: "Context" }),
 };
+
+it("keeps only genuine dialogue and notices in older relay frames and history", () => {
+	const marker = "session_mcp_unavailable";
+	const text = "[session warning] MCP server 'fixture' is unavailable";
+	const rows = [
+		wireEntry({ id: "typed", kind: "notice", custom_type: marker, text }),
+		wireEntry({ id: "quote", kind: "user", text }),
+		wireEntry({ id: "legacy", kind: "notice", details: { custom_kind: marker }, text, invocation_start: true }),
+		wireEntry({ id: "incident", kind: "notice", custom_type: "session_incident", text }),
+		wireEntry({ id: "untyped", kind: "notice", text }),
+	];
+	const records = toCondenseRecords(rows);
+	expect(records.map((r) => r.id)).toEqual(["quote", "incident", "untyped"]);
+	expect(records[1]?.invocationStart).toBeUndefined();
+	expect(composeCondensedEntries(rows, { live: false }).entries).toHaveLength(3);
+});
 
 /** The wire rows for one token line, through the mapper. */
 const seqWire = (spec: string): CondenseRecord[] =>
@@ -1162,5 +1178,392 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 		expect(hidden.has("ar1")).toBe(false);
 		expect(hidden.has("call:c1")).toBe(true);
 		expect(hidden.has("call:c2")).toBe(true);
+	});
+
+	it("separates wake and scheduled-task invocations via invocation_start across R2, R3, R5, R6, D1, and busy-control", () => {
+		const wireEntry = (overrides: Partial<TranscriptEntry>): TranscriptEntry => ({
+			id: "e0",
+			kind: "assistant",
+			text: "",
+			tool_call_id: "",
+			tool_name: "",
+			tool_state: "done",
+			summary: "",
+			intent: "",
+			diff_added: 0,
+			diff_removed: 0,
+			elapsed_s: 0,
+			error: "",
+			details: {},
+			final: true,
+			...overrides,
+		});
+
+		// 1. toCondenseRecords forwards invocation_start across blank/reasoning rows and clears on user.
+		const mapped = toCondenseRecords([
+			wireEntry({ id: "u1", kind: "user", text: "Start", invocation_start: true }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Ready.", stop_reason: "stop" }),
+			wireEntry({ id: "r1", kind: "reasoning", text: "", final: false, invocation_start: true }),
+			wireEntry({ id: "n-empty", kind: "notice", text: "   " }),
+			wireEntry({
+				id: "t1",
+				kind: "tool",
+				tool_call_id: "c1",
+				tool_name: "bash",
+				elapsed_s: 2,
+				intent: "Checking status",
+			}),
+		]);
+		expect(mapped.find((r) => r.id === "u1")?.invocationStart).toBeUndefined();
+		expect(mapped.find((r) => r.id === "call:c1")?.invocationStart).toBe(true);
+
+		// 2. Two wakes separated by invocation_start: active second wake isolates intents/duration,
+		//    and stays split even when activeBlocked=true (R5: parked on approval/ask gate).
+		const twoWakes: TranscriptEntry[] = [
+			wireEntry({ id: "u1", kind: "user", text: "Monitor" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Watching.", stop_reason: "stop" }),
+			wireEntry({
+				id: "w1",
+				kind: "notice",
+				custom_type: "wake_prompt",
+				text: "Morning wake",
+				details: { notice_kind: "wake" },
+				invocation_start: true,
+			}),
+			wireEntry({
+				id: "t1",
+				kind: "tool",
+				tool_call_id: "c1",
+				tool_name: "bash",
+				elapsed_s: 3600,
+				intent: "Old morning check",
+			}),
+			wireEntry({
+				id: "w2",
+				kind: "notice",
+				custom_type: "wake_prompt",
+				text: "Afternoon wake",
+				details: { notice_kind: "wake" },
+				invocation_start: true,
+			}),
+			wireEntry({
+				id: "t2",
+				kind: "tool",
+				tool_call_id: "c2",
+				tool_name: "read",
+				tool_state: "running",
+				elapsed_s: 2,
+				intent: "Reading fresh logs",
+			}),
+		];
+		const rows2 = buildRows(toCondenseRecords(twoWakes), []);
+		const livePlan = collapsePlan(rows2, { live: true, activeTurn: true, activeBlocked: false });
+		expect(livePlan.runs[0].segments).toHaveLength(2);
+		expect(livePlan.runs[0].segments[0].active).toBe(false);
+		expect(livePlan.runs[0].segments[0].turnActive).toBe(false);
+		expect(livePlan.runs[0].segments[0].facts.intents).toEqual(["Old morning check"]);
+		expect(livePlan.runs[0].segments[0].facts.durationS).toBe(3600);
+		expect(livePlan.runs[0].segments[1].active).toBe(true);
+		expect(livePlan.runs[0].segments[1].facts.intents).toEqual(["Reading fresh logs"]);
+		expect(livePlan.runs[0].segments[1].facts.rawWorkedS).toBe(2);
+
+		// R5: activeBlocked suppresses shimmer (`active: false`) without merging the wake back.
+		const blockedPlan = collapsePlan(rows2, { live: true, activeTurn: true, activeBlocked: true });
+		expect(blockedPlan.runs[0].segments).toHaveLength(2);
+		expect(blockedPlan.runs[0].segments[1].active).toBe(false);
+		expect(blockedPlan.runs[0].segments[1].facts.intents).toEqual(["Reading fresh logs"]);
+
+		// 3. R6: 3 consecutive hidden wakes (non-quiet-group prefix) stay separated into 3 bars.
+		const threeHidden: TranscriptEntry[] = [
+			wireEntry({ id: "u1", kind: "user", text: "Monitor" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Ok.", stop_reason: "stop" }),
+			wireEntry({
+				id: "t1",
+				kind: "tool",
+				tool_call_id: "h1",
+				tool_name: "bash",
+				elapsed_s: 1,
+				intent: "Hidden 1",
+				invocation_start: true,
+			}),
+			wireEntry({
+				id: "t2",
+				kind: "tool",
+				tool_call_id: "h2",
+				tool_name: "read",
+				elapsed_s: 2,
+				intent: "Hidden 2",
+				invocation_start: true,
+			}),
+			wireEntry({
+				id: "t3",
+				kind: "tool",
+				tool_call_id: "h3",
+				tool_name: "grep",
+				tool_state: "running",
+				intent: "Hidden 3",
+				invocation_start: true,
+			}),
+		];
+		const plan3 = collapsePlan(buildRows(toCondenseRecords(threeHidden), []), {
+			live: true,
+			activeTurn: true,
+		});
+		expect(plan3.runs[0].segments.map((s) => s.facts.intents)).toEqual([
+			["Hidden 1"],
+			["Hidden 2"],
+			["Hidden 3"],
+		]);
+		expect(plan3.runs[0].segments.map((s) => s.key)).toEqual([
+			"qg:call:h1",
+			"seg:call:h2",
+			"qg:call:h3",
+		]);
+
+		// 4. R2 + D1: Answering hidden wake after prior wake keeps local null label and stampTs.
+		const t0 = 1_700_000_000_000;
+		const r2d1Records: CondenseRecord[] = [
+			{ kind: "user", id: "u1", ts: t0, text: "Go" },
+			{ kind: "wake", id: "w1", ts: t0 + 1000, text: "Wake 1", invocationStart: true },
+			{
+				kind: "tool",
+				id: "call:c1",
+				ts: t0 + 2000,
+				toolName: "bash",
+				phase: "done",
+				isError: false,
+				stopped: false,
+				neverSent: false,
+				notRunReason: null,
+				durationS: 5,
+				intent: "Old wake work",
+			},
+			{
+				kind: "tool",
+				id: "call:c2",
+				ts: t0 + 14_400_000,
+				toolName: "read",
+				phase: "done",
+				isError: false,
+				stopped: false,
+				neverSent: false,
+				notRunReason: null,
+				durationS: 2,
+				intent: "Fresh answering work",
+				invocationStart: true,
+			},
+			{
+				kind: "assistant",
+				id: "a2",
+				ts: t0 + 14_405_000,
+				text: "Answer",
+				streaming: false,
+				stopReason: "stop",
+			},
+		];
+		const r2d1Plan = collapsePlan(buildRows(r2d1Records, []), { live: false });
+		expect(r2d1Plan.runs[0].segments).toHaveLength(2);
+		expect(r2d1Plan.runs[0].segments[0].labelKind).toEqual({ kind: "wake" });
+		expect(r2d1Plan.runs[0].segments[0].stampTs).toBeNull();
+		expect(r2d1Plan.runs[0].segments[1].labelKind).toBeNull();
+		expect(r2d1Plan.runs[0].segments[1].stampTs).toBe(t0 + 14_405_000);
+
+		// 5. Negative control: mid-turn busy=true wake without invocation_start stays ONE bar.
+		const busyMidTurn: TranscriptEntry[] = [
+			wireEntry({ id: "u1", kind: "user", text: "Go" }),
+			wireEntry({
+				id: "w1",
+				kind: "notice",
+				custom_type: "wake_prompt",
+				text: "Wake 1",
+				details: { notice_kind: "wake" },
+				invocation_start: true,
+			}),
+			wireEntry({ id: "t1", kind: "tool", tool_call_id: "b1", tool_name: "bash", elapsed_s: 2 }),
+			wireEntry({
+				id: "w-busy",
+				kind: "notice",
+				custom_type: "wake_prompt",
+				text: "Busy mid-turn wake",
+				details: { notice_kind: "wake" },
+			}),
+			wireEntry({
+				id: "t2",
+				kind: "tool",
+				tool_call_id: "b2",
+				tool_name: "read",
+				tool_state: "running",
+			}),
+		];
+		const busyPlan = collapsePlan(buildRows(toCondenseRecords(busyMidTurn), []), {
+			live: true,
+			activeTurn: true,
+		});
+		expect(busyPlan.runs[0].segments).toHaveLength(1);
+	});
+
+	it("matches Desktop PR #2302: pinned-boundary quiet wakes, 5m/15m clustering, R5 backward jump, D2 multi-cluster guard, and R2 head-cut lastTs", () => {
+		const t0 = 1_700_000_000_000;
+		const m = 60_000;
+
+		const mkTool = (
+			id: string,
+			ts: number,
+			extra: Partial<Extract<CondenseRecord, { kind: "tool" }>> = {},
+		): CondenseRecord => ({
+			kind: "tool",
+			id,
+			ts,
+			toolName: "bash",
+			phase: "done",
+			isError: false,
+			stopped: false,
+			neverSent: false,
+			notRunReason: null,
+			durationS: 3,
+			...extra,
+		});
+
+		// 1. Stage 0 screenshot shape: wake 0 -> pinned `session_mcp_unavailable`
+		// (pinned by `internalEpisodePins`, NOT a `groupSplitterOf`) + 6 periodic
+		// quiet wakes (every 30m) + 7th answering wake -> wake 0 + pinned mcp0 + 1 QuietGroup(6) + 1 answering bar.
+		const screenshotRecords: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Monitor" },
+			{ kind: "assistant", id: "a0", ts: t0 + 1000, text: "Watching.", streaming: false, stopReason: "stop" },
+			{ kind: "wake", id: "w0", ts: t0 + 5000, text: "Wake 0", invocationStart: true },
+			mkTool("call:t0", t0 + 7000, { durationS: 2, intent: "Bootstrapping" }),
+			mkTool("call:z0", t0 + 8000, { toolName: "no_reply", durationS: null }),
+			{ kind: "custom", id: "mcp0", ts: t0 + 9000, customType: "session_mcp_unavailable", text: "MCP offline", level: "info" },
+		];
+		for (let idx = 1; idx <= 6; idx += 1) {
+			const wt = t0 + idx * 30 * m;
+			screenshotRecords.push(
+				{ kind: "wake", id: `w${idx}`, ts: wt, text: `Wake ${idx}`, invocationStart: true },
+				mkTool(`call:t${idx}`, wt + 3000, { durationS: 3, intent: `Checking feed ${idx}` }),
+				mkTool(`call:z${idx}`, wt + 4000, { toolName: "no_reply", durationS: null }),
+			);
+		}
+		const t7 = t0 + 7 * 30 * m;
+		screenshotRecords.push(
+			{ kind: "wake", id: "w7", ts: t7, text: "Alert wake", invocationStart: true },
+			mkTool("call:t7", t7 + 5000, { toolName: "read", durationS: 5, intent: "Inspecting alert" }),
+			{ kind: "assistant", id: "a7", ts: t7 + 6000, text: "Alert resolved.", streaming: false, stopReason: "stop" },
+		);
+		const screenPlan = collapsePlan(buildRows(screenshotRecords, []), { live: false });
+		expect(screenPlan.runs[0].hidden.some((r) => r.record.id === "mcp0")).toBe(false);
+		expect(screenPlan.runs[0].segments).toHaveLength(3);
+		expect(screenPlan.runs[0].segments[0].segmentIds).toEqual(["w0", "call:t0", "call:z0"]);
+		expect(screenPlan.runs[0].segments[1].facts.group).toMatchObject({
+			family: "wake",
+			count: 6,
+			actions: 6,
+		});
+		expect(screenPlan.runs[0].segments[1].facts.durationS).toBe(18);
+		expect(screenPlan.runs[0].segments[2].labelKind).toEqual({ kind: "wake" });
+		// Pinned `mcp0` creates 2 non-prefix pre-answer spans (`w0` and `w7`), so neither bar claims `stampTs`.
+		expect(screenPlan.runs[0].segments[2].stampTs).toBeNull();
+
+		// 2. Close sequential wakes (<= 5m) lump with honest activeElapsedBaseS and
+		// tail-scoped activeStartedAtMs + explicit null latestIntent before first tail tool.
+		const closeThinking: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Watch" },
+			{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Ready.", streaming: false, stopReason: "stop" },
+			{ kind: "wake", id: "w1", ts: t0 + 10_000, text: "Wake 1", invocationStart: true },
+			mkTool("call:t1", t0 + 45_000, { durationS: 35, intent: "Checking morning build" }),
+			mkTool("call:z1", t0 + 46_000, { toolName: "no_reply", durationS: null }),
+			{ kind: "wake", id: "w2", ts: t0 + 46_000 + 2 * m, text: "Wake 2", invocationStart: true },
+		];
+		const closeThinkPlan = collapsePlan(buildRows(closeThinking, []), {
+			live: true,
+			activeTurn: true,
+			activeTurnStartedAtMs: t0 + 46_000 + 2 * m,
+		});
+		expect(closeThinkPlan.runs[0].segments).toHaveLength(1);
+		const thinkSeg = closeThinkPlan.runs[0].segments[0];
+		expect(thinkSeg.facts.activeElapsedBaseS).toBe(35);
+		expect(thinkSeg.facts.activeStartedAtMs).toBe(t0 + 46_000 + 2 * m);
+		expect(thinkSeg.facts.intents).toEqual(["Checking morning build"]);
+		expect(thinkSeg.facts.latestIntent).toBeNull();
+
+		// 3. 15m cluster span cap splits chained 4m wakes; -3h backward clock jump fails closed (R5).
+		const chainedRecords: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Watch" },
+			{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Ready.", streaming: false, stopReason: "stop" },
+			mkTool("call:c1", t0 + 1 * m, { durationS: 2, invocationStart: true }),
+			mkTool("call:c2", t0 + 5 * m, { durationS: 2, invocationStart: true }),
+			mkTool("call:c3", t0 + 9 * m, { durationS: 2, invocationStart: true }),
+			mkTool("call:c4", t0 + 13 * m, { durationS: 2, invocationStart: true }),
+			mkTool("call:c5", t0 + 17 * m, { phase: "running", durationS: null, invocationStart: true }),
+		];
+		const chainedPlan = collapsePlan(buildRows(chainedRecords, []), { live: true, activeTurn: true });
+		expect(chainedPlan.runs[0].segments).toHaveLength(2);
+		expect(chainedPlan.runs[0].segments[0].segmentIds).toEqual(["call:c1", "call:c2", "call:c3", "call:c4"]);
+		expect(chainedPlan.runs[0].segments[1].segmentIds).toEqual(["call:c5"]);
+
+		const backwardJumpRecords: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Watch" },
+			{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Ready.", streaming: false, stopReason: "stop" },
+			{ kind: "wake", id: "w1", ts: t0 + 10_000, text: "Wake 1", invocationStart: true },
+			mkTool("call:b1", t0 + 20_000, { durationS: 10 }),
+			mkTool("call:bz1", t0 + 21_000, { toolName: "no_reply", durationS: null }),
+			{ kind: "wake", id: "w2", ts: t0 - 180 * m, text: "Backward clock", invocationStart: true },
+			mkTool("call:b2", t0 - 180 * m + 1000, { phase: "running", durationS: null }),
+		];
+		const backwardPlan = collapsePlan(buildRows(backwardJumpRecords, []), { live: true, activeTurn: true });
+		expect(backwardPlan.runs[0].segments).toHaveLength(2);
+
+		// 4. D2 guard: 12 periodic settled peers + live 13th peer arriving 3s after #12
+		// keeps all 12 settled peers in ONE QuietGroup(12) and splits live peer #13.
+		const d2Records: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Listen" },
+			{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Listening.", streaming: false, stopReason: "stop" },
+		];
+		for (let idx = 1; idx <= 12; idx += 1) {
+			const pt = t0 + idx * 30 * m;
+			d2Records.push(
+				{
+					kind: "peer",
+					id: `p${idx}`,
+					ts: pt,
+					body: `Ping ${idx}`,
+					sender: { pid: "1", conversationName: "Scout", cwd: "", sessionId: "", modelLabel: "" },
+					invocationStart: true,
+				},
+				mkTool(`call:pt${idx}`, pt + 2000, { durationS: 2 }),
+				mkTool(`call:pz${idx}`, pt + 3000, { toolName: "no_reply", durationS: null }),
+			);
+		}
+		const p13Ts = t0 + 12 * 30 * m + 6000; // 3s after pz12
+		d2Records.push(
+			{
+				kind: "peer",
+				id: "p13",
+				ts: p13Ts,
+				body: "Urgent",
+				sender: { pid: "1", conversationName: "Scout", cwd: "", sessionId: "", modelLabel: "" },
+				invocationStart: true,
+			},
+			mkTool("call:pt13", p13Ts + 1000, { phase: "running", durationS: null }),
+		);
+		const d2Plan = collapsePlan(buildRows(d2Records, []), { live: true, activeTurn: true });
+		expect(d2Plan.runs[0].segments).toHaveLength(2);
+		expect(d2Plan.runs[0].segments[0].facts.group).toMatchObject({ family: "peer", count: 12 });
+		expect(d2Plan.runs[0].segments[1].segmentIds).toEqual(["p13", "call:pt13"]);
+
+		// 5. R2: Head-cut span retains loaded tail `lastTs` while keeping `firstTs` and group bounds null.
+		const headCutWakes: CondenseRecord[] = [
+			{ kind: "wake", id: "w1", ts: t0 + 10_000, text: "Wake 1", invocationStart: true },
+			mkTool("call:hc1", t0 + 20_000, { durationS: 5 }),
+			mkTool("call:hcz1", t0 + 21_000, { toolName: "no_reply", durationS: null }),
+			{ kind: "wake", id: "w2", ts: t0 + 30 * m, text: "Wake 2", invocationStart: true },
+			mkTool("call:hc2", t0 + 30 * m + 4000, { durationS: 4 }),
+			mkTool("call:hcz2", t0 + 30 * m + 5000, { toolName: "no_reply", durationS: null }),
+		];
+		const hcPlan = collapsePlan(buildRows(headCutWakes, []), { live: false, olderRowsExist: true });
+		const hcSeg = hcPlan.runs[0].segments[0];
+		expect(hcSeg.facts.partial).toBe(true);
+		expect(hcSeg.facts.firstTs).toBeNull();
+		expect(hcSeg.facts.lastTs).toBe(t0 + 30 * m + 5000);
+		expect(hcSeg.facts.group).toMatchObject({ family: "wake", count: 2, firstTs: null, lastTs: null });
 	});
 });

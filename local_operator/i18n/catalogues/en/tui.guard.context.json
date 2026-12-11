@@ -125,9 +125,9 @@
     "note": ""
   },
   "tui.guard.scope_reports": {
-    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
     "tone": "plain, calm, factual; privacy copy, never alarming",
-    "note": "{org} is the organization's display name, verbatim."
+    "note": "{org} is the organization's display name, verbatim. Sentence 3 is the named-event disclosure: 'they' = the {org} admins; what they see = the fact that a report was sent, as an event carrying the sender's name, email and exact time (when Radient received it). 'The report' = the report the member sends, in the same sense as sentence 2 ('a report of that kind'). They never see the report's contents (sentence 4 stays true), and the sentence is not about the timing: 'the admin view of your timing' names the separate admin-view item. 'Exact time' is the time of the send, to the second, and is shown only with the admin view; without it admins see the day only (sentence 2). 'Kind' = suspected exposed key, too much blocking, or something else. 'Open your report' = read its contents, which stay sealed. Do not use a pronoun for 'the report' if the target language would let it refer to the timing. Keep sentences 4 and 5 identical to the current translation. The old 'only how many of each kind ... at least 5 people' is false: report events are listed one by one without a name even when the admin view is off."
   },
   "tui.guard.scope_trace_detail": {
     "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
@@ -135,9 +135,9 @@
     "note": ""
   },
   "tui.guard.scope_admin_share": {
-    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
     "tone": "plain, calm, factual; privacy copy, never alarming",
-    "note": "{org} is the organization's display name, verbatim."
+    "note": "Bullet under 'From this computer, Guard would send:'. {org} is the display name, verbatim. Safety-critical consent text: keep every fact and the order (who sees what, identified by name and email, then the extra fields, then exact time). 'Security event' is the Console glossary term; the parenthesis defines it, keep all three items: a guardrail warning, a block or an error, and a report the member sends. 'Warning' = the guardrail let the call run with a warning attached (do not translate as 'asking for approval'). 'App' = the coding-agent app (Local Operator, Claude Code and similar), not a phone app. 'Exact time' is when Radient receives the event; timing shows the day only. Do not add reassurance the English does not make."
   },
   "tui.guard.prompt_never_sent": {
     "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
@@ -145,24 +145,24 @@
     "note": ""
   },
   "tui.guard.prompt_visibility": {
-    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
     "tone": "plain, calm, factual; privacy copy, never alarming",
-    "note": ""
+    "note": "Footer when the admin view is NOT offered. Replaces 'Admins see totals only… never your own numbers', which the inventory contradicts: anonymous event rows have no minimum group size. Keep 'listed one by one' and 'no minimum group size'."
   },
   "tui.guard.prompt_visibility_posture": {
-    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
     "tone": "plain, calm, factual; privacy copy, never alarming",
-    "note": ""
+    "note": "Same as tui.guard.prompt_visibility plus the setup-check threshold. Rarely reachable in work-only mode; keep it true."
   },
   "tui.guard.prompt_visibility_admin_share": {
-    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
     "tone": "plain, calm, factual; privacy copy, never alarming",
-    "note": ""
+    "note": "Footer under the 'Never sent' line when the admin view is offered. Four facts in this order: (1) per-person pages and what they list; (2) named views have NO minimum group size, only group-total charts hide groups under 5; (3) an admin's connected AI assistant can read the same named data; (4) retention. Keep 'MCP' Latin. '5', '14', '90', '180' are literal numbers: inflect the nouns directly, do not turn them into placeholders. 'About 90 days' is deliberate (expiry is 90 days after the UTC day ends). Do not translate 'minimum group size' as 'anonymity' and do not add 'only you' or 'deleted'."
   },
   "tui.guard.prompt_visibility_admin_share_posture": {
-    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
     "tone": "plain, calm, factual; privacy copy, never alarming",
-    "note": ""
+    "note": "Same as tui.guard.prompt_visibility_admin_share, shown when setup checks are also offered; the second sentence adds the setup-check threshold (at least 20). Translate the shared sentences identically to the sibling key. Work-only mode disables setup checks today, so this variant is rarely reachable, but keep it true."
   },
   "tui.guard.prompt_background": {
     "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
@@ -290,9 +290,9 @@
     "note": ""
   },
   "tui.guard.report_body": {
-    "role": "TUI agent-drafted report card on /guard",
+    "role": "TUI agent-drafted report card on /guard, shown where the member decides whether to send. Wording corrected 2026-12-06 (Guard admin-visibility disclosure); safety-critical consent disclosure, keep every disclosed fact",
     "tone": "plain, calm, factual; privacy copy, never alarming",
-    "note": "{org} is the organization's display name, verbatim."
+    "note": "Shown on the card where the member decides to send an agent-drafted report. {org} verbatim. Sentences 3 and 4 must be translated identically to sentences 2 and 3 of `tui.guard.scope_reports` (same facts, same words); sentence 4 pins the referent: 'they' = the {org} admins; what they see = who sent the report (name, email, exact time of the send), never the report's contents and never the timing. 'Kind' = suspected exposed key, too much blocking, or something else. 'No minimum group size' must not become 'anonymous'. Replaces 'admins see only how many of each kind were sent', which is false."
   },
   "tui.guard.button_send_report": {
     "role": "TUI button label",
@@ -370,9 +370,9 @@
     "note": " Lower-case list item inside a sentence."
   },
   "tui.guard.scope_label_admin_share": {
-    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
     "tone": "plain, calm, factual; privacy copy, never alarming",
-    "note": " Lower-case list item inside a sentence."
+    "note": "Lower-case list item inside a sentence ('{org} wants to collect more: <labels>', also the receipt list). Labels are joined with commas by code, so do NOT put a comma inside this phrase (Urdu: no ، inside). Keep both nouns and 'with your name and email'."
   },
   "tui.guard.screen_working": {
     "role": "TUI /guard screen text",

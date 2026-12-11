@@ -28,6 +28,32 @@
         "settings_io.py": 6
       }
     },
+    "wire.settings.network_preauth": {
+      "reason": "relay pre-auth settings labels/help rendered in-process by settings_io._t as plain strings",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "two registry rows supply rendered label/help strings to Settings; their message IDs are not sent as envelope codes"
+        }
+      ],
+      "references": {
+        "settings_io.py": 6
+      }
+    },
+    "wire.settings.heavy_jobs_scope": {
+      "reason": "bash heavy-job memory scope switch rendered in-process by settings_io._t as plain strings",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "one registry row (bash.heavy_jobs.scope) supplies rendered label/help and two choice-description strings to Settings; their message IDs are not sent as envelope codes"
+        }
+      ],
+      "references": {
+        "settings_io.py": 6
+      }
+    },
     "wire.settings.hub_org": {
       "reason": "org Agent Hub settings section rendered in-process by settings_io._t as plain strings",
       "render_points": [

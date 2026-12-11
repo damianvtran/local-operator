@@ -377,10 +377,11 @@ def fake_fanout(monkeypatch: pytest.MonkeyPatch):
 
         def __call__(
             self, root: object, catalog: object
-        ) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...]]:
+        ) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], frozenset[str]]:
             self.reads += 1
             assert self.gate.wait(10), "test fan-out was never released"
-            return (SessionRow(id="remote-1", mtime=1.0, name=self.name),), ()
+            # Injected rows don't attest to any snapshot-confirmed replies.
+            return (SessionRow(id="remote-1", mtime=1.0, name=self.name),), (), frozenset()
 
     fanout = Fanout()
     monkeypatch.setattr(peer_rows, "_read", fanout)

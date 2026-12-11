@@ -356,6 +356,17 @@ def collect(
         if excerpt:
             row["excerpt"] = excerpt_of(join["body"]) if join else None
         rows.append(row)
+    # Report only verified, settled file outcomes, already filtered by the
+    # owner-local history projection. No audit join or new notification.
+    history = [
+        {
+            "id": item["message_id"],
+            "conversation_id": item["conversation_id"],
+            "decision": item["decision"],
+        }
+        for item in payload["history"]
+        if (item.get("decision") or {}).get("files_not_included")
+    ]
     return {
         "enrolled": True,
         "release_enabled": payload["enabled"],
@@ -364,6 +375,7 @@ def collect(
         "audit_detail": audit_detail,
         "count": len(rows),
         "items": rows,
+        **({"history": history} if history else {}),
     }
 
 
@@ -380,8 +392,15 @@ def render(answer: dict[str, Any]) -> str:
     if not answer["enrolled"]:
         return "No agent-messages owner is enrolled on this machine; nothing is held here."
     items = answer["items"]
+    # Technical status fields, matching the JSON names and closed reason codes.
+    history_lines = [
+        f"{row['id']}  outcome={row['decision']['outcome']}  "
+        f"files_not_included.count={row['decision']['files_not_included']['count']}  "
+        f"files_not_included.reason={row['decision']['files_not_included']['reason']}"
+        for row in answer.get("history", ())
+    ]
     if not items:
-        return "Nothing is held on this machine."
+        return "\n".join(["Nothing is held on this machine.", *history_lines])
     lines = [
         f"{answer['count']} held message(s). Releasing from the app: "
         f"{'on' if answer['release_enabled'] else 'off'}. Sender lookup: {answer['audit']}"
@@ -415,7 +434,7 @@ def render(answer: dict[str, Any]) -> str:
         lines.append(  # i18n: ignore developer CLI output (see the module docstring)
             "Deliver or discard them in the desktop app's Agent messages holds list."
         )
-    return "\n".join(lines)
+    return "\n".join([*lines, *history_lines])
 
 
 def main(args: argparse.Namespace) -> int:

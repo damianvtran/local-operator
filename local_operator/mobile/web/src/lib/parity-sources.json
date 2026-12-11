@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "6c698d7fdf1fe1bc754a92479cb4711990cde392",
-		"revisionNote": "Pinned to Desktop main (6c698d7fdf1f) after damianvtran/local-operator-ui#2230 added bordered timed-out ask cards and calm standalone Asked/Wake disclosures.",
-		"sha256": "acc6dfabba34b3a972ff257346117c5a2ee079f754e60986fdb51069ce37b4d3",
-		"sourceHash": "3b3bf4673b2ca62b9b049e686151e9ab42747ee2c9f17f18bcc223542d00876c"
+		"revision": "cd8d455a6877d6a3a06d9d986c0ca3a418cbbab8",
+		"revisionNote": "Pinned to Desktop #2311 (cd8d455a6877) after the legacy MCP history paging fix; portable decisions are unchanged.",
+		"sha256": "1bcaa382a0417ff805b397e55538e63a1c393bce4439b51162ca3ea4507ed211",
+		"sourceHash": "4902f1adcf188d24bf6c0f6dcba532ccddea140d7c4a08ddad40d65c804e745f"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

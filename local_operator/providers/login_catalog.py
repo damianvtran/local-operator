@@ -32,6 +32,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from local_operator.i18n.keys import providers_google_ai_ultra, providers_meta_model_api
+from local_operator.i18n.text import register_refresh, tr
 from local_operator.providers.registry import (
     ProviderDefinition,
     is_decision_only,
@@ -202,6 +204,9 @@ PICKER_LABELS: dict[str, str] = {
     "radient": "Radient",
     "radient-key": "Radient Pass",
     "meta-muse": "Muse Code",
+    # The product's own name (a brand, not translated). Distinct from
+    # ``Muse Code`` on purpose: the two Meta rows bill different products.
+    "meta": "Meta Model API",
     "openai": "ChatGPT plan",
     "openai-device": "ChatGPT code",
     "openai-api-key": "OpenAI API key",
@@ -216,6 +221,7 @@ PICKER_LABELS: dict[str, str] = {
     "zai": "Z.AI key",
     "zai-oauth": "Z.AI plan",
     "google": "Google AI",
+    "google-ai-ultra": "Google AI Ultra",
     "google-vertex": "Vertex AI",
     "google-vertex-key": "Vertex API key",
     "google-vertex-sa": "Vertex SA JSON",
@@ -238,6 +244,34 @@ PICKER_LABELS: dict[str, str] = {
 #: The widest a PICKER label may be, in cells (see :data:`PICKER_LABELS`). The
 #: longest shipped entry is 14; the budget leaves the arrow and gutter room.
 PICKER_LABEL_BUDGET = 16
+
+
+_t_ultra = tr("providers.google_ai_ultra")
+_t_meta = tr("providers.meta_model_api")
+
+
+def _refresh_ultra_copy() -> None:
+    # Follow the process's active locale via tr() rather than reading config:
+    # locale-move refreshers run inside set_active_locale() even before callers
+    # isolate config roots (e.g. pre-root SDK spec guards).
+    description = _t_ultra(providers_google_ai_ultra.login_description())
+    DESCRIPTIONS["google-ai-ultra"] = description
+    PICKER_DESCRIPTIONS["google-ai-ultra"] = description
+
+
+def _refresh_meta_copy() -> None:
+    # Keyed copy for the pay-as-you-go Meta Model API row, re-materialised on a
+    # language switch the same way as Ultra's above. Both forms say "pay-as-
+    # you-go"/"API key" because the row sits beside ``meta-muse`` (a Muse Code
+    # SUBSCRIPTION) and the user has to tell the two products apart.
+    DESCRIPTIONS["meta"] = _t_meta(providers_meta_model_api.login_description())
+    PICKER_DESCRIPTIONS["meta"] = _t_meta(providers_meta_model_api.login_picker_description())
+
+
+_refresh_ultra_copy()
+register_refresh(_refresh_ultra_copy)
+_refresh_meta_copy()
+register_refresh(_refresh_meta_copy)
 
 
 def picker_label(provider_id: str, fallback: str = "") -> str:

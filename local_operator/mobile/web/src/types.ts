@@ -248,6 +248,10 @@ export interface TranscriptEntry {
 	/** This notice ENDS the turn (the `:stop` notice, a live error, a session
 	    incident). An explicit flag, never inferred from severity. */
 	terminal?: boolean;
+	/** This non-user row opens a distinct agent invocation (wake, scheduled task,
+	    peer/monitor/job delivery, or post-`no_reply` resume). Sparse: omitted
+	    when false so non-opening rows carry zero extra bytes. */
+	invocation_start?: boolean;
 }
 
 /** A reference to one image block on a user turn. The bytes live in the
@@ -1473,9 +1477,12 @@ export interface NotificationItem {
 		dismissible: boolean;
 	} | null;
 	actions: { dismiss: boolean; answer: boolean; read: boolean };
-	/** Relay-only, like `/api/asks`: can the relay reach that conversation now. */
+	/** Relay-only, like `/api/asks`: local runtime and local transcript facts. */
 	runtime_live?: boolean;
 	durable?: boolean;
+	/** Present only for typed receipts. Open must use their receipt-qualified reader. */
+	receipt_open_available?: boolean;
+	receipt_open_status?: "available" | "unverified" | "denied";
 	/** Detail answers only. */
 	body_md?: string;
 	links?: { label: string; url: string }[];

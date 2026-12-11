@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "session.remote_peek",
-  "history_sha256": "01f84941c1bdcd09242a42953a0a7a53d7d69e284d88027657c92ca826950a32",
+  "history_sha256": "e5ce746bf4051a814eca24814671fb12745bb3d429800b5f5ab1663b4024df55",
   "entries": [
     {
       "locale": "fr",
@@ -41,6 +41,44 @@
       },
       "status": "passed",
       "note": "PR #4478 round 2; 0d9893bf26cd85d47c53103337f569856d69480e, one of one keys. Original English author: coder (fc728feacd6c); translator: separate coder (6052aeaa5e38); round-1 independent auditor: translation-auditor (2c42b87648f0). Those runs and the round-2 implementer used openai/gpt-6.2-sol after anthropic/claude-opus-5-5 HTTP 402 quota failure (original provenance from round-1 comment; implementer fallback from round-2 brief). Round-2 independent auditor: translation-auditor (07ba56c3e660), radient/auto lane, served openai/gpt-6.2-sol after anthropic/claude-opus-5-5 quota failure (runtime model-switch notice). Polite vous (Essayez/ouvrez); historique/conversation, octets. The labels en octets / en messages are count-neutral; preserves the nonbreaking space before the colon; 88/110 cells. Existing minor socket d’exécution vs house socket du runtime is unchanged and deferred. Repository ICU formatter passed 1/1, 2/2, 1000000/999999, 999999/1000000 and production 524288/120; no new semantic or style defect. Exact backticked commands and one of each argument; remedies first, owning device last. No second audit required for this exceptional, reversible recovery copy."
+    },
+    {
+      "locale": "fr",
+      "namespace": "session.remote_peek",
+      "source_sha256": "3652d6c5a6327871c4121ddf1b32f891a1879711c26fed0e1c23791323edfd94",
+      "translator": {
+        "agent": "coder",
+        "model": "not disclosed in the audit brief (commit 30b4e9cab carries no model trailer)",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-07",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "note": "PR #4952 round 1 at 30b4e9cab (scope 0a1a565a0..30b4e9cab): two new keys journal_fallback and window_trimmed audited against en + context sidecar, i18n/glossary.md and i18n/style-guides/fr.md; display_too_large value byte-identical to base 0a1a565a0 (previously passed). Translator: coder subagent (commit 30b4e9cab; served model not disclosed in the audit brief, commit carries no model trailer). Independent auditor: reviewer session 5eab0eb65bc1 (pr1-w1-i18n-audit), anthropic/claude-opus-5-5, no fallback; not the translator. Mechanical: check.py ok; placeholders shown/requested/limit in en order, journal_fallback argument-free; NFC; no Cf/Cc or manual bidi controls; rendered through i18n.messages.render at shown=1/requested=2 and production shown=5/requested=50/limit=2,097,152. Count-neutral label phrasing, so no plural agreement with {shown}/{requested}/{limit}. No maxCells declared; both lines wrap in the 110-cell lane as en does. MAJOR: style guide fr §Punctuation requires U+202F before : ; ! ? in prose; four ASCII spaces (U+0020) instead: journal_fallback 'envoyée : ' and 'tronquées ; ', window_trimmed 'Étapes affichées : ' and 'en octets : '. Fix: replace each with U+202F; wording otherwise approved (vous imperative, étapes/appareil qui héberge la conversation consistent with display_too_large; journal matches cli.team_bridge; demandées agrees with étapes, count-neutral)."
+    },
+    {
+      "locale": "fr",
+      "namespace": "session.remote_peek",
+      "source_sha256": "3652d6c5a6327871c4121ddf1b32f891a1879711c26fed0e1c23791323edfd94",
+      "translator": {
+        "agent": "coder",
+        "model": "not disclosed in the audit brief (commits 30b4e9cab and 8c9021826 carry no model trailer)",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "PR #4952 round 2 fr re-audit at 8c9021826 (scope 30b4e9cab..8c9021826; base 0a1a565a0). Independent auditor: reviewer session 065bd5380a5a (pr1-w2-fr-reaudit), anthropic/claude-opus-5-5, no fallback; neither the translator (coder, 30b4e9cab) nor the remediation author (coder, 8c9021826). Round-1 fr MAJOR F1 resolved: journal_fallback and window_trimmed now carry U+202F before every ':' and ';' (4 of 4; no other : ; ! ? in either value); each value equals its 30b4e9cab text with exactly those four U+0020 replaced, so wording stays as approved in round 1 (vous imperative; étapes/appareil qui héberge la conversation consistent with display_too_large; journal; demandées agrees with étapes; count-neutral label phrasing). Mechanical: en hash unchanged since round 1; key parity with en; placeholders shown/requested/limit in en order, journal_fallback argument-free; NFC; no Cf/Cc; apostrophes U+2019. Rendered via i18n.messages.render locale=fr at shown=1/requested=2/limit=1 and shown=5/requested=12/limit=2,097,152. check.py --audit-base 0a1a565a0 ok. display_too_large byte-identical to base (previously passed); its U+00A0 before ':' is pre-existing and out of scope."
     }
   ]
 }

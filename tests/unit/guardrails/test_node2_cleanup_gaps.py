@@ -626,6 +626,7 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     wt = repo / ".worktrees" / "consent"
     if mode.startswith("owned"):
         _run_recorded(home, f"git -C {repo} worktree add -qb consent {wt}")
+        assert prov.owned_record(str(wt), S) is not None, "clustered -qb must record ownership"
     else:
         _git("worktree", "add", "-qb", "consent", ".worktrees/consent", cwd=repo)
     # One unpushed commit: this test is about the CONSENT route for ignored
@@ -1007,7 +1008,21 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     if mode.startswith("early-"):
         assert preview.builtin_effect == "pass", preview.render()
         assert result is not None and result.blocked and not calls
-    elif mode in ("exact", "brace", "compound", "owned", "field-shape", "field-brace", "reworded"):
+    elif mode in (
+        "exact",
+        "brace",
+        "compound",
+        "owned",
+        # Operator directive 2026-11-23 (PR #4493; see test_finished_work_cleanup.py):
+        # the owning session sheds its own ignored `.env` on clean plain removal
+        # without an ask or judge. Prior to PR #4915 fixing clustered `-qb` flag
+        # parsing in `_parse_git_worktree_add_args`, this fixture silently ran as
+        # an unowned foreign tree and therefore hit the foreign `.env` hold.
+        "owned-no-ask",
+        "field-shape",
+        "field-brace",
+        "reworded",
+    ):
         assert preview.builtin_effect == "pass", preview.render()
         assert result is not None and not result.blocked, result and result.text
         assert not calls

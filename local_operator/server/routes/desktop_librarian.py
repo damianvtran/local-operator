@@ -32,6 +32,7 @@ saying so, and the GET stays a 200.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -144,26 +145,20 @@ def _busy_refusal(verb: str, name: str, exc: BaseException) -> HTTPException:
 def _stats(root: Any) -> LibraryStats:
     """``{total, unorganized, state}`` — best-effort, never raises.
 
-    ONE catalog scan: :func:`service.list_assets` materialises every row before
-    filtering, so the unorganized count is derived from the same pass that
-    produces ``total``.
+    Reads the single-connection O(1)/partial-index :func:`service.librarian_stats`
+    helper rather than running two full ``list_assets`` listings.
     """
     from local_operator.library import service
 
     try:
-        # TWO COUNTS, EACH THE FILTERED TOTAL (the page is one row): a client
-        # reading `rows` would have to page the whole catalog to count the
-        # untouched assets, and a limit-truncated page would silently report
-        # the truncated number as the status.
-        total = service.list_assets(root, service.Query(limit=1))
-        unorganized = service.list_assets(root, service.Query(limit=1, organized=False))
+        counts = service.librarian_stats(root)
     except Exception:  # noqa: BLE001 — a status panel must not fail its route
         logger.warning("librarian: could not read library stats", exc_info=True)
         return LibraryStats(state="unread")
     return LibraryStats(
-        total=int(total.get("total") or 0),
-        unorganized=int(unorganized.get("total") or 0),
-        state=str(total.get("state") or "ready"),
+        total=int(counts.get("total") or 0),
+        unorganized=int(counts.get("unorganized") or 0),
+        state=str(counts.get("state") or "ready"),
     )
 
 
@@ -227,7 +222,7 @@ def _state(root: Any) -> LibrarianState:
 async def get_librarian(request: Request) -> CRUDResponse[LibrarianState]:
     """Her state. Never creates: a caller that wants her to exist POSTs ``open``."""
     root = _config_dir(request)
-    state = _state(root)
+    state = await asyncio.to_thread(_state, root)
     return CRUDResponse(status=200, message=f"{state.name} state retrieved.", result=state)
 
 
@@ -239,12 +234,15 @@ async def post_librarian(body: LibrarianOp, request: Request) -> CRUDResponse[Li
     from local_operator.wakes.lock import WakeLockBusy, WakeLockUnavailable
 
     root = _config_dir(request)
-    name = bootstrap.display_name(root)
-    if not bootstrap.config_enabled(root):
+    name, enabled = await asyncio.to_thread(
+        lambda: (bootstrap.display_name(root), bootstrap.config_enabled(root))
+    )
+    if not enabled:
         raise _refuse_disabled(body.op)
 
     if body.op == "status":
-        return CRUDResponse(status=200, message=f"{name} state retrieved.", result=_state(root))
+        state = await asyncio.to_thread(_state, root)
+        return CRUDResponse(status=200, message=f"{name} state retrieved.", result=state)
 
     if body.op == "open":
         session_id = await bootstrap.ensure_session(root)
@@ -253,18 +251,20 @@ async def post_librarian(body: LibrarianOp, request: Request) -> CRUDResponse[Li
                 500,
                 _wd.librarian_bootstrap_failed().envelope(code="librarian_bootstrap_failed"),
             )
-        state = _state(root)
+        state = await asyncio.to_thread(_state, root)
         return CRUDResponse(status=200, message=f"{name} is ready.", result=state)
 
     if body.op == "run":
         # PAUSE IS A HARD GATE here: an explicit run while paused would be the
         # operator contradicting their own switch, and the receipt says which
         # one won. Disable was refused above.
-        if engine.policy(root).paused:
+        paused = await asyncio.to_thread(lambda: engine.policy(root).paused)
+        if paused:
+            state = await asyncio.to_thread(_state, root)
             return CRUDResponse(
                 status=200,
                 message=f"{name} is paused; resume before running a pass.",
-                result=_state(root),
+                result=state,
             )
         session_id = await bootstrap.ensure_session(root)
         if session_id is None:
@@ -273,7 +273,7 @@ async def post_librarian(body: LibrarianOp, request: Request) -> CRUDResponse[Li
                 _wd.librarian_bootstrap_failed().envelope(code="librarian_bootstrap_failed"),
             )
         outcome = await engine.run_now(root, session_id)
-        state = _state(root)
+        state = await asyncio.to_thread(_state, root)
         if outcome == "owner":
             # A LIVE RUNTIME HOLDS THE SESSION, so the external writer refused
             # the row. Reporting 200 here was the defect the review measured:
@@ -296,17 +296,17 @@ async def post_librarian(body: LibrarianOp, request: Request) -> CRUDResponse[Li
 
     try:
         if body.op == "pause":
-            current = _state(root)
+            current = await asyncio.to_thread(_state, root)
             outcome = await engine.pause(root, current.session_id or "")
-            state = _state(root)
+            state = await asyncio.to_thread(_state, root)
             state.held = outcome.owner_blocked
             return CRUDResponse(status=200, message=f"{name} is paused.", result=state)
-        current = _state(root)
+        current = await asyncio.to_thread(_state, root)
         outcome = await engine.resume(root, current.session_id or "")
     except (WakeLockBusy, WakeLockUnavailable) as exc:
         raise _busy_refusal(body.op, name, exc) from exc
 
-    state = _state(root)
+    state = await asyncio.to_thread(_state, root)
     if outcome == "owner":
         state.held = True
     return CRUDResponse(status=200, message=f"{name} is active again.", result=state)

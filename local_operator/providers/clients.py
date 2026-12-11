@@ -272,7 +272,7 @@ def _usage_token(raw_usage: Mapping[str, Any], *names: str) -> int:
     """
     for name in names:
         value = raw_usage.get(name)
-        if value is not None:
+        if value is not None and not isinstance(value, bool):
             try:
                 return max(0, int(value))
             except (TypeError, ValueError):
@@ -1538,7 +1538,30 @@ def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
     # verdict past the message cap, and an HTML error page's scripts or a JSON
     # key elsewhere in the body must not stop a real outage at hop 0.
     error.content_verdict_seen = _names_content_verdict(payload)
+    # Typed failure evidence (``providers/failure_evidence.py``): this error IS
+    # the HTTP status line, so no response event can have streamed, and the
+    # provider's own ``error.type``/``error.code`` strings ride beside the
+    # message (raw here; allowlisted where they are published).
+    error.response_status_error = True
+    error.wire_error_type, error.wire_error_code = _wire_error_type_and_code(payload)
     raise error
+
+
+def _wire_error_type_and_code(payload: Any) -> tuple[str | None, str | None]:
+    """The nested ``error.type``/``error.code`` strings of an error body, raw.
+
+    Deliberately separate from :func:`_extract_error_code`, which folds the two
+    into one "most useful identifier" (``code`` else ``type``) for
+    classification; the evidence record needs each under its own name.
+    """
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    if not isinstance(error, Mapping):
+        return None, None
+    kind, code = error.get("type"), error.get("code")
+    return (
+        kind.strip() if isinstance(kind, str) and kind.strip() else None,
+        code.strip() if isinstance(code, str) and code.strip() else None,
+    )
 
 
 #: Bound on each error field scanned for content-verdict wording.
@@ -2640,12 +2663,26 @@ def _claude_rejects_assistant_prefill(model_id: str) -> bool:
 
 
 _OPENROUTER_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+_OPENROUTER_RESPONSES_ENDPOINT = "https://openrouter.ai/api/v1/responses"
 
 # Multi-upstream aggregators where endpoint/credential provenance identifies the
 # aggregator account rather than the upstream host that minted opaque
 # ``reasoning_details`` signatures. Replay MUST fail closed whenever upstream
 # attribution is missing, rejected, or not guaranteed by the wire route.
 _MULTI_UPSTREAM_AGGREGATOR_PROVIDERS = frozenset({"openrouter", "radient", "radient-key"})
+
+# Radient flavours authorized to replay Vertex Gemini ``extra_content.google.thought_signature``
+# blocks captured from Radient's own SSE stream. Signatures never leak to other
+# providers (OpenRouter, OpenAI, Together, DeepSeek, Bedrock, custom gateways).
+# ``agent-server`` strips signatures if an org switches routing tier mid-session
+# away from Gemini, so gating on Radient + Vertex served provider + Gemini served
+# model preserves multi-turn Gemini tool loops safely on both ``radient/auto``
+# and explicit ``radient/google/gemini-*`` routes.
+_RADIENT_REPLAY_PROVIDERS = frozenset({"radient", "radient-key"})
+_RADIENT_VERTEX_SERVED_PROVIDERS = frozenset({"vertexai", "Google Vertex"})
+# Synthetic Vertex sentinel stamped server-side only; ``agent-server`` rejects
+# literal client-supplied values with HTTP 400 ``invalid_thought_signature``.
+_SKIP_THOUGHT_SIGNATURE_SENTINEL = "skip_thought_signature_validator"
 
 _CLAUDE_RELAY_ENDPOINTS = {
     "openrouter": _OPENROUTER_CHAT_ENDPOINT,
@@ -3326,14 +3363,19 @@ def _tools_to_openai_responses(tools: Sequence[AgentTool]) -> list[dict[str, Any
     turns optional op-specific fields into required ones and makes the model
     send defaults our validation correctly rejects on the wrong operation.
     Preserve the harness schema as authored, including free-form MCP arguments;
-    normal validation and approval still happen at dispatch.
+    normal validation and approval still happen at dispatch. Canonicalize
+    schema keys and deduplicate ``required`` lists (matching
+    :func:`_tools_to_openai`) so serialized tool bytes stay deterministic for
+    prefix caching.
     """
     return [
         {
             "type": "function",
             "name": tool.name,
             "description": tool.description,
-            "parameters": tool.parameters or {"type": "object", "properties": {}},
+            "parameters": _canonicalize_tool_schema(
+                tool.parameters or {"type": "object", "properties": {}}
+            ),
             "strict": False,
         }
         for tool in tools
@@ -3741,6 +3783,62 @@ def _recorded_served_provider(item: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _recorded_served_model(item: Mapping[str, Any]) -> str | None:
+    """Return a validated persisted upstream model slug, or ``None``.
+
+    Re-applies ``_served_model_slug`` verbatim so missing, empty,
+    whitespace-only, oversized, or control-character strings never authorize
+    Gemini ``thought_signature`` replay.
+    """
+    raw = item.get("served_model")
+    if isinstance(raw, str) and _served_model_slug(raw) == raw:
+        return raw
+    return None
+
+
+def _extract_google_thought_signature(extra_content: Any) -> str | None:
+    """Extract a valid ``extra_content.google.thought_signature`` string, or ``None``.
+
+    Rejects non-mappings, non-string values, empty or whitespace-only strings,
+    ASCII control characters, and the synthetic ``skip_thought_signature_validator``
+    sentinel (which ``agent-server`` refuses from clients with HTTP 400).
+    Returns the signature verbatim and never logs raw signature bytes.
+    """
+    if not isinstance(extra_content, Mapping):
+        return None
+    google = extra_content.get("google")
+    if not isinstance(google, Mapping):
+        return None
+    sig = google.get("thought_signature")
+    if not isinstance(sig, str) or not sig or not sig.strip():
+        return None
+    if sig == _SKIP_THOUGHT_SIGNATURE_SENTINEL:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sig):
+        return None
+    return sig
+
+
+def _charge_google_thought_signature(sig: str, envelope: _StreamOutputEnvelope) -> None:
+    """Charge compact ``extra_content`` JSON bytes against the stream envelope BEFORE retaining."""
+    encoded = json.dumps(
+        {"google": {"thought_signature": sig}},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    envelope.charge(encoded)
+
+
+def _can_replay_radient_vertex_extra_content(model: ModelSpec, item: Mapping[str, Any]) -> bool:
+    """Whether ``item`` may re-attach Vertex Gemini ``extra_content`` on ``model``."""
+    if model.provider not in _RADIENT_REPLAY_PROVIDERS:
+        return False
+    if _recorded_served_provider(item) not in _RADIENT_VERTEX_SERVED_PROVIDERS:
+        return False
+    recorded_model = _recorded_served_model(item)
+    return recorded_model is not None and is_gemini_model(recorded_model)
+
+
 def _effective_single_upstream(
     provider_obj: Mapping[str, Any],
     *,
@@ -3810,6 +3908,35 @@ def _openrouter_session_id(key: str) -> str:
         return key
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
     return f"{key[:223]}:{digest}"
+
+
+def _is_loopback_responses_endpoint(endpoint: str) -> bool:
+    """Whether ``endpoint`` is a strict loopback ``.../responses`` URL.
+
+    Loopback ``/responses`` proxies (local wire-metering or evaluation relays
+    forwarding to OpenAI/OpenRouter) preserve the Responses schema and need the
+    same wire contract. Fails closed on malformed URLs and rejects userinfo,
+    queries, fragments, non-http(s) schemes, or invalid ports so this stays as
+    strict as exact-match endpoint gates.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in {"http", "https"}
+        and parsed.username is None
+        and parsed.password is None
+        and "@" not in parsed.netloc
+        and (port is None or 1 <= port <= 65535)
+        and not parsed.query
+        and not parsed.fragment
+        and "?" not in endpoint
+        and "#" not in endpoint
+        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed.path.rstrip("/").endswith("/responses")
+    )
 
 
 def _find_matching_reasoning_detail_block(
@@ -4002,8 +4129,10 @@ class OpenAICompatClient:
         openai_api: str | None = None,
         oauth_base_url: str | None = None,
         openrouter_provider_preferences: Mapping[str, Any] | None = None,
+        provider: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._provider = provider
         # The OpenRouter `provider` routing object, resolved by the CALLER from
         # settings (this class is deliberately settings-free) and stored as a
         # private copy: `_build_body` assigns it onto the request body
@@ -4172,6 +4301,19 @@ class OpenAICompatClient:
         conv_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"local-operator:grok-cache:{key}"))
         return {"x-grok-conv-id": conv_id}
 
+    @staticmethod
+    def _is_radient_route(request: ChatRequest, url: str) -> bool:
+        """Whether this request is served by Radient's own agent-server.
+
+        The same gate as ``_radient_correlation_headers``: the provider id
+        (covering a base-url override such as a local stub) or the actual host
+        (a custom OpenAI-compatible provider pointed at the hub).
+        """
+        return (
+            request.model.provider in {"radient", "radient-key"}
+            or httpx.URL(url).host == "api.radienthq.com"
+        )
+
     def _radient_correlation_headers(self, request: ChatRequest, url: str) -> dict[str, str]:
         """The Radient client-correlation headers for one chat call (PR-3).
 
@@ -4213,10 +4355,7 @@ class OpenAICompatClient:
         this module's top would drag it onto the hot import path of every
         provider build for a header only Radient calls need.
         """
-        if (
-            request.model.provider not in {"radient", "radient-key"}
-            and httpx.URL(url).host != "api.radienthq.com"
-        ):
+        if not self._is_radient_route(request, url):
             return {}
         from local_operator.clients.radient import (
             _correlation_headers,
@@ -4512,7 +4651,25 @@ class OpenAICompatClient:
             body["service_tier"] = fast.value
         if request.stop_sequences:
             body["stop"] = list(request.stop_sequences)
-        if request.model.supports_prompt_cache and request.prompt_cache_key and not direct_deepseek:
+        if (
+            (
+                request.model.supports_prompt_cache
+                or self._is_radient_route(request, wire_endpoint or endpoint)
+            )
+            and request.prompt_cache_key
+            and not direct_deepseek
+        ):
+            # Radient is exempt from the listing-price gate. ``supports_prompt_cache``
+            # is derived from a listed cache-READ price, and Radient lists none for
+            # several ids that DO cache: ``meta/muse-ember-1.1:free`` quotes 0.0,
+            # ``radient-key``'s ``auto`` and any unlisted id resolve to a template
+            # row with the flag False. Agent-server serves Muse models straight
+            # from Meta and forwards this key, and Meta's cache is KEYED (measured
+            # 2026-12-09: 0 cached tokens without a key vs ~97% with one), so
+            # dropping it there silently costs ~35x on input. It is Radient's own
+            # server, which also uses the key for affinity, so the field is never
+            # unknown to the receiver.
+            #
             # OpenRouter provider sticky routing expires after 10 minutes of
             # inactivity (https://openrouter.ai/docs/guides/best-practices/prompt-caching).
             # After expiry the next request can land on a different upstream
@@ -4608,13 +4765,39 @@ class OpenAICompatClient:
         )
         native = replay_items(message, model, endpoint, "openai-chat", scope)
         if native:
+            attached_extra_content = False
             for item in native:
                 for key in ("reasoning_content", "reasoning"):
                     if isinstance(item.get(key), str):
                         entry[key] = item[key]
+                if _can_replay_radient_vertex_extra_content(model, item):
+                    msg_sig = _extract_google_thought_signature(item.get("extra_content"))
+                    if msg_sig is not None:
+                        entry["extra_content"] = {"google": {"thought_signature": msg_sig}}
+                        attached_extra_content = True
+                    raw_call_extras = item.get("tool_call_extra_content")
+                    wire_calls = entry.get("tool_calls")
+                    if (
+                        isinstance(raw_call_extras, list)
+                        and isinstance(wire_calls, list)
+                        and len(raw_call_extras) == len(wire_calls)
+                    ):
+                        for wire_call, raw_call_extra in zip(wire_calls, raw_call_extras):
+                            call_sig = _extract_google_thought_signature(raw_call_extra)
+                            if call_sig is not None and isinstance(wire_call, dict):
+                                wire_call["extra_content"] = {
+                                    "google": {"thought_signature": call_sig}
+                                }
+                                attached_extra_content = True
+                    if attached_extra_content:
+                        # ``agent-server`` rejects messages carrying BOTH
+                        # ``extra_content`` and ``reasoning_details`` with 400
+                        # ``invalid_thought_signature``.
+                        entry.pop("reasoning_details", None)
                 details = item.get("reasoning_details")
                 if (
-                    isinstance(details, list)
+                    not attached_extra_content
+                    and isinstance(details, list)
                     and details
                     and all(isinstance(block, dict) for block in details)
                 ):
@@ -4817,7 +5000,7 @@ class OpenAICompatClient:
     def _public_responses_mode(
         self, request: ChatRequest, oauth_access: "OAuthAccess | None"
     ) -> bool:
-        """Whether an ordinary OpenAI API key should use public Responses."""
+        """Whether an ordinary API key should use ``/responses``."""
         endpoint = f"{self._base_url}/responses"
         return (
             not self._codex_responses_mode(oauth_access)
@@ -4832,6 +5015,10 @@ class OpenAICompatClient:
                     endpoint == "https://api.openai.com/v1/responses"
                     and self._uses_developer_instructions(request.model, endpoint)
                 )
+                # Explicit OpenRouter Responses opt-in (``providers.openrouter.api
+                # == "responses"``) routes direct and loopback OpenRouter targets
+                # without mutating ``ModelSpec.supports_responses_api``.
+                or self._is_openrouter_responses_target(request, endpoint)
             )
         )
 
@@ -4859,34 +5046,54 @@ class OpenAICompatClient:
         # where GPT-6.2+ places top-level `instructions` after the last
         # eligible cache breakpoint (billing the system prompt uncached every
         # turn).
-        if endpoint == "https://openrouter.ai/api/v1/responses":
+        if endpoint == _OPENROUTER_RESPONSES_ENDPOINT:
             return is_openrouter_openai_dev_model
         # Loopback `/responses` proxies (local wire-metering or evaluation
         # relays forwarding to OpenAI/OpenRouter) preserve the Responses schema
         # and need the same developer-role prefix placement so prefix caching
-        # stays warm. Fail closed on malformed URLs and reject userinfo,
-        # queries, fragments, or invalid ports so this stays as strict as the
-        # exact-match routes above.
-        try:
-            parsed = urllib.parse.urlsplit(endpoint)
-            port = parsed.port
-        except ValueError:
-            return False
-        if (
-            parsed.scheme in {"http", "https"}
-            and parsed.username is None
-            and parsed.password is None
-            and "@" not in parsed.netloc
-            and (port is None or 1 <= port <= 65535)
-            and not parsed.query
-            and not parsed.fragment
-            and "?" not in endpoint
-            and "#" not in endpoint
-            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-            and parsed.path.rstrip("/").endswith("/responses")
-        ):
+        # stays warm.
+        if _is_loopback_responses_endpoint(endpoint):
             return is_openai_dev_model or is_openrouter_openai_dev_model
         return False
+
+    def _has_openrouter_headers(self) -> bool:
+        """Whether OpenRouter attribution headers are configured on this client."""
+        return any(key.lower().startswith("x-openrouter-") for key in self._extra_headers)
+
+    def _is_openrouter_responses_target(self, request: ChatRequest, endpoint: str) -> bool:
+        """Whether a ``/responses`` request targets OpenRouter directly or via loopback proxy.
+
+        Recognizes both the direct official OpenRouter Responses URL
+        (``https://openrouter.ai/api/v1/responses``) and strict loopback
+        ``.../responses`` proxy URLs (``127.0.0.1``, ``localhost``, ``::1``)
+        when the request or client identifies OpenRouter. Fails closed whenever
+        ``self._provider`` explicitly names another provider, on unrelated
+        request providers (e.g. ``deepseek``, ``xai``, ``radient``,
+        ``custom-compat``), on native OpenAI (public and loopback without
+        OpenRouter markers), Codex, non-loopback custom gateways, and malformed
+        or adversarial URLs.
+        """
+        is_official = endpoint == _OPENROUTER_RESPONSES_ENDPOINT
+        is_loopback = not is_official and _is_loopback_responses_endpoint(endpoint)
+        if not (is_official or is_loopback):
+            return False
+        if self._provider is not None and self._provider != "openrouter":
+            return False
+        req_provider = request.model.provider
+        if req_provider == "openrouter":
+            return True
+        if is_official or req_provider != "openai":
+            # Fail closed on the official URL for non-openrouter specs (e.g.
+            # failover clones) and on loopback for unrelated providers
+            # (deepseek, xai, radient, custom-compat). Only loopback
+            # ``provider="openai"`` relays carrying explicit OpenRouter client
+            # markers may use the client-marker fallback below.
+            return False
+        return (
+            self._provider == "openrouter"
+            or self._has_openrouter_headers()
+            or self._openrouter_provider_preferences is not None
+        )
 
     def _build_responses_body(
         self, request: ChatRequest, *, endpoint: str | None = None, scope: str | None = None
@@ -4968,16 +5175,50 @@ class OpenAICompatClient:
             # Same key and the same top-level placement as the chat-completions
             # body above: the Responses API spells `service_tier` identically.
             body["service_tier"] = fast.value
+        openrouter_responses = self._is_openrouter_responses_target(request, actual_endpoint)
         if request.model.supports_prompt_cache and request.prompt_cache_key:
             body["prompt_cache_key"] = request.prompt_cache_key
-            # The public API's default respects the organization's data policy;
-            # forcing 24h can override ZDR's in-memory default or be unsupported
-            # on older/unknown models. Leave custom gateways' contract untouched.
-            if not (
+            if openrouter_responses:
+                # OpenRouter activates sticky provider routing on the VERY FIRST
+                # successful request when ``session_id`` (max 256 chars) is set,
+                # matching Chat Completions. Do not blindly attach OpenAI's
+                # ``prompt_cache_retention: "24h"`` on OpenRouter ``/responses``
+                # where upstream host defaults and ZDR/routing policies apply.
+                body["session_id"] = _openrouter_session_id(request.prompt_cache_key)
+            elif not (
                 request.model.provider == "openai"
                 and actual_endpoint == "https://api.openai.com/v1/responses"
             ):
+                # The public API's default respects the organization's data policy;
+                # forcing 24h can override ZDR's in-memory default or be unsupported
+                # on older/unknown models. Leave custom gateways' contract untouched.
                 body["prompt_cache_retention"] = "24h"
+        elif request.prompt_cache_key and self._is_radient_route(request, actual_endpoint):
+            # The key alone, exempt from the listing-price gate for the reason in
+            # ``_build_body``'s matching branch. Retention is NOT extended here:
+            # it stays tied to a listed cache price, as before.
+            body["prompt_cache_key"] = request.prompt_cache_key
+        if openrouter_responses:
+            # Mirror Chat Completions' OpenRouter ``provider`` routing block:
+            # deepcopy caller preferences so neither side mutates the other,
+            # respect any explicit user host opinion (``order``/``only``/
+            # ``ignore``/``sort``), and otherwise emit sticky ``order``/
+            # ``ignore`` cache affinity so OpenRouter does not silently hop
+            # upstream hosts mid-session and invalidate the prompt cache.
+            user_prefs = self._openrouter_provider_preferences or {}
+            provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
+            user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
+            if (
+                (request.provider_affinity or request.provider_avoid)
+                and request.model.supports_prompt_cache
+                and not user_has_routing
+            ):
+                if request.provider_affinity:
+                    provider_obj["order"] = [request.provider_affinity]
+                if request.provider_avoid:
+                    provider_obj["ignore"] = sorted(request.provider_avoid)
+            if provider_obj:
+                body["provider"] = provider_obj
         if actual_endpoint == "https://api.openai.com/v1/responses" and body.get(
             "prompt_cache_key"
         ):
@@ -5068,6 +5309,7 @@ class OpenAICompatClient:
         scope = credential_scope(api_key, oauth_access)
         reasoning_parts: dict[str, list[str]] = {}
         reasoning_details: list[dict[str, Any]] = []
+        message_thought_signature: str | None = None
         replay_text: list[str] = []
         replay_calls: dict[int, dict[str, Any]] = {}
         finish_reason: str | None = None
@@ -5326,18 +5568,39 @@ class OpenAICompatClient:
                             replay_text.append(visible)
                             streamed_text = True
                             yield StreamTextDelta(delta=visible)
+                    msg_sig = _extract_google_thought_signature(delta.get("extra_content"))
+                    if msg_sig is not None:
+                        # Charge every non-empty wire signature before retaining
+                        # and keep only the first non-empty signature (never
+                        # concatenate or overwrite across chunks).
+                        _charge_google_thought_signature(msg_sig, envelope)
+                        if message_thought_signature is None:
+                            message_thought_signature = msg_sig
                     refusal = delta.get("refusal")
                     if refusal:
                         envelope.charge(str(refusal))
                         refusal_parts.append(str(refusal))
                     for tool_delta in delta.get("tool_calls") or []:
+                        if not isinstance(tool_delta, Mapping):
+                            continue
                         index = int(tool_delta.get("index", 0))
                         function = tool_delta.get("function") or {}
                         call_id = tool_delta.get("id")
                         name = function.get("name")
+                        call_sig = _extract_google_thought_signature(
+                            tool_delta.get("extra_content")
+                        )
+                        if call_sig is not None:
+                            # Charge before retaining or forwarding tool deltas;
+                            # keep the first non-empty signature per index so
+                            # later argument-delta chunks never concatenate or
+                            # overwrite it.
+                            _charge_google_thought_signature(call_sig, envelope)
                         saved = replay_calls.setdefault(
                             index, {"id": "", "name": "", "arguments": ""}
                         )
+                        if call_sig is not None and "thought_signature" not in saved:
+                            saved["thought_signature"] = call_sig
                         if call_id:
                             saved["id"] = call_id
                         if name:
@@ -5464,24 +5727,56 @@ class OpenAICompatClient:
             # an ELIGIBILITY, not a causal claim: the stream ended without the
             # provider saying why, and retryability is unknown from the wire.
             retryable_interruption = True
-        if reasoning_parts or reasoning_details:
+        has_tool_thought_signatures = any(
+            isinstance(saved.get("thought_signature"), str) and saved["thought_signature"]
+            for saved in replay_calls.values()
+        )
+        if (
+            reasoning_parts
+            or reasoning_details
+            or message_thought_signature is not None
+            or has_tool_thought_signatures
+        ):
             calls = []
+            tool_call_extra_content: list[dict[str, Any] | None] = []
             valid = True
-            for saved in replay_calls.values():
+            # Match AgentLoop's sorted-index tool-call assembly order so both
+            # ``visible_fingerprint`` and positional ``tool_call_extra_content``
+            # stay aligned when SSE deltas arrive with out-of-order indices.
+            for _, saved in sorted(replay_calls.items()):
                 try:
                     arguments = json.loads(saved["arguments"] or "{}")
                 except ValueError:
                     valid = False
                     break
                 calls.append({"id": saved["id"], "name": saved["name"], "args": arguments})
+                call_sig = saved.get("thought_signature")
+                tool_call_extra_content.append(
+                    {"google": {"thought_signature": call_sig}}
+                    if isinstance(call_sig, str) and call_sig
+                    else None
+                )
             if valid:
                 replay_item: dict[str, Any] = {
                     key: "".join(parts) for key, parts in reasoning_parts.items()
                 }
                 if reasoning_details:
                     replay_item["reasoning_details"] = reasoning_details
+                if message_thought_signature is not None:
+                    replay_item["extra_content"] = {
+                        "google": {"thought_signature": message_thought_signature}
+                    }
+                if has_tool_thought_signatures:
+                    replay_item["tool_call_extra_content"] = tool_call_extra_content
+                if (
+                    reasoning_details
+                    or message_thought_signature is not None
+                    or has_tool_thought_signatures
+                ):
                     if served_provider:
                         replay_item["served_provider"] = served_provider
+                    if served_model:
+                        replay_item["served_model"] = served_model
                 provider_payload = {
                     **(provider_payload or {}),
                     **native_payload(
@@ -5557,6 +5852,11 @@ class OpenAICompatClient:
         terminal_stop: str | None = None
         terminal_error: str | None = None
         announced_id: str | None = None
+        #: The upstream host an aggregator routed to, read off Responses SSE
+        #: frames (top-level ``provider`` or nested ``response.provider``). Same
+        #: contract as the chat wire: last valid carrier wins, a refused value
+        #: leaves the previous one standing, ``None`` when never sent.
+        served_provider: str | None = None
         #: The model the upstream says actually answered (``response.model``), read
         #: off frames this loop already parses. Same contract as the chat wire's
         #: capture: the last carrier wins and a refused value leaves the previous
@@ -5690,7 +5990,17 @@ class OpenAICompatClient:
                     payload = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(payload, dict):
+                    continue
                 self._observe_responses_event(payload)
+                provider_candidate = _served_provider_name(payload.get("provider"))
+                if provider_candidate:
+                    served_provider = provider_candidate
+                nested_response = payload.get("response")
+                if isinstance(nested_response, Mapping):
+                    nested_provider = _served_provider_name(nested_response.get("provider"))
+                    if nested_provider:
+                        served_provider = nested_provider
                 event_type = payload.get("type", "")
                 if terminal_stop is not None:
                     # Completion closes generated output, not the transport's
@@ -5920,6 +6230,7 @@ class OpenAICompatClient:
                             # call's own (see ``model/tariff.moment_for``).
                             at_ms=tariff.now_ms(),
                         )
+                        usage._cache_read_reported = _reported_token_count(details, "cached_tokens")
                         usage._token_counts_reported = _reported_token_count(
                             raw, "input_tokens"
                         ) and _reported_token_count(raw, "output_tokens")
@@ -5996,6 +6307,7 @@ class OpenAICompatClient:
             usage=usage,
             provider_payload=provider_payload,
             error=terminal_error,
+            served_provider=served_provider,
             served_model=served_model,
         )
 
@@ -6006,6 +6318,11 @@ class OpenAICompatClient:
 
 ANTHROPIC_API_URL = "https://api.anthropic.com"
 ANTHROPIC_VERSION = "2023-06-01"
+#: Anthropic Context Editing beta required for ``context_management`` edits
+#: (specifically ``clear_thinking_20251015`` with ``keep: "all"``, overriding
+#: Anthropic's server-side default of clearing prior-turn thinking blocks on
+#: adaptive-thinking turns).
+ANTHROPIC_CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
 
 #: Anthropic's mid-stream ``error`` events carry the diagnosis in ``type``, not
 #: in a status: the HTTP response was 200 long before one arrives. Mapping the
@@ -6067,6 +6384,15 @@ def _anthropic_stream_error(error: Mapping[str, Any]) -> ProviderError:
 #: state whose key (org id is not known for API keys) would itself be a guess.
 #: Revisit with a ``(credential, model)`` key if a real refusal shows up.
 _ANTHROPIC_DIAGNOSTICS_REFUSED: list[bool] = [False]
+
+#: ``(base_url, model_id)`` pairs that refused ``context_management`` (or its
+#: beta header) with HTTP 400 in this process. Scoped per ``(base_url, model)``
+#: so an incompatible relay or an older model on a shared relay never disables
+#: ``keep: "all"`` on first-party ``api.anthropic.com`` or newer models on the
+#: same endpoint.
+_ANTHROPIC_CONTEXT_MGMT_REFUSED: set[tuple[str, str]] = set()
+#: Leak ceiling for :data:`_ANTHROPIC_CONTEXT_MGMT_REFUSED`.
+_ANTHROPIC_CONTEXT_MGMT_REFUSED_MAX = 256
 
 #: ``StreamStartEvent.cache_miss_type`` values that are NOT a prefix break:
 #: the conversation's first diagnosed request, a compared request whose prefix
@@ -6194,6 +6520,46 @@ async def _refuses_diagnostics(response: httpx.Response) -> bool:
     # ``^diagnostics\b`` (not a bare ``startswith``) so ``diagnostics_level: ...``
     # opening a message about some OTHER field cannot latch either.
     return bool(_DIAGNOSTICS_REFUSAL.search(message))
+
+
+async def _refuses_context_management(response: httpx.Response) -> bool:
+    """Whether an HTTP 400 response rejects ``context_management`` or its beta header.
+
+    Matched on status 400 plus an explicit mention of ``context_management``,
+    ``clear_thinking``, or :data:`ANTHROPIC_CONTEXT_MANAGEMENT_BETA` — never on
+    status alone, so ordinary 400 request defects surface unchanged.
+    """
+    if response.status_code != 400:
+        return False
+    await response.aread()
+    message = _extract_error_message(response, _error_payload(response)).strip().lower()
+    try:
+        raw = response.text.lower()
+    except Exception:  # noqa: BLE001 — fall back to extracted error text if body decode fails
+        raw = ""
+    haystack = f"{message}\n{raw}" if message and message not in raw else (raw or message)
+    return any(
+        token in haystack
+        for token in (
+            "context_management",
+            "clear_thinking",
+            ANTHROPIC_CONTEXT_MANAGEMENT_BETA,
+        )
+    )
+
+
+def _strip_anthropic_beta(headers: dict[str, str], beta: str) -> None:
+    """Remove ``beta`` from ``headers['anthropic-beta']``, popping the header if empty."""
+    existing = headers.get("anthropic-beta")
+    if not existing:
+        return
+    remaining = [
+        part.strip() for part in existing.split(",") if part.strip() and part.strip() != beta
+    ]
+    if remaining:
+        headers["anthropic-beta"] = ",".join(remaining)
+    else:
+        headers.pop("anthropic-beta", None)
 
 
 def _overage_account(oauth_access: "OAuthAccess | None") -> str:
@@ -6559,6 +6925,7 @@ class AnthropicClient:
         *,
         effort: str | None = None,
         fast_beta: str | None = None,
+        context_management_beta: bool = False,
     ) -> dict[str, str]:
         headers = {"anthropic-version": ANTHROPIC_VERSION, "Content-Type": "application/json"}
         if self._is_oauth(oauth_access):
@@ -6581,6 +6948,15 @@ class AnthropicClient:
             # the one decision, so the two can never disagree.
             existing = headers.get("anthropic-beta")
             headers["anthropic-beta"] = f"{existing},{fast_beta}" if existing else fast_beta
+        if context_management_beta:
+            # Paired with ``body["context_management"]`` by the caller so the
+            # beta header and body edit can never drift apart.
+            existing = headers.get("anthropic-beta")
+            headers["anthropic-beta"] = (
+                f"{existing},{ANTHROPIC_CONTEXT_MANAGEMENT_BETA}"
+                if existing
+                else ANTHROPIC_CONTEXT_MANAGEMENT_BETA
+            )
         return headers
 
     # Anthropic caps cache_control markers per request; the harness keeps the
@@ -7600,6 +7976,17 @@ class AnthropicClient:
             # model with no effort ladder is still sent neither key.
             body["thinking"] = {"type": "adaptive"}
             body["output_config"] = {"effort": effort}
+            if (
+                request.model.provider != "bedrock"
+                and (self._base_url, request.model.model_id) not in _ANTHROPIC_CONTEXT_MGMT_REFUSED
+            ):
+                # Override Anthropic's server-side default of clearing prior-turn
+                # thinking blocks on adaptive-thinking requests so prior reasoning
+                # stays in the cached prefix rather than being re-derived at
+                # output-token rates. Bedrock drops first-party context_management.
+                body["context_management"] = {
+                    "edits": [{"type": "clear_thinking_20251015", "keep": "all"}]
+                }
         else:
             # The sampling pair goes out ONLY when thinking does not. Anthropic
             # rejects the combination — HTTP 400 ``` `temperature` may only be
@@ -7726,39 +8113,64 @@ class AnthropicClient:
         evidence_binding: Any = None,
         proof_scope: str | None = None,
     ) -> AsyncIterator[tuple[httpx.Response, _NativeCommit | None]]:
-        """Open the Messages stream, shedding a refused ``diagnostics`` key once.
+        """Open the Messages stream, shedding refused optional fields cleanly.
 
-        The fail-closed half of cache diagnostics: if the API answers 400
-        naming the field, the latch flips for the whole process, the key is
-        removed from ``body`` IN PLACE (the caller reads ``"diagnostics" in
-        body`` to know whether ``message_start`` carries a diagnosis) and the
-        identical request is sent again. Nothing has been streamed yet, so the
-        retry is invisible to the turn; every other status passes through.
+        Fail-open handling for two optional wire fields:
+        - ``diagnostics``: if the API answers HTTP 400 naming the field, flip
+          the process-wide latch, pop ``diagnostics`` IN PLACE (the caller reads
+          ``"diagnostics" in body``), and retry.
+        - ``context_management``: if the endpoint answers HTTP 400 naming
+          ``context_management``, ``clear_thinking``, or
+          :data:`ANTHROPIC_CONTEXT_MANAGEMENT_BETA`, latch
+          ``(self._base_url, model_id)``, pop ``context_management`` IN PLACE,
+          strip the beta header, and retry.
+
+        Nothing has been streamed yet, so the retry is invisible to the turn;
+        unrelated 400s and every other status pass through untouched.
         """
-        url, content, sent_headers, commit = await self._messages_request(
-            body, headers, api_key, evidence_binding=evidence_binding, proof_scope=proof_scope
-        )
-        async with self._http.stream(
-            "POST", url, content=content, headers=sent_headers
-        ) as response:
-            if not ("diagnostics" in body and await _refuses_diagnostics(response)):
-                # A redirect under a supplied HTTP pool must not attest to a
-                # different route than the one which actually produced output.
-                yield response, commit if not response.history else None
-                return
-        _ANTHROPIC_DIAGNOSTICS_REFUSED[0] = True
-        body.pop("diagnostics", None)
-        logger.info(
-            "anthropic: cache diagnostics refused by the API (HTTP 400); "
-            "disabled for this process"
-        )
-        url, content, sent_headers, commit = await self._messages_request(
-            body, headers, api_key, evidence_binding=evidence_binding, proof_scope=proof_scope
-        )
-        async with self._http.stream(
-            "POST", url, content=content, headers=sent_headers
-        ) as response:
-            yield response, commit if not response.history else None
+        active_headers = dict(headers)
+        for _ in range(3):
+            url, content, sent_headers, commit = await self._messages_request(
+                body,
+                active_headers,
+                api_key,
+                evidence_binding=evidence_binding,
+                proof_scope=proof_scope,
+            )
+            shed_diagnostics = False
+            shed_context_mgmt = False
+            async with self._http.stream(
+                "POST", url, content=content, headers=sent_headers
+            ) as response:
+                if "diagnostics" in body and await _refuses_diagnostics(response):
+                    shed_diagnostics = True
+                if "context_management" in body and await _refuses_context_management(response):
+                    shed_context_mgmt = True
+                if not shed_diagnostics and not shed_context_mgmt:
+                    # A redirect under a supplied HTTP pool must not attest to a
+                    # different route than the one which actually produced output.
+                    yield response, commit if not response.history else None
+                    return
+            if shed_diagnostics:
+                _ANTHROPIC_DIAGNOSTICS_REFUSED[0] = True
+                body.pop("diagnostics", None)
+                logger.info(
+                    "anthropic: cache diagnostics refused by the API (HTTP 400); "
+                    "disabled for this process"
+                )
+            if shed_context_mgmt:
+                refused_model = str(body.get("model") or "")
+                if len(_ANTHROPIC_CONTEXT_MGMT_REFUSED) >= _ANTHROPIC_CONTEXT_MGMT_REFUSED_MAX:
+                    _ANTHROPIC_CONTEXT_MGMT_REFUSED.clear()
+                _ANTHROPIC_CONTEXT_MGMT_REFUSED.add((self._base_url, refused_model))
+                body.pop("context_management", None)
+                _strip_anthropic_beta(active_headers, ANTHROPIC_CONTEXT_MANAGEMENT_BETA)
+                logger.info(
+                    "anthropic: context_management refused by %s for model %s (HTTP 400); "
+                    "disabled for this (base URL, model) in this process",
+                    self._base_url,
+                    refused_model or "<unknown>",
+                )
 
     async def stream(
         self,
@@ -7848,6 +8260,7 @@ class AnthropicClient:
                     and fast.dialect == DIALECT_ANTHROPIC_SPEED
                     else None
                 ),
+                context_management_beta=("context_management" in body),
             ),
             api_key,
             evidence_binding=(
@@ -9454,6 +9867,7 @@ def client_for_spec(
     *,
     http_client: httpx.AsyncClient | None = None,
     openai_api: str = "responses",
+    openrouter_api: str = "chat_completions",
     anthropic_cache_ttl_1h_min_context_tokens: int = 0,
     anthropic_subagent_cache_ttl_1h_min_context_tokens: int = 0,
     openrouter_provider_preferences: Mapping[str, Any] | None = None,
@@ -9530,6 +9944,10 @@ def client_for_spec(
                 anthropic_subagent_cache_ttl_1h_min_context_tokens
             ),
         )
+    if wire == "google-ai-ultra":
+        from local_operator.providers.google_ai_ultra_client import GoogleAIUltraClient
+
+        return GoogleAIUltraClient(http_client=http_client)
     if wire == "google":
         is_vertex = spec.provider == "google-vertex"
         default_base = VERTEX_API_URL if is_vertex else GOOGLE_API_URL
@@ -9546,6 +9964,13 @@ def client_for_spec(
         from local_operator.providers.meta_muse_client import MetaMuseClient
 
         return MetaMuseClient(base_url=base, http_client=http_client, openai_api="responses")
+    if spec.provider == "meta":
+        # The pay-as-you-go Meta Model API: the same Responses dialect, its own
+        # key gate (``meta_model_api_client``). A separate branch, never the
+        # Muse client with a flag, so neither route can serve the other's key.
+        from local_operator.providers.meta_model_api_client import MetaModelApiClient
+
+        return MetaModelApiClient(base_url=base, http_client=http_client, openai_api="responses")
     extra_headers = None
     if spec.provider == "openrouter":
         extra_headers = openrouter_attribution_headers()
@@ -9570,8 +9995,13 @@ def client_for_spec(
         base_url=base,
         http_client=http_client,
         extra_headers=extra_headers,
-        openai_api=openai_api if spec.provider == "openai" else "chat_completions",
+        openai_api=(
+            openai_api
+            if spec.provider == "openai"
+            else (openrouter_api if spec.provider == "openrouter" else "chat_completions")
+        ),
         openrouter_provider_preferences=routed_preferences,
+        provider=spec.provider,
         # Suppressed only when the spec names a base the registry did NOT
         # supply, which is a deliberate endpoint override (a gateway, a proxy)
         # and must not be second-guessed per credential. `build_model_spec`

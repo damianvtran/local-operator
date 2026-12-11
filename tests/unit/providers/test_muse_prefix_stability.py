@@ -155,9 +155,12 @@ async def test_equivalent_requests_repeat_wire_bytes_without_mutation():
                 update={"tools": [tool("a-b", dict(reversed(properties.items()))), tool("a_b")]}
             )
         )
-        # Schema insertion order is not normalized by production; do not paper
-        # over it with sort_keys in a guard supposedly measuring actual bytes.
-        detects("schema property order", first, wire.wires[-1])
+        # Production canonicalizes Responses tool schemas via ``_canonicalize_tool_schema``,
+        # so reversed property insertion order yields byte-identical wire bytes.
+        equal(first, wire.wires[-1])
+        await wire.send(req.model_copy(update={"tools": [tool("a_b"), tool("a-b", properties)]}))
+        # Tool array order is preserved verbatim; prove ``equal`` rejects raw wire changes.
+        detects("tool list order", first, wire.wires[-1])
 
 
 @pytest.mark.asyncio
@@ -380,7 +383,10 @@ async def test_none_safety_dialect_omits_tools_on_actual_wire():
         assert "tools" not in none and "tool_choice" not in none
         assert none["store"] is False
         assert none["include"] == ["reasoning.encrypted_content"]
-        assert "prompt_cache_key" not in none and "prompt_cache_retention" not in none
+        # The aside keeps the lineage's key (one backend per session, as Muse
+        # Code does); retention stays unsent on the subscription route.
+        assert none["prompt_cache_key"] == normal["prompt_cache_key"]
+        assert "prompt_cache_retention" not in none and "prompt_cache_retention" not in normal
         equal(encoded(normal["instructions"]), encoded(none["instructions"]))
         equal(encoded(normal["input"]), encoded(none["input"]))
         # Safety intentionally wins over tools-prefix reuse on a side channel.

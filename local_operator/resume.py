@@ -28,11 +28,12 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from local_operator.atomic_files import atomic_write_text
-from local_operator.procstate import is_zombie, pid_liveness, process_sample
 
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
 # every listing reader below: a compressed transcript is still a transcript, and
 # a plain-name probe or open would report it as absent or empty.
+from local_operator.notification_claims import NoticeClaim, RemoteTeamRestore
+from local_operator.procstate import is_zombie, pid_liveness, process_sample
 from local_operator.session import compression
 
 # The archive index is imported at module scope deliberately: it is stdlib-only
@@ -434,6 +435,14 @@ ATTACHMENT_SIDECAR_NAME = "attachment.json"
 #: older builds neither read nor write it, which is what lets a record survive a
 #: downgrade round trip.
 GOAL_SIDECAR_NAME = "goal.json"
+
+#: Whether the team ``attachment.json`` names is actually IN FORCE in this
+#: session, as this device's own runtime last observed it (see
+#: :func:`write_team_state`). A sibling rather than a key inside the attachment
+#: for the reason :func:`write_goal_record` gives: ``write_session_attachment``
+#: rebuilds its whole payload, and the attachment is transfer/authority
+#: evidence a status flag has no business riding.
+TEAM_STATE_SIDECAR_NAME = "team-state.json"
 
 #: The two openings only the subagent runner can produce, used ONLY by the
 #: one-time backfill for directories that predate the marker.
@@ -1096,6 +1105,103 @@ def write_session_attachment(
     if previous is not None:
         with contextlib.suppress(OSError):
             os.utime(session_dir, (previous, previous))
+
+
+class TeamState(NamedTuple):
+    """The owner runtime's last observation of one team's attachment."""
+
+    #: The team NAME the observation is about, compared against
+    #: ``attachment.json``'s name by every reader: a record about another name
+    #: (an older build rewrote the attachment, a desktop draft pre-stamped one)
+    #: says nothing about the team now named, so it is no claim.
+    team: str
+    #: ``True`` once an attach was admitted with full authority; ``False`` when a
+    #: restore of that name was refused and the session runs without its brief.
+    attached: bool
+
+
+_TEAM_STATE_CACHE: StatFileCache[TeamState] = StatFileCache(maxsize=8192)
+
+
+def _load_team_state_file(path: Path) -> TeamState | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    team = payload.get("team")
+    attached = payload.get("attached")
+    # Strict on shape: anything but a named team and a real bool is no claim,
+    # never a guessed "attached" (the honest direction for a status reader).
+    if not isinstance(team, str) or not team.strip() or not isinstance(attached, bool):
+        return None
+    return TeamState(team.strip(), attached)
+
+
+def read_team_state(session_dir: Path) -> TeamState | None:
+    """``team-state.json``, or ``None`` (absent, unreadable, or malformed).
+
+    Stat-cached like :func:`read_session_attachment`, because the relay calls
+    it once per listed row beside that read; an unchanged file costs one
+    ``stat``. ``None`` is "this device has not observed it" and must reach the
+    wire as no claim.
+    """
+    return _TEAM_STATE_CACHE.get_or_load(
+        session_dir / TEAM_STATE_SIDECAR_NAME, _load_team_state_file
+    )
+
+
+def write_team_state(session_dir: Path, team: str, *, attached: bool) -> None:
+    """Record whether ``team`` is in force in this session; ``team=""`` withdraws.
+
+    WHY A RECORD OF ITS OWN (remote team-follow lane, 2026-12-07). The
+    attachment sidecar keeps a team's NAME after its restore was refused (a
+    recovery hint, see ``Session._persist_attachment``), so a listing that read
+    only the name reported ``team: lopdev`` for a worker running without the
+    brief, and a coordinator on another device could not tell. The runtime is
+    the only party that knows the restore's verdict, so it journals it here:
+    ``False`` from every refusal (``Session._remember_team_restore_refusal``),
+    ``True`` from every admitted attach (``Session.attach_team``), withdrawn when
+    the slot is cleared. The relay reads it per row (``_row_binding``).
+
+    WITHDRAWN, NOT DELETED: ``team=""`` overwrites the record with a nameless
+    one, which :func:`read_team_state` reads as no claim exactly as it reads
+    an absent file. Keeping a file-remove out of this writer keeps it outside
+    the session-deletion guard's surface (``test_no_session_deletion``): this
+    status record has no business holding an ``unlink`` inside a session
+    directory when an overwrite says the same thing.
+
+    The inbox notice receipt (``NotificationStore``'s team-restore refusal
+    row) is NOT this signal: it is only written for sessions a person started
+    (``is_non_agent_session``; ``_queue_team_restore_update`` skips children
+    and jobs), so a team worker's detachment never reaches it.
+
+    Best-effort and change-only: a bound retry that refuses the same name every
+    turn rewrites nothing. The directory mtime is preserved, the sibling
+    sidecars' rule — this is bookkeeping ABOUT a session, not activity in it.
+    """
+    path = session_dir / TEAM_STATE_SIDECAR_NAME
+    team = (team or "").strip()
+    try:
+        previous = session_dir.stat().st_mtime
+    except OSError:
+        return
+    try:
+        current = read_team_state(session_dir)
+        if not team:
+            # Already no claim (absent, malformed, or withdrawn before): change-only.
+            if current is None:
+                return
+            atomic_write_text(path, json.dumps({"team": "", "attached": False}))
+        else:
+            if current == TeamState(team, attached):
+                return
+            atomic_write_text(path, json.dumps({"team": team, "attached": attached}))
+    except (OSError, TypeError, ValueError):
+        return
+    with contextlib.suppress(OSError):
+        os.utime(session_dir, (previous, previous))
 
 
 def record_session_skill_manifest(
@@ -3011,10 +3117,9 @@ class SessionRow(NamedTuple):
     #: ``None`` is no claim — every local row, every other member's row, and
     #: every row from an owner that predates ``wire.REMOTE_ATTENTION_V1``.
     remote_attention: tuple[str, str] | None = None
-    #: ``(key, revision, priority, title, at_ms)`` of each of the owner's newest unread
-    #: ``notify`` items for that session (newest first, bounded by
-    #: ``remote_attention.NOTICES_ON_WIRE``), under the same origin-only rule.
-    remote_notices: tuple[tuple[str, int, str, str, int], ...] | None = None
+    #: Owner's newest ordinary unread notices, bounded by
+    #: ``remote_attention.NOTICES_ON_WIRE`` and scoped to the session's origin.
+    remote_notices: tuple[NoticeClaim, ...] | None = None
     #: The owner could NOT read its completion store for this row (review round
     #: 2, R2-m2), so a missing ``remote_attention`` is not an acknowledgement:
     #: the origin's forwarder settles nothing on such a row.
@@ -3036,6 +3141,19 @@ class SessionRow(NamedTuple):
     #: catalogue (``peer_rows._agent_starter_label``); display-only — it labels a
     #: forwarded ask's body and decides no routing. Appended last and defaulted.
     remote_started_by_agent_on: str = ""
+    #: A separate typed claim with the receiving relay's issuing-hop evidence.
+    remote_team_restore: RemoteTeamRestore | None = None
+    #: Whether a REMOTE row's ``team`` is in force on its owner, as the owner's
+    #: runtime last observed it (``PeerRow.team_attached``, from the owner's
+    #: ``team-state.json`` via ``relay._row_binding``). The owner's
+    #: ``attachment.json`` keeps a team's name after a refused restore, so
+    #: ``team`` alone cannot tell "running under lopdev" from "lopdev was
+    #: dropped". ``None`` is NO CLAIM: every local row (its binding is read from
+    #: this device's own store), and every remote row whose owner predates the
+    #: key. Kept apart from ``remote_team_restore``: that is a notice claim with
+    #: issuing-hop evidence, this is the row's binding state. Appended last and
+    #: defaulted, the file's rule.
+    team_attached: bool | None = None
 
     @property
     def is_remote(self) -> bool:

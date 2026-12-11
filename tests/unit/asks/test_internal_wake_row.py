@@ -129,6 +129,10 @@ _SCHEDULES_READERS: dict[str, dict[str, str]] = {
             "an engine reader: the catch-up delivery's notify intent, re-read "
             "from the live rows at take time; it renders nothing"
         ),
+        "_catchup_one_shot_notify_from_live_rows": (
+            "an engine reader: checks whether any folded catch-up wake is an "
+            "overdue one-shot ``notify=True`` row at take time; it renders nothing"
+        ),
         "_flush_patience_armed_after": "full-list writer (patience's armed-after patch)",
         "_idle_inputs": (
             "an engine reader: the idle pass's next-due probe. Hidden rows stay IN — "

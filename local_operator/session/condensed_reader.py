@@ -60,14 +60,24 @@ from local_operator.session.condensed_projection import (
     RawRunRow,
     durable_record_from_entry,
     extract_media_refs,
+    find_preceding_job_result_raw_index,
     is_cross_session_record,
+    is_invocation_start_candidate,
+    is_invocation_user_clear,
     is_quiet_turn_close,
     is_statement_row,
     is_terminal_marker,
     paints_something,
     project_run,
 )
-from local_operator.session.open_frame import OPEN_FRAME_MAX_BYTES, StripMemo, clip_row
+from local_operator.session.open_frame import (
+    OPEN_FRAME_MAX_BYTES,
+    StripMemo,
+    attention_started_info,
+    clip_row,
+    find_preceding_job_result_index,
+    invocation_boundary_action,
+)
 from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import attach_journal_inline_ui
 from local_operator.session.transcript import (
@@ -301,12 +311,25 @@ def _strip_and_clip_entries(
     served: list[dict[str, Any]] = []
     surviving_raw: list[TranscriptEntry] = []
     surviving_seqs: list[int] = []
+    pending_invocation_start = False
     for row in visible:
+        att = attention_started_info(row)
+        if att is not None:
+            opener, input_count = att
+            if opener == "job_result":
+                target = find_preceding_job_result_index(served, max_back=input_count)
+                if target is not None:
+                    served[target]["invocation_start"] = True
+                    pending_invocation_start = False
+                    continue
+            pending_invocation_start = True
+            continue
         stripped = strip_memo(row)
         if stripped is None:
             continue
         # Measure size on the unmutated memoized dict before copying and adding
-        # ``journal_seq`` so ``StripMemo._wire_sizes`` never caches a mutated dict.
+        # ``journal_seq`` / ``invocation_start`` so ``StripMemo._wire_sizes``
+        # never caches a mutated dict.
         if strip_memo.wire_size(stripped) > OPEN_FRAME_MAX_BYTES:
             out_row = dict(
                 clip_row(
@@ -319,6 +342,13 @@ def _strip_and_clip_entries(
             )
         else:
             out_row = dict(stripped)
+        if pending_invocation_start:
+            action = invocation_boundary_action(out_row)
+            if action == "stamp":
+                out_row["invocation_start"] = True
+                pending_invocation_start = False
+            elif action == "clear":
+                pending_invocation_start = False
         eid = str(out_row.get("id") or "")
         raw_match = raw_by_id.get(eid)
         if raw_match is None:
@@ -755,6 +785,8 @@ def _segment_to_wire(
     }
     if seg.receipt_sender is not None and not (hide_cross_session and seg.has_cross_session):
         wire["receipt_sender"] = seg.receipt_sender
+    if seg.invocation_start:
+        wire["invocation_start"] = True
     return wire
 
 
@@ -768,8 +800,35 @@ def _raw_run_rows_from_entries(
     call_ops: dict[str, str] = {}
     call_intents: dict[str, str] = {}
     raw_rows: list[RawRunRow] = []
+    pending_invocation_start = False
     for seq, entry in entries_with_seq:
         wire = _wire_entry_dict(entry)
+        att = attention_started_info(wire)
+        if att is not None:
+            opener, input_count = att
+            if opener == "job_result":
+                target = find_preceding_job_result_raw_index(raw_rows, max_back=input_count)
+                if target is not None:
+                    prev_item = raw_rows[target]
+                    assert prev_item.record is not None
+                    raw_rows[target] = replace(
+                        prev_item, record=replace(prev_item.record, invocation_start=True)
+                    )
+                    pending_invocation_start = False
+                else:
+                    pending_invocation_start = True
+            else:
+                pending_invocation_start = True
+            raw_rows.append(
+                RawRunRow(
+                    seq=seq,
+                    entry_id=entry.id,
+                    ts_s=float(entry.ts),
+                    record=None,
+                    declared_call_ids=(),
+                )
+            )
+            continue
         declared_ids: list[str] = []
         if entry.type == "message" and isinstance(entry.payload, Mapping):
             if str(entry.payload.get("role") or "") == "assistant":
@@ -797,6 +856,12 @@ def _raw_run_rows_from_entries(
             supplements=supplements,
             diff_bindings=diff_bindings,
         )
+        if rec is not None and pending_invocation_start:
+            if is_invocation_user_clear(rec):
+                pending_invocation_start = False
+            elif is_invocation_start_candidate(rec):
+                rec = replace(rec, invocation_start=True)
+                pending_invocation_start = False
         raw_rows.append(
             RawRunRow(
                 seq=seq,
@@ -1369,6 +1434,12 @@ def _load_and_strip_span_bounded(
             cost += wire_size(str(row["id"])) + 1 + len(str(row["journal_seq"])) + 1
         return cost
 
+    # Track ``attention_started`` markers seen across EVERY loaded batch so
+    # ``_flatten`` stamps ``invocation_start`` cleanly even when a marker sits
+    # at one batch's edge and its opening row (or preceding ``job_result``)
+    # sits in an adjacent batch.
+    att_starts_by_seq: dict[int, tuple[str, int]] = {}
+
     def _process_batch(
         b_lo: int, b_hi: int
     ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int]:
@@ -1415,6 +1486,10 @@ def _load_and_strip_span_bounded(
             entry = batch_raw.get(s)
             if entry is None:
                 continue
+            att = attention_started_info(_wire_entry_dict(entry))
+            if att is not None:
+                att_starts_by_seq[s] = att
+                continue
             if hide_cross_session:
                 rec = durable_record_from_entry(
                     _wire_entry_dict(entry),
@@ -1448,6 +1523,39 @@ def _load_and_strip_span_bounded(
             out_w.extend(w_e)
             out_r.extend(r_e)
             out_s.extend(e_sq)
+        if att_starts_by_seq and out_w:
+            att_ordered = sorted(att_starts_by_seq.items())
+            att_idx = 0
+            pending = False
+            emitted_prefix: list[dict[str, Any]] = []
+            for row, seq in zip(out_w, out_s, strict=True):
+                while att_idx < len(att_ordered) and att_ordered[att_idx][0] < seq:
+                    opener, input_count = att_ordered[att_idx][1]
+                    att_idx += 1
+                    if opener == "job_result":
+                        target = find_preceding_job_result_index(
+                            emitted_prefix, max_back=input_count
+                        )
+                        if target is not None:
+                            emitted_prefix[target]["invocation_start"] = True
+                            pending = False
+                            continue
+                    pending = True
+                if pending:
+                    action = invocation_boundary_action(row)
+                    if action == "stamp":
+                        row["invocation_start"] = True
+                        pending = False
+                    elif action == "clear":
+                        pending = False
+                emitted_prefix.append(row)
+            while att_idx < len(att_ordered):
+                opener, input_count = att_ordered[att_idx][1]
+                att_idx += 1
+                if opener == "job_result":
+                    target = find_preceding_job_result_index(emitted_prefix, max_back=input_count)
+                    if target is not None:
+                        emitted_prefix[target]["invocation_start"] = True
         return out_w, out_r, out_s
 
     if direction == "backward":
@@ -2463,7 +2571,10 @@ def read_condensed_tail_streaming(
         )
 
     started = time.monotonic()
-    deadline = started + max(0.01, max_seconds)
+    # Reserve part of a tight wall budget for post-walk run partitioning and
+    # wire-budget bounding so total latency stays within ``max_seconds``.
+    budget_s = max(0.01, max_seconds)
+    deadline = started + (budget_s * 0.55 if budget_s <= 0.25 else budget_s)
     limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
     wire_budget = (
         max(1, int(max_wire_bytes))
@@ -2575,10 +2686,20 @@ def read_condensed_tail_streaming(
                 bytes_scanned = scan_end - chunk_start
                 stop_line_idx = -1
                 for line_idx, raw in enumerate(lines):
+                    if line_idx > 0 and (line_idx & 31) == 0 and time.monotonic() >= deadline:
+                        hit_budget = True
+                        break
+                    raw_len = len(raw)
                     if not raw.strip() or _can_head_skip_cold_line(raw):
+                        if raw_len > 65536 and time.monotonic() >= deadline:
+                            hit_budget = True
+                            break
                         continue
                     entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
                     if entry is None:
+                        if raw_len > 65536 and time.monotonic() >= deadline:
+                            hit_budget = True
+                            break
                         continue
                     backward_rev.append(entry)
                     starts_run, _, _ = _is_run_boundary_entry(entry)
@@ -2609,6 +2730,11 @@ def read_condensed_tail_streaming(
                                         backward_rev.append(peek_entry)
                                         stop_line_idx = peek_idx
                             break
+                    if raw_len > 65536 and time.monotonic() >= deadline:
+                        hit_budget = True
+                        break
+                if hit_budget:
+                    break
                 if stop_walk:
                     # Only reached BOF if this chunk started at byte 0 AND no
                     # non-empty older lines remain after ``stop_line_idx`` in it.
@@ -2789,8 +2915,55 @@ def read_condensed_tail_streaming(
             visible_raw_pairs.append((s, entry))
 
     visible_raw_pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else -1)
+    full_visible_raw_pairs = visible_raw_pairs
+    full_collapsed_with_seqs = collapsed_with_seqs
+    active_visible = full_visible_raw_pairs
+    active_collapsed = full_collapsed_with_seqs
+    pre_capped_older = False
+    if around_id is None and len(full_visible_raw_pairs) > 64:
+        # When tail-slicing a huge unsettled active run (hundreds/thousands of
+        # rows), _bound_condensed_page keeps ONLY the newest suffix that fits
+        # inside ``wire_budget``. Walk backward with a fast conservative size
+        # floor before running full strip + json.dumps so discarded older rows
+        # never blow past the tight streaming wall budget.
+        kept_rev: list[tuple[int | None, TranscriptEntry]] = []
+        est_bytes = 0
+        est_cap = max(wire_budget * 2, OPEN_FRAME_MAX_BYTES * 4)
+        for pair in reversed(full_visible_raw_pairs):
+            entry = pair[1]
+            row_est = 128
+            payload = entry.payload if isinstance(entry.payload, Mapping) else None
+            if payload is not None:
+                content = payload.get("content")
+                if isinstance(content, list):
+                    for blk in content:
+                        if isinstance(blk, Mapping):
+                            txt = blk.get("text")
+                            if isinstance(txt, str):
+                                row_est += len(txt)
+                elif isinstance(content, str):
+                    row_est += len(content)
+            kept_rev.append(pair)
+            est_bytes += min(row_est, OPEN_FRAME_MAX_BYTES)
+            if est_bytes >= est_cap and len(kept_rev) >= 64:
+                if len(kept_rev) < len(full_visible_raw_pairs):
+                    cut_seq = kept_rev[-1][0]
+                    # Only apply the pre-cap when the cut sequence is concrete
+                    # and does not bisect an existing collapsed segment; also
+                    # trim older collapsed segments so none leak ahead of the
+                    # dropped middle rows and corrupt ``next_before_id``.
+                    if cut_seq is not None and not any(
+                        seg[0] < cut_seq <= seg[1] for seg in full_collapsed_with_seqs
+                    ):
+                        kept_rev.reverse()
+                        active_visible = kept_rev
+                        active_collapsed = [
+                            seg for seg in full_collapsed_with_seqs if seg[0] >= cut_seq
+                        ]
+                        pre_capped_older = True
+                break
     entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
-        visible_raw_pairs,
+        active_visible,
         session_id=session_id,
         supplements=supplements,
         diff_bindings=diff_bindings,
@@ -2802,7 +2975,7 @@ def read_condensed_tail_streaming(
         entries=entries,
         raw_entries=surviving_raw,
         entry_seqs=entry_seqs,
-        collapsed_with_seqs=collapsed_with_seqs,
+        collapsed_with_seqs=active_collapsed,
         max_wire_bytes=wire_budget,
         around_id=around_id,
         target_seq=local_target_seq,
@@ -2814,14 +2987,43 @@ def read_condensed_tail_streaming(
         missing_ids=None,
         inline_ui=inline_ui,
     )
+    if pre_capped_older and not bounded.capped_older:
+        # Hidden/stripped rows (e.g. SESSION_BINDING_NOTICE_MESSAGE_TYPE)
+        # shrank the pre-capped slice below ``wire_budget``. Fall back to the
+        # untrimmed visible rows and full collapsed segments for exact parity.
+        pre_capped_older = False
+        entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
+            full_visible_raw_pairs,
+            session_id=session_id,
+            supplements=supplements,
+            diff_bindings=diff_bindings,
+            journal_order=False,
+            clip_reason="open_frame_cap",
+        )
+        bounded = _bound_condensed_page(
+            entries=entries,
+            raw_entries=surviving_raw,
+            entry_seqs=entry_seqs,
+            collapsed_with_seqs=full_collapsed_with_seqs,
+            max_wire_bytes=wire_budget,
+            around_id=around_id,
+            target_seq=local_target_seq,
+            condensed_state="streaming",
+            journal_order=journal_order,
+            include_ordinals=False,
+            journal_generation=None,
+            requested_ordinals=None,
+            missing_ids=None,
+            inline_ui=inline_ui,
+        )
 
-    has_more = has_more or bounded.capped_older
+    has_more = has_more or bounded.capped_older or pre_capped_older
     if around_id is not None:
         has_newer = bool(has_newer) or bounded.capped_newer
 
     # Earliest raw entry id covered by the served page.
     next_before_id: str | None = None
-    if bounded.capped_older:
+    if bounded.capped_older or pre_capped_older:
         next_before_id = bounded.earliest_item_id
     elif runs:
         next_before_id = runs[0].first_id
@@ -3240,11 +3442,15 @@ def read_history_span(
         total_wire_bytes = 0
         prev_raw_id: str | None = after_id
         prev_raw_seq: int | None = start_seq if after_id is not None else None
+        last_raw_id: str | None = after_id
+        last_raw_seq: int | None = start_seq if after_id is not None else None
         reached_to_id = False
         has_more_in_span = False
         next_after_id: str | None = None
         last_emitted_seq: int | None = None
         buffered_remaining = 0
+        pending_invocation_start = False
+        pending_start_idx: int | None = None
 
         while handle.tell() < read_limit_offset:
             raw_line = handle.readline()
@@ -3264,13 +3470,43 @@ def read_history_span(
             is_end_row = entry.id == to_id
 
             wire = _wire_entry_dict(entry)
+            att = attention_started_info(wire)
+            if att is not None:
+                opener, input_count = att
+                if opener == "job_result":
+                    target = find_preceding_job_result_index(emitted_rows, max_back=input_count)
+                    if target is not None:
+                        emitted_rows[target]["invocation_start"] = True
+                        pending_invocation_start = False
+                        pending_start_idx = None
+                    else:
+                        pending_invocation_start = True
+                        pending_start_idx = len(emitted_rows)
+                else:
+                    pending_invocation_start = True
+                    pending_start_idx = len(emitted_rows)
+                last_raw_id = entry.id
+                last_raw_seq = this_seq
+                # Only advance ``prev_raw_id`` when this marker was already
+                # consumed on the current page (preceding ``job_result`` stamped).
+                # Keeping ``prev_raw_id`` before an unconsumed ``attention_started``
+                # ensures page 2 (``after_id = next_after_id``) re-reads the marker
+                # and preserves ``invocation_start: True`` on its opening row.
+                if not pending_invocation_start:
+                    prev_raw_id = entry.id
+                    prev_raw_seq = this_seq
+                if is_end_row:
+                    reached_to_id = True
+                    break
+                continue
             stripped: dict[str, Any] | None = None
+            consumes_pending = False
             if visible_transcript_rows([wire]):
                 s_row = strip_memo(wire)
                 if s_row is not None:
                     # Measure on unmutated ``s_row`` before copying/attaching
-                    # ``journal_seq``, and clip against ``min(OPEN_FRAME_MAX_BYTES, max_bytes)``
-                    # (R1-9).
+                    # ``journal_seq`` / ``invocation_start``, and clip against
+                    # ``min(OPEN_FRAME_MAX_BYTES, max_bytes)`` (R1-9).
                     if strip_memo.wire_size(s_row) > row_clip_budget:
                         out_row = dict(
                             clip_row(
@@ -3283,6 +3519,13 @@ def read_history_span(
                         )
                     else:
                         out_row = dict(s_row)
+                    if pending_invocation_start:
+                        action = invocation_boundary_action(out_row)
+                        if action == "stamp":
+                            out_row["invocation_start"] = True
+                            consumes_pending = True
+                        elif action == "clear":
+                            consumes_pending = True
                     if journal_order and this_seq is not None:
                         out_row["journal_seq"] = this_seq
                     stripped = out_row
@@ -3321,9 +3564,14 @@ def read_history_span(
                         ):
                             admit_paired_tool = True
                     if not admit_paired_tool:
+                        if pending_start_idx is not None and 0 < pending_start_idx < cut_idx:
+                            # Trailing ``"skip"`` row(s) emitted after an unconsumed
+                            # ``attention_started`` (e.g. an empty assistant shell):
+                            # roll back before the marker so page 2 re-reads it.
+                            cut_idx = pending_start_idx
                         if cut_idx < len(emitted_rows):
                             # Roll back to ``cut_idx - 1``; the raw id right before
-                            # the rolled-back assistant row becomes ``next_after_id``.
+                            # the rolled-back row becomes ``next_after_id``.
                             rolled_count = len(emitted_rows) - cut_idx
                             rolled_prev_raw = emitted_meta[cut_idx][2]
                             emitted_rows = emitted_rows[:cut_idx]
@@ -3343,9 +3591,18 @@ def read_history_span(
                 emitted_raw_entries.append(entry)
                 emitted_meta.append((entry.id, this_seq, prev_raw_id))
                 total_wire_bytes += row_size
+                if consumes_pending:
+                    pending_invocation_start = False
+                    pending_start_idx = None
 
-            prev_raw_id = entry.id
-            prev_raw_seq = this_seq
+            last_raw_id = entry.id
+            last_raw_seq = this_seq
+            # Hold ``prev_raw_id`` before an unconsumed ``attention_started`` across
+            # invisible/dropped rows (e.g. hidden ``wake_prompt``) so page 2 never
+            # resumes past the marker; emitted rows always advance ``prev_raw_id``.
+            if stripped is not None or not pending_invocation_start:
+                prev_raw_id = entry.id
+                prev_raw_seq = this_seq
             if is_end_row:
                 reached_to_id = True
                 break
@@ -3374,11 +3631,20 @@ def read_history_span(
                     remaining_rows = max(1, buffered_remaining + counted + 1)
         elif not reached_to_id and handle.tell() < end_byte_cap:
             # Hit ``_SPAN_MAX_RAW_READ_BYTES`` before reaching ``to_id``.
-            if prev_raw_id is not None:
+            # Prefer ``prev_raw_id`` when it made forward progress past ``after_id``
+            # (preserving any pending ``attention_started``), falling back to
+            # ``last_raw_id`` so pathological marker-only runs still advance.
+            if prev_raw_id is not None and prev_raw_id != after_id:
+                cursor_id: str | None = prev_raw_id
+                cursor_seq: int | None = prev_raw_seq
+            else:
+                cursor_id = last_raw_id
+                cursor_seq = last_raw_seq
+            if cursor_id is not None:
                 has_more_in_span = True
-                next_after_id = prev_raw_id
-                if end_seq is not None and prev_raw_seq is not None:
-                    remaining_rows = max(1, end_seq - prev_raw_seq)
+                next_after_id = cursor_id
+                if end_seq is not None and cursor_seq is not None:
+                    remaining_rows = max(1, end_seq - cursor_seq)
                 else:
                     pos_now = handle.tell()
                     span_left = max(0, end_byte_cap - pos_now)

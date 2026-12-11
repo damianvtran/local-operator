@@ -313,6 +313,9 @@ async def resolve_card_body(
         misses = []
 
     local_hits = [mid for mid in ids if resolved.get(mid, {}).get("source") == "local"]
+    # A REVISION card (human message edit) names the original it revises; the
+    # receipt validator only lets the pair through on a single-message card.
+    edit_of = source.get("edit_of") if isinstance(source.get("edit_of"), str) else None
     if context is not None and (misses or local_hits):
         hub = await _hub_backfill(
             client,
@@ -326,8 +329,14 @@ async def resolve_card_body(
             # message; a coalesced card's seq is its NEWEST message, so one
             # local hit plus an older miss must read the whole page.
             single=len(all_ids) == 1,
-            absence_is_deletion=len(all_ids) == 1 and not source.get("is_thread_reply"),
+            # An edit subject's absence proves nothing: its revision id is never a
+            # history row of its own (client design §6).
+            absence_is_deletion=len(all_ids) == 1
+            and not source.get("is_thread_reply")
+            and edit_of is None,
             newest_seq=int(source["conversation_seq"]),
+            edit_of=edit_of,
+            revision=source.get("revision") if edit_of is not None else None,
             write=not isinstance(context, HistoryReadContext),
             config_dir=config_dir,
         )
@@ -439,6 +448,8 @@ async def _hub_backfill(
     newest_seq: int,
     write: bool,
     config_dir: Path,
+    edit_of: str | None = None,
+    revision: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """One admitted-only history page ending at the card's newest seq.
 
@@ -458,6 +469,15 @@ async def _hub_backfill(
     message's position and it was not there. An empty page, a coalesced window
     or a thread reply (served by the replies read, not this page) proves
     nothing, and deleting the operator's copy on a guess is the worse error.
+
+    EDITS (client design §6). After a person edits a message the hub serves, under
+    the ORIGINAL's id, the newest revision this endpoint admitted. A card names
+    one subject, so a row is accepted only for that subject's own bytes: an
+    original card takes a row whose ``revision`` is absent or ``1``; a revision
+    card (``edit_of``/``revision``) reads the original's row and takes it only
+    at exactly its ``revision``. Anything else answers ``unavailable``/``edited``
+    and is never written, so what an agent was given is never replaced. A
+    revision card is never marked deleted.
     """
 
     from . import pull
@@ -502,6 +522,8 @@ async def _hub_backfill(
     )
     deleted: list[str] = []
     for mid in [*misses, *verify]:
+        if edit_of is not None:
+            break  # an edit subject is never deleted on absence or a marker
         row = by_id.get(mid)
         if row is not None and row.get("conversation_id", conversation_id) != conversation_id:
             row = None
@@ -515,9 +537,18 @@ async def _hub_backfill(
     for mid in misses:
         if mid in out:
             continue
-        row = by_id.get(mid)
+        row = by_id.get(edit_of if edit_of is not None else mid)
         if row is None or row.get("conversation_id", conversation_id) != conversation_id:
             out[mid] = _item(mid, conversation_id, "unavailable")
+            continue
+        served = row.get("revision")
+        served_revision = served if type(served) is int else None
+        if (
+            (served_revision is None or served_revision != revision)
+            if edit_of is not None
+            else (served is not None and served_revision != 1)
+        ):
+            out[mid] = _item(mid, conversation_id, "unavailable", reason="edited")
             continue
         body = row.get("body")
         digest = row.get("body_hash")

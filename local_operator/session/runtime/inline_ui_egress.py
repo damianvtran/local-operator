@@ -291,6 +291,17 @@ def bound_event_with_inline_ui(
     bounded = bound_agent_end_for_wire(base, session_id=session_id)
     if bounded is base and _frame_bytes(payload) <= AGENT_END_FRAME_BUDGET_BYTES:
         return payload
+    # Stripping oversized inline image base64 blobs alone leaves every text row
+    # and widget offset intact, so keep rendered widgets whenever no prose/row
+    # elision ran and the combined lean frame still fits the wire budget.
+    if (
+        "elided_tool_rows" not in bounded
+        and "clipped_tool_rows" not in bounded
+        and not bounded.get("messages_omitted")
+    ):
+        candidate = {**bounded, "inline_ui": sidecar}
+        if _frame_bytes(candidate) <= AGENT_END_FRAME_BUDGET_BYTES:
+            return candidate
     # An elided transcript doesn't establish the exact basis for an overlay.
     # Keep only retractions, control metadata the socket fitter can drop last.
     return {**bounded, "inline_ui": inline_ui_retractions(sidecar)}

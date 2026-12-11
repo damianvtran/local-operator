@@ -189,6 +189,8 @@ export type PhoneUsageReport = {
 	provider: string; limits: PhoneUsageLimit[]; unavailable: boolean; fetched_at: number;
 	/* Additive, optional for the same reason as the limit fields above. */
 	provider_name?: string;
+	/** Local daemon copy explaining passive allowance data, not provider prose. */
+	notes?: string | null;
 	account_index?: number;
 	account_count?: number;
 	state?: "available" | "partial" | "unavailable" | "reauth_required";
@@ -1399,6 +1401,12 @@ export function getNotifications(query: {
 
 export function getNotification(itemId: string): Promise<NotificationDetail> {
 	return request(`/api/notifications/${encodeURIComponent(itemId)}`);
+}
+
+/** Typed inbox Open and every older page use the receipt, not a generic session ID. */
+export function getNotificationHistory(itemId: string, before: string | undefined, signal: AbortSignal): Promise<TranscriptPage> {
+	const path = `/api/notifications/${encodeURIComponent(itemId)}/history`;
+	return request(before ? `${path}?${new URLSearchParams({ before })}` : path, { signal });
 }
 
 /** The ONE write door, token-bound (contract §5.2). Exactly one target:

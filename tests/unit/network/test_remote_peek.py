@@ -112,6 +112,7 @@ def test_query_counts_matches_beyond_its_window_and_anchors_at_first(tmp_path: P
 def test_head_and_digest_stay_small_and_oversize_names_a_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("LOP_LANG", "en")
     path = _journal(tmp_path, rows=140) / "transcript.jsonl"
     rows = path.read_text().splitlines()
     # Use the real cap for the source journal; a smaller test cap lets us
@@ -170,23 +171,42 @@ def test_head_and_digest_stay_small_and_oversize_names_a_route(
         assert ack_size > detail_size > budget
         assert len(json.dumps(ack, ensure_ascii=True).encode()) != ack_size
 
+        # CHANGED 2026-12-07 (remote peek clip): an over-budget window is no
+        # longer refused while a smaller one fits. The tail is re-read as the
+        # newest steps that fit and says how many of the requested it shows.
         monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", budget)
+        trimmed = ask()
+        assert trimmed["op"] == "ack", trimmed
+        full_steps = ack["detail"]["window"]["steps"]
+        steps = trimmed["detail"]["window"]["steps"]
+        assert 1 <= len(steps) < len(full_steps) == 12
+        assert [s["body"] for s in steps] == [s["body"] for s in full_steps[-len(steps) :]]
+        assert (
+            f"Steps shown: {len(steps)} of 12 requested. The rest did not fit the peek "
+            f"reply limit ({budget:,} bytes)."
+        ) in trimmed["detail"]["window"]["note"]
+        assert trimmed["detail"]["window"]["has_older"] is True
+        assert len(wire.encode_peer_payload(trimmed)) <= budget
+        print(trimmed["detail"]["window"]["note"])
+        for shape in ({"head": 1}, {"digest": True}):
+            assert ask(**shape)["detail"]["mode"] in shape
+
+        # The detail alone fits at this limit, but the ACK does not: trimmed.
+        monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", ack_size - 1)
+        assert len(ask()["detail"]["window"]["steps"]) < 12
+        monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", ack_size)
+        assert ask() == ack
+
+        # Only an envelope that cannot carry even one step is still refused,
+        # in today's words.
+        monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", 400)
         refusal = ask()
         assert refusal["code"] == "reply_too_large"
         assert refusal["message"] == (
             f"This uncompressed peek ACK is {ack_size:,} bytes; "
-            f"the peek ACK limit is {budget:,} bytes. Try `head=1` (opening step), "
+            "the peek ACK limit is 400 bytes. Try `head=1` (opening step), "
             "`digest` (compact fold), or fewer `steps` for this window."
         )
-        print(refusal["message"])
-        for shape in ({"head": 1}, {"digest": True}):
-            assert ask(**shape)["detail"]["mode"] in shape
-
-        # The detail alone fits at this limit, but the ACK does not.
-        monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", ack_size - 1)
-        assert ask()["code"] == "reply_too_large"
-        monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", ack_size)
-        assert ask() == ack
     finally:
         server.stop()
 
@@ -1061,3 +1081,214 @@ def test_an_unsupported_answers_reason_is_glossed_before_the_cli_prints_it(
         net_cli, "_relay_answer", lambda *a, **k: {"unsupported": True, "reason": reason}
     )
     assert net_cli._peek_journal_call("device-b", "s-1", {}) == (None, expected)
+
+
+# ---------------------------------------------------------------------------
+# Large rows never refuse a window (operator, 2026-12-07): clip per row, fit
+# the reply by showing fewer steps, and say so.
+# ---------------------------------------------------------------------------
+
+
+def _set_text(path: Path, index: int, text: str, **payload: Any) -> None:
+    """Rewrite row ``index`` (1-based) of a ``_journal`` transcript."""
+    rows = path.read_text(encoding="utf-8").splitlines()
+    row = json.loads(rows[index - 1])
+    row["payload"]["content"] = [{"text": text}]
+    row["payload"].update(payload)
+    rows[index - 1] = json.dumps(row)
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def test_a_newest_row_over_a_mebibyte_is_clipped_and_the_window_still_returns(
+    tmp_path: Path,
+) -> None:
+    """steps=2 with a >1 MiB newest row: two steps, the large one clipped with a
+    visible marker, and an ACK far under the reply budget."""
+    path = _journal(tmp_path, rows=6) / "transcript.jsonl"
+    huge = "HEAD-OF-ROW " + "x" * (1_572_864) + " TAIL-OF-ROW"
+    _set_text(path, 6, huge, role="tool", tool_name="bash")
+    assert path.stat().st_size > 1 << 20
+    frame = {"op": "net_session_peek", "req": 7, "session_id": SESSION, "steps": 2}
+    answer = net_peek.serve(tmp_path, frame, own_label="b")
+    steps = answer["window"]["steps"]
+    assert [s["heading"] for s in steps] == ["user", "bash result"]
+    assert steps[0]["body"] == "row 5"
+    body = steps[1]["body"]
+    assert body.startswith("HEAD-OF-ROW") and body.endswith("TAIL-OF-ROW"), body[:80]
+    assert f"[… {len(huge) - 600} chars elided …]" in body
+    assert len(body) < 700
+    assert "Steps shown" not in answer["window"]["note"]
+    assert len(wire.encode_peer_payload(wire.peer_ack(7, answer))) < 8_000
+    print(body.replace("x" * 300, "x…x"))
+
+
+def test_a_capped_window_shows_the_newest_steps_that_fit_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """200 rows, steps=50 (the ceiling) under a reply budget that cannot carry
+    50: the newest K that fit, an honest "K of 50" line, and a cursor that
+    continues exactly where the shown window stops (no skipped rows)."""
+    monkeypatch.setenv("LOP_LANG", "en")
+    path = _journal(tmp_path, rows=200) / "transcript.jsonl"
+    for i in [*range(1, 61), *range(150, 201)]:
+        _set_text(path, i, f"row {i} " + "y" * 500)
+    frame = {"op": "net_session_peek", "req": 9, "session_id": SESSION, "steps": 50}
+    full = net_peek.serve(tmp_path, frame, own_label="b")
+    assert len(full["window"]["steps"]) == 50
+    budget = 12_000
+    monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", budget)
+    answer = net_peek.serve(tmp_path, frame, own_label="b")
+    window = answer["window"]
+    shown = len(window["steps"])
+    assert 10 <= shown < 50, shown
+    assert len(wire.encode_peer_payload(wire.peer_ack(9, answer))) <= budget
+    assert window["steps"][-1]["body"].startswith("row 200 ")
+    assert window["steps"][0]["body"].startswith(f"row {201 - shown} ")
+    assert [s["index"] for s in window["steps"]] == list(range(1, shown + 1))
+    assert window["note"] == (
+        f"Steps shown: {shown} of 50 requested. The rest did not fit the peek reply "
+        "limit (12,000 bytes)."
+    )
+    # The caller's request is echoed as sent, not as the owner re-read it.
+    assert answer["request"] == {"steps": 50}
+    # The cursor names the oldest SHOWN row, so the next page starts right there.
+    assert window["before_cursor"] == f"{201 - shown:032x}" and window["has_older"] is True
+    page = net_peek.serve(
+        tmp_path,
+        {"session_id": SESSION, "before_id": window["before_cursor"]},
+        own_label="b",
+    )
+    assert page["window"]["steps"][-1]["body"].startswith(f"row {200 - shown}")
+    print(window["note"])
+
+    # A HEAD window spends its budget from the start instead: the opening
+    # steps, the cursor for what follows, and the same honest line.
+    head_frame = {"op": "net_session_peek", "req": 9, "session_id": SESSION, "head": 50}
+    head = net_peek.serve(tmp_path, head_frame, own_label="b")["window"]
+    first = len(head["steps"])
+    assert 10 <= first < 50
+    assert head["steps"][0]["body"].startswith("row 1 ")
+    assert head["steps"][-1]["body"].startswith(f"row {first} ")
+    assert head["after_cursor"] == f"{first:032x}" and head["has_newer"] is True
+    assert head["note"].startswith(f"Steps shown: {first} of 50 requested.")
+
+
+def test_a_count_over_the_ceiling_is_still_a_validation_refusal(tmp_path: Path) -> None:
+    """``PEEK_MAX_STEPS`` (50) is the request rule, unchanged: steps=150 is a
+    named refusal before any read, never a silently capped window."""
+    _journal(tmp_path, rows=200)
+    with pytest.raises(MeshRefusal) as caught:
+        net_peek.serve(tmp_path, {"session_id": SESSION, "steps": 150}, own_label="b")
+    assert caught.value.code == "invalid_request"
+    assert "`steps=150` is too many for one peek (max 50)" in caught.value.sentence
+
+
+def test_the_reply_budget_sits_well_under_both_frame_limits() -> None:
+    """The ACK budget must stay below the link record ceiling AND the relay's
+    loopback line bound that carries the answer to the CLI, with margin for
+    the envelope around it."""
+    from local_operator.network import dial
+
+    limit = min(wire.MAX_RECORD_BYTES, dial.MAX_SESSION_FRAME_BYTES)
+    assert net_peek.SESSION_PEEK_REPLY_BUDGET_BYTES * 4 <= limit
+
+
+def test_the_peer_digest_carries_each_turns_closing_text_and_last_result(
+    tmp_path: Path,
+) -> None:
+    """Not tool names only: per turn, the last assistant TEXT line and the first
+    line of the last tool result, each folded to one clipped line — and never
+    the assistant's call arguments."""
+    path = _journal(tmp_path, rows=6) / "transcript.jsonl"
+    _set_text(
+        path,
+        2,
+        "Looking at the failing test first.",
+        role="assistant",
+        tool_calls=[{"name": "bash", "arguments": {"command": "SECRET-ARG pytest"}}],
+    )
+    _set_text(path, 3, "\n  3 passed in 0.4s\nmore output", role="tool", tool_name="bash")
+    # The CLOSING line, not the opening heading (review round 1, F3).
+    _set_text(path, 4, "## Summary\n- changed a.py\nVerdict: shipped\n\n", role="assistant")
+    _set_text(path, 6, "r" * 400 + "\nsecond", role="tool", tool_name="read")
+    answer = net_peek.serve(tmp_path, {"session_id": SESSION, "digest": True}, own_label="b")
+    lines = answer["digest"]["text"].splitlines()
+    turn1 = next(line for line in lines if line.startswith("turn 1:"))
+    assert "assistant: Verdict: shipped;" in turn1, turn1
+    assert "Summary" not in turn1 and "changed a.py" not in turn1
+    assert "last result: bash · 3 passed in 0.4s" in turn1, turn1
+    assert "tools: bash, bash" not in turn1 and "tools: bash" in turn1
+    assert "SECRET-ARG" not in answer["digest"]["text"]
+    turn2 = next(line for line in lines if line.startswith("turn 2:"))
+    # A long first line is clipped to one gist line with an ellipsis.
+    assert "last result: read · " + "r" * 119 + "…" in turn2, turn2
+    assert "second" not in turn2
+    assert all(len(line) <= 900 for line in lines) and len(lines) <= 10
+    print("\n".join(lines))
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        ("## Summary\n- changed a.py\nVerdict: shipped", "Verdict: shipped"),
+        ("Verdict: shipped\n\n### Next steps\n", "Verdict: shipped"),
+        ("# Only a heading\n\n", "# Only a heading"),
+        ("#hashtag is prose, not a heading", "#hashtag is prose, not a heading"),
+    ],
+)
+def test_the_digest_assistant_gist_is_the_messages_last_prose_line(
+    tmp_path: Path, text: str, said: str
+) -> None:
+    """Review round 1, F3: a report opens with a heading and closes with its
+    verdict, so the gist is the last non-empty line that is not a markdown
+    heading — and a message of headings only still says something."""
+    path = _journal(tmp_path, rows=2) / "transcript.jsonl"
+    _set_text(path, 2, text, role="assistant")
+    answer = net_peek.serve(tmp_path, {"session_id": SESSION, "digest": True}, own_label="b")
+    turn = next(
+        line for line in answer["digest"]["text"].splitlines() if line.startswith("turn 1:")
+    )
+    assert f"assistant: {said}" in turn, turn
+
+
+def test_a_window_the_estimate_says_cannot_fit_still_measures_one_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review round 1, F4: the estimate charges whole steps against a
+    conservative envelope and can say 0 while one real step still fits. One
+    re-read is measured before refusing."""
+    monkeypatch.setenv("LOP_LANG", "en")
+    frame = {"op": "net_session_peek", "req": 3, "session_id": SESSION}
+    step = {"index": 1, "kind": "user", "heading": "user", "body": "small"}
+    first = {"mode": "tail", "window": {"steps": [step, dict(step, index=2)], "note": ""}}
+    asked: list[int] = []
+
+    def reread(cap: int) -> dict[str, Any]:
+        asked.append(cap)
+        return {"mode": "tail", "window": {"steps": [step][:cap], "note": ""}}
+
+    # An envelope the estimate believes is over budget on its own.
+    inflated = net_peek.SESSION_PEEK_REPLY_BUDGET_BYTES * 2
+    fitted = net_peek._fit_window(  # noqa: SLF001
+        frame, first, inflated, requested=2, reread=reread
+    )
+    assert asked == [1], asked
+    assert fitted is not None and len(fitted["window"]["steps"]) == 1, fitted
+    assert "Steps shown: 1 of 2 requested." in fitted["window"]["note"]
+
+
+def test_a_trimmed_window_counts_only_rows_that_exist_as_requested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1, I2: ``steps=50`` of a 12-row session that had to trim
+    withheld at most 12 rows, so the line says "of 12", not "of 50"."""
+    monkeypatch.setenv("LOP_LANG", "en")
+    path = _journal(tmp_path, rows=12) / "transcript.jsonl"
+    for i in range(1, 13):
+        _set_text(path, i, f"row {i} " + "y" * 500)
+    monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", 4_000)
+    frame = {"op": "net_session_peek", "req": 4, "session_id": SESSION, "steps": 50}
+    window = net_peek.serve(tmp_path, frame, own_label="b")["window"]
+    shown = len(window["steps"])
+    assert 1 <= shown < 12, shown
+    assert window["note"].startswith(f"Steps shown: {shown} of 12 requested."), window["note"]

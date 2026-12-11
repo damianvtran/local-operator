@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from local_operator.harness.message_types import (
+    BRIDGE_APP_TRIAGE_RULE,
+    BRIDGE_APP_UNTRUSTED_CLAUSE,
     BRIDGE_CHANNEL_PARTICIPATION_RULE,
     BRIDGE_RECEIVER_RULES,
 )
@@ -61,10 +63,12 @@ __all__ = [
 #: passes one and fails the other is undeliverable in both directions.
 MAX_BODY_BYTES = 16 * 1024
 
-#: Closed sender-kind vocabulary. ``unknown`` is a REAL state, not a
-#: placeholder: an older backend omits the field and the frame must then say it
-#: does not know, rather than infer a kind from a display label.
-SENDER_KINDS = ("human", "agent", "unknown")
+#: Closed sender-kind vocabulary. ``app`` is the canonical kind for an
+#: authenticated Team Integration app post (Datadog, Grafana, Alertmanager,
+#: incident.io, etc.); ``unknown`` is a REAL state, not a placeholder: an older
+#: backend omits the field and the frame must then say it does not know, rather
+#: than infer a kind from a display label.
+SENDER_KINDS = ("human", "agent", "app", "unknown")
 
 #: The hub's closed conversation kinds (``conversation_kind`` on the body read;
 #: pinned by ``tests/fixtures/team_bridge/conversation-body-response.json``).
@@ -152,6 +156,12 @@ class ConversationBodyFrame:
     #: row, which is contentless). Decides only whether the channel
     #: participation line rides the frame; ``None`` = the hub did not say.
     conversation_kind: str | None = None
+    #: HUMAN MESSAGE EDIT: ``message_id`` is a REVISION of ``edit_of`` (number
+    #: ``revision``, >= 2), from the endpoint-addressed body read. Both or
+    #: neither; rendered as two trusted header lines so the agent knows this is a
+    #: new event about an earlier message, never a rewrite of what it read.
+    edit_of: str | None = None
+    revision: int | None = None
 
     def validated(self) -> "ConversationBodyFrame":
         """Refuse an incomplete or malformed source. No field is inferred."""
@@ -193,6 +203,17 @@ class ConversationBodyFrame:
             # Closed like ``sender_kind``: it selects trusted-head text, so a
             # value outside the hub's enum is refused rather than guessed at.
             raise BodyFrameRefused("source_conversation_kind_invalid")
+        if (self.edit_of is None) != (self.revision is None):
+            raise BodyFrameRefused("source_edit_invalid")
+        if self.edit_of is not None and (
+            not is_conversation_message_id(self.edit_of)
+            or self.edit_of == self.message_id
+            or type(self.revision) is not int
+            or self.revision < 2
+        ):
+            # Same closed-pattern rule as the ids above: both lines are rendered
+            # into the trusted section.
+            raise BodyFrameRefused("source_edit_invalid")
         return self
 
 
@@ -246,18 +267,33 @@ DELIVERY_AMBIENT_DIGEST = "ambient_digest"
 _DELIVERIES = frozenset({DELIVERY_AMBIENT_DIGEST})
 
 
-def frame_rules_head(*, participation: bool, omitted_ambient: int = 0) -> list[str]:
+def frame_rules_head(
+    *,
+    participation: bool,
+    omitted_ambient: int = 0,
+    app_only: bool = False,
+) -> list[str]:
     """The trusted head lines a rule-carrying frame starts with.
 
     ONE source for :func:`build_body_frame` and for the multi-frame turn's
     capacity reservation (``pending_turn.PendingTurnBatch``), which must count
     these bytes once for the whole block before it knows which member will
     carry them.
+
+    Pure-app frames/batches (``app_only=True``) emit
+    :data:`BRIDGE_APP_UNTRUSTED_CLAUSE` plus :data:`BRIDGE_APP_TRIAGE_RULE` and
+    omit teammate peer-coordination / passive channel-participation rules so
+    integration alerts are triaged under alert rules while keeping the
+    untrusted-data boundary intact. Mixed (app + teammate) and non-app frames
+    keep the existing teammate head unchanged.
     """
 
-    head = [BRIDGE_RECEIVER_RULES]
-    if participation:
-        head.append(BRIDGE_CHANNEL_PARTICIPATION_RULE)
+    if app_only:
+        head = [BRIDGE_APP_UNTRUSTED_CLAUSE, BRIDGE_APP_TRIAGE_RULE]
+    else:
+        head = [BRIDGE_RECEIVER_RULES]
+        if participation:
+            head.append(BRIDGE_CHANNEL_PARTICIPATION_RULE)
     if omitted_ambient > 0:
         # A count, never content: the dropped rows are still readable through
         # the bridge's own history read, which the model can choose to call.
@@ -278,6 +314,7 @@ def build_body_frame(
     body: str,
     with_rules: bool = True,
     participation: bool | None = None,
+    app_only: bool | None = None,
     delivery: str | None = None,
     omitted_ambient: int = 0,
 ) -> str:
@@ -321,6 +358,14 @@ def build_body_frame(
     # member is a group/channel post; ``None`` derives it from this source.
     if delivery is not None and delivery not in _DELIVERIES:
         raise BodyFrameRefused("delivery_invalid")
+    if app_only is None:
+        app_only = source.sender_kind == "app"
+    elif not isinstance(app_only, bool):
+        raise BodyFrameRefused("app_only_invalid")
+    elif app_only and source.sender_kind != "app":
+        # Fail closed: a non-app message must never ride under the app-only
+        # head, which omits teammate peer-coordination and config rules.
+        raise BodyFrameRefused("app_only_requires_app_sender")
     if participation is None:
         # Channel/group only: the participation discipline (no_reply by
         # default, no ack/thanks chains, one threaded substantive reply). Same
@@ -328,7 +373,11 @@ def build_body_frame(
         # and its own line (no blank line) so ``_bridge_json_tail`` is unaffected.
         participation = source.conversation_kind in _PARTICIPATION_KINDS
     head = (
-        frame_rules_head(participation=participation, omitted_ambient=omitted_ambient)
+        frame_rules_head(
+            participation=participation,
+            omitted_ambient=omitted_ambient,
+            app_only=app_only,
+        )
         if with_rules
         else []
     )
@@ -338,6 +387,11 @@ def build_body_frame(
         f"tenant_id: {source.tenant_id}",
         f"conversation_id: {source.conversation_id}",
         f"message_id: {source.message_id}",
+        *(
+            [f"edit_of: {source.edit_of}", f"revision: {source.revision}"]
+            if source.edit_of is not None
+            else []
+        ),
         f"sender_kind: {source.sender_kind}",
         mention_line,
         f"conversation_seq: {source.conversation_seq}",

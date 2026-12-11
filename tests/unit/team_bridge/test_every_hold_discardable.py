@@ -24,6 +24,7 @@ decision row and the hold row, and each code's own producer is pinned in
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from typing import Any
 
 import pytest
@@ -61,7 +62,7 @@ OTHER_REVIEW_CODES = sorted(hr.REVIEW_HOLD_CODES - {"model_hold", hr.WRITE_ONCE_
 def _recode(config_dir, code: str) -> None:
     """Turn the real ``model_hold`` hold + decision for MESSAGE_ID into ``code``."""
 
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE screening_holds SET hold_code = ?", (code,))
         conn.execute(
             "UPDATE work_scope_decisions SET hold_code = ? WHERE message_id = ?",
@@ -85,7 +86,7 @@ def _reply_ref(root: str = ROOT) -> str:
 
 
 def _local_terminals(config_dir) -> list[dict[str, Any]]:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.row_factory = sqlite3.Row
         try:
             return [dict(r) for r in conn.execute("SELECT * FROM owner_release_local_terminals")]
@@ -117,6 +118,7 @@ def made_due(monkeypatch) -> list[Any]:
 
     due: list[Any] = []
     monkeypatch.setattr(Store, "make_holds_due", lambda *a, **k: due.append(a) or 0)
+    monkeypatch.setattr(Store, "make_message_hold_due", lambda *a, **k: due.append(a) or 0)
     return due
 
 

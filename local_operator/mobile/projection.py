@@ -28,6 +28,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Any, cast
 
 from local_operator.compaction.cutpoint import is_preserved_replay
@@ -84,6 +85,7 @@ from local_operator.harness.rows import (
     is_harness_chrome,
     is_harness_injection,
     is_harness_notice_row,
+    is_internal_mcp_notice,
     is_quiet_turn_call,
     is_quiet_turn_name,
     is_quiet_turn_result,
@@ -1420,6 +1422,324 @@ def steer_journal_order_frame(frame: dict[str, Any], *, declared: bool) -> dict[
     return out
 
 
+#: Minimum rows allowed by ``?tail=<N>`` on ``GET /api/sessions/{id}/events``.
+TAIL_PARAM_MIN = 20
+
+#: Tool names whose details are rendered live even while collapsed (media cards
+#: and calm-ask summaries) and therefore never stripped by ``?details=lazy``.
+_LAZY_DETAILS_EXEMPT_TOOLS = frozenset(
+    {
+        "generate_image",
+        "generate_video",
+        "generate_voiceover",
+        "generate_sound_effect",
+        "ask",
+    }
+)
+_LAZY_DETAILS_SETTLED_STATES = frozenset({"done", "failed", "interrupted"})
+_LAZY_DETAILS_ALWAYS_STRIP = ("output", "diff", "partial")
+_LAZY_DETAILS_SMALL_ARGS_BYTES = 256
+_LAZY_DETAILS_OP_TOOLS = frozenset({"todo", "jobs"})
+_LAZY_DETAILS_REPR_RE = re.compile(r"=\s*['\"]")
+_APPEND_TEXT_MUTABLE_KEYS = frozenset({"text", "final", "text_complete", "elapsed_s"})
+_PROJECTION_DELTA_TOP_KEYS = frozenset({"transcript", "digest", "version", "session_id"})
+_SESSIONS_DELTA_TOP_KEYS = frozenset({"sessions", "digest"})
+
+
+def parse_tail_param(raw: str | None) -> int | None:
+    """Parse ``?tail=<N>`` clamped to ``[20, PROJECTION_TRANSCRIPT_LIMIT]``.
+
+    Absent or invalid values return ``None`` (preserving full 80-row default).
+    """
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return max(TAIL_PARAM_MIN, min(value, PROJECTION_TRANSCRIPT_LIMIT))
+
+
+def tail_slice_frame(frame: dict[str, Any], *, tail: int | None) -> dict[str, Any]:
+    """Slice ``frame['transcript']`` to its newest ``tail`` rows when larger.
+
+    Sets ``transcript_has_older=True``, omits ``transcript_head_pinned`` (sparse
+    unpinned seed so clients paginate cleanly from the oldest tail row without
+    duplicating the opener), and prunes ``inline_ui.messages`` to surviving ids.
+    Never mutates ``frame``.
+    """
+    if tail is None:
+        return frame
+    rows = frame.get("transcript")
+    if not isinstance(rows, list) or len(rows) <= tail:
+        return frame
+    sliced = rows[-tail:]
+    out = dict(frame)
+    out["transcript"] = sliced
+    out["transcript_has_older"] = True
+    out.pop("transcript_head_pinned", None)
+    inline_ui = out.get("inline_ui")
+    if isinstance(inline_ui, dict):
+        messages = inline_ui.get("messages")
+        if isinstance(messages, dict):
+            kept_ids = {row.get("id") for row in sliced if isinstance(row, dict)}
+            pruned = {k: v for k, v in messages.items() if k in kept_ids}
+            if pruned:
+                out["inline_ui"] = {**inline_ui, "messages": pruned}
+            else:
+                out.pop("inline_ui", None)
+    return out
+
+
+def lazy_tool_details_frame(frame: dict[str, Any], *, enabled: bool) -> dict[str, Any]:
+    """Strip bulky collapsed tool payloads when ``?details=lazy`` is opted in.
+
+    Runs per-client AFTER ``steer_journal_order_frame`` and ``tail_slice_frame``
+    and BEFORE ``_frame_digest``, never mutating the shared frame. Preserves
+    every field collapsed rows and turn-condensing inspect (``user_run``,
+    ``delivery``, ``bridge_row``, ``bridge_copy``, small ``args <= 256 B``,
+    ``todo``/``jobs`` ``args.op``, and bare/repr-summary ``args``) and stamps
+    ``"details_lazy": True`` whenever any detail field was stripped.
+    """
+    if not enabled:
+        return frame
+    rows = frame.get("transcript")
+    if not isinstance(rows, list) or not rows:
+        return frame
+    changed = False
+    out_rows: list[dict[str, Any]] = []
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.get("kind") != "tool"
+            or row.get("tool_state") not in _LAZY_DETAILS_SETTLED_STATES
+        ):
+            out_rows.append(row)
+            continue
+        details = row.get("details")
+        if not isinstance(details, dict) or not details or details.get("user_run") is True:
+            out_rows.append(row)
+            continue
+        tool_name = str(row.get("tool_name") or "").strip().lower()
+        if tool_name in _LAZY_DETAILS_EXEMPT_TOOLS:
+            out_rows.append(row)
+            continue
+        new_details = dict(details)
+        stripped = False
+        for key in _LAZY_DETAILS_ALWAYS_STRIP:
+            if key in new_details and new_details[key]:
+                del new_details[key]
+                stripped = True
+        if "args" in new_details and new_details["args"]:
+            args = new_details["args"]
+            summary = str(row.get("summary") or "").strip()
+            bare_summary = (
+                not summary
+                or summary.lower() == tool_name
+                or bool(_LAZY_DETAILS_REPR_RE.search(summary))
+            )
+            small_args = (
+                len(json.dumps(args, separators=(",", ":"), default=str))
+                <= _LAZY_DETAILS_SMALL_ARGS_BYTES
+            )
+            if not (small_args or bare_summary):
+                if tool_name in _LAZY_DETAILS_OP_TOOLS and isinstance(args, dict) and "op" in args:
+                    kept_args = {"op": args["op"]}
+                    if args != kept_args:
+                        new_details["args"] = kept_args
+                        stripped = True
+                else:
+                    del new_details["args"]
+                    stripped = True
+        if stripped:
+            changed = True
+            out_rows.append({**row, "details": new_details, "details_lazy": True})
+        else:
+            out_rows.append(row)
+    if not changed:
+        return frame
+    return {**frame, "transcript": out_rows}
+
+
+def build_projection_delta(
+    prev: dict[str, Any],
+    curr: dict[str, Any],
+    *,
+    digest: str | None = None,
+) -> dict[str, Any] | None:
+    """Compute an incremental ``projection_delta`` from ``prev`` to ``curr``.
+
+    Returns ``None`` whenever the transcript reordered, shrank unexpectedly,
+    changed session id, or cannot be aligned cleanly — signalling the caller to
+    emit a full ``event: projection`` snapshot instead.
+    """
+    if prev.get("session_id") != curr.get("session_id"):
+        return None
+    prev_rows = prev.get("transcript") or []
+    curr_rows = curr.get("transcript") or []
+    if not isinstance(prev_rows, list) or not isinstance(curr_rows, list):
+        return None
+
+    ops: list[dict[str, Any]] = []
+    prev_aligned: list[dict[str, Any]] = prev_rows
+
+    if prev_rows and curr_rows:
+        if (
+            prev.get("transcript_head_pinned")
+            and curr.get("transcript_head_pinned")
+            and len(prev_rows) >= 2
+            and len(curr_rows) >= 2
+            and prev_rows[0].get("id") == curr_rows[0].get("id")
+        ):
+            target_id = curr_rows[1].get("id")
+            trim_k = -1
+            for idx in range(1, len(prev_rows)):
+                if prev_rows[idx].get("id") == target_id:
+                    trim_k = idx - 1
+                    break
+            if trim_k < 0:
+                return None
+            if trim_k > 0:
+                ops.append({"op": "trim_head", "count": trim_k, "keep_pinned_first": True})
+                prev_aligned = [prev_rows[0], *prev_rows[1 + trim_k :]]
+        else:
+            target_id = curr_rows[0].get("id")
+            trim_k = -1
+            for idx, row in enumerate(prev_rows):
+                if row.get("id") == target_id:
+                    trim_k = idx
+                    break
+            if trim_k < 0:
+                return None
+            if trim_k > 0:
+                ops.append({"op": "trim_head", "count": trim_k, "keep_pinned_first": False})
+                prev_aligned = prev_rows[trim_k:]
+    elif prev_rows and not curr_rows:
+        return None
+
+    if len(curr_rows) < len(prev_aligned):
+        return None
+    for idx in range(len(prev_aligned)):
+        if prev_aligned[idx].get("id") != curr_rows[idx].get("id"):
+            return None
+
+    for idx in range(len(prev_aligned)):
+        old = prev_aligned[idx]
+        new = curr_rows[idx]
+        if old == new:
+            continue
+        old_text = old.get("text")
+        new_text = new.get("text")
+        if (
+            isinstance(old_text, str)
+            and isinstance(new_text, str)
+            and new_text.startswith(old_text)
+            and (old.keys() - _APPEND_TEXT_MUTABLE_KEYS) == (new.keys() - _APPEND_TEXT_MUTABLE_KEYS)
+            and all(old[k] == new[k] for k in old.keys() - _APPEND_TEXT_MUTABLE_KEYS)
+            and all((k in old) == (k in new) for k in ("final", "text_complete", "elapsed_s"))
+        ):
+            op: dict[str, Any] = {
+                "op": "append_text",
+                "id": new["id"],
+                "delta": new_text[len(old_text) :],
+            }
+            for k in ("final", "text_complete", "elapsed_s"):
+                if k in new and new[k] != old.get(k):
+                    op[k] = new[k]
+            ops.append(op)
+        else:
+            ops.append({"op": "upsert", "row": new})
+
+    for idx in range(len(prev_aligned), len(curr_rows)):
+        ops.append({"op": "upsert", "row": curr_rows[idx]})
+
+    meta = {
+        k: v
+        for k, v in curr.items()
+        if k not in _PROJECTION_DELTA_TOP_KEYS and (k not in prev or prev[k] != v)
+    }
+    remove_meta = [k for k in prev if k not in _PROJECTION_DELTA_TOP_KEYS and k not in curr]
+
+    delta: dict[str, Any] = {
+        "session_id": curr.get("session_id", ""),
+        "base_version": prev.get("version", 0),
+        "version": curr.get("version", 0),
+    }
+    if digest is not None:
+        delta["digest"] = digest
+    if meta:
+        delta["meta"] = meta
+    if remove_meta:
+        delta["remove_meta"] = remove_meta
+    if ops:
+        delta["transcript_ops"] = ops
+    return delta
+
+
+def build_sessions_delta(
+    prev_frame: dict[str, Any],
+    prev_digest: str,
+    curr_frame: dict[str, Any],
+    curr_digest: str,
+) -> dict[str, Any]:
+    """Compute an incremental ``sessions_delta`` from ``prev_frame`` to ``curr_frame``.
+
+    Omits unchanged top-level keys (notably the 4-8 KiB ``capabilities`` dict),
+    emits ``order`` only when the session-id order changed, and includes only
+    new/changed ``SessionSummary`` rows in ``upsert``.
+    """
+    prev_sessions = prev_frame.get("sessions") or []
+    curr_sessions = curr_frame.get("sessions") or []
+    prev_by_id = {
+        row["session_id"]: row
+        for row in prev_sessions
+        if isinstance(row, dict) and "session_id" in row
+    }
+    curr_by_id = {
+        row["session_id"]: row
+        for row in curr_sessions
+        if isinstance(row, dict) and "session_id" in row
+    }
+    upsert = [
+        row
+        for row in curr_sessions
+        if isinstance(row, dict)
+        and "session_id" in row
+        and prev_by_id.get(row["session_id"]) != row
+    ]
+    remove = [sid for sid in prev_by_id if sid not in curr_by_id]
+    prev_order = [
+        row["session_id"] for row in prev_sessions if isinstance(row, dict) and "session_id" in row
+    ]
+    curr_order = [
+        row["session_id"] for row in curr_sessions if isinstance(row, dict) and "session_id" in row
+    ]
+    fields = {
+        k: v
+        for k, v in curr_frame.items()
+        if k not in _SESSIONS_DELTA_TOP_KEYS and (k not in prev_frame or prev_frame[k] != v)
+    }
+    remove_fields = [
+        k for k in prev_frame if k not in _SESSIONS_DELTA_TOP_KEYS and k not in curr_frame
+    ]
+
+    delta: dict[str, Any] = {
+        "base_digest": prev_digest,
+        "digest": curr_digest,
+    }
+    if upsert:
+        delta["upsert"] = upsert
+    if remove:
+        delta["remove"] = remove
+    if prev_order != curr_order:
+        delta["order"] = curr_order
+    if fields:
+        delta["fields"] = fields
+    if remove_fields:
+        delta["remove_fields"] = remove_fields
+    return delta
+
+
 def _opening_user_row(
     rows: Sequence[Any], kind: Callable[[Any], str], custom_type: Callable[[Any], str]
 ) -> tuple[Any | None, bool]:
@@ -1914,6 +2234,69 @@ def _calls_tools_of(message: Any) -> bool:
     return bool(calls)
 
 
+_MOBILE_INVOCATION_RECEIPT_CUSTOM_TYPES: frozenset[str] = frozenset(
+    {
+        "wake_prompt",
+        "job_result",
+        "monitor_prompt",
+        "team_bridge_message",
+        "hub_message",
+    }
+)
+
+
+def _is_mobile_invocation_user_clear(entry: TranscriptEntry) -> bool:
+    """Whether ``entry`` disarms a pending invocation boundary without stamping."""
+    if entry.kind in ("user", "steer"):
+        return True
+    if entry.kind in ("parent_message", "subagent_message"):
+        return str(entry.details.get("actor") or "").strip() == "operator"
+    return False
+
+
+def _is_mobile_invocation_start_candidate(entry: TranscriptEntry) -> bool:
+    """Whether ``entry`` can carry sparse ``invocation_start=True`` on mobile wire."""
+    if entry.kind in ("tool", "peer_message"):
+        return True
+    if entry.kind in ("parent_message", "subagent_message"):
+        return str(entry.details.get("actor") or "").strip() != "operator"
+    if entry.kind == "notice":
+        if entry.terminal or str(entry.details.get("severity") or "") == "error":
+            return False
+        if entry.details.get("notice_kind") == "wake":
+            return True
+        ctype = entry.custom_type or str(entry.details.get("custom_kind") or "")
+        return ctype in _MOBILE_INVOCATION_RECEIPT_CUSTOM_TYPES
+    if entry.kind == "assistant":
+        return bool(entry.text.strip())
+    return False
+
+
+def _stamp_preceding_mobile_job_result(
+    entries: list[TranscriptEntry], *, max_back: int = 1
+) -> bool:
+    """Stamp the earliest contiguous preceding ``job_result`` notice (bounded by ``max_back``)."""
+    limit = max(1, max_back)
+    idx = len(entries) - 1
+    target: int | None = None
+    steps = 0
+    while idx >= 0 and steps < limit:
+        row = entries[idx]
+        if (
+            row.kind != "notice"
+            or (row.custom_type or str(row.details.get("custom_kind") or "")) != "job_result"
+            or row.invocation_start
+        ):
+            break
+        target = idx
+        idx -= 1
+        steps += 1
+    if target is None:
+        return False
+    entries[target].invocation_start = True
+    return True
+
+
 def fold_messages_to_entries(
     history: list[AgentMessage],
     *,
@@ -1921,6 +2304,7 @@ def fold_messages_to_entries(
     peer_cycle_display_records: Any = None,
     proof_transcript: Any = None,
     validated_peer_cycle_records: Sequence[dict[str, Any]] = (),
+    invocation_start_message_ids: AbstractSet[str] = frozenset(),
 ) -> list[TranscriptEntry]:
     """Fold a message history into transcript entries — THE phone's row fold.
 
@@ -1977,6 +2361,22 @@ def fold_messages_to_entries(
     # Message ids whose assistant turn opened a bang-mode (`! cmd`) command,
     # so the call it issues opens expanded exactly as the TUI's does.
     bang_pending = False
+    # Sparse invocation boundary state: armed from journal ``attention_started``
+    # (via ``invocation_start_message_ids`` or inline ``attention_started`` custom
+    # message) AND whenever this fold strips a settled non-error ``no_reply``
+    # close, so Relay Web separates consecutive wakes without needing a raw
+    # ``no_reply`` row on the wire.
+    pending_invocation_start = False
+
+    def _emit(row: TranscriptEntry) -> None:
+        nonlocal pending_invocation_start
+        if _is_mobile_invocation_user_clear(row):
+            pending_invocation_start = False
+        elif pending_invocation_start and _is_mobile_invocation_start_candidate(row):
+            row.invocation_start = True
+            pending_invocation_start = False
+        entries.append(row)
+
     for message in history:
         if is_preserved_replay(message):
             # A COMPACTION'S CARRIED COPY, not a transcript row (operator report
@@ -1997,7 +2397,31 @@ def fold_messages_to_entries(
             # ``provider_payload`` stamp / elision id ``cutpoint`` mints), never
             # by wording, so a genuine user row cannot match.
             continue
+        # MCP availability is agent context. Don't spend a tail row or move an
+        # invocation boundary when projecting an attach seed or history page.
+        if isinstance(message, CustomMessage) and is_internal_mcp_notice(message.custom_type):
+            continue
+        if invocation_start_message_ids and message.id in invocation_start_message_ids:
+            pending_invocation_start = True
         if isinstance(message, CustomMessage):
+            if message.custom_type == "attention_started":
+                details = message.details or {}
+                opener = str(details.get("opener") or "")
+                raw_count = details.get("input_count")
+                count = (
+                    raw_count
+                    if isinstance(raw_count, int)
+                    and not isinstance(raw_count, bool)
+                    and raw_count >= 1
+                    else 1
+                )
+                if opener == "job_result" and _stamp_preceding_mobile_job_result(
+                    entries, max_back=count
+                ):
+                    pending_invocation_start = False
+                else:
+                    pending_invocation_start = True
+                continue
             # Session-state snapshots are agent context, not conversation. Drop
             # the typed metadata before row budgets/grouping; never match text,
             # since users and peers can legitimately quote its marker.
@@ -2022,7 +2446,7 @@ def fold_messages_to_entries(
                 body, facts = hub_receipt_fields(message.details)
                 direction = facts.get("direction")
                 if body.strip():
-                    entries.append(
+                    _emit(
                         TranscriptEntry(
                             id=message.id,
                             kind=(
@@ -2039,7 +2463,7 @@ def fold_messages_to_entries(
                 # model-facing wrapped envelope in details["text"] never travels.
                 body = str(message.details.get("body") or "").strip()
                 if body and not hide_cross_session:
-                    entries.append(
+                    _emit(
                         TranscriptEntry(
                             id=message.id,
                             kind="peer_message",
@@ -2079,7 +2503,7 @@ def fold_messages_to_entries(
                     _, _, body = raw.partition("\n\n")
                     body = body.strip()
                     text = _compact(f"{headline} — {body}" if body else headline, _NOTICE_CHARS)
-                    entries.append(
+                    _emit(
                         TranscriptEntry(
                             id=message.id,
                             kind="notice",
@@ -2125,7 +2549,7 @@ def fold_messages_to_entries(
                         prompt = question.get("question")
                         if isinstance(prompt, str) and prompt.strip():
                             projected_questions.append({"question": prompt.strip()})
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=message.id,
                         kind="ask_timeout",
@@ -2152,7 +2576,7 @@ def fold_messages_to_entries(
                 # the same reason (design §4's entry contract).
                 details = message.details or {}
                 text, severity = ask_response_notice(details)
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=message.id,
                         kind="ask_response",
@@ -2182,7 +2606,7 @@ def fold_messages_to_entries(
                 # fact in the same words.
                 details = message.details or {}
                 text, severity = ask_withdrawn_notice(details)
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=message.id,
                         kind="notice",
@@ -2205,7 +2629,7 @@ def fold_messages_to_entries(
                 # here — and it rendered NOWHERE on the phone: the user
                 # returned to a conversation that promised an action and
                 # appeared to simply stop.
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=message.id,
                         kind="notice",
@@ -2220,7 +2644,7 @@ def fold_messages_to_entries(
                 # Severity is derived by the shared helper so the phone cannot
                 # flatten a FAILURE into the same ink as a decline.
                 text, severity = compaction_refused_notice(message.details or {})
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=message.id,
                         kind="notice",
@@ -2251,7 +2675,7 @@ def fold_messages_to_entries(
                 held = held_delivery_notice(message.details or {}, report_budget=_NOTICE_CHARS)
                 if held is not None:
                     text, severity = held
-                    entries.append(
+                    _emit(
                         TranscriptEntry(
                             id=message.id,
                             kind="notice",
@@ -2269,7 +2693,7 @@ def fold_messages_to_entries(
                 # tenant/conversation ids and receiver rules.
                 text = _bridge_receipt_line(message.details)
             if text:
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=message.id,
                         kind="notice",
@@ -2301,7 +2725,7 @@ def fold_messages_to_entries(
                 # re-parses the model envelope. ``text`` stays the envelope for
                 # the facts record; the body comes from the marker.
                 body, facts = hub_receipt_fields({**marker, "text": message.text})
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=message.id,
                         kind=(
@@ -2337,7 +2761,7 @@ def fold_messages_to_entries(
                 # Legacy rows written before the marker existed: model-facing
                 # XML around the parent's own words. The phone shows the body
                 # the parent authored, never the envelope.
-                entries.append(
+                _emit(
                     TranscriptEntry(id=message.id, kind="parent_message", text=parent_message.body)
                 )
                 continue
@@ -2372,7 +2796,7 @@ def fold_messages_to_entries(
             # inline render the live fold produces. The bytes are fetched
             # lazily from the image endpoint; only the reference travels here.
             refs = _image_refs(message)
-            entries.append(
+            _emit(
                 TranscriptEntry(
                     id=message.id, kind="user", text=text, images=refs, files=_file_refs(message)
                 )
@@ -2406,7 +2830,7 @@ def fold_messages_to_entries(
             )
             assistant_text = assistant_row_text(text)
             if assistant_text or (source is not None and source.strip()):
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=message.id,
                         kind="assistant",
@@ -2423,6 +2847,7 @@ def fold_messages_to_entries(
                         calls_tools=_calls_tools_of(message),
                     )
                 )
+            saw_settled_quiet_close = False
             for call in message.tool_calls:
                 # Only the FIRST call of a bang assistant message is the
                 # command's own card; the shape record_shell writes has exactly
@@ -2440,6 +2865,15 @@ def fold_messages_to_entries(
                     # NOT a `HIDDEN_TOOL_NAMES` entry: the pair must stay in
                     # the journal and the display pages; only the folds skip
                     # it, and only at paint.
+                    #
+                    # Because the phone strips `no_reply`, arm
+                    # `pending_invocation_start` after this assistant turn when
+                    # the quiet close settled cleanly (non-error) so the next
+                    # wake/tool row carries `invocation_start=True` even on
+                    # journals without `attention_started`.
+                    quiet_res = settled.get(call.id)
+                    if quiet_res is not None and not getattr(quiet_res, "is_error", False):
+                        saw_settled_quiet_close = True
                     continue
                 if hide_cross_session and call.name == SEND_TOOL_NAME:
                     # `display.hide_cross_session`: no row and no correlation
@@ -2470,9 +2904,11 @@ def fold_messages_to_entries(
                     details={"user_run": True} if user_run else {},
                 )
                 _set_tool_summary(entry, call.name, call.arguments or {})
-                entries.append(entry)
+                _emit(entry)
                 tool_rows[call.id] = entry
                 tool_args[call.id] = call.arguments or {}
+            if saw_settled_quiet_close:
+                pending_invocation_start = True
             notice = assistant_stop_notice(
                 text=message.text,
                 has_tool_calls=bool(message.tool_calls),
@@ -2493,7 +2929,7 @@ def fold_messages_to_entries(
                 # complete and a failed turn looked like the agent ignoring
                 # the user.
                 text, severity = notice
-                entries.append(
+                _emit(
                     TranscriptEntry(
                         id=f"{message.id}:stop",
                         kind="notice",
@@ -2644,6 +3080,44 @@ def _peer_cycle_child_row(child: dict[str, Any]) -> TranscriptEntry:
     )
 
 
+def effective_owner_identity(session: Any) -> dict[str, str] | None:
+    identity = getattr(session, "effective_identity", None)
+    # Reduced hosts and older payloads are unknown, not an affirmative clear.
+    if not isinstance(identity, dict):
+        return None
+    keys = ("speaker", "team", "role_of_speaker")
+    if not all(isinstance(identity.get(key), str) for key in keys):
+        return None
+    return {key: identity[key] for key in keys}
+
+
+def bind_owner_identity(
+    fold: ProjectionFold, session: Any, notify: Callable[[], None]
+) -> Callable[[], None]:
+    """Mirror idle attachment changes, which publish state but no turn event."""
+    store = getattr(session, "_frontend_state_store", None)
+    subscribe = getattr(store, "subscribe_updates", None)
+    if not callable(subscribe):
+        return lambda: None
+
+    def on_update(update: Any) -> None:
+        if "effective_identity" in update.changes and fold.set_effective_identity(
+            effective_owner_identity(session)
+        ):
+            # The callback only schedules the registrant's projection push;
+            # do not re-enter the canonical frontend publisher from here.
+            notify()
+
+    return cast(Callable[[], None], subscribe(on_update, internal=True))
+
+
+def is_mcp_guidance_notice(kind: Any, custom_type: Any, details: Any) -> bool:
+    """Recognize a notice from either generation of the phone projection."""
+    return kind == "notice" and is_internal_mcp_notice(
+        custom_type or (details.get("custom_kind") if isinstance(details, dict) else None)
+    )
+
+
 class ProjectionFold:
     """Incremental fold of one session's events into a SessionProjection."""
 
@@ -2752,10 +3226,22 @@ class ProjectionFold:
         # rebuilt tail carries the persisted messages instead, so a surviving
         # entry would point at a row no longer in the transcript.
         self._pending_user_echoes: dict[str, TranscriptEntry] = {}
+        # Live execution-invocation boundary tracking: armed on ``AgentStartEvent``
+        # unless an idle receipt or idle user prompt already opened the turn
+        # immediately beforehand, and consumed by the first newly-appended
+        # paintable work/trigger row.
+        self._pending_invocation_start: bool = False
+        self._idle_invocation_receipt_pending: bool = False
+        self._idle_user_opener_pending: bool = False
 
     # -- history -----------------------------------------------------------
 
-    def fold_history(self, history: list[AgentMessage]) -> None:
+    def fold_history(
+        self,
+        history: list[AgentMessage],
+        *,
+        invocation_start_message_ids: AbstractSet[str] = frozenset(),
+    ) -> None:
         """Wholesale fold on attach: rebuild the transcript tail from the
         session's persisted history.
 
@@ -2793,6 +3279,7 @@ class ProjectionFold:
             session_id=self.projection.session_id if self.projection.peer_cycles == 1 else None,
             peer_cycle_display_records=records,
             proof_transcript=self._peer_transcript,
+            invocation_start_message_ids=invocation_start_message_ids,
         )
         from local_operator.harness.peer_cycles import remember_peer_cycle_certificate
 
@@ -2824,6 +3311,9 @@ class ProjectionFold:
         # message that was really delivered.
         self._open_message_id = None
         self._pending_user_echoes.clear()
+        self._pending_invocation_start = False
+        self._idle_invocation_receipt_pending = False
+        self._idle_user_opener_pending = False
         # The rebuilt transcript IS journal order; a delivery slot recorded
         # against the replaced rows has nothing left to describe.
         self.projection.steer_journal_order = {}
@@ -2973,7 +3463,9 @@ class ProjectionFold:
 
         # Typed context metadata is invisible, including to the peer grouping
         # state machine. In particular it must not reset a pending peer cycle.
-        if isinstance(event, PeerMessageDeliveredEvent) and event.custom_type == "session_state":
+        if isinstance(event, PeerMessageDeliveredEvent) and (
+            event.custom_type == "session_state" or is_internal_mcp_notice(event.custom_type)
+        ):
             return
         self._fold_event(event)
         if self.projection.peer_cycles != 1:
@@ -3037,9 +3529,22 @@ class ProjectionFold:
         if isinstance(event, AgentStartEvent):
             p.streaming = True
             self._streaming_ended = False
+            if self._idle_invocation_receipt_pending or self._idle_user_opener_pending:
+                # Either an idle wake/peer/monitor/job receipt already claimed
+                # ``invocation_start=True`` or an idle user prompt already opened
+                # a fresh user run immediately before this start; either way the
+                # first tool row does not need a duplicate stamp.
+                self._idle_invocation_receipt_pending = False
+                self._idle_user_opener_pending = False
+                self._pending_invocation_start = False
+            else:
+                self._pending_invocation_start = True
         elif isinstance(event, AgentEndEvent):
             p.streaming = False
             self._streaming_ended = True
+            self._pending_invocation_start = False
+            self._idle_invocation_receipt_pending = False
+            self._idle_user_opener_pending = False
             p.queued_count = 0
             # A CUT-OFF TURN IS AN ABORT, not a completion. The taxonomy flips an
             # involuntary end to `aborted=False, error=<notice>` so every
@@ -3127,6 +3632,9 @@ class ProjectionFold:
                         row.text += self._inline_ui_events.dump(event)["delta"]
                     else:
                         row.text += event.delta
+                    if self._pending_invocation_start and row.text.strip():
+                        row.invocation_start = True
+                        self._pending_invocation_start = False
         elif isinstance(event, ReasoningDeltaEvent):
             # The model's reasoning, streamed onto its own row. Display-only in
             # the same sense the event is: the row is not the assistant message,
@@ -3157,6 +3665,9 @@ class ProjectionFold:
                 # row.
                 row.stop_reason = _stop_reason_of(event.message)
                 row.calls_tools = _calls_tools_of(event.message)
+                if self._pending_invocation_start and row.kind == "assistant" and row.text.strip():
+                    row.invocation_start = True
+                    self._pending_invocation_start = False
             self._inline_ui_events = None
             self._close_reasoning_row()
             self._open_message_id = None
@@ -3641,6 +4152,8 @@ class ProjectionFold:
             final=True,
         )
         self._append(entry)
+        if not self.projection.streaming and not steer:
+            self._idle_user_opener_pending = True
         if message_id:
             self._pending_user_echoes[message_id] = entry
         self._bump()
@@ -3671,7 +4184,11 @@ class ProjectionFold:
         does not read, so this stays additive on the wire."""
         # Match the history fold: context snapshots must not become optimistic
         # delivery rows, consume the tail budget, or emit a changed frame.
-        if custom_type == "session_state" or cross_session_hidden():
+        if (
+            custom_type == "session_state"
+            or is_internal_mcp_notice(custom_type)
+            or cross_session_hidden()
+        ):
             return
         # The account-change notice is never a phone row (operator ruling
         # 2026-11-23; see the history fold's arm). No producer delivers it as an
@@ -3696,15 +4213,22 @@ class ProjectionFold:
             text = _bridge_receipt_line(display_details)
         if custom_type:
             details["custom_kind"] = _compact(custom_type, _NOTICE_CHARS)
-        self._append(
-            TranscriptEntry(
-                id=message_id or f"nonpeer-{time.time_ns()}",
-                kind="notice",
-                text=_compact(text, _NOTICE_CHARS),
-                details=details,
-                custom_type=custom_type or "",
-            )
+        entry = TranscriptEntry(
+            id=message_id or f"nonpeer-{time.time_ns()}",
+            kind="notice",
+            text=_compact(text, _NOTICE_CHARS),
+            details=details,
+            custom_type=custom_type or "",
         )
+        if (
+            not self.projection.streaming
+            and not self._idle_invocation_receipt_pending
+            and _is_mobile_invocation_start_candidate(entry)
+        ):
+            entry.invocation_start = True
+            self._idle_invocation_receipt_pending = True
+            self._idle_user_opener_pending = False
+        self._append(entry)
         self._bump()
 
     def note_peer_message(
@@ -3724,15 +4248,18 @@ class ProjectionFold:
             return
         if message_id and any(row.id == message_id for row in self.projection.transcript):
             return
-        self._append(
-            TranscriptEntry(
-                id=message_id or f"peer-{time.time_ns()}",
-                kind="peer_message",
-                text=text,
-                details={"sender": sender or {}},
-                final=True,
-            )
+        entry = TranscriptEntry(
+            id=message_id or f"peer-{time.time_ns()}",
+            kind="peer_message",
+            text=text,
+            details={"sender": sender or {}},
+            final=True,
         )
+        if not self.projection.streaming and not self._idle_invocation_receipt_pending:
+            entry.invocation_start = True
+            self._idle_invocation_receipt_pending = True
+            self._idle_user_opener_pending = False
+        self._append(entry)
         self._bump()
 
     def absorb_user_event(self, message: Message) -> bool:
@@ -3850,6 +4377,9 @@ class ProjectionFold:
             if refs and not entry.images:
                 entry.images = refs
             entry.files = _file_refs(message)
+            if _is_mobile_invocation_user_clear(entry):
+                self._pending_invocation_start = False
+                self._idle_invocation_receipt_pending = False
             return False
         if marker_body is not None and marker_facts is not None:
             # A hub steer delivered mid-turn announces itself as a user
@@ -4971,6 +5501,12 @@ class ProjectionFold:
         return _tool_row_details(args, output, result_details, tool_name=tool_name)
 
     def _append(self, entry: TranscriptEntry) -> None:
+        if _is_mobile_invocation_user_clear(entry):
+            self._pending_invocation_start = False
+            self._idle_invocation_receipt_pending = False
+        elif self._pending_invocation_start and _is_mobile_invocation_start_candidate(entry):
+            entry.invocation_start = True
+            self._pending_invocation_start = False
         self.projection.transcript.append(entry)
         self.projection.transcript = self._cap_tail(self.projection.transcript)
         if self._pending_user_echoes:
@@ -5106,6 +5642,13 @@ class ProjectionFold:
             self._subagents.values(),
             key=lambda row: (row.status != "running", row.job_id),
         )
+
+    def set_effective_identity(self, identity: dict[str, str] | None) -> bool:
+        if self.projection.effective_identity == identity:
+            return False
+        self.projection.effective_identity = identity
+        self._bump()
+        return True
 
     def set_settings_result(self, kind: str, result: dict[str, Any]) -> None:
         """Record the latest settings outcome of ``kind`` for the phone (R1-M2).

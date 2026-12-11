@@ -42,6 +42,7 @@ import math
 import os
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -90,11 +91,24 @@ _MAX_ERROR_SCRUB_BYTES = 64 * 1024
 #: Maximum buffered bytes for non-streaming JSON response inspection (64 MiB).
 _MAX_JSON_INSPECT_BYTES = 64 * 1024 * 1024
 
-#: Maximum accepted incoming (and decompressed) POST request body size (64 MiB).
-_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+#: Maximum accepted incoming (and decompressed) POST request body size (256 MiB).
+#: Applied symmetrically across all evaluated arms so large stateless-history
+#: multi-turn visual requests are never artificially rejected locally before
+#: upstream dispatch.
+_MAX_REQUEST_BODY_BYTES = 256 * 1024 * 1024
 
 #: Maximum single chunk-size or trailer header line length in chunked requests.
 _MAX_CHUNK_LINE_BYTES = 8192
+
+#: Maximum seconds to keep draining an upstream HTTP 200 SSE stream after the
+#: downstream client disconnects mid-stream (e.g. an agent hitting ``wall_s``),
+#: so exact upstream usage/model/cost still settles into the ledger rather than
+#: failing parity with ``unknown_cost_requests=1``.
+_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S: float = 30.0
+
+#: Maximum seconds :meth:`WireMeterProxy.stop` waits for in-flight handlers
+#: (including draining SSE streams) before closing the shared ``httpx.Client``.
+_STOP_DRAIN_TIMEOUT_S: float = 15.0
 
 _HEX_DIGITS_RE = re.compile(rb"^[0-9A-Fa-f]+$")
 _UNSIGNED_INT_RE = re.compile(r"^[0-9]+$")
@@ -474,6 +488,14 @@ def _bounded_wire_model(value: Any) -> str | None:
     return trimmed
 
 
+def _extract_served_provider(mapping: Mapping[str, Any]) -> str | None:
+    """Extract an optional upstream provider name (e.g. OpenRouter ``provider``)."""
+    raw = mapping.get("provider")
+    if isinstance(raw, Mapping):
+        raw = raw.get("name")
+    return _bounded_wire_model(raw)
+
+
 def _scrubbed_bounded_model(value: str | None, secrets: Sequence[str]) -> str | None:
     if value is None:
         return None
@@ -695,6 +717,7 @@ class _WireUsageAccumulator:
     def __init__(self, *, wire_family: Literal["anthropic", "responses"]) -> None:
         self.wire_family = wire_family
         self.wire_served_model: str | None = None
+        self.served_provider: str | None = None
         self.input_tokens: int = 0
         self.cached_input_tokens: int = 0
         self.cache_write_5m_tokens: int = 0
@@ -720,6 +743,9 @@ class _WireUsageAccumulator:
             model = _bounded_wire_model(payload.get("model"))
             if model is not None:
                 self.wire_served_model = model
+            provider = _extract_served_provider(payload)
+            if provider is not None:
+                self.served_provider = provider
             usage = payload.get("usage")
             if isinstance(usage, Mapping):
                 self._apply_anthropic_usage(usage)
@@ -735,6 +761,9 @@ class _WireUsageAccumulator:
         )
         if model is not None:
             self.wire_served_model = model
+        provider = _extract_served_provider(target) or _extract_served_provider(payload)
+        if provider is not None:
+            self.served_provider = provider
         usage = target.get("usage")
         if not isinstance(usage, Mapping):
             usage = payload.get("usage")
@@ -746,6 +775,9 @@ class _WireUsageAccumulator:
     def _observe_anthropic_sse(
         self, event: Mapping[str, Any], *, event_name: str | None = None
     ) -> None:
+        top_provider = _extract_served_provider(event)
+        if top_provider is not None:
+            self.served_provider = top_provider
         event_type = event.get("type")
         if event_type == "message_start":
             message = event.get("message")
@@ -753,6 +785,9 @@ class _WireUsageAccumulator:
                 model = _bounded_wire_model(message.get("model"))
                 if model is not None:
                     self.wire_served_model = model
+                msg_provider = _extract_served_provider(message)
+                if msg_provider is not None:
+                    self.served_provider = msg_provider
                 usage = message.get("usage")
                 if isinstance(usage, Mapping):
                     self._apply_anthropic_usage(usage)
@@ -819,11 +854,17 @@ class _WireUsageAccumulator:
     def _observe_responses_sse(
         self, event: Mapping[str, Any], *, event_name: str | None = None
     ) -> None:
+        top_provider = _extract_served_provider(event)
+        if top_provider is not None:
+            self.served_provider = top_provider
         response_obj = event.get("response")
         if isinstance(response_obj, Mapping):
             model = _bounded_wire_model(response_obj.get("model"))
             if model is not None:
                 self.wire_served_model = model
+            resp_provider = _extract_served_provider(response_obj)
+            if resp_provider is not None:
+                self.served_provider = resp_provider
             usage = response_obj.get("usage")
             if isinstance(usage, Mapping):
                 self._apply_responses_usage(usage)
@@ -1233,7 +1274,7 @@ class WireMeterProxy:
             thread.join(timeout=5.0)
         # Drain in-flight handler threads before closing the shared httpx.Client
         # so active requests finish streaming and persist their final ledger row.
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _STOP_DRAIN_TIMEOUT_S
         with self._inflight_cond:
             while self._inflight_requests > 0:
                 remaining = deadline - time.monotonic()
@@ -1319,6 +1360,7 @@ class WireMeterProxy:
         request_model: str | None,
         upstream_model: str | None,
         wire_served_model: str | None,
+        served_provider: str | None = None,
         outgoing_tools: list[str],
         outgoing_tools_sha256: str,
         input_tokens: int,
@@ -1352,6 +1394,7 @@ class WireMeterProxy:
         scrubbed_request_model = _scrubbed_bounded_model(request_model, secrets)
         scrubbed_upstream_model = _scrubbed_bounded_model(upstream_model, secrets)
         scrubbed_wire_model = _scrubbed_bounded_model(wire_served_model, secrets)
+        scrubbed_served_provider = _scrubbed_bounded_model(served_provider, secrets)
         row_ok = (not refused_by_cap) and (200 <= http_status < 300) and (scrubbed_error is None)
 
         with self._lock:
@@ -1370,6 +1413,7 @@ class WireMeterProxy:
                 "request_model": scrubbed_request_model,
                 "upstream_model": scrubbed_upstream_model,
                 "wire_served_model": scrubbed_wire_model,
+                "served_provider": scrubbed_served_provider,
                 "outgoing_tools": outgoing_tools,
                 "outgoing_tools_sha256": outgoing_tools_sha256,
                 "input_tokens": input_tokens,
@@ -1443,6 +1487,7 @@ class WireMeterProxy:
                 "request_model": _scrubbed_bounded_model(request_model, secrets),
                 "upstream_model": _scrubbed_bounded_model(upstream_model, secrets),
                 "wire_served_model": None,
+                "served_provider": None,
                 "outgoing_tools": outgoing_tools,
                 "outgoing_tools_sha256": outgoing_tools_sha256,
                 "input_tokens": 0,
@@ -1614,6 +1659,8 @@ class WireMeterProxy:
         )
         http_status = 0
         error_text: str | None = None
+        sse_2xx = False
+        sse_drain_timed_out = False
         sse_headers_started = False
         sse_http_complete = False
         settling_sse = False
@@ -1661,6 +1708,11 @@ class WireMeterProxy:
                 content=forward_body,
             ) as upstream_resp:
                 http_status = upstream_resp.status_code
+                header_provider = _bounded_wire_model(
+                    upstream_resp.headers.get("x-openrouter-provider")
+                )
+                if header_provider is not None:
+                    accumulator.served_provider = header_provider
                 content_type = upstream_resp.headers.get("content-type", "")
                 is_sse = "text/event-stream" in content_type.lower()
 
@@ -1683,43 +1735,147 @@ class WireMeterProxy:
                     downstream_headers.append((name, value))
 
                 if is_sse and 200 <= http_status < 300:
+                    sse_2xx = True
                     handler.close_connection = True
                     sse_headers_started = True
-                    handler.send_response(http_status)
-                    for name, value in downstream_headers:
-                        handler.send_header(name, value)
-                    handler.send_header("Transfer-Encoding", "chunked")
-                    handler.send_header("Connection", "close")
-                    handler.end_headers()
+                    disconnect_deadline: float | None = None
+                    drain_lock = threading.Lock()
+                    drain_finished = False
+                    drain_timed_out = False
+                    drain_timer: threading.Timer | None = None
+                    network_stream = upstream_resp.extensions.get("network_stream")
+                    raw_sock = (
+                        network_stream.get_extra_info("socket")
+                        if network_stream is not None and hasattr(network_stream, "get_extra_info")
+                        else None
+                    )
 
-                    sse_parser = _IncrementalSseParser(accumulator)
-                    for chunk in upstream_resp.iter_bytes():
-                        if not chunk:
-                            continue
-                        # Account for the entire read before any downstream write
-                        # can fail. Mark completion before the client can act on
-                        # it, without holding back terminal or keepalive bytes.
-                        sse_parser.feed(chunk)
-                        if (
-                            self._config.max_usd is not None
-                            and sse_parser.completion_seen
-                            and not settling_sse
-                        ):
+                    def _disarm_drain() -> None:
+                        nonlocal drain_finished, drain_timer
+                        with drain_lock:
+                            drain_finished = True
+                            timer = drain_timer
+                            drain_timer = None
+                        if timer is not None:
+                            timer.cancel()
+
+                    # Disarm the stall timer BEFORE ``upstream_resp.close()``
+                    # returns the keep-alive socket to ``httpx``'s pool at EOF
+                    # (``iter_raw()`` calls ``self.close()`` before the loop
+                    # exits), so a late timer can never shut down a socket
+                    # already reused by a follow-up request.
+                    original_resp_close = upstream_resp.close
+
+                    def _close_after_disarm() -> None:
+                        _disarm_drain()
+                        original_resp_close()
+
+                    upstream_resp.close = _close_after_disarm  # type: ignore[method-assign]
+
+                    def _abort_stalled_drain() -> None:
+                        nonlocal drain_timed_out
+                        with drain_lock:
+                            if drain_finished:
+                                return
+                            drain_timed_out = True
+                            if raw_sock is not None:
+                                try:
+                                    raw_sock.shutdown(socket.SHUT_RDWR)
+                                except OSError:
+                                    pass
+
+                    def _begin_disconnect_drain(exc: OSError, *, completion_seen: bool) -> None:
+                        nonlocal downstream_error, disconnect_deadline, drain_timer, settling_sse
+                        if downstream_error is not None:
+                            return
+                        downstream_error = exc
+                        # Hold max_usd cap admission until this draining stream
+                        # settles its spend, even when the client disconnected
+                        # before semantic completion.
+                        if self._config.max_usd is not None and not settling_sse:
                             with self._lock:
                                 self._settling_sse += 1
                                 settling_sse = True
-                        if downstream_error is None:
-                            try:
-                                _write_sse_chunk(handler, chunk)
-                            except OSError as exc:
-                                if not sse_parser.completion_seen:
-                                    raise
-                                # A client may close as soon as it sees semantic
-                                # completion. Read late usage without writing to it.
-                                downstream_error = exc
-                    sse_parser.finish()
+                        # Once semantic completion was already observed, preserve
+                        # post-completion late-usage settlement even when
+                        # _CLIENT_DISCONNECT_DRAIN_TIMEOUT_S is 0.0.
+                        if completion_seen:
+                            return
+                        timeout_s = max(0.0, float(_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S))
+                        disconnect_deadline = time.monotonic() + timeout_s
+                        if timeout_s == 0.0:
+                            _abort_stalled_drain()
+                        else:
+                            timer = threading.Timer(timeout_s, _abort_stalled_drain)
+                            timer.daemon = True
+                            with drain_lock:
+                                if not drain_finished:
+                                    drain_timer = timer
+                                    timer.start()
 
-                    if accumulator.stream_error is not None:
+                    try:
+                        try:
+                            handler.send_response(http_status)
+                            for name, value in downstream_headers:
+                                handler.send_header(name, value)
+                            handler.send_header("Transfer-Encoding", "chunked")
+                            handler.send_header("Connection", "close")
+                            handler.end_headers()
+                        except OSError as exc:
+                            _begin_disconnect_drain(exc, completion_seen=False)
+
+                        sse_parser = _IncrementalSseParser(accumulator)
+                        try:
+                            for chunk in upstream_resp.iter_bytes():
+                                with drain_lock:
+                                    if drain_timed_out:
+                                        break
+                                if (
+                                    disconnect_deadline is not None
+                                    and time.monotonic() >= disconnect_deadline
+                                ):
+                                    with drain_lock:
+                                        drain_timed_out = True
+                                    break
+                                if not chunk:
+                                    continue
+                                # Account for the entire read before any downstream write
+                                # can fail. Mark completion before the client can act on
+                                # it, without holding back terminal or keepalive bytes.
+                                sse_parser.feed(chunk)
+                                if (
+                                    self._config.max_usd is not None
+                                    and sse_parser.completion_seen
+                                    and not settling_sse
+                                ):
+                                    with self._lock:
+                                        self._settling_sse += 1
+                                        settling_sse = True
+                                if downstream_error is None:
+                                    try:
+                                        _write_sse_chunk(handler, chunk)
+                                    except OSError as exc:
+                                        # Never abort consuming upstream while HTTP 200 SSE
+                                        # is still streaming: draining to terminal event
+                                        # (bounded by _CLIENT_DISCONNECT_DRAIN_TIMEOUT_S)
+                                        # captures exact wire_served_model, usage, and cost.
+                                        _begin_disconnect_drain(
+                                            exc, completion_seen=sse_parser.completion_seen
+                                        )
+                        except (httpx.HTTPError, OSError, RuntimeError):
+                            with drain_lock:
+                                timed_out = drain_timed_out
+                            if not timed_out:
+                                raise
+                        sse_parser.finish()
+                    finally:
+                        _disarm_drain()
+
+                    with drain_lock:
+                        sse_drain_timed_out = drain_timed_out
+                    if sse_drain_timed_out and downstream_error is not None:
+                        error_text = f"client_disconnect_drain_timeout: {downstream_error}"
+                    elif accumulator.stream_error is not None:
                         error_text = accumulator.stream_error
                     elif not accumulator.saw_terminal_event:
                         expected = (
@@ -1783,7 +1939,15 @@ class WireMeterProxy:
         finally:
             ts_end = time.time()
             latency_s = time.monotonic() - mono_start
-            rate_card_usd = self._compute_rate_card_usd(accumulator=accumulator)
+            if sse_2xx and (not accumulator.saw_terminal_event or sse_drain_timed_out):
+                # Never synthesize a rate-card price from partial/incomplete or
+                # drain-timed-out 2xx SSE usage (e.g. Anthropic message_start
+                # reports model + output_tokens=1 before generation completes):
+                # fail closed as cost_basis="unknown" unless the provider
+                # explicitly reported a USD cost.
+                rate_card_usd = None
+            else:
+                rate_card_usd = self._compute_rate_card_usd(accumulator=accumulator)
             self._record_ledger_row(
                 ts_start=ts_start,
                 ts_end=ts_end,
@@ -1793,6 +1957,7 @@ class WireMeterProxy:
                 request_model=request_model,
                 upstream_model=upstream_model,
                 wire_served_model=accumulator.wire_served_model,
+                served_provider=accumulator.served_provider,
                 outgoing_tools=outgoing_tools,
                 outgoing_tools_sha256=outgoing_tools_sha256,
                 input_tokens=accumulator.input_tokens,

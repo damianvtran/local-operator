@@ -505,7 +505,11 @@ async def save_team(name: str, body: TeamEdit | TeamCreate, request: Request, *,
                 raise KeyError(name)
             # Partial update hydrates untouched briefs itself. A metadata DTO
             # sent to save_team would silently replace lazy briefs with blanks.
-            result = registry.update_team(current.id, fields, precondition=precondition)
+            # Only this ordinary editor seam opts into owner publication; the
+            # flag and positive owner evidence still gate it under the registry lock.
+            result = registry.update_team(
+                current.id, fields, precondition=precondition, _ordinary_owner_save=True
+            )
         return result.model_dump(mode="json")
 
     return reply(

@@ -6,7 +6,7 @@ projection would drop new runtime fields and turn unknown accounting into zeros.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from local_operator.session.frontend_state import FrontendSync, SlashResult
 from local_operator.session.runtime.types import reported_subagent_count
@@ -782,6 +782,11 @@ class HistoryEntry(BaseModel):
     # reader with a verified page/index view. None must not add strict DTO keys
     # to legacy responses (the same exclude_if policy as open-frame facts).
     journal_seq: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    #: Sparse execution-invocation boundary marker emitted (``True``) on the
+    #: first paintable work/trigger row of a new wake, scheduled task, peer,
+    #: monitor, or job invocation. Omitted when absent/False so non-opening
+    #: rows carry zero extra wire bytes.
+    invocation_start: bool | None = Field(default=None, exclude_if=lambda value: not value)
     #: PRESENT ONLY ON A CLIPPED ROW (``session.row_clip``; ``docs/DESKTOP_API.md``
     #: §"Clipped rows"): the row was larger than its read's per-row budget, so
     #: its content is a projection and the full row is one ref fetch away. Absent
@@ -920,6 +925,10 @@ class CollapsedSegment(BaseModel):
     is_step: bool
     closes_quietly: bool = False
     quiet_close_id: str | None = None
+    invocation_start: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: not value,
+    )
     after_answer: bool = False
     completed: bool = False
     has_narration_rows: bool = False
@@ -1879,3 +1888,15 @@ class StoredFile(BaseModel):
     bytes: int
     path: str | None = None
     stored_path: str
+    width: int | None = None
+    height: int | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_dimensions(self, handler: Any, info: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if data.get("width") is None:
+                data.pop("width", None)
+            if data.get("height") is None:
+                data.pop("height", None)
+        return data

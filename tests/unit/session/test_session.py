@@ -3693,14 +3693,23 @@ async def test_the_errand_lowest_effort_skips_the_auto_sentinel(tmp_path, monkey
     from local_operator.session.session import Session
 
     radient = build_model_spec("radient", "auto")
-    assert radient.reasoning_efforts == ("auto", "low", "medium", "high")
+    assert radient.reasoning_efforts == (
+        "auto",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    )
     at_high = radient.model_copy(update={"reasoning_effort": "high"})
     clamped = Session._lowest_effort(at_high)
-    assert clamped.reasoning_effort == "low", "the cheapest REAL rung, not auto"
+    assert clamped.reasoning_effort == "none", "the cheapest REAL rung, not auto"
 
     # Already on the cheapest real rung: unchanged.
-    at_low = radient.model_copy(update={"reasoning_effort": "low"})
-    assert Session._lowest_effort(at_low) is at_low
+    at_none = radient.model_copy(update={"reasoning_effort": "none"})
+    assert Session._lowest_effort(at_none) is at_none
 
     # OpenRouter's ladder has no sentinel, so ``low`` is simply the bottom.
     openrouter = build_model_spec("openrouter", "auto")
@@ -5393,7 +5402,7 @@ async def test_a_settled_result_is_readable_as_it_lands_not_at_turn_end(tmp_path
     session._is_streaming = True  # the marathon turn
     prompts: list[list[Any]] = []
 
-    async def fake_prompt(messages: list[Any]) -> None:
+    async def fake_prompt(messages: list[Any], **_kwargs: Any) -> None:
         prompts.append(list(messages))
 
     session._prompt_messages = fake_prompt  # type: ignore[method-assign]
@@ -5444,7 +5453,7 @@ async def test_a_turn_ending_mid_write_does_not_strand_the_result(tmp_path, monk
     monkeypatch.setattr(transcript, "append_message", ending_append)
     prompts: list[list[Any]] = []
 
-    async def fake_prompt(messages: list[Any]) -> None:
+    async def fake_prompt(messages: list[Any], **_kwargs: Any) -> None:
         prompts.append(list(messages))
 
     session._prompt_messages = fake_prompt  # type: ignore[method-assign]

@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Iniciar sesión con Google",
+  "providers.google_ai_ultra.oauth.client_not_configured": "Esta compilación de Local Operator no está configurada para iniciar sesión con Google AI Ultra.",
+  "providers.google_ai_ultra.oauth.client_changed": "Este inicio de sesión de Google AI Ultra pertenece a otro cliente OAuth. Inicia sesión de nuevo.",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google no pudo completar el inicio de sesión de Google AI Ultra. Inténtalo de nuevo.",
+  "providers.google_ai_ultra.inference.plan_unavailable": "Google AI Ultra no está disponible para esta cuenta de Google. Comprueba la cuenta y su suscripción.",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "Esta cuenta de Google ha alcanzado su asignación de Google AI Ultra para aplicaciones de terceros. Puedes continuar en Antigravity: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra no pudo completar la solicitud (HTTP {status}).",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra terminó la respuesta antes de completarla.",
+  "providers.google_ai_ultra.accounts.select_help": "Seleccionar una cuenta guardada de Google AI Ultra por ID. Encuentra los ID con lop login-status.",
+  "providers.google_ai_ultra.accounts.remove_help": "Eliminar solo la cuenta guardada de Google AI Ultra con este ID.",
+  "providers.google_ai_ultra.accounts.actions": "Usa /accounts select ID para cambiar de cuenta de Google AI Ultra, o /accounts remove ID para cerrar sesión en una.",
+  "providers.google_ai_ultra.accounts.selected": "seleccionada",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google informó que esta cuenta alcanzó su asignación mensual. Se desconocen la asignación actual y la hora de restablecimiento.",
+  "providers.google_ai_ultra.usage.allowance_unknown": "Google no proporciona la asignación restante antes de alcanzarla.",
+  "providers.google_ai_ultra.usage.monthly_allowance": "Asignación mensual"
+}

@@ -60,6 +60,10 @@ MAX_WINDOW = 1048576
 #: C1.2 caps one Data frame the device SENDS at 256 KiB; with its 12-byte header
 #: that also keeps every WS message far under the 1 MiB send limit.
 MAX_DATA_FRAME = 262144
+#: Cooperative per-frame write chunk (32 KiB) so large payloads release
+#: ``Session._write_lock`` between frames instead of head-of-line blocking
+#: concurrent SSE or control streams over the same yamux session.
+WRITE_DATA_CHUNK = 32768
 #: The device's only stream (C1.2): the device is the yamux server, so the
 #: first even id is 2 and it never opens another.
 CONTROL_STREAM_ID = 2
@@ -144,7 +148,7 @@ class Stream:
                 self._writable.clear()
                 await self._writable.wait()
             self._check_writable()
-            size = min(len(view), self._send_window, MAX_DATA_FRAME)
+            size = min(len(view), self._send_window, WRITE_DATA_CHUNK)
             self._send_window -= size
             await self._session._send_frame(TYPE_DATA, 0, self.id, size, bytes(view[:size]))
             view = view[size:]

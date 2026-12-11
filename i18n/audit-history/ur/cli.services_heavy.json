@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "cli.services_heavy",
-  "history_sha256": "171d94ab98e8958b961f93a88cbc470fc935cf4ccf0775860b78513052325404",
+  "history_sha256": "f08aea838fee2803256edc35fae1b993dedc4de8a9152afd27b81440acdaf348",
   "entries": [
     {
       "locale": "ur",
@@ -78,6 +78,104 @@
       },
       "status": "passed",
       "note": "i18n audit round 3 for PR #4279 (feat/run-bounded-start-by) at head da210a7fb, 2026-11-20, after convergence merge d58b77b13 with origin/main 73f021ab2 (#4264). Target ur/cli.services_heavy catalogue_sha256 212b075807a53b4f2c08a44b245ec3833aff02b94a37d6d356a44cc825cb78d0 (16 keys). The 3 PR keys start_by, late_start, not_start_by are codepoint-equal to the values passed at R2 head a8bfabbd1 (#issuecomment-7003667726), and their en text and context notes are unchanged since a8bfabbd1; the 13 main keys are codepoint-equal to origin/main 73f021ab2, whose chain passed at en 6030d2a2. Re-read the 3 PR keys against the current en (which adds only #4264's events_header, event_line, no_events, audit_row): no shared terminology moved (queue, exit status/code, seconds and lease/log terms consistent within the namespace); placeholders {start_by} {now} {late} {value} and code spans match en; NFC; no Cc/Cf/NBSP/bidi controls. Commits d2b2f3242 and da210a7fb touch no i18n file. Translator and auditor are the same model family (disclosed). No native-speaker review or rendered frame claimed. Comment: PR #4279 '### i18n audit — round 3 (post-convergence receipts)'."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "9b140924fff79e8003be95d05f51d4aadda0d963a1872dc8cab8a7489497e3c5",
+      "context_sha256": "75b3a07f3372bdfe3b3cba92b5d5f2559568539629eb139c7a430c715721b4c0",
+      "target_sha256": "a2f90483f2ec2b21829c07627e65877419d301821b0b090faed3c7f732a2eee8",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ca10510c80ef; did not author the English source (commit 87d20a1db)",
+        "session": "ca10510c80ef",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for feat/heavy-scope-hold-until-absent (head 87d20a1db): 3 new keys require_scope, uncontained, scope_required appended to the 16-key namespace; the 16 previously audited values are byte-identical to the prior target (sha256 212b075807a53b4f2c08a44b245ec3833aff02b94a37d6d356a44cc825cb78d0) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and ur must not ship cli.services_heavy (nor, by the per-locale gate, the locale) until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/ur.md. Placeholders preserved in order ({env_name}; {reason}; {env_name} then {reason}); literal 'uncontained' kept as the first word, systemd, =require, --require-scope and exit status 69 kept literal; {reason} untranslated. Choices: respectful imperative (انکار کریں); سلاٹ, تھاما (hold, as in heavy/run), پروسیس گروپ, ایگزٹ اسٹیٹس 69, «کمانڈ شروع نہیں ہوئی» as in late_start; 'scope' kept Latin (systemd unit type); contained -> «محدود رن»; Urdu ؛ semicolon in prose (as late_start), Latin : after literals as in the namespace; Latin tokens kept in logical order, no bidi controls stored (render layer isolates). No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "9b140924fff79e8003be95d05f51d4aadda0d963a1872dc8cab8a7489497e3c5",
+      "context_sha256": "75b3a07f3372bdfe3b3cba92b5d5f2559568539629eb139c7a430c715721b4c0",
+      "target_sha256": "a2f90483f2ec2b21829c07627e65877419d301821b0b090faed3c7f732a2eee8",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ca10510c80ef; did not author the English source (commit 87d20a1db)",
+        "session": "ca10510c80ef",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "local-operator reviewer agent acting as independent i18n auditor (i18n-auditor role not available on this node), session e905bb471d24; did not author the English source (87d20a1db, coder job f3c8e2b69f0e) or the translation (coder ca10510c80ef / job e0ca7cd37754) and wrote no locale value",
+        "session": "e905bb471d24",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent i18n audit for feat/heavy-scope-hold-until-absent at head a9797f10c, 2026-12-09. Target ur/cli.services_heavy target_sha256 a2f90483f2ec2b21829c07627e65877419d301821b0b090faed3c7f732a2eee8 (19 keys). The 3 new keys require_scope, uncontained, scope_required were read against the current en text and en .context.json notes: meaning preserved (refuse with exit status 69 unless a systemd user scope with memory/runtime limits is possible; equivalent env setting; uncontained disclosure that no systemd limit applies and the slot is held until the process group is empty; refusal with command not started); placeholders identical and in the same order ({env_name}; {reason}; {env_name} then {reason}); literal tokens kept untranslated: 'uncontained' as the first word, systemd, scope, --require-scope, =require, 69. Arabic semicolon ؛ in prose, ASCII ':' after the leading label as in late_start; no manual bidi controls (style guide: renderer applies FSI/PDI isolation), Latin runs (systemd, scope, --require-scope, {env_name}=require, {reason}, 69) byte-identical. Terms match: سلاٹ (slot), ایگزٹ اسٹیٹس (as start_by), 'کمانڈ شروع نہیں ہوئی' (as late_start); محدود رن for 'contained run'. NFC; no Cc/Cf, NBSP or bidi controls (U+202F only where the fr style guide requires it). The 16 previously audited keys differ from origin/main only by the JSON separator comma. Translator and auditor are the same model family (disclosed). No native-speaker review claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "3722da03721b776133339fbe6c6c614d524a94c23f262b9eff604505720728be",
+      "context_sha256": "737ca0f51f97378ea8a90ded60d1450ae1b05d72e3f1db0e69bce1253366b4eb",
+      "target_sha256": "9f344ddfcbf785d0694b37ff8f2ffabef9dc52dd84537a3054acd12de1710520",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session 342505c46333; did not author the English source (commit be06b501e)",
+        "session": "342505c46333",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for feat/heavy-scope-hold-until-absent (head be06b501e): 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven appended to the 19-key namespace; the 19 previously audited values are byte-identical to the prior target (sha256 a2f90483f2ec2b21829c07627e65877419d301821b0b090faed3c7f732a2eee8) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and ur must not ship cli.services_heavy until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/ur.md. Placeholders preserved in order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Kept literal: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' (context sidecar calls both literal state words kept first; same treatment as 'uncontained'). Choices: سلاٹ, ایگزٹ اسٹیٹس, رن ٹائم حد, رن as in require_scope/uncontained; ریپ (wrap), رعایتی مہلت (grace); respectful imperative بڑھائیں; {limit}/{wait} سیکنڈ as late_start; Urdu ؛ and ، in prose; no manual bidi controls (style guide RTL & bidi). No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "3722da03721b776133339fbe6c6c614d524a94c23f262b9eff604505720728be",
+      "context_sha256": "737ca0f51f97378ea8a90ded60d1450ae1b05d72e3f1db0e69bce1253366b4eb",
+      "target_sha256": "9f344ddfcbf785d0694b37ff8f2ffabef9dc52dd84537a3054acd12de1710520",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session 342505c46333; did not author the English source (commit be06b501e)",
+        "session": "342505c46333",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "local-operator reviewer agent acting as independent i18n auditor (i18n-auditor role not available on this node), session cd1c64f9a442; did not author the English source (be06b501e, coder job 19ec33515b54) or the translation (session 342505c46333 / job 81310bf289fd) and wrote no locale value",
+        "session": "cd1c64f9a442",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent i18n audit (round 2) for feat/heavy-scope-hold-until-absent at head 1eba23ce9, 2026-12-09. Target ur/cli.services_heavy target_sha256 9f344ddfcbf785d0694b37ff8f2ffabef9dc52dd84537a3054acd12de1710520 (23 keys). The 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven were read against the current en text and en .context.json notes: meaning preserved; 'ریپ کیے گئے run_bounded.py کا --timeout اور اس کی رعایتی مہلت'; 'اسے --runtime-max SECONDS سے بڑھائیں'; 'سلاٹ پھر بھی چھوڑ دیا گیا ہے'. Urdu ، (U+060C) and ؛ (U+061B) in prose, ASCII ':' after the literal state words as 'uncontained:'; no bidi controls (LTR tokens left to the renderer as every other ur value). Terms: سلاٹ, ایگزٹ اسٹیٹس, رن, رن ٹائم حد as require_scope/uncontained/start_by; '{limit} سیکنڈ' as late_start. Placeholders identical and in the same order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Literal tokens kept untranslated: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' kept first; the sidecar calls both the 'literal state word/name' (in this sidecar 'literal' means verbatim, as for 'start-by', '--timeout' and the audited 'uncontained'), and the audit log records result=teardown-unproven, so the English handle stays greppable. NFC; no Cc/Cf/Zl/Zp, NBSP or bidi controls. The 19 previously audited keys are byte-identical to the prior passed target. Translator and auditor are the same model family (disclosed). No native-speaker, rendered or pseudo-localized review claimed."
     }
   ]
 }

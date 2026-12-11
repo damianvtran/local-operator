@@ -99,9 +99,11 @@ def test_no_eager_wire_namespace_exceeds_the_per_namespace_ceiling() -> None:
 def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
     assert set(catalogues.DEFERRED_NAMESPACES) == {
         "wire.settings",
+        "wire.settings.heavy_jobs_scope",
         "wire.settings.hub_defaults",
         "wire.settings.hub_org",
         "wire.settings.keymap",
+        "wire.settings.network_preauth",
         "wire.settings.transcript_display",
         "wire.language_receipts",
         "wire.voice_availability",

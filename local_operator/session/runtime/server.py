@@ -80,6 +80,7 @@ if TYPE_CHECKING:
 
     from local_operator.buildwatch import OffLoopBuildRead
     from local_operator.harness.types import AudioContent, DocumentContent, ImageContent
+    from local_operator.i18n.messages import Msg
 
 from local_operator.asks.store import parse_mirror_request_id
 from local_operator.asks.surfaces import StampedReceipt, stamp_answer_surface
@@ -129,6 +130,7 @@ from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_UNSUPPORTED,
     ATTACH_ACTIVITY_CAPABILITY,
     ATTACH_MAX_CLIENTS,
+    AUTO_STEER_CAPABILITY,
     BUSY_DELIVERY_CAPABILITY,
     DESKTOP_WATCH_CAPABILITY,
     DESKTOP_WATCH_LEASE_S,
@@ -138,6 +140,8 @@ from local_operator.session.runtime.types import (
     EVENT_MUTE_DROP_TYPES,
     EXCLUSIVE_MOVE_CAPABILITY,
     HEARTBEAT_INTERVAL_S,
+    IMAGE_REFS_CAPABILITY,
+    INBOX_IMAGE_REFS_CAPABILITY,
     INPUT_MODE_CAPABILITY,
     LIVE_INBOX_CAPABILITY,
     MESH_PEER_MESSAGE_CAPABILITY,
@@ -276,6 +280,51 @@ def image_blocks(images: list[dict[str, str]] | None) -> list["ImageContent"]:
         if not isinstance(item, dict):
             logger.debug("mobile image dropped: not a dict (%r)", type(item).__name__)
             continue
+        digest = item.get("digest")
+        if isinstance(digest, str) and digest and not item.get("data_b64") and not item.get("data"):
+            from local_operator.session.attachments import AttachmentStore
+            from local_operator.session.errors import AttachmentMissing
+
+            allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+            max_image_ref_bytes = 5 * 1024 * 1024
+            store = AttachmentStore()
+            if not store.has(digest):
+                raise AttachmentMissing(filename=digest)
+            stored_mime = (store.mime_type_for(digest) or "").strip().lower()
+            if stored_mime not in allowed_image_mimes:
+                raise ValueError(
+                    f"attachment {digest} is not an allowed image type ({stored_mime or 'unknown'})"
+                )
+            byte_len = store.size_for(digest)
+            if byte_len is None or byte_len <= 0 or byte_len > max_image_ref_bytes:
+                raise ValueError(
+                    f"attachment {digest} exceeds the allowed image size limit ({byte_len})"
+                )
+            # Cheap 16-byte magic-header check so a spoofed `.json` sidecar over
+            # non-image bytes is rejected without loading the entire attachment.
+            try:
+                with store.path_for(digest).open("rb") as fh:
+                    head = fh.read(16)
+            except OSError as exc:
+                raise AttachmentMissing(filename=digest) from exc
+            magic_ok = (
+                head.startswith(b"\x89PNG\r\n\x1a\n")
+                or head.startswith(b"\xff\xd8\xff")
+                or head.startswith((b"GIF87a", b"GIF89a"))
+                or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+            )
+            if not magic_ok:
+                raise ValueError(f"attachment {digest} does not contain valid image bytes")
+            out.append(
+                ImageContent(
+                    data="",
+                    mime_type=stored_mime,
+                    path=str(item.get("origin_path") or "") or None,
+                    digest=digest,
+                    byte_len=byte_len,
+                )
+            )
+            continue
         # The client's declared ``mime_type`` is deliberately NOT read: the
         # format is decided by CONTENT below, and the wire mime comes back from
         # the bound. A phone that mislabels a HEIC as image/png would otherwise
@@ -336,6 +385,18 @@ async def image_blocks_in_thread(images: list[dict[str, str]] | None) -> list["I
 
     if not images:
         return []
+    # Pre-staged digest refs require only a single stat per image (no PIL or
+    # base64 decode), so resolve them directly without a thread-pool hop when
+    # every entry carries a digest and no inline data_b64.
+    if all(
+        isinstance(item, dict)
+        and isinstance(item.get("digest"), str)
+        and bool(item.get("digest"))
+        and not item.get("data_b64")
+        and not item.get("data")
+        for item in images
+    ):
+        return image_blocks(images)
     return await asyncio.to_thread(image_blocks, images)
 
 
@@ -2062,6 +2123,17 @@ async def _answer_attachment_kwargs(
     return {"attachments": attachments}
 
 
+def _takes_auto_steer(handle: Any) -> bool:
+    """Whether ``handle.prompt`` accepts ``auto_steer`` for 1-RTT busy steer routing."""
+    method = getattr(handle, "prompt", None)
+    if method is None:
+        return False
+    try:
+        return "auto_steer" in inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _takes_document_files(handle: Any) -> bool:
     """Whether ``handle``'s ``prompt`` AND ``steer`` take the ``files`` keyword.
 
@@ -2544,6 +2616,9 @@ def _stamp_peer_sender(raw: Any, authority: "_ConnectionAuthority") -> dict[str,
         return sender
     sender.pop("pid", None)
     sender.pop("cwd", None)
+    # Local integration-app framing is trusted only from local bridge delivery,
+    # never from a remote mesh peer frame.
+    sender.pop("sender_kind", None)
     sender["remote_origin"] = True
     device_id = str(authority.peer.get("device_id") or "")
     if device_id:
@@ -2661,6 +2736,19 @@ class _ClientConn:
     #: source forever (agent review round 1, B2). The viewer that adopts turns it
     #: on in its own auth frame, in the same step it gained the adoption code.
     cwd_adoption: bool = False
+    #: Whether a ``daemon`` connection opts out of full ``projection`` repaints
+    #: while ``RuntimeServer.phone_watchers == 0`` (declared in the daemon auth
+    #: frame). Legacy daemons leave this ``False`` and receive every repaint.
+    watch_gated_projections: bool = False
+    #: Whether an ``attach`` connection suppresses subsequent ``projection``
+    #: repaints after ``welcome`` (the mobile daemon already receives live
+    #: projections on its ``daemon`` control connection and keeps an attach
+    #: socket only for residency / ``phone_viewer`` / move retirement).
+    suppress_projections: bool = False
+    #: Last lightweight ``status_meta`` signature sent to this connection while
+    #: full projections are watch-gated, so unchanged streaming ticks emit zero
+    #: daemon frames.
+    last_status_meta: tuple[Any, ...] | None = None
     #: ``{"device_id", "name"}`` of the device a relayed viewer sits at, or empty
     #: for a local one. Carried for ONE reason: a refusal a remote viewer can hit
     #: has to name the machine to act on (§4.4 — "run it on build-box" is not
@@ -2823,6 +2911,9 @@ class _ClientConn:
     # events begin behind that boundary on the same FIFO, so a joining client
     # cannot see transcript animation ahead of the snapshot that seeded it.
     events_ready: bool = False
+    #: One current restore line per attached view, not a session-wide broadcast
+    #: or a persistent replay log. Rejected prompt retries must not repaint it.
+    attachment_restore_notice: str = ""
     #: The canonical frontend sync for this connection is still being built and is
     #: not on the wire yet. Distinct from ``frontend_ready``, which is the
     #: RECIPIENT set's gate ("frontend frames may be enqueued now"): this one is the
@@ -3486,6 +3577,11 @@ class RuntimeServer:
                 # it — the send is then REFUSED (contract amendment 1), never
                 # forwarded without its files.
                 + ([DOCUMENT_ATTACHMENTS_CAPABILITY] if _takes_document_files(handle) else [])
+                # DIGEST-REF IMAGES: owner accepts ``{digest, mime_type, bytes?, origin_path?}``
+                # pre-staged in ``AttachmentStore`` via ``stat`` at admission.
+                + ([IMAGE_REFS_CAPABILITY] if getattr(handle, "supports_image_refs", False) else [])
+                # 1-RTT AUTO-STEER: owner's ``prompt`` routes busy turns straight to ``steer``.
+                + ([AUTO_STEER_CAPABILITY] if _takes_auto_steer(handle) else [])
                 # IMAGES ON A QUEUED-ASK ANSWER, gated on the handle that would
                 # KEEP them for the reason above, and read by senders that
                 # REFUSE (rather than strip) when it is absent: an image is
@@ -3512,7 +3608,11 @@ class RuntimeServer:
                 # instead of refusing a busy owner, because this owner reads its
                 # spool while it runs. Read at record construction, which is
                 # after ``amain`` set the flag; a TUI host never sets it.
-                + ([LIVE_INBOX_CAPABILITY] if getattr(handle, "live_inbox_drain", False) else [])
+                + (
+                    [LIVE_INBOX_CAPABILITY, INBOX_IMAGE_REFS_CAPABILITY]
+                    if getattr(handle, "live_inbox_drain", False)
+                    else []
+                )
                 # ADVERTISED UNCONDITIONALLY (revision 2, §2.3). The runtime can
                 # always VERIFY an operator or device signature: the anchor is a
                 # file it reads, and the public half is all verification needs.
@@ -4996,15 +5096,41 @@ class RuntimeServer:
         self._push_scheduled = False
         self._push_dirty = False
 
+    def wake_attention(self) -> None:
+        """Wake :meth:`_attention_loop` promptly on an in-process attention change."""
+        wake = getattr(self, "_attention_wake", None)
+        if wake is not None:
+            wake.set()
+
     async def _attention_loop(self) -> None:
         """Reconcile read receipts without making a liveness heartbeat a read."""
         previous: Any = None
+        previous_rev: Any = None
+        wake = getattr(self, "_attention_wake", None)
+        if wake is None:
+            wake = asyncio.Event()
+            self._attention_wake = wake
+        idle_s = 5.0
         while not self._closed.is_set():
-            await asyncio.sleep(1.0)
+            wake.clear()
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=idle_s)
+            except TimeoutError:
+                pass
+            if self._closed.is_set():
+                return
             if not self._clients:
                 continue
             try:
+                rev: Any = None
+                rev_fn = getattr(self._handle, "attention_revision", None)
+                if callable(rev_fn):
+                    rev = await asyncio.to_thread(rev_fn)
+                    if rev is not None and rev == previous_rev and previous is not None:
+                        continue
                 state = await cast(Any, self._handle).refresh_attention()
+                if rev is not None:
+                    previous_rev = rev
                 if state != previous:
                     previous = state
                     self._schedule_push()
@@ -5843,6 +5969,8 @@ class RuntimeServer:
         # declares it will spawn the successor in the frame's ``cwd`` makes a move
         # retirable (see ``_ClientConn.cwd_adoption``). Absent is FALSE.
         cwd_adoption = kind == "attach" and bool(frame.get("cwd_adoption"))
+        watch_gated_projections = kind == "daemon" and bool(frame.get("watch_gated_projections"))
+        suppress_projections = kind == "attach" and bool(frame.get("suppress_projections"))
         # Which action-carrying receipts this client consumes itself. Parsed
         # ONCE here rather than per command: the answer cannot change for the
         # life of a connection. Absent (the common case today, and every
@@ -5950,6 +6078,8 @@ class RuntimeServer:
                 and INLINE_UI_V1 in self._record.capabilities
             ),
             cwd_adoption=cwd_adoption,
+            watch_gated_projections=watch_gated_projections,
+            suppress_projections=suppress_projections,
             operator_nonce=client_nonce,
             operator_salt=server_salt,
             relay_nonce=relay_nonce,
@@ -8071,7 +8201,14 @@ class RuntimeServer:
                 if conn.kind != "daemon" or id(conn.writer) not in self._clients:
                     pass
                 elif op == "watch":
+                    was_unwatched = self.phone_watchers == 0
                     self.phone_watchers += 1
+                    if was_unwatched and conn.watch_gated_projections:
+                        # Transition 0 -> 1: immediately push a fresh projection
+                        # snapshot (op="projection", NOT "welcome", so daemon
+                        # does not re-trigger welcome watch replay).
+                        conn.last_status_meta = None
+                        self._schedule_push()
                 else:
                     self.phone_watchers = max(0, self.phone_watchers - 1)
                 detail = f"watchers: {self.phone_watchers}"
@@ -8363,7 +8500,10 @@ class RuntimeServer:
                     self._schedule_switch_refresh()
                 else:
                     await self._handle.refresh()
-                    await self._push()
+                    # Explicit daemon-initiated RPCs (e.g. phone command or
+                    # test fence) still receive their single response repaint
+                    # while unsolicited background streaming repaints stay gated.
+                    await self._push(force_unwatched=conn.kind == "daemon")
                 return
             else:
                 duplicate = await self._already_admitted(op, frame)
@@ -8435,7 +8575,10 @@ class RuntimeServer:
                         self._schedule_switch_refresh()
                     else:
                         await self._handle.refresh()
-                        await self._push()
+                        # ``snapshot`` already delivered its forced projection
+                        # ahead of the ack; other explicit daemon-initiated RPCs
+                        # (e.g. ``ping`` fence or phone command) get one repaint.
+                        await self._push(force_unwatched=conn.kind == "daemon" and op != "snapshot")
                 return
             await self._send_to(conn, {"op": "ack", "req": req, "detail": detail})
             # Mutations change the projection; push what every front end
@@ -8471,7 +8614,7 @@ class RuntimeServer:
                 "event_unmute",
             ):
                 await self._handle.refresh()
-                await self._push()
+                await self._push(force_unwatched=conn.kind == "daemon")
         except Exception as exc:  # noqa: BLE001 — the error IS the reply
             from local_operator.session.errors import (
                 AsideAdoptRefused,
@@ -8487,7 +8630,14 @@ class RuntimeServer:
                 RuntimeRetiring,
             )
 
-            frame = {"op": "error", "req": req, "message": bounded_error_message(str(exc))}
+            # Relays copy this message into the outer error as well as forwarding
+            # the raw runtime frame. The keyed owner copy is never RPC prose.
+            message = (
+                str(AttachmentUnavailable())
+                if isinstance(exc, AttachmentUnavailable) and exc.team_restore_copy is not None
+                else str(exc)
+            )
+            frame = {"op": "error", "req": req, "message": bounded_error_message(message)}
             from local_operator.model.configure import ModelSelectionRefused
             from local_operator.session.errors import ChildInputRefused
 
@@ -8549,6 +8699,15 @@ class RuntimeServer:
                     # side sanitises and caps it again and rebuilds the
                     # sentence, so no prose crosses.
                     frame["error_name"] = str(exc.filename)[:200]
+                if isinstance(exc, AttachmentUnavailable) and exc.detail:
+                    # WHY the stored team was refused (a widened definition),
+                    # as its own bounded field like ``error_name``: the far
+                    # side sanitises and caps it again and rebuilds the
+                    # sentence around it. Capped in the MIDDLE so the trailing
+                    # ``/team`` repair always crosses.
+                    from local_operator.session.errors import cap_attachment_detail
+
+                    frame["error_detail"] = cap_attachment_detail(str(exc.detail))
                 if isinstance(exc, OperatorAuthorityRequired) and exc.trigger:
                     # A token from a closed set, never text: the far side picks
                     # the sentence that matches the frame it refused (a refused
@@ -8605,7 +8764,45 @@ class RuntimeServer:
                 if exc.format_unsupported:
                     frame["error_format"] = True
             await self._send_to(conn, frame)
+            if op == "prompt" and isinstance(exc, AttachmentUnavailable) and exc.team_restore_copy:
+                self._offer_attachment_restore_notice(conn, exc.team_restore_copy)
             await self._push()
+
+    def _offer_attachment_restore_notice(self, conn: _ClientConn, copy: Msg) -> None:
+        """Paint the refusal in the requester's own ready conversation view."""
+        if not (
+            conn.kind == "attach"
+            and conn.wants_frontend
+            and conn.events_ready
+            and conn.mesh_verified
+            and conn.peer_verified
+            and "view" in conn.capabilities
+            and conn.slash_consumers != frozenset()  # The one-shot pilot renders no view.
+        ):
+            return
+        from local_operator.harness.types import NoticeEvent
+        from local_operator.i18n.messages import render_resolved
+        from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES
+        from local_operator.session.placement import read_stamp
+
+        # Only send codes that the mesh pump and desktop bridge recognize.
+        if copy.code not in TEAM_RESTORE_NOTICE_CODES:
+            return
+        text = render_resolved(copy)
+        if text == conn.attachment_restore_notice:
+            return
+
+        # The relay's proof binds its grant and peer, not the current placement.
+        # Withhold presentation if the runtime no longer has a placed session.
+        root = self._config_root
+        stamp = read_stamp(root, self._record.session_id) if root is not None else None
+        if stamp is None or not stamp.home_device or stamp.home_device != self._mesh_device_id():
+            return
+        if stamp.network_id and stamp.network_id != conn.peer.get("network_id"):
+            return
+        event = NoticeEvent(text=text, code=copy.code, params=dict(copy.params), kind="warning")
+        self._enqueue_client_frame(conn, {"op": "event", "data": event.model_dump(mode="json")})
+        conn.attachment_restore_notice = text
 
     def _other_observers(self, leaving: _ClientConn) -> int:
         """Attach clients other than the one asking to leave.
@@ -9648,7 +9845,10 @@ class RuntimeServer:
         if op == "ping":
             return "pong"
         if op == "snapshot":
-            await self._push()
+            # Explicit snapshot requests always answer with a fresh projection
+            # before the ack (even for watch-gated daemons at phone_watchers=0),
+            # keeping suppression limited to unsolicited background repaints.
+            await self._push(force_unwatched=True)
             return "snapshot sent"
         if op == "prompt":
             images = frame.get("images")
@@ -9682,6 +9882,8 @@ class RuntimeServer:
             # refuses a busy session outright, which is the answer asked for.
             if "wait_for_turn" in parameters and frame.get("wait_for_turn") is False:
                 fields["wait_for_turn"] = False
+            if "auto_steer" in parameters and frame.get("auto_steer") is True:
+                fields["auto_steer"] = True
             if "command_id" in parameters:
                 fields["command_id"] = frame.get("command_id")
             # Silent input metadata (see ``Message.input_mode``), probed exactly
@@ -11654,7 +11856,9 @@ class RuntimeServer:
                 self._push_dirty = False
                 self._push_soon()
 
-    def _projection_recipients(self) -> list[_ClientConn]:
+    def _projection_recipients(
+        self, *, include_unwatched_daemons: bool = False
+    ) -> list[_ClientConn]:
         """Who still wants projection *repaints*.
 
         A client that declared ``events`` AND ``frontend_state`` is a full-TUI
@@ -11674,7 +11878,80 @@ class RuntimeServer:
             conn
             for conn in list(self._clients.values())
             if not (conn.wants_events and conn.wants_frontend)
+            and not conn.suppress_projections
+            and (
+                include_unwatched_daemons
+                or not (
+                    conn.kind == "daemon"
+                    and conn.watch_gated_projections
+                    and self.phone_watchers == 0
+                )
+            )
         ]
+
+    def _status_meta_frame(self) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """Build a tiny (~180 B) badge/status frame for unwatched daemon connections."""
+        sink = getattr(self, "_projection_sink", None)
+        proj = (
+            sink.projection
+            if sink is not None
+            else getattr(self._handle, "session_projection_seed", None)
+        )
+        rec = self._record
+        streaming = (
+            bool(getattr(proj, "streaming", rec.busy)) if proj is not None else bool(rec.busy)
+        )
+        pending = rec.pending
+        title = str(getattr(proj, "conversation_name", rec.conversation_name) or "")
+        model_label = str(getattr(proj, "model_label", rec.model_label) or "")
+        stop_reason = str(getattr(proj, "stop_reason", "") or "") if proj is not None else ""
+        queued_count = int(getattr(proj, "queued_count", 0) or 0) if proj is not None else 0
+        jobs_running = int(getattr(rec, "jobs_running", 0) or 0)
+        subagents_running = int(getattr(rec, "subagents_running", 0) or 0)
+        subagents_queued = int(getattr(rec, "subagents_queued", 0) or 0)
+        sig = (
+            streaming,
+            pending,
+            title,
+            model_label,
+            stop_reason,
+            queued_count,
+            jobs_running,
+            subagents_running,
+            subagents_queued,
+        )
+        frame = {
+            "op": "status_meta",
+            "data": {
+                "session_id": rec.session_id,
+                "streaming": streaming,
+                "pending": pending,
+                "conversation_name": title,
+                "model_label": model_label,
+                "stop_reason": stop_reason,
+                "queued_count": queued_count,
+                "jobs_running": jobs_running,
+                "subagents_running": subagents_running,
+                "subagents_queued": subagents_queued,
+            },
+        }
+        return sig, frame
+
+    async def _push_unwatched_status_meta(self) -> None:
+        gated = [
+            conn
+            for conn in list(self._clients.values())
+            if conn.kind == "daemon" and conn.watch_gated_projections and self.phone_watchers == 0
+        ]
+        if not gated:
+            return
+        sig, frame = self._status_meta_frame()
+        to_send = [conn for conn in gated if conn.last_status_meta != sig]
+        if not to_send:
+            return
+        for conn in to_send:
+            conn.last_status_meta = sig
+        await asyncio.gather(*(self._send_to(conn, frame) for conn in to_send))
 
     def _schedule_switch_refresh(self) -> None:
         """Reconcile after a reply without keeping the mutation's chain alive.
@@ -11699,26 +11976,34 @@ class RuntimeServer:
             # Consume it here rather than leaving an unobserved task exception.
             logger.warning("session runtime: post-switch refresh failed", exc_info=True)
 
-    async def _push(self) -> None:
+    async def _push(self, *, force_unwatched: bool = False) -> None:
         """Broadcast projection repaints, preserving daemon bytes exactly.
 
         Full-TUI attach clients are skipped (see ``_projection_recipients``).
-        Phone daemon frames stay byte-identical.
+        Phone daemon frames stay byte-identical. ``force_unwatched=True`` is
+        reserved for explicit ``op == "snapshot"`` requests and explicit
+        daemon-initiated RPCs so an unwatched watch-gated daemon still receives
+        its requested projection while unsolicited background repaints stay
+        suppressed.
         """
         # FIRST, ahead of the no-recipients return: a detached owner has nobody
         # to repaint, but `lop sessions` still reads its record.
         self._republish_identity()
-        recipients = self._projection_recipients()
+        # Keep the default call zero-arg so callers/tests overriding
+        # ``_projection_recipients`` with ``lambda: [...]`` remain compatible.
+        recipients = (
+            self._projection_recipients(include_unwatched_daemons=True)
+            if force_unwatched
+            else self._projection_recipients()
+        )
         if not recipients:
-            # Detached owners and full-TUI-only viewers have nobody consuming
-            # repaints. Avoid building a large payload at every coalesced tick;
-            # welcome frames and all subscribed update cadences are unchanged.
-            #
-            # The warning latch still has to be released: no frame was emitted,
-            # so nothing degraded, and leaving it set would swallow the log line
-            # for the NEXT genuine degradation after a quiet period — exactly
-            # what the once-per-episode latch exists to preserve.
+            # Detached owners, full-TUI-only viewers, and unwatched watch-gated
+            # daemons have nobody consuming full repaints. Emit a tiny status
+            # metadata frame only when turn/gate/title/job badges moved so list
+            # views and push counts stay live without cap_projection_frame.
             self._frame_cap_warned = False
+            if not force_unwatched:
+                await self._push_unwatched_status_meta()
             return
         # BUILD AND CAP THE FRAME OFF THE EVENT LOOP. ``_projection_payload``
         # runs ``cap_projection_frame``, which serialises a payload that can sit
@@ -11744,6 +12029,8 @@ class RuntimeServer:
         await asyncio.gather(
             *(self._send_to(conn, self._projection_frame(conn, ordinary)) for conn in recipients)
         )
+        if not force_unwatched:
+            await self._push_unwatched_status_meta()
 
     def _projection_payload(self) -> dict[str, Any]:
         """The broadcast frame, capped to the soft size limit.

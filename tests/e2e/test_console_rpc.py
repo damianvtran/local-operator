@@ -335,6 +335,7 @@ def _session(root: Path) -> Session:
         transcript=Transcript(directory),
         variables=VariableStore(cwd=str(root)),
         system_blocks_provider=lambda: [],
+        cwd=str(root),
     )
     session.add_dispose_hook(lease.release)
     return session

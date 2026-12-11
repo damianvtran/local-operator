@@ -15,9 +15,12 @@ Pins structural invariants:
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import sqlite3
 import threading
+import warnings
+import weakref
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -31,7 +34,8 @@ from local_operator.server.utils.desktop_receipts import (
     DesktopReceipts,
     ReceiptConflict,
 )
-from local_operator.server.utils.executors import ServerExecutors
+from local_operator.server.utils.executors import ServerExecutors, run_interactive
+from tests.fd_probe import open_fds_on
 from tests.unit.server.app_state import restored_app_state
 
 
@@ -300,3 +304,62 @@ async def test_desktop_receipts_uses_interactive_executor_when_provided(tmp_path
             fut.result(timeout=5.0)
         receipts.close()
         executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_dropped_desktop_receipts_releases_wal_fds_without_gc(tmp_path: Path) -> None:
+    """Dropping an unclosed DesktopReceipts releases its WAL descriptors by refcount."""
+    root = tmp_path / "drop-refcount"
+    # Single-worker interactive executor lets us flush the worker's frame
+    # deterministically via a no-op barrier before dropping ``receipts``.
+    executors = ServerExecutors(interactive_workers=1)
+    receipts: DesktopReceipts | None = DesktopReceipts(root, executors=executors)
+    receipts_ref = weakref.ref(receipts)
+    db_paths = [
+        receipts.path,
+        Path(f"{receipts.path}-wal"),
+        Path(f"{receipts.path}-shm"),
+    ]
+
+    async def op() -> dict[str, Any]:
+        return {"ok": True}
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        assert await receipts.run("drop:1", {"n": 1}, op) == {"ok": True}
+        # ``receipts.run`` dispatches ``self._finish`` onto ``executors.interactive``;
+        # CPython's ``ThreadPoolExecutor._worker`` wakes the event loop via
+        # ``future.set_result`` BEFORE executing ``del work_item``. Waiting on a
+        # follow-up task on the same single worker guarantees ``del work_item``
+        # has completed, so ``receipts = None`` drops the last reference and runs
+        # ``weakref.finalize`` -> ``sqlite3.Connection.close()`` synchronously on
+        # this thread without racing a worker-thread ``sqlite3_close_v2``.
+        await run_interactive(executors, lambda: None)
+        assert receipts._conn is not None
+        finalizer = receipts._conn_finalizer
+        assert finalizer is not None
+        assert finalizer.atexit is False
+        assert open_fds_on(db_paths) >= 1
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            receipts = None
+            assert not gc.isenabled()
+            assert receipts_ref() is None
+            assert not finalizer.alive
+            # No gc.collect() before this check: weakref.finalize must close
+            # the underlying sqlite3.Connection on refcount drop alone.
+            assert open_fds_on(db_paths) == 0
+            # Collect the now-closed sqlite3.Connection inside the warning trap
+            # to verify it emits no unclosed-connection ResourceWarning.
+            gc.collect()
+            assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+    finally:
+        still_alive = receipts if receipts is not None else receipts_ref()
+        if still_alive is not None:
+            still_alive.close()
+        executors.shutdown(wait=True, cancel_futures=True)
+        if was_enabled:
+            gc.enable()

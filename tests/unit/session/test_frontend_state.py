@@ -2882,18 +2882,19 @@ def test_off_loop_subscribers_see_every_delta_once_across_a_live_publisher() -> 
     """
     store = FrontendStateStore(_state())
     subscribers = 50
+    join_timeout_s = 60
     joiners_ready = threading.Barrier(subscribers + 1)
     all_joined = threading.Event()
     outstanding = [subscribers]
     outstanding_lock = threading.Lock()
-    stop = threading.Event()
     deliveries: list[list[int]] = [[] for _ in range(subscribers)]
     # Indexed by the thread's own slot rather than appended: threads finish in an
     # arbitrary order, and a pair of append-order lists would zip a subscriber's
     # sequence against another subscriber's deliveries.
     bases: list[int] = [0] * subscribers
+    tail_base: int | None = None
 
-    def subscribe_and_hold(index: int) -> None:
+    def subscribe(index: int) -> None:
         joiners_ready.wait()
         seen = deliveries[index]
 
@@ -2908,46 +2909,46 @@ def test_off_loop_subscribers_see_every_delta_once_across_a_live_publisher() -> 
             outstanding[0] -= 1
             if not outstanding[0]:
                 all_joined.set()
-        while not stop.is_set():
-            time.sleep(0.0005)
 
-    threads = [
-        threading.Thread(target=subscribe_and_hold, args=(index,)) for index in range(subscribers)
-    ]
+    threads = [threading.Thread(target=subscribe, args=(index,)) for index in range(subscribers)]
     for thread in threads:
         thread.start()
 
     def publish() -> None:
+        nonlocal tail_base
         joiners_ready.wait()
-        n = 0
-        while not all_joined.is_set() and n < 4000:
-            if store.mutate(goal=f"goal-{n}") is not None:
-                n += 1
-        # EVERY JOINER IS IN (``all_joined`` is set only after the last one's
-        # subscribe returned), so publish a known number MORE. That is what makes
-        # the contiguity assertion non-vacuous: a subscriber admitted at the last
-        # possible instant still receives all of these, and none of them can be
-        # skipped by the publisher stopping at the same moment.
+        for n in range(4000):
+            if all_joined.is_set():
+                break
+            store.mutate(goal=f"goal-{n}")
+        # The cap bounds racing work; it does not guarantee any joiner ran.
+        # Even the latest admission must have a full stream to check. The
+        # timeout is only a deadlock guard, not permission to publish early.
+        if not all_joined.wait(timeout=join_timeout_s):
+            return
+        tail_base = store.state.sequence
         for extra in range(_TAIL_PUBLISHES):
             store.mutate(goal=f"tail-{extra}")
-        stop.set()
 
     publisher = threading.Thread(target=publish)
     publisher.start()
-    publisher.join(timeout=60)
-    assert not publisher.is_alive(), "the publisher thread did not finish"
     for thread in threads:
-        thread.join(timeout=60)
+        thread.join(timeout=join_timeout_s)
         assert not thread.is_alive(), "a subscriber thread did not finish"
+    publisher.join(timeout=join_timeout_s)
+    assert not publisher.is_alive(), "the publisher thread did not finish"
 
     assert outstanding[0] == 0, "a joiner never completed its subscribe"
+    assert tail_base is not None, "the publisher timed out waiting for all subscribers"
+    final_sequence = store.state.sequence
+    assert final_sequence == tail_base + _TAIL_PUBLISHES, "publisher did not publish the full tail"
     assert min(len(seen) for seen in deliveries) >= _TAIL_PUBLISHES, (
         "a subscriber admitted before the publisher's tail received less than the "
         "tail — the test is not differential"
     )
     for seen, base in zip(deliveries, bases, strict=True):
         assert seen == list(
-            range(base + 1, base + 1 + len(seen))
+            range(base + 1, final_sequence + 1)
         ), f"subscriber at sequence {base} saw {seen[:8]}… — a gap or a duplicate"
 
 

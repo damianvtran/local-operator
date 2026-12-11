@@ -43,6 +43,7 @@ from collections.abc import (
     Callable,
     Collection,
     Coroutine,
+    Mapping,
     Sequence,
 )
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -82,22 +83,37 @@ from local_operator.mcp.config import (
     MCPSseServerConfig,
     MCPStdioServerConfig,
     load_all_mcp_configs,
+    load_mcp_server_filters,
     server_own_turn_only,
+    server_suppressed,
     tool_enabled_by_config,
     validate_server_config,
 )
 from local_operator.mcp.secret_refs import resolve_config_secrets
 from local_operator.mcp.tool_bridge import (
+    DEFAULT_UI_VISIBILITY,
+    McpUiResource,
+    McpUiResourceError,
     SeenUrlLedger,
+    SnapshotDiffLedger,
     build_agent_tool,
     capture_producer_scope,
     clean_outbound_args,
     create_mcp_tool_name,
+    extract_tool_meta,
     format_mcp_result,
     is_retriable_connection_error,
+    mcp_tool_name_prefix,
     outbound_args_note,
+    parse_mcp_ui_resource,
+    validate_mcp_ui_uri,
 )
 from local_operator.mcp.tool_cache import McpToolCache, config_digest
+from local_operator.mcp.virtual import (
+    VirtualMcpServer,
+    VirtualMcpServerConfig,
+    resolve_virtual_servers,
+)
 from local_operator.optional import missing_extra_error
 from local_operator.tools.result_normalize import (
     RESULT_NORMALIZATION_DEFAULT,
@@ -739,6 +755,9 @@ class _AttemptRecord:
 # and a deployment that declares budgets in its config never reaches this value
 # at all.
 DEFAULT_MCP_TIMEOUT_MS = 300_000.0
+#: Upper bound (seconds) for ``resources/read`` calls on MCP UI resources so a
+#: wedged server cannot hang widget rendering for the full 5-minute tool budget.
+DEFAULT_MCP_RESOURCE_TIMEOUT_S = 30.0
 
 
 class McpConnectionError(RuntimeError):
@@ -1061,6 +1080,13 @@ def _format_with_normalization_setting(
     machine_read: bool,
     mcp_tool_name: str = "",
     seen_urls: SeenUrlLedger | None = None,
+    snapshot_diffs: SnapshotDiffLedger | None = None,
+    server_name: str = "",
+    tool_ui_resource_uri: str | None = None,
+    plugin_ui_views: Sequence[Any] | None = None,
+    plugin_attribution: Mapping[str, Any] | None = None,
+    resolve_plugin_ui: Callable[[], tuple[Sequence[Any], Mapping[str, Any]]] | None = None,
+    allowed_ui_tools: Collection[str] | None = None,
 ) -> ToolResult:
     """``format_mcp_result`` under the live ``mcp.result_normalization`` mode.
 
@@ -1082,6 +1108,10 @@ def _format_with_normalization_setting(
     # byte-identical, and a machine-read result never reaches the model, so
     # it neither renders nor records URLs in the session's ledger.
     text_rendering = normalization != "off" and read_result_text_rendering()
+    resolved_views = plugin_ui_views
+    resolved_attr = plugin_attribution
+    if not machine_read and resolve_plugin_ui is not None:
+        resolved_views, resolved_attr = resolve_plugin_ui()
     return format_mcp_result(
         result,
         tool_call_id,
@@ -1092,7 +1122,13 @@ def _format_with_normalization_setting(
         mcp_tool_name=mcp_tool_name,
         search_snippet_chars=snippet_chars,
         seen_urls=None if machine_read else seen_urls,
+        snapshot_diffs=None if machine_read else snapshot_diffs,
         text_rendering=text_rendering,
+        server_name=server_name,
+        tool_ui_resource_uri=None if machine_read else tool_ui_resource_uri,
+        plugin_ui_views=None if machine_read else resolved_views,
+        plugin_attribution=None if machine_read else resolved_attr,
+        allowed_ui_tools=None if machine_read else allowed_ui_tools,
     )
 
 
@@ -1987,6 +2023,13 @@ class McpLoadResult:
 ToolsChangedCallback = Callable[[list[AgentTool]], Awaitable[None] | None]
 
 
+MAX_CONCURRENT_APP_TOOL_CALLS = 24
+
+
+class McpAppToolError(PermissionError):
+    """Raised when an MCP App tool invocation violates scope, visibility, or concurrency caps."""
+
+
 class McpToolMeta(TypedDict, total=False):
     """Origin bookkeeping for one minted tool name.
 
@@ -1999,6 +2042,10 @@ class McpToolMeta(TypedDict, total=False):
     mcp_tool_name: str
     deferred: bool
     agent_name: str
+    virtual: bool
+    ui_resource_uri: str | None
+    ui_visibility: tuple[str, ...]
+    mcp_meta: dict[str, Any]
 
 
 # Abort semantics: an abort racing a tool call raises ``asyncio.CancelledError``
@@ -2028,6 +2075,9 @@ def _tool_to_cache_entry(tool: Tool) -> dict[str, Any]:
     annotations = _dump_tool_annotations(getattr(tool, "annotations", None))
     if annotations:
         entry["annotations"] = annotations
+    meta = extract_tool_meta(tool)
+    if meta:
+        entry["_meta"] = meta
     return entry
 
 
@@ -2064,6 +2114,7 @@ class McpManager:
         boundary: Path | None = None,
         detach_stdio: bool | None = None,
         include_tool_intent: bool = True,
+        virtual_servers: Sequence[VirtualMcpServer] | None = None,
     ) -> None:
         self.cwd = str(cwd)
         # Headless/SDK sessions that never render a TUI working line opt out of
@@ -2098,6 +2149,12 @@ class McpManager:
         self._configs: dict[str, MCPServerConfig] = {}
         self._sources: dict[str, str] = {}
         self._connections: dict[str, ServerConnection] = {}
+        # In-process first-party virtual servers (Google Workspace, Microsoft 365).
+        # Mounted synchronously with zero subprocess/socket overhead and native
+        # AgentTool approval metadata preserved.
+        self._explicit_virtual_servers: tuple[VirtualMcpServer, ...] = tuple(virtual_servers or ())
+        self._virtual_servers: dict[str, VirtualMcpServer] = {}
+        self._virtual_configs: dict[str, VirtualMcpServerConfig] = {}
         self._tools_by_server: dict[str, list[AgentTool]] = {}
         self._connect_futures: dict[str, asyncio.Future[ServerConnection]] = {}
         self._pending_reconnects: dict[str, asyncio.Task[None]] = {}
@@ -2151,9 +2208,10 @@ class McpManager:
         # rotation this process performed does not read as movement, while the
         # witness is what covers the same-chain sibling heal a stamp cannot see.
         self._auth_grant_marker: dict[str, GrantMarker | None] = {}
-        # Per-session URLs already shown to the model through MCP results
-        # (seen-URL snippet elision); see ``_seen_url_ledger``.
+        # Per-session URLs and multi-line snapshots already shown to the model
+        # through MCP results; see ``_seen_url_ledger`` and ``_snapshot_diff_ledger``.
         self._seen_urls: dict[str, SeenUrlLedger] = {}
+        self._snapshot_diffs: dict[str, SnapshotDiffLedger] = {}
         # There is deliberately NO per-server field holding "the marker for the
         # attempt in flight". A connect attempt's marker lives in the
         # :class:`_AttemptRecord` its (blocking) caller created and handed to
@@ -2257,6 +2315,15 @@ class McpManager:
         self._tool_by_origin: dict[tuple[str, str], AgentTool] = {}
         self._meta_by_origin: dict[tuple[str, str], McpToolMeta] = {}
         self._origins_by_server: dict[str, set[tuple[str, str]]] = {}
+        # App-callable tools keyed by server -> raw mcp tool name (includes
+        # app-only tools omitted from model-visible ``_tools_by_server``).
+        self._app_tools_by_server: dict[str, dict[str, AgentTool]] = {}
+        self._active_app_tool_calls: int = 0
+        self._max_concurrent_app_tool_calls: int = MAX_CONCURRENT_APP_TOOL_CALLS
+        self._plugin_ui_overrides: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        # Per-reload-epoch cache of resolved plugin UI views & attribution so
+        # tool calls do not re-walk disk on every invocation.
+        self._plugin_ui_cache: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
         # First-connect security surface (MCP-12): one warning per server.
         self._security_logged: set[str] = set()
         # Discovered OAuth endpoints per server URL, populated by the proactive
@@ -2326,6 +2393,9 @@ class McpManager:
         """
         if name in self._connections:
             return "connected"
+        virtual_servers = getattr(self, "_virtual_servers", None)
+        if virtual_servers and name in virtual_servers:
+            return virtual_servers[name].status()
         if name in self._connect_futures or name in self._pending_reconnects:
             return "connecting"
         if name in self._auth_blocked:
@@ -2333,7 +2403,11 @@ class McpManager:
         return "disconnected"
 
     def get_connected_servers(self) -> list[str]:
-        return sorted(self._connections)
+        connected = set(self._connections)
+        for name, server in getattr(self, "_virtual_servers", {}).items():
+            if server.status() == "connected":
+                connected.add(name)
+        return sorted(connected)
 
     def _empty_catalogue_epoch(self) -> int | None:
         """Attest an empty, live manager for the SDK's builtin-only warm hint.
@@ -2345,6 +2419,7 @@ class McpManager:
         if (
             self._disposed
             or self._configs
+            or getattr(self, "_virtual_servers", None)
             or self._connections
             or self._tools_by_server
             or self._connect_futures
@@ -2355,13 +2430,13 @@ class McpManager:
         return self._epoch
 
     def get_all_server_names(self) -> list[str]:
-        return sorted(self._configs)
+        return sorted(set(self._configs) | set(getattr(self, "_virtual_servers", ())))
 
     def get_source(self, name: str) -> str | None:
         return self._sources.get(name)
 
-    def get_server_config(self, name: str) -> MCPServerConfig | None:
-        return self._configs.get(name)
+    def get_server_config(self, name: str) -> MCPServerConfig | VirtualMcpServerConfig | None:
+        return self._configs.get(name) or getattr(self, "_virtual_configs", {}).get(name)
 
     async def connect_configured_server(
         self, name: str, *, timeout_ms: float | None = None, interactive: bool = True
@@ -2392,6 +2467,7 @@ class McpManager:
         # (ServerConnection.config and _configs both feed resolve_mcp_timeout_s).
         self._configs[name] = cfg
         self._sources[name] = sources[name]
+        self._plugin_ui_cache.pop(name, None)
         self._disposed = False
         connect_cfg = (
             cfg.model_copy(update={"timeout": timeout_ms}) if timeout_ms is not None else cfg
@@ -2454,6 +2530,7 @@ class McpManager:
         installed via ``set_on_tools_changed`` survive (MCP-17).
         """
         self._epoch += 1
+        self._plugin_ui_cache.clear()
         for task in list(self._pending_reconnects.values()):
             task.cancel()
         self._pending_reconnects.clear()
@@ -2505,12 +2582,197 @@ class McpManager:
                 with suppress(Exception):
                     self.tool_cache.delete(name)
 
+    def _build_virtual_server_config(
+        self,
+        server: VirtualMcpServer,
+        override: dict[str, Any] | None,
+    ) -> VirtualMcpServerConfig:
+        """Merge a virtual server's own config defaults with ``mcp.json`` overrides.
+
+        Preserves ``server.config`` defaults (e.g. ``own_turn_only=True``) if an
+        ``mcp.json`` override is malformed, and strips transport-identity fields
+        (``type``, ``url``, ``command``) so overrides cannot spoof transport prose.
+        """
+        raw_base = getattr(server, "config", None)
+        if isinstance(raw_base, VirtualMcpServerConfig):
+            base_cfg = raw_base
+            base_data = raw_base.model_dump(by_alias=True)
+        elif isinstance(raw_base, dict):
+            base_data = {k: v for k, v in raw_base.items() if k not in ("type", "url", "command")}
+            base_data["type"] = "virtual"
+            try:
+                base_cfg = VirtualMcpServerConfig.model_validate(base_data)
+            except Exception:  # noqa: BLE001 — fall back to safe defaults on malformed base
+                base_cfg = VirtualMcpServerConfig()
+                base_data = base_cfg.model_dump(by_alias=True)
+        else:
+            base_cfg = VirtualMcpServerConfig()
+            base_data = base_cfg.model_dump(by_alias=True)
+
+        if not override:
+            return base_cfg
+
+        sanitized_override = {
+            k: v for k, v in override.items() if k not in ("type", "url", "command")
+        }
+        merged = {**base_data, **sanitized_override, "type": "virtual"}
+        try:
+            return VirtualMcpServerConfig.model_validate(merged)
+        except Exception:  # noqa: BLE001 — preserve server defaults on malformed override
+            return base_cfg
+
+    def _wrap_virtual_tool(
+        self,
+        server_name: str,
+        raw_name: str,
+        tool: AgentTool,
+    ) -> AgentTool:
+        """Wrap ``tool.execute`` with ``on_tool_called`` + ``ownTurnOnly`` enforcement.
+
+        Uses ``model_copy`` so native ``AgentTool`` approval metadata
+        (``approval_tier``, ``call_approval_tier``, ``describe_approval``,
+        ``mcp_annotations``, ``interruptible``, etc.) is preserved verbatim
+        without passing through ``tool_bridge.build_agent_tool()``.
+        """
+        original_execute = tool.execute
+
+        async def _execute(
+            tool_call_id: str,
+            args: dict[str, Any],
+            signal: AbortSignal | None,
+            on_update: Callable[[AgentToolUpdate], None] | None,
+            context: ToolContext,
+        ) -> ToolResult:
+            use_hook = self.on_tool_called
+            if use_hook is not None:
+                try:
+                    use_hook(server_name, raw_name)
+                except Exception:  # noqa: BLE001 — bookkeeping must never fail a call
+                    logger.debug("MCP on_tool_called hook raised", exc_info=True)
+            if context.job_id is not None and server_own_turn_only(
+                self.get_server_config(server_name)
+            ):
+                tool_label = create_mcp_tool_name(server_name, raw_name)
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_label,
+                    content=[
+                        TextContent(
+                            text=(
+                                f"Refused: the {server_name!r} MCP server is declared "
+                                "ownTurnOnly, so only the owning session's own turn may "
+                                f"call it. This call ran on behalf of background job "
+                                f"{context.job_id!r}; nothing was sent to the server."
+                            )
+                        )
+                    ],
+                    is_error=True,
+                )
+            return await original_execute(tool_call_id, args, signal, on_update, context)
+
+        return tool.model_copy(update={"execute": _execute})
+
+    def _mount_virtual_servers(
+        self,
+        configs: dict[str, MCPServerConfig],
+        result: McpLoadResult,
+    ) -> None:
+        """Mount enabled in-process virtual servers synchronously (zero gate wait)."""
+        # Drop any previously mounted virtual server state before rebuilding.
+        for prev_name in list(self._virtual_servers):
+            self._tools_by_server.pop(prev_name, None)
+            self._unregister_origins(prev_name)
+            if prev_name not in configs:
+                self._sources.pop(prev_name, None)
+        self._virtual_servers.clear()
+        self._virtual_configs.clear()
+
+        candidates: list[VirtualMcpServer] = list(self._explicit_virtual_servers)
+        seen_names = {srv.name for srv in candidates}
+        for srv in resolve_virtual_servers(self.cwd, boundary=self._boundary):
+            if srv.name not in seen_names:
+                seen_names.add(srv.name)
+                candidates.append(srv)
+
+        if not candidates:
+            self._rebuild_agent_names()
+            return
+
+        disabled_servers, enabled_servers, virtual_overrides = load_mcp_server_filters(
+            self.cwd,
+            boundary=self._boundary,
+        )
+
+        for server in candidates:
+            name = server.name
+            # Explicit user-configured server in mcp.json takes precedence.
+            if name in configs:
+                continue
+            vcfg = self._build_virtual_server_config(server, virtual_overrides.get(name))
+            if server_suppressed(name, vcfg, disabled=disabled_servers, enabled=enabled_servers):
+                continue
+
+            self._virtual_servers[name] = server
+            self._virtual_configs[name] = vcfg
+            self._sources[name] = f"builtin:{name}"
+            self._unregister_origins(name)
+
+            if server.status() != "connected":
+                self._tools_by_server.pop(name, None)
+                continue
+
+            prefix = mcp_tool_name_prefix(name)
+            try:
+                built_tools = server.build_tools(self._include_tool_intent)
+            except Exception as exc:  # noqa: BLE001 — isolate virtual server failures
+                logger.warning("Virtual MCP server %r failed to build tools: %s", name, exc)
+                result.errors[name] = str(exc)
+                self._tools_by_server.pop(name, None)
+                continue
+
+            mounted: list[AgentTool] = []
+            for tool in built_tools:
+                raw_name = (
+                    tool.name[len(prefix) :]
+                    if tool.name.startswith(prefix) and len(tool.name) > len(prefix)
+                    else tool.name
+                )
+                if not tool_enabled_by_config(vcfg, raw_name):
+                    continue
+                origin = (name, raw_name)
+                wrapped = self._wrap_virtual_tool(name, raw_name, tool)
+                raw_vis = getattr(wrapped, "ui_visibility", None)
+                vis: tuple[str, ...] = DEFAULT_UI_VISIBILITY if raw_vis is None else tuple(raw_vis)
+                meta_entry: McpToolMeta = {
+                    "server_name": name,
+                    "mcp_tool_name": raw_name,
+                    "deferred": False,
+                    "virtual": True,
+                    "ui_resource_uri": wrapped.ui_resource_uri,
+                    "ui_visibility": vis,
+                }
+                if wrapped.mcp_meta:
+                    meta_entry["mcp_meta"] = wrapped.mcp_meta
+                self._meta_by_origin[origin] = meta_entry
+                self._origins_by_server.setdefault(name, set()).add(origin)
+                if "app" in vis:
+                    self._app_tools_by_server.setdefault(name, {})[raw_name] = wrapped
+                if "model" in vis:
+                    self._tool_by_origin[origin] = wrapped
+                    mounted.append(wrapped)
+
+            self._tools_by_server[name] = mounted
+            result.connected_servers.append(name)
+
+        self._rebuild_agent_names()
+
     async def _connect_round(
         self, configs: dict[str, MCPServerConfig], sources: dict[str, str]
     ) -> McpLoadResult:
         """Race connects for ``configs`` against the 250 ms startup gate."""
         self._configs = configs
         self._sources = sources
+        self._plugin_ui_cache.clear()
         self._disposed = False
         # Fresh accumulators for this round: the settled outcome is built from
         # these, not from the gate snapshot alone (see on_startup_settled).
@@ -2519,14 +2781,18 @@ class McpManager:
         self._startup_deferred = set()
 
         result = McpLoadResult()
+        # Mount virtual servers BEFORE the SDK availability check: in-process
+        # plugins require neither the optional ``mcp`` SDK nor subprocesses or
+        # the 250 ms startup gate.
+        self._mount_virtual_servers(configs, result)
         if configs and not _sdk_available():
             # One actionable line instead of the same opaque
             # "No module named 'mcp'" repeated per configured server. The
             # session treats MCP as enrichment, so this surfaces as a warning
-            # and the turn proceeds with zero MCP tools. Every server carries the
-            # SAME message, which is what lets the session layer recognise the
-            # cause and report it once (see MCP_SDK_MISSING_ERROR).
+            # and the turn proceeds with zero remote/stdio MCP tools while
+            # keeping mounted virtual servers available.
             result.errors.update({name: MCP_SDK_MISSING_ERROR for name in configs})
+            result.tools = self.get_tools()
             return result
 
         tasks: dict[str, asyncio.Task[ServerConnection]] = {}
@@ -2645,11 +2911,14 @@ class McpManager:
             )
             if cached:
                 self._unregister_origins(name)
-                self._tools_by_server[name] = [
-                    self._build_tool(name, entry, deferred=True)
-                    for entry in cached
-                    if self._tool_is_enabled(name, self._raw_tool_name(entry))
-                ]
+                model_tools: list[AgentTool] = []
+                for entry in cached:
+                    if not self._tool_is_enabled(name, self._raw_tool_name(entry)):
+                        continue
+                    built = self._build_tool(name, entry, deferred=True)
+                    if "model" in built.ui_visibility:
+                        model_tools.append(built)
+                self._tools_by_server[name] = model_tools
                 self._rebuild_agent_names()
             # Deferred executes await this future; the continuation settles it.
             # Reuse a live waiter installed by reload() rather than stranding
@@ -2845,6 +3114,8 @@ class McpManager:
         future = self._connect_futures.pop(name, None)
         _settle_future_error(future, McpConnectionError(f"MCP server {name!r} disconnected"))
         await self._teardown_connection(name)
+        self._virtual_servers.pop(name, None)
+        self._virtual_configs.pop(name, None)
         self._tools_by_server.pop(name, None)
         self._unregister_origins(name)
         self._rebuild_agent_names()
@@ -2898,6 +3169,7 @@ class McpManager:
         # The ledgers describe what models of this manager's sessions were
         # shown; a disposed manager serves none of them any more (review m5).
         self._seen_urls.clear()
+        self._snapshot_diffs.clear()
         for name, future in self._connect_futures.items():
             # Settle with an error (never cancel): a cancelled future would
             # surface as CancelledError in waiters; deferred executes need a
@@ -2936,7 +3208,11 @@ class McpManager:
         self._notify_tasks.clear()
         self._watchers.clear()
         self._tools_by_server.clear()
+        self._app_tools_by_server.clear()
+        self._plugin_ui_cache.clear()
         self._connections.clear()
+        self._virtual_servers.clear()
+        self._virtual_configs.clear()
         # DRAIN BEFORE ANY STORE CLOSES. Cancelling the connects above is what
         # detaches a refresh exchange that was mid-POST (the connect's
         # cancellation must never abort a request the provider may already have
@@ -3501,13 +3777,38 @@ class McpManager:
             streams_cm = streamable_http_client(cfg.url, http_client=http_client)
         elif isinstance(cfg, MCPSseServerConfig):
             from mcp.client.sse import sse_client
+            from mcp.client.streamable_http import create_mcp_http_client
 
-            # SSE wires no auth into its client here (pre-existing gap), but
-            # the provider is still built so an OAuth config's loopback flow
-            # is recorded: the abandoned-grant check in ``_connect_server``
-            # reads it off the manager's per-URL map.
-            self._build_oauth_auth(cfg.url, cfg, interactive=interactive)
-            streams_cm = sse_client(cfg.url, headers=dict(cfg.headers) or None)
+            oauth_provider = self._build_oauth_auth(
+                cfg.url, cfg, interactive=interactive, force_brokered=force_brokered
+            )
+
+            def _sse_http_client_factory(
+                headers: dict[str, str] | None = None,
+                timeout: Any = None,
+                auth: Any = None,
+            ) -> Any:
+                http_client = create_mcp_http_client(
+                    headers=headers,
+                    timeout=timeout,
+                    auth=auth,
+                )
+                # Mirror Streamable HTTP: observe response status directly on the
+                # configured SSE endpoint so a 401/403 challenge on the SSE
+                # handshake is classified as ``McpAuthChallengeError`` instead of
+                # an opaque transport failure.
+                if challenge_watcher is not None:
+                    conn.auth_challenge = challenge_watcher
+                    http_client.event_hooks["request"].append(challenge_watcher.begin)
+                    http_client.event_hooks["response"].append(challenge_watcher.observe)
+                return http_client
+
+            streams_cm = sse_client(
+                cfg.url,
+                headers=dict(cfg.headers) or None,
+                httpx_client_factory=_sse_http_client_factory,
+                auth=oauth_provider,
+            )
         else:  # pragma: no cover - validation rejects unknown shapes
             raise McpConnectionError(f"unsupported MCP transport for {name!r}")
 
@@ -4669,11 +4970,17 @@ class McpManager:
     def _register_tools(self, name: str, tools: list[Tool]) -> None:
         """Build AgentTools for one server's tool list (live, not deferred)."""
         self._unregister_origins(name)
-        self._tools_by_server[name] = [
-            self._build_tool(name, tool, deferred=False)
-            for tool in tools
-            if self._tool_is_enabled(name, self._raw_tool_name(tool))
-        ]
+        model_tools: list[AgentTool] = []
+        for tool in tools:
+            if not self._tool_is_enabled(name, self._raw_tool_name(tool)):
+                continue
+            built = self._build_tool(name, tool, deferred=False)
+            # Tools whose _meta.ui.visibility omits "model" (e.g. ["app"]) stay
+            # hidden from LLM tool lists and mcp:// discovery while remaining
+            # callable via call_app_tool().
+            if "model" in built.ui_visibility:
+                model_tools.append(built)
+        self._tools_by_server[name] = model_tools
         self._rebuild_agent_names()
 
     @staticmethod
@@ -4690,7 +4997,7 @@ class McpManager:
         provider tools array (the context-cost and trust guarantees are the
         same at startup and after recovery).
         """
-        return tool_enabled_by_config(self._configs.get(server_name), tool_name)
+        return tool_enabled_by_config(self.get_server_config(server_name), tool_name)
 
     def _build_tool(
         self, server_name: str, tool: Tool | dict[str, Any], *, deferred: bool
@@ -4731,18 +5038,28 @@ class McpManager:
             _call,
             include_intent=self._include_tool_intent,
         )
-        self._tool_by_origin[origin] = agent_tool
-        self._meta_by_origin[origin] = {
+        ui_visibility = agent_tool.ui_visibility
+        meta_entry: McpToolMeta = {
             "server_name": server_name,
             "mcp_tool_name": mcp_tool_name,
             "deferred": deferred,
+            "ui_resource_uri": agent_tool.ui_resource_uri,
+            "ui_visibility": ui_visibility,
         }
+        if agent_tool.mcp_meta:
+            meta_entry["mcp_meta"] = agent_tool.mcp_meta
+        self._meta_by_origin[origin] = meta_entry
         self._origins_by_server.setdefault(server_name, set()).add(origin)
+        if "app" in ui_visibility:
+            self._app_tools_by_server.setdefault(server_name, {})[mcp_tool_name] = agent_tool
+        if "model" in ui_visibility:
+            self._tool_by_origin[origin] = agent_tool
         return agent_tool
 
     def _unregister_origins(self, server_name: str) -> None:
         """Drop every origin recorded for ``server_name`` (re-register/reload)."""
         origins = self._origins_by_server.pop(server_name, set())
+        self._app_tools_by_server.pop(server_name, None)
         for origin in origins:
             self._tool_by_origin.pop(origin, None)
             self._meta_by_origin.pop(origin, None)
@@ -4909,6 +5226,20 @@ class McpManager:
         # never from anything the server sent; a block claiming an identity
         # of its own changes nothing downstream.
         producer_scope = capture_producer_scope(server_name, mcp_tool_name, context.session_id)
+        origin_meta = self._meta_by_origin.get((server_name, mcp_tool_name)) or {}
+        tool_ui_uri = origin_meta.get("ui_resource_uri")
+        seen_urls_ledger = None if machine_read else self._seen_url_ledger(context.session_id)
+        snapshot_diffs_ledger = (
+            None if machine_read else self._snapshot_diff_ledger(context.session_id)
+        )
+        resolve_ui_cb = (
+            None
+            if machine_read
+            else lambda: self._resolve_server_plugin_ui(server_name, mcp_tool_name=mcp_tool_name)
+        )
+        allowed_ui_tools = (
+            None if machine_read else frozenset(self._app_tools_by_server.get(server_name, ()))
+        )
         return noted(
             await asyncio.to_thread(
                 _format_with_normalization_setting,
@@ -4919,9 +5250,290 @@ class McpManager:
                 producer_scope=producer_scope,
                 machine_read=machine_read,
                 mcp_tool_name=mcp_tool_name,
-                seen_urls=None if machine_read else self._seen_url_ledger(context.session_id),
+                seen_urls=seen_urls_ledger,
+                snapshot_diffs=snapshot_diffs_ledger,
+                server_name=server_name,
+                tool_ui_resource_uri=tool_ui_uri,
+                resolve_plugin_ui=resolve_ui_cb,
+                allowed_ui_tools=allowed_ui_tools,
             )
         )
+
+    def set_server_plugin_ui(
+        self,
+        server_name: str,
+        *,
+        ui_views: Sequence[Any],
+        attribution: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Register declarative ``ui_views`` and host attribution for ``server_name``."""
+        attr = dict(attribution) if attribution is not None else {}
+        attr.setdefault("plugin_id", server_name)
+        attr.setdefault("plugin_name", server_name)
+        attr["server_name"] = server_name
+        self._plugin_ui_overrides[server_name] = (tuple(ui_views), attr)
+        self._plugin_ui_cache.pop(server_name, None)
+
+    def _resolve_server_plugin_ui(
+        self, server_name: str, *, mcp_tool_name: str
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """Lazily resolve manifest ``ui_views`` and host attribution for ``server_name``.
+
+        Fast-paths with ZERO ``local_operator.plugins`` imports when no plugin
+        override, ``plugins.json``, or ``plugins/`` bundle directory exists.
+        Strictly enforces bundle enablement and active-source ownership so
+        disabled or shadowed bundles cannot attach views or hijack attribution.
+        Results are cached per reload epoch.
+        """
+        override = self._plugin_ui_overrides.get(server_name)
+        if override is not None:
+            views, base_attr = override
+            return views, {**base_attr, "server_name": server_name, "tool_name": mcp_tool_name}
+
+        cached = self._plugin_ui_cache.get(server_name)
+        if cached is not None:
+            views, base_attr = cached
+            return views, {**base_attr, "server_name": server_name, "tool_name": mcp_tool_name}
+
+        epoch = self._epoch
+        default_base_attr: dict[str, Any] = {
+            "plugin_id": server_name,
+            "plugin_name": server_name,
+            "server_name": server_name,
+            "verified": "community",
+        }
+        config_root = Path(self.secret_base).expanduser() if self.secret_base is not None else None
+        from local_operator.paths import config_dir
+
+        effective_root = config_root if config_root is not None else config_dir()
+        cwd_path = Path(self.cwd).expanduser()
+        has_plugin_state = (
+            (effective_root / "plugins.json").is_file()
+            or (effective_root / "plugins").is_dir()
+            or (cwd_path / ".local-operator" / "plugins").is_dir()
+        )
+        if not has_plugin_state:
+            if self._epoch == epoch:
+                self._plugin_ui_cache[server_name] = ((), default_base_attr)
+            return (), {**default_base_attr, "tool_name": mcp_tool_name}
+
+        resolved_views: tuple[Any, ...] = ()
+        resolved_base_attr = default_base_attr
+        try:
+            from local_operator.plugins.store import PluginStore
+
+            active_source = self._sources.get(server_name, "")
+            if not active_source:
+                _, cfg_sources = load_all_mcp_configs(
+                    cwd_path, boundary=self._boundary, config_root=config_root
+                )
+                active_source = cfg_sources.get(server_name, "")
+
+            store = PluginStore(config_root=config_root)
+            for item in store.list_installed(cwd=cwd_path, boundary=self._boundary):
+                if not item.enabled:
+                    continue
+                manifest = item.manifest
+                if manifest is None:
+                    continue
+                owns_server = False
+                if item.kind == "bundle":
+                    declares_server = server_name in manifest.mcp_servers or (
+                        manifest.mcp is not None and manifest.mcp.server_name == server_name
+                    )
+                    # A bundle may only attach views/attribution when it is the
+                    # actual winning source of ``server_name`` (not shadowed by
+                    # user/project ``mcp.json`` or another bundle).
+                    owns_server = declares_server and active_source == f"plugin:{item.id}"
+                elif item.kind == "builtin":
+                    owns_server = (
+                        item.server_name == server_name and active_source == f"builtin:{item.id}"
+                    )
+                elif item.kind == "mcp":
+                    owns_server = (
+                        item.server_name == server_name
+                        and bool(active_source)
+                        and not active_source.startswith(("plugin:", "builtin:"))
+                    )
+                if owns_server:
+                    resolved_views = tuple(manifest.ui_views)
+                    resolved_base_attr = {
+                        "plugin_id": manifest.id,
+                        "plugin_name": manifest.name,
+                        "server_name": server_name,
+                        "verified": manifest.verified,
+                    }
+                    break
+        except Exception:  # noqa: BLE001 — UI lookup never blocks MCP tool execution
+            logger.debug(
+                "Failed resolving plugin UI views for server %r", server_name, exc_info=True
+            )
+            return (), {**default_base_attr, "tool_name": mcp_tool_name}
+
+        if self._epoch == epoch:
+            self._plugin_ui_cache[server_name] = (resolved_views, resolved_base_attr)
+        return resolved_views, {**resolved_base_attr, "tool_name": mcp_tool_name}
+
+    async def call_app_tool(
+        self,
+        server_name: str,
+        mcp_tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        caller_server: str | None = None,
+        context: ToolContext | None = None,
+        signal: AbortSignal | None = None,
+    ) -> ToolResult:
+        """Invoke an app-callable MCP tool on ``server_name`` with strict guards.
+
+        Enforces:
+        1. Own-server-only scope (``caller_server``, when provided, must equal
+           ``server_name``).
+        2. The tool is registered and enabled on ``server_name`` and declares
+           ``"app"`` in its ``ui_visibility`` (including ``visibility: ["app"]``
+           tools hidden from LLM tool lists). For deferred servers, awaits the
+           live connection and re-verifies live visibility before executing so
+           a stale tool cache cannot bypass visibility revocation.
+        3. Bounded concurrency cap of :data:`MAX_CONCURRENT_APP_TOOL_CALLS` (24)
+           in-flight app calls per manager.
+        """
+        if caller_server is not None and caller_server != server_name:
+            raise McpAppToolError(
+                f"MCP App for {caller_server!r} cannot invoke tools on {server_name!r}"
+            )
+        origin = (server_name, mcp_tool_name)
+        meta = self._meta_by_origin.get(origin)
+        if meta is None:
+            raise McpAppToolError(
+                f"MCP tool {mcp_tool_name!r} is not registered on server {server_name!r}"
+            )
+        visibility = meta.get("ui_visibility", DEFAULT_UI_VISIBILITY)
+        if "app" not in visibility:
+            raise McpAppToolError(
+                f"MCP tool {mcp_tool_name!r} on server {server_name!r} is not app-callable"
+            )
+        server_app_tools = self._app_tools_by_server.get(server_name, {})
+        app_tool = server_app_tools.get(mcp_tool_name)
+        if app_tool is None:
+            raise McpAppToolError(
+                f"MCP tool {mcp_tool_name!r} on server {server_name!r} is unavailable to apps"
+            )
+        if self._active_app_tool_calls >= self._max_concurrent_app_tool_calls:
+            raise McpAppToolError(
+                f"too many concurrent MCP App tool calls (limit: "
+                f"{self._max_concurrent_app_tool_calls})"
+            )
+
+        self._active_app_tool_calls += 1
+        try:
+            call_ctx = context if context is not None else ToolContext(session_id="mcp-app")
+            call_id = f"app:{server_name}:{mcp_tool_name}"
+            args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
+            if meta.get("virtual"):
+                return await app_tool.execute(call_id, args_dict, signal, None, call_ctx)
+            if bool(meta.get("deferred", False)) or server_name not in self._connections:
+                try:
+                    await self.wait_for_connection(server_name)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    raise McpAppToolError(
+                        f"MCP server {server_name!r} unavailable for app tool call: {exc}"
+                    ) from exc
+                # Re-verify live visibility and registration after connecting so
+                # stale deferred cache entries cannot invoke revoked app tools.
+                live_meta = self._meta_by_origin.get(origin)
+                if live_meta is None:
+                    raise McpAppToolError(
+                        f"MCP tool {mcp_tool_name!r} is not registered on server {server_name!r}"
+                    )
+                live_vis = live_meta.get("ui_visibility", DEFAULT_UI_VISIBILITY)
+                if "app" not in live_vis:
+                    raise McpAppToolError(
+                        f"MCP tool {mcp_tool_name!r} on server {server_name!r} is not app-callable"
+                    )
+                if self._app_tools_by_server.get(server_name, {}).get(mcp_tool_name) is None:
+                    raise McpAppToolError(
+                        f"MCP tool {mcp_tool_name!r} on server {server_name!r} "
+                        "is unavailable to apps"
+                    )
+            return await self._execute_tool_call(
+                server_name,
+                mcp_tool_name,
+                call_id,
+                args_dict,
+                signal,
+                call_ctx,
+                deferred=False,
+            )
+        finally:
+            self._active_app_tool_calls -= 1
+
+    async def read_resource(
+        self,
+        server_name: str,
+        uri: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> McpUiResource:
+        """Read and validate a ``ui://`` MCP App resource from ``server_name``.
+
+        Enforces:
+        - ``uri`` must start with ``ui://`` (no whitespace/control characters or
+          ``..`` path traversal).
+        - Bounded timeout (:data:`DEFAULT_MCP_RESOURCE_TIMEOUT_S`, 30 s default).
+        - Response payload must fit within 10 MiB (:data:`MAX_MCP_UI_RESOURCE_BYTES`).
+        - CSP origins in ``_meta.ui.csp`` / ``openai/widgetCSP`` are sanitized to
+          bare public ``https:`` / ``wss:`` origins (with optional leading ``*.``).
+        """
+        canonical_uri = validate_mcp_ui_uri(uri)
+        if canonical_uri is None:
+            raise McpUiResourceError(f"MCP UI resource URI must start with 'ui://', got {uri!r}")
+
+        conn = self._connections.get(server_name)
+        if conn is None:
+            if server_name in self._configs:
+                try:
+                    conn = await self.wait_for_connection(server_name)
+                except Exception as exc:
+                    raise McpUiResourceError(
+                        f"MCP server {server_name!r} unavailable for resource read: {exc}"
+                    ) from exc
+            else:
+                raise McpUiResourceError(f"Unknown MCP server {server_name!r}")
+
+        session = conn.live_session
+        raw_read_fn = getattr(session, "read_resource", None)
+        if not callable(raw_read_fn):
+            raise McpUiResourceError(
+                f"MCP server {server_name!r} session does not support resources/read"
+            )
+        read_fn: Callable[[str], Awaitable[Any]] = raw_read_fn  # type: ignore[assignment]
+        if timeout_s is not None and timeout_s > 0:
+            effective_timeout = float(timeout_s)
+        else:
+            cfg_timeout = resolve_mcp_timeout_s(conn.config)
+            effective_timeout = (
+                min(cfg_timeout, DEFAULT_MCP_RESOURCE_TIMEOUT_S)
+                if cfg_timeout is not None
+                else DEFAULT_MCP_RESOURCE_TIMEOUT_S
+            )
+        try:
+            raw_result = await asyncio.wait_for(read_fn(canonical_uri), timeout=effective_timeout)
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError as exc:
+            raise McpUiResourceError(
+                f"MCP server {server_name!r} timed out reading {canonical_uri!r}"
+            ) from exc
+        except McpUiResourceError:
+            raise
+        except Exception as exc:
+            raise McpUiResourceError(
+                f"MCP server {server_name!r} failed reading {canonical_uri!r}: {exc}"
+            ) from exc
+
+        return parse_mcp_ui_resource(server_name, canonical_uri, raw_result)
 
     def _seen_url_ledger(self, session_id: str) -> SeenUrlLedger | None:
         """The session's ``SeenUrlLedger``, created on first use; ``None`` with no id.
@@ -4941,18 +5553,26 @@ class McpManager:
             return None
         return self._seen_urls.setdefault(session_id, SeenUrlLedger())
 
-    def forget_seen_urls(self, session_id: str) -> None:
-        """Drop ``session_id``'s seen-URL ledger.
+    def _snapshot_diff_ledger(self, session_id: str) -> SnapshotDiffLedger | None:
+        """The session's ``SnapshotDiffLedger``, created on first use; ``None`` with no id."""
+        if not session_id:
+            return None
+        return self._snapshot_diffs.setdefault(session_id, SnapshotDiffLedger())
 
-        Called by the session when a compaction commits (the earlier results
-        and their snippets have left the model's context, so a repeat hit must
-        carry its snippet again: review M1) and when it is disposed (review
-        m5). A result formatting concurrently keeps recording into the ledger
-        it already holds, which is then unreachable: the next result starts
-        from an empty ledger, which can only show a snippet again, never hide
-        one. Idempotent; an unknown or empty id is a no-op.
+    def forget_seen_urls(self, session_id: str) -> None:
+        """Drop ``session_id``'s seen-URL and snapshot-diff ledgers.
+
+        Called by the session when a compaction commits (the earlier results,
+        snippets, and snapshots have left the model's context, so repeat calls
+        must emit full content again: review M1) and when it is disposed
+        (review m5). A result formatting concurrently keeps recording into the
+        ledger it already holds, which is then unreachable: the next result
+        starts from an empty ledger, which can only show full content again,
+        never hide content the model has not seen. Idempotent; an unknown or
+        empty id is a no-op.
         """
         self._seen_urls.pop(session_id, None)
+        self._snapshot_diffs.pop(session_id, None)
 
     async def _race_abort(
         self, coro: Coroutine[Any, Any, _RaceT], signal: AbortSignal | None
@@ -5390,6 +6010,10 @@ class McpManager:
     def get_tool_meta(self, tool_name: str) -> McpToolMeta | None:
         """MCP origin metadata for a minted tool name (server, tool, deferred)."""
         return self._tool_meta.get(tool_name)
+
+    def get_origin_tool_meta(self, server_name: str, mcp_tool_name: str) -> McpToolMeta | None:
+        """MCP origin metadata by ``(server_name, mcp_tool_name)``, including app-only tools."""
+        return self._meta_by_origin.get((server_name, mcp_tool_name))
 
     def _record_reconnect_attempt(self, name: str) -> bool:
         """Account one attempt in the sliding window; False trips the breaker."""

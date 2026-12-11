@@ -1457,7 +1457,29 @@ def _fetch_openai_compat(ctx: _FetchContext) -> list[DiscoveredModel] | None:
     # partial-row tolerance: usable rows still count, only ALL-junk is outage.
     if ctx.provider_id == "deepseek" and not rows and _raw_entry_list(body, "data", "models"):
         return None
+    if ctx.provider_id == "meta":
+        rows = [row for row in rows if is_meta_payg_chat_model_id(row.id)]
     return rows
+
+
+#: The Muse text families the PAYG ``meta`` provider can chat with.
+_META_PAYG_CHAT_FAMILIES = ("muse-ember-", "muse-spark-", "muse-wonder-")
+
+
+def is_meta_payg_chat_model_id(model_id: str) -> bool:
+    """Whether Meta's ``GET /v1/models`` id is a chat model ``meta`` may offer.
+
+    The listing (verified 2026-12-09 on a Model API team key) returns bare ids
+    with NO capability metadata, and it mixes in products this provider must
+    not offer: ``muse-image-1.0`` (image output), ``muse-voice-transcribe-1.0``
+    (speech-to-text), ``sam-3.1`` (segmentation) and the Contributor-mode
+    variants (``muse-spark-1.3-contributor``), which license the user's prompts
+    and outputs for training Meta models -- a term nobody should accept by
+    picking a row in ``/model``. So the rule is an allowlist of the three text
+    families minus ``-contributor``, never "everything Meta lists".
+    """
+    lowered = model_id.strip().casefold()
+    return lowered.startswith(_META_PAYG_CHAT_FAMILIES) and not lowered.endswith("-contributor")
 
 
 def _anthropic_models_url(base_url: str) -> str:
@@ -1795,7 +1817,13 @@ _PROVIDER_TRANSPORTS: dict[str, _Transport] = {
 #: Providers that carry a ``base_url`` for inference (so wire clients know
 #: where to post) yet expose no uniform ``/models`` GET listing endpoint.
 #: Kept as a named constant derived into :data:`NO_LISTING_PROVIDERS`.
-_UNLISTABLE_PROVIDERS: frozenset[str] = frozenset()
+_UNLISTABLE_PROVIDERS: frozenset[str] = frozenset(
+    {
+        # Google AI Ultra uses a fixed subscription model catalogue over the
+        # Interactions wire and exposes no /models GET listing endpoint.
+        "google-ai-ultra",
+    }
+)
 
 
 def _build_transports() -> dict[str, _Transport | None]:
@@ -2772,6 +2800,16 @@ def _available_models(
     timeout: float,
     want_id: str | None = None,
 ) -> tuple[list[DiscoveredModel], ListingStatus]:
+    if provider_id == "google-ai-ultra":
+        from local_operator.model.google_ai_ultra import MODELS
+
+        # No authenticated quota/list endpoint; the API-key catalogue and its
+        # cached capabilities/pricing cannot describe this subscription.
+        return [
+            dataclasses.replace(row, reasoning_efforts=MODELS[row.id].thinking_levels)
+            for row in merge_models(rows, None)
+            if row.id in MODELS
+        ], "static"
     if provider_id == "meta-muse" and api_key and not account_id:
         # Email-only sign-ins are valid. Callers normally pass normalized
         # email as scope; a direct caller still gets key-isolated cache, never

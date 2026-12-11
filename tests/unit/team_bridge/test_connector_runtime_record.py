@@ -12,6 +12,9 @@ import argparse
 import asyncio
 import json
 import os
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -458,13 +461,14 @@ def test_the_holder_rewrites_a_missing_or_foreign_record(
     assert _record(tmp_path)["pid"] == os.getpid()
 
 
+@contextmanager
 def _wire_owned_receiver(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     lock_busy: bool,
     reap_kind: str = "refused",
-) -> tuple[Any, list[str]]:
+) -> Iterator[tuple[Any, list[str]]]:
     """``_main_async`` with an owner present and every collaborator stubbed."""
 
     from local_operator.providers import auth_store as auth_store_module
@@ -476,15 +480,13 @@ def _wire_owned_receiver(
     from local_operator.team_bridge.connector import loop as loop_module
     from local_operator.team_bridge.connector import reap
 
+    real_store = store_module.Store
+    real_auth_store = auth_store_module.AuthStore
     calls: list[str] = []
-    monkeypatch.setattr(rr, "record_start", lambda root, **kw: calls.append("start"))
 
     def held(root: Any, **kw: Any) -> dict[str, Any]:
         calls.append("held")
         return {"pid": os.getpid()}
-
-    monkeypatch.setattr(rr, "record_singleton_held", held)
-    monkeypatch.setattr(rr, "clear_own_record", lambda root: calls.append("clear"))
 
     async def keeper(root: Any, facts: Any, **kw: Any) -> None:
         calls.append("keeper")
@@ -496,10 +498,6 @@ def _wire_owned_receiver(
             # shutdown sweep would, after the caller marks "returned".
             calls.append("keeper-cancelled")
             raise
-
-    monkeypatch.setattr(rr, "keep_own_record", keeper)
-    monkeypatch.setattr(connector_main, "_configure_logging", lambda root: None)
-    monkeypatch.setattr(connector_main, "_activate_operator_locale", lambda root: None)
 
     class FakeStore:
         def __init__(self, root: Any) -> None:
@@ -530,8 +528,6 @@ def _wire_owned_receiver(
             await asyncio.sleep(0)
             calls.append("publisher-stopped")
 
-    monkeypatch.setattr(identity_publisher, "run", publish_identity)
-
     async def serve_once(owner: Any, **kw: Any) -> None:
         await asyncio.sleep(0)  # let the keeper task start
         calls.append("serve")
@@ -543,12 +539,6 @@ def _wire_owned_receiver(
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(store_module, "Store", FakeStore)
-    monkeypatch.setattr(lock_module, "ConnectorLock", FakeLock)
-    monkeypatch.setattr(reap, "reap_stale_holder", refused)
-    monkeypatch.setattr(loop_module, "run_forever", serve_once)
-    monkeypatch.setattr(auth_store_module, "AuthStore", FakeAuthStore)
-    monkeypatch.setattr(client_module, "TeamBridgeClient", lambda *a, **kw: object())
     args = argparse.Namespace(
         config_dir=str(tmp_path),
         base_url=None,
@@ -557,7 +547,44 @@ def _wire_owned_receiver(
         tenant_id=None,
         endpoint_id=None,
     )
-    return connector_main._main_async(args, None), calls
+    coroutine: Any = None
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(rr, "record_start", lambda root, **kw: calls.append("start"))
+            mp.setattr(rr, "record_singleton_held", held)
+            mp.setattr(rr, "clear_own_record", lambda root: calls.append("clear"))
+            mp.setattr(rr, "keep_own_record", keeper)
+            mp.setattr(connector_main, "_configure_logging", lambda root: None)
+            mp.setattr(connector_main, "_activate_operator_locale", lambda root: None)
+            mp.setattr(identity_publisher, "run", publish_identity)
+            mp.setattr(store_module, "Store", FakeStore)
+            mp.setattr(lock_module, "ConnectorLock", FakeLock)
+            mp.setattr(reap, "reap_stale_holder", refused)
+            mp.setattr(loop_module, "run_forever", serve_once)
+            mp.setattr(auth_store_module, "AuthStore", FakeAuthStore)
+            mp.setattr(client_module, "TeamBridgeClient", lambda *a, **kw: object())
+            coroutine = connector_main._main_async(args, None)
+            yield coroutine, calls
+    finally:
+        if coroutine is not None and getattr(coroutine, "cr_frame", None) is not None:
+            coroutine.close()
+        # Any module lazily imported while Store/AuthStore were patched could
+        # have bound ``from ... import Store/AuthStore`` to the local fake.
+        for name, mod in list(sys.modules.items()):
+            if (
+                name == __name__
+                or not name.startswith(("local_operator.", "tests."))
+                or mod is None
+            ):
+                continue
+            mod_dict = getattr(mod, "__dict__", None)
+            if not isinstance(mod_dict, dict):
+                continue
+            for attr, val in list(mod_dict.items()):
+                if val is FakeStore:
+                    setattr(mod, attr, real_store)
+                elif val is FakeAuthStore:
+                    setattr(mod, attr, real_auth_store)
 
 
 def test_the_holder_records_held_keeps_it_and_clears_on_exit(
@@ -565,27 +592,27 @@ def test_the_holder_records_held_keeps_it_and_clears_on_exit(
 ) -> None:
     """Review m2/n1: fails without the ``held`` write, the keeper's cancel or the final clear."""
 
-    coroutine, calls = _wire_owned_receiver(tmp_path, monkeypatch, lock_busy=False)
+    with _wire_owned_receiver(tmp_path, monkeypatch, lock_busy=False) as (coroutine, calls):
 
-    async def run_then_yield() -> int:
-        code = await coroutine
-        await asyncio.sleep(0)  # a cancelled keeper finishes on this step
-        calls.append("returned")
-        return code
+        async def run_then_yield() -> int:
+            code = await coroutine
+            await asyncio.sleep(0)  # a cancelled keeper finishes on this step
+            calls.append("returned")
+            return code
 
-    assert asyncio.run(run_then_yield()) == 0
-    assert calls == [
-        "start",
-        "held",
-        "keeper",
-        "publisher-started",
-        "serve",
-        "publisher-stopped",
-        "clear",
-        "release",
-        "keeper-cancelled",
-        "returned",
-    ]
+        assert asyncio.run(run_then_yield()) == 0
+        assert calls == [
+            "start",
+            "held",
+            "keeper",
+            "publisher-started",
+            "serve",
+            "publisher-stopped",
+            "clear",
+            "release",
+            "keeper-cancelled",
+            "returned",
+        ]
 
 
 def test_a_receiver_refused_the_singleton_clears_its_record_and_exits_75(
@@ -593,13 +620,14 @@ def test_a_receiver_refused_the_singleton_clears_its_record_and_exits_75(
 ) -> None:
     """Review m2: fails if either loser clear before ``return 75`` is removed."""
 
-    coroutine, calls = _wire_owned_receiver(tmp_path, monkeypatch, lock_busy=True)
-    assert asyncio.run(coroutine) == 75
-    assert calls == ["start", "clear"]
+    with _wire_owned_receiver(tmp_path, monkeypatch, lock_busy=True) as (coroutine, calls):
+        assert asyncio.run(coroutine) == 75
+        assert calls == ["start", "clear"]
 
     # Reaped, but the lock was taken again in the window.
-    coroutine, calls = _wire_owned_receiver(
-        tmp_path, monkeypatch, lock_busy=True, reap_kind="reaped"
-    )
-    assert asyncio.run(coroutine) == 75
-    assert calls == ["start", "clear"]
+    with _wire_owned_receiver(tmp_path, monkeypatch, lock_busy=True, reap_kind="reaped") as (
+        coroutine,
+        calls,
+    ):
+        assert asyncio.run(coroutine) == 75
+        assert calls == ["start", "clear"]

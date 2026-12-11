@@ -1361,7 +1361,16 @@ async def test_bare_effort_lists_the_auto_rung_once_on_a_router_ladder() -> None
     # strip the current-rung mark so only the rung NAMES are compared.
     rendered = listing.split(": ", 1)[1].split(" — ", 1)[0]
     rungs = [tok.lstrip(OperatorApp.EFFORT_MARK) for tok in rendered.split()]
-    assert rungs == ["auto", "low", "medium", "high"], rendered
+    assert rungs == [
+        "auto",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ], rendered
     assert rendered.startswith("●auto"), rendered
 
 
@@ -1395,7 +1404,16 @@ async def test_the_effort_picker_has_no_duplicate_auto_row_on_a_router_ladder() 
         assert editor.picker.is_open()
         rows = [name for name, _ in editor.picker.suggestions()]
     assert rows.count("auto") == 1, rows
-    assert rows == ["auto", "low", "medium", "high"], rows
+    assert rows == [
+        "auto",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ], rows
 
 
 @pytest.mark.asyncio

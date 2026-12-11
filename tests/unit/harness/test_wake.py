@@ -496,6 +496,120 @@ class TestDeliveryText:
         assert wake_receipt_headline(f"{final}\n\nCheck the deploy") == "w-9 (1)."
         assert "scratchpad" not in wake_receipt_headline(f"{final}\n\nCheck the deploy")
 
+    def test_wake_posture_cues_match_schedule_kind_and_strip_from_headline(self):
+        from local_operator.harness.rows import wake_receipt_headline
+
+        recurring_notify = format_wake_delivery_text(
+            DueWake(
+                schedule=WakeSchedule(
+                    id="w-poll",
+                    message="Poll deploy",
+                    next_due_at=NOW,
+                    every_ms=600_000,
+                    notify=True,
+                ),
+                occurrence=2,
+                planned_total=None,
+                final=False,
+            )
+        )
+        assert (
+            "If nothing requires operator action, call no_reply() and do not notify; "
+            'otherwise call notify(key="wake:w-poll").'
+        ) in recurring_notify
+        assert "no_reply" not in wake_receipt_headline(recurring_notify)
+        assert "notify(" not in wake_receipt_headline(recurring_notify)
+
+        quiet_oneshot = format_wake_delivery_text(
+            DueWake(
+                schedule=WakeSchedule(
+                    id="w-quiet",
+                    message="Silent check",
+                    next_due_at=NOW,
+                    notify=False,
+                ),
+                occurrence=1,
+                planned_total=1,
+                final=True,
+            )
+        )
+        assert (
+            "If nothing requires operator action, call no_reply() and do not notify;"
+            in quiet_oneshot
+        )
+        assert 'notify(key="wake:w-quiet")' in quiet_oneshot
+        assert wake_receipt_headline(quiet_oneshot) == "w-quiet (1/1)."
+
+        reminder = format_wake_delivery_text(
+            DueWake(
+                schedule=WakeSchedule(
+                    id="w-remind",
+                    message="Stand-up in 5m",
+                    next_due_at=NOW,
+                    notify=True,
+                ),
+                occurrence=1,
+                planned_total=1,
+                final=True,
+            )
+        )
+        assert (
+            'Requested alert/reminder: call notify(key="wake:w-remind") '
+            "if the operator should see this on return, or no_reply() if nothing needs attention."
+        ) in reminder
+        assert wake_receipt_headline(reminder) == "w-remind (1/1)."
+
+        for cadence_id in ("aida-extra-1", "librarian-nightly"):
+            cadence = format_wake_delivery_text(
+                DueWake(
+                    schedule=WakeSchedule(
+                        id=cadence_id,
+                        message="Cadence check",
+                        next_due_at=NOW,
+                        notify=True,
+                    ),
+                    occurrence=1,
+                    planned_total=1,
+                    final=True,
+                )
+            )
+            assert "Requested alert/reminder" not in cadence
+            assert f'otherwise call notify(key="wake:{cadence_id}").' in cadence
+            assert "no_reply" not in wake_receipt_headline(cadence)
+
+        # NIT-1: hidden internal wakes (e.g. aida-greeting) omit the posture clause.
+        hidden_greeting = format_wake_delivery_text(
+            DueWake(
+                schedule=WakeSchedule(
+                    id="aida-greeting",
+                    message="Introduce yourself.",
+                    next_due_at=NOW,
+                    notify=True,
+                    hidden=True,
+                ),
+                occurrence=1,
+                planned_total=1,
+                final=True,
+            )
+        )
+        assert WAKE_SCRATCH_CLAUSE in hidden_greeting
+        assert "no_reply()" not in hidden_greeting
+        assert "notify(key=" not in hidden_greeting
+        assert hidden_greeting.endswith("\n\nIntroduce yourself.")
+
+        # Duck-typed SimpleNamespace schedules omitting hidden/notify/every_ms still format.
+        from types import SimpleNamespace
+
+        duck = SimpleNamespace(
+            schedule=SimpleNamespace(id="w-duck", message="Check health"),
+            occurrence=1,
+            planned_total=None,
+            final=True,
+        )
+        duck_text = format_wake_delivery_text(duck)  # type: ignore[arg-type]
+        assert 'otherwise call notify(key="wake:w-duck").' in duck_text
+        assert duck_text.endswith("\n\nCheck health")
+
     def test_engine_armed_rows_read_as_hers_not_as_raw_ids(self):
         """D2: the greeting's first frame must not be a schedule id.
 

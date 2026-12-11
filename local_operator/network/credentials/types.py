@@ -224,7 +224,9 @@ def secret_name_from_key(key: str) -> str:
 #: ref or this host's ambient AWS role. Lending it would hand a borrower a
 #: string that resolves to nothing (or, worse, to the BORROWER's own AWS
 #: identity under the owner's label).
-DEVICE_BOUND_PROVIDERS: frozenset[str] = frozenset({"kimi", "bedrock"})
+#: Google AI Ultra's refresh token is bound to the enrolled DPoP key. Neither
+#: proof key nor bearer may be exported through the mesh; sign in on that device.
+DEVICE_BOUND_PROVIDERS: frozenset[str] = frozenset({"kimi", "bedrock", "google-ai-ultra"})
 
 
 def is_device_bound_provider(provider: str) -> bool:
@@ -239,6 +241,12 @@ def is_device_bound_provider(provider: str) -> bool:
     """
     if not provider or provider.startswith((MCP_KEY_PREFIX, SECRET_KEY_PREFIX)):
         return False
+    if provider.startswith("plugin:"):
+        # Built-in plugin OAuth accounts (Google Workspace, Microsoft 365) are
+        # user-account grants bound to the device that signed in and must never
+        # be offered or brokered over mesh credential pairing. Checked before
+        # importing the provider registry to preserve the stdlib-only boundary.
+        return True
     from local_operator.providers.registry import credential_provider_id
 
     return credential_provider_id(provider) in DEVICE_BOUND_PROVIDERS

@@ -59,6 +59,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -76,9 +77,9 @@ import threading
 import time
 import uuid
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence, cast
@@ -162,6 +163,11 @@ from local_operator.network.types import (
     new_pairing_nonce,
     trust_state,
 )
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_FIELD,
+    TeamRestoreSource,
+    is_team_restore_session_id,
+)
 from local_operator.notifications.remote_attention import (
     AGENT_ORIGIN_KIND,
     OPERATOR_STARTED,
@@ -230,7 +236,273 @@ DEFAULT_MAX_HANDSHAKES = 8
 #: resource the cap itself exists to defend. One record per window names the cap; the
 #: repetition and the subject address describe the volume.
 HANDSHAKE_CAP_NOTICE_S = 60.0
+
+#: Pre-auth handshakes ONE SOURCE may hold in flight at once (roaming stage 4).
+#:
+#: ``DEFAULT_MAX_HANDSHAKES`` bounds the relay, not a stranger: before this cap one
+#: address could open eight connections, send nothing, and hold every global slot
+#: for ``handshake_timeout_s`` each — so a real member's inbound dial from anywhere
+#: else was dropped at the global cap. Strictly BELOW the global cap so no single
+#: source can ever fill the pool: with 3 of 8, five slots always stay outside any
+#: ONE source's reach (an occupancy cap — see "WHAT THIS IS NOT" below for what
+#: several sources together can still do). Not lower than 3 because a legitimate
+#: source can hold more than one at once — a pairing holds a slot until the code
+#: is typed while the same device's member dial or listing probe runs beside it.
+#:
+#: "Source" is the IP alone (port is free to vary), IPv4-mapped IPv6 folded to IPv4,
+#: and an IPv6 address folded to its /64 because one host is routinely handed a
+#: whole /64 and can rotate through it at will. Loopback is NOT exempt.
+#:
+#: THE ACCEPTED TRADE-OFF: a member behind the SAME address as a flooder (a shared
+#: NAT, or the same host) shares the flooder's budget and can still be delayed —
+#: the relay cannot tell them apart before authentication, which is the point. An
+#: established link is never subject to this: it is counted only pre-auth.
+#:
+#: WHAT THIS IS NOT: a guarantee that a member finds a slot. It caps the share of
+#: the global pool ONE source can OCCUPY; it does not reserve anything for members.
+#: N distinct sources at 3 each still fill the global 8 (three sources suffice), and
+#: then every inbound dial is dropped at the global cap exactly as before. Sizing
+#: the global cap against a multi-source flood is a separate decision (PR #4290,
+#: deferred S1), not something this per-source share can buy.
+#:
+#: The EFFECTIVE cap is clamped to ``max(1, max_handshakes - 1)`` at start
+#: (:func:`resolve_preauth_limits`): a configured per-source value at or above the
+#: global cap would let one source fill the pool again, which is the one thing
+#: this setting exists to prevent.
+DEFAULT_MAX_HANDSHAKES_PER_SOURCE = 3
+#: The registry's ceiling for ``network.max_handshakes_per_source``, matching
+#: ``network.max_handshakes``' own maximum (a per-source share above the global
+#: ceiling is meaningless and clamped anyway).
+MAX_HANDSHAKES_PER_SOURCE_LIMIT = 1024
+
+#: The per-source ATTEMPT rate: a token bucket of ``PREAUTH_RATE_BURST`` new
+#: connections, refilled at ``PREAUTH_RATE_PER_S``.
+#:
+#: The in-flight cap above cannot see churn: a connect-then-close loop never holds
+#: a slot for long, yet it keeps the accept thread and the slot semaphore busy with
+#: one source's traffic. Legitimate inbound handshakes from one address are rare
+#: and bursty — a reconnect after a drop (on ``RECONNECT_MAX_S`` backoff), a listing
+#: probe, a pairing — so a burst of 20 covers a whole mesh's worth of devices
+#: reconnecting from behind one NAT at once, and 2/s sustained (120 a minute) is far
+#: above any reconnect backoff while still capping a churn loop at a trickle. A
+#: refused attempt costs NO token: a flooder past its rate is refused until it slows
+#: down, and gets exactly the refill rate back, never a growing debt.
+PREAUTH_RATE_BURST = 20.0
+PREAUTH_RATE_PER_S = 2.0
+
+#: How many sources the rate map remembers. Bounded (LRU) so a spray of distinct
+#: addresses cannot grow memory without limit. Eviction forgets a bucket, which is
+#: the same as "that source has been idle long enough to refill" — so an attacker
+#: who can evict by spraying 1024 sources already HAS 1024 sources, and the global
+#: cap is what bounds that case.
+PREAUTH_SOURCE_MAP_MAX = 1024
+
+#: How long a fresh connection may stay SILENT before its first byte arrives.
+#:
+#: A real dialer writes its hello the moment ``connect`` returns (the dialer half of
+#: the handshake builds it before any read), so the gap between accept and first
+#: byte is one RTT plus a few milliseconds of hello construction (measured on
+#: loopback 2026-11-19, 128 real inbound handshakes across test_relay_e2e,
+#: test_membership_convergence and test_relay_resilience: median 0.1 ms, max
+#: 3.6 ms accept-to-first-byte; a WAN path adds its RTT). A connection that
+#: sends nothing for 2 s is a port scan, a half-open probe or a slot-holder, and
+#: holding it for the full ``handshake_timeout_s`` (10 s) is exactly the window a
+#: slot-starving flood exploits. 2 s leaves an order of magnitude over a slow
+#: intercontinental RTT. After the first byte the ordinary handshake budget
+#: applies unchanged — a join that waits on a typed code is not cut by this.
+#:
+#: The first-byte wait runs INSIDE the handshake budget, not before it: the
+#: handshake deadline is taken at the start of the handshake thread, and the
+#: first-byte wait is ``min(first_byte_timeout_s, time left on that deadline)``, so
+#: the worst-case slot hold stays ``handshake_timeout_s`` (PR #4290 S2; before it,
+#: a byte at 1.99 s bought a fresh 10 s, a 12 s hold). ``0`` disables the wait.
+DEFAULT_FIRST_BYTE_TIMEOUT_S = 2.0
+#: The registry's ceiling for ``network.first_byte_timeout_s``. Anything above the
+#: handshake budget is already capped by it at run time; 60 s bounds the knob so a
+#: typo cannot read as "no first-byte deadline" while appearing to set one.
+FIRST_BYTE_TIMEOUT_MAX_S = 60.0
 DEFAULT_AUTOSTART = True
+
+
+def resolve_preauth_limits(settings: NetworkSettings) -> tuple[int, float, list[str]]:
+    """The EFFECTIVE per-source cap and first-byte wait, plus one line per bad value.
+
+    Run once when the relay is constructed, before ``bind``/``listen``, so a value
+    that would break the pre-auth bounds is caught before any stranger can connect.
+
+    WHY AN INVALID VALUE FALLS BACK TO THE DEFAULT rather than refusing to start:
+    these are tuning knobs on the device's only inbound path. A relay that will not
+    start over a hand-edited ``first_byte_timeout_s: -1`` takes the whole mesh off
+    this device, which is a far worse outcome than running with the shipped bound;
+    and it is the existing posture of the neighbouring pre-auth knob, where
+    ``max_handshakes`` below 1 is clamped (``max(1, ...)``) rather than raised and
+    ``handshake_timeout_s`` is not validated at all. ``lop config edit`` and
+    ``/settings`` already reject out-of-range values through the registry's
+    ``minimum``/``maximum``; this path only sees what bypassed them (a hand edit).
+    The returned lines are the bounded diagnostic: at most one per key, logged
+    once by the caller at construction — never per connection.
+
+    ``first_byte_timeout_s == 0`` is an explicit DISABLE and is preserved (only the
+    handshake budget then applies). Negative, NaN, infinite or above
+    :data:`FIRST_BYTE_TIMEOUT_MAX_S` is invalid. A per-source cap that is not an
+    integer in ``1..MAX_HANDSHAKES_PER_SOURCE_LIMIT`` is invalid; a valid one is
+    then clamped to ``max(1, max_handshakes - 1)`` (not a diagnostic: the setting is
+    legal, just bounded by its sibling).
+    """
+    problems: list[str] = []
+    raw_cap: Any = settings.max_handshakes_per_source
+    if (
+        isinstance(raw_cap, bool)
+        or not isinstance(raw_cap, int)
+        or not 1 <= raw_cap <= MAX_HANDSHAKES_PER_SOURCE_LIMIT
+    ):
+        problems.append(
+            f"network.max_handshakes_per_source={raw_cap!r} is not an integer in "
+            f"1..{MAX_HANDSHAKES_PER_SOURCE_LIMIT}; using {DEFAULT_MAX_HANDSHAKES_PER_SOURCE}"
+        )
+        raw_cap = DEFAULT_MAX_HANDSHAKES_PER_SOURCE
+    global_cap = max(1, int(settings.max_handshakes))
+    per_source = min(int(raw_cap), max(1, global_cap - 1))
+    raw_wait: Any = settings.first_byte_timeout_s
+    if (
+        isinstance(raw_wait, bool)
+        or not isinstance(raw_wait, (int, float))
+        or not math.isfinite(raw_wait)
+        or not 0.0 <= raw_wait <= FIRST_BYTE_TIMEOUT_MAX_S
+    ):
+        problems.append(
+            f"network.first_byte_timeout_s={raw_wait!r} is not 0 (disabled) or a finite "
+            f"number of seconds in 0..{FIRST_BYTE_TIMEOUT_MAX_S:g}; using "
+            f"{DEFAULT_FIRST_BYTE_TIMEOUT_S:g}"
+        )
+        raw_wait = DEFAULT_FIRST_BYTE_TIMEOUT_S
+    return per_source, float(raw_wait), problems
+
+
+def _coerce_or_raw(kind: Callable[[Any], Any], value: Any) -> Any:
+    """``kind(value)``, or ``value`` untouched when it will not coerce (see caller)."""
+    if isinstance(value, bool):
+        return value
+    if kind is int and isinstance(value, float):
+        # ``int(2.5)`` would silently truncate; keep it so validation names it.
+        return int(value) if value.is_integer() else value
+    try:
+        return kind(value)
+    except (TypeError, ValueError, OverflowError):
+        return value
+
+
+def preauth_source_key(addr: Any) -> str:
+    """The address a pre-auth limit is charged to: one IP, or one IPv6 /64.
+
+    The port is dropped (a client picks it freely). ``::ffff:a.b.c.d`` is folded to
+    ``a.b.c.d`` so a dual-stack listener does not give one IPv4 host two budgets,
+    and any other IPv6 address to its /64 because one host is routinely delegated a
+    whole /64 and could otherwise mint a fresh budget per connection. Anything that
+    does not parse (a test double, a Unix path) is charged to its own text.
+    """
+    host = addr[0] if isinstance(addr, tuple) and addr else addr
+    text = str(host)
+    try:
+        ip = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return text
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+class PreauthLimiter:
+    """Per-source pre-auth accounting: in-flight count plus an attempt token bucket.
+
+    Lives beside the global ``_handshake_slots`` semaphore and is consulted BEFORE
+    it, so one source is refused on its own budget before it can touch the shared
+    pool. An in-flight unit lasts until the inbound handshake worker exits, or until
+    a verified invite redemption is covered by its own ceremony slot. Established
+    links (and outbound dials, which never pass the accept loop) are never charged.
+
+    Thread-safe: ``admit`` runs on the carrier's accept thread, ``release`` on each
+    handshake thread. ``_inflight`` holds only sources with a live pre-auth unit
+    (including each carrier's reservation before it tries the global permit);
+    an entry is dropped at zero. ``_buckets`` is an LRU of ``map_max`` sources.
+    """
+
+    def __init__(
+        self,
+        *,
+        per_source: int,
+        burst: float = PREAUTH_RATE_BURST,
+        rate_per_s: float = PREAUTH_RATE_PER_S,
+        map_max: int = PREAUTH_SOURCE_MAP_MAX,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self.per_source = max(1, int(per_source))
+        self.burst = max(1.0, float(burst))
+        self.rate_per_s = max(0.0, float(rate_per_s))
+        self.map_max = max(1, int(map_max))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._inflight: dict[str, int] = {}
+        #: source -> (tokens, last refill time). OrderedDict as an LRU: touched
+        #: entries move to the end, the oldest is evicted past ``map_max``.
+        self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
+
+    def admit(self, source: str) -> str:
+        """Charge one new connection to ``source``; ``""`` admits, else the cause.
+
+        The in-flight cap is checked FIRST and costs no token, so a source sitting
+        at its cap is not also drained of rate; a rate refusal likewise costs
+        nothing. On admit the caller owns one in-flight unit and MUST ``release``.
+        """
+        with self._lock:
+            if self._inflight.get(source, 0) >= self.per_source:
+                return "handshake_source_cap"
+            now = self._clock()
+            tokens, last = self._buckets.pop(source, (self.burst, now))
+            tokens = min(self.burst, tokens + max(0.0, now - last) * self.rate_per_s)
+            if tokens < 1.0:
+                self._remember(source, tokens, now)
+                return "handshake_source_rate"
+            self._remember(source, tokens - 1.0, now)
+            self._inflight[source] = self._inflight.get(source, 0) + 1
+            return ""
+
+    def release(self, source: str, *, refund: bool = False) -> None:
+        """Give back one in-flight unit; ``refund=True`` also returns its token.
+
+        The refund is for an admission that never became a connection attempt the
+        relay did any work for — the GLOBAL cap refused it straight after. Without
+        it, global exhaustion caused by OTHER sources would drain this source's
+        rate budget, so a member retrying into a saturated relay would come out
+        of the flood rate-limited for its own patience (PR #4290 R1-M1). Capped at
+        ``burst`` and a no-op for a bucket already evicted (evicted == full).
+        """
+        with self._lock:
+            count = self._inflight.get(source, 0) - 1
+            if count > 0:
+                self._inflight[source] = count
+            else:
+                self._inflight.pop(source, None)
+            if refund and source in self._buckets:
+                tokens, last = self._buckets[source]
+                self._buckets[source] = (min(self.burst, tokens + 1.0), last)
+
+    def inflight(self, source: str) -> int:
+        with self._lock:
+            return self._inflight.get(source, 0)
+
+    def tracked_sources(self) -> int:
+        """How many sources either map holds — the memory bound tests pin."""
+        with self._lock:
+            return len(self._buckets) + len(self._inflight)
+
+    def _remember(self, source: str, tokens: float, now: float) -> None:
+        self._buckets[source] = (tokens, now)
+        while len(self._buckets) > self.map_max:
+            self._buckets.popitem(last=False)
+
 
 #: Reconcile grants: at most this many per device per network per hour. "I keep
 #: presenting an old epoch" is also what a replayed credential looks like.
@@ -625,6 +897,8 @@ SLICE_MODULES: tuple[str, ...] = (
     "local_operator.network.peek",
     # The operator binding: one inline peer op plus a link-up presenter.
     "local_operator.network.operator_binding",
+    # The durable mesh send queue: no ops; one flusher thread plus a link-up signal.
+    "local_operator.network.mailqueue",
 )
 
 #: Which link, if any, THIS thread is currently serving a request for.
@@ -716,6 +990,8 @@ class NetworkSettings:
     max_inflight: int = wire.MAX_INFLIGHT
     max_links: int = DEFAULT_MAX_LINKS
     max_handshakes: int = DEFAULT_MAX_HANDSHAKES
+    max_handshakes_per_source: int = DEFAULT_MAX_HANDSHAKES_PER_SOURCE
+    first_byte_timeout_s: float = DEFAULT_FIRST_BYTE_TIMEOUT_S
     autostart: bool = DEFAULT_AUTOSTART
     #: WHICH STORE THESE VALUES CAME FROM, when a reader knows. ``from_config``
     #: always sets it (the argument, or the ambient config dir); a hand-built
@@ -765,6 +1041,17 @@ class NetworkSettings:
             max_inflight=int(read(("network", "max_inflight"), wire.MAX_INFLIGHT)),
             max_links=int(read(("network", "max_links"), DEFAULT_MAX_LINKS)),
             max_handshakes=int(read(("network", "max_handshakes"), DEFAULT_MAX_HANDSHAKES)),
+            # Coerced leniently: a value that will not coerce is carried as-is so
+            # ``resolve_preauth_limits`` names it and falls back to the default,
+            # instead of a hand-edited string taking the relay down in this reader.
+            max_handshakes_per_source=_coerce_or_raw(
+                int,
+                read(("network", "max_handshakes_per_source"), DEFAULT_MAX_HANDSHAKES_PER_SOURCE),
+            ),
+            first_byte_timeout_s=_coerce_or_raw(
+                float,
+                read(("network", "first_byte_timeout_s"), DEFAULT_FIRST_BYTE_TIMEOUT_S),
+            ),
             autostart=bool(read(("network", "autostart"), DEFAULT_AUTOSTART)),
         )
 
@@ -5296,6 +5583,10 @@ class LinkKind:
     RELIABLE = "reliable"
 
 
+class _StagedTeamRestoreAck(dict[str, Any]):
+    """Local marker for a catalogue ACK that needs a last check at emission."""
+
+
 class PeerLink:
     """One authenticated link: a socket, a codec, a reader and a writer."""
 
@@ -5824,6 +6115,8 @@ class PeerLink:
     def _write(self, frame: dict[str, Any]) -> None:
         if self._closed.is_set():
             return
+        if isinstance(frame, _StagedTeamRestoreAck):
+            self.server._finalize_team_restore_claims(self, frame["detail"]["sessions"])
         payload = self.codec.seal(frame)
         self.sock.sendall(payload)
         self.bytes_out += len(payload)
@@ -6314,6 +6607,18 @@ class _PeerNoReply(MeshRefusal):
     """
 
 
+class _PeerNotAsked(MeshRefusal):
+    """A peer op this relay could not hand over at all: no link to the peer.
+
+    Same ``peer_unreachable`` code and sentence as before; its own type only so
+    the control dispatcher can mark it as THIS relay's no-answer
+    (``mesh_no_reply``) beside :class:`_PeerNoReply` — and never a peer's own
+    returned ``peer_unreachable``, which stays an unmarked answer (PR #4956
+    review W2-m2). Deliberately NOT a ``_PeerNoReply``: a create that was never
+    sent must not run the lost-create settlement.
+    """
+
+
 #: Guards every relay's single-flight dial table (:meth:`RelayServer._ensure_link_with_probe`).
 #: Module-level, not per instance, because the table itself is created lazily: test
 #: rigs build a relay with ``object.__new__`` and never run ``__init__``. Held only
@@ -6326,6 +6631,7 @@ class _DialFlight:
     """One in-flight dial that concurrent same-peer callers share."""
 
     deadline: float | None
+    network_id: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
     result: tuple[Any, str, list[CandidateAttempt]] = field(default_factory=lambda: (None, "", []))
     error: BaseException | None = None
@@ -6507,12 +6813,13 @@ class RelayServer:
         #: Serialises invite claim + mark, so two concurrent redemptions of one
         #: token cannot both pass the `minted` check.
         self._invite_lock = threading.Lock()
-        #: The pre-auth bound (see DEFAULT_MAX_HANDSHAKES): acquired BEFORE a
-        #: handshake thread exists and released by that thread on every exit path,
-        #: so the cap counts connections that have not authenticated. Bounded, not
-        #: plain: a release without an acquire is a bug this turns into a loud
-        #: ValueError rather than a cap that silently grows.
+        #: The aggregate worker bound (see DEFAULT_MAX_HANDSHAKES): acquired before
+        #: a handshake thread exists and held until it exits, even during pairing.
+        #: Bounded so an unmatched release is loud rather than growing the cap.
         self._handshake_slots = threading.BoundedSemaphore(max(1, self.settings.max_handshakes))
+        #: The source reservation belongs to this worker, not to the socket or its
+        #: claimed identity. Keep the carrier and worker entry points unchanged.
+        self._inbound_source_slot = threading.local()
         # ACTIVE handshakes, counted at the real acquire/release bracket so a
         # reload blocker can name "a handshake is mid-flight" honestly. A free
         # semaphore slot is NOT that fact (the bound can be idle with a peer
@@ -6526,6 +6833,23 @@ class RelayServer:
         #: from being published twice (see that module's docstring; assuming it was
         #: "the relay's own and already thread-safe" is exactly how the duplicate hid).
         self._cap_notice_at = 0.0
+        #: The PER-SOURCE pre-auth bound (``DEFAULT_MAX_HANDSHAKES_PER_SOURCE``),
+        #: checked before the global slot so one address can never fill the pool.
+        #: Validated and clamped HERE, before ``bind``/``listen`` (see
+        #: :func:`resolve_preauth_limits` for why a bad value falls back rather
+        #: than refusing to start); the effective values are what every
+        #: connection uses, so a later ``settings`` read cannot disagree with them.
+        per_source, first_byte_s, problems = resolve_preauth_limits(self.settings)
+        for problem in problems:
+            logger.warning("mesh relay: %s", problem)
+        self._preauth = PreauthLimiter(per_source=per_source)
+        self._first_byte_timeout_s = first_byte_s
+        #: Per-cause notice windows for the per-source and first-byte refusals.
+        #: Separate from ``_cap_notice_at`` so a flood of one cause cannot silence
+        #: the global cap's own row, and locked because the first-byte notice is
+        #: written from handshake threads, not only the accept thread.
+        self._preauth_notice_at: dict[str, float] = {}
+        self._preauth_notice_lock = threading.Lock()
         self._reconcile_grants: dict[tuple[str, str], list[float]] = {}
         self._handlers: dict[str, Callable[[PeerLink, dict[str, Any]], dict[str, Any] | None]] = {
             "ping": self._op_ping,
@@ -6897,12 +7221,14 @@ class RelayServer:
         same terms the slice hooks above run under — a failure is reported and
         swallowed, never a reason a relay or a command fails.
         """
+        # The filesystem sweep can outlive stop(); it needs the path, not the relay.
+        root = self.root
 
         def _run() -> None:
             try:
                 from local_operator.network import approvals
 
-                approvals.sweep(root=self.root)
+                approvals.sweep(root=root)
             except Exception as exc:  # noqa: BLE001 — see the docstring
                 print(f"mesh relay: approvals sweep failed ({exc})", file=sys.stderr)
 
@@ -6918,10 +7244,12 @@ class RelayServer:
         too. Only rows dead by their own expiry AND past retention go
         (``store.prune_invites``), never a live token.
         """
+        # Like the approvals sweep, this worker owns only the path.
+        root = self.root
 
         def _run() -> None:
             try:
-                store.sweep_invites(self.root)
+                store.sweep_invites(root)
             except Exception as exc:  # noqa: BLE001 — a sweep never fails a relay
                 print(f"mesh relay: invite sweep failed ({exc})", file=sys.stderr)
 
@@ -8204,7 +8532,20 @@ class RelayServer:
         # socket is closed with no reply, exactly as a refused handshake is: an
         # error frame here would be a probe oracle for a stranger who never
         # authenticated.
+        #
+        # Reserve the source first so one address cannot take the entire global
+        # pool in pre-auth. Both carriers use the same source accounting; established
+        # links have already left the handshake worker and do not hold either slot.
+        source = preauth_source_key(addr)
+        refusal = self._preauth.admit(source)
+        if refusal:
+            # Close before auditing: the audit lock must not hold a dead socket open.
+            _close_quietly(sock)
+            self._note_preauth_refusal(addr, refusal)
+            return True
         if not self._handshake_slots.acquire(blocking=False):
+            # The global cap, not this source, refused the attempt (R1-M1).
+            self._preauth.release(source, refund=True)
             self._note_handshake_cap(addr)
             _close_quietly(sock)
             return True
@@ -8221,7 +8562,9 @@ class RelayServer:
         except BaseException:
             # A thread that never started must not leave its slot or its
             # active-handshake count held: either would stall a handoff that
-            # waits on reload_blocker() becoming empty.
+            # waits on reload_blocker() becoming empty. Release the source first,
+            # for the same reason as in _handshake_inbound.
+            self._preauth.release(source)
             with self._handshakes_lock:
                 self._handshakes_active -= 1
             self._handshake_slots.release()
@@ -8272,20 +8615,133 @@ class RelayServer:
             )
         )
 
-    def _handshake_inbound(self, sock: socket.socket, addr: Any) -> None:
-        """One accepted connection: take a pre-auth slot, give it back on EVERY exit.
+    def _note_preauth_refusal(self, addr: Any, cause: str, *, stage: str = "accept") -> None:
+        """Name a per-source or first-byte refusal in the LOCAL audit, once per window.
 
-        The slot is released in a ``finally`` rather than at the end of the work
-        because the handshake below returns from a dozen places — three refusals,
-        a pair phase, a failed welcome write, an admitted link — and a cap that
-        leaked a slot on any of them would be a slower version of no cap at all.
+        Same contract and the same stable field set as :meth:`_note_handshake_cap`
+        (the peer is told nothing; a flood must not churn the log), with one window
+        PER CAUSE so a per-source flood cannot hide the global cap's row, and a
+        ``stage`` naming where the connection was refused.
         """
+        now = time.time()
+        with self._preauth_notice_lock:
+            last = self._preauth_notice_at.get(cause, 0.0)
+            if last and now - last < HANDSHAKE_CAP_NOTICE_S:
+                return
+            self._preauth_notice_at[cause] = now
+        their_addr = f"{addr[0]}:{addr[1]}" if isinstance(addr, tuple) else str(addr)
+        self.audit.record(
+            AuditEvent(
+                event="handshake_refused",
+                actor="unknown",
+                subject=their_addr,
+                outcome="refused",
+                cause=cause,
+                detail={
+                    "cause": cause,
+                    "mode": "unauthenticated",
+                    "stage": stage,
+                    "their_device": "",
+                    "their_addr": their_addr,
+                    "source": preauth_source_key(addr),
+                    "unidentified": (
+                        "the connection was dropped before any frame was read, so only "
+                        "the address it arrived from is known"
+                    ),
+                },
+            )
+        )
+
+    def _handshake_inbound(self, sock: socket.socket, addr: Any) -> None:
+        """Run one accepted connection and return its worker permit on every exit."""
         try:
-            self._run_inbound_handshake(sock, addr)
+            with ExitStack() as source_slot:
+                # The worker and a verified ceremony can close this same lease;
+                # ExitStack drains its callback once, without refunding the attempt.
+                source_slot.callback(self._preauth.release, preauth_source_key(addr))
+                self._inbound_source_slot.held = source_slot
+                try:
+                    self._run_inbound_handshake(sock, addr)
+                finally:
+                    del self._inbound_source_slot.held
         finally:
+            # ORDER MATTERS (PR #4290 S60334-1): the source lease is already
+            # closed before another worker can take this global permit. Reload
+            # still waits for the whole worker, including a parked ceremony.
             with self._handshakes_lock:
                 self._handshakes_active -= 1
             self._handshake_slots.release()
+
+    def _await_first_byte(
+        self, sock: socket.socket | ws.WebSocketPeerSocket, addr: Any, deadline: float
+    ) -> bool:
+        """Wait for the hello's first byte inside the handshake budget; peek, not read.
+
+        ``True`` means a byte is buffered and the handshake may proceed. The wait is
+        ``min(first_byte_timeout_s, time left on deadline)``: ``deadline`` is the
+        handshake deadline the caller took BEFORE this wait, so a late first byte
+        spends the handshake budget rather than starting a fresh one (S2).
+
+        On a silent deadline the socket is CLOSED FIRST and only then is the
+        refusal named (once per window) in the local audit (stage ``first_byte``):
+        the audit write takes a lock and may touch disk, and a slot-starving flood
+        is exactly when the relay cannot afford to hold a dead descriptor while it
+        waits on that. An immediate EOF or a peer reset is closed without a row,
+        exactly as an empty connect that reached the hello read was before (scans
+        must not flood the log). A failure of the socket SETUP itself (settimeout
+        or the peek raising anything else) is closed too and logged through a
+        throttled diagnostic, since that is the relay's fault, not the peer's.
+        """
+        configured = self._first_byte_timeout_s
+        if configured <= 0:
+            # Disabled by configuration: the handshake budget alone applies.
+            return True
+        now = time.monotonic()
+        try:
+            if isinstance(sock, ws.WebSocketPeerSocket):
+                first = sock.peek_first_byte(min(now + configured, deadline))
+            else:
+                timeout = min(configured, max(0.0, deadline - now))
+                sock.settimeout(max(timeout, 0.001))
+                first = sock.recv(1, socket.MSG_PEEK)
+        except TimeoutError:
+            _close_quietly(sock)
+            self._note_preauth_refusal(addr, "first_byte_timeout", stage="first_byte")
+            return False
+        except ConnectionError:
+            _close_quietly(sock)
+            return False
+        except Exception as exc:  # noqa: BLE001 — any setup failure must close the socket
+            _close_quietly(sock)
+            self._note_preauth_setup_failure(addr, exc)
+            return False
+        if not first:
+            _close_quietly(sock)
+            return False
+        return True
+
+    def _note_preauth_setup_failure(self, addr: Any, exc: BaseException) -> None:
+        """One developer-log line per window for a socket that failed pre-auth setup.
+
+        Throttled on the same per-cause window as the audit notices so a fault that
+        repeats per connection (a broken socket option, an exhausted kernel) writes
+        one line a minute, not one per accept. Developer log, not the audit: the
+        audit's cause enum names what a PEER did, and this is the relay's own fault.
+        """
+        now = time.time()
+        with self._preauth_notice_lock:
+            last = self._preauth_notice_at.get("setup_error", 0.0)
+            if last and now - last < HANDSHAKE_CAP_NOTICE_S:
+                return
+            self._preauth_notice_at["setup_error"] = now
+        logger.warning(
+            "mesh relay: pre-auth socket setup failed for %s (%s: %s); closed. "
+            "Further failures are suppressed for %ds.",
+            preauth_source_key(addr),
+            type(exc).__name__,
+            exc,
+            int(HANDSHAKE_CAP_NOTICE_S),
+        )
 
     def _run_inbound_handshake(self, sock: socket.socket, addr: Any) -> None:
         """Complete a listener-side handshake, or close silently and audit.
@@ -8293,7 +8749,19 @@ class RelayServer:
         NO REPLY on any failure: an open port that answers wrong keys with errors is
         an oracle, and the reason is written to the LOCAL audit record instead.
         """
+        # THE HANDSHAKE DEADLINE IS TAKEN FIRST, then the first-byte wait runs
+        # inside it (PR #4290 S2): the worst-case slot hold stays
+        # ``handshake_timeout_s``. Taking it after the wait let a byte at the last
+        # moment of the first-byte window buy a whole fresh budget (2 s + 10 s).
         deadline = wire.deadline_in(self.settings.handshake_timeout_s)
+        # THE FIRST-BYTE DEADLINE (``DEFAULT_FIRST_BYTE_TIMEOUT_S``): a connection
+        # that has sent nothing within it is closed before it can hold its slot
+        # for the whole handshake budget. A peek leaves the hello in the carrier's
+        # buffer for ``wire.FrameReader`` to read unchanged. A real dialer's first
+        # byte lands within milliseconds (see the constant), so the shared budget
+        # costs a slow-but-real peer nothing measurable.
+        if not self._await_first_byte(sock, addr, deadline):
+            return
         mode = "member"
         network_id = ""
         peer_addr = f"{addr[0]}:{addr[1]}" if isinstance(addr, tuple) else str(addr)
@@ -8308,6 +8776,7 @@ class RelayServer:
         #: handshake object to ask and the row must say so rather than crash the
         #: accept loop.
         handshake: Handshake | None = None
+        redeemed_source_slot: ExitStack | None = None
         try:
             ws.tune_tcp(sock)
             reader = wire.FrameReader(sock)
@@ -8418,6 +8887,11 @@ class RelayServer:
                         raise
                     mark_redeemed(joined, invite_id, device_id=handshake.peer_device_id)
                     store.save(joined, self.root)
+                if handshake.auth_verified:
+                    # Do not offer the lease to pairing until verification and the
+                    # durable redemption both succeeded. Standalone handshakes
+                    # that did not enter through the worker have no lease.
+                    redeemed_source_slot = getattr(self._inbound_source_slot, "held", None)
             stage = "establish"
             result = handshake.establish()
         except MeshRefusal as refusal:
@@ -8538,7 +9012,9 @@ class RelayServer:
             _close_quietly(sock)
             return
         if result.phase == "pair":
-            self._run_pair_listener(sock, handshake, result, peer_addr)
+            self._run_pair_listener(
+                sock, handshake, result, peer_addr, redeemed_source_slot=redeemed_source_slot
+            )
             return
         self.register_link(sock, handshake, result, peer_addr, reader=reader)
 
@@ -9314,6 +9790,10 @@ class RelayServer:
         # record length (see wire.py "Record compression").
         if granted.action in wire.NEVER_COMPRESS_OPS:
             return wire.UncompressedFrame(reply)
+        if granted.action == "net_catalog" and reply.get("op") == "ack":
+            rows = (reply.get("detail") or {}).get("sessions") or ()
+            if any(TEAM_NOT_ATTACHED_FIELD in row for row in rows):
+                return _StagedTeamRestoreAck(reply)
         return reply
 
     # -- slow ops (build plan §0 finding 4) ---------------------------------
@@ -9933,6 +10413,15 @@ class RelayServer:
             raise MeshRefusal(
                 "bad_frame", "net_catalog session_id must be one bounded session id"
             ) from exc
+        # Respect instance-level overrides of ``local_session_rows`` (e.g.
+        # test_catalog_session_lookup.py monkeypatching synthetic rows).
+        if "local_session_rows" in self.__dict__:
+            sessions = [
+                row for row in self._rows_for_viewer(link) if row.get("session_id") == session_id
+            ]
+        else:
+            row = self._single_local_session_row(session_id)
+            sessions = self._rows_for_viewer(link, rows=[row]) if row is not None else []
         return {
             "complete": True,
             "device": {
@@ -9941,9 +10430,132 @@ class RelayServer:
             },
             "generated_at": time.time(),
             "session_id": session_id,
-            "sessions": [
-                row for row in self._rows_for_viewer(link) if row.get("session_id") == session_id
-            ],
+            "sessions": sessions,
+        }
+
+    def _catalog_dir_stamp(self) -> tuple[int, int, int]:
+        """Cheap three-stat stamp ``(sessions_ns, registry_ns, archived_ns)`` for cache lookup."""
+        from local_operator.session.archived import ARCHIVED_FILE
+
+        sessions_ns = -1
+        registry_ns = -1
+        archived_ns = -1
+        try:
+            sessions_ns = (self.root / "sessions").stat().st_mtime_ns
+        except OSError:
+            pass
+        try:
+            registry_ns = (self.root / "run" / "mobile").stat().st_mtime_ns
+        except OSError:
+            pass
+        try:
+            archived_ns = (self.root / ARCHIVED_FILE).stat().st_mtime_ns
+        except OSError:
+            pass
+        return (sessions_ns, registry_ns, archived_ns)
+
+    def _single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs.
+
+        A single-row read may pay its own (at most one) refusal-receipt read:
+        see :meth:`_apply_team_refusal_receipts`.
+        """
+        row = self._unstamped_single_local_session_row(session_id)
+        if row is not None:
+            self._apply_team_refusal_receipts([row])
+        return row
+
+    def _unstamped_single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """:meth:`_single_local_session_row` before the per-listing receipt pass."""
+        from local_operator import resume
+        from local_operator.session import temporary
+        from local_operator.session.archived import archived_ids
+        from local_operator.session.catalog import (
+            session_activity_mtime,
+            session_directory_name,
+        )
+        from local_operator.session.placement import local_placement, read_stamp
+        from local_operator.session.runtime import registry
+
+        if CATALOG_CACHE_S > 0:
+            stamp_key = self._catalog_dir_stamp()
+            cache = self.__dict__.get("_local_catalog_cache")
+            if cache is not None:
+                entry = cache.get(False) or cache.get(True)
+                if entry is not None:
+                    ts, cached_stamp, cached_rows, queued_claim_sids = entry
+                    if cached_stamp == stamp_key and (time.monotonic() - ts) < CATALOG_CACHE_S:
+                        for row in cached_rows:
+                            if row.get("session_id") == session_id:
+                                return self._copy_cached_catalog_row(row, queued_claim_sids)
+        for record, state in registry.scan(self.root):
+            if state == "stale":
+                continue
+            if record.session_id == session_id:
+                return self._build_live_session_row(record, state)
+        if not session_directory_name(session_id):
+            return None
+        session_dir = self.root / "sessions" / session_id
+        if not session_dir.is_dir():
+            return None
+        # Apply the exact canonical visibility predicates used by load_catalog:
+        # root archived index, temporary chat marker, and origin.json user check.
+        if (
+            session_id in archived_ids(self.root)
+            or temporary.is_marked_path(session_dir)
+            or not resume.is_user_session(session_dir)
+        ):
+            return None
+        mtime = session_activity_mtime(session_dir)
+        stamp = read_stamp(self.root, session_id)
+        if mtime is None:
+            if stamp is None or stamp.placement.mode == "local":
+                return None
+            return {
+                "session_id": session_id,
+                "conversation_name": self._stored_name(session_id),
+                "cwd": "",
+                "model_label": "",
+                "busy": False,
+                "pending": None,
+                "detached": True,
+                "started": float(stamp.created_at or 0.0),
+                "last_user_at": None,
+                "pid": 0,
+                "kind": "daemon",
+                "capabilities": [],
+                "state": "stored",
+                "age_s": 0.0,
+                "placement": stamp.placement.to_json(),
+                "origin": dict(stamp.origin) if stamp.origin else None,
+                "archived": None,
+                "binding": self._row_binding(session_id),
+                **self._row_avatar(session_id),
+                **self._boot_row_state(session_id),
+            }
+        return {
+            "session_id": session_id,
+            "conversation_name": self._stored_name(session_id),
+            "cwd": "",
+            "model_label": "",
+            "busy": False,
+            "pending": None,
+            "detached": True,
+            "started": float(mtime or 0.0),
+            "last_user_at": None,
+            "pid": 0,
+            "kind": "daemon",
+            "capabilities": [],
+            "state": "stored",
+            "age_s": 0.0,
+            "placement": (
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
+            ),
+            "origin": (dict(stamp.origin) if stamp is not None and stamp.origin else None),
+            "archived": None,
+            "binding": self._row_binding(session_id),
+            **self._row_avatar(session_id),
+            **self._boot_row_state(session_id),
         }
 
     def _catalog_page(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
@@ -9987,6 +10599,29 @@ class RelayServer:
             raise MeshRefusal(
                 "bad_frame", f"query must be text of at most {CATALOG_PAGE_MAX_TOKEN} characters"
             )
+        if query is None or not query.strip():
+            # Plain paged listing: rank lightweight (session_id, kind, mtime)
+            # descriptors using cheap os.scandir stat order (cached under
+            # CATALOG_CACHE_S) and hydrate ONLY the ``limit`` rows on this page.
+            page, start, total = self._bounded_catalog_page(cursor, limit)
+            end = start + len(page)
+            next_cursor = (
+                _catalog_cursor_encode(end, str(page[-1].get("session_id") or ""))
+                if page and end < total
+                else None
+            )
+            return {
+                "complete": True,
+                "device": {
+                    "device_id": self.identity.device_id,
+                    "name": self._own_label(),
+                },
+                "generated_at": time.time(),
+                "sessions": self._rows_for_viewer(link, rows=page),
+                "next_cursor": next_cursor,
+                "total": total,
+                "search": None,
+            }
         rows = self.local_session_rows(uncapped=True)
         search: str | None = None
         if query is not None and query.strip():
@@ -10055,6 +10690,123 @@ class RelayServer:
             "search": search,
         }
 
+    def _bounded_catalog_page(
+        self, cursor: str | None, limit: int
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Slice one page using cheap stat-ordered descriptors; hydrate only ``limit`` rows."""
+        from local_operator import resume
+        from local_operator.session import temporary
+        from local_operator.session.archived import archived_ids
+        from local_operator.session.catalog import (
+            session_activity_mtime,
+            session_directory_name,
+        )
+        from local_operator.session.placement import local_placement, read_stamp
+        from local_operator.session.runtime import registry
+
+        now = time.monotonic()
+        dir_stamp = self._catalog_dir_stamp()
+        cached_idx = self.__dict__.get("_page_index_cache")
+        if (
+            CATALOG_CACHE_S > 0
+            and cached_idx is not None
+            and cached_idx[1] == dir_stamp
+            and (now - cached_idx[0]) < CATALOG_CACHE_S
+        ):
+            live_by_id, ordered_stubs = cached_idx[2], cached_idx[3]
+        else:
+            live_by_id = {}
+            ordered_stubs = []
+            seen: set[str] = set()
+            for record, state in registry.scan(self.root):
+                if state == "stale":
+                    continue
+                sid = record.session_id
+                seen.add(sid)
+                live_by_id[sid] = (record, state)
+                ordered_stubs.append({"session_id": sid, "_kind": "live", "_mtime": 0.0})
+            archived_set = archived_ids(self.root)
+            stored_pairs: list[tuple[float, str]] = []
+            mesh_only: list[tuple[float, str]] = []
+            sessions_root = self.root / "sessions"
+            try:
+                with os.scandir(sessions_root) as scan:
+                    for entry in scan:
+                        sid = entry.name
+                        if sid in seen or sid in archived_set or not session_directory_name(sid):
+                            continue
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            entry_dir = Path(entry.path)
+                            if temporary.is_marked_path(entry_dir) or not resume.is_user_session(
+                                entry_dir
+                            ):
+                                continue
+                            act_mtime = session_activity_mtime(entry_dir)
+                            if act_mtime is not None:
+                                stored_pairs.append((act_mtime, sid))
+                            else:
+                                st_obj = read_stamp(self.root, sid)
+                                if st_obj is not None and st_obj.placement.mode != "local":
+                                    mesh_only.append((float(st_obj.created_at or 0.0), sid))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            stored_pairs.sort(key=lambda item: (-item[0], item[1]))
+            mesh_only.sort(key=lambda item: (-item[0], item[1]))
+            for mtime_val, sid in stored_pairs:
+                ordered_stubs.append({"session_id": sid, "_kind": "stored", "_mtime": mtime_val})
+            for created_val, sid in mesh_only:
+                ordered_stubs.append({"session_id": sid, "_kind": "mesh", "_mtime": created_val})
+            if CATALOG_CACHE_S > 0:
+                self.__dict__["_page_index_cache"] = (now, dir_stamp, live_by_id, ordered_stubs)
+
+        start = _catalog_cursor_start(cursor, ordered_stubs) if cursor else 0
+        slice_stubs = ordered_stubs[start : start + limit]
+        page: list[dict[str, Any]] = []
+        for stub in slice_stubs:
+            sid = stub["session_id"]
+            if stub["_kind"] == "live":
+                rec, state = live_by_id[sid]
+                page.append(self._build_live_session_row(rec, state))
+            else:
+                stamp = read_stamp(self.root, sid)
+                page.append(
+                    {
+                        "session_id": sid,
+                        "conversation_name": self._stored_name(sid),
+                        "cwd": "",
+                        "model_label": "",
+                        "busy": False,
+                        "pending": None,
+                        "detached": True,
+                        "started": float(stub["_mtime"] or 0.0),
+                        "last_user_at": None,
+                        "pid": 0,
+                        "kind": "daemon",
+                        "capabilities": [],
+                        "state": "stored",
+                        "age_s": 0.0,
+                        "placement": (
+                            stamp.placement.to_json()
+                            if stamp is not None
+                            else local_placement().to_json()
+                        ),
+                        "origin": (
+                            dict(stamp.origin) if stamp is not None and stamp.origin else None
+                        ),
+                        "archived": None,
+                        "binding": self._row_binding(sid),
+                        **self._row_avatar(sid),
+                        **self._boot_row_state(sid),
+                    }
+                )
+        # ONE receipt read for the page, never one per hydrated row.
+        self._apply_team_refusal_receipts(page)
+        return page, start, len(ordered_stubs)
+
     def _rows_for_viewer(
         self, link: PeerLink, *, rows: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
@@ -10078,19 +10830,25 @@ class RelayServer:
             from local_operator.network.operator_binding import is_operator_link
             from local_operator.notifications.remote_attention import (
                 stamp_rows_for_viewer,
+                stamp_team_restore_claims,
             )
 
             # A VERIFIED operator link also collects the notices of sessions
             # STARTED here (no origin of their own). The verdict is the
             # operator's signature checked against this device's root-owned
             # anchor — cached, so one ES256 verify per proof, not per listing.
+            operator_viewer = is_operator_link(self.root, link)
             stamp_rows_for_viewer(
                 self.root,
                 rows,
                 str(link.device_id or ""),
-                operator_viewer=is_operator_link(self.root, link),
+                operator_viewer=operator_viewer,
                 self_device_id=str(self.identity.device_id or ""),
             )
+            # This is a separate typed-only recipient policy, not a change to
+            # who sees ordinary attention, asks, or notice titles.
+            if operator_viewer and self._current_team_restore_recipient(link):
+                stamp_team_restore_claims(self.root, rows, owner_device=self.identity.device_id)
         return rows
 
     def _queued_ask_pending(self, session_id: str) -> bool:
@@ -10115,135 +10873,134 @@ class RelayServer:
             logger.debug("catalogue: queued ask state unreadable for %s", session_id, exc_info=True)
             return True
 
+    def _build_live_session_row(self, record: Any, state: str) -> dict[str, Any]:
+        from local_operator.session.last_user import last_user_at
+        from local_operator.session.placement import local_placement, read_stamp
+
+        stamp = read_stamp(self.root, record.session_id)
+        pending = record.pending if state == "live" else None
+        pending_queued = pending == "ask" and record.pending_queued
+        if pending_queued and not self._queued_ask_pending(record.session_id):
+            pending = None
+            pending_queued = False
+        return {
+            "session_id": record.session_id,
+            "conversation_name": record.conversation_name,
+            "cwd": record.cwd,
+            "model_label": record.model_label,
+            "waiting_on": record.waiting_on,
+            "jobs_running": record.jobs_running,
+            "subagents_running": record.subagents_running,
+            "subagents_queued": record.subagents_queued,
+            "busy": record.busy,
+            "pending": pending,
+            **({"pending_queued": True} if pending_queued else {}),
+            "detached": record.detached,
+            "started": float(record.started_at or 0.0),
+            "last_user_at": (
+                last_user_at(self.root / "sessions" / record.session_id)
+                if record.busy or state == "wedged" or pending
+                else None
+            ),
+            "pid": record.pid,
+            "kind": record.kind,
+            "capabilities": list(record.capabilities),
+            "version": record.version,
+            "source_ref": record.source_ref,
+            "native_provider_ids": record.native_provider_ids,
+            "state": state,
+            "age_s": 0.0,
+            "placement": (
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
+            ),
+            "origin": dict(stamp.origin) if stamp is not None and stamp.origin else None,
+            "archived": None,
+            "binding": self._row_binding(record.session_id),
+            **self._row_avatar(record.session_id),
+        }
+
+    def _copy_cached_catalog_row(
+        self, row: dict[str, Any], queued_claim_sids: frozenset[str]
+    ) -> dict[str, Any]:
+        """Return a shallow copy of a cached catalog row, revalidating queued ask claims.
+
+        ``asks.jsonl`` mutations and wall-clock deadline expiry do not move
+        ``sessions/`` or ``run/mobile/`` directory mtimes, so any live session
+        whose registry record claimed ``pending == "ask"`` with
+        ``pending_queued=True`` (whether currently active or recently settled)
+        is re-checked against :meth:`_queued_ask_pending` on cache hit without
+        re-scanning stored session directories or mutating cached entries.
+        """
+        out = dict(row)
+        sid = str(out.get("session_id") or "")
+        if not queued_claim_sids or sid not in queued_claim_sids:
+            return out
+        if self._queued_ask_pending(sid):
+            out["pending"] = "ask"
+            out["pending_queued"] = True
+            if out.get("last_user_at") is None:
+                from local_operator.session.last_user import last_user_at
+
+                out["last_user_at"] = last_user_at(self.root / "sessions" / sid)
+        else:
+            out["pending"] = None
+            out.pop("pending_queued", None)
+            if not out.get("busy") and out.get("state") != "wedged":
+                out["last_user_at"] = None
+        return out
+
     def local_session_rows(self, *, uncapped: bool = False) -> list[dict[str, Any]]:
         """This device's rows: every LIVE session, then every stored one.
 
-        The stored half is capped at the catalogue's own per-poll bound
-        (``CATALOG_SCAN_LIMIT``) for every existing caller; ``uncapped=True`` is
-        the paged read's whole store (``_catalog_page``).
-
-
-        A COLD SESSION IS STILL A ROW, and that is not a listing convenience: a
-        session that is idle on a peer must still list as remote (mobility §1.2 —
-        the record exists only while a runtime does, which is exactly why
-        placement cannot live on the record alone), and `net_session_engage`'s
-        whole job is to warm an id a viewer can already see. Live rows keep their
-        registry state; a stored row says `stored` and carries no pid, so a
-        viewer can tell "resident" from "on disk" without a second read.
-
-        The stamp travels with the row (§5.1): placement is additive, always
-        present on a row this build writes (`mode: "local"` for an ordinary
-        session), so a reader can distinguish "local" from "written by a build
-        that does not know about the mesh".
+        Cached for :data:`CATALOG_CACHE_S` seconds and invalidated whenever the
+        ``sessions/`` or ``run/mobile/`` directory mtime moves so sidebar polls
+        do not re-scan thousands of directories per second. Returns shallow-copied
+        row dicts so callers that stamp viewer fields cannot mutate cache entries.
         """
-        from local_operator.session.last_user import last_user_at
-        from local_operator.session.placement import local_placement, read_stamp
         from local_operator.session.runtime import registry
+
+        now = time.monotonic()
+        dir_stamp = self._catalog_dir_stamp()
+        cache: dict[
+            bool, tuple[float, tuple[int, int, int], list[dict[str, Any]], frozenset[str]]
+        ] = self.__dict__.setdefault("_local_catalog_cache", {})
+        if CATALOG_CACHE_S > 0:
+            cached = cache.get(uncapped)
+            if (
+                cached is not None
+                and cached[1] == dir_stamp
+                and (now - cached[0]) < CATALOG_CACHE_S
+            ):
+                queued_claim_sids = cached[3]
+                if not queued_claim_sids:
+                    return [dict(row) for row in cached[2]]
+                return [self._copy_cached_catalog_row(row, queued_claim_sids) for row in cached[2]]
 
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
+        queued_claims: set[str] = set()
         for record, state in registry.scan(self.root):
-            # The first reaping scan returns the dead record once as stale.
-            # Do not let its last busy/wait/gate claim shadow the stored fallback
-            # below: that would invent one last live tick for a vanished owner.
             if state == "stale":
                 continue
             seen.add(record.session_id)
-            stamp = read_stamp(self.root, record.session_id)
-            pending = record.pending if state == "live" else None
-            pending_queued = pending == "ask" and record.pending_queued
-            if pending_queued and not self._queued_ask_pending(record.session_id):
-                pending = None
-                pending_queued = False
-            rows.append(
-                {
-                    "session_id": record.session_id,
-                    "conversation_name": record.conversation_name,
-                    "cwd": record.cwd,
-                    "model_label": record.model_label,
-                    "waiting_on": record.waiting_on,
-                    "jobs_running": record.jobs_running,
-                    "subagents_running": record.subagents_running,
-                    "subagents_queued": record.subagents_queued,
-                    "busy": record.busy,
-                    "pending": pending,
-                    # Only when TRUE: an older viewer ignores the key, and its
-                    # absence means "a gate" (every older owner's meaning).
-                    **({"pending_queued": True} if pending_queued else {}),
-                    "detached": record.detached,
-                    # THE RECORD'S EPOCH, NOT ITS ``started`` BOOL (operator
-                    # report). ``record.started`` is "has run at
-                    # least one real turn"; a consumer reading it as a TIME
-                    # minted ``float(True)`` = 1.0 — an epoch second into 1970
-                    # — so the desktop sidebar dated a live session "56y" and
-                    # filed it under "Older". This key is an EPOCH on the two
-                    # sibling halves below (``_mesh_hosted_rows`` /
-                    # ``_stored_rows``) and on every consumer's read of it; the
-                    # bool's own readers read the RECORD, not a federated row
-                    # (the unengaged send gate, the broadcast/steer admission).
-                    "started": float(record.started_at or 0.0),
-                    # THE PERSON'S OWN CLOCK, on the rows the remote sidebar's
-                    # RUNNING order can read it on — the local half's own pay
-                    # rule (``server/utils/desktop_sessions.py``): a running
-                    # row orders by when the person last sent it a message,
-                    # every other row's value goes unread, and the tracker's
-                    # cold scan is a real read that a row the section will not
-                    # order must not buy. Payable here: busy, wedged, and a
-                    # waiting gate (``pending``); ``delegating`` is not — it
-                    # derives from live child counts a federated row does not
-                    # carry, so a remote row can never be filed under Running
-                    # for it and its clock would never be read. ``None``
-                    # elsewhere is the unknown this key means on the wire — the
-                    # value the renderer's fallback (``created_at``, then
-                    # catalogue order) runs on, never a minted epoch.
-                    "last_user_at": (
-                        last_user_at(self.root / "sessions" / record.session_id)
-                        if record.busy or state == "wedged" or pending
-                        else None
-                    ),
-                    "pid": record.pid,
-                    "kind": record.kind,
-                    "capabilities": list(record.capabilities),
-                    # Publish the owner's runtime facts, not this relay's build.
-                    # Missing native inventory must remain unknown on old peers.
-                    "version": record.version,
-                    "source_ref": record.source_ref,
-                    "native_provider_ids": record.native_provider_ids,
-                    "state": state,
-                    "age_s": 0.0,
-                    "placement": (
-                        stamp.placement.to_json()
-                        if stamp is not None
-                        else local_placement().to_json()
-                    ),
-                    "origin": dict(stamp.origin) if stamp is not None and stamp.origin else None,
-                    "archived": None,
-                    # WHO ANSWERS THIS SESSION, from its own sidecar (see
-                    # ``_row_binding``): the origin's sidebar paints a team
-                    # badge from it exactly as it does for a local row.
-                    "binding": self._row_binding(record.session_id),
-                    **self._row_avatar(record.session_id),
-                }
-            )
+            if state == "live" and record.pending == "ask" and record.pending_queued:
+                queued_claims.add(record.session_id)
+            rows.append(self._build_live_session_row(record, state))
         for row in self._stored_rows(uncapped=uncapped):
             session_id = str(row.get("session_id") or "")
             if session_id in seen:
                 continue
             rows.append(row)
-            # RECORD WHAT THIS PASS APPENDED, or the NEXT pass re-emits it
-            # (design round 2 D17 / UX round 2 U11). ``_mesh_hosted_rows`` is
-            # handed ``seen`` and skips only what is in it, and this loop used
-            # to add nothing — so every mesh-stamped session the ordinary
-            # catalogue had ALREADY ranked came back a second time from the
-            # mesh-hosted half, once named and once under its bare id: three
-            # sessions on a peer listed as five rows, two of them phantoms a
-            # user cannot tell from real ones. A promptless remote create
-            # escaped only because no turn means no catalogue rank, i.e. the
-            # bug hid exactly where the mesh-hosted half was needed.
             if session_id:
                 seen.add(session_id)
         for row in self._mesh_hosted_rows(seen):
             rows.append(row)
+        # ONE receipt read for the whole listing (node2: ~266 rows), stamped
+        # before caching so a cached copy carries the same binding.
+        self._apply_team_refusal_receipts(rows)
+        if CATALOG_CACHE_S > 0:
+            cache[uncapped] = (now, dir_stamp, rows, frozenset(queued_claims))
+            return [dict(row) for row in rows]
         return rows
 
     def _row_avatar(self, session_id: str) -> dict[str, str | None]:
@@ -10260,7 +11017,7 @@ class RelayServer:
 
         return session_row_fields(self.root, session_id)
 
-    def _row_binding(self, session_id: str) -> dict[str, str | None]:
+    def _row_binding(self, session_id: str) -> dict[str, str | bool | None]:
         """The agent/team this session is attached to, for its listing row.
 
         WHY THE PEER STAMPS IT (operator report, 2026-10-21). The desktop sidebar
@@ -10277,14 +11034,112 @@ class RelayServer:
         and an unreadable or absent sidecar is the honest ``None``/``None`` (no
         claim). A peer on a build that predates this key omits it entirely, which
         the origin reads the same way (``PeerRow.from_json``).
-        """
-        from local_operator.resume import read_session_attachment
 
-        stored = read_session_attachment(self.root / "sessions" / session_id)
-        return {
+        ``team_attached`` (remote team-follow lane, 2026-12-07): the NAME above
+        survives a refused restore as a recovery hint, so on its own it told a
+        coordinator on another device that a detached worker still ran under
+        its team. This device's runtime journals the restore's verdict
+        (``resume.write_team_state``) and it rides here as a bool — ONLY when
+        that record is about the very name being reported. No record, an
+        unreadable one, or one about another name OMITS the key: that is the
+        same "no claim" an owner on an older build sends, never a guess. A
+        stored row reports its runtime's last observation; the next resume
+        re-verifies and rewrites it. One more ``stat`` per teamed row, cached.
+
+        A row whose session has NO record about its team may still be stamped
+        ``team_attached: false`` afterwards from the owner's live refusal
+        receipt, once per listing, by :meth:`_apply_team_refusal_receipts`.
+        This helper stays receipt-free so a listing never pays a store read per
+        row; every row producer runs that pass over its rows.
+        """
+        from local_operator.resume import read_session_attachment, read_team_state
+
+        session_dir = self.root / "sessions" / session_id
+        stored = read_session_attachment(session_dir)
+        team = (stored.team or None) if stored else None
+        binding: dict[str, str | bool | None] = {
             "agent": (stored.agent or None) if stored else None,
-            "team": (stored.team or None) if stored else None,
+            "team": team,
         }
+        if team:
+            state = read_team_state(session_dir)
+            if state is not None and state.team == team:
+                binding["team_attached"] = state.attached
+        return binding
+
+    def _apply_team_refusal_receipts(self, rows: Sequence[dict[str, Any]]) -> None:
+        """Stamp ``team_attached: false`` from a live refusal receipt, where no record speaks.
+
+        WHY (operator, 2026-12-07: "This must be automatic ... should
+        automatically reattach"). ``team-state.json`` is written only by a
+        session PROCESS on a build that has :func:`resume.write_team_state`
+        (#5040). A session detached by a team edit BEFORE that release, and not
+        resumed since, has no record, so :meth:`_row_binding` listed it as a
+        plain ``team: lopdev`` — exactly the detached population a coordinator
+        must see. The owner already holds independent, current evidence: its
+        refusal receipt (``NotificationStore.record_team_restore_refusal``),
+        cleared only by a successful reattach
+        (``Session._write_team_restore_updates`` -> ``clear_team_restore_refusal``).
+        Reading, dismissing or pruning the inbox item never clears it, so an
+        operator action cannot fake an attach. The typed current claim (code +
+        team id in the receipt itself) exists only from 0.118.42 (#5017)
+        onward; a 0.118.38–0.118.41 (#5007) receipt names its team only through
+        its still-retained item, which ``current_team_restore_claims`` reads as
+        its pre-V2 fallback. A refusal older than that has no receipt and
+        stays no claim.
+
+        The rules (coordinator ruling, hold exactly):
+
+        * Only a row with a team and NO ``team_attached`` yet: any record
+          about that team (true or false) already decided it and always wins,
+          even over a stale receipt.
+        * Only a CURRENT, UNRESOLVED receipt whose team is the row's team. The
+          receipt carries a stable ``Team.id`` and the row a NAME; they are
+          joined exactly as the receipt's writer joined them
+          (``TeamRestoreRefusal.capture``): ``recorded_team_restore_id`` reads
+          the session's own recorded binding (``local-team-binding.json``) and
+          yields its id ONLY when that binding names this very team. A legacy
+          sidecar with no recorded binding resolves to ``""`` and never matches.
+        * NEVER ``true``: absence of a receipt is not evidence of attachment, so
+          the key stays omitted (no claim).
+
+        COST: one store read for the whole ``rows`` sequence, and none at all
+        when no row qualifies; the per-row id resolution runs only for the rare
+        row that holds a receipt. Never raises: an unreadable store or binding
+        is no claim, like an absent record.
+        """
+        candidates = {
+            str(row["session_id"]): row
+            for row in rows
+            if isinstance(row.get("binding"), dict)
+            and row["binding"].get("team")
+            and "team_attached" not in row["binding"]
+            and row.get("session_id")
+        }
+        if not candidates:
+            return
+        from local_operator.network.move_team import recorded_team_restore_id
+        from local_operator.notifications.store import NotificationStore
+
+        try:
+            claims = NotificationStore(self.root).current_team_restore_claims(list(candidates))
+        except Exception:  # noqa: BLE001 — an unavailable receipt read is no claim
+            return
+        for session_id, claim in claims.items():
+            row = candidates.get(session_id)
+            if row is None:
+                continue
+            binding = row["binding"]
+            try:
+                team_id = recorded_team_restore_id(
+                    self.root / "sessions" / session_id, str(binding["team"])
+                )
+            except Exception:  # noqa: BLE001 — an unreadable binding is no claim
+                continue
+            if team_id and claim.team_id == team_id:
+                # A fresh dict: a cached listing row's binding is shared with
+                # the cache's shallow copies, so never mutate it in place.
+                row["binding"] = {**binding, "team_attached": False}
 
     def _mesh_hosted_rows(self, seen: set[str]) -> list[dict[str, Any]]:
         """Sessions this device hosts FOR the mesh that no other half lists yet.
@@ -11990,6 +12845,7 @@ class RelayServer:
             return reply
 
         from local_operator.harness.rows import visible_transcript_rows
+        from local_operator.session.open_frame import stamp_invocation_starts
 
         try:
             page = self._stored_page_read(directory, before_id=before_id, limit=limit)
@@ -12005,7 +12861,9 @@ class RelayServer:
                 **({"journal_order_state": "unsupported"} if journal_order else {}),
             }
         detail = {
-            "entries": visible_transcript_rows([json.loads(row.to_json()) for row in page.entries]),
+            "entries": stamp_invocation_starts(
+                visible_transcript_rows([json.loads(row.to_json()) for row in page.entries])
+            ),
             "has_more": page.has_more,
             "cursor_missing": page.reconciled,
             "has_newer": page.has_newer,
@@ -12715,7 +13573,10 @@ class RelayServer:
         with self._page_loop_lock:
             loop = self._page_loop_locked()
             future = asyncio.run_coroutine_threadsafe(
-                load_transcript_page(str(directory), before_id=before_id, limit=limit), loop
+                load_transcript_page(
+                    str(directory), before_id=before_id, limit=limit, visible_only=True
+                ),
+                loop,
             )
         return future.result(timeout=SESSION_HISTORY_PAGE_READ_BOUND_S)
 
@@ -13657,6 +14518,8 @@ class RelayServer:
 
     def _stream_pump(self, stream: _Stream) -> None:
         """Push the owner's frames to the opening relay until either end goes."""
+        from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES
+
         dialect = stream.dial
         assert dialect is not None
         while not stream.closed and not self._stop.is_set():
@@ -13665,7 +14528,28 @@ class RelayServer:
                 if dialect.eof:
                     break
                 continue
-            if stream.link is None or not stream.link.send(
+            link = stream.link
+            if link is None:
+                break
+            data = frame.get("data")
+            if (
+                frame.get("op") == "event"
+                and isinstance(data, dict)
+                and data.get("type") == "notice"
+                and data.get("code") in TEAM_RESTORE_NOTICE_CODES
+            ):
+                # The attach grant was captured at open. Use the current grant
+                # and owner scope, just as a fresh transcript read does. This
+                # isn't atomic with the send/transport queue and doesn't fence
+                # other stream frames (including the generic prompt reply).
+                try:
+                    self.authorizer.check(
+                        link.context,
+                        {"op": "net_session_history", "session_id": stream.session_id},
+                    )
+                except Refusal:
+                    continue
+            if not link.send(
                 {"op": "net_stream", "action": "push", "stream": stream.stream_id, "frame": frame}
             ):
                 break
@@ -13764,22 +14648,31 @@ class RelayServer:
         deadline) behind a budget-limited listing probe dials for itself after a
         failure rather than inheriting a claim about someone else's clock.
         """
+
         found = self._link_for(device_id)
         if found is not None:
             return found, "", []
         if probe_timeout_s is not None and probe_timeout_s <= 0:
             return None, NOT_ATTEMPTED_REASON, []
         deadline = None if probe_timeout_s is None else time.monotonic() + probe_timeout_s
-        key = (device_id, network_id)
+        # Key primary single-flight dials on device_id (matching _link_for) so
+        # concurrent callers share a successful link or an all-network dial
+        # without launching duplicate parallel dials. If a narrower network_id
+        # leader fails, a waiter asking for a different network_id (or None)
+        # retries once under its own scoped flight key rather than inheriting
+        # the narrower network's refusal.
+        key = device_id
+        retried_own_scope = False
         while True:
+            found = self._link_for(device_id)
+            if found is not None:
+                return found, "", []
             with _DIAL_FLIGHTS_LOCK:
-                flights: dict[tuple[str, str | None], _DialFlight] = self.__dict__.setdefault(
-                    "_dial_flights", {}
-                )
+                flights: dict[str, _DialFlight] = self.__dict__.setdefault("_dial_flights", {})
                 flight = flights.get(key)
                 leading = flight is None
                 if leading:
-                    flight = _DialFlight(deadline=deadline)
+                    flight = _DialFlight(deadline=deadline, network_id=network_id)
                     flights[key] = flight
             assert flight is not None
             if leading:
@@ -13810,6 +14703,17 @@ class RelayServer:
                 return self._link_for(device_id) or link, "", list(attempts)
             if flight.deadline is not None and deadline is None:
                 continue  # a listing's budget ran out; this caller has none, so it dials
+            if (
+                not retried_own_scope
+                and flight.network_id is not None
+                and flight.network_id != network_id
+            ):
+                # Leader probed only a narrower explicit network; retry under
+                # this caller's own network scope so we neither inherit an
+                # unrelated not_a_member refusal nor spin behind it.
+                retried_own_scope = True
+                key = f"{device_id}\x00{network_id or '*'}"
+                continue
             return None, reason, list(attempts)
 
     def _dial_for_link(
@@ -14044,6 +14948,14 @@ class RelayServer:
                         if reply is not None and reply.get("op") == "error"
                         else {}
                     ),
+                    # NO REPLY IS NOT A REFUSAL (PR #4956 review W2-M1). The frame
+                    # went out on a live link and the owner relay never answered,
+                    # so the owner may or may not have acted on it. Without a typed
+                    # marker this read exactly like an owner runtime's own uncoded
+                    # error push, and the mesh send queue dropped an accepted
+                    # message as "refused". Positive and set ONLY here, by this
+                    # relay; ``route_stream_push`` strips it from peer pushes.
+                    **({"mesh_no_reply": True} if reply is None else {}),
                 }
             )
             self._close_stream(stream.stream_id, cause="peer-stopped-answering")
@@ -14081,6 +14993,12 @@ class RelayServer:
             return False
         payload = frame.get("frame")
         if isinstance(payload, dict):
+            # ``mesh_no_reply`` is THIS relay's own transport fact (see
+            # ``_forward_stream_frame``). A peer's push must never carry it, or an
+            # owner could turn its own refusal into "no answer" and be retried for
+            # a day: a shallow copy without the reserved key, before any write.
+            if "mesh_no_reply" in payload:
+                payload = {k: v for k, v in payload.items() if k != "mesh_no_reply"}
             stream.write_to_viewer(payload)
         return True
 
@@ -14453,7 +15371,13 @@ class RelayServer:
         return answer in ("y", "yes")
 
     def _run_pair_listener(
-        self, sock: socket.socket, handshake: Handshake, result: Any, peer_addr: str
+        self,
+        sock: socket.socket,
+        handshake: Handshake,
+        result: Any,
+        peer_addr: str,
+        *,
+        redeemed_source_slot: ExitStack | None = None,
     ) -> None:
         """The inviter's half of the human step, then admission.
 
@@ -14522,6 +15446,10 @@ class RelayServer:
                     "the inviting device is already handling as many pairings as it allows "
                     "at once; nothing was spent — try again in a minute with the same token",
                 )
+            if redeemed_source_slot is not None:
+                # Reclassify only source occupancy now that both proofs are in
+                # hand. The aggregate permit and reload blocker stay with the worker.
+                redeemed_source_slot.close()
             # THE SHARE LIST IS THE FIRST SEALED RECORD (§2.3): sent before anything
             # waits on a human, so both ends can show the same list before either
             # person commits. Inside this try on purpose — a socket that dies sending
@@ -14930,8 +15858,11 @@ class RelayServer:
             # (S-R1-3): the refusal handler above may already have released the invite,
             # so a new ceremony can have parked the same key by the time this runs.
             if holds_slot:
-                self._clear_ceremony(result.network_id, invite_id, ceremony)
-                self._free_pair_slot()
+                try:
+                    self._clear_ceremony(result.network_id, invite_id, ceremony)
+                finally:
+                    # A store failure must not leak a parked-ceremony slot.
+                    self._free_pair_slot()
 
     def _take_pair_slot(self) -> bool:
         """Reserve one parked-ceremony slot; ``False`` when the cap is reached."""
@@ -15908,12 +16839,21 @@ class RelayServer:
             # THE CODE CROSSES THIS BOUNDARY TOO. A --json consumer branches on it
             # and the sentence is for the person; the same two-parts discipline
             # MeshRefusal states, kept all the way out to the CLI.
-            return {
+            failure: dict[str, Any] = {
                 "op": "error",
                 "req": req,
                 "code": refusal.code,
                 "message": refusal.sentence,
             }
+            # NO AUTHORITATIVE PEER REPLY (PR #4956 review W2-m2): THIS relay had
+            # no link, or sent and heard nothing back. It does NOT prove the
+            # request was sent — only that the peer did not answer it. Decided by
+            # TYPE at this one serialization point, never by code: a peer's own
+            # returned ``peer_unreachable`` is a plain MeshRefusal and stays
+            # unmarked, so the send queue reads it as an answer, not silence.
+            if isinstance(refusal, (_PeerNoReply, _PeerNotAsked)):
+                failure["mesh_no_reply"] = True
+            return failure
 
     def _control_handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         return {
@@ -17028,13 +17968,20 @@ class RelayServer:
         """
         link = self._ensure_link(self._resolve_peer(peer))
         if link is None:
-            raise MeshRefusal(
+            raise _PeerNotAsked(
                 "peer_unreachable",
                 f"{self._peer_label(peer)} cannot be reached from this device right now, "
                 "so it was not asked",
             )
+        return self._call_peer_link(link, op, peer, timeout=timeout, **fields)
+
+    def _call_peer_link(
+        self, link: PeerLink, op: str, peer: str, /, *, timeout: float | None = None, **fields: Any
+    ) -> dict[str, Any]:
+        """Use this exact link without resolving or dialing a second device."""
+        request = {"op": op, "req": self._next_relay_req(), "locality": "remote", **fields}
         reply = link.request(
-            {"op": op, "req": self._next_relay_req(), "locality": "remote", **fields},
+            request,
             timeout=(engage_hop_bound_s(self.settings.op_wait_s) if timeout is None else timeout),
         )
         if reply is None:
@@ -17595,10 +18542,57 @@ class RelayServer:
         limit = validate_history_limit(frame.get("limit"))
         mobile_read = frame.get("mobile_session_read")
         if mobile_read is not None:
-            from local_operator.mobile.remote_sessions import validate_read
+            from local_operator.mobile.remote_sessions import (
+                JOURNAL_HISTORY,
+                validate_read,
+            )
+            from local_operator.notification_claims import (
+                TEAM_NOT_ATTACHED_SOURCE_FIELD,
+                team_restore_source,
+            )
+            from local_operator.notifications.team_restore import (
+                receives_team_restore_from,
+            )
 
+            fixed_link = None
+            peer = str(frame.get("peer") or "")
+            if TEAM_NOT_ATTACHED_SOURCE_FIELD in frame:
+                # This is LOCAL control only. Never send the source slot to a
+                # peer, or let the name resolver substitute a device whose label
+                # happens to be the ID of a removed issuer.
+                frame = dict(frame)
+                source = team_restore_source(frame.pop(TEAM_NOT_ATTACHED_SOURCE_FIELD))
+                if (
+                    source is None
+                    or source.device_id != peer
+                    or mobile_read not in ("history", JOURNAL_HISTORY)
+                    or not receives_team_restore_from(self.root, source, self.identity.device_id)
+                ):
+                    raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
+                fixed_link = self._link_for(peer, network_id=source.network_id)
+                if fixed_link is not None:
+                    link_source = self._team_restore_link_source(fixed_link)
+                    if link_source != source and (
+                        link_source is not None or not fixed_link.closing
+                    ):
+                        raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
+                if fixed_link is None or fixed_link.closing:
+                    # A link can disappear (even during source qualification)
+                    # after the catalogue proved the receipt. That is not a
+                    # refusal of VIEW, and must never enter the generic resolver.
+                    try:
+                        validate_read(frame)
+                    except MeshRefusal:
+                        # Only a well-formed read gets the transport classification.
+                        raise MeshRefusal(
+                            "not_authorised", "team restore receipt is unavailable"
+                        ) from None
+                    raise _PeerNotAsked(
+                        "peer_unreachable",
+                        f"{peer} cannot be reached from this device right now, so it was not asked",
+                    )
             validate_read(frame)
-            link = self._ensure_link(self._resolve_peer(str(frame.get("peer") or "")))
+            link = fixed_link or self._ensure_link(self._resolve_peer(peer))
             if link is not None and "mobile-session-read-v1" not in link.capabilities:
                 raise MeshRefusal("unsupported", "mobile-session-read-v1")
             # An owner predating supplement bytes is NAMED (409 remote_unsupported,
@@ -17610,29 +18604,30 @@ class RelayServer:
                 and wire.MOBILE_SESSION_SUPPLEMENTS_V1 not in link.capabilities
             ):
                 raise MeshRefusal("unsupported", wire.MOBILE_SESSION_SUPPLEMENTS_V1)
-            return self._local_peer_call(
-                "net_session_history",
-                str(frame.get("peer") or ""),
-                timeout=session_history_hop_bound_s(),
+            fields = {
+                key: frame[key]
+                for key in (
+                    "before_id",
+                    "after_id",
+                    "entry_id",
+                    "ref",
+                    "index",
+                    "kind",
+                    "offset",
+                    "length",
+                    "expected_media_id",
+                )
+                if key in frame
+            }
+            fields.update(
                 session_id=str(frame.get("session_id") or ""),
                 mobile_session_read=mobile_read,
                 limit=limit,
-                **{
-                    key: frame[key]
-                    for key in (
-                        "before_id",
-                        "after_id",
-                        "entry_id",
-                        "ref",
-                        "index",
-                        "kind",
-                        "offset",
-                        "length",
-                        "expected_media_id",
-                    )
-                    if key in frame
-                },
+                timeout=session_history_hop_bound_s(),
             )
+            if fixed_link is not None:
+                return self._call_peer_link(fixed_link, "net_session_history", peer, **fields)
+            return self._local_peer_call("net_session_history", peer, **fields)
         open_frame = validate_open_frame(frame.get("open_frame"))
         journal_order, order_ids = validate_journal_order(
             frame.get("journal_order"), frame.get("order_ids")
@@ -17757,6 +18752,153 @@ class RelayServer:
             "record": row,
         }
 
+    @staticmethod
+    def _team_restore_link_source(link: PeerLink) -> TeamRestoreSource | None:
+        caps = {
+            wire.OPERATOR_BINDING_V1,
+            wire.REMOTE_ATTENTION_V1,
+            wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V2,
+        }
+        if (
+            not caps <= link.capabilities
+            or not caps <= link.local_capabilities
+            or not link.peer_verified
+            or link.phase != "member"
+            or not link.alive
+            or link.closing
+        ):
+            return None
+        return TeamRestoreSource(link.device_id, link.network_id, link.epoch)
+
+    def _current_team_restore_recipient(self, link: PeerLink) -> bool:
+        from local_operator.network.operator_binding import unique_operator_device
+        from local_operator.notifications.team_restore import (
+            current_team_restore_record,
+        )
+
+        source = self._team_restore_link_source(link)
+        if source is None:
+            return False
+
+        def can_view() -> bool:
+            record = current_team_restore_record(self.root, source, self.identity.device_id)
+            if record is None:
+                return False
+            peer = next(m for m in record.members if m.device_id == source.device_id)
+            return {"list", "view"} <= set(peer.capabilities)
+
+        # An ordinary catalogue needs only LIST. The separate typed slot needs
+        # exact live VIEW and the sole anchor-bound recipient, even on a link
+        # whose initial membership or grants have since changed.
+        return (
+            can_view()
+            and unique_operator_device(self.root, source.network_id) == source.device_id
+            and self._team_restore_link_source(link) == source
+            and can_view()
+        )
+
+    def _finalize_team_restore_claims(self, link: PeerLink, rows: list[dict[str, Any]]) -> None:
+        """The writer may run after a handoff or grant change; strip just the slot."""
+        from local_operator.notification_claims import team_not_attached_block
+        from local_operator.notifications.store import NotificationStore
+        from local_operator.notifications.team_restore import TeamRestoreCustody
+
+        staged = [row for row in rows if TEAM_NOT_ATTACHED_FIELD in row]
+        try:
+            custody = TeamRestoreCustody.read(self.root)
+            claims = NotificationStore(self.root).current_team_restore_claims(
+                [row["session_id"] for row in staged]
+            )
+        except Exception:  # noqa: BLE001 — an unavailable typed read cannot close the link
+            for row in staged:
+                row.pop(TEAM_NOT_ATTACHED_FIELD, None)
+            return
+        for row in staged:
+            try:
+                session_id = row["session_id"]
+                current = (
+                    (claim := claims.get(session_id)) is not None
+                    and claim == team_not_attached_block(row[TEAM_NOT_ATTACHED_FIELD])
+                    and custody.matches(session_id, self.identity.device_id, sending=True)
+                )
+            except Exception:  # noqa: BLE001 — an unreadable slot is not a link failure
+                current = False
+            if not current:
+                row.pop(TEAM_NOT_ATTACHED_FIELD, None)
+        if not self._current_team_restore_recipient(link):
+            for row in staged:
+                row.pop(TEAM_NOT_ATTACHED_FIELD, None)
+
+    def _filter_team_restore_claims(self, link: PeerLink, rows: Sequence[dict[str, Any]]) -> None:
+        """Trust only authenticated hop metadata and locally scoped proof.
+
+        Authentication identifies the holder; it cannot prove that holder's
+        disk contents. A compromised holder can invent its own rows, so only
+        closed claims reach the commit-time custody check and per-holder quota.
+        """
+        from local_operator.notification_claims import (
+            TEAM_NOT_ATTACHED_KIND,
+            TEAM_NOT_ATTACHED_SOURCE_FIELD,
+            TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+            is_team_not_attached_key,
+            team_not_attached_block,
+        )
+        from local_operator.notifications.team_restore import receives_team_restore_from
+
+        def legacy_typed(block: Any) -> bool:
+            return isinstance(block, dict) and (
+                block.get("kind") == TEAM_NOT_ATTACHED_KIND
+                or (
+                    isinstance(key := block.get("key"), str)
+                    and (
+                        is_team_not_attached_key(key)
+                        or key.strip().startswith(TEAM_NOT_ATTACHED_STORAGE_PREFIX)
+                    )
+                )
+            )
+
+        source: TeamRestoreSource | None = None
+        checked = False
+        for row in rows:
+            # NEVER forward a peer-supplied assertion about the receiving hop.
+            row.pop(TEAM_NOT_ATTACHED_SOURCE_FIELD, None)
+            if isinstance(notices := row.get("notices"), list) and any(map(legacy_typed, notices)):
+                ordinary = [block for block in notices if not legacy_typed(block)]
+                if ordinary:
+                    row["notices"] = ordinary
+                else:
+                    row.pop("notices", None)
+            raw_claim = row.pop(TEAM_NOT_ATTACHED_FIELD, None)
+            session_id = row.get("session_id")
+            if team_not_attached_block(raw_claim) is None or not is_team_restore_session_id(
+                session_id
+            ):
+                continue
+            placement = row.get("placement")
+            if isinstance(placement, dict) and placement.get("home_device") not in (
+                None,
+                "",
+                link.device_id,
+            ):
+                continue  # The row disclaims local custody; never trust it as proof.
+            if not checked:
+                checked = True
+                try:
+                    captured = self._team_restore_link_source(link)
+                    if captured is not None and receives_team_restore_from(
+                        self.root, captured, self.identity.device_id
+                    ):
+                        source = captured
+                except Exception:  # noqa: BLE001 — proof or membership unavailable
+                    pass
+            if source is not None:
+                row[TEAM_NOT_ATTACHED_FIELD] = raw_claim
+                row[TEAM_NOT_ATTACHED_SOURCE_FIELD] = {
+                    "network_id": source.network_id,
+                    "device_id": source.device_id,
+                    "epoch": source.epoch,
+                }
+
     def _peer_catalog_rows_for(self, device_id: str, session_id: str) -> list[dict[str, Any]]:
         """``device_id``'s catalogue rows for ``session_id`` alone (0 or 1).
 
@@ -17828,6 +18970,7 @@ class RelayServer:
                 item["locality"] = "remote"
                 item["peer"] = block
                 rows.append(item)
+            self._filter_team_restore_claims(link, rows)
             return rows
         return []
 
@@ -17894,8 +19037,17 @@ class RelayServer:
         """
         peers: dict[str, dict[str, Any]] = {}
         sessions: list[dict[str, Any]] = []
+        attempted: set[tuple[str, str]] = set()
+        preferred_tried: set[str] = set()
         deadline = time.monotonic() + LISTING_PROBE_BUDGET_S
-        for record in store.list_networks(self.root):
+        records = store.list_networks(self.root)
+        proved: dict[str, list[str]] = {}
+        if not page and not only_device:
+            try:
+                proved = self._team_restore_catalog_networks(records)
+            except Exception:  # noqa: BLE001 — unproved routing cannot stop ordinary LIST
+                logger.debug("catalogue: team-restore route proof unavailable", exc_info=True)
+        for record in records:
             for member in record.active_members():
                 if member.device_id == self.identity.device_id:
                     continue
@@ -17913,9 +19065,18 @@ class RelayServer:
                 # field must never say. It dials the member's own recorded
                 # endpoints, so a dial-only install lists like any other.
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    link, unreachable_reason = None, NOT_ATTEMPTED_REASON
-                else:
+                link, unreachable_reason = None, NOT_ATTEMPTED_REASON
+                preferred = proved.get(member.device_id, ())
+                if preferred and member.device_id not in preferred_tried and remaining > 0:
+                    preferred_tried.add(member.device_id)
+                    # The existing dial flight deliberately returns ANY warm
+                    # link. Its network argument only narrows a cold dial; a
+                    # second inbound dial could evict the ordinary live link.
+                    link, unreachable_reason, _ = self._ensure_link_with_probe(
+                        member.device_id, network_id=preferred[0], probe_timeout_s=remaining
+                    )
+                    remaining = deadline - time.monotonic()
+                if link is None and remaining > 0:
                     link, unreachable_reason = self._ensure_link_with_reason(
                         member.device_id, probe_timeout_s=remaining
                     )
@@ -17943,6 +19104,7 @@ class RelayServer:
                 pages = bool(page) and wire.REMOTE_CATALOG_PAGE_V1 in link.capabilities
                 if pages and page is not None:
                     ask.update(page)
+                attempted.add((link.device_id, link.network_id))
                 reply = link.request(
                     ask,
                     timeout=max(0.5, min(self.settings.op_wait_s, deadline - time.monotonic())),
@@ -17970,6 +19132,8 @@ class RelayServer:
                     # reporting "it did not answer" while holding a reason is how a
                     # listing withholds the one fact the operator needs (QA round 1).
                     block["reachable"] = False
+                    # It ANSWERED: the send queue must not call it silent.
+                    block["answered"] = True
                     block["reason"] = str(reply.get("message") or "the peer refused the listing")[
                         :200
                     ]
@@ -17993,14 +19157,138 @@ class RelayServer:
                     search = detail.get("search")
                     if search in ("names", "content"):
                         block["search"] = search
+                reply_rows = []
                 for row in detail.get("sessions") or ():
                     if not isinstance(row, dict):
                         continue
                     item = dict(row)
                     item["locality"] = "remote"
                     item["peer"] = block
-                    sessions.append(item)
+                    reply_rows.append(item)
+                self._filter_team_restore_claims(link, reply_rows)
+                sessions.extend(reply_rows)
+        if proved:
+            try:
+                self._add_other_team_restore_claims(
+                    records, peers, sessions, attempted, deadline, proved
+                )
+            except Exception:  # noqa: BLE001 — a typed read cannot fail the ordinary listing
+                logger.debug("catalogue: additional team-restore read failed", exc_info=True)
         return peers, sessions
+
+    def _team_restore_catalog_networks(
+        self, records: Sequence[NetworkRecord]
+    ) -> dict[str, list[str]]:
+        """Exact local proof targets for peers with more than one shared network."""
+        from local_operator.network.operator_binding import (
+            bound_devices,
+            has_current_own_proof,
+        )
+
+        self_id = self.identity.device_id
+        by_network = {
+            record.network_id: {
+                m.device_id for m in record.active_members() if m.device_id != self_id
+            }
+            for record in records
+            if record.trust == "active" and not record.stale
+        }
+        counts: Counter[str] = Counter(
+            device for members in by_network.values() for device in members
+        )
+        shared = {device for device, count in counts.items() if count > 1}
+        targets: dict[str, list[str]] = {}
+        if not shared:
+            return targets
+        for network_id, members in by_network.items():
+            candidates = members & shared
+            if not candidates:
+                continue
+            for device in candidates & bound_devices(self.root, network_id):
+                if has_current_own_proof(self.root, network_id, for_device=device, self_id=self_id):
+                    targets.setdefault(device, []).append(network_id)
+        return targets
+
+    def _add_other_team_restore_claims(
+        self,
+        records: Sequence[NetworkRecord],
+        peers: dict[str, dict[str, Any]],
+        sessions: list[dict[str, Any]],
+        attempted: set[tuple[str, str]],
+        deadline: float,
+        proved: Mapping[str, Sequence[str]],
+    ) -> None:
+        """Overlay typed evidence from an already-live, exact-network link.
+
+        A second dial may evict the primary via the device identity fence.
+        Do not disrupt it or treat its different network as proved. Keep the
+        ordinary result, or use the sole successful reply if primary LIST failed.
+        """
+        from local_operator.notification_claims import TEAM_NOT_ATTACHED_SOURCE_FIELD
+
+        base = {(row["peer"]["device_id"], row.get("session_id")): row for row in sessions}
+        if not peers:
+            return
+        for record in records:
+            if time.monotonic() >= deadline:
+                return
+            if record.trust != "active" or record.stale:
+                continue
+            members = {m.device_id: m for m in record.active_members()}
+            candidates = {
+                d
+                for d in peers.keys() & members.keys() & proved.keys()
+                if record.network_id in proved[d] and (d, record.network_id) not in attempted
+            }
+            for device in sorted(candidates):
+                link = self._link_for(device, network_id=record.network_id)
+                if link is None or self._team_restore_link_source(link) is None:
+                    continue
+                attempted.add((device, record.network_id))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                reply = link.request(
+                    {"op": "net_catalog", "req": self._next_relay_req(), "locality": "remote"},
+                    timeout=min(self.settings.op_wait_s, remaining),
+                )
+                if (
+                    not reply
+                    or reply.get("op") != "ack"
+                    or not isinstance(reply.get("detail"), dict)
+                ):
+                    continue
+                rows = [
+                    dict(r) for r in reply["detail"].get("sessions") or () if isinstance(r, dict)
+                ]
+                self._filter_team_restore_claims(link, rows)
+                if not peers[device].get("reachable") and any(
+                    TEAM_NOT_ATTACHED_SOURCE_FIELD in row for row in rows
+                ):
+                    member = members[device]
+                    block = {
+                        "device_id": device,
+                        "name": member.name,
+                        "network_id": link.network_id,
+                        "reachable": True,
+                        "age_s": 0.0,
+                        "endpoints": list(member.endpoints),
+                        "reason": "",
+                    }
+                    peers[device] = block
+                    for row in rows:
+                        row["locality"] = "remote"
+                        row["peer"] = block
+                        sessions.append(row)
+                        base[device, row.get("session_id")] = row
+                    continue
+                for row in rows:
+                    if TEAM_NOT_ATTACHED_SOURCE_FIELD not in row:
+                        continue
+                    target = base.get((device, row["session_id"]))
+                    if target is not None and TEAM_NOT_ATTACHED_FIELD not in target:
+                        target[TEAM_NOT_ATTACHED_FIELD] = row[TEAM_NOT_ATTACHED_FIELD]
+                        target[TEAM_NOT_ATTACHED_SOURCE_FIELD] = row[TEAM_NOT_ATTACHED_SOURCE_FIELD]
 
     def _ctl_peer_session_rows(self, frame: dict[str, Any]) -> dict[str, Any]:
         """``peer_session_rows``: the federated listing, or a PAGED read of peers.
@@ -18038,26 +19326,20 @@ class RelayServer:
             "device_name": self._own_label(),
         }
 
-    def federated_rows(self) -> dict[str, Any]:
+    def federated_rows(self, *, include_local: bool = True) -> dict[str, Any]:
         """The federated listing: this device's rows plus every peer's (R6, §9).
 
-        Each row carries ``locality`` and, for a remote one, the peer block — the
-        two fields §9.2 pins. The MERGE is by construction here rather than by a
-        client comparison: a row is filed under the device that answered for it,
-        so no surface has to infer remoteness from an id's shape.
-
-        THE PEER SET IS REFRESHED FIRST, because a merge over a stale table
-        silently omits a device and its sessions: `--all-peers` returning three of
-        four peers as though that were the network is worse than an error, since an
-        operator acts on it (Q-R2-1). The refresh is also what the ``membership``
-        block reports, so the answer says how many peers agreed with the set.
+        Local rows are served through :meth:`local_session_rows` (cached under
+        :data:`CATALOG_CACHE_S`). Pass ``include_local=False`` when the caller
+        needs only remote peer rows.
         """
         rows: list[dict[str, Any]] = []
-        for row in self.local_session_rows():
-            item = dict(row)
-            item["locality"] = "local"
-            item["peer"] = None
-            rows.append(item)
+        if include_local:
+            for row in self.local_session_rows():
+                item = dict(row)
+                item["locality"] = "local"
+                item["peer"] = None
+                rows.append(item)
         # REFRESH OVER THE LINKS THAT EXIST, then let the fan-out dial (`_fan_out_catalog`
         # already probes every member it knows). One dial budget per listing: a listing
         # that both refreshed by dialling AND fanned out by dialling would pay the
@@ -18850,7 +20132,7 @@ def _not_implemented(op: str, owner: str) -> Any:
     )
 
 
-def _close_quietly(sock: socket.socket) -> None:
+def _close_quietly(sock: socket.socket | ws.WebSocketPeerSocket) -> None:
     try:
         sock.close()
     except OSError:

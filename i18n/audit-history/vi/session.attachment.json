@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "session.attachment",
-  "history_sha256": "e5a083f02c341807645fadd5a6f20459b4d5802186d9c203ec5f66d6e3c28503",
+  "history_sha256": "756f349de8dfca9ee9db07bae337b60fea376bd0242128a78755d4309e0a5138",
   "entries": [
     {
       "locale": "vi",
@@ -61,6 +61,82 @@
         "session.attachment.agent_unrestored",
         "session.attachment.refusal"
       ]
+    },
+    {
+      "locale": "vi",
+      "namespace": "session.attachment",
+      "source_sha256": "5c80848bbcc5f7c40e493e6053cda60adfc00a12c0812ec4326ce712bab0f7b9",
+      "target_sha256": "c5d12ff20ceadcbb224f6765f803b8c557aad875cc979e9409f5af59624e7302",
+      "context_sha256": "8e1cab7e7a2c74e3230eff9b9f8ac9ece259623faf6656ecbf1a6dc8a90ffb0d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session 4388109f30e9)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Wave 1: 3 new keys. Safe remedies, glossary, ICU and literal commands checked; no blocker/major. Rendered QA pending. No fallback reported.",
+      "keys_reviewed": [
+        "session.attachment.team_definition_changed",
+        "session.attachment.team_definition_missing",
+        "session.attachment.team_authority_missing"
+      ]
+    },
+    {
+      "locale": "vi",
+      "namespace": "session.attachment",
+      "source_sha256": "964f1148015b85f1b23e7b4c857f7bd8218bd0d43419991c4bc5e1cbb56dfd34",
+      "target_sha256": "04e94a8608c74873cbc93f7a5090f91ec2cfe8b7c0bd327c3fead749806d4823",
+      "context_sha256": "36b361edd8719fde349aeb339afab73e65c62b9bd292ee2b0d72b9735eecaaa9",
+      "translator": {
+        "agent": "i18n-translator (session 2744076f0b5d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session 6e4f3f28c70e)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "First independent audit (dd74b02d3cc1) passed the exact localized warning and NoticeBlock layout. Independent second audit (6e4f3f28c70e) confirmed semantics, operator-only recovery, no asserted missing/changed/send, and literal /team; no copy blockers or majors.",
+      "keys_reviewed": [
+        "session.attachment.team_restore_unverified"
+      ]
+    },
+    {
+      "locale": "vi",
+      "namespace": "session.attachment",
+      "source_sha256": "786b90b77f6562f4a9a3b2bfe32a1017ddc286026e7d49bcf93546d2b4383b88",
+      "context_sha256": "446142f39cb665ad5e0eb3144de6e19394a45bfec8a28b2f609cf5403253817a",
+      "target_sha256": "ef7554481be3bec6a695433ef424a1462b9da022da424b8e305590b070757931",
+      "translator": {
+        "agent": "i18n-translator (job 9068976cdee8; commit 71e47f0d81f3)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_definition_changed_here",
+        "session.attachment.team_authority_missing"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session 5c1e42a89a0d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "head": "41b676f7543dedcbf1805171e273b3afbb286e05",
+      "note": "Retained independent Wave 1 semantics, verified exact unchanged catalogue bytes and two-key parity in Wave 2. Distinct dated change and unverified authority; literal /team token and preformatted UTC preserved."
     }
   ]
 }

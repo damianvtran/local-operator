@@ -90,12 +90,9 @@ _ALLOWED: dict[str, str] = {
     "local_operator/network/sync.py::_verify_replica_against_cursor": (
         "replica dirs are outside sessions/ and are always written plain"
     ),
-    # The four below are archive-guarded ABOVE the stat: `_is_archived` skips an
+    # The two below are archive-guarded ABOVE the stat: `_is_archived` skips an
     # archived entry outright, and `build_anchor` answers None for one, so none of
     # these stats can see an archive.
-    "local_operator/session/index_prewarm.py::sessions_needing_warm": (
-        "_is_archived(entry) continues before this stat"
-    ),
     "local_operator/session/index_prewarm.py::_anchor_current": (
         "returns before the stat when the session is archived"
     ),

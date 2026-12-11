@@ -1,7 +1,7 @@
 /** One in-flow modal contract for drawers and sheets. Keeping inert background,
  * focus return/trap and the opening-pointer release guard together prevents a
  * destination drawer from behaving differently from an object action sheet. */
-import { useEffect, useRef, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
 
 export function useModalLayer({ open, onClose, onEscape, returnFocusRef, initialFocusRef }: {
     open: boolean;
@@ -22,7 +22,12 @@ export function useModalLayer({ open, onClose, onEscape, returnFocusRef, initial
 	const onEscapeRef = useRef(onEscape);
 	onEscapeRef.current = onEscape;
 
-	useEffect(() => {
+	/* Synchronous layout effect so background siblings carry `inert` and
+	   `aria-hidden="true"` (and focus / Escape containment are live) BEFORE the
+	   first paint and before any DOM MutationObserver microtask observes the
+	   dialog — closing the 1-frame / microtask window where background controls
+	   remained exposed alongside an open modal sheet. */
+	useLayoutEffect(() => {
 		if (!open) return;
 		const dialog = dialogRef.current;
 		if (!dialog) return;
@@ -133,7 +138,7 @@ export function useModalLayer({ open, onClose, onEscape, returnFocusRef, initial
 	   nothing armed past the next press. This also covers the ✕ and any action
 	   row a release click could land on, not just the scrim the defect was
 	   measured on. */
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (!open) return;
 		/* Pointer ids, "seen down since mount". The opening gesture's down
 		   happened before this effect existed, so its id is absent — the ghost.

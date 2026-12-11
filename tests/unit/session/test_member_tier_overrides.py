@@ -36,6 +36,8 @@ from local_operator.harness.types import (
     TextContent,
     ToolContext,
 )
+from local_operator.i18n.keys import session_attachment as attachment_copy
+from local_operator.i18n.messages import Msg, render_resolved
 from local_operator.network.move_team import (
     KEY,
     LOCAL_BINDING_NAME,
@@ -233,6 +235,7 @@ def make_session(
         stream_fn=stream,
         tools=[],
         transcript=Transcript(transcript or (tmp_path / "sess")),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
         team_registry=registry,
     )
@@ -1255,6 +1258,7 @@ async def test_legacy_attachment_needs_local_reattach_for_new_suggestions(
         stream_fn=stream,
         tools=[],
         transcript=Transcript(directory),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
         team_registry=teams,
         agent_registry=agents,
@@ -1350,6 +1354,28 @@ async def test_restore_a_cross_provider_tier_edit_reopens_on_the_snapshot_tier(
         await reopened.dispose()
 
 
+def _assert_restore_copy(session: Session, expected: Msg, key: str) -> None:
+    copy = session._unresolved_team_restore_copy
+    assert copy is not None
+    assert copy.code == f"session.attachment.{key}"
+    assert copy.params == {"team": "teamwork"}
+    assert session.attachment_restore_notice == render_resolved(expected)
+
+
+def _assert_restore_journal_issue(
+    session: Session, caplog: pytest.LogCaptureFixture, issue: str
+) -> None:
+    _assert_restore_copy(
+        session, attachment_copy.team_authority_missing(team="teamwork"), "team_authority_missing"
+    )
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "local_operator.network.move_team"
+        and record.getMessage().startswith("Team restore journal could not be verified:")
+    ] == [f"Team restore journal could not be verified: {issue}"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "members",
@@ -1382,8 +1408,11 @@ async def test_restore_a_roster_edit_beyond_tier_still_refuses(tmp_path, monkeyp
     try:
         assert not reopened.active_team_name and reopened.active_team is None
         assert reopened._unresolved_team == "teamwork"
-        notice = reopened.attachment_restore_notice or ""
-        assert "'teamwork'" in notice and notice.endswith("re-attach via /team"), notice
+        _assert_restore_copy(
+            reopened,
+            attachment_copy.team_definition_changed(team="teamwork"),
+            "team_definition_changed",
+        )
     finally:
         await reopened.dispose()
 
@@ -1404,6 +1433,7 @@ def _role_session(
         stream_fn=stream,
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
         team_registry=registry,
         agent_registry=agents,
@@ -1523,34 +1553,25 @@ def _edit_worker_row(agents: AgentRegistry, **fields: Any) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("edit", "refusal"),
+    "edit",
     [
         # model:/hosting: are PROVIDER AUTHORITY, not a live preference: only
         # ``effort`` is substituted on restore, so these must keep refusing.
         pytest.param(
-            lambda agents: _edit_worker_row(agents, model="elsewhere/far-model"),
-            "teamwork: role definition 'worker' differs from the recorded one; "
-            "re-attach via /team",
-            id="role-model",
+            lambda agents: _edit_worker_row(agents, model="elsewhere/far-model"), id="role-model"
         ),
         pytest.param(
-            lambda agents: _edit_worker_row(agents, hosting="elsewhere"),
-            "teamwork: role definition 'worker' differs from the recorded one; "
-            "re-attach via /team",
-            id="role-hosting",
+            lambda agents: _edit_worker_row(agents, hosting="elsewhere"), id="role-hosting"
         ),
         pytest.param(
-            lambda agents: _edit_worker(agents, tools=("bash", "read", "write")),
-            "teamwork: would grant tool pins: write; re-attach via /team",
-            id="tool-pin",
+            lambda agents: _edit_worker(agents, tools=("bash", "read", "write")), id="tool-pin"
         ),
     ],
 )
-async def test_restore_a_role_authority_edit_still_refuses(tmp_path, monkeypatch, edit, refusal):
+async def test_restore_a_role_authority_edit_still_refuses(tmp_path, monkeypatch, edit):
     """The boundary of the effort substitution: a role's model, hosting or a
     widened tool pin is authority, so the reopen refuses and the team stays
-    unresolved. The notice names the remedy ONCE: the role refusal already ends
-    with it, and the restore used to append it again.
+    unresolved. The localized notice does not disclose what changed.
 
     Negative control (run when this test was written): with the restore
     skipping ``_compare``, every case attaches and the ``not active_team_name``
@@ -1563,7 +1584,11 @@ async def test_restore_a_role_authority_edit_still_refuses(tmp_path, monkeypatch
     try:
         assert not reopened.active_team_name and reopened.active_team is None
         assert reopened._unresolved_team == "teamwork"
-        assert reopened.attachment_restore_notice == refusal
+        _assert_restore_copy(
+            reopened,
+            attachment_copy.team_definition_changed(team="teamwork"),
+            "team_definition_changed",
+        )
     finally:
         await reopened.dispose()
 
@@ -1582,56 +1607,67 @@ def _rewrite_binding(tmp_path: Path, mutate: Any) -> None:
     path.write_text(json.dumps(binding), "utf-8")
 
 
-_ROLE_REFUSAL = (
-    "teamwork: role definition 'worker' differs from the recorded one; re-attach via /team"
-)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mutate", "edited_effort"),
+    ("mutate", "edited_effort", "issue"),
     [
         # A journal claiming a tag the record never attested: substituting it
         # re-derives a digest the record does not carry, so the reopen refuses
         # even though the role itself was never edited.
         pytest.param(
-            lambda record: record[ROLE_EFFORTS_KEY].update(worker="med"), None, id="tampered"
+            lambda record: record[ROLE_EFFORTS_KEY].update(worker="med"),
+            None,
+            "role_effort_journal_unverified",
+            id="tampered",
         ),
         # A non-string tag is ignored (the live bytes are compared), so the
         # edited role refuses exactly as it did before the journal existed.
         pytest.param(
-            lambda record: record[ROLE_EFFORTS_KEY].update(worker=42), "med", id="malformed"
+            lambda record: record[ROLE_EFFORTS_KEY].update(worker=42),
+            "med",
+            "role_effort_journal_malformed",
+            id="malformed",
         ),
         # A binding written before the key existed gets no substitution: the
         # pre-existing refusal for any edited role tag.
-        pytest.param(lambda record: record.pop(ROLE_EFFORTS_KEY), "med", id="old-binding-no-key"),
+        pytest.param(
+            lambda record: record.pop(ROLE_EFFORTS_KEY),
+            "med",
+            "role_effort_journal_missing",
+            id="old-binding-no-key",
+        ),
     ],
 )
 async def test_restore_an_untrustworthy_role_effort_journal_refuses(
-    tmp_path, monkeypatch, mutate, edited_effort
+    tmp_path, monkeypatch, caplog, mutate, edited_effort, issue
 ):
+    caplog.set_level("DEBUG", logger="local_operator.network.move_team")
     registry, agents, stream = await _bind_role_and_store(
         tmp_path, monkeypatch, {"lo": LO, "med": MED}
     )
     _rewrite_binding(tmp_path, mutate)
     if edited_effort is not None:
         _edit_worker(agents, effort=edited_effort)
+    journal = tmp_path / "sess" / LOCAL_BINDING_NAME
+    before = journal.read_bytes()
     reopened = _role_session(tmp_path, registry, agents, stream)
     try:
         assert not reopened.active_team_name and reopened.active_team is None
         assert reopened._unresolved_team == "teamwork"
-        assert reopened.attachment_restore_notice == _ROLE_REFUSAL
+        _assert_restore_journal_issue(reopened, caplog, issue)
+        assert journal.read_bytes() == before
     finally:
         await reopened.dispose()
 
 
 @pytest.mark.asyncio
 async def test_restore_a_wrong_slot_count_tier_journal_refuses_an_edited_tier(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     """A recorded pair list whose length is not the row's member count is
     malformed: the row is compared as read, so a same-provider tier edit that a
     well-formed journal would admit refuses instead."""
+    caplog.set_level("DEBUG", logger="local_operator.network.move_team")
     config = tmp_path / "config"
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
     write_config(config, model_choice="model", models={"lo": LO, "med": MED})
@@ -1642,23 +1678,26 @@ async def test_restore_a_wrong_slot_count_tier_journal_refuses_an_edited_tier(
     _rewrite_binding(
         tmp_path, lambda record: record[MEMBER_TIERS_KEY].update(teamwork=[["lo", None]] * 2)
     )
+    journal = tmp_path / "sess" / LOCAL_BINDING_NAME
+    before = journal.read_bytes()
 
     registry.update_team(team.id, TeamEditFields(members=[TeamMember(role="worker", tier="med")]))
     reopened = _reopen(tmp_path, registry, stream)
     try:
         assert not reopened.active_team_name and reopened.active_team is None
         assert reopened._unresolved_team == "teamwork"
-        notice = reopened.attachment_restore_notice or ""
-        assert "'teamwork'" in notice and notice.endswith("re-attach via /team"), notice
+        _assert_restore_journal_issue(reopened, caplog, "member_tier_journal_wrong_slot_count")
+        assert journal.read_bytes() == before
     finally:
         await reopened.dispose()
 
 
 @pytest.mark.asyncio
-async def test_restore_a_same_provider_manager_effort_edit_reopens(tmp_path, monkeypatch):
+async def test_restore_a_same_provider_manager_effort_edit_reopens(tmp_path, monkeypatch, caplog):
     """The manager branch of ``_with_recorded_efforts``: the team's MANAGER role
     is journalled and substituted like any member role, so a same-provider tag
     edit on it reopens, and a tampered manager tag refuses."""
+    caplog.set_level("DEBUG", logger="local_operator.network.move_team")
     config = tmp_path / "config"
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
     write_config(config, model_choice="model", models={"lo": LO, "med": MED})
@@ -1690,13 +1729,15 @@ async def test_restore_a_same_provider_manager_effort_edit_reopens(tmp_path, mon
         await reopened.dispose()
 
     # The reopen re-journals the ATTESTED tag; claiming another one refuses.
+    journal = tmp_path / "sess" / LOCAL_BINDING_NAME
+    assert json.loads(journal.read_bytes())[KEY][ROLE_EFFORTS_KEY]["lead"] == "lo"
     _rewrite_binding(tmp_path, lambda record: record[ROLE_EFFORTS_KEY].update(lead="hi"))
+    before = journal.read_bytes()
     tampered = _role_session(tmp_path, registry, agents, stream)
     try:
         assert not tampered.active_team_name and tampered._unresolved_team == "teamwork"
-        assert "role definition 'lead' differs from the recorded one" in (
-            tampered.attachment_restore_notice or ""
-        ), tampered.attachment_restore_notice
+        _assert_restore_journal_issue(tampered, caplog, "role_effort_journal_unverified")
+        assert journal.read_bytes() == before
     finally:
         await tampered.dispose()
 

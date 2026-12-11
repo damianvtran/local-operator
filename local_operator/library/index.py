@@ -196,6 +196,12 @@ class Asset:
     #: ``{device_id, device_name}`` when every occurrence is a PEER session's
     #: (remote files parity §5), else ``None``.
     remote: dict[str, str] | None = None
+    #: Exact aggregate timestamps and distinct session count from ``idx_assets``
+    #: when hydrated from SQLite (listings cap ``occurrences`` to top 5 most
+    #: recent, so deriving these from the capped slice would lose accuracy).
+    stored_first_ts: float | None = field(default=None, repr=False, compare=False)
+    stored_last_ts: float | None = field(default=None, repr=False, compare=False)
+    stored_session_count: int | None = field(default=None, repr=False, compare=False)
 
     @property
     def origin(self) -> str:
@@ -211,13 +217,23 @@ class Asset:
 
     @property
     def first_ts(self) -> float:
+        if self.stored_first_ts is not None:
+            return self.stored_first_ts
         values = [o.first_ts for o in self.occurrences if o.first_ts]
         return min(values) if values else 0.0
 
     @property
     def last_ts(self) -> float:
+        if self.stored_last_ts is not None:
+            return self.stored_last_ts
         values = [o.last_ts for o in self.occurrences if o.last_ts]
         return max(values) if values else 0.0
+
+    @property
+    def session_count(self) -> int:
+        if self.stored_session_count is not None:
+            return self.stored_session_count
+        return len({o.session_id for o in self.occurrences})
 
     @property
     def session_titles(self) -> list[str]:
@@ -503,11 +519,22 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _signature(session_dir: Path) -> dict[str, int | float] | None:
-    """Cheap journal identity. Same fields the scanner's ledger compares."""
+    """Cheap journal identity. Same fields the scanner's ledger compares.
+
+    Stats the physical ``transcript.jsonl`` or compressed archive directly so
+    signature checks never decompress archived sessions into the bounded LRU
+    cache (which caused continuous eviction / inode-churn loops on stores with
+    more than ``CACHE_MAX_ENTRIES`` archived sessions).
+    """
+    from local_operator.session import compression
+
     try:
-        info = ledger.transcript_path(session_dir).stat()
+        observed = compression.observe_transcript_source(session_dir)
     except OSError:
         return None
+    if observed is None:
+        return None
+    _name, info = observed
     return {
         "size": int(info.st_size),
         "mtime": float(info.st_mtime),

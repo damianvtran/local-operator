@@ -356,6 +356,13 @@ _EFFORT_TABLE: tuple[tuple[re.Pattern[str], EffortSupport], ...] = (
         re.compile(r"(?:^|/)muse-(?:wonder-1\.0|spark-1\.3)$"),
         EffortSupport(("minimal", "low", "medium", "high", "xhigh", "max")),
     ),
+    # dev.meta.ai/docs/muse-ember (read 2026-12-09): "``minimal`` to ``max`` on
+    # every version; the default is ``max``" -- a FAMILY-wide default, so it is
+    # seeded (sending ``max`` is what omitting the field already does there).
+    (
+        re.compile(r"(?:^|/)muse-ember-1\.[01]$"),
+        EffortSupport(("minimal", "low", "medium", "high", "xhigh", "max"), default="max"),
+    ),
     # 4.5: the generation that introduced `effort`, and the ONE arm written as a
     # tier rather than a generation range. The doc lists exactly one 4.5 model as
     # supporting it — `claude-opus-4-5-20251101` — and the repo ships
@@ -441,6 +448,11 @@ def supported_efforts(model_id: str, provider: str | None = None) -> tuple[str, 
     nothing to cycle, ``/effort`` says so, and no key reaches the wire.
     ``provider`` gates hosting-restricted arms (see :func:`effort_support`).
     """
+    if provider == "google-ai-ultra":
+        from local_operator.model.google_ai_ultra import MODELS
+
+        model = MODELS.get(model_id)
+        return model.thinking_levels if model else ()
     support = effort_support(model_id, provider)
     return support.levels if support is not None else ()
 
@@ -455,6 +467,11 @@ def default_effort(model_id: str, provider: str | None = None) -> str | None:
     seed changes no behaviour and only stops the band from understating what is
     already happening.
     """
+    if provider == "google-ai-ultra":
+        from local_operator.model.google_ai_ultra import MODELS
+
+        model = MODELS.get(model_id)
+        return model.default_thinking if model else None
     support = effort_support(model_id, provider)
     return support.default if support is not None else None
 

@@ -551,14 +551,30 @@ def test_four_real_ceremonies_fill_the_cap_and_a_fifth_is_busy(
         _mint_invite(server_a, store.load(record.network_id, server_a.root)) for _ in range(5)
     ]
     release, _typed = _hold_the_joiner(monkeypatch)
-    joins = [
-        _join_in_thread(server_b, host=host, port=port, token=token, envelope=envelope)
-        for token, envelope in minted[:4]
-    ]
+    source = relay.preauth_source_key((host, port))
+    joins: list[tuple[threading.Thread, dict[str, Any]]] = []
     try:
-        deadline = time.time() + 20
-        while time.time() < deadline and server_a._pair_parked < 4:  # noqa: SLF001
-            time.sleep(0.05)
+        # Park each ceremony sequentially until it holds a ceremony slot and has
+        # handed off its pre-auth source reservation: launching all four
+        # unauthenticated TCP connects from one loopback IP at t=0 races against
+        # DEFAULT_MAX_HANDSHAKES_PER_SOURCE (3) before sockets 1..3 finish invite
+        # verification. Pacing setup exercises both the per-source handoff and the
+        # global PAIR_PARKED_CEREMONY_CAP (4) without weakening either limit.
+        for parked, (token, envelope) in enumerate(minted[:4], start=1):
+            thread, out = _join_in_thread(
+                server_b, host=host, port=port, token=token, envelope=envelope
+            )
+            joins.append((thread, out))
+            deadline = time.time() + 20
+            while (
+                time.time() < deadline
+                and thread.is_alive()
+                and (
+                    server_a._pair_parked < parked  # noqa: SLF001
+                    or server_a._preauth.inflight(source) > 0  # noqa: SLF001
+                )
+            ):
+                time.sleep(0.05)
         assert server_a._pair_parked == relay.PAIR_PARKED_CEREMONY_CAP  # noqa: SLF001
         token, envelope = minted[4]
         with pytest.raises(types.MeshRefusal) as excinfo:

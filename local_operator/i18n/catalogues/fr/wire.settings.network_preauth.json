@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_preauth.first_byte_timeout_s.help": "Secondes pendant lesquelles une nouvelle connexion peut rester silencieuse avant d’être fermée. Ce délai est inclus dans la limite de temps du handshake et ne s’y ajoute pas. 0 désactive ce délai.",
+  "wire.settings.network_preauth.first_byte_timeout_s.label": "Délai du premier octet",
+  "wire.settings.network_preauth.max_handshakes_per_source.help": "Connexions non authentifiées qu’une adresse peut garder simultanément. Cette limite est maintenue sous le plafond de handshakes simultanés afin qu’aucune adresse ne puisse le remplir seule ; tout dépassement de cette limite est abandonné dès l’acceptation, sans trame de réponse.",
+  "wire.settings.network_preauth.max_handshakes_per_source.label": "Handshakes par source"
+}

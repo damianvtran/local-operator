@@ -16,8 +16,10 @@ because the answer ``has_any_network`` gives is the thing the desktop acts on.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
@@ -90,6 +92,122 @@ def _stop_library_writers(root: Path) -> None:
     assert (
         worker._thumb_thread is None or not worker._thumb_thread.is_alive()
     ), "isolated-root thumbnail worker did not join"
+
+
+def _same_root(candidate: str | Path, target: Path) -> bool:
+    try:
+        return Path(candidate).resolve() == target
+    except OSError:
+        return False
+
+
+async def _quiesce_boot_index_work(target: Path, limit_s: float = 10.0) -> None:
+    """Drain boot prewarm / transcript-index tasks and cancel read-model timers for ``target``."""
+    from local_operator.session import index_prewarm, index_read_model, transcript_index
+
+    loop = asyncio.get_running_loop()
+    prewarm_tasks = [t for t in list(index_prewarm._TASKS) if t.get_loop() is loop]
+    if prewarm_tasks:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*prewarm_tasks, return_exceptions=True), timeout=limit_s
+            )
+        except asyncio.TimeoutError:
+            for task in prewarm_tasks:
+                task.cancel()
+            await asyncio.gather(*prewarm_tasks, return_exceptions=True)
+
+    in_flight = [
+        task
+        for key, (task_loop, task) in list(transcript_index._IN_FLIGHT.items())
+        if task_loop is loop and _same_root(key[0], target)
+    ]
+    if in_flight:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*in_flight, return_exceptions=True), timeout=limit_s
+            )
+        except asyncio.TimeoutError:
+            for task in in_flight:
+                task.cancel()
+            await asyncio.gather(*in_flight, return_exceptions=True)
+
+    for key in list(index_read_model._TIMERS):
+        if _same_root(key[0], target):
+            handle = index_read_model._TIMERS.pop(key, None)
+            if handle is not None:
+                handle.cancel()
+    for key in list(index_read_model._PENDING):
+        if _same_root(key[0], target):
+            index_read_model._PENDING.pop(key, None)
+
+
+def _stop_boot_read_model_writers(root: Path, portal: Any, *, limit_s: float = 10.0) -> None:
+    """Drain boot-scheduled index prewarm and read-model writers for ``root`` ONLY.
+
+    ``TestClient`` lifespan calls ``start_index_prewarm(config_dir)`` eagerly
+    before ``yield``. Under CI load, boot sessions (``aida``, ``librarian``)
+    can land before ``warm_index_cache`` finishes scanning; the prewarm then
+    refreshes their transcript index and arms a 2-second idle timer in
+    ``index_read_model._TIMERS`` that spawns ``read-model-<sid>`` mid-sweep,
+    creating ``cache/transcript_index/read-models/<sid>/{.build.lock,*.sqlite,
+    latest.json}`` inside an unrelated GET's before/after snapshot.
+
+    Runs strictly BEFORE the route baseline and touches only work scoped to
+    ``root.resolve()`` on this client's event loop, so any read-model write
+    triggered BY a route under test still runs inside that route's window and
+    fails the comparison.
+    """
+    from local_operator.session import index_read_model
+
+    target = root.resolve()
+    portal.call(_quiesce_boot_index_work, target, limit_s)
+
+    deadline = time.monotonic() + limit_s
+    session_ids: set[str] = set()
+    sessions_dir = target / "sessions"
+    if sessions_dir.is_dir():
+        session_ids.update(p.name for p in sessions_dir.iterdir() if p.is_dir())
+    with index_read_model._MEMO_LOCK:
+        for key in index_read_model._BUILDING:
+            if _same_root(key[0], target):
+                session_ids.add(key[1])
+
+    target_thread_names = {f"read-model-{sid}" for sid in session_ids}
+    if target_thread_names:
+        for thread in list(threading.enumerate()):
+            if thread.name in target_thread_names and thread.is_alive():
+                remaining = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=remaining)
+                assert not thread.is_alive(), f"isolated-root {thread.name} did not join"
+
+    while True:
+        with index_read_model._MEMO_LOCK:
+            still_building = [
+                key for key in index_read_model._BUILDING if _same_root(key[0], target)
+            ]
+        if not still_building:
+            return
+        assert (
+            time.monotonic() < deadline
+        ), f"isolated-root read-model build did not finish: {still_building}"
+        time.sleep(0.01)
+
+
+def _settle_boot_writers(root: Path, client: TestClient) -> None:
+    """Await lifespan boot tasks and stop boot-started background writers for ``root``."""
+    portal = client.portal
+    assert portal is not None
+    for task_name in ("aida_boot_task", "librarian_boot_task", "bridge_connector_boot_task"):
+        task = getattr(app.state, task_name, None)
+        if task is not None:
+            portal.call(_settle_boot_task, task)
+    org_hub_thread = getattr(app.state, "org_hub_boot_thread", None)
+    if org_hub_thread is not None:
+        org_hub_thread.join(timeout=10.0)
+        assert not org_hub_thread.is_alive(), "org hub boot thread did not join"
+    _stop_library_writers(root)
+    _stop_boot_read_model_writers(root, portal)
 
 
 NETWORK = "n_0123456789abcdef01234567"
@@ -223,14 +341,7 @@ def test_the_other_read_routes_do_not_create_the_run_plane_either(tmp_path, monk
         # made this sweep flaky. The wait is on the TASK itself, not a clock; a
         # bootstrap that cannot run is a log line in production, and here the
         # absence of a task (older layouts) is fine too.
-        for task_name in ("aida_boot_task", "librarian_boot_task"):
-            task = getattr(app.state, task_name, None)
-            if task is None:
-                continue
-            portal = client.portal
-            assert portal is not None
-            portal.call(_settle_boot_task, task)
-        _stop_library_writers(root)
+        _settle_boot_writers(root, client)
         for route in routes:
             # Taken PER ROUTE (review round 4, MINOR-2). Once, a second indexer
             # pass could still land inside a later route's window and read as that
@@ -258,21 +369,25 @@ def test_the_quiescence_barrier_does_not_hide_a_route_write(tmp_path, monkeypatc
     """
     root = _isolate(tmp_path, monkeypatch)
     with TestClient(app, headers={"Host": "127.0.0.1:1111"}) as client:
-        for task_name in ("aida_boot_task", "librarian_boot_task"):
-            task = getattr(app.state, task_name, None)
-            if task is None:
-                continue
-            portal = client.portal
-            assert portal is not None
-            portal.call(_settle_boot_task, task)
+        _settle_boot_writers(root, client)
         _settle_filesystem(root)
         before = _tree(root)
         (root / "cache" / "session_files").mkdir(parents=True, exist_ok=True)
         (root / "cache" / "session_files" / "aaaaaaaaaaaa.json").write_text("{}")
         (root / "library").mkdir(parents=True, exist_ok=True)
         (root / "library" / "library.sqlite3-wal").write_bytes(b"")
+        (root / "cache" / "transcript_index" / "read-models" / "aaaaaaaaaaaa").mkdir(
+            parents=True, exist_ok=True
+        )
+        (
+            root / "cache" / "transcript_index" / "read-models" / "aaaaaaaaaaaa" / "latest.json"
+        ).write_text("{}")
         after = _tree(root)
-        assert after != before, "a write inside the window went unreported"
+        created = set(after) - set(before)
+        assert {
+            "cache/session_files/aaaaaaaaaaaa.json",
+            "cache/transcript_index/read-models/aaaaaaaaaaaa/latest.json",
+        } <= created, f"a write inside the window went unreported: {sorted(created)}"
 
 
 def test_the_probe_and_the_vocabulary_still_read_a_real_network(tmp_path, monkeypatch) -> None:
@@ -310,8 +425,6 @@ def test_the_lifecycle_barrier_joins_a_paused_writer_only_for_its_root(
     A quiet-time guess cannot prove that this write happened before the baseline.
     Joining both real threads can, and must not stop a different root's workers.
     """
-    import threading
-
     from local_operator.library import indexer
 
     root = _isolate(tmp_path, monkeypatch)
@@ -347,3 +460,95 @@ def test_the_lifecycle_barrier_joins_a_paused_writer_only_for_its_root(
     finally:
         target.stop()
         other.stop()
+
+
+def test_the_lifecycle_barrier_cancels_boot_read_model_timers_only_for_its_root(
+    tmp_path, monkeypatch
+) -> None:
+    """Boot read-model timers and in-flight builds settle for this root only.
+
+    A timer armed during startup can fire 2 s later inside an unrelated GET.
+    The barrier must cancel that timer and join any already-started build
+    thread for ``root`` while leaving another root's pending timers intact.
+    """
+    from local_operator.session import index_read_model
+
+    root = _isolate(tmp_path, monkeypatch)
+    other_root = tmp_path / "other-root"
+    root_sid = "sid_root_boot"
+    other_sid = "sid_other_boot"
+    (root / "sessions" / root_sid).mkdir(parents=True, exist_ok=True)
+    root_key = (str(root), root_sid)
+    other_key = (str(other_root), other_sid)
+    fired: list[str] = []
+    build_started = threading.Event()
+    release_build = threading.Event()
+    build_finished = threading.Event()
+
+    def _in_flight_build() -> None:
+        with index_read_model._MEMO_LOCK:
+            index_read_model._BUILDING.add(root_key)
+        build_started.set()
+        try:
+            assert release_build.wait(timeout=10.0)
+            out = root / "cache" / "transcript_index" / "read-models" / root_sid / "latest.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text("{}", encoding="utf-8")
+        finally:
+            with index_read_model._MEMO_LOCK:
+                index_read_model._BUILDING.discard(root_key)
+            build_finished.set()
+
+    async def _arm_timers() -> asyncio.TimerHandle:
+        loop = asyncio.get_running_loop()
+        placeholder: Any = object()
+        root_handle = loop.call_later(0.5, lambda: fired.append("root"))
+        index_read_model._TIMERS[root_key] = root_handle
+        index_read_model._PENDING[root_key] = (root, placeholder, loop)
+        index_read_model._TIMERS[other_key] = loop.call_later(60.0, lambda: fired.append("other"))
+        index_read_model._PENDING[other_key] = (other_root, placeholder, loop)
+        return root_handle
+
+    async def _cleanup_timers() -> None:
+        for key in (root_key, other_key):
+            handle = index_read_model._TIMERS.pop(key, None)
+            if handle is not None:
+                handle.cancel()
+            index_read_model._PENDING.pop(key, None)
+
+    with TestClient(app, headers={"Host": "127.0.0.1:1111"}) as client:
+        portal = client.portal
+        assert portal is not None
+        _settle_boot_writers(root, client)
+        worker = threading.Thread(
+            target=_in_flight_build, name=f"read-model-{root_sid}", daemon=True
+        )
+        releaser = threading.Timer(0.1, release_build.set)
+        try:
+            # Start the in-flight build thread BEFORE arming the timer so thread
+            # startup scheduling cannot race the timer deadline.
+            worker.start()
+            assert build_started.wait(timeout=5.0)
+            root_handle = portal.call(_arm_timers)
+            # Release the in-flight build shortly after the barrier starts waiting
+            # so the test proves the barrier genuinely joins it rather than racing.
+            releaser.start()
+            _stop_boot_read_model_writers(root, portal)
+            assert build_finished.is_set()
+            assert not worker.is_alive()
+            assert (
+                root / "cache" / "transcript_index" / "read-models" / root_sid / "latest.json"
+            ).is_file()
+            assert root_handle.cancelled()
+            assert root_key not in index_read_model._TIMERS
+            assert root_key not in index_read_model._PENDING
+            assert other_key in index_read_model._TIMERS
+            assert other_key in index_read_model._PENDING
+            assert not index_read_model._TIMERS[other_key].cancelled()
+            assert fired == []
+        finally:
+            releaser.cancel()
+            release_build.set()
+            if worker.is_alive():
+                worker.join(timeout=5.0)
+            portal.call(_cleanup_timers)

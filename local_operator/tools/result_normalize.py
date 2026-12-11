@@ -1366,3 +1366,372 @@ def normalize_tool_text(
         except UnicodeEncodeError:
             return text
     return current
+
+
+_SNAPSHOT_TOOL_POSITIVE_WORDS: Final = frozenset(
+    {"snapshot", "tree", "dom", "a11y", "accessibility", "hierarchy"}
+)
+
+_SNAPSHOT_TOOL_EXCLUDED_WORDS: Final = frozenset(
+    {
+        "file",
+        "files",
+        "search",
+        "fetch",
+        "read",
+        "write",
+        "edit",
+        "diff",
+        "git",
+        "repo",
+        "directory",
+        "dir",
+        "folder",
+        "fs",
+        "sql",
+        "query",
+    }
+)
+
+
+def is_snapshot_tool(tool_name: str) -> bool:
+    """Whether an MCP tool's BARE name marks a UI/DOM/accessibility snapshot.
+
+    Uses the same whole-word tokenization as :func:`is_search_tool` on the bare
+    server tool name (never the ``mcp__<server>_<tool>`` label) so snapshot
+    line-diff elision applies to UI/DOM/a11y tree and snapshot tools while
+    never touching file reads, directory/git trees, web fetches, searches, or
+    database queries.
+    """
+    words = {word.lower() for word in _NAME_WORD.findall(tool_name)}
+    if not words or (words & _SNAPSHOT_TOOL_EXCLUDED_WORDS):
+        return False
+    return bool(words & _SNAPSHOT_TOOL_POSITIVE_WORDS)
+
+
+#: Minimum total lines required before repeated multi-line MCP snapshot text is
+#: eligible for line-diff elision against prior in-context snapshots.
+SNAPSHOT_DIFF_MIN_LINES = 20
+
+#: Minimum character length required before snapshot line-diff elision applies.
+SNAPSHOT_DIFF_MIN_CHARS = 1_500
+
+#: Minimum fraction of non-empty body lines that must match prior in-context
+#: snapshots before unchanged lines are collapsed.
+SNAPSHOT_DIFF_MIN_OVERLAP_RATIO = 0.50
+
+#: Minimum character savings required to emit a line-diffed snapshot instead of
+#: the full text, avoiding noisy markers for negligible savings.
+SNAPSHOT_DIFF_MIN_SAVED_CHARS = 800
+
+#: Maximum number of removed lines surfaced verbatim on a pure-deletion update;
+#: larger pure deletions emit the full snapshot so removals are never hidden.
+SNAPSHOT_DIFF_MAX_SURFACED_REMOVALS = 10
+
+_SNAPSHOT_EXCLUDED_PREFIXES: tuple[str, ...] = (
+    "{",
+    "[",
+    "<?xml",
+    "<!doctype",
+    "<html",
+    "```",
+    "~~~",
+    "---",
+    "diff --git",
+    "@@ ",
+    "url:",
+)
+
+
+def is_eligible_snapshot_text(text: str) -> bool:
+    """Whether ``text`` is a large, non-JSON multi-line snapshot safe to line-diff.
+
+    Deliberately excludes JSON objects/arrays, XML/HTML markup, YAML documents
+    (``---``), fenced code blocks (`` ``` `` or ``~~~``, even embedded below a
+    header), unified diffs, and URL-rendered web pages so structured payloads
+    or source files are never corrupted.
+    """
+    if not text or len(text) < SNAPSHOT_DIFF_MIN_CHARS:
+        return False
+    stripped = text.lstrip()
+    stripped_head = stripped[:16].lower()
+    if any(stripped_head.startswith(prefix) for prefix in _SNAPSHOT_EXCLUDED_PREFIXES):
+        return False
+    # Exclude XML/HTML tags (e.g. "<div", "<svg", "<root").
+    if (
+        stripped.startswith("<")
+        and len(stripped) > 1
+        and (stripped[1].isalpha() or stripped[1] in "?!")
+    ):
+        return False
+    lines = text.splitlines()
+    if len(lines) < SNAPSHOT_DIFF_MIN_LINES:
+        return False
+    # Exclude texts containing fenced code blocks or YAML document markers.
+    for line in lines:
+        s = line.lstrip()
+        if s.startswith(("```", "~~~")) or s.rstrip() == "---":
+            return False
+    non_empty_body = sum(1 for line in lines[1:] if line.strip())
+    return non_empty_body >= 10
+
+
+def snapshot_header_and_body_lines(text: str) -> tuple[str, tuple[str, ...]]:
+    """Return ``(first_line, non_empty_body_lines)`` for a multi-line snapshot."""
+    lines = text.splitlines()
+    if not lines:
+        return "", ()
+    return lines[0], tuple(line for line in lines[1:] if line.strip())
+
+
+def snapshot_exact_hash(text: str) -> str:
+    """Exact SHA-256 hex digest of an untruncated normalized snapshot string."""
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def elide_unchanged_snapshot_lines(
+    text: str,
+    *,
+    previous_header: str | None,
+    previous_lines: frozenset[str],
+    last_snapshot_lines: frozenset[str] | None = None,
+    last_exact_hash: str | None = None,
+    tool_name: str = "",
+) -> tuple[str, bool]:
+    """Collapse lines already shown in recent in-context snapshots of ``tool_name``.
+
+    Pure and deterministic given its inputs. Returns ``(output_text, changed)``:
+
+    * Emits the single-line identical-snapshot receipt ONLY when
+      ``last_exact_hash`` matches ``snapshot_exact_hash(text)`` (byte-for-byte
+      identical to the immediately preceding untruncated snapshot — never on
+      deletions, reorders, or duplicate-count shifts).
+    * Pure reorders (same line set in different order) return ``(text, False)``
+      so order changes are never hidden.
+    * Pure deletions (zero added lines, some lines removed from
+      ``last_snapshot_lines``) surface the exact removed lines when at most
+      :data:`SNAPSHOT_DIFF_MAX_SURFACED_REMOVALS` disappeared and savings reach
+      :data:`SNAPSHOT_DIFF_MIN_SAVED_CHARS`; otherwise return ``(text, False)``.
+    * Mixed updates with ``>= 50%`` overlap and ``>= 800`` chars saved keep the
+      header and every new/changed line in order, collapse runs of unchanged
+      lines, and note any removed-line count when lines disappeared.
+    """
+    if not previous_lines or not is_eligible_snapshot_text(text):
+        return text, False
+    lines = text.splitlines()
+    header = lines[0]
+    body = lines[1:]
+    non_empty = [line for line in body if line.strip()]
+    if not non_empty:
+        return text, False
+
+    label = f"{tool_name} " if tool_name else ""
+    # 1. Exact byte-for-byte match against immediately previous untruncated snapshot.
+    if last_exact_hash is not None and snapshot_exact_hash(text) == last_exact_hash:
+        receipt = (
+            f"[Unchanged snapshot: identical to previous {label}result in context "
+            f"({len(non_empty)} lines omitted)]"
+        )
+        if len(text) - len(receipt) >= SNAPSHOT_DIFF_MIN_SAVED_CHARS:
+            return receipt, True
+        return text, False
+
+    matched = sum(1 for line in non_empty if line in previous_lines)
+    if matched / len(non_empty) < SNAPSHOT_DIFF_MIN_OVERLAP_RATIO:
+        return text, False
+
+    current_set = frozenset(non_empty)
+    added_count = sum(1 for line in non_empty if line not in previous_lines)
+    removed_lines: list[str] = (
+        sorted(last_snapshot_lines - current_set) if last_snapshot_lines is not None else []
+    )
+
+    # 2. Pure reorder or duplicate-count shift (no new lines, no removed lines):
+    # keep full snapshot so ordering/multiplicity changes are never hidden.
+    if added_count == 0 and not removed_lines:
+        if previous_header is not None and header == previous_header:
+            return text, False
+        # Header changed while body lines are all present in recent history
+        # (e.g. returning to View A after View B): keep header + concise note.
+        if last_snapshot_lines is not None and current_set.issubset(last_snapshot_lines):
+            return text, False
+        out_lines = [
+            header,
+            f"[... {len(non_empty)} unchanged lines from recent "
+            f"{label}snapshot in context omitted ...]",
+        ]
+        candidate = "\n".join(out_lines)
+        if len(text) - len(candidate) >= SNAPSHOT_DIFF_MIN_SAVED_CHARS:
+            return candidate, True
+        return text, False
+
+    # 3. Pure deletion (no new lines, lines disappeared since immediately previous snapshot):
+    # surface the removed lines explicitly when small; otherwise emit full snapshot.
+    if added_count == 0 and removed_lines:
+        if len(removed_lines) > SNAPSHOT_DIFF_MAX_SURFACED_REMOVALS:
+            return text, False
+        plural = "s" if len(removed_lines) != 1 else ""
+        out_lines = [
+            header,
+            f"[Snapshot updated: {len(removed_lines)} line{plural} removed since previous "
+            f"{label}snapshot; {len(non_empty)} remaining lines unchanged in context]",
+            *[f"- {removed}" for removed in removed_lines],
+        ]
+        candidate = "\n".join(out_lines)
+        if len(text) - len(candidate) >= SNAPSHOT_DIFF_MIN_SAVED_CHARS:
+            return candidate, True
+        return text, False
+
+    # 4. Mixed update (new/changed lines present alongside unchanged lines).
+    out_lines = [header]
+    omitted_run = 0
+    for line in body:
+        if not line.strip():
+            if omitted_run == 0 and len(out_lines) > 1 and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+        if line in previous_lines:
+            omitted_run += 1
+            continue
+        if omitted_run > 0:
+            plural = "s" if omitted_run != 1 else ""
+            out_lines.append(
+                f"[... {omitted_run} unchanged line{plural} "
+                f"from previous {label}snapshot omitted ...]"
+            )
+            omitted_run = 0
+        out_lines.append(line)
+    if omitted_run > 0:
+        plural = "s" if omitted_run != 1 else ""
+        out_lines.append(
+            f"[... {omitted_run} unchanged line{plural} "
+            f"from previous {label}snapshot omitted ...]"
+        )
+    if removed_lines:
+        plural = "s" if len(removed_lines) != 1 else ""
+        out_lines.append(
+            f"[Note: {len(removed_lines)} line{plural} from previous "
+            f"{label}snapshot no longer present]"
+        )
+
+    candidate = "\n".join(out_lines)
+    if len(text) - len(candidate) < SNAPSHOT_DIFF_MIN_SAVED_CHARS:
+        return text, False
+    return candidate, True
+
+
+# ---------------------------------------------------------------------------
+# Terminal output hygiene (ANSI escape stripping + CR progress-bar collapse)
+# ---------------------------------------------------------------------------
+
+# Strip properly terminated single-line 7-bit/8-bit OSC/DCS/SOS/PM/APC
+# sequences, 7-bit/8-bit CSI sequences, charset designators, and lone two-byte
+# ESC sequences without touching printable text, tabs, ordinary CRLF line
+# endings, or subsequent lines after a truncated/unterminated sequence or stray
+# UTF-8 C1 character.
+_TERMINAL_ESCAPE_RE: Final = re.compile(
+    r"\x1b[\]PX^_][^\x07\x1b\r\n]*(?:\x07|\x1b\\)"
+    r"|[\x9d\x90\x98\x9e\x9f][^\x07\x1b\x9c\x9d\x90\x98\x9e\x9f\r\n]*(?:\x07|\x9c|\x1b\\)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*$"
+    r"|\x1b[ -/]+[0-~]"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x1b$"
+)
+
+
+#: Consecutive identical non-empty lines threshold for terminal noise collapse.
+#: Runs of 4+ identical lines (e.g., repeated GTK/DBus/ffmpeg/build warnings)
+#: collapse their middle occurrences into one marker line while keeping 1-3
+#: line repeats (structured code/diffs/tables) byte-identical.
+_REPEATED_LINE_RUN_THRESHOLD: Final = 4
+
+
+def _collapse_repeated_lines(text: str) -> str:
+    """Collapse runs of 4+ consecutive identical non-empty lines deterministically.
+
+    Keeps the first line verbatim and replaces the remaining ``count - 1``
+    identical copies with ``[... N repeated lines omitted ...]``. Blank lines
+    and existing omission markers are left untouched so the function is strictly
+    idempotent and preserves formatting/structure.
+    """
+    if "\n" not in text:
+        return text
+    lines = text.split("\n")
+    if len(lines) < _REPEATED_LINE_RUN_THRESHOLD:
+        return text
+    out: list[str] = []
+    changed = False
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or (
+            stripped.startswith("[... ") and stripped.endswith(" repeated lines omitted ...]")
+        ):
+            out.append(line)
+            i += 1
+            continue
+        j = i + 1
+        while j < n and lines[j] == line:
+            j += 1
+        run_len = j - i
+        if run_len >= _REPEATED_LINE_RUN_THRESHOLD:
+            out.append(line)
+            out.append(f"[... {run_len - 1} repeated lines omitted ...]")
+            changed = True
+        else:
+            out.extend(lines[i:j])
+        i = j
+    return "\n".join(out) if changed else text
+
+
+def clean_terminal_output(text: str) -> str:
+    """Strip ANSI escape noise, collapse CR progress bars and 4+ repeated lines.
+
+    Pure, deterministic, and idempotent. Normal lines without escape bytes,
+    internal ``\\r`` overwrites, or 4+ consecutive identical lines (including
+    ordinary ``\\r\\n`` CRLF line endings) are returned unchanged so source
+    code, diffs, and logs stay byte-identical while progress bars and
+    repetitive warning spam stop bloating cached tool results.
+    """
+    if not text:
+        return text
+
+    cleaned = text
+    if "\x1b" in cleaned or not cleaned.isascii():
+        cleaned = _TERMINAL_ESCAPE_RE.sub("", cleaned)
+
+    if "\r" in cleaned:
+        lines = cleaned.split("\n")
+        last_idx = len(lines) - 1
+        out_lines: list[str] = []
+        changed = False
+        for idx, line in enumerate(lines):
+            if "\r" not in line:
+                out_lines.append(line)
+                continue
+            # Only a trailing ``\r`` immediately preceding ``\n`` is a CRLF line ending;
+            # a bare trailing ``\r`` on the final line is a progress-bar carriage return.
+            had_crlf = idx < last_idx and line.endswith("\r")
+            body = line[:-1] if had_crlf else line
+            if "\r" not in body:
+                out_lines.append(line)
+                continue
+            # Internal CR overwrites: keep the final non-empty frame (or empty if
+            # every segment was cleared), matching what a real terminal displays.
+            segments = body.split("\r")
+            kept = ""
+            for seg in reversed(segments):
+                if seg:
+                    kept = seg
+                    break
+            out_lines.append(f"{kept}\r" if had_crlf else kept)
+            changed = True
+        if changed:
+            cleaned = "\n".join(out_lines)
+
+    return _collapse_repeated_lines(cleaned)

@@ -37,7 +37,7 @@ the destinations it knows about (the design has the client re-insert missing
 ids from the default), so the backend accepts any subset of the allow-list.
 Duplicates would make ``visible ++ more`` ambiguous — the same id would draw
 twice and a drag would have two valid answers — so they are refused rather
-than silently de-duplicated, and the 9-id bound falls out of uniqueness over
+than silently de-duplicated, and the size bound falls out of uniqueness over
 the allow-list.
 """
 
@@ -51,6 +51,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+
+from local_operator.config_writer import config_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +75,7 @@ SIDEBAR_DESTINATION_IDS: tuple[str, ...] = (
     # read, and the DEFAULT layout below — not this order — is what places the
     # row under Aida (decision D10).
     "notifications",
+    "plugins",
 )
 
 #: Today's arrangement, exactly (design §2). This is the answer for a missing
@@ -85,7 +88,7 @@ SIDEBAR_DESTINATION_IDS: tuple[str, ...] = (
 #: inserts the missing ``notifications`` id into its default region.
 DEFAULT_SIDEBAR_LAYOUT: dict[str, list[str]] = {
     "visible": ["aida", "notifications", "library", "projects", "agents", "browser"],
-    "more": ["schedules", "team-bridge", "agent-hub", "mesh"],
+    "more": ["schedules", "team-bridge", "agent-hub", "mesh", "plugins"],
 }
 
 #: One file, beside ``config.yml``, inside the config directory. A separate
@@ -135,7 +138,7 @@ class SidebarLayout(BaseModel):
         Unknown ids are refused rather than dropped: dropping them would let a
         client persist a layout it believes in while the backend stored
         something else. Duplicates are refused for the reason the module
-        docstring gives; the 9-id bound then follows, and is stated explicitly
+        docstring gives; the size bound then follows, and is stated explicitly
         so the invariant does not depend on a reader noticing that it follows.
         """
         seen: set[str] = set()
@@ -184,17 +187,23 @@ def read_layout(config_dir: Path) -> dict[str, Any]:
     route never 500s because a preference file is unreadable; it would turn a
     cosmetic problem into a sidebar that does not load.
     """
+    return _read_saved_layout(config_dir) or default_layout()
+
+
+def _read_saved_layout(config_dir: Path) -> dict[str, Any] | None:
+    # A missing or invalid layout never expressed a position. Writers must
+    # distinguish it from a layout that explicitly chose the default region.
     path = _layout_path(config_dir)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return default_layout()
+        return None
     except (OSError, ValueError):
         logger.warning("sidebar layout: unreadable %s; using defaults", path, exc_info=True)
-        return default_layout()
+        return None
     if not isinstance(payload, dict):
         logger.warning("sidebar layout: %s is not an object; using defaults", path)
-        return default_layout()
+        return None
     if payload.get("version") != SIDEBAR_LAYOUT_VERSION:
         logger.warning(
             "sidebar layout: %s has version %r, not %d; using defaults",
@@ -202,7 +211,7 @@ def read_layout(config_dir: Path) -> dict[str, Any]:
             payload.get("version"),
             SIDEBAR_LAYOUT_VERSION,
         )
-        return default_layout()
+        return None
     # TOLERANT OF IDS THIS BUILD DOES NOT KNOW (decision D10). A file written
     # by a NEWER build may carry a destination this one has never heard of; the
     # strict model below would refuse the whole layout and serve defaults,
@@ -229,12 +238,33 @@ def read_layout(config_dir: Path) -> dict[str, Any]:
         layout = SidebarLayout.model_validate(regions)
     except ValidationError:
         logger.warning("sidebar layout: %s is invalid; using defaults", path, exc_info=True)
-        return default_layout()
+        return None
     return {
         "version": SIDEBAR_LAYOUT_VERSION,
         "visible": list(layout.visible),
         "more": list(layout.more),
     }
+
+
+def _preserve_plugins(stored: dict[str, Any], previous: dict[str, Any] | None) -> None:
+    # An older writer's omission is not a request to move the new destination.
+    # Keep its previous region and anchor to the nearest row still in that
+    # region (preceding row wins ties). Never undo the writer's legacy moves.
+    if previous is not None:
+        for region in ("visible", "more"):
+            old, new = previous[region], stored[region]
+            if "plugins" not in old:
+                continue
+            index = old.index("plugins")
+            retained = [i for i, name in enumerate(old) if name in new]
+            if retained:
+                nearest = min(retained, key=lambda i: (abs(i - index), i))
+                position = new.index(old[nearest]) + (nearest < index)
+            else:
+                position = min(index, len(new))
+            new.insert(position, "plugins")
+            return
+    stored["more"].append("plugins")
 
 
 def write_layout(config_dir: Path, layout: dict[str, Any]) -> dict[str, Any]:
@@ -265,25 +295,24 @@ def write_layout(config_dir: Path, layout: dict[str, Any]) -> dict[str, Any]:
         "visible": list(validated.visible),
         "more": list(validated.more),
     }
+    # Serialize read + merge + replace. Otherwise a legacy PUT could read an
+    # old position just before a new client moves Plugins and undo that move.
     directory = Path(config_dir)
-    # 0700 like `ConfigManager` creates it (config.py: "the default 0755
-    # exposed the directory to every other account on a shared host"). The
-    # dependency hands over an initialised manager today, so this is a guard,
-    # not a path we expect to take - but the store must never be the one
-    # component able to restore the wider mode.
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = directory / SIDEBAR_LAYOUT_FILE
-    descriptor, temporary = tempfile.mkstemp(
-        dir=directory, prefix=f".{SIDEBAR_LAYOUT_FILE}.", suffix=".tmp"
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(stored, handle, separators=(",", ":"), sort_keys=True)
-        os.replace(temporary, path)
-    except BaseException:
+    with config_write_lock(directory):
+        if "plugins" not in stored["visible"] and "plugins" not in stored["more"]:
+            _preserve_plugins(stored, _read_saved_layout(config_dir))
+        path = directory / SIDEBAR_LAYOUT_FILE
+        descriptor, temporary = tempfile.mkstemp(
+            dir=directory, prefix=f".{SIDEBAR_LAYOUT_FILE}.", suffix=".tmp"
+        )
         try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(stored, handle, separators=(",", ":"), sort_keys=True)
+            os.replace(temporary, path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
     return stored

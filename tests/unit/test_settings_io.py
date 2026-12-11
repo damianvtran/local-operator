@@ -214,6 +214,7 @@ def _consumer_defaults() -> dict[str, object]:
         DEFAULT_SLIM_CHILD_KNOWLEDGE,
     )
     from local_operator.heavy_lease import HEAVY_JOBS_ENABLED_DEFAULT
+    from local_operator.heavy_scope import BASH_SCOPE_ENABLED_DEFAULT
     from local_operator.hook_forwarding import (
         FORWARD_CLAUDE_DEFAULT,
         FORWARD_CODEX_DEFAULT,
@@ -266,8 +267,10 @@ def _consumer_defaults() -> dict[str, object]:
     from local_operator.network.credentials.github import DEFAULT_REPOSITORIES
     from local_operator.network.relay import (
         DEFAULT_ADVERTISE_HOSTS,
+        DEFAULT_FIRST_BYTE_TIMEOUT_S,
         DEFAULT_LISTEN_ADDRESS,
         DEFAULT_MAX_HANDSHAKES,
+        DEFAULT_MAX_HANDSHAKES_PER_SOURCE,
         DEFAULT_PORT,
     )
     from local_operator.network.rollouts import DEFAULT_ROLLOUT_ON_UPDATE
@@ -441,6 +444,9 @@ def _consumer_defaults() -> dict[str, object]:
         # The heavy-job queue switch; its consumer constant sits beside the
         # reader in heavy_lease.py.
         "bash.heavy_jobs.enabled": HEAVY_JOBS_ENABLED_DEFAULT,
+        # The bash tool's heavy-call scope switch; its constant sits beside
+        # its reader in heavy_scope.py.
+        "bash.heavy_jobs.scope": BASH_SCOPE_ENABLED_DEFAULT,
         # The three search_interception keys. The consumer constants live next to
         # the reader in tools/builtin.py, so this mapping is what stops the
         # registry default and the code default drifting.
@@ -523,6 +529,8 @@ def _consumer_defaults() -> dict[str, object]:
         "network.listen_address": DEFAULT_LISTEN_ADDRESS,
         "network.port": DEFAULT_PORT,
         "network.max_handshakes": DEFAULT_MAX_HANDSHAKES,
+        "network.max_handshakes_per_source": DEFAULT_MAX_HANDSHAKES_PER_SOURCE,
+        "network.first_byte_timeout_s": DEFAULT_FIRST_BYTE_TIMEOUT_S,
         # Read fresh by every update front end and re-read by the rollout driver
         # (``rollouts.rollout_policy`` resolves an absent key against exactly
         # this constant — the reader's own fallback, not a restatement).
@@ -1718,6 +1726,24 @@ def test_heavy_jobs_row_shares_the_consumer_path(manager: ConfigManager) -> None
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(manager.config_dir))
         assert heavy_lease.configured_settings().enabled is False
+
+
+def test_heavy_jobs_scope_row_shares_the_consumer_path(manager: ConfigManager) -> None:
+    """``bash.heavy_jobs.scope`` writes exactly where ``heavy_scope`` reads it.
+
+    It is the node-wide, no-restart off switch for the bash tool's scope; a
+    row writing elsewhere would paint an off switch that does nothing. Absent
+    means on.
+    """
+    from local_operator import heavy_scope
+
+    row = settings_io.BY_KEY["bash.heavy_jobs.scope"]
+    assert row.path == heavy_scope.BASH_SCOPE_ENABLED_PATH
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(manager.config_dir))
+        assert heavy_scope.bash_scope_enabled() is True
+        settings_io.write_setting(manager, row, False)
+        assert heavy_scope.bash_scope_enabled() is False
 
 
 def test_memory_guard_rows_share_the_consumer_paths(manager: ConfigManager) -> None:
@@ -3207,6 +3233,33 @@ class TestConfigEditQualifiesALoosening:
         assert "Successfully updated tool_approval_mode to Ask" in out, out
         assert ConfigManager(tmp_path).get_config_value("tool_approval_mode") == "ask"
         assert "Running sessions are unchanged" not in out, out
+
+
+@pytest.mark.parametrize(
+    ("key", "default", "valid", "invalid"),
+    [
+        ("network.max_handshakes_per_source", 3, (1, 1024), (0, 1025, 1.5)),
+        ("network.first_byte_timeout_s", 2.0, (0.0, 60.0), (-0.1, 60.1, math.inf)),
+    ],
+)
+def test_network_preauth_settings_keep_their_write_bounds(
+    manager: ConfigManager,
+    key: str,
+    default: int | float,
+    valid: tuple[int | float, ...],
+    invalid: tuple[int | float, ...],
+) -> None:
+    row = settings_io.BY_KEY[key]
+    assert settings_io.read_setting(manager, row) == default
+    for value in valid:
+        settings_io.write_setting(manager, row, value, notify=False)
+        manager.reload()
+        assert settings_io.read_setting(manager, row) == value
+    for value in invalid:
+        with pytest.raises(ValueError):
+            settings_io.write_setting(manager, row, value, notify=False)
+        manager.reload()
+        assert settings_io.read_setting(manager, row) == valid[-1]
 
 
 class TestRegistryLocaleResolution:

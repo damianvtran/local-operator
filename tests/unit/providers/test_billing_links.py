@@ -62,6 +62,19 @@ def test_muse_code_remedy_is_subscription_accounts_center_not_api_topup() -> Non
     assert ("meta-muse", "balance") not in _BILLING_VARIANTS
 
 
+def test_google_ai_ultra_remedy_is_subscription_google_one_not_api_topup() -> None:
+    link = billing_link_for("google-ai-ultra")
+    assert link is not None and link.kind == "subscription"
+    assert link.url == "https://one.google.com/settings"
+    assert link.dashboard == "Google One settings"
+    assert link.verified is False
+    assert link.note.strip()
+    # Subscription-only provider: even a caller's balance hint must not
+    # manufacture a PAYG remedy or route it to Gemini API / Vertex AI billing.
+    assert billing_link_for("google-ai-ultra", kind="balance") is link
+    assert ("google-ai-ultra", "balance") not in _BILLING_VARIANTS
+
+
 def test_no_dead_keys_and_no_overlap() -> None:
     """Every table key belongs to a real chat provider; the two sets are disjoint."""
     chat = _chat_storage_ids()
