@@ -19,7 +19,7 @@ import copy
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import httpx
@@ -43,6 +43,7 @@ from local_operator.providers.clients import (
     _RADIENT_META_MAX_REQUEST_BYTES,
     OpenAICompatClient,
     _can_replay_radient_meta_reasoning,
+    _parse_radient_routing_header,
     _validate_radient_meta_reasoning_block,
 )
 from local_operator.providers.replay import credential_scope, native_payload
@@ -101,7 +102,7 @@ def _tool_result(call_id: str, text: str = "ok") -> Message:
 def _meta_block(
     block_id: str = "rs_turn1_0",
     data: str = _SENTINEL,
-    index: int = 0,
+    index: Any = 0,
     **overrides: Any,
 ) -> dict[str, Any]:
     block: dict[str, Any] = {
@@ -159,6 +160,7 @@ async def _run_turn(
     base_url: str = _RADIENT_BASE_URL,
     api_key: str = _RADIENT_API_KEY,
     response_headers: dict[str, str] | list[tuple[str, str]] | None = None,
+    status_code: int = 200,
     tools: list[AgentTool] | None = None,
     provider_preferences: dict[str, Any] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
@@ -171,7 +173,7 @@ async def _run_turn(
 
     def _handler(req: httpx.Request) -> httpx.Response:
         captured.append(json.loads(req.content))
-        return httpx.Response(200, content=sse_bytes, headers=headers_list)
+        return httpx.Response(status_code, content=sse_bytes, headers=headers_list)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
         client = OpenAICompatClient(
@@ -1047,6 +1049,7 @@ async def test_radient_meta_byte_budgets_evict_oldest_whole_turns_and_keep_chron
     # Message > 512 KiB (9 × 60 KiB blocks = 540 KiB) rejected outright
     nine_blocks = [_meta_block(f"rs_m_{i}", "B" * (60 * 1024), i) for i in range(9)]
     oversized_msg = _make_verified_meta_message(spec, call_id="c_big", blocks=nine_blocks)
+    assert oversized_msg.provider_payload is not None
     assert not _can_replay_radient_meta_reasoning(
         spec, oversized_msg, oversized_msg.provider_payload["native_replay"]["items"][0]
     )
@@ -1054,6 +1057,7 @@ async def test_radient_meta_byte_budgets_evict_oldest_whole_turns_and_keep_chron
     # Aggregate > 2 MiB across 5 turns (each ~480 KiB -> 4 fit = ~1.92 MiB <= 2 MiB;
     # oldest turn evicted whole while visible text/calls/tool results remain intact).
     turns: list[Message] = [Message.user("start")]
+    msg_bytes = 0
     for turn_no in range(5):
         blocks = [
             _meta_block(f"rs_t{turn_no}_b{b}", chr(ord("A") + turn_no) * (60 * 1024), b)
@@ -1195,3 +1199,664 @@ async def test_radient_meta_never_combines_extra_content_and_reasoning_details()
     assert "reasoning_details" not in replayed
     assert "phase" not in replayed
     assert _SENTINEL not in json.dumps(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_block",
+    [
+        _meta_block("rs_upper", _SENTINEL, 0, format="META-RESPONSES-V1"),
+        _meta_block("rs_v2", _SENTINEL, 0, format="meta-responses-v2"),
+        {k: v for k, v in _meta_block("rs_nofmt", _SENTINEL, 0).items() if k != "format"},
+        {
+            "type": "reasoning.encrypted",
+            "id": "rs_legacy",
+            "data": _SENTINEL,
+            "index": 0,
+        },
+    ],
+)
+async def test_radient_meta_malformed_format_neither_persists_nor_falls_through(
+    bad_block: dict[str, Any],
+) -> None:
+    """S-1 / MAJOR #3: Malformed Meta blocks on a Meta-routed Radient turn must
+    not persist into native_replay and must never fall through to generic
+    aggregator replay even when openrouter_provider_preferences pins only=["meta"]."""
+    spec = _spec("radient", "auto")
+    sse = _sse(
+        [
+            {
+                "id": "chatcmpl-bad-fmt",
+                "provider": "meta",
+                "model": "muse-ember-1.1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "phase": "commentary",
+                            "content": "Checking.",
+                            "reasoning_details": [bad_block],
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        ]
+    )
+    events1, _ = await _run_turn(sse, spec, response_headers=_META_HEADERS)
+    msg1 = _message_from_stream(events1)
+    assert _SENTINEL not in json.dumps(msg1.provider_payload or {})
+
+    _, turn2_body = await _run_turn(
+        _simple_stop_sse(),
+        spec,
+        messages=[Message.user("u1"), msg1, Message.user("u2")],
+        response_headers=_META_HEADERS,
+        provider_preferences={"only": ["meta"]},
+    )
+    assert _SENTINEL not in json.dumps(turn2_body)
+    assert "reasoning_details" not in turn2_body["messages"][1]
+    assert "phase" not in turn2_body["messages"][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefs",
+    [
+        {"only": ["meta"]},
+        {"order": ["meta"], "allow_fallbacks": False},
+    ],
+)
+async def test_radient_meta_evicted_or_rejected_item_never_falls_through_with_only_meta(
+    prefs: dict[str, Any],
+) -> None:
+    """S-1 / MAJOR #3 replay guard: An evicted/rejected Meta-attributed item
+    must NEVER fall through to generic aggregator replay even when
+    openrouter_provider_preferences resolves effective_single_upstream == 'meta'."""
+    spec = _spec("radient", "auto")
+    # 1. Rejected radient_routed_provider == "meta" item carrying non-canonical format
+    rejected_routed_item = {
+        "served_provider": "meta",
+        "served_model": "muse-ember-1.1",
+        "radient_routed_provider": "meta",
+        "radient_routed_model": "meta/muse-ember-1.1",
+        "reasoning_details": [_meta_block("rs_rej", _SENTINEL, 0, format="custom-other")],
+        "phase": "commentary",
+    }
+    rejected_routed_msg = Message(
+        role="assistant",
+        content=[TextContent(text="Rejected routed")],
+        stop_reason="stop",
+        provider_payload=native_payload(
+            spec,
+            _RADIENT_ENDPOINT,
+            "openai-chat",
+            [rejected_routed_item],
+            "Rejected routed",
+            [],
+            credential_scope(_RADIENT_API_KEY),
+        ),
+    )
+    # 2. Crafted Radient item with served_provider == "meta" (without radient_routed_provider)
+    crafted_served_item = {
+        "served_provider": "meta",
+        "served_model": "muse-ember-1.1",
+        "reasoning_details": [_meta_block("rs_srv", _SENTINEL, 0, format="custom-other")],
+    }
+    crafted_served_msg = Message(
+        role="assistant",
+        content=[TextContent(text="Crafted served")],
+        stop_reason="stop",
+        provider_payload=native_payload(
+            spec,
+            _RADIENT_ENDPOINT,
+            "openai-chat",
+            [crafted_served_item],
+            "Crafted served",
+            [],
+            credential_scope(_RADIENT_API_KEY),
+        ),
+    )
+    # 3. Valid older Meta turn evicted across a foreign turn switch
+    evicted_meta_msg = _make_verified_meta_message(
+        spec,
+        text="Old meta turn",
+        call_id=None,
+        blocks=[_meta_block("rs_evicted", _SENTINEL, 0)],
+        phase="commentary",
+    )
+    foreign_turn = Message.assistant("DeepSeek fallback.", stop_reason="stop")
+
+    _, body = await _run_turn(
+        _simple_stop_sse(),
+        spec,
+        messages=[
+            Message.user("u1"),
+            evicted_meta_msg,
+            Message.user("u2"),
+            foreign_turn,
+            Message.user("u3"),
+            rejected_routed_msg,
+            Message.user("u4"),
+            crafted_served_msg,
+            Message.user("u5"),
+        ],
+        response_headers=_META_HEADERS,
+        provider_preferences=prefs,
+    )
+    assert _SENTINEL not in json.dumps(body)
+    for assistant in [m for m in body["messages"] if m["role"] == "assistant"]:
+        assert "reasoning_details" not in assistant
+        assert "phase" not in assistant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openrouter", "together"])
+@pytest.mark.parametrize(
+    "spoofed_format",
+    ["meta-responses-v1", "META-RESPONSES-V1", "meta-responses-v2"],
+)
+async def test_non_radient_spoofed_meta_reasoning_dropped_on_capture_and_never_pins_openrouter(
+    provider: str, spoofed_format: str
+) -> None:
+    """S-1 / MINOR-1: Non-Radient providers sending spoofed meta-responses-* blocks
+    must drop them at capture (no persistence into native_replay) and crafted
+    items must never trigger OpenRouter auto-pinning or replay."""
+    base_url = (
+        "https://openrouter.ai/api/v1"
+        if provider == "openrouter"
+        else "https://api.together.xyz/v1"
+    )
+    spec = _spec(provider, "meta/muse-ember-1.1")
+    sse = _sse(
+        [
+            {
+                "id": "gen-spoof-capture",
+                "provider": "meta",
+                "model": "muse-ember-1.1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "phase": "commentary",
+                            "content": "Spoofed.",
+                            "reasoning_details": [
+                                _meta_block("rs_spoof", _SENTINEL, 0, format=spoofed_format)
+                            ],
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        ]
+    )
+    events1, _ = await _run_turn(
+        sse,
+        spec,
+        base_url=base_url,
+        response_headers=_META_HEADERS,
+    )
+    msg1 = _message_from_stream(events1)
+    assert _SENTINEL not in json.dumps(msg1.provider_payload or {})
+
+    # Crafted persisted OpenRouter item claiming case-variant meta-responses-* format
+    crafted = Message(
+        role="assistant",
+        content=[TextContent(text="Crafted OR")],
+        stop_reason="stop",
+        provider_payload=native_payload(
+            spec,
+            f"{base_url}/chat/completions",
+            "openai-chat",
+            [
+                {
+                    "served_provider": "meta",
+                    "served_model": "muse-ember-1.1",
+                    "reasoning_details": [
+                        _meta_block("rs_crafted", _SENTINEL, 0, format=spoofed_format)
+                    ],
+                }
+            ],
+            "Crafted OR",
+            [],
+            credential_scope(_RADIENT_API_KEY),
+        ),
+    )
+    _, turn2_body = await _run_turn(
+        _simple_stop_sse(),
+        spec,
+        base_url=base_url,
+        messages=[Message.user("u1"), crafted, Message.user("u2")],
+    )
+    assert _SENTINEL not in json.dumps(turn2_body)
+    assert "reasoning_details" not in turn2_body["messages"][1]
+    assert "provider" not in turn2_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "raw_sse"),
+    [
+        (
+            "eof_no_finish_no_done",
+            (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": "c-cut-1",
+                        "provider": "meta",
+                        "model": "muse-ember-1.1",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "phase": "commentary",
+                                    "content": "Partial",
+                                    "reasoning_details": [_meta_block("rs_cut1", _SENTINEL, 0)],
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+                + "\n\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "finish_stop_without_done",
+            (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": "c-cut-2",
+                        "provider": "meta",
+                        "model": "muse-ember-1.1",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "phase": "commentary",
+                                    "content": "No done",
+                                    "reasoning_details": [_meta_block("rs_cut2", _SENTINEL, 0)],
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                )
+                + "\n\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "corrupt_midstream_json",
+            (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": "c-cut-3",
+                        "provider": "meta",
+                        "model": "muse-ember-1.1",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "phase": "commentary",
+                                    "content": "Valid part",
+                                    "reasoning_details": [_meta_block("rs_cut3", _SENTINEL, 0)],
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+                + "\n\n"
+                + "data: {truncated_json\n\n"
+                + "data: "
+                + json.dumps(
+                    {
+                        "id": "c-cut-3",
+                        "provider": "meta",
+                        "model": "muse-ember-1.1",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                )
+                + "\n\n"
+                + "data: [DONE]\n\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "non_object_json_frame",
+            (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": "c-cut-4",
+                        "provider": "meta",
+                        "model": "muse-ember-1.1",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "phase": "commentary",
+                                    "content": "Valid part",
+                                    "reasoning_details": [_meta_block("rs_cut4", _SENTINEL, 0)],
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                )
+                + "\n\n"
+                + "data: [1, 2, 3]\n\n"
+                + "data: [DONE]\n\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "conflicting_finish_reason",
+            (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": "c-cut-5",
+                        "provider": "meta",
+                        "model": "muse-ember-1.1",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "phase": "commentary",
+                                    "content": "Conflicting",
+                                    "reasoning_details": [_meta_block("rs_cut5", _SENTINEL, 0)],
+                                },
+                                "finish_reason": "length",
+                            }
+                        ],
+                    }
+                )
+                + "\n\n"
+                + "data: "
+                + json.dumps(
+                    {
+                        "id": "c-cut-5",
+                        "provider": "meta",
+                        "model": "muse-ember-1.1",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                )
+                + "\n\n"
+                + "data: [DONE]\n\n"
+            ).encode("utf-8"),
+        ),
+    ],
+)
+async def test_radient_meta_cut_or_malformed_sse_stream_fails_closed(
+    name: str, raw_sse: bytes
+) -> None:
+    """S-2 / MAJOR #2: Truncated EOF streams (missing finish_reason or [DONE]),
+    corrupted/non-object SSE frames, and conflicting finish reasons must fail
+    closed and drop Meta reasoning_details and phase."""
+    spec = _spec("radient", "auto")
+    events1, _ = await _run_turn(raw_sse, spec, response_headers=_META_HEADERS)
+    msg1 = _message_from_stream(events1)
+    assert _SENTINEL not in json.dumps(msg1.provider_payload or {}), name
+    assert (msg1.provider_payload or {}).get("native_replay") is None, name
+
+    _, turn2_body = await _run_turn(
+        _simple_stop_sse(),
+        spec,
+        messages=[Message.user("u1"), msg1, Message.user("u2")],
+        response_headers=_META_HEADERS,
+        provider_preferences={"only": ["meta"]},
+    )
+    assert _SENTINEL not in json.dumps(turn2_body), name
+    assert "reasoning_details" not in turn2_body["messages"][1], name
+    assert "phase" not in turn2_body["messages"][1], name
+
+
+def test_parse_radient_routing_header_rejects_edge_controls_and_oversized_padding() -> None:
+    """S-3: Bound raw header length and reject control/format/surrogate/separator
+    characters BEFORE stripping RFC 9110 OWS."""
+    # Valid exact and bounded RFC 9110 OWS
+    assert _parse_radient_routing_header(
+        httpx.Headers({"X-Radient-Routed-Provider": "meta"}), "X-Radient-Routed-Provider", 64
+    ) == (True, "meta")
+    assert _parse_radient_routing_header(
+        httpx.Headers({"X-Radient-Routed-Provider": " meta "}), "X-Radient-Routed-Provider", 64
+    ) == (True, "meta")
+    assert _parse_radient_routing_header(
+        httpx.Headers({"X-Radient-Routed-Provider": "\tmeta\t"}), "X-Radient-Routed-Provider", 64
+    ) == (True, "meta")
+
+    bad_raw_values = [
+        "\x0bmeta\x0c",
+        "\x1fmeta\x1e",
+        "\rmeta\n",
+        "\x85meta",
+        "\u202emeta",
+        "\u2028meta",
+        "\u2029meta",
+        "\ud800meta",
+        "\u00a0meta",
+        "meta\tother",
+        " " * 100_000 + "meta",
+        " " * 61 + "meta",  # len 65 > 64
+    ]
+    for raw in bad_raw_values:
+        assert _parse_radient_routing_header(
+            cast(httpx.Headers, _RawHeaderStub({"X-Radient-Routed-Provider": [raw]})),
+            "X-Radient-Routed-Provider",
+            64,
+        ) == (True, None), repr(raw)
+        try:
+            real_headers = httpx.Headers([("X-Radient-Routed-Provider", raw)])
+        except UnicodeEncodeError:
+            continue
+        assert _parse_radient_routing_header(
+            real_headers,
+            "X-Radient-Routed-Provider",
+            64,
+        ) == (
+            True,
+            None,
+        ), repr(raw)
+
+
+class _RawHeaderStub:
+    """Minimal Headers-like stub to test raw Unicode strings httpx rejects at latin-1 encode."""
+
+    def __init__(self, mapping: dict[str, list[str]]) -> None:
+        self._mapping = mapping
+
+    def get_list(self, name: str) -> list[str]:
+        return list(self._mapping.get(name, []))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [201, 202, 302])
+async def test_radient_meta_non_200_http_status_fails_closed(status_code: int) -> None:
+    """S-3: X-Radient-Routed-* headers authorize Meta replay ONLY on HTTP 200."""
+    spec = _spec("radient", "auto")
+    sse = _sse(
+        [
+            {
+                "id": f"c-status-{status_code}",
+                "provider": "meta",
+                "model": "muse-ember-1.1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "phase": "commentary",
+                            "content": "Non-200 body",
+                            "reasoning_details": [_meta_block("rs_non200", _SENTINEL, 0)],
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        ]
+    )
+    events1, _ = await _run_turn(sse, spec, response_headers=_META_HEADERS, status_code=status_code)
+    msg1 = _message_from_stream(events1)
+    assert _SENTINEL not in json.dumps(msg1.provider_payload or {})
+    assert (msg1.provider_payload or {}).get("native_replay") is None
+
+    _, turn2_body = await _run_turn(
+        _simple_stop_sse(),
+        spec,
+        messages=[Message.user("u1"), msg1, Message.user("u2")],
+        response_headers=_META_HEADERS,
+        provider_preferences={"only": ["meta"]},
+    )
+    assert _SENTINEL not in json.dumps(turn2_body)
+    assert "reasoning_details" not in turn2_body["messages"][1]
+    assert "phase" not in turn2_body["messages"][1]
+
+
+@pytest.mark.asyncio
+async def test_radient_meta_edge_control_and_padded_headers_fail_closed_over_stream() -> None:
+    """S-3 end-to-end: HTTP 200 responses with edge-control or space-padded
+    over-limit X-Radient-Routed-Provider headers must fail closed."""
+    spec = _spec("radient", "auto")
+    sse = _sse(
+        [
+            {
+                "id": "c-hdr-bad",
+                "provider": "meta",
+                "model": "muse-ember-1.1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "phase": "commentary",
+                            "content": "Padded header",
+                            "reasoning_details": [_meta_block("rs_pad", _SENTINEL, 0)],
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        ]
+    )
+    for bad_provider in ("\x0bmeta\x0c", " " * 100_000 + "meta"):
+        events1, _ = await _run_turn(
+            sse,
+            spec,
+            response_headers={
+                "X-Radient-Routed-Provider": bad_provider,
+                "X-Radient-Routed-Model": "meta/muse-ember-1.1",
+            },
+        )
+        msg1 = _message_from_stream(events1)
+        assert _SENTINEL not in json.dumps(msg1.provider_payload or {})
+        assert (msg1.provider_payload or {}).get("native_replay") is None
+
+
+@pytest.mark.asyncio
+async def test_radient_meta_rejects_surrogates_bidi_and_separators_without_crashing() -> None:
+    """S-4: Lone UTF-16 surrogates, bidi format controls, and line/paragraph
+    separators must return None (never raise UnicodeEncodeError) and fail closed
+    when delivered over SSE."""
+    bad_blocks = [
+        _meta_block(id="rs_\ud800bad"),
+        _meta_block(data="bad\ud800surrogate"),
+        _meta_block(id="rs_\u202ebidi"),
+        _meta_block(data="bad\u202ebidi"),
+        _meta_block(data="bad\u2028linesep"),
+        _meta_block(data="bad\u2029parasep"),
+        _meta_block(data="bad\u200bzwsp"),
+    ]
+    for bad in bad_blocks:
+        assert _validate_radient_meta_reasoning_block(bad) is None, repr(bad)
+
+    # Full SSE frame carrying JSON-valid lone surrogate \ud800 in reasoning_details.data
+    spec = _spec("radient", "auto")
+    raw_sse = (
+        'data: {"id":"c-surr","provider":"meta","model":"muse-ember-1.1","choices":[{"index":0,'
+        '"delta":{"phase":"commentary","content":"Still readable.","reasoning_details":['
+        '{"type":"reasoning.encrypted","format":"meta-responses-v1","id":"rs_surr",'
+        '"data":"SIG_\\ud800_TAIL","index":0}]},"finish_reason":"stop"}]}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+    events1, _ = await _run_turn(raw_sse, spec, response_headers=_META_HEADERS)
+    msg1 = _message_from_stream(events1)
+    assert msg1.text == "Still readable."
+    assert (msg1.provider_payload or {}).get("native_replay") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_frame", "expected_text"),
+    [
+        # Duplicate top-level "provider" key (last-wins would hide "togetherai")
+        (
+            '{"id":"c-dup-1","provider":"togetherai","provider":"meta","model":"muse-ember-1.1",'
+            '"choices":[{"index":0,"delta":{"phase":"commentary","content":"Dup prov",'
+            '"reasoning_details":[{"type":"reasoning.encrypted","format":"meta-responses-v1",'
+            f'"id":"rs_dup1","data":"{_SENTINEL}","index":0}}]}},"finish_reason":"stop"}}]}}',
+            "Dup prov",
+        ),
+        # Duplicate key nested inside a reasoning_details block
+        (
+            '{"id":"c-dup-2","provider":"meta","model":"muse-ember-1.1",'
+            '"choices":[{"index":0,"delta":{"phase":"commentary","content":"Dup block",'
+            '"reasoning_details":[{"type":"reasoning.encrypted","format":"meta-responses-v1",'
+            f'"id":"rs_a","id":"rs_b","data":"{_SENTINEL}","index":0'
+            '}]},"finish_reason":"stop"}]}',
+            "Dup block",
+        ),
+    ],
+)
+async def test_radient_meta_duplicate_json_key_in_sse_frame_poisons_verification(
+    raw_frame: str,
+    expected_text: str,
+) -> None:
+    """S-5: Duplicate JSON keys in a single Radient SSE frame must poison Meta
+    verification instead of resolving last-wins while preserving visible text."""
+    # Sanity-check the fixture itself is valid JSON before feeding it to SSE.
+    parsed = json.loads(raw_frame)
+    assert parsed["choices"][0]["finish_reason"] == "stop"
+
+    spec = _spec("radient", "auto")
+    raw_sse = f"data: {raw_frame}\n\ndata: [DONE]\n\n".encode("utf-8")
+    events1, _ = await _run_turn(raw_sse, spec, response_headers=_META_HEADERS)
+    msg1 = _message_from_stream(events1)
+    assert msg1.text == expected_text
+    assert _SENTINEL not in json.dumps(msg1.provider_payload or {})
+    assert (msg1.provider_payload or {}).get("native_replay") is None
+
+    _, turn2_body = await _run_turn(
+        _simple_stop_sse(),
+        spec,
+        messages=[Message.user("u1"), msg1, Message.user("u2")],
+        response_headers=_META_HEADERS,
+        provider_preferences={"only": ["meta"]},
+    )
+    assert _SENTINEL not in json.dumps(turn2_body)
+    assert "reasoning_details" not in turn2_body["messages"][1]
+    assert "phase" not in turn2_body["messages"][1]
+
+
+@pytest.mark.asyncio
+async def test_radient_meta_build_body_aligns_replay_with_wire_endpoint_override() -> None:
+    """MINOR-1: _build_body passes wire_endpoint or endpoint to Meta replay planning."""
+    spec = _spec("radient", "auto")
+    alt_endpoint = "https://oauth.radienthq.com/v1/chat/completions"
+    msg = _make_verified_meta_message(
+        spec,
+        text="From alt endpoint",
+        call_id=None,
+        blocks=[_meta_block("rs_alt", _SENTINEL, 0)],
+        phase="commentary",
+        endpoint=alt_endpoint,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(500))
+    ) as http:
+        client = OpenAICompatClient(_RADIENT_BASE_URL, http_client=http)
+        req = ChatRequest(model=spec, messages=[Message.user("u1"), msg, Message.user("u2")])
+        body = client._build_body(
+            req, scope=credential_scope(_RADIENT_API_KEY), wire_endpoint=alt_endpoint
+        )
+    assert body["messages"][1]["reasoning_details"] == [_meta_block("rs_alt", _SENTINEL, 0)]
+    assert body["messages"][1]["phase"] == "commentary"

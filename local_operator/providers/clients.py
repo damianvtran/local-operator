@@ -200,7 +200,7 @@ class _StreamOutputEnvelope:
             raise StreamOutputEnvelopeExceeded(self.limit)
 
     def charge(self, delta: str) -> None:
-        size = self.bytes + len(delta.encode("utf-8"))
+        size = self.bytes + len(delta.encode("utf-8", errors="surrogatepass"))
         self.check(size)
         self.bytes = size
 
@@ -3933,30 +3933,42 @@ def _can_replay_radient_vertex_extra_content(model: ModelSpec, item: Mapping[str
     return recorded_model is not None and is_gemini_model(recorded_model)
 
 
+def _is_disallowed_meta_unicode(ch: str) -> bool:
+    """Reject Unicode control/format/surrogate/private/unassigned (``C*``) and Zl/Zp."""
+    cat = unicodedata.category(ch)
+    return cat[0] == "C" or cat in ("Zl", "Zp")
+
+
 def _parse_radient_routing_header(
     headers: httpx.Headers, name: str, limit: int
 ) -> tuple[bool, str | None]:
     """Validate a Radient ``X-Radient-Routed-*`` header separately from broker host labels.
 
-    Returns ``(present, value)``. Any empty, over-length, control-character,
-    whitespace/comma-bearing, or conflicting duplicate header returns
-    ``(True, None)`` so Meta verification fails closed.
+    Returns ``(present, value)``. Any over-length raw header, control/format/
+    surrogate/separator character (including edge ``\\x0b``/``\\x0c``/``\\x1f``
+    checked before stripping RFC 9110 OWS), empty/whitespace/comma-bearing
+    token, or conflicting duplicate header returns ``(True, None)`` so Meta
+    verification fails closed.
     """
     raw_values = headers.get_list(name)
     if not raw_values:
         return False, None
     valid_values: list[str] = []
     for raw in raw_values:
-        if not isinstance(raw, str):
+        if not isinstance(raw, str) or len(raw) > limit:
             return True, None
-        trimmed = raw.strip()
-        if not trimmed or len(trimmed) > limit:
-            return True, None
+        # Reject control/format/surrogate/separator characters BEFORE stripping
+        # RFC 9110 OWS (" " / "\t") so Python's str.strip() cannot hide edge
+        # control chars (\x0b, \x0c, \x1c-\x1f, \r, \n, \x85, \u2028) or
+        # unbounded whitespace padding.
         if any(
-            ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) == "Cc" for ch in trimmed
+            ch not in (" ", "\t")
+            and (ord(ch) < 0x20 or ord(ch) == 0x7F or _is_disallowed_meta_unicode(ch))
+            for ch in raw
         ):
             return True, None
-        if not _RADIENT_ROUTING_HEADER_RE.fullmatch(trimmed):
+        trimmed = raw.strip(" \t")
+        if not trimmed or not _RADIENT_ROUTING_HEADER_RE.fullmatch(trimmed):
             return True, None
         valid_values.append(trimmed)
     if len(set(valid_values)) != 1:
@@ -3964,18 +3976,57 @@ def _parse_radient_routing_header(
     return True, valid_values[0]
 
 
+def _claims_meta_reasoning_format(value: Any) -> bool:
+    """Whether a block's ``format`` claims any Meta Responses reasoning namespace."""
+    if not isinstance(value, str):
+        return False
+    normalized = value.strip().lower()
+    return normalized == _RADIENT_META_FORMAT or normalized.startswith("meta-responses")
+
+
 def _has_claimed_meta_reasoning_details(details: Any) -> bool:
-    """Whether ``details`` contains any block claiming ``format: "meta-responses-v1"``."""
+    """Whether ``details`` contains any block claiming a Meta Responses format."""
     return isinstance(details, list) and any(
-        isinstance(block, Mapping) and block.get("format") == _RADIENT_META_FORMAT
+        isinstance(block, Mapping) and _claims_meta_reasoning_format(block.get("format"))
         for block in details
     )
+
+
+def _has_unformatted_encrypted_reasoning_details(details: Any) -> bool:
+    """Whether ``details`` contains an opaque ``reasoning.encrypted`` block missing ``format``."""
+    return isinstance(details, list) and any(
+        isinstance(block, Mapping)
+        and block.get("type") == _RADIENT_META_BLOCK_TYPE
+        and not (isinstance(block.get("format"), str) and block["format"].strip())
+        for block in details
+    )
+
+
+def _load_radient_sse_json(data: str) -> tuple[Any, bool]:
+    """Parse one Radient SSE JSON frame and flag duplicate keys in any JSON object.
+
+    Duplicate keys (e.g. ``{"provider":"togetherai","provider":"meta"}`` or
+    duplicate ``id``/``data`` inside a ``reasoning_details`` block) poison Meta
+    verification instead of resolving silently last-wins.
+    """
+    has_duplicate_key = False
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal has_duplicate_key
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                has_duplicate_key = True
+            obj[key] = value
+        return obj
+
+    return json.loads(data, object_pairs_hook=_pairs_hook), has_duplicate_key
 
 
 def _is_safe_printable_meta_text(value: str, *, allow_whitespace: bool) -> bool:
     for ch in value:
         code = ord(ch)
-        if code < 0x20 or code == 0x7F or unicodedata.category(ch) == "Cc":
+        if code < 0x20 or code == 0x7F or _is_disallowed_meta_unicode(ch):
             return False
         if not allow_whitespace and ch.isspace():
             return False
@@ -4018,9 +4069,12 @@ def _validate_radient_meta_reasoning_block(block: Any) -> tuple[dict[str, Any], 
         "data": data,
         "index": index,
     }
-    encoded_bytes = len(
-        json.dumps(canonical, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    )
+    try:
+        encoded_bytes = len(
+            json.dumps(canonical, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+    except UnicodeEncodeError:
+        return None
     if encoded_bytes > _RADIENT_META_MAX_BLOCK_BYTES:
         return None
     return canonical, encoded_bytes
@@ -4047,9 +4101,12 @@ def _validate_radient_meta_reasoning_details(
         seen_ids.add(block_id)
         seen_indexes.add(block_index)
         canonical_blocks.append(canonical)
-    total_bytes = len(
-        json.dumps(canonical_blocks, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    )
+    try:
+        total_bytes = len(
+            json.dumps(canonical_blocks, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+    except UnicodeEncodeError:
+        return None
     if total_bytes > _RADIENT_META_MAX_MESSAGE_BYTES:
         return None
     return canonical_blocks, total_bytes
@@ -4701,6 +4758,7 @@ class OpenAICompatClient:
         self, request: ChatRequest, *, scope: str | None = None, wire_endpoint: str | None = None
     ) -> dict[str, Any]:
         endpoint = f"{self._base_url}/chat/completions"
+        actual_endpoint = wire_endpoint or endpoint
         direct_deepseek = request.model.provider == "deepseek"
         # ONE budget for the whole request: the provider ceilings are per
         # request/combined, so documents must be summed across messages AND
@@ -4795,7 +4853,7 @@ class OpenAICompatClient:
             for message in renderable_messages:
                 if message.role != "assistant" or _is_empty_assistant(message):
                     continue
-                native = replay_items(message, request.model, endpoint, "openai-chat", scope)
+                native = replay_items(message, request.model, actual_endpoint, "openai-chat", scope)
                 if not native:
                     continue
                 for item in native:
@@ -4804,6 +4862,7 @@ class OpenAICompatClient:
                     if (
                         isinstance(details, list)
                         and details
+                        and item.get("radient_routed_provider") != _RADIENT_META_PROVIDER
                         and not _has_claimed_meta_reasoning_details(details)
                         and all(isinstance(block, dict) for block in details)
                         and recorded_provider is not None
@@ -4842,7 +4901,7 @@ class OpenAICompatClient:
         # Radient Saver (contract §4): the rendered entry that ends the frozen
         # prefix, captured as rendered (one entry per message on this wire).
         radient_meta_plan = (
-            _plan_radient_meta_replay(renderable_messages, request.model, endpoint, scope)
+            _plan_radient_meta_replay(renderable_messages, request.model, actual_endpoint, scope)
             if request.model.provider in _RADIENT_REPLAY_PROVIDERS
             else {}
         )
@@ -4853,7 +4912,7 @@ class OpenAICompatClient:
             entry = self._replay_chat_message(
                 message,
                 request.model,
-                endpoint,
+                actual_endpoint,
                 scope,
                 chat_document_budget,
                 effective_single_upstream=effective_single_upstream,
@@ -5163,8 +5222,15 @@ class OpenAICompatClient:
                             and entry["content"].strip()
                         ):
                             entry["phase"] = "commentary"
-                        if item.get("radient_routed_provider") == _RADIENT_META_PROVIDER:
-                            handled_radient_meta = True
+                    # Keep Meta-attributed items strictly isolated from generic
+                    # aggregator replay even when evicted/rejected (selected_meta
+                    # is None) and even when openrouter_provider_preferences
+                    # pins ``only: ["meta"]``.
+                    if item.get("radient_routed_provider") == _RADIENT_META_PROVIDER or (
+                        model.provider in _RADIENT_REPLAY_PROVIDERS
+                        and _recorded_served_provider(item) == _RADIENT_META_PROVIDER
+                    ):
+                        handled_radient_meta = True
                 details = item.get("reasoning_details")
                 if (
                     not attached_extra_content
@@ -5722,11 +5788,13 @@ class OpenAICompatClient:
         served_model: str | None = None
         is_radient_provider = request.model.provider in _RADIENT_REPLAY_PROVIDERS
         meta_header_canonical_model: str | None = None
+        meta_header_provider_meta = False
         meta_header_invalid = False
         meta_body_provider_seen = False
         meta_body_model_seen = False
         meta_body_canonical_model: str | None = None
         meta_identity_poisoned = False
+        meta_stream_malformed = False
         meta_poison_reason: str | None = None
         meta_blocks_poisoned = False
         assistant_phase_seen: str | None = None
@@ -5769,30 +5837,42 @@ class OpenAICompatClient:
                     await response.aread()
                     raise_for_status(response, provider=request.model.provider)
                 if is_radient_provider:
-                    hdr_prov_present, hdr_prov = _parse_radient_routing_header(
-                        response.headers,
-                        "X-Radient-Routed-Provider",
-                        _MAX_SERVED_PROVIDER_CHARS,
-                    )
-                    hdr_model_present, hdr_model = _parse_radient_routing_header(
-                        response.headers,
-                        "X-Radient-Routed-Model",
-                        _MAX_SERVED_MODEL_CHARS,
-                    )
-                    if (
-                        hdr_prov == _RADIENT_META_PROVIDER
-                        and hdr_model in _RADIENT_META_REGISTERED_MODELS
-                    ):
-                        meta_header_canonical_model = hdr_model
-                    elif (hdr_prov_present and hdr_prov is None) or (
-                        hdr_model_present and hdr_model is None
-                    ):
+                    if response.status_code != 200:
                         meta_header_invalid = True
-                        meta_poison_reason = "invalid_routing_header"
-                    elif hdr_prov_present or hdr_model_present:
-                        meta_poison_reason = "non_meta_routing_header"
+                        meta_poison_reason = "non_200_status"
+                        if any(
+                            isinstance(raw_v, str)
+                            and raw_v.strip().lower() == _RADIENT_META_PROVIDER
+                            for raw_v in response.headers.get_list("X-Radient-Routed-Provider")
+                        ):
+                            meta_header_provider_meta = True
                     else:
-                        meta_poison_reason = "missing_routing_headers"
+                        hdr_prov_present, hdr_prov = _parse_radient_routing_header(
+                            response.headers,
+                            "X-Radient-Routed-Provider",
+                            _MAX_SERVED_PROVIDER_CHARS,
+                        )
+                        hdr_model_present, hdr_model = _parse_radient_routing_header(
+                            response.headers,
+                            "X-Radient-Routed-Model",
+                            _MAX_SERVED_MODEL_CHARS,
+                        )
+                        if hdr_prov == _RADIENT_META_PROVIDER:
+                            meta_header_provider_meta = True
+                        if (
+                            hdr_prov == _RADIENT_META_PROVIDER
+                            and hdr_model in _RADIENT_META_REGISTERED_MODELS
+                        ):
+                            meta_header_canonical_model = hdr_model
+                        elif (hdr_prov_present and hdr_prov is None) or (
+                            hdr_model_present and hdr_model is None
+                        ):
+                            meta_header_invalid = True
+                            meta_poison_reason = "invalid_routing_header"
+                        elif hdr_prov_present or hdr_model_present:
+                            meta_poison_reason = "non_meta_routing_header"
+                        else:
+                            meta_poison_reason = "missing_routing_headers"
                 payloads = (
                     _iter_deepseek_sse_events(response)
                     if direct_deepseek
@@ -5803,22 +5883,32 @@ class OpenAICompatClient:
                         done_received = True
                         break
                     try:
-                        chunk = (
-                            json.loads(data, parse_constant=_reject_json_constant)
-                            if direct_deepseek
-                            else json.loads(data)
-                        )
+                        if direct_deepseek:
+                            chunk = json.loads(data, parse_constant=_reject_json_constant)
+                        elif is_radient_provider:
+                            chunk, has_duplicate_key = _load_radient_sse_json(data)
+                            if has_duplicate_key:
+                                meta_identity_poisoned = True
+                                meta_poison_reason = meta_poison_reason or "duplicate_json_key"
+                        else:
+                            chunk = json.loads(data)
                     except ValueError as exc:
                         if direct_deepseek:
                             raise ProviderError(
                                 502, "DeepSeek returned malformed SSE JSON", retryable=True
                             ) from exc
+                        if is_radient_provider:
+                            meta_stream_malformed = True
+                            meta_poison_reason = meta_poison_reason or "malformed_sse_frame"
                         continue
                     if direct_deepseek and not isinstance(chunk, Mapping):
                         raise ProviderError(
                             502, "DeepSeek returned a non-object SSE chunk", retryable=True
                         )
                     if not isinstance(chunk, Mapping):
+                        if is_radient_provider:
+                            meta_stream_malformed = True
+                            meta_poison_reason = meta_poison_reason or "malformed_sse_frame"
                         continue
                     if isinstance(chunk.get("error"), (Mapping, str)):
                         # In-band mid-stream failure: the status line already said
@@ -6097,7 +6187,15 @@ class OpenAICompatClient:
                         if argument_delta:
                             yield StreamToolCallDelta(index=index, argument_delta=argument_delta)
                     if choice.get("finish_reason"):
-                        finish_reason = str(choice["finish_reason"])
+                        incoming_finish = str(choice["finish_reason"])
+                        if (
+                            is_radient_provider
+                            and finish_reason is not None
+                            and incoming_finish != finish_reason
+                        ):
+                            meta_stream_malformed = True
+                            meta_poison_reason = meta_poison_reason or "conflicting_finish_reason"
+                        finish_reason = incoming_finish
                         if direct_deepseek and finish_reason == "insufficient_system_resource":
                             raise ProviderError(
                                 503,
@@ -6203,6 +6301,9 @@ class OpenAICompatClient:
         )
         meta_turn_candidate = is_radient_provider and (
             meta_header_canonical_model is not None
+            or meta_header_provider_meta
+            or meta_body_provider_seen
+            or served_provider == _RADIENT_META_PROVIDER
             or _has_claimed_meta_reasoning_details(reasoning_details)
             or captured_phase is not None
             or assistant_phase_poisoned
@@ -6216,9 +6317,16 @@ class OpenAICompatClient:
                 meta_drop_reason = meta_poison_reason or "missing_routing_headers"
             elif meta_header_invalid or meta_identity_poisoned:
                 meta_drop_reason = meta_poison_reason or "identity_conflict"
+            elif meta_stream_malformed:
+                meta_drop_reason = meta_poison_reason or "malformed_sse_frame"
             elif not (meta_body_provider_seen and meta_body_model_seen):
                 meta_drop_reason = "missing_body_identity"
-            elif stop_reason not in ("stop", "toolUse") or error is not None:
+            elif (
+                not done_received
+                or finish_reason not in ("stop", "tool_calls")
+                or stop_reason not in ("stop", "toolUse")
+                or error is not None
+            ):
                 meta_drop_reason = "invalid_terminal"
             elif has_google_extra:
                 meta_drop_reason = "mixed_namespace"
@@ -6236,14 +6344,24 @@ class OpenAICompatClient:
             else:
                 meta_route_verified = True
 
+        # Never persist unvalidated/malformed Meta blocks or spoofed
+        # ``meta-responses-*`` payloads into ``native_replay`` (on Radient OR
+        # non-Radient upstreams), and drop ambiguous unformatted
+        # ``reasoning.encrypted`` blocks on Radient.
+        drop_unverified_meta_details = _has_claimed_meta_reasoning_details(reasoning_details) or (
+            is_radient_provider
+            and (
+                meta_header_canonical_model is not None
+                or meta_header_provider_meta
+                or meta_body_provider_seen
+                or served_provider == _RADIENT_META_PROVIDER
+                or _has_unformatted_encrypted_reasoning_details(reasoning_details)
+            )
+        )
         persisted_reasoning_details = (
             validated_meta_blocks
             if meta_route_verified
-            else (
-                []
-                if (is_radient_provider and _has_claimed_meta_reasoning_details(reasoning_details))
-                else reasoning_details
-            )
+            else ([] if drop_unverified_meta_details else reasoning_details)
         )
         visible_text = "".join(replay_text)
         has_visible_output = bool(visible_text.strip() or replay_calls)

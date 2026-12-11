@@ -36,7 +36,7 @@ from local_operator.harness.types import (
 from local_operator.model.configure import build_model_spec
 from local_operator.providers.clients import OpenAICompatClient, client_for_spec
 from local_operator.providers.failover import ProviderError
-from local_operator.providers.meta_responses import tool_aliases
+from local_operator.providers.meta_responses import MetaResponsesClient, tool_aliases
 from local_operator.providers.replay import credential_scope, native_payload
 from local_operator.session.frontend_state import _aggregate_usage, _folded_components
 
@@ -69,6 +69,11 @@ def _sub_usage_frame() -> dict[str, Any]:
     }
 
 
+def _unused_transport(_request: httpx.Request) -> httpx.Response:
+    raise AssertionError("body-builder tests never send HTTP requests")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider", "model_id", "api_key"),
     [
@@ -77,11 +82,10 @@ def _sub_usage_frame() -> dict[str, Any]:
         ("meta-muse", "muse-wonder-1.0", _SUB_KEY),
     ],
 )
-def test_meta_visible_fallback_stamps_commentary_phase_only_on_nonblank_text_with_calls(
+async def test_meta_visible_fallback_stamps_commentary_phase_only_on_nonblank_text_with_calls(
     provider: str, model_id: str, api_key: str
 ) -> None:
     spec = build_model_spec(provider, model_id)
-    client = client_for_spec(spec)
     scope = credential_scope(api_key)
 
     # 1. Absent native replay + nonblank text + aliased tool call -> phase: commentary
@@ -130,7 +134,10 @@ def test_meta_visible_fallback_stamps_commentary_phase_only_on_nonblank_text_wit
             Message.user("u2"),
         ],
     )
-    body = client._build_responses_body(req, scope=scope)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_unused_transport)) as http:
+        client = client_for_spec(spec, http_client=http)
+        assert isinstance(client, MetaResponsesClient)
+        body = client._build_responses_body(req, scope=scope)
     wire_name = tool_aliases(req)["read-file"]
     inp = body["input"]
 
@@ -155,6 +162,7 @@ def test_meta_visible_fallback_stamps_commentary_phase_only_on_nonblank_text_wit
     assert "phase" not in inp[9]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider", "base_url", "model_id"),
     [
@@ -163,7 +171,7 @@ def test_meta_visible_fallback_stamps_commentary_phase_only_on_nonblank_text_wit
         ("custom-compat", "https://compat.example.test/v1", "muse-ember-1.1"),
     ],
 )
-def test_non_meta_responses_hosts_never_receive_commentary_phase_fallback(
+async def test_non_meta_responses_hosts_never_receive_commentary_phase_fallback(
     provider: str, base_url: str, model_id: str
 ) -> None:
     spec = ModelSpec(
@@ -172,7 +180,6 @@ def test_non_meta_responses_hosts_never_receive_commentary_phase_fallback(
         supports_responses_api=True,
         supports_tools=True,
     )
-    client = OpenAICompatClient(base_url, openai_api="responses")
     assistant = Message.assistant(
         "Checking file.",
         tool_calls=[ToolCall(id="call_1", name="read", arguments={"x": "1"})],
@@ -187,7 +194,9 @@ def test_non_meta_responses_hosts_never_receive_commentary_phase_fallback(
             Message(role="tool", tool_call_id="call_1", content=[TextContent(text="r1")]),
         ],
     )
-    body = client._build_responses_body(req, scope=credential_scope("key"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_unused_transport)) as http:
+        client = OpenAICompatClient(base_url, http_client=http, openai_api="responses")
+        body = client._build_responses_body(req, scope=credential_scope("key"))
     assert body["input"][1] == {"role": "assistant", "content": "Checking file."}
     assert "phase" not in body["input"][1]
 
@@ -324,21 +333,27 @@ async def test_meta_second_outbound_request_normalizes_missing_summary_and_keeps
     assert msg["phase"] == "commentary"
 
 
-@pytest.mark.parametrize("provider", ["meta", "meta-muse"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "model_id"),
+    [("meta", "muse-ember-1.1"), ("meta-muse", "muse-wonder-1.0")],
+)
 @pytest.mark.parametrize("tools", [(), ("read_file",)])
-def test_meta_rejects_tool_choice_required_with_and_without_tools(
-    provider: str, tools: tuple[str, ...]
+async def test_meta_rejects_tool_choice_required_with_and_without_tools(
+    provider: str, model_id: str, tools: tuple[str, ...]
 ) -> None:
-    spec = build_model_spec(provider, "muse-ember-1.1")
-    client = client_for_spec(spec)
+    spec = build_model_spec(provider, model_id)
     req = ChatRequest(
         model=spec,
         messages=[Message.user("hi")],
         tools=[_tool(name) for name in tools],
         tool_choice="required",
     )
-    with pytest.raises(ProviderError) as exc:
-        client._build_responses_body(req)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_unused_transport)) as http:
+        client = client_for_spec(spec, http_client=http)
+        assert isinstance(client, MetaResponsesClient)
+        with pytest.raises(ProviderError) as exc:
+            client._build_responses_body(req)
     assert exc.value.status == 400
     assert exc.value.request_sent is False
     assert exc.value.retryable is False
