@@ -225,7 +225,7 @@ Close finished scratch tabs you own (`action=close`) BEFORE the final response.
 `browser action=retain` with a reason. Verify the handoff or retention
 before promising the tab; name the host (desktop Browser Canvas or paired extension),
 not a private URL. Skip routine `close` on a handoff still needed by the user.
-Never close another session's tab; teardown is a fallback, not cleanup.{{#if has_resources_catalog}}
+Never close another session's tab; session teardown is a fallback, not cleanup.{{#if has_resources_catalog}}
 Hosts, focus safety and subagent handoff: `guide://browser`.{{/if}}
 {{/if}}{{#if no_browser}}{{#if has_shell}}{{#if has_ask}}
 When the `browser` tool is NOT in your tool list, no browser host is connected
