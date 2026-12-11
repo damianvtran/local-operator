@@ -1224,6 +1224,9 @@ def fold(
                 response_required=bool(dismissed_at and expires_at and dismissed_at < expires_at),
             ),
         }
+        handoff = _pending_browser_handoff(queued, status)
+        if handoff is not None:
+            record["browser_handoff"] = handoff
         if status == STATUS_WITHDRAWN and withdrawn is not None:
             # WHO retired it, when the writer said so: the desktop's approvals
             # batch stamps ``{"surface": "desktop", "via": ...}``, and the card's
@@ -1615,6 +1618,27 @@ def ask_ids(events: Sequence[Mapping[str, Any]]) -> list[str]:
     return _asks_in_order(events)
 
 
+def browser_handoff_for_questions(value: object, questions: object) -> dict[str, str] | None:
+    """An allowlisted desktop shortcut belongs only to the ask's own questions."""
+    if value is None or not isinstance(questions, (list, tuple)) or not questions:
+        return None
+    if any(
+        not isinstance(question, Mapping) or question.get("question_id") or "bridge" in question
+        for question in questions
+    ):
+        return None
+    # Keep the ordinary, stdlib-only ask store's import graph unchanged.
+    from local_operator.asks.browser_handoff import browser_handoff_shape
+
+    return browser_handoff_shape(value)
+
+
+def _pending_browser_handoff(row: Mapping[str, Any], status: str) -> dict[str, str] | None:
+    if status != STATUS_OPEN or "relay" in row or not row.get("expires_at"):
+        return None
+    return browser_handoff_for_questions(row.get("browser_handoff"), row.get("questions"))
+
+
 def pending_row(
     record: Mapping[str, Any],
     draft: Iterable[str] | None = None,
@@ -1648,6 +1672,9 @@ def pending_row(
         "delivered": bool(record.get("delivered")),
         "questions": [dict(q) for q in (record.get("questions") or ())],
     }
+    handoff = _pending_browser_handoff(record, row["status"])
+    if handoff is not None:
+        row["browser_handoff"] = handoff
     answers = record.get("answers")
     if answers:
         row["answers"] = {str(k): list(v) for k, v in dict(answers).items()}
@@ -1969,6 +1996,14 @@ def _shown_rows(
         # judged as the lapsed row it is.
         if lapsed_hidden(row["status"], expires_at, stamp, lapsed_visible_ms):
             continue
+        if "browser_handoff" in row:
+            # An index row may be stale (the runtime need not be present to
+            # time out an ask). Recheck status and redaction on this wire too.
+            handoff = _pending_browser_handoff(row, row["status"])
+            if handoff is None:
+                del row["browser_handoff"]
+            else:
+                row["browser_handoff"] = handoff
         row["session_id"] = session_id
         row["cwd"] = str(entry.get("cwd") or "")
         rows.append(row)
