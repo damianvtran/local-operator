@@ -9,8 +9,9 @@ drives or the operator drives by hand, so each entry point names itself here
 and ``hub_sync.service._write_team`` copies it into the edit journal.
 
 TRIGGERS. ``runner`` (the subscription runner's unattended tick),
-``desktop_hub`` and ``cli`` (operator surfaces), ``org_pull`` (an agent's
-``agent`` tool call, which counts only with the host's ``authorized_by``
+``desktop_hub`` and ``cli`` (operator surfaces), ``cli-agent`` (an agent shell, which never
+counts), and ``org_pull`` (an ``agent`` tool call, which counts only with the
+host's ``authorized_by``
 naming the subscription auto-policy or an answered operator ask; see
 :func:`counts_as_consent`). An apply with no trigger set (any other caller,
 including the agent tool's own ``sync`` arm) records ``None`` and never counts.
@@ -35,7 +36,14 @@ T = TypeVar("T")
 RUNNER = "runner"
 DESKTOP_HUB = "desktop_hub"
 CLI = "cli"
+CLI_AGENT = "cli-agent"
 ORG_PULL = "org_pull"
+
+# i18n: ignore model-facing diagnostic emitted only for calls from an agent shell
+AGENT_SUBSCRIPTION_REFUSAL = (
+    "Hub subscriptions cannot be established or changed from an agent shell. "
+    "Ask the operator to run this command themselves."
+)
 
 #: Triggers that are the subscription itself or a human operator's surface.
 OPERATOR_TRIGGERS: frozenset[str] = frozenset({RUNNER, DESKTOP_HUB, CLI})
@@ -59,6 +67,19 @@ _ORIGIN: ContextVar[ApplyOrigin | None] = ContextVar("hub_apply_origin", default
 
 def current() -> ApplyOrigin | None:
     return _ORIGIN.get()
+
+
+def cli_trigger() -> str:
+    """A CLI apply is not an operator decision when launched by an agent."""
+    from local_operator.agent_shell import in_agent_shell
+
+    return CLI_AGENT if in_agent_shell() else CLI
+
+
+def is_agent_cli() -> bool:
+    """Only a CLI entry point can set this; host-authorized tools are separate."""
+    origin = current()
+    return origin is not None and origin.trigger == CLI_AGENT
 
 
 @contextmanager

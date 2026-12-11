@@ -52,6 +52,7 @@ from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 from local_operator.agent_profiles import MAX_INSTRUCTIONS_CHARS
 from local_operator.config_writer import config_write_lock
+from local_operator.hub_sync import apply_origin
 from local_operator.hub_sync import check as chk
 from local_operator.hub_sync import provenance as prov
 from local_operator.hub_sync import store as st
@@ -845,8 +846,10 @@ def check_items(
             )
         )
         baselines_complete = prov.baselines_dir_listable(ctx.config_dir)
+    agent_cli = apply_origin.is_agent_cli()
     for c in out:
-        _adopt_if_equal(ctx, c)
+        if not (agent_cli and c.kind == "team"):
+            _adopt_if_equal(ctx, c)
     # THE ORIGIN REPAIR: a baseline written before links carried an origin has
     # no identity, and the check that just fetched the row is the proof of where
     # it came from. It runs after the adopts (which can mint the record the
@@ -855,6 +858,8 @@ def check_items(
     source = prov.canonical_hub_source(ctx.config_manager)
     if source:
         for index, c in enumerate(out):
+            if agent_cli and c.kind == "team":
+                continue  # A check can observe a team, not establish its subscription.
             attach_served_origin(ctx, c, source=source)
             # THE PROVEN-PUBLIC REPAIR runs here, once per row per check, for the
             # same reason the origin repair does: the check pass is the one place
@@ -1494,26 +1499,41 @@ def _write_team(ctx: HubSyncContext, c: chk.ItemCheck, report: ItemMergeReport) 
     # agent edit. What the subscription was AT APPLY TIME is recorded here,
     # because the reader re-checks it NOW as well (operator decision a-02ff:
     # "Any active subscription counts"). Never authority on its own.
-    from local_operator.definition_transaction import edit_source
-    from local_operator.hub_sync import apply_origin
+    from local_operator.definition_transaction import (
+        definition_lock,
+        edit_source,
+        team_image,
+    )
 
+    registry = ctx.teams()
     origin = apply_origin.current()
-    link = apply_origin.team_subscription(ctx.config_dir, c.local_id)
-    source: dict[str, Any] = {
-        "kind": "hub",
-        "team_id": c.local_id,
-        "link_id": link["link_id"] if link else None,
-        "hub_id": c.hub_id,
-        "tenant_id": c.tenant_id,
-        "hub_source": link["hub_source"] if link else None,
-        "remote_revision": c.remote_revision or None,
-        "policy_revision": link["policy_revision"] if link else None,
-        "subscribed": bool(link and link["subscribed"]),
-        "trigger": origin.trigger if origin else None,
-        "authorized_by": origin.authorized_by if origin else None,
-    }
-    with edit_source(source):
-        ctx.teams().update_team(c.local_id, fields, precondition=precondition)
+    with definition_lock(ctx.config_dir):
+        link = apply_origin.team_subscription(ctx.config_dir, c.local_id)
+        source: dict[str, Any] = {
+            "kind": "hub",
+            "team_id": c.local_id,
+            "link_id": link["link_id"] if link else None,
+            "hub_id": c.hub_id,
+            "tenant_id": c.tenant_id,
+            "hub_source": link["hub_source"] if link else None,
+            "remote_revision": c.remote_revision or None,
+            "policy_revision": link["policy_revision"] if link else None,
+            "subscribed": bool(link and link["subscribed"]),
+            "trigger": origin.trigger if origin else None,
+            "authorized_by": origin.authorized_by if origin else None,
+        }
+        if "members" in payload or "manager" in payload:
+            from local_operator.network.move_team import hub_added_role_digests
+
+            before = team_image(registry, c.local_id)
+            if before is not None:
+                # Agent and team writers share this lock. Read the role content
+                # at the write, not while planning the merge or using file times.
+                source["added_role_digests"] = hub_added_role_digests(
+                    ctx.config_dir, before, {**before, **payload}
+                )
+        with edit_source(source):
+            registry.update_team(c.local_id, fields, precondition=precondition)
 
 
 def _carried_identity(ctx: HubSyncContext, c: chk.ItemCheck) -> LinkIdentity | None:
@@ -2168,6 +2188,16 @@ def apply_one(
 ) -> ItemMergeReport:
     """Merge one available item and, when allowed, write it. Folds the result into the store."""
 
+    if c.kind == "team" and apply_origin.is_agent_cli() and _carried_identity(ctx, c) is None:
+        return ItemMergeReport(
+            c.kind,
+            c.local_id,
+            c.name,
+            c.hub_id,
+            "refused",
+            error_class="agent-shell",
+            message=apply_origin.AGENT_SUBSCRIPTION_REFUSAL,
+        )
     if c.verdict == "unavailable":
         return ItemMergeReport(
             c.kind,

@@ -442,8 +442,7 @@ def pull_command(args: argparse.Namespace, base_dir: Path) -> int:
         return 1 if result.errors else 0
     from local_operator.hub_sync import apply_origin
 
-    # An operator surface: a team edit this pull applies is journaled as `cli`.
-    with apply_origin.applying_as(apply_origin.CLI):
+    with apply_origin.applying_as(apply_origin.cli_trigger()):
         report = pull_all(
             manager,
             tenant,

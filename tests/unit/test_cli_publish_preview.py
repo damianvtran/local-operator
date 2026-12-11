@@ -903,6 +903,35 @@ def test_teams_push_public_strips_project_visibly(
     assert team.project == "rad-1-internal"
 
 
+@pytest.mark.parametrize("agent_shell", [False, True])
+def test_team_publish_only_seeds_new_link_for_operator_cli(
+    tmp_home: Path, hub: _Hub, monkeypatch: pytest.MonkeyPatch, agent_shell: bool
+) -> None:
+    from local_operator.agent_shell import AGENT_SHELL_ENV
+    from local_operator.hub_sync import provenance as prov
+
+    root = tmp_home / ".local-operator"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1" if agent_shell else "0")
+    monkeypatch.chdir(tmp_home)
+    team = _make_team(project="")
+    publish = hub.publish_team_document
+
+    def accept(document: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return {**publish(document, **kwargs), "accepted_document": document, "revision": '"rev-1"'}
+
+    monkeypatch.setattr(hub, "publish_team_document", accept)
+    monkeypatch.setattr(sys, "argv", ["lop", "teams", "push", team.name, "--public", "--yes"])
+
+    assert main() == 0
+    assert len(hub.commit_calls) == 1  # The publication itself remains available.
+    record = prov.read_baseline(root, "team", team.id)
+    if agent_shell:
+        assert record is None
+    else:
+        assert record is not None and record.identity is not None
+
+
 def test_teams_pull_public_by_name_resolves_then_imports(
     hub: _Hub, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

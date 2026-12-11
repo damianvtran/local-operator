@@ -858,6 +858,22 @@ def _settle_interrupted_adoptions(run: _Run) -> None:
 def _one(
     run: _Run, item: CatalogueItem, *, on_conflict: OnConflict, subscribe: bool
 ) -> tuple[PullOutcome, dict[str, Any] | None]:
+    from local_operator.hub_sync import apply_origin
+
+    if (
+        item.kind == "team"
+        and apply_origin.is_agent_cli()
+        and (item.local == "absent" or (item.local == "conflict" and on_conflict != "skip"))
+    ):
+        # Linking (even with --no-subscribe) publishes the baseline before its
+        # policy is written. Do not expose a default-on team link or alter the
+        # team on an agent CLI pull; host-authorized pulls use a different origin.
+        return (
+            PullOutcome(
+                item.kind, item.hub_id, item.name, "failed", apply_origin.AGENT_SUBSCRIPTION_REFUSAL
+            ),
+            None,
+        )
     try:
         if item.local == "linked":
             return PullOutcome(item.kind, item.hub_id, item.name, "already-linked"), None

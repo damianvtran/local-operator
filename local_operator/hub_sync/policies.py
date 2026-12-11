@@ -176,7 +176,17 @@ def update_policy(
         raise LinkError("invalid-link-policy", "public egress acknowledgement must be a boolean")
     with config_write_lock(manager.config_dir):
         settings_io._reload_before_write(manager)
-        current = read_policy(manager.get_config().values, identity)
+        values = manager.get_config().values
+        if identity.kind == "team":
+            from local_operator.hub_sync import apply_origin
+
+            # An auto-push-only change can still pin a default team subscription
+            # into an explicit policy. Only the operator can make that choice.
+            if apply_origin.is_agent_cli() and (
+                subscribe is not None or stored_link_policy(values, identity.link_id) is None
+            ):
+                raise LinkError("agent-shell", apply_origin.AGENT_SUBSCRIPTION_REFUSAL)
+        current = read_policy(values, identity)
         if current.revision != expected_revision:
             raise LinkError("policy-revision-changed", "link policy changed; reload before saving")
         chosen = LinkPolicy(

@@ -15,12 +15,15 @@ subscription is switched with the real ``policies.update_policy``.
 from __future__ import annotations
 
 import json
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from local_operator import cli
+from local_operator.agent_shell import AGENT_SHELL_ENV
 from local_operator.agents import AgentRegistry
 from local_operator.config import ConfigManager
 from local_operator.hub_sync import apply_origin
@@ -41,7 +44,11 @@ from tests.unit.network.test_local_binding_rederivation import (
     _restore,
     _tags,
 )
-from tests.unit.network.test_move_parity import SID, _role
+from tests.unit.network.test_move_parity import (
+    SID,
+    _role,
+    _session_with_stored_attachment,
+)
 
 SOURCE = "https://api.radienthq.com/v1"
 TENANT = "5b72d9f4-8ce7-4821-ac8a-f92c365ed5b3"
@@ -197,6 +204,7 @@ async def test_a_subscribed_hub_roster_addition_rederives_once_with_source_hub(
     assert record["source"]["trigger"] == "runner"
     assert record["source"]["subscribed"] is True
     assert record["source"]["remote_revision"] == '"rev-2"'
+    assert set(record["source"]["added_role_digests"]) == {"translator"}
     assert "translator" in [m["role"] for m in record["after_image"]["members"]]
 
     reopened = await _reopen(tmp_path)
@@ -233,7 +241,8 @@ async def test_a_subscribed_hub_roster_addition_rederives_once_with_source_hub(
     ) in notice
     assert "operator approval" not in notice
     checked = notice.split("Checked and not widened: ", 1)[1]
-    assert "hub link" not in checked, notice
+    assert f"unchanged since hub apply (link {link})" in checked
+    assert "approval" not in checked and "hub link" not in checked, notice
 
     # Second open: the binding now matches, so no second row or notice.
     again = await _reopen(tmp_path)
@@ -408,6 +417,133 @@ def test_a_hub_added_role_above_the_floor_or_beyond_the_record_refuses(
     _translator(tmp_path, tags)
     _hub_update(tmp_path, hub, add=(_agent("translator"),))
     _refuses(tmp_path, directory, named)
+
+
+@pytest.mark.parametrize("lead_has_bash", [False, True])
+def test_a_hub_added_shell_requires_unconfined_bash_in_the_record(
+    tmp_path: Path, lead_has_bash: bool
+) -> None:
+    agents = AgentRegistry(tmp_path)
+    for name in ("lead", "scout", "reviewer", "helper"):
+        _role(agents, name, f"{name} brief.")
+    _tags(agents, "lead", ["role", "tools:read,todo" + (",bash" if lead_has_bash else "")])
+    _tags(agents, "scout", ["role", "tools:read,bash"])
+    _tags(agents, "reviewer", ["role", "tools:read,grep"])
+    _tags(agents, "helper", ["role", "tools:read,bash"])
+    team = TeamRegistry(tmp_path).create_team(
+        TeamEditFields(
+            name=TEAM,
+            manager="lead",
+            members=[TeamMember(role="scout"), TeamMember(role="reviewer")],
+        )
+    )
+    session, _ = _session_with_stored_attachment(tmp_path, scoped_profiles=True)
+    session.attach_team(team)
+    directory = tmp_path / "sessions" / SID
+    scout = _binding(directory)["delegation"]["roles"]["scout"]
+    assert scout["readonly_shell"] is True and "bash" in scout["pins"]
+
+    _hub_update(tmp_path, _link(tmp_path), add=(_agent("helper"),))
+    if not lead_has_bash:
+        _refuses(tmp_path, directory, "added role 'helper' pins tools no recorded role has: bash")
+    else:
+        authority = _restore(tmp_path, directory)
+        assert authority.roles["helper"][0]["readonly_shell"] is False
+        assert authority.rederived is not None
+
+
+@pytest.mark.parametrize(
+    "malformed", [{}, {"readonly_shell": "false"}, {"readonly_shell": False, "digest": "invalid"}]
+)
+@pytest.mark.parametrize("from_hub", [False, True])
+def test_invalid_removed_role_ceiling_cannot_vouch_for_bash(
+    malformed: dict[str, str | bool], from_hub: bool
+) -> None:
+    valid = {
+        "kind": "role",
+        "digest": "a" * 64,
+        "readonly_shell": False,
+        "unrestricted_tools": False,
+        "may_delegate": False,
+    }
+    recorded = [
+        {**valid, "id": "lead", "name": "lead", "pins": ["read", "todo"]},
+        {**valid, "id": "removed", "name": "removed", "pins": ["read", "bash"]},
+    ]
+    added = {**valid, "id": "helper", "name": "helper", "pins": ["read", "bash"]}
+    assert move_team._added_role_beyond_record(added, recorded, from_hub=from_hub) is None
+    recorded[1].pop("readonly_shell")
+    recorded[1].update(malformed)
+    assert "no recorded role has: bash" in (
+        move_team._added_role_beyond_record(added, recorded, from_hub=from_hub) or ""
+    )
+
+
+def test_hub_added_role_pin_edit_inside_the_ceiling_still_refuses(tmp_path: Path) -> None:
+    _, directory = _bound(tmp_path)
+    _translator(tmp_path)
+    _hub_update(tmp_path, _link(tmp_path), add=(_agent("translator"),))
+    (record_path,) = _hub_records(tmp_path)
+    source = json.loads(record_path.read_text())["source"]
+    # grep is already recorded by reviewer. This refusal must come from the
+    # apply-time definition proof, not from the union ceiling.
+    _tags(AgentRegistry(tmp_path), "translator", ["role", "tools:read,grep"])
+    link = source["link_id"][:12]
+    text = _refuses(
+        tmp_path,
+        directory,
+        f"added role 'translator' changed after the hub update (link {link}, revision \"rev-2\")",
+    )
+    assert "operator approved" not in text and "pins tools no recorded role has" not in text
+
+
+def test_hub_added_role_adoption_uses_content_not_role_file_timestamps(tmp_path: Path) -> None:
+    _, directory = _bound(tmp_path)
+    _translator(tmp_path)
+    _hub_update(tmp_path, _link(tmp_path), add=(_agent("translator"),))
+    row = AgentRegistry(tmp_path).get_agent_by_name("translator")
+    assert row is not None
+    (tmp_path / "agents" / row.id / "agent.yml").touch()
+    assert _restore(tmp_path, directory).rederived is not None
+
+
+def test_role_installed_after_hub_apply_has_no_definition_proof(tmp_path: Path) -> None:
+    _, directory = _bound(tmp_path)
+    _hub_update(tmp_path, _link(tmp_path), add=(_agent("translator"),))
+    _translator(tmp_path)
+    _refuses(tmp_path, directory, "has no definition recorded by the hub update")
+
+
+@pytest.mark.parametrize("agent_shell", [False, True])
+def test_real_teams_sync_records_the_shell_and_only_operator_cli_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    agent_shell: bool,
+) -> None:
+    _, directory = _bound(tmp_path)
+    _translator(tmp_path)
+    hub = _link(tmp_path)
+    hub.doc["members"].append(_agent("translator"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1" if agent_shell else "0")
+    monkeypatch.setattr(sys, "argv", ["lop", "teams", "sync", "--name", TEAM])
+    monkeypatch.setattr(svc, "build_clients_sync", lambda _manager: ((lambda _tenant: hub), "ok"))
+
+    assert cli.main() == 0
+    assert "updated from the hub" in capsys.readouterr().out
+    (path,) = _hub_records(tmp_path)
+    source = json.loads(path.read_text())["source"]
+    assert source["subscribed"] is True
+    assert source["trigger"] == ("cli-agent" if agent_shell else "cli")
+    if agent_shell:
+        _refuses(
+            tmp_path, directory, "was applied by cli-agent, not the subscription or the operator"
+        )
+    else:
+        assert _restore(tmp_path, directory).rederived is not None
 
 
 def test_a_pruned_hub_record_is_a_gap_and_refuses(tmp_path: Path) -> None:
