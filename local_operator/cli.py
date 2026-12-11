@@ -13801,16 +13801,21 @@ def _hub_sync_run(
     if getattr(args, "check", False):
         checks = svc.check_items(ctx, kinds=(kind,), names=names)
         return ctx, svc.ApplyReport(tuple(svc.check_report(c) for c in checks))
+    from local_operator.hub_sync import apply_origin
+
     try:
-        report = svc.apply_items(
-            ctx,
-            kind=kind,
-            names=names,
-            prefer=args.prefer or "none",
-            acknowledge_unknown_baseline=bool(args.accept_unknown_baseline),
-            replace=replace,  # type: ignore[arg-type]
-            dry_run=bool(args.dry_run),
-        )
+        # An operator surface: a team edit it applies is journaled as `cli`
+        # (``hub_sync.apply_origin``).
+        with apply_origin.applying_as(apply_origin.CLI):
+            report = svc.apply_items(
+                ctx,
+                kind=kind,
+                names=names,
+                prefer=args.prefer or "none",
+                acknowledge_unknown_baseline=bool(args.accept_unknown_baseline),
+                replace=replace,  # type: ignore[arg-type]
+                dry_run=bool(args.dry_run),
+            )
     except svc.HubBusy as busy:
         print(f"\n\033[1;31mError: {busy}\033[0m")
         return None

@@ -315,8 +315,15 @@ async def _run(
     request did nothing and is safe to repeat.
     """
 
+    from functools import partial
+
+    from local_operator.hub_sync import apply_origin
     from local_operator.hub_sync import service as svc
 
+    # Every desktop hub action is the operator's own click: a team edit it
+    # applies is journaled as such (``hub_sync.apply_origin``). Bound inside the
+    # worker, since the runner's executor does not copy the context.
+    work = partial(apply_origin.run_as, apply_origin.DESKTOP_HUB, None, work)
     runner = getattr(request.app.state, "hub_sync", None)
     try:
         if runner is not None:

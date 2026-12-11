@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, TypeVar
 
+from local_operator.hub_sync import apply_origin
 from local_operator.hub_sync import service as svc
 from local_operator.hub_sync import store as st
 from local_operator.hub_sync.budget import OperationBudget
@@ -473,7 +474,12 @@ class HubSyncRunner:
                 # inbound cadence and a just-pulled item is not re-fetched.
                 if not st.pull_due(item, settings.interval_min):
                     continue
-                result = await self._offload(svc.apply_one, ctx, c, auto=True)
+                # The trigger is set INSIDE the worker (``run_in_executor`` does
+                # not copy the context): a subscription-driven team edit is
+                # journaled as such (``hub_sync.apply_origin``).
+                result = await self._offload(
+                    apply_origin.run_as, apply_origin.RUNNER, None, svc.apply_one, ctx, c, auto=True
+                )
                 if result.outcome != "up-to-date":
                     report.reports.append(result)
                 if result.applied:

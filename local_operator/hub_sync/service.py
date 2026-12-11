@@ -1488,7 +1488,32 @@ def _write_team(ctx: HubSyncContext, c: chk.ItemCheck, report: ItemMergeReport) 
         if "members" in payload:
             fields.members = _carried_members(payload["members"], current)
 
-    ctx.teams().update_team(c.local_id, fields, precondition=precondition)
+    # Attribute this edit in the profile-transaction journal (``source`` plus
+    # the AFTER image): the evidence ``network/move_team.py`` ("Hub roster
+    # additions") needs to tell a hub-applied roster change from a local or
+    # agent edit. What the subscription was AT APPLY TIME is recorded here,
+    # because the reader re-checks it NOW as well (operator decision a-02ff:
+    # "Any active subscription counts"). Never authority on its own.
+    from local_operator.definition_transaction import edit_source
+    from local_operator.hub_sync import apply_origin
+
+    origin = apply_origin.current()
+    link = apply_origin.team_subscription(ctx.config_dir, c.local_id)
+    source: dict[str, Any] = {
+        "kind": "hub",
+        "team_id": c.local_id,
+        "link_id": link["link_id"] if link else None,
+        "hub_id": c.hub_id,
+        "tenant_id": c.tenant_id,
+        "hub_source": link["hub_source"] if link else None,
+        "remote_revision": c.remote_revision or None,
+        "policy_revision": link["policy_revision"] if link else None,
+        "subscribed": bool(link and link["subscribed"]),
+        "trigger": origin.trigger if origin else None,
+        "authorized_by": origin.authorized_by if origin else None,
+    }
+    with edit_source(source):
+        ctx.teams().update_team(c.local_id, fields, precondition=precondition)
 
 
 def _carried_identity(ctx: HubSyncContext, c: chk.ItemCheck) -> LinkIdentity | None:
