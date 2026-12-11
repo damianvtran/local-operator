@@ -28,6 +28,7 @@ from local_operator.vpn.coordinator import (
     ProbeReport,
     VpnCoordinator,
     build_coordinator,
+    strip_focus_escalation,
 )
 from local_operator.vpn.settings import VpnSettings, build_requirements
 
@@ -43,13 +44,15 @@ def _log_state_key(rep: ProbeReport) -> tuple[str, str, str | None]:
     Adapter errors carry stable, sanitized diagnoses; disconnected deferrals
     collapse varying numeric fields (like idle seconds) into fixed categories
     so transitions such as ``focus_deferred -> peer_busy`` still log without
-    poll-by-poll log spam.
+    poll-by-poll log spam. A one-off bounded-focus escalation prefix (with its
+    varying seconds) is stripped first, so the escalated reconnect logs once
+    under the same key as the underlying outcome and categories still match.
     """
     detail_key: str | None = None
+    detail = strip_focus_escalation(rep.detail or "")
     if rep.verdict == "error":
-        detail_key = rep.detail
+        detail_key = detail
     elif rep.verdict == "disconnected":
-        detail = rep.detail or ""
         if "unable to read macOS idle time" in detail:
             detail_key = "idle_unknown"
         elif detail.startswith("Deferred reconnect to avoid browser focus theft"):
@@ -110,6 +113,9 @@ def run_service(
 ) -> int:
     """Run the VPN readiness supervisor loop until disabled, stopped, or ``iterations`` met."""
     root = Path(config_dir)
+    # One coordinator for the daemon's lifetime: it carries each profile's
+    # in-memory focus-deferral episode, which bounds the reconnect deferral
+    # across polls (see coordinator._FOCUS_DEFER_CAP_S).
     coord = coordinator if coordinator is not None else build_coordinator(root)
 
     stop = False

@@ -79,6 +79,16 @@ opt-in right in chat:
   check if `ioreg` times out or returns no match under load. If macOS idle time
   still cannot be read, automatic reconnects fail closed and defer rather than
   risking browser focus theft (`--force` overrides).
+  The deferral is bounded per continuous episode so constant activity cannot
+  keep a dropped profile down: after 120s of deferral a short input pause
+  (the lower of `vpn.defer_while_active_s` and 3s) is enough, and after 300s
+  the supervisor reconnects regardless of activity or unreadable idle time.
+  The status/log detail then starts with `Reconnecting after 300s focus
+  deferral cap (...)` or `Reconnecting on <n>s input pause (...)`, and the
+  `connect_requested` event records `focus_escalation=`. Episodes use the
+  monotonic clock (sleep does not count) and reset once the profile connects
+  or recovers, a reconnect is requested, or the user is idle past the
+  threshold. Sibling-profile busy deferral still wins over the cap.
 - **Persistent circuit breaker (`NeedsPerson`) & stale `WaitingForIdentity`
   cleanup:** If SAML/SSO times out or AWS VPN Client is still `Connecting` or
   `Reconnecting` about two minutes after the first observed native recovery,
