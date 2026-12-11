@@ -2201,7 +2201,7 @@ def _format_diagnostics(
     # The server has cursors, but native Guard has no cursor argument. Never
     # print the opaque token or suggest replaying it through this tool.
     has_next_page = isinstance(cursor := data.get("next_cursor"), str) and bool(cursor)
-    paging = "More server pages are available in Guard Console." if has_next_page else ""
+    paging = "Server has more rows. This tool cannot continue the page." if has_next_page else ""
     if (
         returned > len(members)
         or has_next_page

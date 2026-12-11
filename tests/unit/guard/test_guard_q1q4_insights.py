@@ -43,7 +43,6 @@ from local_operator.guard import v2_queue as V2Q
 from local_operator.guard import work_runtime as WR
 from local_operator.guard import work_scope as WS
 from local_operator.harness.loop import AgentLoop, LoopContext
-from local_operator.harness.replay_bound import REPLAY_RESULT_MARKER
 from local_operator.harness.types import (
     ChatRequest,
     Message,
@@ -3121,7 +3120,7 @@ def test_guard_diagnostics_budget_survives_responses_wire(
         range(1, returned + 1)
     )
     assert text == replay == _text(stored)
-    assert 0 < len(text) <= TOOL_OUTPUT_LIMIT_CHARS and REPLAY_RESULT_MARKER not in text
+    assert 0 < len(text) <= TOOL_OUTPUT_LIMIT_CHARS and "characters elided on replay" not in text
     member_counts = (
         f"Members: returned={returned}, assessed={assessed}, "
         f"displayed={returned}, total={assessed}."
@@ -3131,7 +3130,8 @@ def test_guard_diagnostics_budget_survives_responses_wire(
     assert '[ACKNOWLEDGED] "Member advisory 05"' in text
     assert "authorized account_id or from_day/to_day" in text
     assert "opaque-page-token" not in text and "not-a-projected-handoff-id" not in text
-    assert ("More server pages are available" in text) == (returned < assessed)
+    paging_note = "Server has more rows. This tool cannot continue the page."
+    assert (paging_note in text.splitlines()) == (returned < assessed)
     if returned == 9:
         for i in range(1, 10):
             assert f'label="Guard factor {i:02}"' in text
