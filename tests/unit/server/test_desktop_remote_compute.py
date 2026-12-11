@@ -2428,3 +2428,335 @@ async def test_an_apply_into_a_directory_inside_a_repository_is_a_409(
     assert answer.status_code == 409, answer.text
     assert answer.json()["error"]["code"] == "not_repository_root"
     assert not (clone / ".git" / "refs" / "remotes" / "radient").exists()
+
+
+# ---------------------------------------------------------------------------
+# Tunnel-grant step-up routes (Phase 1 daemon surface)
+# ---------------------------------------------------------------------------
+
+TUNNEL_HOST = "a" * 32 + "-lop.radienthq.com"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_grant_managers(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The daemon caches one grant manager per login incarnation for its
+    lifetime; isolate cache and OS Keychain store across tests."""
+    from local_operator.tunnels import stepup
+
+    monkeypatch.setattr(stepup, "default_refresh_token_store", stepup.MemoryRefreshTokenStore)
+    desktop_remote_compute._GRANT_MANAGERS.clear()  # noqa: SLF001
+    yield
+    desktop_remote_compute._GRANT_MANAGERS.clear()  # noqa: SLF001
+
+
+def _grant_answers(
+    api: "Api",
+    *,
+    code_status: int = 200,
+    code_payload: Any = None,
+) -> None:
+    now = int(time.time())
+    api.radient.add(
+        "POST",
+        "/v1/tunnels/session/code",
+        status=code_status,
+        payload=(
+            {"result": code_payload}
+            if code_payload is not None
+            else {"result": {"code": "raw", "state": "s", "callback_uri": "lop://x"}}
+        ),
+    )
+    api.radient.add(
+        "POST",
+        "/v1/tunnels/session/token",
+        payload={
+            "result": {
+                "access_token": "grant-jwt-must-not-leak",
+                "refresh_token": "refresh-must-not-leak",
+                "exp": now + 300,
+                "hostname": TUNNEL_HOST,
+                "tunnel_id": "a" * 32,
+            }
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_tunnel_grant_resolves_and_leaks_no_token(api: Api) -> None:
+    api.configure(enabled=True)
+    _grant_answers(api)
+    response = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant",
+        json={"hostname": TUNNEL_HOST},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body.get("result", body).get("hostname") == TUNNEL_HOST, body
+    assert "grant-jwt-must-not-leak" not in response.text
+    assert "refresh-must-not-leak" not in response.text
+    assert RADIENT_ACCESS not in response.text
+
+
+@pytest.mark.asyncio
+async def test_tunnel_grant_surfaces_stepup_required(api: Api) -> None:
+    api.configure(enabled=True)
+    api.radient.add(
+        "POST",
+        "/v1/tunnels/session/code",
+        status=401,
+        payload={
+            "error": "Confirm it's you to continue.",
+            "code": "stepup_required",
+            "max_age": 900,
+            "methods": ["totp", "recovery_code"],
+        },
+    )
+    response = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant",
+        json={"hostname": TUNNEL_HOST},
+    )
+    assert response.status_code == 401, response.text
+    error = response.json()["error"]
+    assert error["code"] == "stepup_required"
+    assert error["max_age"] == 900
+    assert error["methods"] == ["totp", "recovery_code"]
+
+
+@pytest.mark.asyncio
+async def test_tunnel_grant_402_is_typed(api: Api) -> None:
+    api.configure(enabled=True)
+    api.radient.add("POST", "/v1/tunnels/session/code", status=402, payload={})
+    response = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant",
+        json={"hostname": TUNNEL_HOST},
+    )
+    assert response.status_code == 402, response.text
+    assert response.json()["error"]["code"] == "tunnel_billing_required"
+
+
+@pytest.mark.asyncio
+async def test_step_up_submit_completes_and_retries(api: Api) -> None:
+    api.configure(enabled=True)
+    api.radient.add(
+        "POST",
+        "/v1/auth/mfa/step-up",
+        payload={"result": {"method": "totp", "stepup_fresh_until": "2026-12-11T12:00:00Z"}},
+    )
+    _grant_answers(api)
+    response = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant/step-up",
+        json={"hostname": TUNNEL_HOST, "code": "123456"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["method"] == "totp"
+    paths = [p for (_m, p) in api.radient.paths()]
+    assert "/v1/auth/mfa/step-up" in paths
+
+
+@pytest.mark.asyncio
+async def test_step_up_rejects_both_codes_and_wrong_shape(api: Api) -> None:
+    api.configure(enabled=True)
+    both = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant/step-up",
+        json={"hostname": TUNNEL_HOST, "code": "1", "recovery_code": "x"},
+    )
+    assert both.status_code == 400
+    not_tunnel = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant",
+        json={"hostname": "mesh.example.com"},
+    )
+    assert not_tunnel.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_tunnel_grant_normalizes_wss_443_and_refuses_bad_schemes_or_ports(
+    api: Api,
+) -> None:
+    api.configure(enabled=True)
+    for bad in (
+        f"http://{TUNNEL_HOST}",
+        f"ws://{TUNNEL_HOST}",
+        f"wss://{TUNNEL_HOST}:8443",
+        f"wss://user:pass@{TUNNEL_HOST}",
+        f"{TUNNEL_HOST}:8443",
+    ):
+        resp = await api.client.post(
+            "/v1/desktop/remote-compute/tunnel-grant",
+            json={"hostname": bad},
+        )
+        assert resp.status_code == 400, (bad, resp.text)
+
+    for ok_input in (f"wss://{TUNNEL_HOST}:443/peer", f"{TUNNEL_HOST}:443"):
+        _grant_answers(api)
+        resp = await api.client.post(
+            "/v1/desktop/remote-compute/tunnel-grant",
+            json={"hostname": ok_input},
+        )
+        assert resp.status_code == 200, (ok_input, resp.text)
+        assert resp.json() == {"hostname": TUNNEL_HOST, "granted": True}
+
+
+@pytest.mark.asyncio
+async def test_stepup_refusal_clamps_200_hides_raw_error_and_maps_httpx(
+    api: Api,
+) -> None:
+    import httpx
+
+    api.configure(enabled=True)
+    ws_blank = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant/step-up",
+        json={"hostname": TUNNEL_HOST, "code": "   "},
+    )
+    assert ws_blank.status_code == 400
+
+    # /session/code 200 without code -> TunnelGrantRefusedError(200) -> 502 (not 200).
+    api.radient.add("POST", "/v1/tunnels/session/code", status=200, payload={"result": {}})
+    bad_200 = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant",
+        json={"hostname": TUNNEL_HOST},
+    )
+    assert bad_200.status_code == 502, bad_200.text
+
+    refusal_timeout = desktop_remote_compute._stepup_refusal(
+        httpx.ReadTimeout("internal")
+    )  # noqa: SLF001
+    assert refusal_timeout.status == 504
+    refusal_net = desktop_remote_compute._stepup_refusal(
+        httpx.ConnectError("secret-host")
+    )  # noqa: SLF001
+    assert refusal_net.status == 502 and "secret-host" not in refusal_net.message
+    refusal_unknown = desktop_remote_compute._stepup_refusal(
+        RuntimeError("internal-token-123")
+    )  # noqa: SLF001
+    assert refusal_unknown.status == 500 and "internal-token-123" not in refusal_unknown.message
+
+
+@pytest.mark.asyncio
+async def test_grant_manager_binds_account_id_invalidates_on_relogin_and_purges_on_signout(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.providers.auth_store import _radient_account_identity
+    from local_operator.tunnels import stepup
+
+    # 1) Legacy/test fixture row with no immutable account_id must stay memory-only
+    # and never invoke default_refresh_token_store().
+    monkeypatch.setattr(
+        stepup,
+        "default_refresh_token_store",
+        lambda: pytest.fail("row without account_id must not use OS Keychain"),
+    )
+    api.configure(enabled=True)
+    _grant_answers(api)
+    ok_mem = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant",
+        json={"hostname": TUNNEL_HOST},
+    )
+    assert ok_mem.status_code == 200
+
+    # 2) Row WITH immutable account_id keys its refresh store by _radient_account_identity
+    # rather than bare local credential_id, AND re-login (new login_incarnation) or
+    # sign-out forgets and drops the cached manager.
+    fake_keychain = stepup.MemoryRefreshTokenStore()
+    monkeypatch.setattr(stepup, "default_refresh_token_store", lambda: fake_keychain)
+    desktop_remote_compute._GRANT_MANAGERS.clear()  # noqa: SLF001
+    api.sign_out()
+    stored = api.store.upsert_credential(
+        "radient",
+        {
+            "access": RADIENT_ACCESS,
+            "refresh": "refresh-token",
+            "token_type": "Bearer",
+            "expires": int(time.time() * 1000) + 3_600_000,
+            "account_id": "acct-alpha",
+            "api_endpoint": "https://api.radienthq.com",
+            "email": "alpha@example.org",
+        },
+    )
+    expected_binding = _radient_account_identity(stored.data)
+    assert expected_binding and "acct-alpha" in expected_binding
+    _grant_answers(api)
+    ok_bound = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant",
+        json={"hostname": TUNNEL_HOST},
+    )
+    assert ok_bound.status_code == 200
+    assert fake_keychain.load(expected_binding, TUNNEL_HOST) == "refresh-must-not-leak"
+    assert fake_keychain.load(str(stored.id), TUNNEL_HOST) is None
+
+    # Re-login updates login_incarnation in place -> cache invalidated & old refresh dropped.
+    api.store.upsert_credential(
+        "radient",
+        {
+            "access": RADIENT_ACCESS,
+            "refresh": "refresh-token-2",
+            "token_type": "Bearer",
+            "expires": int(time.time() * 1000) + 3_600_000,
+            "account_id": "acct-alpha",
+            "api_endpoint": "https://api.radienthq.com",
+            "email": "alpha@example.org",
+        },
+    )
+    api.radient.calls.clear()
+    _grant_answers(api)
+    ok_relog = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant",
+        json={"hostname": TUNNEL_HOST},
+    )
+    assert ok_relog.status_code == 200
+    assert any(path == "/v1/tunnels/session/code" for _, path in api.radient.paths())
+
+    # Sign-out clears _GRANT_MANAGERS and deletes known Keychain refresh entries.
+    api.sign_out()
+    assert fake_keychain.load(expected_binding, TUNNEL_HOST) is None
+    assert not desktop_remote_compute._GRANT_MANAGERS.get(api.store)  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_submit_step_up_surfaces_invalid_code_reauth_and_mfa_locked_over_http(
+    api: Api,
+) -> None:
+    api.configure(enabled=True)
+    api.radient.add(
+        "POST",
+        "/v1/auth/mfa/step-up",
+        status=401,
+        payload={"code": "invalid_code", "attempts_left": 1},
+    )
+    bad = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant/step-up",
+        json={"hostname": TUNNEL_HOST, "code": "000000"},
+    )
+    assert bad.status_code == 401
+    bad_err = bad.json()["error"]
+    assert bad_err["code"] == "stepup_invalid_code"
+    assert bad_err["attempts_left"] == 1
+    assert "1 attempt remains" in bad_err["message"]
+
+    api.radient.answers.clear()
+    api.radient.add(
+        "POST",
+        "/v1/auth/mfa/step-up",
+        status=403,
+        payload={"code": "reauth_required"},
+    )
+    reauth = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant/step-up",
+        json={"hostname": TUNNEL_HOST, "code": "123456"},
+    )
+    assert reauth.status_code == 403
+    assert reauth.json()["error"]["code"] == "reauth_required"
+
+    api.radient.answers.clear()
+    api.radient.add(
+        "POST",
+        "/v1/auth/mfa/step-up",
+        status=429,
+        payload={"code": "mfa_locked", "retry_after": 61.2},
+    )
+    locked = await api.client.post(
+        "/v1/desktop/remote-compute/tunnel-grant/step-up",
+        json={"hostname": TUNNEL_HOST, "code": "123456"},
+    )
+    assert locked.status_code == 429
+    assert locked.json()["error"]["code"] == "mfa_locked"
+    assert locked.headers.get("retry-after") == "62"

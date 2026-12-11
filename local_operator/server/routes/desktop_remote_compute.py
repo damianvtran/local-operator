@@ -64,10 +64,11 @@ import asyncio
 import contextlib
 import functools
 import logging
+import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -129,6 +130,9 @@ from local_operator.server.routes.auth import get_desktop_auth
 from local_operator.server.routes.desktop_radient import radient_bearer
 from local_operator.server.utils.desktop_auth import DesktopAuth
 from local_operator.tunnels.errors import LoginRequired
+
+if TYPE_CHECKING:
+    from local_operator.tunnels.stepup import TunnelGrantManager
 
 logger = logging.getLogger("local_operator.server.routes.desktop_remote_compute")
 
@@ -379,6 +383,9 @@ _STATUS_BY_MESH_CODE: dict[str, int] = {
 
 
 class ClientRefusal(Exception):
+    # ``extra`` carries the step-up fields a renderer branches on
+    # (``max_age``/``methods``/``attempts_left``) beside code+message, in the
+    # same one ``error`` object — see ``_answer``.
     """A refusal from this surface, answered by :func:`_refusing`.
 
     A plain ``Exception`` with three fields rather than an ``HTTPException``
@@ -389,13 +396,20 @@ class ClientRefusal(Exception):
     """
 
     def __init__(
-        self, status: int, code: str, message: str, *, retry_after: float | None = None
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
         self.retry_after = retry_after
+        self.extra = extra or {}
 
 
 def refusal_from(failure: BaseException) -> ClientRefusal:
@@ -508,7 +522,7 @@ def _contract_code(failure: RemoteComputeError) -> str | None:
 
 def _answer(refusal: ClientRefusal) -> JSONResponse:
     """A refusal as ``{"error": {code, message, retry_after?}}``, with its status."""
-    body: dict[str, Any] = {"code": refusal.code, "message": refusal.message}
+    body: dict[str, Any] = {"code": refusal.code, "message": refusal.message, **refusal.extra}
     headers: dict[str, str] = {}
     if refusal.retry_after is not None:
         # WHOLE SECONDS, ROUNDED UP: a header value is an integer, and rounding
@@ -1136,6 +1150,298 @@ async def apply_bundle(
     async with _runs(root, credential_id) as runs:
         applied = await runs.apply_bundle(identifier, body.directory)
     return {"ref": applied.ref, "commit": applied.commit}
+
+
+# -- tunnel grant step-up (native PKCE flow, Phase 1 daemon side) ------------
+
+#: The surface codes these routes answer. ``stepup_required`` is the server's
+#: own word and the one a renderer branches on to open the MFA prompt.
+CODE_STEPUP_REQUIRED = "stepup_required"
+CODE_TUNNEL_BILLING_REQUIRED = "tunnel_billing_required"
+CODE_REAUTH_REQUIRED = "reauth_required"
+CODE_STEPUP_INVALID_CODE = "stepup_invalid_code"
+CODE_MFA_LOCKED = "mfa_locked"
+
+
+class TunnelGrantBody(BaseModel):
+    """A tunnel host to resolve a grant for: ``wss://`` host or bare hostname."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hostname: str = Field(min_length=1, max_length=512)
+
+
+class StepUpSubmit(BaseModel):
+    """A submitted authenticator or recovery code (exactly one)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hostname: str = Field(min_length=1, max_length=512)
+    code: str | None = Field(default=None, max_length=64)
+    recovery_code: str | None = Field(default=None, max_length=256)
+
+
+def _grant_manager(credential_id: int, auth: DesktopAuth) -> TunnelGrantManager:
+    """The process-wide manager for this pinned credential (module cache).
+
+    One manager per ``(credential_id, login_incarnation, account_binding)``
+    for that login's lifetime: the in-memory access-token cache and step-up
+    negative cache are only useful shared, while a re-login or sign-out drops
+    the entry so neither grants nor OS Keychain entries cross logins or
+    accounts. If a stored row carries no immutable Radient ``account_id``, its
+    refresh tokens stay memory-only rather than keying the global Keychain by
+    local SQLite row id.
+    """
+    from local_operator.providers.auth_store import _radient_account_identity
+    from local_operator.tunnels.stepup import (
+        MemoryRefreshTokenStore,
+        TunnelGrantManager,
+        bearer_from_auth_store,
+    )
+
+    store = auth.store
+    row = store.get_credential(credential_id)
+    binding = _radient_account_identity(row.data) if row is not None else None
+    incarnation = (
+        store.native_login_incarnation(credential_id)
+        if hasattr(store, "native_login_incarnation")
+        else None
+    )
+
+    cache = _GRANT_MANAGERS.get(store)
+    if cache is None:
+        cache = {}
+        _GRANT_MANAGERS[store] = cache
+    cached = cache.get(credential_id)
+    if cached is not None:
+        cached_incarnation, cached_binding, manager = cached
+        if cached_incarnation == incarnation and cached_binding == binding:
+            return manager
+        cache.pop(credential_id, None)
+        manager.forget_all()
+
+    account_id = binding or f"row:{id(store)}:{credential_id}:{incarnation or ''}"
+    refresh_store = MemoryRefreshTokenStore() if binding is None else None
+    manager = TunnelGrantManager(
+        credential_id=credential_id,
+        account_id=account_id,
+        bearer=bearer_from_auth_store(store, credential_id),
+        client=_ManagerClient(),  # type: ignore[arg-type]
+        refresh_store=refresh_store,
+    )
+    cache[credential_id] = (incarnation, binding, manager)
+    return manager
+
+
+def _on_credential_deleted(store: Any, credential_id: int) -> None:
+    cache = _GRANT_MANAGERS.get(store)
+    if not cache:
+        return
+    cached = cache.pop(credential_id, None)
+    if cached is not None:
+        cached[2].forget_all()
+
+
+class _ManagerClient:
+    """An ``httpx``-shaped client that opens a fresh transport per call.
+
+    ``TunnelGrantManager`` drives ``client.post``; the daemon routes own the
+    transport lifecycle (``_transport``), so the manager must not hold a
+    closed client between requests. Each post opens one via ``_transport``
+    and closes it on return.
+    """
+
+    async def post(self, url: Any, **kwargs: Any) -> Any:
+        async with _transport() as http:
+            return await http.post(url, **kwargs)
+
+
+_GRANT_MANAGERS: weakref.WeakKeyDictionary[
+    Any, dict[int, tuple[str | None, str | None, TunnelGrantManager]]
+] = weakref.WeakKeyDictionary()
+
+from local_operator.providers.auth_store import (  # noqa: E402
+    register_credential_delete_listener,
+)
+
+register_credential_delete_listener(_on_credential_deleted)
+
+
+def _tunnel_hostname(raw: str) -> str:
+    """The bare tunnel hostname out of a ``wss://`` address or a bare host."""
+    text = raw.strip()
+    if "://" in text:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(text)
+        if parsed.scheme.lower() != "wss":
+            return ""
+        if parsed.username is not None or parsed.password is not None:
+            return ""
+        try:
+            port = parsed.port
+        except ValueError:
+            return ""
+        if port not in (None, 443):
+            return ""
+        return (parsed.hostname or "").lower()
+    lower = text.lower().rstrip("/")
+    if lower.endswith(":443") and lower.count(":") == 1:
+        lower = lower[:-4]
+    return lower
+
+
+def _stepup_refusal(failure: BaseException) -> ClientRefusal:
+    """Map a grant-manager failure onto this surface's refusal shape."""
+    import httpx
+
+    from local_operator.tunnels.stepup import (
+        MfaLockedError,
+        ReauthRequiredError,
+        StepUpInvalidCodeError,
+        StepUpRequiredError,
+        TunnelBillingRequiredError,
+        TunnelGrantRefusedError,
+    )
+
+    if isinstance(failure, StepUpRequiredError):
+        return ClientRefusal(
+            401,
+            CODE_STEPUP_REQUIRED,
+            "Confirm it's you to continue: enter your authenticator code.",
+            extra={"max_age": failure.max_age, "methods": list(failure.methods)},
+        )
+    if isinstance(failure, TunnelBillingRequiredError):
+        return ClientRefusal(
+            402,
+            CODE_TUNNEL_BILLING_REQUIRED,
+            "This account is not eligible for tunnel billing, so a tunnel "
+            "grant cannot be issued. Preview enrollment does not confer it.",
+        )
+    if isinstance(failure, ReauthRequiredError):
+        return ClientRefusal(
+            403,
+            CODE_REAUTH_REQUIRED,
+            "This sign-in cannot complete step-up. Run `lop login radient` and retry.",
+        )
+    if isinstance(failure, StepUpInvalidCodeError):
+        detail = ""
+        if failure.attempts_left is not None:
+            noun = "attempt remains" if failure.attempts_left == 1 else "attempts remain"
+            detail = f" {failure.attempts_left} {noun} before this sign-in is revoked."
+        return ClientRefusal(
+            401,
+            CODE_STEPUP_INVALID_CODE,
+            f"That code was not accepted ({failure.server_code}).{detail}",
+            extra={"attempts_left": failure.attempts_left},
+        )
+    if isinstance(failure, MfaLockedError):
+        return ClientRefusal(
+            429,
+            CODE_MFA_LOCKED,
+            "Too many wrong codes. Wait for the lock to expire before retrying.",
+            retry_after=failure.retry_after,
+        )
+    if isinstance(failure, TunnelGrantRefusedError):
+        status = failure.status if failure.status >= 400 else 502
+        return ClientRefusal(
+            status,
+            CODE_FAILED,
+            f"Radient refused the tunnel grant request (HTTP {failure.status}).",
+        )
+    if isinstance(failure, LoginRequired):
+        return ClientRefusal(401, CODE_SIGNED_OUT, refusal_message(failure))
+    if isinstance(failure, httpx.TimeoutException):
+        return ClientRefusal(
+            504,
+            CODE_FAILED,
+            "Timed out waiting for Radient to answer the tunnel grant request.",
+        )
+    if isinstance(failure, httpx.HTTPError):
+        return ClientRefusal(
+            502,
+            CODE_FAILED,
+            "Could not reach Radient for tunnel authorization.",
+        )
+    if isinstance(failure, ValueError):
+        return ClientRefusal(400, CODE_INVALID_REQUEST, str(failure) or "Invalid request.")
+    return ClientRefusal(500, CODE_FAILED, "Radient tunnel authorization failed.")
+
+
+@router.post("/v1/desktop/remote-compute/tunnel-grant")
+@_refusing
+async def resolve_tunnel_grant(
+    body: TunnelGrantBody,
+    request: Request,
+    manager: ConfigManager = Depends(get_config_manager),
+    auth: DesktopAuth = Depends(get_desktop_auth),
+) -> Any:
+    """Resolve (or surface) the tunnel grant for one hostname.
+
+    ``200 {"hostname", "granted": True}`` when a grant is cached/issued;
+    ``401 stepup_required`` (with ``max_age``/``methods``) when the sid needs
+    an interactive step-up; ``402 tunnel_billing_required`` when the account
+    is not tunnel eligible. No token ever reaches the body.
+    """
+    from local_operator.tunnels.stepup import match_tunnel_host
+
+    root = _config_dir(request, manager)
+    _require_enabled(root)
+    credential_id = _require_pin(await _pin(auth))
+    hostname = _tunnel_hostname(body.hostname)
+    if match_tunnel_host(hostname) is None:
+        raise ClientRefusal(400, CODE_INVALID_REQUEST, "Not a tunnel hostname.")
+    grant_manager = _grant_manager(credential_id, auth)
+    try:
+        _headers, _origin = await grant_manager.grant_headers(hostname)
+    except Exception as failure:  # noqa: BLE001 — mapped onto the surface shape
+        raise _stepup_refusal(failure) from failure
+    # The grant itself never reaches the body — only that one is held.
+    return {"hostname": hostname, "granted": True}
+
+
+@router.post("/v1/desktop/remote-compute/tunnel-grant/step-up")
+@_refusing
+async def submit_step_up(
+    body: StepUpSubmit,
+    request: Request,
+    manager: ConfigManager = Depends(get_config_manager),
+    auth: DesktopAuth = Depends(get_desktop_auth),
+) -> Any:
+    """Complete MFA step-up on the pinned credential, then retry the grant.
+
+    Exactly one of ``code``/``recovery_code``. A recovery code revokes all
+    OTHER sessions (the renderer warns before submitting one; the server
+    enforces it). ``401 stepup_invalid_code`` carries ``attempts_left`` when
+    the server sent it — ten wrong codes revoke this sid's whole chain.
+    """
+    from local_operator.tunnels.stepup import match_tunnel_host
+
+    root = _config_dir(request, manager)
+    _require_enabled(root)
+    credential_id = _require_pin(await _pin(auth))
+    hostname = _tunnel_hostname(body.hostname)
+    if match_tunnel_host(hostname) is None:
+        raise ClientRefusal(400, CODE_INVALID_REQUEST, "Not a tunnel hostname.")
+    clean_code = body.code.strip() if body.code is not None else None
+    clean_recovery = body.recovery_code.strip() if body.recovery_code is not None else None
+    if bool(clean_code) == bool(clean_recovery):
+        raise ClientRefusal(
+            400, CODE_INVALID_REQUEST, "Submit exactly one of code or recovery_code."
+        )
+    grant_manager = _grant_manager(credential_id, auth)
+    try:
+        result = await grant_manager.complete_step_up(
+            hostname, code=clean_code, recovery_code=clean_recovery
+        )
+    except Exception as failure:  # noqa: BLE001 — mapped onto the surface shape
+        raise _stepup_refusal(failure) from failure
+    return {
+        "hostname": result["hostname"],
+        "method": result.get("method"),
+        "stepup_fresh_until": result.get("stepup_fresh_until"),
+        "recovery_codes_left": result.get("recovery_codes_left"),
+    }
 
 
 # -- the pieces the routes read ----------------------------------------------

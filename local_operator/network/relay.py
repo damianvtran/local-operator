@@ -181,6 +181,10 @@ from local_operator.session.runtime.types import (
     PEER_JOURNAL_SOURCE_FLAG,
     PROTOCOL_VERSION,
 )
+from local_operator.tunnels.stepup import (
+    StepUpRequiredError,
+    TunnelBillingRequiredError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1223,8 +1227,24 @@ DETAIL_OK = "ok"
 DETAIL_NOT_ATTEMPTED = "not_attempted"
 DETAIL_NO_ANSWER = "no_answer"
 DETAIL_BAD_ENDPOINT = "bad_endpoint"
+#: A tunnel host whose grant needs an interactive step-up: the dial was
+#: deliberately NOT attempted (non-interactive path), so this is not a
+#: reachability claim about the peer — see ``probe_candidates``.
+DETAIL_STEPUP_REQUIRED = "stepup_required"
+#: A tunnel host whose account is not tunnel-billing eligible (402).
+DETAIL_TUNNEL_BILLING_REQUIRED = "tunnel_billing_required"
+#: Resolving a tunnel grant raised a transport, token, or unexpected error.
+DETAIL_TUNNEL_GRANT_FAILED = "tunnel_grant_failed"
 PROBE_DETAIL_CODES: frozenset[str] = frozenset(
-    {DETAIL_OK, DETAIL_NOT_ATTEMPTED, DETAIL_NO_ANSWER, DETAIL_BAD_ENDPOINT}
+    {
+        DETAIL_OK,
+        DETAIL_NOT_ATTEMPTED,
+        DETAIL_NO_ANSWER,
+        DETAIL_BAD_ENDPOINT,
+        DETAIL_STEPUP_REQUIRED,
+        DETAIL_TUNNEL_BILLING_REQUIRED,
+        DETAIL_TUNNEL_GRANT_FAILED,
+    }
 )
 
 #: The one OPEN detail family: the dial RAISED, so the code carries the exception
@@ -1344,12 +1364,16 @@ class _AttemptOutcome:
     dial_silent: bool = False
 
 
+TunnelGrantResolver = Callable[[str], tuple[dict[str, str], str]]
+
+
 def probe_candidates(
     endpoints: Sequence[str],
     *,
     deadline: float | None,
     connect_cap: float,
     wait_all: bool = False,
+    grant_resolver: TunnelGrantResolver | None = None,
 ) -> CandidateProbe:
     """Dial every address a member declared, ALL of them at once, and take the first
     that answers.
@@ -1433,8 +1457,27 @@ def probe_candidates(
         upgrade would claim evidence this path never gathers.
         """
         started = time.monotonic()
+        headers: dict[str, str] | None = None
+        origin: str | None = None
         try:
-            sock = ws.dial_ws(endpoint, timeout=budget)
+            if grant_resolver is not None:
+                parsed = ws.parse_ws_endpoint(endpoint)
+                if parsed.scheme == "wss" and ws.tunnel_host_match(parsed.host):
+                    if parsed.port != ws.DEFAULT_PORT_BY_SCHEME["wss"]:
+                        finish(_AttemptOutcome(endpoint, None, DETAIL_BAD_ENDPOINT, 0.0))
+                        return
+                    try:
+                        headers, origin = grant_resolver(parsed.host)
+                    except StepUpRequiredError:
+                        finish(_AttemptOutcome(endpoint, None, DETAIL_STEPUP_REQUIRED, 0.0))
+                        return
+                    except TunnelBillingRequiredError:
+                        finish(_AttemptOutcome(endpoint, None, DETAIL_TUNNEL_BILLING_REQUIRED, 0.0))
+                        return
+                    except Exception:  # noqa: BLE001 — never stall probe pool on resolver error
+                        finish(_AttemptOutcome(endpoint, None, DETAIL_TUNNEL_GRANT_FAILED, 0.0))
+                        return
+            sock = ws.dial_ws(endpoint, timeout=budget, extra_headers=headers, origin=origin)
         except ws.WebSocketEndpointError:
             # A string that CLAIMS the scheme but does not parse (credentials, a
             # bad port): the endpoint is wrong, not the far side.
@@ -6648,7 +6691,16 @@ class RelayServer:
         identity: DeviceIdentity | None = None,
         instance_id: str | None = None,
         audit: AuditLog | None = None,
+        tunnel_grant_resolver: TunnelGrantResolver | None = None,
     ) -> None:
+        #: Resolves ``(headers, origin)`` for a tunnel-pattern ``wss://`` host
+        #: before a dial, or ``None`` (no tunnel dials carry a grant). Phase 1
+        #: provides the seam on :class:`RelayServer` for caller-injected resolvers
+        #: — sync, because dials run on probe threads with no event loop;
+        #: daemon wiring builds the ``asyncio.run_coroutine_threadsafe`` bridge.
+        #: ``StepUpRequiredError`` from it is a typed refusal here, never a
+        #: hang (background redial / doctor).
+        self.tunnel_grant_resolver = tunnel_grant_resolver
         # ROOT IS ALWAYS A REAL PATH. ``store`` and ``audit`` treat ``None`` as "the
         # ambient config dir" and resolve it per call, but code that BUILDS a path
         # from it does not: ``read_stamp(self.root, ...)`` and the create path's
@@ -14815,7 +14867,12 @@ class RelayServer:
                 if tier
             ]
             for tier in tiers:
-                probe = probe_candidates(tier, deadline=deadline, connect_cap=cap)
+                probe = probe_candidates(
+                    tier,
+                    deadline=deadline,
+                    connect_cap=cap,
+                    grant_resolver=getattr(self, "tunnel_grant_resolver", None),
+                )
                 attempts.extend(probe.attempts)
                 if probe.sock is None:
                     reason = probe.reason
@@ -16139,8 +16196,32 @@ class RelayServer:
             # A WebSocket carrier dials itself: there is no ``host:port`` to hand
             # to a TCP connect, and the upgrade is the connect. Trust is still the
             # handshake's call below.
+            headers = None
+            origin = None
+            grant_resolver = getattr(self, "tunnel_grant_resolver", None)
+            if grant_resolver is not None:
+                try:
+                    parsed = ws.parse_ws_endpoint(host)
+                except ws.WebSocketEndpointError:
+                    return None, "bad_endpoint"
+                if parsed.scheme == "wss" and ws.tunnel_host_match(parsed.host):
+                    if parsed.port != ws.DEFAULT_PORT_BY_SCHEME["wss"]:
+                        return None, DETAIL_BAD_ENDPOINT
+                    try:
+                        headers, origin = grant_resolver(parsed.host)
+                    except StepUpRequiredError:
+                        return None, DETAIL_STEPUP_REQUIRED
+                    except TunnelBillingRequiredError:
+                        return None, DETAIL_TUNNEL_BILLING_REQUIRED
+                    except (
+                        Exception
+                    ):  # noqa: BLE001 — surface typed refusal rather than crashing dial
+                        return None, DETAIL_TUNNEL_GRANT_FAILED
             try:
-                sock = cast(socket.socket, ws.dial_ws(host, timeout=budget))
+                sock = cast(
+                    socket.socket,
+                    ws.dial_ws(host, timeout=budget, extra_headers=headers, origin=origin),
+                )
             except ws.WebSocketEndpointError:
                 return None, "bad_endpoint"
             except OSError as exc:
@@ -19845,6 +19926,7 @@ class RelayServer:
             deadline=deadline,
             connect_cap=PROBE_CONNECT_TIMEOUT_S,
             wait_all=True,
+            grant_resolver=getattr(self, "tunnel_grant_resolver", None),
         )
         winner_row: dict[str, Any] | None = None
         if probe.sock is not None:

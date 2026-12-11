@@ -1408,3 +1408,263 @@ def test_dial_ws_falls_back_to_pre_upgrade_addresses_on_enotconn(
         assert wait_for(done.is_set), "the peer never finished"
     finally:
         server.stop()
+
+
+# ---------------------------------------------------------------------------
+# Tunnel grant headers: Cookie + Origin ride ONLY a tunnel-pattern wss host
+# ---------------------------------------------------------------------------
+
+
+TUNNEL_HOST = "a" * 32 + "-lop.radienthq.com"
+
+
+def test_tunnel_host_pattern_matches_the_gate_shape_only() -> None:
+    assert ws.tunnel_host_match(TUNNEL_HOST) is not None
+    assert ws.tunnel_host_match("b" * 32 + "-oc.radienthq.com") is not None
+    assert ws.tunnel_host_match("mesh.example.com") is None
+    assert ws.tunnel_host_match("127.0.0.1") is None
+    assert ws.tunnel_host_match("a" * 31 + "-lop.radienthq.com") is None
+
+
+def test_grant_headers_are_refused_off_a_tunnel_host() -> None:
+    """A grant pair must never ride a non-tunnel endpoint or plaintext.
+
+    The dial is refused BEFORE any socket: proven by a port nothing listens
+    on answering with the refusal rather than a connect error.
+    """
+    with pytest.raises(ws.WebSocketDialError):
+        ws.dial_ws(
+            "wss://mesh.example.com:443",
+            timeout=1.0,
+            extra_headers={"Cookie": "__Host-radient-grant=x"},
+            origin="https://mesh.example.com",
+        )
+    with pytest.raises(ws.WebSocketDialError):
+        ws.dial_ws(
+            "ws://127.0.0.1:9",
+            timeout=1.0,
+            origin="https://127.0.0.1",
+        )
+
+
+def test_an_ordinary_mesh_dial_sends_no_grant_headers() -> None:
+    """Regression: plain mesh dials emit no Cookie or Origin grant headers on the wire."""
+    import base64
+    import hashlib
+    import socket
+    import threading
+
+    captured: list[bytes] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    _, port = srv.getsockname()
+
+    def _accept_once() -> None:
+        conn, _ = srv.accept()
+        try:
+            raw = conn.recv(4096)
+            captured.append(raw)
+            key = ""
+            for line in raw.decode("latin1").split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+                    break
+            accept = base64.b64encode(
+                hashlib.sha1(
+                    (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+                ).digest()
+            ).decode("ascii")
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=_accept_once, daemon=True)
+    t.start()
+    try:
+        sock = ws.dial_ws(f"ws://127.0.0.1:{port}", timeout=2.0)
+        try:
+            assert sock is not None
+        finally:
+            sock.close()
+        t.join(timeout=2.0)
+        assert captured, "server did not capture handshake bytes"
+        header_lines = captured[0].decode("latin1").lower().split("\r\n")
+        assert not any(line.startswith("cookie:") for line in header_lines)
+        assert not any(line.startswith("origin:") for line in header_lines)
+    finally:
+        srv.close()
+
+
+class TestTunnelHostPattern:
+    """``ws.tunnel_host_match`` and ``stepup.match_tunnel_host`` must agree."""
+
+    @pytest.mark.parametrize(
+        ("candidate", "expected"),
+        [
+            ("a" * 32 + "-lop.radienthq.com", ("a" * 32, "lop")),
+            ("B" * 32 + "-OC.DEV.RADIENTHQ.COM", ("b" * 32, "oc")),
+            ("0123456789abcdef" * 2 + "-lop.example.test", ("0123456789abcdef" * 2, "lop")),
+            ("a" * 32 + "-lop.radienthq.com:443", None),
+            ("a" * 32 + "-lop.radienthq.com:8443", None),
+            ("a" * 32 + "-lop.radienthq.com/peer", None),
+            ("a" * 32 + "-lop.radienthq.com?x=1", None),
+            ("a" * 32 + "-lop.radienthq.com#frag", None),
+            ("a" * 32 + "-lop.radienthq..com", None),
+            ("a" * 32 + "-lop.radienthq.123", None),
+            ("a" * 32 + "-lop.radienthq.com ", None),
+            ("a" * 32 + "-lop.radienthq.com\n", None),
+            ("a" * 32 + "-lop.radienthq.com\nevil", None),
+            ("a" * 32 + "-bad.radienthq.com", None),
+            ("a" * 31 + "-lop.radienthq.com", None),
+            ("mesh.example.com", None),
+            ("127.0.0.1", None),
+        ],
+    )
+    def test_wstransport_and_stepup_agree(
+        self, candidate: str, expected: tuple[str, str] | None
+    ) -> None:
+        from local_operator.tunnels import stepup
+
+        ws_match = ws.tunnel_host_match(candidate)
+        assert ws_match == expected
+        # Note stepup.match_tunnel_host intentionally strips surrounding whitespace
+        # for operator input, so only whitespace-free candidates match identically.
+        if candidate == candidate.strip():
+            stepup_match = stepup.match_tunnel_host(candidate)
+            if expected is None:
+                assert stepup_match is None
+            else:
+                assert stepup_match is not None
+                assert (stepup_match.tunnel_id, stepup_match.kind) == expected
+
+
+def test_grant_headers_refuse_non_443_port_and_mismatched_origin() -> None:
+    with pytest.raises(ws.WebSocketDialError):
+        ws.dial_ws(
+            f"wss://{TUNNEL_HOST}:8443",
+            timeout=1.0,
+            extra_headers={"Cookie": "__Host-radient-grant=x"},
+            origin=f"https://{TUNNEL_HOST}",
+        )
+    with pytest.raises(ws.WebSocketDialError):
+        ws.dial_ws(
+            f"wss://{TUNNEL_HOST}",
+            timeout=1.0,
+            extra_headers={"Cookie": "__Host-radient-grant=x"},
+            origin="https://evil.example.com",
+        )
+    with pytest.raises(ws.WebSocketDialError):
+        ws.dial_ws(
+            f"wss://{TUNNEL_HOST}",
+            timeout=1.0,
+            extra_headers={"Cookie": "__Host-radient-grant=x"},
+            origin=None,
+        )
+    for header_name in ("Origin", "Host"):
+        with pytest.raises(ws.WebSocketDialError):
+            ws.dial_ws(
+                f"wss://{TUNNEL_HOST}",
+                timeout=1.0,
+                extra_headers={"Cookie": "__Host-radient-grant=x", header_name: "spoof"},
+                origin=f"https://{TUNNEL_HOST}",
+            )
+
+
+def test_relay_probe_and_server_dial_map_typed_grant_errors_and_bad_tunnel_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.tunnels.stepup import (
+        StepUpRequiredError,
+        TunnelBillingRequiredError,
+    )
+
+    def _exploding_resolver(_host: str) -> tuple[dict[str, str], str]:
+        raise RuntimeError("boom-secret")
+
+    probe_err = relay.probe_candidates(
+        [f"wss://{TUNNEL_HOST}"],
+        deadline=None,
+        connect_cap=1.0,
+        grant_resolver=_exploding_resolver,
+    )
+    assert probe_err.sock is None
+    assert probe_err.reason == relay.DETAIL_TUNNEL_GRANT_FAILED
+
+    probe_stepup = relay.probe_candidates(
+        [f"wss://{TUNNEL_HOST}"],
+        deadline=None,
+        connect_cap=1.0,
+        grant_resolver=lambda _h: (_ for _ in ()).throw(StepUpRequiredError()),
+    )
+    assert probe_stepup.reason == relay.DETAIL_STEPUP_REQUIRED
+
+    probe_billing = relay.probe_candidates(
+        [f"wss://{TUNNEL_HOST}"],
+        deadline=None,
+        connect_cap=1.0,
+        grant_resolver=lambda _h: (_ for _ in ()).throw(TunnelBillingRequiredError()),
+    )
+    assert probe_billing.reason == relay.DETAIL_TUNNEL_BILLING_REQUIRED
+
+    called = False
+
+    def _never_called(_host: str) -> tuple[dict[str, str], str]:
+        nonlocal called
+        called = True
+        return {}, ""
+
+    probe_port = relay.probe_candidates(
+        [f"wss://{TUNNEL_HOST}:8443"],
+        deadline=None,
+        connect_cap=1.0,
+        grant_resolver=_never_called,
+    )
+    assert probe_port.sock is None
+    assert probe_port.reason == relay.DETAIL_BAD_ENDPOINT
+    assert not called
+
+    # RelayServer.dial: stand-in object.__new__(RelayServer) without __init__ works,
+    # and setting tunnel_grant_resolver forwards (extra_headers, origin) to ws.dial_ws.
+    bare_server = object.__new__(relay.RelayServer)
+    bare_server.root = tmp_path
+    captured_dial: list[tuple[str, Any, Any]] = []
+
+    def _fake_dial(
+        url: str, *, timeout: float, extra_headers: Any = None, origin: Any = None
+    ) -> Any:
+        del timeout
+        captured_dial.append((url, extra_headers, origin))
+        raise OSError("stubbed-eof")
+
+    monkeypatch.setattr(relay.store, "load", lambda *_a, **_k: object())
+    monkeypatch.setattr(relay.store, "require_secrets", lambda *_a, **_k: object())
+    monkeypatch.setattr(ws, "dial_ws", _fake_dial)
+
+    sock, reason = bare_server.dial(
+        "n_test", host=f"wss://{TUNNEL_HOST}", mode="join", timeout_s=1.0
+    )
+    assert sock is None and reason == "connect_failed:OSError"
+    assert captured_dial[-1] == (f"wss://{TUNNEL_HOST}", None, None)
+
+    bare_server.tunnel_grant_resolver = lambda host: (  # type: ignore[attr-defined]
+        {"Cookie": "__Host-radient-grant=jwt"},
+        f"https://{host}",
+    )
+    sock2, reason2 = bare_server.dial(
+        "n_test", host=f"wss://{TUNNEL_HOST}", mode="join", timeout_s=1.0
+    )
+    assert sock2 is None and reason2 == "connect_failed:OSError"
+    assert captured_dial[-1] == (
+        f"wss://{TUNNEL_HOST}",
+        {"Cookie": "__Host-radient-grant=jwt"},
+        f"https://{TUNNEL_HOST}",
+    )
