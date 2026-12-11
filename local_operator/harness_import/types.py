@@ -15,15 +15,26 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.i18n.keys import wire_harness_import_detail as _detail_keys
 from local_operator.i18n.messages import Msg, render, render_resolved
 
-SourceKind = Literal["claude", "codex", "omp", "pi", "antigravity", "chatgpt"]
+if TYPE_CHECKING:
+    from local_operator.harness.types import ImageContent, TextContent
+
+SourceKind = Literal["claude", "codex", "omp", "opencode", "pi", "antigravity", "chatgpt"]
 
 #: Stable order used by listings, previews and result summaries.
-SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp", "pi", "antigravity", "chatgpt")
+SOURCES: tuple[SourceKind, ...] = (
+    "claude",
+    "codex",
+    "omp",
+    "opencode",
+    "pi",
+    "antigravity",
+    "chatgpt",
+)
 
 #: An omitted attachment may still be missing from an already committed row.
 IMAGE_BLOB_MISSING = "image_blob_missing"
@@ -230,6 +241,9 @@ class SourceEvent:
     #: successfully converted conversation row when an adapter knows the leaf.
     active_leaf: bool = False
     warnings: list[str] = field(default_factory=list)
+    #: Ordered user/tool-result blocks when separate text and image lists would
+    #: lose source order. None leaves existing adapters on their original path.
+    ordered_content: list[TextContent | ImageContent] | None = None
 
 
 @dataclass(slots=True)
@@ -254,6 +268,15 @@ class MemoryRecord:
     thread_source_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class ClaudeProjectPin:
+    """Private identity of a confined Claude project, not its transcript revision."""
+
+    component: str
+    device: int
+    inode: int
+
+
 @dataclass(slots=True)
 class ImportRequest:
     """What to import. There is deliberately no arbitrary filesystem path."""
@@ -269,6 +292,9 @@ class ImportRequest:
     #: ``candidate`` only for explicit instruction-derived session facts.
     memory_status: Literal["active", "candidate"] = "active"
     max_sessions: int | None = None
+    #: Only the approved agent-tool worker sets this. An empty pin set still
+    #: forbids admitting newly discovered project memory. Never sent over wire.
+    claude_project_pins: dict[str, ClaudeProjectPin] | None = field(default=None, repr=False)
     #: Captured only by the session-bound native approval path. An immutable
     #: copy ties staged IDs to what was present when the cohort was previewed.
     snapshot_identities: tuple[tuple[tuple[str, str], SnapshotIdentity], ...] = field(
@@ -309,6 +335,7 @@ class ImportPreview:
     projected_global_tokens: int = 0
     warnings: list[ImportWarning] = field(default_factory=list)
     instruction_review_paths: list[str] = field(default_factory=list)
+    claude_project_pins: dict[str, ClaudeProjectPin] = field(default_factory=dict, repr=False)
     snapshot_identities: dict[tuple[str, str], SnapshotIdentity] = field(
         default_factory=dict, repr=False
     )

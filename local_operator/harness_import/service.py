@@ -40,6 +40,7 @@ from local_operator.harness_import.sources.base import (
     SnapshotSourceAdapter,
     SourceAdapter,
 )
+from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
@@ -49,6 +50,7 @@ from local_operator.harness_import.types import (
     ImportRequest,
     ImportResult,
     ImportWarning,
+    MemoryRecord,
     SessionResult,
     SnapshotIdentity,
     SourceInfo,
@@ -131,7 +133,10 @@ class HarnessImportService:
             raise ValueError(f"unknown import source: {source}")
         if isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
-            return scan.sessions
+            # This metadata-only shortcut bypasses the adapter's listing filter.
+            if include_subagents:
+                return scan.sessions
+            return [session for session in scan.sessions if session.kind != "subagent"]
         return await asyncio.to_thread(adapter.list_sessions, include_subagents=include_subagents)
 
     def _select(
@@ -157,7 +162,11 @@ class HarnessImportService:
                     set() if discovered is not None else (None if request.all else set(wanted))
                 )
                 scan = adapter.scan(snapshot_ids=snapshot_ids)
-                sessions = scan.sessions
+                sessions = [
+                    session
+                    for session in scan.sessions
+                    if request.include_subagents or session.kind != "subagent"
+                ]
                 warnings.extend(scan.warnings)
                 if discovered is not None:
                     discovered[name] = scan.info
@@ -258,9 +267,10 @@ class HarnessImportService:
             )
         if request.include_memory:
             for source, sessions in self._sessions_by_source(selected).items():
-                adapter = self.adapters[source]
                 try:
-                    records = adapter.read_memory(sessions)
+                    records = self._read_memory(
+                        request, source, sessions, preview.warnings, preview=preview
+                    )
                 except Exception as exc:  # noqa: BLE001
                     preview.warnings.append(
                         ImportWarning(
@@ -1120,6 +1130,26 @@ class HarnessImportService:
             grouped.setdefault(adapter.source, []).append(session)
         return grouped
 
+    def _read_memory(
+        self,
+        request: ImportRequest,
+        source: str,
+        sessions: Sequence[SourceSession],
+        warnings: list[ImportWarning],
+        *,
+        preview: ImportPreview | None = None,
+    ) -> list[MemoryRecord]:
+        adapter = self.adapters[source]
+        if isinstance(adapter, ClaudeAdapter):
+            read = adapter.read_memory_with_project_scope(
+                sessions, approved=request.claude_project_pins
+            )
+            warnings.extend(read.warnings)
+            if preview is not None:
+                preview.claude_project_pins = read.pins
+            return read.records
+        return adapter.read_memory(sessions)
+
     def _import_memory(
         self,
         request: ImportRequest,
@@ -1129,10 +1159,16 @@ class HarnessImportService:
         session_dirs: dict[str, Path],
         result: ImportResult,
     ) -> None:
-        for source, sessions in self._sessions_by_source(selected).items():
-            adapter = self.adapters[source]
+        grouped = self._sessions_by_source(selected)
+        if request.claude_project_pins:
+            # Report a disappeared Claude cohort without importing legacy
+            # memory or touching its ledger when no session remains selected.
+            grouped.setdefault("claude", [])
+        for source, sessions in grouped.items():
             try:
-                records = adapter.read_memory(sessions)
+                records = self._read_memory(request, source, sessions, result.warnings)
+                if not sessions and not records:
+                    continue
                 outcome = memory_import.import_memory(
                     self.config,
                     source,

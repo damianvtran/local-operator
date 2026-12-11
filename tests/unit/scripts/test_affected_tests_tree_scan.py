@@ -684,7 +684,17 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `tmp_path/config/imports/inbox/chatgpt` to check source immutability;
 #: lines 361, 393 and 458 iterate `tmp_path/config/sessions` to check target
 #: creation. All seven calls use the isolated config, not product sources.
-_UNSEEN_WALKS = 431
+#: 431 -> 435 after #5107: tests/unit/harness_import/test_opencode.py:508,799,
+#: 916,1017 iterate `config / "sessions"` to check imported targets. In each
+#: case `config` comes from `staged(isolated)` and is `tmp_path / "config"`.
+#: 435 -> 437 after #5109: tests/unit/tools/test_harness_import_tool.py:1115,1180
+#: walk `root.rglob("*")` before and after import to check input immutability.
+#: `root` is the synthetic `.claude` under `import_home`'s tmp_path, not product code.
+#: 437 -> 438 after converging with main's #5116 (6d8f419c0579):
+#: tests/unit/test_disk_pressure.py:1903 uses `shape.rglob("*")` to count entries
+#: left after injected removal faults. `shape` is a synthetic `target/` under
+#: `fx.root` (`tmp_path`), not product code.
+_UNSEEN_WALKS = 438
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
