@@ -14,6 +14,7 @@ slot, and each stays a few seconds long.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -3542,21 +3543,63 @@ def test_an_m_line_wins_over_a_launcher_written_s_line() -> None:
     assert report.cgroup is None and not report.timed_out and not report.unconfirmed
 
 
-#: A fake systemd-run that "starts" the run in ANOTHER cgroup: it writes an S line
-#: naming one (fd is $6 after ``--``: python -I -S -c CODE FD UNIT ...), then execs
-#: the real trampoline, which finds it is not in the requested unit.
-_WRONG_CGROUP = (
-    'while [ "$1" != "--" ]; do shift; done\nshift\n'
-    "eval \"printf 'S/user.slice/other.scope\\\\n' >&$6\"\n"
-    'exec "$@"'
-)
+#: Writes the synthetic S line straight to the descriptor number in argv[1]:
+#: os.write on an inherited fd, no shell redirection and no path opened.
+_WRITE_S_LINE = 'import os,sys; os.write(int(sys.argv[1]), b"S/user.slice/other.scope\\n")'
+
+
+def _wrong_cgroup(fd_log: Path) -> str:
+    """A fake systemd-run that "starts" the run in ANOTHER cgroup.
+
+    It writes an S line naming one (the fd is $6 after ``--``: python -I -S -c
+    CODE FD UNIT ...), then execs the real trampoline, which finds it is not in
+    the requested unit. The S line goes through a tiny Python helper, never
+    ``>&$6``: dash (Ubuntu's /bin/sh) only parses single-digit descriptors in a
+    redirection, so with the report fd above 9 (hosted runners) the old
+    ``eval "printf ... >&$6"`` died with "Bad fd number" before ``exec``. The
+    fd received is appended to ``fd_log`` so a test can prove it was > 9.
+    """
+    return (
+        'while [ "$1" != "--" ]; do shift; done\nshift\n'
+        f"printf '%s\\n' \"$6\" >> {shlex.quote(str(fd_log))}\n"
+        f'{shlex.quote(sys.executable)} -I -S -c {shlex.quote(_WRITE_S_LINE)} "$6"\n'
+        'exec "$@"'
+    )
+
+
+def _high_fd_pipes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every ``os.pipe`` end lands at fd >= 10 for the test (the hosted-runner case).
+
+    F_DUPFD_CLOEXEC keeps os.pipe's non-inheritable ends non-inheritable;
+    ``pass_fds`` still hands the report write end to the launcher.
+    """
+    real_pipe = os.pipe
+
+    def high_pipe() -> tuple[int, int]:
+        read_end, write_end = real_pipe()
+        try:
+            return (
+                fcntl.fcntl(read_end, fcntl.F_DUPFD_CLOEXEC, 10),
+                fcntl.fcntl(write_end, fcntl.F_DUPFD_CLOEXEC, 10),
+            )
+        finally:
+            os.close(read_end)
+            os.close(write_end)
+
+    monkeypatch.setattr(os, "pipe", high_pipe)
+
+
+def _received_fds(fd_log: Path) -> list[int]:
+    return [int(line) for line in fd_log.read_text().split()]
 
 
 def test_a_wrong_cgroup_start_under_require_refuses_without_running(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """S5-2: was rc 0 with the payload run outside the unit; now 69 and nothing ran."""
-    _system_launcher(tmp_path, monkeypatch, _WRONG_CGROUP)
+    fd_log = tmp_path / "launcher-fd"
+    _system_launcher(tmp_path, monkeypatch, _wrong_cgroup(fd_log))
+    _high_fd_pipes(monkeypatch)
     marker = tmp_path / "ran"
     outcome, _, err = _run(
         ["touch", str(marker)], slot=0, scope_probe=_FAKE_AVAILABLE, limits=_limits(), require=True
@@ -3566,13 +3609,17 @@ def test_a_wrong_cgroup_start_under_require_refuses_without_running(
     assert "refused:" in err and heavy_scope.SCOPE_CGROUP_MISMATCH in err
     assert outcome.audit["contained"] == "refused"
     assert outcome.audit["uncontained_reason"] == heavy_scope.SCOPE_CGROUP_MISMATCH
+    # The launcher really got a two-digit report fd (dash rejects `>&10`).
+    assert [fd > 9 for fd in _received_fds(fd_log)] == [True]
 
 
 def test_a_wrong_cgroup_start_in_auto_falls_back_once_disclosed_first(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """S5-2: auto runs the payload exactly once, uncontained, and says so BEFORE it runs."""
-    _system_launcher(tmp_path, monkeypatch, _WRONG_CGROUP)
+    fd_log = tmp_path / "launcher-fd"
+    _system_launcher(tmp_path, monkeypatch, _wrong_cgroup(fd_log))
+    _high_fd_pipes(monkeypatch)
     marker = tmp_path / "ran"
     seen: list[bool] = []
 
@@ -3601,6 +3648,8 @@ def test_a_wrong_cgroup_start_in_auto_falls_back_once_disclosed_first(
     assert outcome.ran and outcome.returncode == 0
     assert outcome.audit["contained"] == "uncontained"
     assert outcome.audit["uncontained_reason"] == heavy_scope.SCOPE_CGROUP_MISMATCH
+    # The launcher really got a two-digit report fd (dash rejects `>&10`).
+    assert [fd > 9 for fd in _received_fds(fd_log)] == [True]
 
 
 def _probe_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int) -> tuple[Path, Path]:
