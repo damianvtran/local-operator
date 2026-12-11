@@ -3001,12 +3001,13 @@ def test_guard_advisory_actionability_over_native_read(
 
 
 @pytest.mark.parametrize(
-    "returned,assessed,oversized",
+    "returned,assessed,oversized,populated",
     [
-        pytest.param(1, 1, True, id="single-oversized"),
-        pytest.param(1, 1, False, id="single-rich-fit"),
-        pytest.param(9, 9, False, id="multi-complete"),
-        pytest.param(25, 36, False, id="multi-paginated"),
+        pytest.param(1, 1, True, True, id="single-oversized"),
+        pytest.param(1, 1, False, True, id="single-rich-fit"),
+        pytest.param(9, 9, False, False, id="multi-complete"),
+        pytest.param(25, 36, False, False, id="multi-paginated"),
+        pytest.param(25, 36, False, True, id="multi-paginated-with-stats"),
     ],
 )
 def test_guard_diagnostics_budget_survives_responses_wire(
@@ -3016,6 +3017,7 @@ def test_guard_diagnostics_budget_survives_responses_wire(
     returned: int,
     assessed: int,
     oversized: bool,
+    populated: bool,
     record_property: Callable[[str, object], None],
 ) -> None:
     _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore(), role="admin")
@@ -3087,7 +3089,7 @@ def test_guard_diagnostics_budget_survives_responses_wire(
                     "cache_break_breakdown": {"tools_changed": 2},
                     "cache_missed_tokens": 840,
                 }
-                if returned == 1
+                if populated
                 else {}
             ),
         }
@@ -3165,9 +3167,19 @@ def test_guard_diagnostics_budget_survives_responses_wire(
         section = "\n".join(guard_tool._format_advisory_sections(projected, indent="  "))
         record_property("oversized_section_chars", len(section))
         assert len(section) > TOOL_OUTPUT_LIMIT_CHARS
-    assert [i for i in range(1, returned + 1) if f'"Member advisory {i:02}"' in text] == list(
-        range(1, returned + 1)
-    )
+    headers = [i for i in range(1, returned + 1) if f'"Member advisory {i:02}"' in text]
+    handoffs = [i for i in range(1, returned + 1) if f'account_id="page-member-{i:02}"' in text]
+    record_property("advisory_headers", len(headers))
+    record_property("member_handoffs", len(handoffs))
+    record_property("member_stats", text.count("sessions=14"))
+    assert headers == list(range(1, returned + 1))
+    if populated and returned > 1:
+        assert text.count("Stats: sessions=14") == returned
+        assert text.count("cache_hit=75.0%, errors=5") == returned
+        # The pre-change formatter delivered 18 distinct authorized selectors
+        # on this same populated page. Stats must not displace them.
+        assert len(handoffs) >= 18
+        assert 'Read hint: action="diagnostics", account_id="page-member-01"' in text
     assert text == replay == _text(stored)
     assert 0 < len(text) <= TOOL_OUTPUT_LIMIT_CHARS and "characters elided on replay" not in text
     member_counts = (
@@ -3200,7 +3212,10 @@ def test_guard_diagnostics_budget_survives_responses_wire(
         assert ("Diagnostic detail omitted due to the output size limit." in text) is oversized
         assert text.index("sessions=14") < text.index('"Member advisory 01"')
     assert "Some returned member rows are not displayed." not in text
-    assert "Narrow diagnostics" not in text
+    assert (
+        "Narrow diagnostics with team, harness, an authorized account_id, or from_day/to_day."
+        in text
+    ) == (returned < assessed)
     assert "opaque-page-token" not in text and "not-a-projected-handoff-id" not in text
     paging_note = "Server has more rows. This tool cannot continue the page."
     assert (paging_note in text.splitlines()) == (returned < assessed)
@@ -3216,7 +3231,7 @@ def test_guard_diagnostics_budget_survives_responses_wire(
         path,
         {"tenant_id": [ORG_A], "from": [data["from"]], "to": [data["to"]]},
     )
-    if returned == 9:
+    if returned == 9 or (populated and returned > 1):
         member_id = text.split('account_id="', 1)[1].split('"', 1)[0]
         guard_server.get_responses[path] = (
             200,
@@ -3226,6 +3241,7 @@ def test_guard_diagnostics_budget_survives_responses_wire(
                     "members": [member(1)],
                     "summary": {"members_assessed": 1},
                     "total_members": 1,
+                    "next_cursor": None,
                 }
             },
         )
@@ -3263,19 +3279,28 @@ def test_guard_diagnostics_tiny_budget_keeps_truthful_complete_rows() -> None:
     assert len(text) == budget
 
 
-def test_guard_diagnostics_reports_returned_rows_omitted_without_claiming_detail_loss() -> None:
+@pytest.mark.parametrize("max_chars", [None, 2000], ids=["full-fit", "compact"])
+def test_guard_diagnostics_reports_returned_rows_omitted_without_claiming_detail_loss(
+    max_chars: int | None,
+) -> None:
     text = guard_tool._format_diagnostics(
         "Acme",
         {
             "summary": {"members_assessed": 27},
             "members": [{"sessions": 1} for _ in range(26)],
         },
+        max_chars=max_chars,
     )
     assert "Members: returned=26, assessed=27, displayed=25, total=unknown." in text
     assert "Some returned member rows are not displayed." in text
     assert "Diagnostic detail omitted" not in text
     assert "Server has more rows" not in text  # assessed is not evidence of another page
-    assert "Narrow diagnostics" not in text
+    assert (
+        "Narrow diagnostics with team, harness, an authorized account_id, or from_day/to_day."
+        in text
+    )
+    if max_chars is not None:
+        assert len(text) <= max_chars and text.count("Stats: sessions=1") == 25
 
 
 def test_guard_security_events_formats_live_wire_shape_and_breakdowns(
