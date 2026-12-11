@@ -51,6 +51,7 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -72,9 +73,12 @@ GRANT_NAME = "agent_access.json"
 _GRANT_REVISION_NAME = "agent_access_revision.json"
 _GRANT_LOCK_NAME = "agent_access.lock"
 _GRANT_THREAD_LOCK = threading.Lock()
+_SIGNER_LIFECYCLE_LOCK_NAME = ".signer_lifecycle.lock"
+_SIGNER_LIFECYCLE_THREAD_LOCK = threading.Lock()
 ENROLLMENT_NAME = "enrollment.json"
 LOCAL_STOP_NAME = "local_stop.json"
 
+_NATIVE_ENROLLMENT_GENERATION = 2
 _VALID_ENDPOINT_STATES = frozenset({"active", "paused", "revoked"})
 
 #: Same horizon as the hub record: a plan lapse cannot keep the verb offered
@@ -188,6 +192,22 @@ def _write_json(
 
 
 @contextlib.contextmanager
+def _signer_lifecycle_lock(config_dir: Path) -> Iterator[None]:
+    """Serialize guided staging with disconnect, even if grant state is inaccessible."""
+    from local_operator.secrets.keys import secrets_dir
+    from local_operator.vault_agent.trust import _file_lock
+
+    # Beside the encrypted store, the lock can be created for a pre-existing
+    # signer even when the separate grant/HWM directory is read-only. Guided
+    # publication and disconnect both take it before grant, then HWM.
+    with (
+        _SIGNER_LIFECYCLE_THREAD_LOCK,
+        _file_lock(secrets_dir(config_dir) / _SIGNER_LIFECYCLE_LOCK_NAME),
+    ):
+        yield
+
+
+@contextlib.contextmanager
 def _grant_lock(config_dir: Path) -> Iterator[None]:
     from local_operator.vault_agent.trust import _file_lock
 
@@ -198,15 +218,35 @@ def _grant_lock(config_dir: Path) -> Iterator[None]:
 def _read_grant_revision(config_dir: Path) -> int:
     path = vault_dir(config_dir) / _GRANT_REVISION_NAME
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        info = path.lstat()
     except FileNotFoundError:
         return 0  # Pre-CAS installations have no revision until the first mutation.
-    except (ValueError, UnicodeError) as exc:
+    # Only absence is revision zero: a dangling link or non-file must not make
+    # an old attempt current or block the locked reader indefinitely.
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Invalid grant cache revision")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Duplicate grant cache revision field")
+        return data
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(path, flags), encoding="utf-8") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                raise OSError("Invalid grant cache revision")
+            raw = json.load(handle, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
         raise OSError("Invalid grant cache revision") from exc
     if (
         not isinstance(raw, dict)
-        or raw.get("schema") != SCHEMA
-        or type(raw.get("revision")) is not int
+        or raw.keys() != {"schema", "revision"}
+        or type(raw["schema"]) is not int
+        or raw["schema"] != SCHEMA
+        or type(raw["revision"]) is not int
         or raw["revision"] < 1
     ):
         raise OSError("Invalid grant cache revision")
@@ -468,30 +508,47 @@ def clear_enrollment(config_dir: Path) -> None:
         _clear_enrollment_unlocked(config_dir, snapshot)
 
 
-def clear_device_access(config_dir: Path) -> None:
-    """Forget local access; never reset HWMs or clear the stop on partial cleanup."""
-    from local_operator.vault_agent import trust
+class _DeviceAccessCleanupError(Exception):
+    """The signer sweep completed but forgetting the local access state did not."""
 
-    with _grant_lock(config_dir):
-        # Invalidate in-flight grant publications even if we cannot establish
-        # enrollment ownership. Neither the cache nor its CAS counter decides it.
-        _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
-        (vault_dir(config_dir) / GRANT_NAME).unlink(missing_ok=True)
-        # Layout changes require the grant lock; an HWM-only advance retains
-        # the existing schema. A positively known legacy layout needs no HWM
-        # lock to unlink its sidecar, whose contents need not be readable.
-        snapshot = trust._read_hwm_snapshot(config_dir)
-        if snapshot.schema == trust.HWM_SCHEMA:
-            _clear_enrollment_unlocked(config_dir, snapshot)
-        else:
-            with trust._hwm_lock(config_dir):
-                # An HWM advance may have committed since the layout read.
+    def __init__(self, removed: int) -> None:
+        super().__init__()
+        self.removed = removed
+
+
+def clear_device_access(config_dir: Path) -> int:
+    """Erase all signers and forget local access without ever resetting HWMs."""
+    from local_operator.vault_agent import keys, trust
+
+    with _signer_lifecycle_lock(config_dir):
+        # Erasure must not depend on being able to lock or read grant state.
+        # Hold the lifecycle lock until cleanup finishes so guided staging
+        # cannot introduce a signer between the sweep and revision advance.
+        removed = keys.delete_all_seeds(config_dir)
+        try:
+            with _grant_lock(config_dir):
+                # Invalidate in-flight publications even if enrollment ownership
+                # is unclear. Neither the cache nor its CAS counter decides it.
+                _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+                (vault_dir(config_dir) / GRANT_NAME).unlink(missing_ok=True)
+                # Layout changes require the grant lock; an HWM-only advance retains
+                # the existing schema. A known legacy layout needs no HWM lock to
+                # unlink its sidecar, whose contents need not be readable.
                 snapshot = trust._read_hwm_snapshot(config_dir)
-                if snapshot.schema != trust._HWM_ENVELOPE_SCHEMA:
-                    raise trust._unreadable_hwm()
-                _clear_enrollment_unlocked(config_dir, snapshot)
-        # An unlink failure must not turn an incomplete disconnect into success.
-        _set_local_stop_unlocked(config_dir, False, strict_clear=True)
+                if snapshot.schema == trust.HWM_SCHEMA:
+                    _clear_enrollment_unlocked(config_dir, snapshot)
+                else:
+                    with trust._hwm_lock(config_dir):
+                        # An HWM advance may have committed since the layout read.
+                        snapshot = trust._read_hwm_snapshot(config_dir)
+                        if snapshot.schema != trust._HWM_ENVELOPE_SCHEMA:
+                            raise trust._unreadable_hwm()
+                        _clear_enrollment_unlocked(config_dir, snapshot)
+                # Clear the stop only after the entire access cleanup succeeded.
+                _set_local_stop_unlocked(config_dir, False, strict_clear=True)
+        except Exception as exc:
+            raise _DeviceAccessCleanupError(removed) from exc
+        return removed
 
 
 def clear_eligibility(config_dir: Path) -> None:
@@ -536,7 +593,7 @@ def _record_open(
 
 
 def _native_enrollment(enr: Enrollment | None, hwm: trust.TrustHWM) -> Enrollment | None:
-    if enr is None or enr.generation != 2:
+    if enr is None or enr.generation != _NATIVE_ENROLLMENT_GENERATION:
         return None
     # Only a verified Authority endpoint receipt pins BOTH per-eid values.
     # A missing HWM is not evidence, and an older enrollment cannot be reused.

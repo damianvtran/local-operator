@@ -1038,19 +1038,20 @@ def disconnect(root: Path, *, out: Any = None, err: Any = None) -> int:
     when erasure completes, separately from the local cleanup outcome.
     """
 
-    from local_operator.vault_agent import eligibility, keys
+    from local_operator.vault_agent import eligibility
 
     out = out or sys.stdout
     err = err or sys.stderr
-    removed: int | None = None
     try:
-        removed = keys.delete_all_seeds(root)
-        eligibility.clear_device_access(root)
-    except Exception:  # noqa: BLE001 - report the outcome, not raw store/trust details
+        removed = eligibility.clear_device_access(root)
+    except Exception as exc:  # noqa: BLE001 - report the outcome, not raw store/trust details
         # Erasure itself may fail after deleting some keys. A completed erase
         # still has a known count when local cleanup fails afterwards.
+        removed_on_error = (
+            exc.removed if isinstance(exc, eligibility._DeviceAccessCleanupError) else None
+        )
         message = _v.disconnect_incomplete(
-            result="keys" if removed is None else "cleanup", count=removed or 0
+            result="keys" if removed_on_error is None else "cleanup", count=removed_on_error or 0
         )
         stream, code = err, EXIT_NOT_CONNECTED
     else:

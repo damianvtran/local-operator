@@ -1,4 +1,4 @@
-"""Reader-first Vault state: fixtures, not any product writer, install schema 2."""
+"""Vault schema-2 reader and forget contracts, seeded directly on disk."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from local_operator.hub_org import eligibility as hub
+from local_operator.secrets.keys import secrets_dir
 from local_operator.vault_agent import cli, eligibility, keys, trust
 
 from ._v21_harness import EID_V2, NOW, TENANT_V2, VAULT_V2, FixtureAuthority
@@ -449,13 +450,43 @@ def test_refresh_refuses_legacy_after_concurrent_first_pin(config_dir, monkeypat
     assert eligibility.is_floor_pinned_gen2(config_dir)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX lock-file link semantics")
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_grant_lock_refuses_links_to_signer_lock(config_dir: Path, link: str) -> None:
+    with eligibility._signer_lifecycle_lock(config_dir):
+        pass
+    signer_lock = secrets_dir(config_dir) / eligibility._SIGNER_LIFECYCLE_LOCK_NAME
+    directory = eligibility.vault_dir(config_dir)
+    directory.mkdir(exist_ok=True)
+    grant_lock = directory / eligibility._GRANT_LOCK_NAME
+    if link == "symlink":
+        grant_lock.symlink_to(signer_lock)
+    else:
+        os.link(signer_lock, grant_lock)
+
+    # Do not hold the signer lock here: on regression, report a failed check
+    # instead of blocking the test on a nested flock of the same inode.
+    with pytest.raises(OSError), eligibility._grant_lock(config_dir):
+        pytest.fail("grant lock accepted a signer lock alias")
+
+
 @pytest.mark.parametrize(
     "layout,fault",
     [
         ("legacy", "none"),
         ("legacy", "hwm_lock"),
         ("legacy", "truncated_sidecar"),
+        ("legacy", "grant_revision"),
+        ("legacy", "grant_lock_readonly"),
+        pytest.param(
+            "legacy",
+            "vault_dir_readonly",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions"),
+        ),
+        ("legacy", "signer_lock_unavailable"),
         ("embedded", "none"),
+        ("embedded", "grant_lock_open"),
+        ("embedded", "grant_revision"),
         ("embedded", "hwm_lock"),
         ("embedded", "conflict"),
         ("embedded", "unknown"),
@@ -489,11 +520,40 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
         generation=2,
     )
     eligibility.write_grant(config_dir, grant)
+    _cache_native_status(config_dir, enrollment, monkeypatch)
     eligibility.set_local_stop(config_dir, True)
     stop_before = stop.read_bytes()
+    cache_path = path.parent / eligibility.ELIGIBILITY_NAME
+    cache_before = cache_path.read_bytes()
     revision = eligibility.grant_cache_revision(config_dir)
     before = trust.read_hwm(config_dir)
-    if fault == "hwm_lock":
+    revision_path = path.parent / eligibility._GRANT_REVISION_NAME
+    grant_path = path.parent / eligibility.GRANT_NAME
+    saved_grant = grant_path.read_bytes()
+    saved_revision = revision_path.read_bytes()
+    grant_lock = path.parent / eligibility._GRANT_LOCK_NAME
+    signer_lock = secrets_dir(config_dir) / eligibility._SIGNER_LIFECYCLE_LOCK_NAME
+    if fault in ("vault_dir_readonly", "signer_lock_unavailable"):
+        # An upgrade from manual enrollment has a real signer but no lifecycle lock.
+        assert keys.load_seed(EID_V2, config_dir) == SEED
+        assert not signer_lock.exists()
+        assert not (path.parent / signer_lock.name).exists()
+    if fault == "signer_lock_unavailable":
+        signer_lock.mkdir()
+    elif fault == "grant_lock_readonly":
+        grant_lock.chmod(0o400)
+    elif fault == "grant_lock_open":
+        real_open = os.open
+
+        def fail_grant_lock_open(target, flags, *args, **kwargs):
+            if Path(target) == grant_lock:
+                raise OSError("synthetic grant lock open failure")
+            return real_open(target, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", fail_grant_lock_open)
+    elif fault == "grant_revision":
+        revision_path.write_bytes(b'{"schema":1,"revision":')
+    elif fault == "hwm_lock":
         trust._hwm_lock_path(config_dir).unlink(missing_ok=True)
         trust._hwm_lock_path(config_dir).mkdir()
     elif fault == "truncated_sidecar":
@@ -517,16 +577,57 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
     saved = path.read_bytes()
     sidecar_before = sidecar.read_bytes() if sidecar.exists() else None
 
-    complete = layout == "legacy" or fault == "none"
+    before_revision_write = fault in (
+        "grant_lock_readonly",
+        "grant_lock_open",
+        "vault_dir_readonly",
+        "signer_lock_unavailable",
+    )
+    complete = (layout == "legacy" or fault == "none") and not (
+        before_revision_write or fault == "grant_revision"
+    )
     cleared = complete or fault == "stop_unlink"
     args = build_cli_parser().parse_args(["vault", "disconnect"])
-    assert cli.main(args) == (cli.EXIT_OK if complete else cli.EXIT_NOT_CONNECTED)
-    assert keys.load_seed(EID_V2, config_dir) is None
+    if fault == "vault_dir_readonly":
+        # The access directory cannot create a lock or revision temp file, but
+        # the encrypted signer's separate parent is still writable.
+        assert os.access(signer_lock.parent, os.W_OK)
+        path.parent.chmod(0o500)
+    try:
+        if fault == "vault_dir_readonly":
+            assert not os.access(path.parent, os.W_OK)
+        code = cli.main(args)
+        if fault == "vault_dir_readonly":
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o500
+    finally:
+        if fault == "vault_dir_readonly":
+            path.parent.chmod(0o700)
+    assert code == (cli.EXIT_OK if complete else cli.EXIT_NOT_CONNECTED)
+    signer_lock_failed = fault == "signer_lock_unavailable"
+    signer_erased = keys.load_seed(EID_V2, config_dir) is None
+    assert signer_erased == (not signer_lock_failed)
+    if fault == "vault_dir_readonly":
+        assert signer_lock.is_file()
+        assert not (path.parent / signer_lock.name).exists()
     captured = capsys.readouterr()
     assert eligibility.is_floor_pinned_gen2(config_dir)
-    assert eligibility.grant_cache_revision(config_dir) == revision + 1
-    assert not eligibility.write_grant(config_dir, grant, expected_revision=revision)
-    assert not (path.parent / eligibility.GRANT_NAME).exists()
+    if before_revision_write:
+        assert revision_path.read_bytes() == saved_revision
+        assert grant_path.read_bytes() == saved_grant
+        assert cache_path.read_bytes() == cache_before
+        assert trust.read_hwm(config_dir) == before
+    elif fault == "grant_revision":
+        # An unknown CAS must not stop signer erasure or be reinitialized to
+        # complete cleanup. Retain the grant, stop and floors for that refusal.
+        assert revision_path.read_bytes() == b'{"schema":1,"revision":'
+        assert grant_path.read_bytes() == saved_grant
+        assert trust.read_hwm(config_dir) == before
+        with pytest.raises(OSError, match="Invalid grant cache revision"):
+            eligibility.write_grant(config_dir, grant, expected_revision=revision)
+    else:
+        assert eligibility.grant_cache_revision(config_dir) == revision + 1
+        assert not eligibility.write_grant(config_dir, grant, expected_revision=revision)
+        assert not grant_path.exists()
     guidance = [
         "To revoke the access you gave, open Agent access in the console:",
         "https://console.radienthq.com/dashboard/vaults/agents",
@@ -539,10 +640,13 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
         assert not captured.err
         assert not stop.exists()
     else:
-        assert captured.err.splitlines() == [
-            "Removed this machine's Vault agent key. Local Vault cleanup did not finish.",
-            *guidance,
-        ]
+        message = (
+            "Could not confirm removal of this machine's Vault agent keys. "
+            "Local Vault cleanup was not attempted."
+            if signer_lock_failed
+            else "Removed this machine's Vault agent key. Local Vault cleanup did not finish."
+        )
+        assert captured.err.splitlines() == [message, *guidance]
         assert not captured.out
         assert stop.read_bytes() == stop_before
     if cleared:

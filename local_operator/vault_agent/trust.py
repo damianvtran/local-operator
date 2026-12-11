@@ -28,7 +28,7 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -66,9 +66,9 @@ VALID_OP_STATUS_STATES: Final[frozenset[str]] = frozenset(
 VALID_ENDPOINT_STATES: Final[frozenset[str]] = frozenset({"active", "paused", "revoked"})
 
 HWM_SCHEMA: Final[int] = 1
-# Reader-first: only update existing envelopes, never promote a root here.
-# Keep guided starts disabled and drain incompatible processes before any future
-# first emit. The compatible build is then the rollback floor for manual/forget.
+# Ordinary advances only update existing envelopes. Guided completion is the
+# only first emitter; keep it unwired until incompatible processes are drained.
+# The compatible build is then the rollback floor for manual/forget.
 _HWM_ENVELOPE_SCHEMA: Final[int] = 2
 HWM_NAME: Final[str] = "trust_hwm.json"
 HWM_LOCK_NAME: Final[str] = ".trust_hwm.lock"
@@ -330,8 +330,22 @@ def _file_lock(lock_path: Path) -> Iterator[None]:
     """Portable process lock on a dedicated file that is never replaced or unlinked."""
 
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow and lock_path.is_symlink():
+        raise OSError("Invalid Vault lock file")
+    flags = os.O_CREAT | os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
     try:
+        # A link between the lifecycle, grant and HWM names would make nested
+        # locking wait on itself. Check every name before taking its lock.
+        opened, named = os.fstat(fd), lock_path.lstat()
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(named.st_mode)
+            or opened.st_nlink != 1
+            or not os.path.samestat(opened, named)
+        ):
+            raise OSError("Invalid Vault lock file")
         if os.name == "nt":  # pragma: no cover - Windows xplat lock
             import msvcrt
 
@@ -608,9 +622,7 @@ def read_hwm(config_dir: Path) -> TrustHWM:
     return _read_hwm_snapshot(config_dir).hwm
 
 
-def _write_hwm(config_dir: Path, snapshot: _HwmSnapshot) -> None:
-    from local_operator.hub_org.eligibility import _atomic_write
-
+def _hwm_payload(snapshot: _HwmSnapshot) -> dict[str, Any]:
     hwm = snapshot.hwm
     payload: dict[str, Any] = {
         "schema": snapshot.schema,
@@ -628,9 +640,22 @@ def _write_hwm(config_dir: Path, snapshot: _HwmSnapshot) -> None:
         payload["enrollment"] = (
             _enrollment_payload(snapshot.enrollment) if snapshot.enrollment is not None else None
         )
+    return payload
+
+
+def _write_hwm(
+    config_dir: Path,
+    snapshot: _HwmSnapshot,
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    from local_operator.hub_org.eligibility import _atomic_write
+
+    payload = _hwm_payload(snapshot)
+    if snapshot.schema == _HWM_ENVELOPE_SCHEMA:
         # An advance must not publish an envelope that the next reader refuses.
         _parse_hwm_snapshot(config_dir, payload)
-    _atomic_write(_hwm_path(config_dir), payload)
+    _atomic_write(_hwm_path(config_dir), payload, before_replace=before_replace)
 
 
 def _check_and_advance_hwm_unlocked(
