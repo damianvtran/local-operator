@@ -42,11 +42,25 @@ from local_operator.guard import session_scope as SS
 from local_operator.guard import v2_queue as V2Q
 from local_operator.guard import work_runtime as WR
 from local_operator.guard import work_scope as WS
-from local_operator.harness.types import ToolContext, Usage
+from local_operator.harness.loop import AgentLoop, LoopContext
+from local_operator.harness.replay_bound import REPLAY_RESULT_MARKER
+from local_operator.harness.types import (
+    ChatRequest,
+    Message,
+    ModelSpec,
+    StreamEndEvent,
+    ToolContext,
+    Usage,
+)
 from local_operator.hub_sync.store import StatusStore
+from local_operator.providers.clients import _messages_to_openai_responses
 from local_operator.session import temporary as temp_mod
+from local_operator.session.transcript import Transcript
 from local_operator.teams import TeamEditFields, TeamRegistry
 from local_operator.tools import guard_tool
+from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
+from local_operator.tools.registry import TOOL_BUILDERS
+from tests.unit.harness.test_loop import make_config, tool_call_delta
 
 ACCOUNT = "acct_q1q4"
 ORG_A = "ten_acme_q1q4"
@@ -2985,6 +2999,195 @@ def test_guard_advisory_actionability_over_native_read(
         **{k: v for k, v in args.items() if k in ("account_id", "event_type")},
     }
     assert "not-a-local-tool" not in json.dumps(stored)
+
+
+@pytest.mark.parametrize("returned,assessed", [(9, 9), (25, 36)])
+def test_guard_diagnostics_budget_survives_responses_wire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guard_server: _GuardQ1Q4Server,
+    returned: int,
+    assessed: int,
+) -> None:
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore(), role="admin")
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+
+    def member(i: int) -> dict[str, Any]:
+        advisory = {
+            "code": "outdated_harness",
+            "severity": "medium",
+            "category": "version",
+            "title": f"Member advisory {i:02}",
+            "detail": "The member was last seen with a previous harness release. " * 3,
+            "leading_factors": [{"kind": "harnesses", "label": f"Guard factor {i:02}", "count": 1}],
+            "remediation": {
+                "summary": "Review the installed harness version before taking action.",
+                "steps": [{"title": f"Review setup {i:02}", "detail": "See the harness guide."}],
+                "verify": f"Verification marker {i:02}",
+            },
+            "agent": {
+                "console_path": "/dashboard/guard",
+                "mcp_args": {"scope": "org", "account_id": f"page-member-{i:02}"},
+            },
+            "analysis": {
+                "dimensions": [
+                    {
+                        "kind": "harnesses",
+                        "title": "Harness versions",
+                        "total_items": 1,
+                        "shown_items": 1,
+                        "items": [{"label": "Older release", "count": 1}],
+                    }
+                ],
+            },
+        }
+        if i == 5:
+            advisory["state"] = {"status": "acknowledged"}
+        return {
+            "display_name": f"Page member {i:02}",
+            "account_id": "not-a-projected-handoff-id",
+            "handled_advisories" if i == 5 else "advisories": [advisory],
+        }
+
+    path = "/v1/guard/insights/diagnostics"
+    data = {
+        "from": "2026-12-01",
+        "to": "2026-12-05",
+        "coverage_status": "partial_scan",
+        "partial": True,
+        "summary": {"members_assessed": assessed},
+        "total_members": assessed,
+        "members": [member(i) for i in range(1, returned + 1)],
+        **({"next_cursor": "opaque-page-token"} if returned < assessed else {}),
+    }
+    guard_server.get_responses[path] = (200, {"result": data})
+    args = {"action": "diagnostics", "from_day": data["from"], "to_day": data["to"]}
+
+    async def exchange() -> tuple[str, str, Message]:
+        tool_context = ToolContext(cwd=str(tmp_path), session_id="guard-wire-test")
+        tool = TOOL_BUILDERS["guard"](tool_context)
+        assert tool is not None and tool.call_approval_tier is not None
+        assert tool.call_approval_tier(args) == "read"
+        assert tool.call_approval_tier({"action": "update_advisory"}) == "write"
+        live: list[str] = []
+        replay: list[str] = []
+
+        def capture(request: ChatRequest) -> list[str]:
+            return [
+                item["output"]
+                for item in _messages_to_openai_responses(
+                    request.messages, request.model, request=request
+                )
+                if item.get("type") == "function_call_output" and item["call_id"] == "guard-wire"
+            ]
+
+        async def stream(request: ChatRequest, _signal):
+            live.extend(capture(request))
+            if live:
+                yield StreamEndEvent(stop_reason="stop")
+            else:
+                yield tool_call_delta(0, id="guard-wire", name="guard", args=json.dumps(args))
+                yield StreamEndEvent(stop_reason="toolUse")
+
+        async def resume_stream(request: ChatRequest, _signal):
+            replay.extend(capture(request))
+            yield StreamEndEvent(stop_reason="stop")
+
+        model = ModelSpec(provider="openai", model_id="gpt-4.1")
+        context = LoopContext(tools=[tool], tool_context=tool_context)
+        async for _ in AgentLoop().run(
+            [Message.user("Review Guard diagnostics")],
+            context,
+            make_config(stream, model=model),
+            None,
+        ):
+            pass
+        directory = tmp_path / "session"
+        await Transcript(directory).append_messages(context.messages)
+        history = Transcript(directory).build_llm_history()
+        (stored,) = [msg for msg in history if isinstance(msg, Message) and msg.role == "tool"]
+        async for _ in AgentLoop().run(
+            [Message.user("Continue the review")],
+            LoopContext(messages=history, tools=[tool]),
+            make_config(resume_stream, model=model),
+            None,
+        ):
+            pass
+        return live[0], replay[0], stored
+
+    text, replay, stored = asyncio.run(exchange())
+    assert [i for i in range(1, returned + 1) if f'"Member advisory {i:02}"' in text] == list(
+        range(1, returned + 1)
+    )
+    assert text == replay == _text(stored)
+    assert 0 < len(text) <= TOOL_OUTPUT_LIMIT_CHARS and REPLAY_RESULT_MARKER not in text
+    member_counts = (
+        f"Members: returned={returned}, assessed={assessed}, "
+        f"displayed={returned}, total={assessed}."
+    )
+    assert member_counts in text
+    assert 'coverage_status="partial_scan", partial=true' in text
+    assert '[ACKNOWLEDGED] "Member advisory 05"' in text
+    assert "authorized account_id or from_day/to_day" in text
+    assert "opaque-page-token" not in text and "not-a-projected-handoff-id" not in text
+    assert ("More server pages are available" in text) == (returned < assessed)
+    if returned == 9:
+        for i in range(1, 10):
+            assert f'label="Guard factor {i:02}"' in text
+            assert f'verify="Verification marker {i:02}"' in text
+            assert f'account_id="page-member-{i:02}"' in text
+        assert text.index('"Member advisory 09"') < text.index("Member 1 detail:")
+        assert "Cohorts shown here=1; server shown_items=1, total_items=1." in text
+    assert len(guard_server.get_requests) == 1  # replay did not execute a read
+    assert guard_server.get_requests[0][:2] == (
+        path,
+        {"tenant_id": [ORG_A], "from": [data["from"]], "to": [data["to"]]},
+    )
+    if returned == 9:
+        member_id = text.split('account_id="', 1)[1].split('"', 1)[0]
+        guard_server.get_responses[path] = (
+            200,
+            {
+                "result": {
+                    **data,
+                    "members": [member(1)],
+                    "summary": {"members_assessed": 1},
+                    "total_members": 1,
+                }
+            },
+        )
+        narrowed = _run_tool({**args, "account_id": member_id})
+        assert not narrowed.is_error
+        assert '"Member advisory 01"' in _text(narrowed)
+        assert guard_server.get_requests[-1][1]["account_id"] == ["page-member-01"]
+    assert not guard_server.put_requests and not guard_server.ingests and not guard_server.traces
+
+
+def test_guard_diagnostics_tiny_budget_keeps_truthful_complete_rows() -> None:
+    data = {
+        "summary": {"members_assessed": 36},
+        "members": [
+            {"display_name": f"Member {i}", "advisories": [{"title": "Long " * 100}]}
+            for i in range(3)
+        ],
+    }
+    counts = "Members: returned=3, assessed=36, displayed=0, total=unknown."
+    assert guard_tool._format_diagnostics("Acme", data, max_chars=len(counts)) == counts
+    assert guard_tool._format_diagnostics("Acme", data, max_chars=16) == "Display limited."
+    assert guard_tool._format_diagnostics("Acme", data, max_chars=0) == ""
+    limited = (
+        "Display limited. Narrow diagnostics with an authorized account_id or from_day/to_day."
+    )
+    budget = len(counts) + len(limited) + 1
+    assert guard_tool._format_diagnostics("Acme", data, max_chars=budget) == f"{counts}\n{limited}"
+    member_row = 'Member 1: "Member 0"'
+    # A whole row fits exactly, but not one character earlier (newline included).
+    budget += len(member_row) + 1
+    assert member_row not in guard_tool._format_diagnostics("Acme", data, max_chars=budget - 1)
+    text = guard_tool._format_diagnostics("Acme", data, max_chars=budget)
+    assert text == f"{counts.replace('displayed=0', 'displayed=1')}\n{limited}\n{member_row}"
+    assert len(text) == budget
 
 
 def test_guard_security_events_formats_live_wire_shape_and_breakdowns(

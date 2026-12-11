@@ -63,6 +63,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
+from itertools import chain, zip_longest
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1234,14 +1235,20 @@ def _format_advisory_actionability(item: Mapping[str, Any], indent: str) -> list
                 lines.append(f"{indent}    {notice}")
         if verify := _quoted_fields(playbook, "verify"):
             lines.append(f"{indent}    Verification (server-supplied): " + ", ".join(verify))
+    if handoff := _format_advisory_handoff(item):
+        lines.append(f"{indent}  {handoff}")
+    return lines
+
+
+def _format_advisory_handoff(item: Mapping[str, Any]) -> str:
     handoff = item.get("agent")
     if isinstance(handoff, Mapping):
         bits = _quoted_fields(
             handoff, "scope", "action", "account_id", "event_type", "console_path"
         )
         if bits:
-            lines.append(f"{indent}  Guard read handoff (reference only): " + ", ".join(bits))
-    return lines
+            return "Guard read handoff (reference only): " + ", ".join(bits)
+    return ""
 
 
 def _format_coverage(data: Mapping[str, Any]) -> list[str]:
@@ -1250,6 +1257,37 @@ def _format_coverage(data: Mapping[str, Any]) -> list[str]:
         if isinstance(value := data.get(key), bool):
             bits.append(f"{key}={json.dumps(value)}")
     return ["Coverage: " + ", ".join(bits)] if bits else []
+
+
+def _format_advisory_header(item: Mapping[str, Any], indent: str = "") -> str:
+    sev_raw = _safe_text(item.get("severity") or "info", cap=16).upper()
+    sev_disp = (
+        sev_raw if sev_raw in _ADVISORY_SEVERITIES else json.dumps(sev_raw, ensure_ascii=False)
+    )
+    cat_raw = _safe_text(item.get("category") or "", cap=24)
+    cat_disp = (
+        cat_raw
+        if cat_raw and _SAFE_SLUG_RE.fullmatch(cat_raw) is not None
+        else (json.dumps(cat_raw, ensure_ascii=False) if cat_raw else "")
+    )
+    code_raw = _safe_text(item.get("code") or "", cap=64)
+    code_disp = (
+        code_raw
+        if code_raw and _SAFE_SLUG_RE.fullmatch(code_raw) is not None
+        else (json.dumps(code_raw, ensure_ascii=False) if code_raw else "")
+    )
+    title = _safe_text(item.get("title") or code_raw, cap=120)
+    state = item.get("state")
+    state_tag = _format_advisory_state_tag(state)
+    header = (
+        f"{indent}- [{sev_disp}]"
+        + (f" ({cat_disp})" if cat_disp else "")
+        + (f" {state_tag}" if state_tag else "")
+        + f" {json.dumps(title, ensure_ascii=False)}"
+    )
+    if code_disp:
+        header += f" [{code_disp}]"
+    return header
 
 
 def _format_advisories(
@@ -1266,36 +1304,10 @@ def _format_advisories(
         if not isinstance(item, Mapping):
             continue
         shown_advisories += 1
-        sev_raw = _safe_text(item.get("severity") or "info", cap=16).upper()
-        sev_disp = (
-            sev_raw if sev_raw in _ADVISORY_SEVERITIES else json.dumps(sev_raw, ensure_ascii=False)
-        )
-        cat_raw = _safe_text(item.get("category") or "", cap=24)
-        cat_disp = (
-            cat_raw
-            if cat_raw and _SAFE_SLUG_RE.fullmatch(cat_raw) is not None
-            else (json.dumps(cat_raw, ensure_ascii=False) if cat_raw else "")
-        )
-        code_raw = _safe_text(item.get("code") or "", cap=64)
-        code_disp = (
-            code_raw
-            if code_raw and _SAFE_SLUG_RE.fullmatch(code_raw) is not None
-            else (json.dumps(code_raw, ensure_ascii=False) if code_raw else "")
-        )
-        title = _safe_text(item.get("title") or code_raw, cap=120)
+        lines.append(_format_advisory_header(item, indent))
         detail = _safe_text(item.get("detail") or "", cap=_TEXT_CAP)
         rec = _safe_text(item.get("recommended_action") or "", cap=_TEXT_CAP)
         state = item.get("state")
-        state_tag = _format_advisory_state_tag(state)
-        header = (
-            f"{indent}- [{sev_disp}]"
-            + (f" ({cat_disp})" if cat_disp else "")
-            + (f" {state_tag}" if state_tag else "")
-            + f" {json.dumps(title, ensure_ascii=False)}"
-        )
-        if code_disp:
-            header += f" [{code_disp}]"
-        lines.append(header)
         if isinstance(state, Mapping):
             note = _safe_text(state.get("note") or "", cap=_MAX_ADVISORY_NOTE_LEN)
             if note:
@@ -2074,7 +2086,77 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _format_diagnostics(org_name: str, data: Mapping[str, Any]) -> str:
+def _format_diagnostic_member(m: Mapping[str, Any]) -> list[str]:
+    name = _quoted_member_label(m.get("display_name"), m.get("email"))
+    harnesses = m.get("harnesses")
+    h_str = (
+        ",".join(_safe_text(h, cap=32) for h in harnesses[:4])
+        if isinstance(harnesses, list) and harnesses
+        else "n/a"
+    )
+    lines = [
+        f"- {name}: sessions={m.get('sessions', 0)}, harnesses=[{h_str}], "
+        f"version={_safe_text(m.get('client_version') or 'n/a', cap=32)} "
+        f"(behind={bool(m.get('client_version_behind'))}), "
+        f"top_model={_safe_text(m.get('top_model') or 'n/a', cap=96)}, "
+        f"team_up_to_date={m.get('team_up_to_date')}, "
+        f"stale_teams={m.get('stale_teams_count')}, "
+        f"stale_skills={m.get('stale_skills_count')}, "
+        f"guardrails_enabled={m.get('guardrails_enabled')}, "
+        f"critical_override={m.get('guardrails_critical_override')}, "
+        f"cache_hit={_fmt_ratio_pct(m.get('cache_hit_rate'))}, "
+        f"p50={_fmt_ms(m.get('median_duration_ms'))}, "
+        f"errors={m.get('total_errors', 0)}, "
+        f"exposures={m.get('credential_exposures', 0)}"
+    ]
+    m_mcp = _format_mcp_unhealthy_servers(
+        m.get("mcp_unhealthy_servers") or m.get("unhealthy_mcp_servers")
+    )
+    if m_mcp:
+        lines.append(f"  MCP unhealthy: {m_mcp}")
+    m_err = _fmt_breakdown_pairs(m.get("error_breakdown") or m.get("top_errors"))
+    if m_err:
+        lines.append(f"  Errors: {m_err}")
+    m_ret = _fmt_breakdown_pairs(m.get("retry_breakdown") or m.get("top_retries"))
+    if m_ret:
+        lines.append(f"  Retries: {m_ret}")
+    m_cache = _format_cache_breaks_line(m)
+    if m_cache:
+        lines.append(f"  {m_cache}")
+    m_stale_teams = _format_quoted_name_list(m.get("stale_team_names"))
+    if m_stale_teams:
+        lines.append(f"  Stale teams: {m_stale_teams}")
+    m_stale_skills = _format_quoted_name_list(m.get("stale_skill_names"))
+    if m_stale_skills:
+        lines.append(f"  Stale skills: {m_stale_skills}")
+    return lines
+
+
+def _compact_diagnostic_advisory(item: Mapping[str, Any]) -> list[str]:
+    lines: list[str] = []
+    factors = item.get("leading_factors")
+    if isinstance(factors, list) and factors and isinstance(factor := factors[0], Mapping):
+        bits = _quoted_fields(factor, "kind", "key", "label")
+        if _finite_number(factor.get("count")) is not None:
+            bits.append(f"count={_safe_count(factor['count'])}")
+        if bits:
+            lines.append("    Leading factor (server-supplied): " + ", ".join(bits))
+    playbook = item.get("remediation")
+    if isinstance(playbook, Mapping) and (bits := _quoted_fields(playbook, "verify")):
+        lines.append("    Verification (server-supplied): " + ", ".join(bits))
+    if handoff := _format_advisory_handoff(item):
+        lines.append(f"    {handoff}")
+    return lines
+
+
+def _format_diagnostics(
+    org_name: str, data: Mapping[str, Any], *, max_chars: int | None = None
+) -> str:
+    from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
+
+    # Stay within the existing tool body cap (smaller than the replay cap), so
+    # stored text and the live provider see the same complete rows.
+    budget = TOOL_OUTPUT_LIMIT_CHARS if max_chars is None else max_chars
     lines = [f"Guard diagnostics & advisories for {_org_label(org_name)}:"]
     lines.extend(_format_coverage(data))
     window_from = _safe_text(data.get("from") or "", cap=32)
@@ -2088,66 +2170,141 @@ def _format_diagnostics(org_name: str, data: Mapping[str, Any]) -> str:
     if meta:
         lines.append("Metadata: " + ", ".join(meta))
 
+    coverage = lines.copy()
     summary = data.get("summary")
+    summary_line = ""
     if isinstance(summary, Mapping):
         parts = [f"{_safe_text(k, cap=48)}={v}" for k, v in list(summary.items())[:12]]
         if parts:
-            lines.append("Summary: " + ", ".join(parts))
+            summary_line = "Summary: " + ", ".join(parts)
+            lines.append(summary_line)
 
-    members = data.get("members")
-    if isinstance(members, list) and members:
-        lines.append(f"Members ({len(members)}):")
-        for m in members[:_MAX_DISPLAY_ROWS]:
-            if not isinstance(m, Mapping):
+    raw_members = data.get("members")
+    returned = len(raw_members) if isinstance(raw_members, list) else 0
+    returned_label = f"at least {returned}" if returned == _MAX_DETAIL_ITEMS else str(returned)
+    members = (
+        [m for m in raw_members[:_MAX_DISPLAY_ROWS] if isinstance(m, Mapping)]
+        if isinstance(raw_members, list)
+        else []
+    )
+    assessed = summary.get("members_assessed") if isinstance(summary, Mapping) else None
+    assessed_label = _diagnostic_count(assessed)
+    total = _diagnostic_count(data.get("total_members"))
+
+    def counts(displayed: int) -> str:
+        return (
+            f"Members: returned={returned_label}, assessed={assessed_label}, "
+            f"displayed={displayed}, total={total}."
+        )
+
+    followup = "Narrow diagnostics with an authorized account_id or from_day/to_day."
+    # The server has cursors, but native Guard has no cursor argument. Never
+    # print the opaque token or suggest replaying it through this tool.
+    has_next_page = isinstance(cursor := data.get("next_cursor"), str) and bool(cursor)
+    paging = "More server pages are available in Guard Console." if has_next_page else ""
+    if (
+        returned > len(members)
+        or has_next_page
+        or (assessed_label != "unknown" and int(assessed_label) > returned)
+    ):
+        lines.append(followup)
+    if paging:
+        lines.append(paging)
+
+    # Preserve the full view when it fits, including its local cohort counts.
+    org_advisories = _format_advisory_sections(data)
+    member_details = [
+        [*_format_diagnostic_member(m), *_format_advisory_sections(m, indent="  ")] for m in members
+    ]
+    full = "\n".join(
+        [*lines, counts(len(members)), *chain.from_iterable(member_details), *org_advisories]
+    )
+    if len(full) <= budget:
+        return full
+
+    # On overflow, reserve the coverage/follow-up before spending space on
+    # evidence. Safe fallback even below the size of the count line.
+    limited = f"Display limited. {followup}"
+    free = budget - len(counts(len(members))) - len(limited) - 1
+    if free < 0:
+        for fallback in (limited, counts(0), "Display limited."):
+            if len(fallback) <= budget:
+                return fallback
+        return ""
+
+    def take(target: list[str], row: str) -> bool:
+        nonlocal free
+        size = len(row) + 1  # separator, including for multi-line detail blocks
+        if size > free:
+            return False
+        target.append(row)
+        free -= size
+        return True
+
+    lead: list[str] = []
+    for line in (*coverage, paging):
+        if line:
+            take(lead, line)
+
+    def advisories(subject: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+        return [
+            (kind, item)
+            for kind in ("advisories", "handled_advisories")
+            if isinstance(items := subject.get(kind), list)
+            for item in items[:_MAX_DISPLAY_ROWS]
+            if isinstance(item, Mapping)
+        ]
+
+    # Admit member labels first, then one advisory per subject per pass. A
+    # noisy member or org section must not crowd out the rest of the page.
+    subjects: list[tuple[list[str], list[list[str]], list[tuple[str, Mapping[str, Any]]]]] = []
+    detail_groups: list[list[str]] = []
+    displayed = 0
+    for i, (m, detail) in enumerate(zip(members, member_details, strict=True), 1):
+        heading: list[str] = []
+        name = _quoted_member_label(m.get("display_name"), m.get("email"))
+        if take(heading, f"Member {i}: {name}"):
+            displayed += 1
+            subjects.append((heading, [], advisories(m)))
+            detail_groups.append([f"Member {i} detail:", *detail])
+    org_rows: list[str] = []
+    if (org_items := advisories(data)) and take(org_rows, "Org advisories (server-supplied):"):
+        subjects.insert(0, (org_rows, [], org_items))
+        detail_groups.insert(0, ["Org advisory detail:", *org_advisories])
+
+    hints: list[tuple[list[str], list[str]]] = []
+    for layer in zip_longest(*(items for _, _, items in subjects)):
+        for (_, groups, _), entry in zip(subjects, layer, strict=True):
+            if entry is None:
                 continue
-            name = _quoted_member_label(m.get("display_name"), m.get("email"))
-            harnesses = m.get("harnesses")
-            h_str = (
-                ",".join(_safe_text(h, cap=32) for h in harnesses[:4])
-                if isinstance(harnesses, list) and harnesses
-                else "n/a"
-            )
-            lines.append(
-                f"- {name}: sessions={m.get('sessions', 0)}, harnesses=[{h_str}], "
-                f"version={_safe_text(m.get('client_version') or 'n/a', cap=32)} "
-                f"(behind={bool(m.get('client_version_behind'))}), "
-                f"top_model={_safe_text(m.get('top_model') or 'n/a', cap=96)}, "
-                f"team_up_to_date={m.get('team_up_to_date')}, "
-                f"stale_teams={m.get('stale_teams_count')}, "
-                f"stale_skills={m.get('stale_skills_count')}, "
-                f"guardrails_enabled={m.get('guardrails_enabled')}, "
-                f"critical_override={m.get('guardrails_critical_override')}, "
-                f"cache_hit={_fmt_ratio_pct(m.get('cache_hit_rate'))}, "
-                f"p50={_fmt_ms(m.get('median_duration_ms'))}, "
-                f"errors={m.get('total_errors', 0)}, "
-                f"exposures={m.get('credential_exposures', 0)}"
-            )
-            m_mcp = _format_mcp_unhealthy_servers(
-                m.get("mcp_unhealthy_servers") or m.get("unhealthy_mcp_servers")
-            )
-            if m_mcp:
-                lines.append(f"  MCP unhealthy: {m_mcp}")
-            m_err = _fmt_breakdown_pairs(m.get("error_breakdown") or m.get("top_errors"))
-            if m_err:
-                lines.append(f"  Errors: {m_err}")
-            m_ret = _fmt_breakdown_pairs(m.get("retry_breakdown") or m.get("top_retries"))
-            if m_ret:
-                lines.append(f"  Retries: {m_ret}")
-            m_cache = _format_cache_breaks_line(m)
-            if m_cache:
-                lines.append(f"  {m_cache}")
-            m_stale_teams = _format_quoted_name_list(m.get("stale_team_names"))
-            if m_stale_teams:
-                lines.append(f"  Stale teams: {m_stale_teams}")
-            m_stale_skills = _format_quoted_name_list(m.get("stale_skill_names"))
-            if m_stale_skills:
-                lines.append(f"  Stale skills: {m_stale_skills}")
-            lines.extend(_format_advisory_sections(m, indent="  "))
-    else:
-        lines.append("Members: none assessed in this window.")
+            kind, item = entry
+            header = _format_advisory_header(item, "  ")
+            if kind == "handled_advisories":
+                header += " (handled)"
+            rows: list[str] = []
+            if take(rows, header):
+                groups.append(rows)
+                hints.append((rows, _compact_diagnostic_advisory(item)))
+    for rows, candidates in hints:
+        for row in candidates:
+            take(rows, row)
 
-    lines.extend(_format_advisory_sections(data))
-    return "\n".join(lines)
+    if summary_line:
+        take(lead, summary_line)
+    details: list[str] = []
+    # Keep each detail group intact so precomputed cohort/omission counts are
+    # never separated from the rows they describe. Evidence above wins space.
+    for group in detail_groups:
+        take(details, "\n".join(group))
+    compact = [*lead, counts(displayed), limited]
+    for heading, groups, _ in subjects:
+        compact.extend(heading)
+        compact.extend(chain.from_iterable(groups))
+    return "\n".join([*compact, *details])
+
+
+def _diagnostic_count(value: Any) -> str:
+    return str(value) if type(value) is int and 0 <= value < 2**63 else "unknown"
 
 
 def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
