@@ -190,6 +190,14 @@ async def test_role_suggestion_stops_at_the_dispatch_boundary(
             transcript=Transcript(config / "sessions" / "wire-root"),
             system_blocks_provider=lambda: ["stable"],
             agent_registry=agents,
+            # Without an explicit cwd the children inherit the process cwd (the
+            # developer checkout), and every FAILED child takes a forced
+            # WipCheckpointer snapshot: `git add -A` over ~19.5k files into a
+            # fresh index (~1.2 s each, 2-3 per denied mode, far longer under
+            # shared-host disk load), which pushed `settled` past its 10 s bound.
+            # A dirty checkout would also get refs/lop/wip/* commits. Same fix
+            # as test_launch_subagent.make_session.
+            cwd=str(tmp_path),
         )
 
         async def settled(job_id: str) -> AsyncJob:
