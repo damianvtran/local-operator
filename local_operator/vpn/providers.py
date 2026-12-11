@@ -51,6 +51,7 @@ INTERNAL_ERROR_MESSAGES: dict[str, str] = {
     "invalid_json": "AWS VPN Client returned invalid JSON",
     "cli_failed": "AWS VPN Client CLI returned an error",
     "not_waiting_for_identity": "AWS VPN Client profile is not waiting for identity",
+    "not_native_recovery": "AWS VPN Client profile is not in native recovery",
 }
 
 #: Verified AWS VPN Client 6.3.3 ``MSG_*`` error keys -> allowlisted codes.
@@ -474,6 +475,42 @@ class AwsVpnClientAdapter:
                 "ok": False,
                 "error_code": "not_waiting_for_identity",
                 "error": INTERNAL_ERROR_MESSAGES["not_waiting_for_identity"],
+                "status": live_status,
+            }
+        res = self._run_json(
+            ["disconnect", "--profile-name", profile_name],
+            timeout_s=15.0,
+        )
+        if not res["ok"]:
+            return {
+                "ok": False,
+                "error_code": res.get("error_code", "cli_failed"),
+                "error": res.get("error", INTERNAL_ERROR_MESSAGES["cli_failed"]),
+            }
+        return {"ok": True}
+
+    def disconnect_stalled_native_recovery(self, profile_name: str) -> dict[str, Any]:
+        """Disconnect a stalled native reconnect after re-checking live state.
+
+        AWS VPN Client's own ``Connecting``/``Reconnecting`` loop can wedge for
+        hours; one ``disconnect`` returns it to ``NotConnected``, from which the
+        coordinator's normal focus-guarded connect path takes over.
+
+        SAFETY INVARIANT: Re-observes the profile first and refuses to invoke
+        ``disconnect`` unless the fresh vendor status is strictly ``Connecting``
+        or ``Reconnecting``. Never disconnects ``Connected``,
+        ``WaitingForIdentity`` (``cancel_waiting_for_identity`` owns that),
+        ``NotConnected``/``Disconnected``, or unknown/errored tunnels. The
+        coordinator calls it at most once per stalled-recovery incident, only
+        after its grace window, never for a paused or observe-only profile.
+        """
+        obs = self.observe(profile_name)
+        live_status = str(obs.get("status", "Unknown"))
+        if live_status not in ("Connecting", "Reconnecting"):
+            return {
+                "ok": False,
+                "error_code": "not_native_recovery",
+                "error": INTERNAL_ERROR_MESSAGES["not_native_recovery"],
                 "status": live_status,
             }
         res = self._run_json(

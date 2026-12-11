@@ -6,7 +6,17 @@ SAFETY INVARIANTS:
 - Serialized ``state.lock`` mutations (``StateStore.update``) prevent
   ``set_paused``/``reset_breaker`` and ``ensure`` from clobbering each other.
 - Re-checks fresh control and vendor state before ``request_connect`` or a
-  native-recovery timeout; never issues a command to interrupt native recovery.
+  native-recovery timeout. It never interrupts native recovery, with one
+  bounded exception: once a native-only (``native_timeout``) breaker has stayed
+  open for ``_NATIVE_STALL_CYCLE_GRACE_S`` of awake time and AWS VPN Client
+  still reports ``Connecting``/``Reconnecting``, it issues ONE guarded
+  ``disconnect`` per incident (never while paused or observe-only, under the
+  transaction lock and ``state.lock``, after re-reading control and vendor
+  state). The confirmed disconnect then releases into the normal focus-guarded,
+  sibling-serialized connect path. Stalls that recovered on their own after the
+  breaker tripped did so in 32-289s, but half of the stalls never recovered
+  without a person (up to ~4h), and a manual disconnect fixed them (see
+  ``_NATIVE_STALL_CYCLE_GRACE_S``).
 - Never tears down ``degraded`` or ``paused`` tunnels.
 - Never spawns a second SAML transaction when ``WaitingForIdentity`` is already
   in flight.
@@ -17,6 +27,9 @@ SAFETY INVARIANTS:
 - Persistent ``NeedsPerson`` breakers clear on fresh ``Connected``. A
   native-only stall can also clear on a confirmed disconnect, and a lock-screen
   auth timeout allows one post-unlock retry once the vendor confirms disconnect.
+- A native-only breaker that may still be fixed by the automatic cycle holds
+  its alert until the cycle has run and failed or cannot run (paused,
+  observe-only, no adapter support). Every other cause alerts when it trips.
 - Sibling-profile busy deferral prevents concurrent connect attempts while
   another profile on the same provider is establishing a connection.
 - Honest readiness: when zero route/DNS/canary probes are configured, reports
@@ -35,7 +48,7 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -101,6 +114,8 @@ _BREAKER_SNAPSHOT_KEYS = (
     "stale_identity_retry_used",
     "stale_identity_cancelled_episode",
     "identity_breaker_since",
+    "native_stall_alert_pending",
+    "native_stall_cycled_episode",
 )
 _UNSET = object()
 # About four normal 30s supervisor polls. Five observed successful reconnect
@@ -108,6 +123,42 @@ _UNSET = object()
 # This is a conservative manual-action cutoff, not permission to reset a tunnel.
 _NATIVE_RECOVERY_LIMIT = dt.timedelta(seconds=120)
 _NATIVE_STALL_REASON = "AWS VPN Client recovery stalled; reconnect manually in AWS VPN Client"
+# Automatic cycle of a stalled native reconnect. Measured from the supervisor's
+# service.log and state.json (2026-12-03..11): 10 native-stall breaker trips.
+# 5 recovered on their own after the trip (32s, 35s, 65s, 100s, 289s; median
+# 65s). The other 5 stayed down until a person acted: 176s (manual), ~400s,
+# 10928s, 14800s and 15134s. On 2026-12-11 one `aws-vpn-client disconnect`
+# during `Reconnecting` reached NotConnected within 10s, and the normal connect
+# path was Connected ~30s later without an SSO prompt. 180s covers 4 of the 5
+# self-recoveries; the 289s outlier would be cycled ~110s early, costing about
+# one 30s reconnect, while a grace above it would add minutes to every stall
+# that never recovers (the shortest of those was already 176s). Timed with
+# ``monotonic_fn`` from the first time this coordinator sees the open breaker,
+# so system sleep never counts. The native timer that trips the breaker is
+# wall-clock and persisted (it survives restarts and counts sleep); this grace
+# is in memory, so a supervisor restart re-arms a full grace (never an early
+# cycle) and the persisted ``native_stall_cycled_episode`` marker keeps the
+# cycle to once per incident across restarts. One-shot CLI ``ensure`` runs
+# never reach the grace and leave the cycle to the supervisor.
+_NATIVE_STALL_CYCLE_GRACE_S = 180.0
+# Bounded wait for the vendor to leave native recovery after the disconnect.
+# Observed: NotConnected within 10s (2026-12-11); single-profile client.down ~1s
+# and concurrent split-tunnel teardown ~9s (see _TRANSIENT_CONNECT_ERRORS).
+_NATIVE_STALL_CYCLE_SETTLE_S = 20.0
+NATIVE_STALL_CYCLE_PENDING_REASON = (
+    "AWS VPN Client recovery stalled; cycling the connection once automatically "
+    "if it stays stuck"
+)
+_NATIVE_STALL_CYCLE_FAILED_REASON = (
+    "AWS VPN Client recovery stalled and one automatic cycle did not recover it; "
+    "reconnect manually in AWS VPN Client"
+)
+# One-off prefix on the report of the poll that cycled the connection. It is a
+# fixed string, so the supervisor's log dedup strips it like a focus escalation
+# and keeps categorising the underlying outcome (logged once, never re-logged).
+_NATIVE_STALL_CYCLED_NOTE = (
+    "Cycled stalled AWS VPN Client recovery once (disconnect, then reconnect)"
+)
 # Measured macOS incident (2026-12-07): an abandoned or orphaned WaitingForIdentity
 # holds AWS VPN Client's single connection-establishment slot (port 35001) for 7+
 # minutes, starving sibling profiles. 180s exceeds normal interactive MFA/SSO logins
@@ -162,6 +213,14 @@ def strip_focus_escalation(detail: str) -> str:
     return _FOCUS_ESCALATION_PREFIX_RE.sub("", detail or "", count=1)
 
 
+def strip_native_stall_cycle_note(detail: str) -> str:
+    """Return ``detail`` without the one-off automatic native-stall cycle note."""
+    detail = detail or ""
+    if detail == _NATIVE_STALL_CYCLED_NOTE:
+        return ""
+    return detail.removeprefix(f"{_NATIVE_STALL_CYCLED_NOTE}; ")
+
+
 class _BreakerCause(StrEnum):
     # Only NATIVE_TIMEOUT and a single post-unlock retry of IDENTITY_LOCKED
     # admit an automatic retry. Missing causes in older entries fail closed,
@@ -203,6 +262,17 @@ class _FocusGate:
     escalation_kind: str | None = None
     deferred_s: float = 0.0
     admitted: bool = False
+
+
+@dataclasses.dataclass
+class _NativeCycle:
+    """Per-``ensure()`` record of whether this call cycled a stalled native reconnect.
+
+    ``ensure`` prefixes the final report with ``_NATIVE_STALL_CYCLED_NOTE`` so
+    the one poll that disconnected the tunnel says why.
+    """
+
+    attempted: bool = False
 
 
 @dataclasses.dataclass
@@ -289,6 +359,24 @@ class VpnCoordinator:
         # Profile name -> monotonic start of its current continuous focus
         # deferral episode. In memory only (see _FOCUS_DEFER_CAP_S).
         self._focus_deferral_since: dict[str, float] = {}
+        # Profile name -> (breaker episode, monotonic start) of the grace before
+        # cycling a stalled native reconnect. In memory only (see
+        # _NATIVE_STALL_CYCLE_GRACE_S); keyed by episode so a new breaker always
+        # earns a full grace.
+        self._native_stall_since: dict[str, tuple[str, float]] = {}
+
+    def retain_profiles(self, names: Iterable[str]) -> None:
+        """Drop in-memory per-profile timers for profiles no longer configured.
+
+        The supervisor calls this every poll. A profile removed from
+        ``vpn.profiles`` stops reaching ``ensure()``, so without pruning its
+        focus-deferral start (or stall grace) would survive until it is added
+        back and make that later, unrelated drop escalate at once.
+        """
+        keep = set(names)
+        for tracker in (self._focus_deferral_since, self._native_stall_since):
+            for name in [name for name in tracker if name not in keep]:
+                tracker.pop(name, None)
 
     def probe(self, req: ProfileRequirement) -> ProbeReport:
         """Inspect readiness, clearing stale recovery or breaker state on sight of recovery."""
@@ -305,6 +393,43 @@ class VpnCoordinator:
             pstate.get("breaker_open")
             and pstate.get("breaker_cause") == _BreakerCause.NATIVE_TIMEOUT
         )
+
+    @staticmethod
+    def _native_cycle_pending(pstate: dict[str, Any]) -> bool:
+        """Return True while this native-stall episode may still be cycled once.
+
+        ``native_stall_alert_pending`` is set only when the trip deferred its
+        alert because a cycle was possible; ``native_stall_cycled_episode``
+        records that the one cycle of the incident has been used (or declined).
+        """
+        episode = pstate.get("breaker_episode")
+        return bool(
+            episode
+            and VpnCoordinator._native_only_breaker(pstate)
+            and pstate.get("native_stall_alert_pending") == episode
+            and pstate.get("native_stall_cycled_episode") != episode
+            and not pstate.get("paused")
+        )
+
+    @staticmethod
+    def _deferred_native_alert_due(pstate: dict[str, Any], status: str) -> bool:
+        """Return True when a held native-stall alert can no longer be avoided.
+
+        Due once automation cannot fix the incident by itself: the profile is
+        paused, the breaker became an identity breaker (SSO is waiting for a
+        person), or the one cycle was used or declined and the vendor is still
+        not confirmed disconnected (``Connected`` clears the breaker first).
+        """
+        episode = pstate.get("breaker_episode")
+        if not (
+            episode
+            and pstate.get("breaker_open")
+            and pstate.get("native_stall_alert_pending") == episode
+        ):
+            return False
+        if pstate.get("paused") or pstate.get("breaker_cause") != _BreakerCause.NATIVE_TIMEOUT:
+            return True
+        return pstate.get("native_stall_cycled_episode") == episode and status not in _DISCONNECTED
 
     @staticmethod
     def _lock_screen_only_breaker(pstate: dict[str, Any], locked_now: bool | None) -> bool:
@@ -419,6 +544,8 @@ class VpnCoordinator:
                 "stale_identity_retry_used",
                 "stale_identity_cancelled_episode",
                 "identity_breaker_since",
+                "native_stall_alert_pending",
+                "native_stall_cycled_episode",
                 "breaker_episode",
                 "breaker_open",
                 "breaker_cause",
@@ -433,8 +560,15 @@ class VpnCoordinator:
         self.store.save(data)
 
     @staticmethod
-    def _clear_breaker(pstate: dict[str, Any]) -> None:
+    def _clear_breaker(pstate: dict[str, Any], *, keep_cycle_marker: bool = False) -> None:
+        # A cleared breaker has nothing left to alert about. The one-cycle
+        # marker outlives automatic retries (keep_cycle_marker) so the connect
+        # that follows a cycle cannot earn a second cycle if it stalls again;
+        # only Connected, a manual reset or --force end the incident.
         pstate.update(breaker_open=False, breaker_reason=None, notified_incident=False)
+        pstate.pop("native_stall_alert_pending", None)
+        if not keep_cycle_marker:
+            pstate.pop("native_stall_cycled_episode", None)
         pstate.pop("breaker_episode", None)
         pstate.pop("breaker_cause", None)
         pstate.pop("native_recovery_since", None)
@@ -463,6 +597,7 @@ class VpnCoordinator:
                     or "stale_identity_retry_used" in pstate
                     or "stale_identity_cancelled_episode" in pstate
                     or "identity_breaker_since" in pstate
+                    or "native_stall_cycled_episode" in pstate
                 )
             )
             or (status == "WaitingForIdentity" and self._native_only_breaker(pstate))
@@ -477,6 +612,7 @@ class VpnCoordinator:
         *,
         track_recovery: bool,
         clear_orphan_on_disconnect: bool = True,
+        clear_cycle_marker_on_connected: bool = True,
     ) -> tuple[bool, bool]:
         """Under state.lock, reconcile profile state; return (changed, native_expired)."""
         if status == "Connected" and pstate.get("breaker_open"):
@@ -495,7 +631,12 @@ class VpnCoordinator:
                     "stale_identity_retry_used",
                     "stale_identity_cancelled_episode",
                     "identity_breaker_since",
+                    "native_stall_cycled_episode",
                 ):
+                    if key == "native_stall_cycled_episode" and not clear_cycle_marker_on_connected:
+                        # _await_identity clears it with connect_succeeded, so
+                        # this read keeps the admitted revision (see below).
+                        continue
                     if key in pstate:
                         pstate.pop(key, None)
                         changed = True
@@ -554,8 +695,16 @@ class VpnCoordinator:
         identity_cutoff: _IdentityCutoff | None = None,
         connect_rejection: _ConnectRejection | None = None,
         clear_orphan_on_disconnect: bool = True,
+        clear_cycle_marker_on_connected: bool = True,
+        hold_native_alert: bool = False,
     ) -> tuple[ProbeReport, tuple[Any, ...]]:
-        """Apply fresh vendor observations and return the revision they resolved against."""
+        """Apply fresh vendor observations and return the revision they resolved against.
+
+        ``hold_native_alert`` keeps a held native-stall alert held while this
+        read still shows ``Connecting``/``Reconnecting``: right after the
+        automatic disconnect the vendor may still be tearing the attempt down.
+        A pause or an SSO prompt seen meanwhile still releases it.
+        """
         adapter = self.adapters.get(req.provider)
         if adapter is None:
             return (
@@ -571,6 +720,7 @@ class VpnCoordinator:
             )
 
         episode = None
+        alert_episode: str | None = None
         cutoff = None
         retry_detail: str | None = None
         reobserve = True
@@ -614,6 +764,7 @@ class VpnCoordinator:
                     status,
                     track_recovery=track_recovery,
                     clear_orphan_on_disconnect=clear_orphan_on_disconnect,
+                    clear_cycle_marker_on_connected=clear_cycle_marker_on_connected,
                 )
                 native_confirmed = native_expired and cutoff == sampled
                 pending = pstate.get("identity_pending_reason")
@@ -717,6 +868,22 @@ class VpnCoordinator:
                     # Claim the alert with the breaker. Wall time can repeat
                     # across resets and rollbacks; the incident ID cannot.
                     episode = uuid.uuid4().hex
+                    # A native stall that the one automatic cycle may still fix
+                    # holds its alert (see _NATIVE_STALL_CYCLE_GRACE_S): half of
+                    # the measured stalls recovered without a person. Once this
+                    # incident has used its cycle, or the profile cannot be
+                    # cycled, it alerts now exactly as before.
+                    hold_alert = (
+                        cause == _BreakerCause.NATIVE_TIMEOUT
+                        and req.allow_auto_reconnect
+                        and callable(getattr(adapter, "disconnect_stalled_native_recovery", None))
+                        and "native_stall_cycled_episode" not in pstate
+                    )
+                    if hold_alert:
+                        reason = NATIVE_STALL_CYCLE_PENDING_REASON
+                        pstate["native_stall_alert_pending"] = episode
+                    else:
+                        alert_episode = episode
                     pstate.pop("identity_pending_reason", None)
                     pstate.pop("identity_pending_locked", None)
                     pstate.pop("transient_connect_failures", None)
@@ -727,9 +894,33 @@ class VpnCoordinator:
                         breaker_cause=cause,
                         tripped_at=self.now_fn().isoformat(),
                         breaker_episode=episode,
-                        notified_incident=True,
+                        notified_incident=not hold_alert,
                     )
                     self.store.record_event(data, "breaker_tripped", req.name, reason)
+                    changed = True
+                elif (
+                    track_recovery
+                    and not (hold_native_alert and status in _NATIVE_RECOVERY)
+                    and self._deferred_native_alert_due(pstate, status)
+                ):
+                    # Release the held native-stall alert exactly once: the
+                    # pending marker is claimed under state.lock with the save.
+                    alert_episode = str(pstate["breaker_episode"])
+                    pstate.pop("native_stall_alert_pending", None)
+                    pstate["notified_incident"] = True
+                    if pstate.get("breaker_reason") == NATIVE_STALL_CYCLE_PENDING_REASON:
+                        pstate["breaker_reason"] = (
+                            _NATIVE_STALL_CYCLE_FAILED_REASON
+                            if pstate.get("native_stall_cycled_episode") == alert_episode
+                            and not pstate.get("paused")
+                            else _NATIVE_STALL_REASON
+                        )
+                    self.store.record_event(
+                        data,
+                        "breaker_alerted",
+                        req.name,
+                        str(pstate.get("breaker_reason") or _NATIVE_STALL_REASON),
+                    )
                     changed = True
                 if changed:
                     self._save_observed_state(data, req.name, pstate)
@@ -744,12 +935,14 @@ class VpnCoordinator:
                 cutoff = sampled
                 continue
             break
-        if episode is not None:
+        if alert_episode is not None:
             key = f"vpn:needs-person:{slugify_profile(req.name) or 'profile'}"
             title = _t(_vpn_keys.alert_needs_person_title(profile=req.profile_name))
             body = _t(_vpn_keys.alert_needs_person_body())
-            self._notify(title, body, key, episode=episode)
-        report = self._report_from_observation(req, obs, pstate, just_tripped=episode is not None)
+            self._notify(title, body, key, episode=alert_episode)
+        report = self._report_from_observation(
+            req, obs, pstate, just_tripped=episode is not None or alert_episode is not None
+        )
         if retry_detail is not None and report.verdict == "disconnected":
             report.detail = retry_detail
         return report, self._observation_identity(pstate)
@@ -981,6 +1174,7 @@ class VpnCoordinator:
     ) -> ProbeReport:
         """Ensure a profile is ready, obeying lock, focus, settle, and breaker rules."""
         gate = _FocusGate()
+        cycle = _NativeCycle()
         rep = self._ensure(
             req,
             auth_timeout_s=auth_timeout_s,
@@ -989,14 +1183,25 @@ class VpnCoordinator:
             force=force,
             peer_profiles=peer_profiles,
             gate=gate,
+            cycle=cycle,
         )
         if not gate.keep_episode:
             self._focus_deferral_since.pop(req.name, None)
+        if not rep.breaker_open:
+            # The stall episode is over (or never was); a later breaker has a new
+            # episode ID and earns its own full grace either way.
+            self._native_stall_since.pop(req.name, None)
         if gate.admitted and gate.escalation:
             # Say why a reconnect interrupted an active user. Only when a connect
             # was actually requested: a sibling-busy or paused outcome keeps its
             # own controlled detail (and dedup category) untouched.
             rep.detail = f"{gate.escalation}; {rep.detail}" if rep.detail else gate.escalation
+        if cycle.attempted:
+            rep.detail = (
+                f"{_NATIVE_STALL_CYCLED_NOTE}; {rep.detail}"
+                if rep.detail
+                else _NATIVE_STALL_CYCLED_NOTE
+            )
         return rep
 
     def _focus_gate(
@@ -1067,6 +1272,7 @@ class VpnCoordinator:
         force: bool,
         peer_profiles: Sequence[str],
         gate: _FocusGate,
+        cycle: _NativeCycle,
     ) -> ProbeReport:
         lock_fh = self.store.acquire_lock(non_blocking=True)
         if lock_fh is None:
@@ -1096,6 +1302,14 @@ class VpnCoordinator:
                     rep, observed = self._observe(req, track_recovery=True)
                 if rep.verdict == "recovering":
                     return rep
+
+            # A stalled native reconnect gets one guarded disconnect after its
+            # grace. A confirmed NotConnected then continues below through the
+            # native-only breaker release, focus gate and sibling-busy check.
+            if rep.breaker_open and not rep.paused and rep.vendor_status not in _DISCONNECTED:
+                cycled = self._maybe_cycle_native_stall(req, observed, cycle)
+                if cycled is not None:
+                    rep, observed = cycled
 
             disconnected = rep.vendor_status in _DISCONNECTED and (
                 rep.verdict == "disconnected" or (force and rep.verdict == "needs_person")
@@ -1173,6 +1387,12 @@ class VpnCoordinator:
                     )
                     if status not in _DISCONNECTED:
                         early_obs = obs
+                        # The drop that started any focus episode has ended (the
+                        # profile is connected, recovering or in SSO), so a later
+                        # drop must not inherit its start and escalate at once.
+                        # An unreadable status proves nothing; keep the episode.
+                        if status not in _READ_ERRORS and status != "Unknown":
+                            gate.keep_episode = False
                     else:
                         # Snapshot pre-connect breaker/retry state before clearing
                         # it on disk for crash safety, so a reactive peer-busy
@@ -1183,6 +1403,7 @@ class VpnCoordinator:
                                 "lock_screen_retry_used" in pstate
                                 or "stale_identity_retry_used" in pstate
                                 or "stale_identity_cancelled_episode" in pstate
+                                or "native_stall_cycled_episode" in pstate
                             )
                         ):
                             breaker_snapshot = {
@@ -1190,13 +1411,13 @@ class VpnCoordinator:
                             }
                         if pstate.get("breaker_open"):
                             if native_only and not force:
-                                self._clear_breaker(pstate)
+                                self._clear_breaker(pstate, keep_cycle_marker=True)
                                 kind, detail = (
                                     "breaker_cleared",
                                     "Native recovery ended with a confirmed disconnect",
                                 )
                             elif lock_screen_only and not force:
-                                self._clear_breaker(pstate)
+                                self._clear_breaker(pstate, keep_cycle_marker=True)
                                 pstate["lock_screen_retry_used"] = True
                                 kind, detail = (
                                     "breaker_cleared",
@@ -1210,6 +1431,7 @@ class VpnCoordinator:
                             pstate.pop("lock_screen_retry_used", None)
                             pstate.pop("stale_identity_retry_used", None)
                             pstate.pop("stale_identity_cancelled_episode", None)
+                            pstate.pop("native_stall_cycled_episode", None)
                         connect_detail = f"screen_locked={locked_now} idle_s={idle_now}"
                         if gate.escalation_kind:
                             connect_detail += (
@@ -1302,6 +1524,122 @@ class VpnCoordinator:
             return self._await_identity(req, auth_timeout_s, observed)
         finally:
             self.store.release_lock(lock_fh)
+
+    def _maybe_cycle_native_stall(
+        self, req: ProfileRequirement, observed: tuple[Any, ...], cycle: _NativeCycle
+    ) -> tuple[ProbeReport, tuple[Any, ...]] | None:
+        """Disconnect a stalled native reconnect once, after its grace (>= 180s).
+
+        Runs only while ``ensure()`` holds the host transaction lock. Returns a
+        fresh observation for ``ensure`` to continue with (a confirmed
+        disconnect releases into the normal connect path), or ``None`` while
+        the grace is still running or the breaker is not a cyclable stall.
+        """
+        adapter = self.adapters.get(req.provider)
+        if adapter is None:
+            return None
+        pstate = self._profile_state(self.store.load(), req.name)
+        if self._observation_identity(pstate) != observed or not self._native_cycle_pending(pstate):
+            return None
+        episode = str(pstate["breaker_episode"])
+        cycle_fn = getattr(adapter, "disconnect_stalled_native_recovery", None)
+        # The trip holds the alert only for cyclable profiles, but settings can
+        # change mid-incident (observe-only): an ineligible profile releases
+        # the alert at once instead of waiting out a grace that cannot help.
+        eligible = callable(cycle_fn) and req.allow_auto_reconnect
+        if eligible:
+            now = self.monotonic_fn()
+            tracked = self._native_stall_since.get(req.name)
+            if tracked is None or tracked[0] != episode:
+                tracked = (episode, now)
+                self._native_stall_since[req.name] = tracked
+            if now - tracked[1] < _NATIVE_STALL_CYCLE_GRACE_S:
+                return None
+
+        cycle_ok = False
+        decided = False
+        with self.store.state_lock():
+            data = self.store.load()
+            pstate = self._profile_state(data, req.name)
+            # A pause, reset, Connected or SSO transition may have committed
+            # since `observed`; then this episode is not ours to cycle.
+            if (
+                self._observation_identity(pstate) == observed
+                and self._native_cycle_pending(pstate)
+                and pstate.get("breaker_episode") == episode
+            ):
+                status = (
+                    str(adapter.observe(req.profile_name).get("status", "Unknown"))
+                    if eligible
+                    else "Ineligible"
+                )
+                if eligible and status in _NATIVE_RECOVERY and callable(cycle_fn):
+                    # Claim the incident's one cycle BEFORE the disconnect, so a
+                    # crash or restart mid-cycle can never cycle it again.
+                    pstate["native_stall_cycled_episode"] = episode
+                    self.store.record_event(
+                        data,
+                        "native_stall_cycle",
+                        req.name,
+                        f"Disconnecting stalled native recovery once after "
+                        f"{_NATIVE_STALL_CYCLE_GRACE_S:.0f}s grace (status={status})",
+                    )
+                    self._save_observed_state(data, req.name, pstate)
+                    raw = cycle_fn(req.profile_name)
+                    res: dict[str, Any] = raw if isinstance(raw, dict) else {}
+                    cycle.attempted = True
+                    cycle_ok = bool(res.get("ok"))
+                    if not cycle_ok:
+                        code = str(res.get("error_code") or "cli_failed")
+                        self.store.record_event(
+                            data,
+                            "native_stall_cycle_failed",
+                            req.name,
+                            f"Disconnect of stalled native recovery failed ({code})",
+                        )
+                        self._save_observed_state(data, req.name, pstate)
+                    decided = True
+                elif status not in _DISCONNECTED and status != "Connected":
+                    # Grace over but the profile cannot be cycled (ineligible,
+                    # unreadable, or an unexpected vendor state): consume the
+                    # cycle so the next read releases the held alert, with the
+                    # plain manual-reconnect reason (no cycle ran).
+                    pstate["native_stall_cycled_episode"] = episode
+                    pstate["breaker_reason"] = _NATIVE_STALL_REASON
+                    self.store.record_event(
+                        data,
+                        "native_stall_cycle_skipped",
+                        req.name,
+                        "Stalled native recovery not cycled "
+                        + (f"(status={status})" if eligible else "(observe-only or unsupported)"),
+                    )
+                    self._save_observed_state(data, req.name, pstate)
+                    decided = True
+                # NotConnected/Disconnected/Connected: the vendor left recovery by
+                # itself; the fresh read below takes the normal path.
+
+        if not decided or not cycle.attempted or not cycle_ok:
+            # No disconnect landed: this read reconciles (and releases a held
+            # alert that is now due) and ensure continues from it.
+            return self._observe(req, track_recovery=True)
+
+        # Bounded settle while the vendor tears the stalled attempt down; hold
+        # the alert until the settle is over so teardown reads cannot raise it.
+        deadline = self.monotonic_fn() + _NATIVE_STALL_CYCLE_SETTLE_S
+        polls_left = int(_NATIVE_STALL_CYCLE_SETTLE_S)  # also bounds a stuck clock
+        rep, current = self._observe(req, track_recovery=True, hold_native_alert=True)
+        while (
+            rep.vendor_status in _NATIVE_RECOVERY
+            and polls_left > 0
+            and self.monotonic_fn() < deadline
+        ):
+            self.sleep_fn(1.0)
+            polls_left -= 1
+            rep, current = self._observe(req, track_recovery=True, hold_native_alert=True)
+        if rep.vendor_status not in _NATIVE_RECOVERY:
+            return rep, current
+        # Still Connecting/Reconnecting after the disconnect: release the alert.
+        return self._observe(req, track_recovery=True)
 
     def _maybe_cancel_stale_identity(
         self, req: ProfileRequirement, observed: tuple[Any, ...]
@@ -1411,17 +1749,21 @@ class VpnCoordinator:
             # Preserve connect_failed_before_identity on a pre-deadline drop to
             # NotConnected here so observation_revision stays equal to observed
             # and the identity_cutoff branch below trips the breaker cleanly.
-            rep, current = self._observe(req, track_recovery=True, clear_orphan_on_disconnect=False)
+            # Likewise keep the one-cycle marker on Connected so the revision
+            # still matches and the success below records connect_succeeded
+            # (and clears the marker with it).
+            rep, current = self._observe(
+                req,
+                track_recovery=True,
+                clear_orphan_on_disconnect=False,
+                clear_cycle_marker_on_connected=False,
+            )
             # Only the admitted handoff may use this deadline. A newer control
             # revision or tracked native phase has superseded it.
             if current != observed or rep.paused or rep.breaker_open or rep.verdict == "recovering":
                 return rep
             if rep.verdict in ("ready", "connected_unverified", "degraded"):
-                self.store.update(
-                    lambda data, verdict=rep.verdict: self.store.record_event(
-                        data, "connect_succeeded", req.name, f"verdict={verdict}"
-                    )
-                )
+                self._record_connect_succeeded(req, rep.verdict)
                 return rep
             if rep.vendor_status in _IDENTITY_FAILURES:
                 last_status = rep.vendor_status
@@ -1482,11 +1824,7 @@ class VpnCoordinator:
                             rep.detail = _CANCELLED_ORPHAN_IDENTITY_DETAIL
                             return rep
                         if rep.verdict in ("ready", "connected_unverified", "degraded"):
-                            self.store.update(
-                                lambda data, verdict=rep.verdict: self.store.record_event(
-                                    data, "connect_succeeded", req.name, f"verdict={verdict}"
-                                )
-                            )
+                            self._record_connect_succeeded(req, rep.verdict)
                             return rep
                         if rep.verdict in ("recovering", "paused") or rep.breaker_open:
                             return rep
@@ -1513,6 +1851,16 @@ class VpnCoordinator:
             remaining = deadline - self.monotonic_fn()
             if remaining > 0:
                 self.sleep_fn(min(1.0, remaining))
+
+    def _record_connect_succeeded(self, req: ProfileRequirement, verdict: str) -> None:
+        def _mutate(data: dict[str, Any]) -> None:
+            # Connected ends the incident: a later stall may be cycled again.
+            pstate = data["profiles"].get(req.name)
+            if isinstance(pstate, dict):
+                pstate.pop("native_stall_cycled_episode", None)
+            self.store.record_event(data, "connect_succeeded", req.name, f"verdict={verdict}")
+
+        self.store.update(_mutate)
 
     def _notify(self, title: str, body: str, key: str, *, episode: str = "") -> bool:
         # Injected notifiers use the established three-argument callback contract.

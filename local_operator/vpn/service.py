@@ -25,10 +25,12 @@ from typing import Any
 
 from local_operator.paths import config_dir as default_config_dir
 from local_operator.vpn.coordinator import (
+    NATIVE_STALL_CYCLE_PENDING_REASON,
     ProbeReport,
     VpnCoordinator,
     build_coordinator,
     strip_focus_escalation,
+    strip_native_stall_cycle_note,
 )
 from local_operator.vpn.settings import VpnSettings, build_requirements
 
@@ -47,10 +49,15 @@ def _log_state_key(rep: ProbeReport) -> tuple[str, str, str | None]:
     poll-by-poll log spam. A one-off bounded-focus escalation prefix (with its
     varying seconds) is stripped first, so the escalated reconnect logs once
     under the same key as the underlying outcome and categories still match.
+    The one-off automatic native-stall cycle note is stripped the same way.
+    A held native-stall breaker gets its own key, so the move to "reconnect
+    manually" logs even though the verdict and vendor status do not change.
     """
     detail_key: str | None = None
-    detail = strip_focus_escalation(rep.detail or "")
-    if rep.verdict == "error":
+    detail = strip_focus_escalation(strip_native_stall_cycle_note(rep.detail or ""))
+    if rep.verdict == "needs_person" and detail == NATIVE_STALL_CYCLE_PENDING_REASON:
+        detail_key = "native_stall_cycle_pending"
+    elif rep.verdict == "error":
         detail_key = detail
     elif rep.verdict == "disconnected":
         if "unable to read macOS idle time" in detail:
@@ -154,6 +161,9 @@ def run_service(
                 caff_proc = None
 
             requirements = build_requirements(root, settings)
+            # Forget per-profile in-memory timers (focus deferral, stall grace)
+            # for profiles removed from vpn.profiles since the last poll.
+            coord.retain_profiles(req.name for req in requirements)
             current_states: dict[str, tuple[str, str, str | None]] = {}
             loops += 1
             for req in requirements:
