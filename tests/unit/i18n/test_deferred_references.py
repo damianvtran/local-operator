@@ -218,6 +218,51 @@ def test_team_integration_consent_renders_without_the_eager_bundle() -> None:
         assert namespace not in json.dumps(question)
 
 
+def test_hub_pull_and_team_subscription_consent_render_without_the_eager_bundle() -> None:
+    """Both host-filed cards carry translated questions and choices, not keys."""
+    from local_operator.hub_org.consent import ask_question, team_subscription_question
+    from local_operator.i18n import text
+
+    namespace = "wire.hub_pull"
+    org = "Review org"
+    previous_locale = text.active_locale()
+    try:
+        for locale in ("en", "hi"):
+            bundle = catalogues.wire_bundle(locale)
+            assert namespace not in bundle["namespaces"]
+            assert namespace in {entry["namespace"] for entry in bundle["deferred"]}
+            messages = catalogues.load_catalogue(locale, namespace)
+            text.set_active_locale(locale)
+            pull, affirm = ask_question(
+                {"org_name": org, "updates": [{"kind": "team", "name": "Review team"}]}
+            )
+            subscription = team_subscription_question(org)
+            pull_title = messages[f"{namespace}.ask.title"]
+            subscription_title = messages[f"{namespace}.team_subscription.ask.title"]
+            assert pull["question"].splitlines()[0] == pull_title.replace("{org}", org)
+            assert "Review team" in pull["question"]
+            assert subscription["question"] == subscription_title.replace("{org}", org)
+            decline = {
+                "label": messages[f"{namespace}.ask.option.not_now"],
+                "description": messages[f"{namespace}.ask.option.not_now.description"],
+            }
+            for card, key in (
+                (pull, "ask.option.update"),
+                (subscription, "team_subscription.ask.enable"),
+            ):
+                assert card["options"] == [
+                    {
+                        "label": messages[f"{namespace}.{key}"],
+                        "description": messages[f"{namespace}.{key}.description"],
+                    },
+                    decline,
+                ]
+            assert affirm == pull["options"][0]["label"]
+            assert namespace not in json.dumps([pull, subscription])
+    finally:
+        text.set_active_locale(previous_locale)
+
+
 def test_the_census_catches_one_added_reference(
     i18n_deferred_watch: ModuleType, tmp_path: Path
 ) -> None:

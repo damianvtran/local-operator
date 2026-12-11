@@ -164,6 +164,8 @@ DEFERRED_TOOLS: frozenset[str] = frozenset(
         # even those at the purpose phrase until ``read tool://integrations``.
         "integrations",
         "guard",
+        # One-time account setup; the explicit setup advisory points to it.
+        "plugins",
     }
 )
 
@@ -205,9 +207,10 @@ DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
     "modify_music": "rework sections of a generated track; guide://music-generation first",
     "music_status": "check or cancel a music job",
     "tags": "list/create/assign session tag categories",
-    "harness_import": "import Claude Code/Codex/omp sessions and memory",
+    "harness_import": "preview and import sessions and memory from one or more harnesses",
     "integrations": "Team apps/tokens",
     "guard": "query Guard Q1-Q4 insights/diagnostics, draft reports, or open Console",
+    "plugins": "connect Gmail or Outlook; guide://plugins first",
 }
 
 #: ``tools.defer`` — the kill switch. On by default; off publishes every

@@ -11052,7 +11052,10 @@ class RelayServer:
         This helper stays receipt-free so a listing never pays a store read per
         row; every row producer runs that pass over its rows.
         """
-        from local_operator.resume import read_session_attachment, read_team_state
+        from local_operator.resume import (
+            read_session_attachment,
+            recorded_team_attached,
+        )
 
         session_dir = self.root / "sessions" / session_id
         stored = read_session_attachment(session_dir)
@@ -11062,9 +11065,11 @@ class RelayServer:
             "team": team,
         }
         if team:
-            state = read_team_state(session_dir)
-            if state is not None and state.team == team:
-                binding["team_attached"] = state.attached
+            # The shared rule 1 (``resume.recorded_team_attached``): the
+            # ``sessions`` tool reads local rows through the same function.
+            attached = recorded_team_attached(session_dir, team)
+            if attached is not None:
+                binding["team_attached"] = attached
         return binding
 
     def _apply_team_refusal_receipts(self, rows: Sequence[dict[str, Any]]) -> None:
@@ -11118,28 +11123,19 @@ class RelayServer:
         }
         if not candidates:
             return
-        from local_operator.network.move_team import recorded_team_restore_id
-        from local_operator.notifications.store import NotificationStore
+        from local_operator.resume import refused_team_sessions
 
-        try:
-            claims = NotificationStore(self.root).current_team_restore_claims(list(candidates))
-        except Exception:  # noqa: BLE001 — an unavailable receipt read is no claim
-            return
-        for session_id, claim in claims.items():
-            row = candidates.get(session_id)
-            if row is None:
-                continue
-            binding = row["binding"]
-            try:
-                team_id = recorded_team_restore_id(
-                    self.root / "sessions" / session_id, str(binding["team"])
-                )
-            except Exception:  # noqa: BLE001 — an unreadable binding is no claim
-                continue
-            if team_id and claim.team_id == team_id:
-                # A fresh dict: a cached listing row's binding is shared with
-                # the cache's shallow copies, so never mutate it in place.
-                row["binding"] = {**binding, "team_attached": False}
+        # The shared rule 2 (``resume.refused_team_sessions``), one store read
+        # for the whole page; the ``sessions`` tool's local rows use it too.
+        detached = refused_team_sessions(
+            self.root,
+            {session_id: str(row["binding"]["team"]) for session_id, row in candidates.items()},
+        )
+        for session_id in detached:
+            row = candidates[session_id]
+            # A fresh dict: a cached listing row's binding is shared with the
+            # cache's shallow copies, so never mutate it in place.
+            row["binding"] = {**row["binding"], "team_attached": False}
 
     def _mesh_hosted_rows(self, seen: set[str]) -> list[dict[str, Any]]:
         """Sessions this device hosts FOR the mesh that no other half lists yet.
@@ -12386,8 +12382,29 @@ class RelayServer:
         if attachment_agent or identity.team_name:
             from local_operator.resume import bind_session_attachment
 
+            follow_offer = None
+            if identity.team_name and "team_follow" in frame:
+                # The switch is read BEFORE any follow import (review R10): with
+                # it off, a peer's ``team_follow`` key changes nothing, not even
+                # which modules this process has loaded.
+                from local_operator import teams as teams_switch
+
+                if teams_switch._TEAM_FOLLOW_PUBLICATION_ENABLED:
+                    # Team follow slice 1B (code switch off by default): the
+                    # HEAD-signed grant is verified and consumed inside the
+                    # checked bind. The link is recorded only as the requester;
+                    # the frame's origin label is never the receipt.
+                    follow_offer = {
+                        "offer": frame.get("team_follow"),
+                        "create_key": create_key,
+                        "requester": link.device_id,
+                    }
             if not bind_session_attachment(
-                session_dir, team=identity.team_name, agent=attachment_agent, root=self.root
+                session_dir,
+                team=identity.team_name,
+                agent=attachment_agent,
+                root=self.root,
+                follow_offer=follow_offer,
             ):
                 raise MeshRefusal(
                     "session_create_failed", "the selected session attachment could not be saved"

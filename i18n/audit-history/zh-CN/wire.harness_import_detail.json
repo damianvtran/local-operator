@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.harness_import_detail",
-  "history_sha256": "4aa29f4a11697c1d0a18853f847875462e1ba35c8bc70fba7edd9d9a56b18d0f",
+  "history_sha256": "33bfb43d3d0530b5779130ad4874fabf045e60fabae838c5315a66453b6a7f90",
   "entries": [
     {
       "locale": "zh-CN",
@@ -39,6 +39,69 @@
       },
       "status": "passed",
       "note": "Full independent audit: clean-with-findings (0 blocker, 0 major, 4 minor, 5 nit). target_sha256 is the namespace file's SHA-256 at recording time; per the manager the file was not edited after this audit. Evidence is the translators' and auditors' own reports as relayed to the coder by the manager, not coder-invented output; verdict counts span all nine namespaces of the locale and are repeated in every row. Per-finding text lives in the audit reports and the PR thread (damianvtran/local-operator#3597); unresolved minors/nits are deferred, not fixed. Dates are the day the coder recorded the row."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "e48e27582cf812bcbc36bfa01290c05653934b937054827b03f1e707d1f524f4",
+      "context_sha256": "77ef9633525d54beabfbc78388ec50e833c935bd89928a815e33b45a6dc989e5",
+      "target_sha256": "3a47193035df6f74b29a8c7ce12ea0d16ada391b5905d9cd50859ca122c17abb",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "provenance": "Actual translator role and model verified from completed job and served transcript.",
+        "session": "eded3df2e2a7"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "63b027704ccb",
+        "result": "failed",
+        "findings": 1,
+        "unresolved_blocker_major": 1,
+        "scope": "15 new keys and 3 unchanged context keys (prior audit report)"
+      },
+      "status": "failed",
+      "note": "Round 1 linguistic failure: Citation metadata. Verdict from auditor 63b027704ccb; separate TUI paint findings excluded."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "2858e21b5727136418614574af28f2ed88179691a5662504337277290791bb57",
+      "context_sha256": "f3fa51a735802318d8b55d9db15d5bdf4df2e1a0c06a962464a2649089016dc3",
+      "target_sha256": "86e60b7240ef7304aa4ae356b30fce71ea5a748bd842a46c2e56a5f0e9008504",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "previous_translation": {
+          "agent": "i18n-translator",
+          "model": "openai/gpt-6.2-sol",
+          "date": "2026-12-10",
+          "provenance": "Initial served model verified in translator transcript.",
+          "session": "eded3df2e2a7"
+        },
+        "provenance": "Actual remediation translator role and model verified from completed job and served transcript.",
+        "session": "6fedbd506cd9"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "34bec92f674f",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "rechecked_keys": [
+          "chatgpt_non_chat_omitted",
+          "chatgpt_references_omitted"
+        ],
+        "prior_audit_session": "63b027704ccb"
+      },
+      "status": "passed",
+      "note": "Round 2 copy: 2 corrected values; 13/15 PR keys and all 3 inherited keys byte-identical to round 1. UTF-8, ICU and render checks passed; no terminal shaping claim."
     }
   ]
 }

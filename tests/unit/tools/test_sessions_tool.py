@@ -5280,8 +5280,14 @@ async def test_a_stored_remote_rows_team_state_reads_as_the_last_run(
 
 
 @pytest.mark.asyncio
-async def test_a_local_rows_team_text_ignores_the_team_state_record(root: Path) -> None:
-    """Local rows are unaffected: this slice reports what an OWNER said remotely."""
+async def test_a_local_rows_team_text_reports_its_own_team_state_record(root: Path) -> None:
+    """A local row reads its own runtime's record, as the relay does for a peer.
+
+    Until the local-row fix this pinned the opposite (local rows ignored the
+    record), which let a detached session list itself as plain ``team: lopdev``
+    while the Mac showed ``(detached)``. The full rule matrix lives in
+    ``test_sessions_local_team_attachment.py``.
+    """
     from local_operator.resume import write_session_attachment, write_team_state
 
     directory = _session(root, "aaaa33334444", "local detached")
@@ -5292,8 +5298,8 @@ async def test_a_local_rows_team_text_ignores_the_team_state_record(root: Path) 
     )
     assert not listed.is_error, listed.text
     line = next(line for line in listed.text.splitlines() if "aaaa33334444" in line)
-    assert "team: lopdev" in line and "attached" not in line, listed.text
-    assert "team_attachment" not in (listed.details or {})
+    assert "team: lopdev (detached at last run)" in line, listed.text
+    assert (listed.details or {})["team_attachment"] == {"aaaa33334444": "detached"}
 
 
 @pytest.mark.asyncio

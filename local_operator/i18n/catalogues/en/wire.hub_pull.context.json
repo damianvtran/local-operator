@@ -50,5 +50,20 @@
     "note": "Preview line: items already on this machine with a newer version on the hub. {names} lists 'kind name (old→new)' labels; the revisions are opaque identifiers.",
     "role": "ask preview line",
     "tone": "plain"
+  },
+  "wire.hub_pull.team_subscription.ask.title": {
+    "note": "One-tap confirmation of an ongoing, local subscription to NEW teams from the private Agent Hub. Put {org}, the organization’s display name, first: on a narrow card (40 terminal columns) the end may be clipped and the consent target must stay visible. Keep the title as short as natural. This does not join the organization, change billing, or change updates to already-linked teams.",
+    "role": "ask question",
+    "tone": "plain question"
+  },
+  "wire.hub_pull.team_subscription.ask.enable": {
+    "note": "Affirmative option on the team subscription ask. This enables automatic import now and in the future; it is not a one-time download.",
+    "role": "ask option label",
+    "tone": "plain, action verb"
+  },
+  "wire.hub_pull.team_subscription.ask.enable.description": {
+    "note": "One short sentence explaining the affirmative action. Team means the shared Local Operator team definition, not joining the organization. Existing teams and link update policies are unchanged.",
+    "role": "ask option description",
+    "tone": "plain"
   }
 }

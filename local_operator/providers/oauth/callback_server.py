@@ -43,6 +43,7 @@ from typing import Any, Awaitable, Callable, NoReturn, TypeVar
 
 from local_operator.callback_page import Tone, render_callback_page
 from local_operator.harness.types import AbortSignal
+from local_operator.i18n.messages import RenderedMessage
 
 DEFAULT_TIMEOUT_SECONDS = 300.0
 
@@ -196,6 +197,10 @@ def _describe_port_holders(ports: tuple[int, ...]) -> str:
 
 class LoginError(Exception):
     """Base error for interactive login failures."""
+
+
+class LoginDeniedError(LoginError):
+    """The provider returned a state-verified denial of authorization."""
 
 
 class LoginCancelledError(LoginError):
@@ -767,7 +772,7 @@ class CallbackFlowOptions:
     provider_label: str | None = None
     #: Strict callbacks authenticate denials too and never relay arbitrary query
     #: values to a host or to the browser (where they could expose a credential).
-    callback_denial_message: str | None = None
+    callback_denial_message: str | RenderedMessage | None = None
 
     def __post_init__(self) -> None:
         # A port ladder and a pinned literal URI are mutually exclusive by
@@ -826,7 +831,7 @@ class OAuthCallbackFlow(ABC):
         self._bound_port: int | None = None
         self._pending_auth_url: str | None = None
         self._captured: asyncio.Future[tuple[str, str]] | None = None
-        self._capture_error: asyncio.Future[str] | None = None
+        self._capture_error: asyncio.Future[str | LoginDeniedError] | None = None
         #: Resolved when a newer login asks this one to stand down over
         #: ``/cancel``. Separate from ``_capture_error`` because the outcome is
         #: a CANCELLATION, not a failure: hosts report the two differently, and
@@ -1092,6 +1097,7 @@ class OAuthCallbackFlow(ABC):
         opts = self.options
         if path == opts.callback_path and method == "GET":
             denial = opts.callback_denial_message
+            denial_text = denial.text if isinstance(denial, RenderedMessage) else denial
             fields = urllib.parse.parse_qsl(
                 urllib.parse.urlsplit(target).query, keep_blank_values=denial is not None
             )
@@ -1114,7 +1120,10 @@ class OAuthCallbackFlow(ABC):
                     writer, 200, self._page("Sign-in failed", denial, tone="danger")
                 )
             elif error and denial is not None:
-                self._finish_error(denial)
+                assert denial_text is not None
+                self._finish_error(
+                    LoginDeniedError(denial_text) if error == "access_denied" else denial_text
+                )
                 await self._respond(
                     writer, 200, self._page("Sign-in failed", denial, tone="danger")
                 )
@@ -1255,7 +1264,7 @@ class OAuthCallbackFlow(ABC):
     def _page(
         self,
         title: str,
-        detail: str,
+        detail: str | RenderedMessage,
         *,
         tone: Tone = "neutral",
         provider_message: str | None = None,
@@ -1274,13 +1283,16 @@ class OAuthCallbackFlow(ABC):
         provider trough would read as if something happened with that provider
         (F2/D2, PR #177 round 1).
         """
+        localized = detail if isinstance(detail, RenderedMessage) else None
         return render_callback_page(
             title,
-            detail,
+            detail.text if isinstance(detail, RenderedMessage) else detail,
             tone=tone,
             provider=self.options.provider_label if show_provider else None,
             provider_message=provider_message,
-            closable=closable,
+            # The native denial detail already tells the user to close the tab.
+            closable=closable and localized is None,
+            detail_locale=localized.source_locale if localized is not None else None,
         ).encode()
 
     async def _respond(
@@ -1311,7 +1323,7 @@ class OAuthCallbackFlow(ABC):
         if self._captured and not self._captured.done():
             self._captured.set_result((code, state))
 
-    def _finish_error(self, message: str) -> None:
+    def _finish_error(self, message: str | LoginDeniedError) -> None:
         if self._capture_error and not self._capture_error.done():
             self._capture_error.set_result(message)
 
@@ -1588,7 +1600,7 @@ class OAuthCallbackFlow(ABC):
             # ``_captured`` and the manual-paste task both resolve to a
             # ``(code, state)`` tuple; only the string-valued futures below
             # describe a non-success.
-            if isinstance(task.result(), str):
+            if isinstance(task.result(), (str, LoginDeniedError)):
                 return 2 if task is self._cancelled else 1
             return 0
 
@@ -1599,6 +1611,8 @@ class OAuthCallbackFlow(ABC):
             if exc is not None:
                 raise exc
             result = task.result()
+            if isinstance(result, LoginDeniedError):
+                raise result
             if isinstance(result, str):
                 # Which future resolved decides the EXCEPTION TYPE: a
                 # superseded login is a cancellation (hosts report it quietly

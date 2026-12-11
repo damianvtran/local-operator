@@ -13,10 +13,10 @@ than interleaving two writers.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_operator.harness_import.jobs import JOBS, ImportJob, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService
@@ -47,6 +47,17 @@ class ImportBody(BaseModel):
     include_instructions: bool = True
     memory_status: str = "active"
     max_sessions: int | None = Field(default=None, ge=1, le=5000)
+    # A wire-only guard: older backends reject this unknown field instead of
+    # silently importing a multi-source batch without source-scoped routing.
+    require_source_scoped_batches: Literal[True] | None = None
+
+    @field_validator("require_source_scoped_batches", mode="before")
+    @classmethod
+    def _require_true(cls, value: object) -> Literal[True] | None:
+        # Literal matching can treat 1 as True; require the JSON boolean itself.
+        if value is True or value is None:
+            return value
+        raise ValueError("require_source_scoped_batches must be true or null")
 
     def request(self) -> ImportRequest:
         status = self.memory_status if self.memory_status in ("active", "candidate") else "active"
@@ -71,7 +82,7 @@ def _job_or_404(job_id: str) -> ImportJob:
 
 
 def _job_payload(job: ImportJob) -> dict[str, Any]:
-    return JOBS.payload(job)
+    return JOBS.payload(job, localized=True)
 
 
 def service_for(request: Request) -> HarnessImportService:
@@ -93,7 +104,10 @@ async def import_sources(request: Request) -> CRUDResponse[Any]:
         message="Import sources.",
         # ``localized``: the desktop prints ``detail`` verbatim, so it must already
         # be in the user's language (the English sentence stays on the model tool).
-        result={"sources": [info.to_dict(localized=True) for info in sources]},
+        result={
+            "sources": [info.to_dict(localized=True) for info in sources],
+            "supports_source_scoped_batches": True,
+        },
     )
 
 
@@ -110,7 +124,7 @@ async def import_sessions(
     return CRUDResponse(
         status=200,
         message="Import sessions.",
-        result={"sessions": [session.to_dict() for session in sessions]},
+        result={"sessions": [session.to_dict(localized=True) for session in sessions]},
     )
 
 
@@ -118,7 +132,9 @@ async def import_sessions(
 async def import_preview(body: ImportBody, request: Request) -> CRUDResponse[Any]:
     service = service_for(request)
     preview = await service.preview(body.request())
-    return CRUDResponse(status=200, message="Import preview.", result=preview.to_dict())
+    return CRUDResponse(
+        status=200, message="Import preview.", result=preview.to_dict(localized=True)
+    )
 
 
 @router.post("/jobs")

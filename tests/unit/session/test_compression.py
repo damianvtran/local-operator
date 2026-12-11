@@ -1214,10 +1214,10 @@ def test_a_session_outside_a_sessions_directory_uses_the_temp_cache_root(
 # ---------------------------------------------------------------------------
 
 
-def test_policy_defaults_and_nested_reads(tmp_path: Path) -> None:
+def test_policy_defaults_and_nested_reads() -> None:
     assert compression.DEFAULT_ENABLED is True
-    assert compression.DEFAULT_AFTER_DAYS == 30
-    assert compression.policy_from_config(_StubConfig()) == _policy()
+    assert compression.DEFAULT_AFTER_DAYS == 14
+    assert compression.policy_from_config(_StubConfig()) == _policy(after_days=14)
 
     manager = compression.policy_from_config(
         _StubConfig(
@@ -1253,6 +1253,60 @@ def test_the_registry_defaults_match_the_consumers() -> None:
     section = next(s for s in settings_io.SECTIONS if s.name == "session_compression")
     assert section.scope is settings_io.Scope.NEW_LAUNCH
     assert compression.COMPRESSION_PATH == ("session", "compression")
+    assert enabled.path == compression.COMPRESSION_PATH + ("enabled",)
+    assert after.path == compression.COMPRESSION_PATH + ("after_days",)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        pytest.param({}, {"past14days", "past30days"}, id="unset"),
+        pytest.param({"after_days": 30}, {"past30days"}, id="explicit-30"),
+        pytest.param({"enabled": False}, set(), id="disabled"),
+    ],
+)
+def test_startup_compression_respects_the_inactivity_threshold(
+    tmp_path: Path, overrides: dict[str, int | bool], expected: set[str]
+) -> None:
+    from local_operator.config import ConfigManager
+
+    config = _store(tmp_path)
+    if overrides:
+        ConfigManager(config).set_config_value("session", {"compression": overrides})
+    manager = ConfigManager(config)
+    assert manager.get_nested_value(compression.COMPRESSION_PATH) == (overrides or None)
+
+    # Use the transcript clock and a fixed pass time: exactly at the cutoff
+    # stays plain, but one second beyond it is eligible.
+    now = 1_800_000_000.0
+    ages = {"at14days": 14, "past14days": 14 + 1 / DAY, "past30days": 30 + 1 / DAY}
+    sessions = {
+        sid: _session(config, sid, body=_transcript(word=sid), age_days=age, now=now)
+        for sid, age in ages.items()
+    }
+    # A recent scratchpad write is not recorded transcript activity, and it is
+    # not part of the payload that gets archived.
+    pad = sessions["past14days"] / "scratchpad" / "notes.txt"
+    pad.parent.mkdir()
+    pad.write_bytes(b"Keep this work\n")
+    os.utime(pad, (now, now))
+    pad_mtime = pad.stat().st_mtime_ns
+
+    result = compression.compress_from_config(manager, config, now=now)
+
+    assert result.errors == 0
+    assert result.skipped == ("disabled" if overrides.get("enabled") is False else None)
+    assert {row.session for row in result.compressed} == expected
+    for sid, directory in sessions.items():
+        plain = compression.plain_path(directory)
+        if sid in expected:
+            assert compression.archive_path(directory) is not None
+            assert not plain.exists()
+            assert compression.restore_for_write(directory)
+        assert compression.archive_path(directory) is None
+        assert plain.read_bytes() == _transcript(word=sid)
+    assert pad.read_bytes() == b"Keep this work\n"
+    assert pad.stat().st_mtime_ns == pad_mtime
 
 
 def test_switching_off_stops_new_compressions_but_never_hides_old_ones(tmp_path: Path) -> None:

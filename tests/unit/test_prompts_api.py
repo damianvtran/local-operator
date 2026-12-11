@@ -172,6 +172,13 @@ async def _quiet_door_for_blocks() -> None:
     return None
 
 
+def _plugin_authority_for_blocks(
+    plugin: str, op: str, add_account: bool, optional_bundles: tuple[str, ...]
+) -> str:
+    """Supply the owner host's capability without authorizing any setup."""
+    return "not_requested"
+
+
 # ---------------------------------------------------------------------------
 # render_string / render_template engine
 # ---------------------------------------------------------------------------
@@ -879,6 +886,9 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
             # lambda), never called by an ordering test.
             integration_consent=object(),
             integrations_client_factory=lambda: object(),
+            # Presence-only: `plugins` is listed when the owner host binds its
+            # setup authority; rendering the inventory never asks it to act.
+            plugin_setup_authority=_plugin_authority_for_blocks,
         )
     )
     blocks = build_system_blocks(tools, "", ENV, DATE)

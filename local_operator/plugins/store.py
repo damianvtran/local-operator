@@ -21,22 +21,24 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from local_operator.atomic_files import atomic_write_text
+from local_operator.config_writer import config_write_lock
 from local_operator.mcp.config import (
     MCPConfigWriteError,
     MCPServerConfig,
     _coerce_server_config,
     add_server,
     load_all_mcp_configs,
-    mcp_config_write_transaction,
     mcp_scope_savepoint,
     remove_server,
     set_server_enabled,
@@ -77,6 +79,9 @@ class BuiltinPluginState(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     enabled: bool = False
+    # Even an explicit repeat disable must take precedence over a pending OAuth
+    # activation that saw the same disabled value at its start.
+    enablement_revision: str | None = None
     confirm_before_send: bool = False
     allow_unattended_send: bool = True
     oauth_client_override: dict[str, Any] | None = None
@@ -225,42 +230,75 @@ class PluginStore:
     def state_path(self) -> Path:
         return self.config_root / "plugins.json"
 
-    def load_state(self) -> PluginsState:
+    def _read_state(self, *, strict: bool) -> tuple[PluginsState, dict[str, Any]]:
         path = self.state_path
-        if not path.is_file():
-            return PluginsState()
+        if strict and path.is_symlink():
+            raise PluginStoreError("plugins.json is a symlink", code="read_failed")
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            logger.debug("Unreadable plugins.json at %s; using empty state", path, exc_info=True)
-            return PluginsState()
-        if not isinstance(raw, dict):
-            return PluginsState()
-        try:
-            return PluginsState.model_validate(raw)
-        except Exception:  # noqa: BLE001 — tolerate corrupt state without crashing startup
-            logger.debug(
-                "Invalid plugins.json schema at %s; using empty state", path, exc_info=True
-            )
-            return PluginsState()
+            return PluginsState.model_validate(raw), raw
+        except FileNotFoundError:
+            return PluginsState(), {}
+        except (OSError, ValueError) as exc:
+            # Tolerant discovery must not become permission to rewrite an
+            # unreadable file (potentially including existing OAuth settings).
+            if strict:
+                raise PluginStoreError("plugins.json is unreadable", code="read_failed") from None
+            logger.debug("Unreadable plugins.json at %s (%s)", path, type(exc).__name__)
+            return PluginsState(), {}
 
-    def save_state(self, state: PluginsState) -> Path:
+    def load_state(self, *, strict: bool = False) -> PluginsState:
+        return self._read_state(strict=strict)[0]
+
+    def builtin_disabled(self, plugin_id: str) -> bool:
+        """Read a built-in's persisted veto; no row leaves legacy mounting alone."""
+        flag = self.load_state(strict=True).builtins.get(plugin_id)
+        return flag is not None and "enabled" in flag.model_fields_set and not flag.enabled
+
+    @contextmanager
+    def _edit_state(self) -> Iterator[PluginsState]:
+        # Always rebase on the committed document inside the common profile
+        # lock. Preserve untouched rows and fields a newer version may own.
+        with config_write_lock(self.config_root):
+            state, document = self._read_state(strict=True)
+            before = state.model_dump(mode="json")
+            yield state
+            after = state.model_dump(mode="json")
+            if before == after:
+                return
+            for section in ("builtins", "bundles", "mcp_provenance"):
+                old, new = before[section], after[section]
+                if old == new:
+                    continue
+                rows = document.setdefault(section, {})
+                for key in old.keys() - new.keys():
+                    del rows[key]
+                for key, fields in new.items():
+                    if key not in old:
+                        rows[key] = fields
+                    elif old[key] != fields:
+                        for field in old[key].keys() - fields.keys():
+                            rows[key].pop(field, None)
+                        for field, value in fields.items():
+                            if field not in old[key] or old[key][field] != value:
+                                rows[key][field] = value
+            self._save_document(document)
+
+    def record_mcp_provenance(self, server: str, provenance: McpServerProvenance) -> None:
+        # Patch just this row under the reentrant profile lock shared with MCP
+        # savepoints, so a nested write preserves other committed plugin state.
+        with self._edit_state() as state:
+            state.mcp_provenance[server] = provenance
+
+    def _save_document(self, document: dict[str, Any]) -> Path:
         path = self.state_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(state.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n"
+        payload = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
         try:
             atomic_write_text(path, payload, mode=0o600)
         except OSError as exc:
             raise PluginStoreError(f"could not write {path}: {exc}", code="write_failed") from exc
         return path
-
-    def record_mcp_provenance(self, server: str, provenance: McpServerProvenance) -> None:
-        # Re-read under the profile lock; taking a snapshot before acquiring it
-        # would let an import replace another writer's acknowledged provenance.
-        with mcp_config_write_transaction(self.config_root):
-            state = self.load_state()
-            state.mcp_provenance[server] = provenance
-            self.save_state(state)
 
     def discover_local_bundles(
         self,
@@ -514,11 +552,7 @@ class PluginStore:
                     f"untrusted manifest {target.id!r} cannot be installed as a built-in plugin",
                     code="invalid_manifest",
                 )
-            state = self.load_state()
-            bstate = state.builtins.get(target.id) or BuiltinPluginState()
-            bstate.enabled = True
-            state.builtins[target.id] = bstate
-            self.save_state(state)
+            bstate = self._set_builtin_enabled(target.id, True, curated=True)
             return InstalledPlugin(
                 id=target.id,
                 name=target.name,
@@ -718,7 +752,6 @@ class PluginStore:
         except PluginManifestError as exc:
             raise PluginStoreError(str(exc), code="invalid_manifest") from exc
 
-        state = self.load_state()
         bstate = InstalledBundleState(
             plugin_id=manifest.id,
             path=str(resolved),
@@ -727,8 +760,8 @@ class PluginStore:
             marketplace_id=marketplace_id,
             source_url=source_url,
         )
-        state.bundles[manifest.id] = bstate
-        self.save_state(state)
+        with self._edit_state() as state:
+            state.bundles[manifest.id] = bstate
 
         return InstalledPlugin(
             id=manifest.id,
@@ -755,23 +788,15 @@ class PluginStore:
         plugin directory that remains on disk, disables its bundle entry.
         """
         key = plugin_id.strip().lower()
-        state = self.load_state()
-        changed = False
-
-        if key in state.builtins:
-            state.builtins[key].enabled = False
-            changed = True
-
-        # Match provenance by either plugin_id or server_name.
-        matching_servers = [
-            srv
-            for srv, prov in state.mcp_provenance.items()
+        # Resolve external work first. The final state edit only removes the
+        # provenance it actually acted on, not a concurrent install's record.
+        matching_servers = {
+            srv: prov
+            for srv, prov in self.load_state(strict=True).mcp_provenance.items()
             if prov.plugin_id.lower() == key or srv.lower() == key
-        ]
-        for srv in matching_servers:
-            prov = state.mcp_provenance.pop(srv)
-            changed = True
-            if remove_mcp_server:
+        }
+        if remove_mcp_server:
+            for srv, prov in matching_servers.items():
                 try:
                     remove_server(
                         srv,
@@ -784,25 +809,71 @@ class PluginStore:
                         raise PluginStoreError(str(exc), code=exc.code) from exc
 
         discovered = self.discover_local_bundles(cwd=cwd)
-        if key in state.bundles:
-            if key in discovered:
-                state.bundles[key].enabled = False
-            else:
-                del state.bundles[key]
-            changed = True
-        elif key in discovered:
-            _, resolved_path, disc_scope = discovered[key]
-            state.bundles[key] = InstalledBundleState(
-                plugin_id=key,
-                path=str(resolved_path),
-                scope=disc_scope,
-                enabled=False,
-            )
-            changed = True
-
-        if changed:
-            self.save_state(state)
+        changed = False
+        with self._edit_state() as state:
+            if key in state.builtins:
+                state.builtins[key].enabled = False
+                state.builtins[key].enablement_revision = uuid4().hex
+                changed = True
+            for srv, prov in matching_servers.items():
+                if state.mcp_provenance.get(srv) == prov:
+                    del state.mcp_provenance[srv]
+                    changed = True
+            if key in state.bundles:
+                if key in discovered:
+                    state.bundles[key].enabled = False
+                else:
+                    del state.bundles[key]
+                changed = True
+            elif key in discovered:
+                _, resolved_path, disc_scope = discovered[key]
+                state.bundles[key] = InstalledBundleState(
+                    plugin_id=key, path=str(resolved_path), scope=disc_scope, enabled=False
+                )
+                changed = True
         return changed
+
+    def enable_builtin_for_setup(
+        self, plugin_id: str, *, baseline: BuiltinPluginState | None
+    ) -> tuple[bool, bool]:
+        """Return (enabled, changed) without overriding a later disable."""
+        entry = get_curated_plugin(plugin_id)
+        if entry is None or entry.kind != "builtin":
+            raise PluginStoreError("Unknown built-in plugin", code="invalid_plugin")
+        with self._edit_state() as state:
+            current = state.builtins.get(entry.id)
+            if current is not None and current.enabled:
+                return True, False
+            # A safety setting can create a row with (False, None) without
+            # making any enablement decision. Only a moved value or revision is
+            # a veto here: an explicit Settings disable always stamps a new
+            # revision, even if the flag was already false.
+            current_marker = (
+                (current.enabled, current.enablement_revision) if current else (False, None)
+            )
+            baseline_marker = (
+                (baseline.enabled, baseline.enablement_revision) if baseline else (False, None)
+            )
+            if current_marker != baseline_marker:
+                return False, False
+            builtin = current or BuiltinPluginState()
+            builtin.enabled = True
+            builtin.enablement_revision = uuid4().hex
+            state.builtins[entry.id] = builtin
+            return True, True
+
+    def _set_builtin_enabled(
+        self, key: str, enabled: bool, *, curated: bool
+    ) -> BuiltinPluginState | None:
+        with self._edit_state() as state:
+            bstate = state.builtins.get(key)
+            if bstate is None and not curated:
+                return None
+            bstate = bstate or BuiltinPluginState()
+            bstate.enabled = enabled
+            bstate.enablement_revision = uuid4().hex
+            state.builtins[key] = bstate
+            return bstate
 
     def set_enabled(
         self,
@@ -813,15 +884,12 @@ class PluginStore:
     ) -> InstalledPlugin:
         """Enable or disable a builtin, MCP server, or local/Git bundle."""
         key = plugin_id.strip().lower()
-        state = self.load_state()
-
         # 1. Built-in plugin
         catalog_entry = get_curated_plugin(key)
-        if key in state.builtins or (catalog_entry is not None and catalog_entry.kind == "builtin"):
-            bstate = state.builtins.get(key) or BuiltinPluginState()
-            bstate.enabled = enabled
-            state.builtins[key] = bstate
-            self.save_state(state)
+        builtin = self._set_builtin_enabled(
+            key, enabled, curated=catalog_entry is not None and catalog_entry.kind == "builtin"
+        )
+        if builtin is not None:
             return InstalledPlugin(
                 id=key,
                 name=catalog_entry.name if catalog_entry is not None else key,
@@ -831,27 +899,22 @@ class PluginStore:
                 marketplace_id="local-operator-curated",
                 server_name=key,
                 manifest=catalog_entry,
-                builtin_state=bstate,
+                builtin_state=builtin,
             )
 
         # 2. Bundle (registered or discovered on disk)
         discovered = self.discover_local_bundles(cwd=cwd)
-        if key in state.bundles or key in discovered:
-            if key in state.bundles:
-                bstate = state.bundles[key]
-                bstate.enabled = enabled
-                resolved = Path(bstate.path).expanduser().resolve()
-                scope = bstate.scope
-            else:
-                _, resolved, scope = discovered[key]
-                bstate = InstalledBundleState(
-                    plugin_id=key,
-                    path=str(resolved),
-                    scope=scope,
-                    enabled=enabled,
-                )
+        with self._edit_state() as state:
+            bstate = state.bundles.get(key)
+            if bstate is None and key in discovered:
+                _, path, scope = discovered[key]
+                bstate = InstalledBundleState(plugin_id=key, path=str(path), scope=scope)
                 state.bundles[key] = bstate
-            self.save_state(state)
+            if bstate is not None:
+                bstate.enabled = enabled
+        if bstate is not None:
+            resolved = Path(bstate.path).expanduser().resolve()
+            scope = bstate.scope
             manifest: PluginManifest | None = None
             if resolved.is_dir():
                 try:
@@ -916,31 +979,34 @@ class PluginStore:
         """Atomically update persisted settings for a built-in plugin."""
         key = plugin_id.strip().lower()
         catalog_entry = get_curated_plugin(key)
-        state = self.load_state()
-        if key not in state.builtins and (catalog_entry is None or catalog_entry.kind != "builtin"):
-            raise PluginStoreError(
-                f"settings updates apply only to built-in plugins (got {plugin_id!r})",
-                code="not_found",
-            )
-        bstate = state.builtins.get(key) or BuiltinPluginState()
-        if confirm_before_send is not None:
-            bstate.confirm_before_send = bool(confirm_before_send)
-        if allow_unattended_send is not None:
-            bstate.allow_unattended_send = bool(allow_unattended_send)
-        if oauth_client_override is not _UNSET:
-            if oauth_client_override is not None and not isinstance(oauth_client_override, dict):
+        with self._edit_state() as state:
+            if key not in state.builtins and (
+                catalog_entry is None or catalog_entry.kind != "builtin"
+            ):
                 raise PluginStoreError(
-                    "oauth_client_override must be a mapping or None",
-                    code="invalid_config",
+                    f"settings updates apply only to built-in plugins (got {plugin_id!r})",
+                    code="not_found",
                 )
-            bstate.oauth_client_override = (
-                dict(oauth_client_override) if oauth_client_override is not None else None
-            )
-        if extra is not None:
-            bstate.extra.update(dict(extra))
-        state.builtins[key] = bstate
-        self.save_state(state)
-        return bstate
+            bstate = state.builtins.get(key) or BuiltinPluginState()
+            if confirm_before_send is not None:
+                bstate.confirm_before_send = bool(confirm_before_send)
+            if allow_unattended_send is not None:
+                bstate.allow_unattended_send = bool(allow_unattended_send)
+            if oauth_client_override is not _UNSET:
+                if oauth_client_override is not None and not isinstance(
+                    oauth_client_override, dict
+                ):
+                    raise PluginStoreError(
+                        "oauth_client_override must be a mapping or None",
+                        code="invalid_config",
+                    )
+                bstate.oauth_client_override = (
+                    dict(oauth_client_override) if oauth_client_override is not None else None
+                )
+            if extra is not None:
+                bstate.extra.update(dict(extra))
+            state.builtins[key] = bstate
+            return bstate
 
     def enabled_plugin_skill_roots(
         self,

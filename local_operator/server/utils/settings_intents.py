@@ -2139,7 +2139,9 @@ def _try_apply_cold_local(
             ModelSelectionRefused,
             build_model_spec,
             cached_model_info_stale_ok,
+            is_switch_into_auto_router,
             model_unknown_refusal,
+            with_router_sentinels,
         )
         from local_operator.model.discovery import (
             cached_available_models,
@@ -2151,7 +2153,9 @@ def _try_apply_cold_local(
             wanted = mid.lower()
             row = next((r for r in rows if r.id == mid or r.id.lower() == wanted), None)
             if row is not None and row.reasoning_efforts is not None:
-                return tuple(row.reasoning_efforts)
+                # The router's sentinel (Radient ``auto``) is never in a listing
+                # row; re-prefix it as ``build_model_spec`` does.
+                return with_router_sentinels(prov, mid, row.reasoning_efforts)
             return tuple(build_model_spec(prov, mid, info=info).reasoning_efforts)
 
         if kind == "model":
@@ -2195,6 +2199,16 @@ def _try_apply_cold_local(
                     return Outcome("terminal", "effort_unsupported", "")
             next_selector = target
             next_effort = effort if effort is not None else cur_effort
+            if effort is None:
+                from local_operator.model.effort import AUTO_EFFORT
+
+                cur_model_id = cur_selector.partition("/")[2]
+                if is_switch_into_auto_router(
+                    (cur_provider, cur_model_id), provider, model_id
+                ) and AUTO_EFFORT in _effort_ladder(provider, model_id, info):
+                    # Store the seed, not the old route's depth: the cold frame and
+                    # runtime restore both read this row before any live switch runs.
+                    next_effort = AUTO_EFFORT
             # Switching models resets fast mode to off unless staying on the same selector.
             next_fast = cur_fast if cur_selector == next_selector else False
             next_boot = cur_boot

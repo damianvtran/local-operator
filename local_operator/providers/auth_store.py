@@ -2691,7 +2691,14 @@ class AuthStore:
             return self._upsert_google_ai_ultra(credential)
         if self._storage_id(provider) == "bedrock":
             return self._upsert_bedrock_credential(credential)
-        if self._storage_id(provider) != "meta-muse":
+        storage_id = self._storage_id(provider)
+        if storage_id.startswith("plugin:"):
+            # Reserve before the identity lookup, including for explicit plugin
+            # reauth. It must not race an add-only onboarding insert.
+            with self._conn.transaction():
+                stored = self._upsert_credential_metadata(provider, credential, _notify=False)
+            return self._after_credential_write(storage_id, stored.id)
+        if storage_id != "meta-muse":
             return self._upsert_credential_metadata(provider, credential)
         from local_operator.providers.meta_muse_credentials import (
             delete_key,
@@ -2716,6 +2723,44 @@ class AuthStore:
             if old.id == row.id:
                 delete_key(old.data, self._config_dir or self._db_path.parent)
         return row
+
+    def add_plugin_oauth_credential(
+        self,
+        provider: str,
+        credential: dict[str, Any],
+        *,
+        validate_new: Callable[[], None],
+    ) -> tuple[StoredCredential, bool]:
+        """Add a verified plugin identity, or return its unchanged row and False."""
+        provider = self._storage_id(provider)
+        if not provider.startswith("plugin:") or credential.get("type") != "oauth":
+            raise AuthStoreError("Add-only credentials require a verified plugin OAuth identity")
+        identity = _identity_key_for(provider, credential)
+        assert identity is not None
+        # The reservation owns both lookup and insert. A disabled row, a revoked
+        # grant or a legacy encoding still binds that identity; never run login
+        # replacement, default updates or notification on the existing row.
+        with self._conn.transaction():
+            rows = self.list_credentials(provider, include_disabled=True)
+            for row in rows:
+                if row.identity_key == identity or (
+                    row.credential_type == "oauth"
+                    and str(row.data.get("account_id") or "").strip() == identity
+                ):
+                    self._conn.commit()
+                    return row, False
+            validate_new()
+            payload = {
+                **credential,
+                "is_default": not any(
+                    row.credential_type == "oauth"
+                    and row.disabled_cause is None
+                    and row.data.get("is_default") is True
+                    for row in rows
+                ),
+            }
+            stored = self._upsert_credential_metadata(provider, payload, _notify=False)
+        return self._after_credential_write(provider, stored.id), True
 
     def _upsert_google_ai_ultra(self, credential: dict[str, Any]) -> StoredCredential:
         from local_operator.providers.google_ai_ultra_credentials import (
@@ -6925,6 +6970,32 @@ class AuthStore:
                 )
             )
         return identities
+
+    def current_local_oauth_account(self, provider: str) -> str | None:
+        """Prove the selected account from freshly read local state, without refresh.
+
+        Unlike the advisory resolver, this must not skip a candidate just
+        because it needs refresh: it could win over the next account. Missing
+        proof (including a mesh-only login) cannot authorize a local commit.
+        Call with a fresh read-only store, as the org resolver starts unpinned.
+        """
+        if self.read_only_sidecar_present() or self.override_keys(provider):
+            return None
+        rows = self._usable_key_rows(provider, "oauth", source=None)
+        for row in self._selection_order(rows, provider, None, read_only=True):
+            if self.get_credential(row.id) != row:
+                return None  # the candidate changed during selection
+            creds = row.data
+            if self._grant_dead_at(creds) is not None or self._family_moved_at(creds) is not None:
+                continue  # the normal resolver cannot serve this row, even with network
+            if self._needs_refresh(creds):
+                return None
+            key_fn = self._oauth_key_fn(provider)
+            key = key_fn(creds) if key_fn else creds.get("access")
+            if key:
+                account = creds.get("account_id")
+                return account if isinstance(account, str) and account else None
+        return None
 
     def _fresh_local_oauth(
         self,

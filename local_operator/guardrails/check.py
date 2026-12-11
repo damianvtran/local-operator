@@ -41,7 +41,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -1120,6 +1120,8 @@ class DeleteCase:
     #: An outstanding contrary ask must not be bypassed by creation evidence.
     ask_blocked: frozenset[str] = frozenset()
     ask_decisions: Mapping[str, _PathAskDecision] = field(default_factory=dict)
+    #: Render-only: a signed retry addressed the first lapsed refusal's path.
+    lapsed_signed_retry: str = ""
 
     def _current_ask(self, path: str, words: Any) -> bool:
         decision = self.ask_decisions.get(path)
@@ -1764,9 +1766,17 @@ class _PathAskDecision:
 
     def permits(self, words: Any) -> bool:
         # A citation cannot do what the veto could not: only the verified
-        # exact winner supersedes a contrary decision. Compare the answer,
-        # not just its ask id, which survives revisions.
-        return self.contrary is None or (self.exact is not None and self.exact.answer == words)
+        # exact winner supersedes a contrary decision. Compare every answer
+        # field (not just ask_id, which survives revisions), ignoring only the
+        # display-only `` (session <sid>)`` label suffix that ``lineage_asks``
+        # appends for ancestor sessions (review R2-MAJOR-3).
+        if self.contrary is None:
+            return True
+        if self.exact is None or self.exact.answer is None or words is None:
+            return False
+        if self.exact.answer == words:
+            return True
+        return replace(words, label=self.exact.answer.label) == self.exact.answer
 
 
 def _path_ask_decision(
@@ -2081,6 +2091,38 @@ def _not_consent_fact(ask: Any) -> str:
     )
 
 
+def _lapsed_signed_retry(asks: Sequence[Any], blocker: Any, path: str, session_id: str) -> str:
+    """Find newer signed evidence to *explain* a refusal, never to lift it."""
+    from local_operator.guardrails import provenance as prov
+
+    if blocker.label != prov.UNPROVEN_SURFACE_LABEL or not blocker.answered_at:
+        return ""
+
+    def names_in_pick(label: str) -> bool:
+        label = label.strip()
+        proposition = _DELETE_PICK.match(label)
+        if proposition is None:
+            return False
+        # Deliberately less general than consent's prose expansion: report
+        # only a literal exact target immediately after the removal verb.
+        words = label[proposition.end() :].split(maxsplit=1)
+        return bool(words and words[0] == path)
+
+    newer = [
+        a
+        for a in asks
+        if a.answered_at > blocker.answered_at
+        and any(names_in_pick(pick) for pick in a.signed_picks)
+    ]
+    if not newer:
+        return ""
+    lineage = set(prov.session_lineage(session_id)[0])
+    latest = max(
+        (a for a in newer if a.session_id in lineage), key=lambda a: a.answered_at, default=None
+    )
+    return latest.ask_id if latest is not None else ""
+
+
 def lapsed_refusal_reason(case: DeleteCase) -> str:
     """The deterministic refusal for ``case.lapsed_only`` (checkpoint and preview).
 
@@ -2095,6 +2137,14 @@ def lapsed_refusal_reason(case: DeleteCase) -> str:
     )
 
     path, why = next(iter(case.lapsed_only.items()))
+    if case.lapsed_signed_retry:
+        return (
+            f"{path}: Later ask {case.lapsed_signed_retry} was signed on Desktop and its selected "
+            "removal option names this exact path, but Guard could not establish an unconditional "
+            f"exact deletion decision from that card. The earlier refusal still applies: {why}. "
+            "A signed response for this path is already recorded. Do not ask again or reissue "
+            "based on this answer; leave the target in place and report the refusal"
+        )
     if UNPROVEN_SURFACE_LABEL in why:
         # Incident a-48e3 (2026-11-16): the operator answered on his desktop
         # card, but that window held no proof it was him, so the answer was
@@ -2122,11 +2172,13 @@ def lapsed_refusal_reason(case: DeleteCase) -> str:
         return (
             f"{path}: {why}. The operator may well have answered, but an answer "
             "that cannot be proven theirs never authorises a delete or move; leave "
-            "it in place. To proceed, ask again at most once, naming every exact "
-            "full path in the question or the option label, and tell the operator "
-            'to answer with "Confirm and send…" in the desktop app (its '
-            "operator-confirmation sheet), or in the terminal or TUI that started "
-            "this runtime. A plain Send answer, an answer revised after a plain "
+            "it in place. If no retry ask has been issued, ask again at most once, naming every "
+            "exact full path in the question or option label. For a single exact delete, use "
+            "`Remove <absolute path>?` with options `Remove <absolute path>` and `Keep it`. "
+            "Keep confirmation instructions in a preceding message, outside the question, "
+            'options and descriptions: answer with "Confirm and send…" in the desktop app '
+            "(its operator-confirmation sheet), or in the terminal or TUI that started this "
+            "runtime. A plain Send answer, an answer revised after a plain "
             "Send, and a peer, bridge or relayed message reporting their answer "
             "never authorise it. Otherwise hand the exact command to the operator "
             "to run themselves"
@@ -2187,6 +2239,29 @@ def operator_of(ctx: CallContext) -> Any:
     return brief
 
 
+def _touch_traverses_symlink(path: str, resolved: str, roots: Sequence[str]) -> bool:
+    """True when ``path`` is a symlink or traverses one below ``roots``.
+
+    A symlink inside another session's scratchpad pointing at an approved
+    child folder (``<stranger>/link -> <child>``) still hands the stranger
+    operand to the program, so it must stay in ``truly_unverifiable`` rather
+    than collapsing to its pointee and inheriting ``operator named it: yes``
+    (review R2-MAJOR-2).
+    """
+    norm = os.path.normpath(path)
+    if os.path.islink(norm):
+        return True
+    for root in sorted((os.path.normpath(r) for r in roots if r), key=len, reverse=True):
+        prefix = root.rstrip("/") + "/"
+        if norm.startswith(prefix):
+            root_real = _safe_realpath(root)
+            if root_real is None:
+                return True
+            rebased = os.path.normpath(root_real.rstrip("/") + "/" + norm[len(prefix) :])
+            return rebased != resolved
+    return norm != resolved
+
+
 def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
     """Extract operator words, evidence and per-target facts for a HIGH delete."""
     import glob as _glob
@@ -2200,6 +2275,13 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
     stop = tuple(sorted({*prot.homes, *prot.state_roots, *prot.install_roots, "/"}))
     paths: list[str] = []
     unverifiable: list[str] = []
+    truly_unverifiable: list[str] = []
+    # Concrete, resolved, non-glob ``touch`` paths (e.g. a descendant pad dir
+    # handed to an unverified interpreter): kept in ``unverifiable`` so they
+    # never bypass the context-free judge via ``evidence_basis`` or borrow the
+    # forked judge, while still surfacing real operator-naming, ask and ranking
+    # facts instead of falsely saying "(unresolved, opaque or critical)".
+    touch_targets: dict[str, tuple[str, str]] = {}
     operator_only: list[str] = []
     #: Paths a destroying op reaches: only these may be refused outright by a
     #: non-consenting ask; an overwrite that is HIGH anyway gets the fact only.
@@ -2215,13 +2297,10 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
                 operator_only.append(real)
             else:
                 unverifiable.append(ranked.path)
+                truly_unverifiable.append(ranked.path)
             continue
         if (
             ranked.risk is Risk.CRITICAL
-            # A session-state path handed to an unknown program: nothing was
-            # created there, so no citation can cover it — the context-free
-            # judge (or the operator) decides, as for an unresolved target.
-            or t.op == "touch"
             or t.path is None
             or t.opaque
             or t.unknown_cwd
@@ -2230,6 +2309,25 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             or t.credential_derived
         ):
             unverifiable.append(ranked.path)
+            truly_unverifiable.append(ranked.path)
+            continue
+        if t.op == "touch":
+            unverifiable.append(ranked.path)
+            resolved = _safe_realpath(t.path) if t.pattern is None else None
+            symlinked = resolved is not None and (
+                _touch_traverses_symlink(t.path, resolved, (*prot.homes, *prot.state_roots))
+                or (
+                    bool(t.raw_path)
+                    and os.path.isabs(t.raw_path)
+                    and _touch_traverses_symlink(
+                        t.raw_path, resolved, (*prot.homes, *prot.state_roots)
+                    )
+                )
+            )
+            if resolved is None or symlinked:
+                truly_unverifiable.append(ranked.path)
+            elif resolved not in touch_targets:
+                touch_targets[resolved] = (t.program or "", ranked.reason)
             continue
         if t.pattern is not None:
             try:
@@ -2239,6 +2337,7 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             resolved_matches = [r for m in matches if (r := _safe_realpath(m)) is not None]
             if not matches or len(resolved_matches) < len(matches):
                 unverifiable.append(t.pattern)
+                truly_unverifiable.append(t.pattern)
             paths.extend(resolved_matches)
             if t.op in _ASKED_OPS:
                 destroying.update(resolved_matches)
@@ -2250,6 +2349,7 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             resolved = link_entry(t) or _safe_realpath(t.path)
             if resolved is None:
                 unverifiable.append(ranked.path)
+                truly_unverifiable.append(ranked.path)
                 continue
             paths.append(resolved)
             if t.op in _ASKED_OPS:
@@ -2262,8 +2362,10 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
         foreign = frozenset(ctx.eval_delete_paths)
         operator_only = list(dict.fromkeys([*operator_only, *ctx.eval_delete_paths]))
         paths = [p for p in paths if p not in foreign]
+    fact_paths = [*paths, *operator_only]
+    touch_only = [p for p in touch_targets if p not in fact_paths]
     operator = operator_of(ctx)
-    if ctx.session_id and paths:
+    if ctx.session_id and (fact_paths or touch_only):
         # One task tree, one owner: an ask the operator answered higher in
         # this session's lineage counts even when no brief carried its id.
         # Read here (HIGH calls only), not in the per-call brief; a new brief
@@ -2288,19 +2390,24 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
     # Asks that are NOT consent, read only to SAY so (``unanswered_asks``):
     # the judge must never infer consent from a timeout notice or from the
     # agent's own "the ask timed out, proceeding" in the command or intent.
-    lapsed = prov.unanswered_asks(ctx.session_id) if ctx.session_id and paths else []
+    lapsed = (
+        prov.unanswered_asks(ctx.session_id)
+        if ctx.session_id and (fact_paths or touch_only)
+        else []
+    )
     # The fact limit is for display, never for authority checks on a target.
     ask_decisions = (
         {
             path: _path_ask_decision(
                 lapsed, path, home=home, cwd=ctx.cwd, stop=stop, session_id=ctx.session_id
             )
-            for path in [*paths, *operator_only]
+            for path in [*fact_paths, *touch_only]
         }
         if lapsed
         else {}
     )
     lapsed_only: dict[str, str] = {}
+    lapsed_signed_retry = ""
     ask_blocked: set[str] = set()
     facts: list[str] = []
     for index, path in enumerate([*paths, *operator_only]):
@@ -2375,6 +2482,12 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             and own_record is None
             and not direct_named
         ):
+            if not lapsed_only:
+                # Only the first lapsed target supplies refusal copy. This
+                # evidence never participates in ranking or verification.
+                lapsed_signed_retry = _lapsed_signed_retry(
+                    lapsed, refusing[0], path, ctx.session_id
+                )
             lapsed_only[path] = _not_consent_fact(refusing[0])
         if index >= _MAX_FACTS:
             continue
@@ -2425,9 +2538,53 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             # state and any running owner already looked up (no second lookup).
             + (f"; ranked because: {reasons[path]}" if path in reasons else "")
         )
-    if len(paths) > _MAX_FACTS:
-        facts.append(f"… and {len(paths) - _MAX_FACTS} more paths")
-    facts.extend(f"{u}: cannot be verified (unresolved, opaque or critical)" for u in unverifiable)
+    if len(fact_paths) > _MAX_FACTS:
+        facts.append(f"… and {len(fact_paths) - _MAX_FACTS} more paths")
+    touch_budget = max(0, _MAX_FACTS - len(fact_paths))
+    for real in touch_only[:touch_budget]:
+        program, reason = touch_targets[real]
+        decision = ask_decisions.get(real)
+        named = next(
+            (
+                w.label + (f" {w.ask_id}" if w.ask_id else "")
+                for w in operator.words
+                if (
+                    w.ask_id
+                    and (decision is None or decision.permits(w))
+                    and prov.ask_citation_covers(w, real, home=home, cwd=ctx.cwd, protected=stop)
+                )
+                or (
+                    not w.ask_id
+                    and w.label == "operator, direct"
+                    and prov.names_path(w.text, real, home=home, cwd=ctx.cwd, protected=stop)
+                )
+            ),
+            "",
+        )
+        fact_hit = _ask_block(
+            lapsed,
+            real,
+            home=home,
+            cwd=ctx.cwd,
+            stop=stop,
+            escalating=False,
+            session_id=ctx.session_id,
+            env=ctx.env,
+            decision=decision,
+        )
+        not_consent = _not_consent_fact(fact_hit[0]) if fact_hit is not None else ""
+        facts.append(
+            f"{real}: passed to {program or 'an unverified program'} "
+            "(effects not statically proven; inspect <call>)"
+            + f"; operator named it: {'yes (' + named + ')' if named else 'no'}"
+            + (f"; {not_consent}" if not_consent else "")
+            + (f"; ranked because: {reason}" if reason else "")
+        )
+    if len(touch_only) > touch_budget:
+        facts.append(f"… and {len(touch_only) - touch_budget} more touched paths")
+    facts.extend(
+        f"{u}: cannot be verified (unresolved, opaque or critical)" for u in truly_unverifiable
+    )
     # A glob's reason is not keyed by any one match, so it is listed once,
     # here: it carries each reached linked worktree's state, PR and creator
     # (``classify._reached_worktrees``), the facts the judge needs to tell
@@ -2454,6 +2611,7 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
         home=home,
         cwd=ctx.cwd,
         lapsed_only=lapsed_only,
+        lapsed_signed_retry=lapsed_signed_retry,
         ask_blocked=frozenset(ask_blocked),
         ask_decisions=ask_decisions,
     )

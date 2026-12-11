@@ -325,6 +325,15 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "the finished question and option labels as plain strings, never a "
         "catalogue key"
     ),
+    # Deferred rather than raising the eager total ceiling (PR #5093, merge
+    # gate run 48614010868): hi reached 78,269 B against 77,824 B, and this
+    # namespace accounts for 1,955 B. The host renders both consent cards
+    # before filing them, so no startup client needs their catalogue keys.
+    "wire.hub_pull": (
+        "Hub pull and Team subscription consent copy rendered in-process by "
+        "hub_org/consent.py; the queued questions, option labels and descriptions "
+        "carry finished strings, never catalogue keys"
+    ),
 }
 
 

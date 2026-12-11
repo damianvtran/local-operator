@@ -2213,6 +2213,8 @@ class _KnowledgeHooks:
     #: default, and the answer for anyone signed out or outside a team-plan
     #: org — means the org-hub trigger never fires.
     org_hub_available: bool = False
+    #: Set by the actual chief-of-staff session, not by a model label or title.
+    aida_team_routing: bool = False
     #: Whether automatic interactive ``<guides>`` / ``<skills>`` /
     #: ``<resource_recommendations>`` catalogs are included in the system prompt.
     #: ``False`` suppresses them for headless/SDK workers while keeping deferred
@@ -4166,10 +4168,18 @@ _ORG_HUB_INTENT = re.compile(
     r"(?i)(?:\b(?:our|team'?s|org'?s|organi[sz]ation'?s|company'?s|shared)\s+"
     r"(?:(?:latest|new|own)\s+)?(?:agents?|skills?|teams?)\b"
     r"|\bpull\s+(?:the\s+|our\s+)?latest\b"
-    r"|\bupdate\s+(?:all\s+|our\s+|my\s+|the\s+)?(?:skills|agents|teams)\b)"
+    r"|\bupdate\s+(?:all\s+|our\s+|my\s+|the\s+)?(?:skills|agents|teams)\b"
+    r"|\bprivate\s+agent\s+hub\b|\b(?:subscribe\s+to|auto[- ]import)\s+(?:new\s+)?teams\b)"
 )
 
 _ORG_HUB_RULE = "Your organization's shared agents, teams and skills: list, pull, stay subscribed."
+_AIDA_ORG_HUB_RULE = (
+    "Only if your installed teams don't fit substantial user-requested work: use "
+    "agent(op='org_list', kinds='team', uninstalled_only=true) to find an absent match. "
+    "Choose one useful exact ID and org, then org_pull with kinds='team' and the normal "
+    "consent flow before spawning it. Don't query when a local team fits or turn on "
+    "auto-import to satisfy a one-team request."
+)
 
 
 def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _ClassificationCandidate | None:
@@ -4187,9 +4197,13 @@ def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _Classificati
     """
     if not hooks.org_hub_available:
         return None
-    if _ORG_HUB_INTENT.search(query[:2048]) is None:
-        return None
-    return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
+    if _ORG_HUB_INTENT.search(query[:2048]) is not None:
+        return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
+    if hooks.aida_team_routing and query.strip():
+        # Aida cannot know whether a local team fits until she reads their
+        # inventory. Supply the conditional fallback, without probing the hub.
+        return _ClassificationCandidate("guide", "org-hub", _AIDA_ORG_HUB_RULE, "guide://org-hub")
+    return None
 
 
 #: Generated desktop-worker kickoff prefix (``evaluation/guest_worker.py``).
@@ -4344,7 +4358,17 @@ def _is_recommendation_eligible(
     if not name:
         return True
     user_intent = _strip_generated_worker_preamble(query)
+    if name == "plugins" and kind in {"guide", "tool"}:
+        from local_operator.classification.plugin_setup import requested_plugin_setup
+
+        return bool(requested_plugin_setup(user_intent)) and (
+            kind == "guide" or tool_names is None or "plugins" in tool_names
+        )
     if kind == "guide":
+        if name == "gcloud-setup":
+            # Semantic routing and the shared knowledge snapshot cannot witness
+            # local operator input. Session may attach a live request-only hint.
+            return False
         if name == "inline-ui":
             return inline_ui_eligible
         if name == "browser":
@@ -4784,6 +4808,20 @@ async def _select_knowledge_block(
     # not starve the line the trigger exists to deliver. Vendor answers keep
     # their own late-first order after it.
     answers: list[Any] = []
+    # Offer the native setup guide even if the semantic classifier is disabled
+    # or times out. The shared eligibility predicate also keeps both the guide
+    # and deferred tool out of ordinary mail reads/sends/reauth suggestions.
+    plugins_guide = hooks.guides_by_name.get("plugins")
+    if plugins_guide is not None and _eligible_resource(plugins_guide):
+        answers.append(
+            _DeterministicRecommendation(
+                resources=(
+                    _ClassificationCandidate(
+                        "guide", "plugins", plugins_guide.description, "guide://plugins"
+                    ),
+                )
+            )
+        )
     # Deliberate memory intent has a zero-provider fallback: the first save has no
     # bank to match, and classification may be disabled or unavailable. It rides
     # the same cap/dedupe and append-only state tail as every resource suggestion.
@@ -4798,7 +4836,11 @@ async def _select_knowledge_block(
         _org_hub_recommendation(active_routing_query, hooks) if active_routing_query else None
     )
     if deterministic_org_hub is not None:
-        answers.append(_DeterministicRecommendation(resources=(deterministic_org_hub,)))
+        answers.append(
+            _DeterministicRecommendation(
+                resources=(deterministic_org_hub,), inline_description=hooks.aida_team_routing
+            )
+        )
     # Teammate coordination on a bridge-capable session: steer to ONE channel
     # (Team Bridge) before the model fans the same ask across Slack/email/send.
     deterministic_team_bridge = (
@@ -6105,6 +6147,11 @@ async def _prepare(
             # MODEL, not an effort, and the clamp makes it safe to keep the
             # configured level across that choice (design D3).
             reasoning_effort=effort_default,
+            # No per-launch pick means ``effort_default`` is the STANDING
+            # ``model_effort``, which yields to a route's sentinel seed (Radient
+            # ``auto``); a pick is honoured as chosen. See
+            # ``model.effort.resolve_configured_effort_in``.
+            reasoning_effort_is_default=not getattr(args, "birth_effort", None),
             **chat_kwargs,
         )
     )
@@ -7266,26 +7313,36 @@ async def wire_mcp_into_session(
     # Once the manager exists, compaction-time reselection sees reloads. The
     # already frozen first-task block remains byte-stable until compaction.
     knowledge_hooks.mcp_catalogue = lambda query: render_mcp_catalogue(manager, query)
+
     # Same freshness, for the classification roster. ``_seed_mcp_routing`` fills
     # the names from the config before any connection work; the manager's own
     # list is the configured set as it stands NOW, so a reload between the two
     # cannot leave the catalogue naming a server the roster does not offer. The
     # roster's cache key includes these names, so the refresh is what rebuilds
     # it.
-    all_server_names = tuple(manager.get_all_server_names())
-    knowledge_hooks.mcp_server_names = all_server_names
-    get_server_cfg = getattr(manager, "get_server_config", None)
-    knowledge_hooks.deferred_mcp_server_names = tuple(
-        name
-        for name in all_server_names
-        if not bool(
-            getattr(
-                get_server_cfg(name) if callable(get_server_cfg) else None, "preload_tools", False
+    def refresh_catalogue_names() -> None:
+        # A native install can add a server name to a previously empty manager
+        # mid-turn. The live resolver sees it immediately; update future hints
+        # without reconnecting any transport or publishing extra schemas.
+        all_server_names = tuple(manager.get_all_server_names())
+        knowledge_hooks.mcp_server_names = all_server_names
+        get_server_cfg = getattr(manager, "get_server_config", None)
+        knowledge_hooks.deferred_mcp_server_names = tuple(
+            name
+            for name in all_server_names
+            if not bool(
+                getattr(
+                    get_server_cfg(name) if callable(get_server_cfg) else None,
+                    "preload_tools",
+                    False,
+                )
             )
         )
-    )
+
+    refresh_catalogue_names()
 
     def on_tools_changed(new_mcp_tools: list[AgentTool]) -> None:
+        refresh_catalogue_names()
         # Reconnects and tools/list_changed can replace AgentTool objects. Keep
         # the selected origins and swap in only their fresh schemas.
         # Preload FIRST, so a reconnect that brings a previously-deferred opted-in
@@ -7766,6 +7823,7 @@ async def create_session(
     defer_mcp_wiring: bool = False,
     mcp_publication_gate: "PublicationGate | None" = None,
     owner_prompt_consent: bool = False,
+    local_plugin_setup_host: bool = False,
     include_tool_intent: bool = True,
     include_resources_catalog: bool = True,
 ) -> "SessionProtocol":
@@ -7964,6 +8022,8 @@ async def create_session(
         # headless run, the runtime behind the TUI/desktop/phone) opt in; the
         # SDK keeps the ``no_seam`` refusal. See ``Session.__init__``.
         plan.session_kwargs["owner_prompt_consent"] = True
+    if local_plugin_setup_host:
+        plan.session_kwargs["local_plugin_setup_host"] = True
     try:
         session = Session(**plan.session_kwargs)
     except BaseException:
@@ -8081,11 +8141,11 @@ async def create_session(
             # 10.4 s while publication gained 1.5 s). Warming the same chain in a
             # worker thread is what makes the saving reach the user. Skip the
             # thread hop altogether when every module is already resident.
-            if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
-                name not in sys.modules for name in _MCP_WIRING_IMPORTS
-            ):
-                await asyncio.to_thread(_warm_mcp_wiring_imports)
             try:
+                if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
+                    name not in sys.modules for name in _MCP_WIRING_IMPORTS
+                ):
+                    await asyncio.to_thread(_warm_mcp_wiring_imports)
                 manager = await wire_mcp_into_session(
                     session,
                     list(plan.session_kwargs["tools"]),
@@ -8105,6 +8165,8 @@ async def create_session(
                 logger.warning("background MCP wiring failed", exc_info=True)
 
         wiring_task = asyncio.get_running_loop().create_task(_wire_mcp_background())
+        if local_plugin_setup_host:
+            session.native_plugin_mcp_wiring = wiring_task
         # Dispose-during-wiring cancels the task. Folded as a hook rather than
         # tracking the task on the Session: every front end already calls
         # ``session.dispose()`` once, so this is the one place teardown can

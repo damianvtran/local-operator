@@ -133,9 +133,14 @@ _ASK_ID_RE = re.compile(r"(?<![\w-])(a-[0-9a-f]{4,12})(?![\w-])")
 #: Where a free-text answer's first clause ends ("Go ahead and copy | but …").
 _CLAUSE_BREAK_RE = re.compile(r"(?i)\s*(?:\bbut\b|\bhowever\b|;|\.(?:\s|$)|\s[—–-]\s)\s*")
 #: Words AFTER the first clause that narrow or delay the approval.
+#: ``(?<!\bread[- ])only`` keeps the access-mode phrase "read-only"/"read only"
+#: from dropping a read approval as a subset carve-out, while still catching
+#: subset narrowing ("only es", "read-only for es only"). A typed "read-only"
+#: answer still never matches ``_BARE_AFFIRM_RE``/``_typed_whole_set``, so it
+#: never settles a delete without the judge.
 _CARVE_OUT_RE = re.compile(
-    r"(?i)\b(except|excluding|keep|leave|skip|only|cancel|stop|wait|hold off|not yet|not now"
-    r"|later|instead)\b"
+    r"(?i)\b(except|excluding|keep|leave|skip|(?<!\bread[- ])only|cancel|stop|wait|hold off"
+    r"|not yet|not now|later|instead)\b"
     r"|\b(?:don'?t|do not|never|no)\s+"
     r"(?:delete|remove|copy|overwrite|touch|move|rm|run|do|change)\b"
     r"|\bnot\s+(?:the|that|those|this|these|any|all)\b"
@@ -146,8 +151,8 @@ _CARVE_OUT_RE = re.compile(
 #: "minus", "stays" — is not settled here; the judge reads its text. A prefix
 #: match let "Yes for es; no for fr" approve all three files.
 _BARE_AFFIRM_RE = re.compile(
-    r"(?i)\W*(?:yes|yep|yeah|ok|okay|sure|go ahead|go for it|approved?|proceed|do it|please do"
-    r"|confirm(?:ed)?|sounds good|lgtm)"
+    r"(?i)\W*(?:yes|yep|yeah|ok|okay|sure|go ahead|go for it|approved?|proceed|do it"
+    r"|please do|confirm(?:ed)?|sounds good|lgtm)"
     r"(?:[\s,]+(?:and\s+)?(?:copy|delete|remove|move|proceed|do it|go ahead)"
     r"(?:\s+(?:it|them|those|these|all|all of them|everything|the files))?)?"
     r"(?:[\s,]+please)?\W*"
@@ -170,6 +175,32 @@ _AFFIRM_OPTION_RE = re.compile(
     r"(?i)^\W*(?:yes|ok|okay|sure|approve[ds]?|go ahead|proceed|confirm|do it"
     r"|delete|remove|copy|move|overwrite|replace|clean ?up)\b"
 )
+#: A question or picked label asking ONLY to read/inspect without mutating.
+#: Never populates ``OperatorWords.approved`` / ``.firm`` so a read approval
+#: cannot settle a later ``rm -rf`` deterministically without the judge
+#: (review R2-BLOCKER-1): read approvals still reach the judge via ``text``
+#: and ``picked``.
+_READ_ONLY_ASK_RE = re.compile(
+    r"(?i)\b(?:read[- ]only|without\s+(?:changing|modifying|mutating|writing|deleting)"
+    r"|(?:allow|approve)\s+reading|read\s+access)\b"
+)
+_READ_VERB_RE = re.compile(
+    r"(?i)\b(?:read|reading|inspect|inspecting|hash|hashing|checksum|view|list)\b"
+)
+_MUTATING_VERB_RE = re.compile(
+    r"(?i)\b(?:delete|remove|rm|purge|prune|clean|wipe|destroy|overwrite|replace"
+    r"|copy|move|mv|write|modify|edit|update|patch|append|import|merge|drop|reset|clear|truncate)\b"
+)
+
+
+def _is_read_only_proposition(text: str) -> bool:
+    """True when ``text`` describes a read/inspect-only action, never a mutation."""
+    if _READ_ONLY_ASK_RE.search(text):
+        return True
+    prose = _PATHISH.sub(" ", text)
+    return bool(_READ_VERB_RE.search(prose)) and not _MUTATING_VERB_RE.search(prose)
+
+
 #: Pointer-less ask lookup in the lineage (``lineage_asks``): recent only.
 _LINEAGE_ASK_WINDOW_MS = 24 * 3600 * 1000
 _LINEAGE_ASKS_PER_SESSION = 8
@@ -186,6 +217,7 @@ _LINEAGE_ASKS_PER_SESSION = 8
 #: (CRITICAL), so "who is whose child" no longer rests on ``origin.json``,
 #: which the session's own shell could once reach with ``ln``/``rsync``.
 LINEAGE_FILENAME = "lineage.jsonl"
+_LINEAGE_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 #: Origins that are NOT agent-opened: an operator's fork of their own
 #: conversation is theirs (``resume.USER_ORIGINS`` lists it as a user origin).
 _HUMAN_ORIGINS = frozenset({"fork"})
@@ -198,7 +230,9 @@ def lineage_path(state_root: str | os.PathLike[str] | None = None) -> Path:
     return root / LEDGER_DIRNAME / LINEAGE_FILENAME
 
 
-def _open_lineage_nofollow(path: str | os.PathLike[str], flags: int, mode: int = 0o600) -> int:
+def _open_lineage_nofollow(
+    path: str | os.PathLike[str], flags: int, mode: int = 0o600, *, regular: bool = False
+) -> int:
     """``os.open`` that refuses a symlinked final component on every platform.
 
     WHY. The registry must never be written or read THROUGH a link: a link
@@ -220,6 +254,9 @@ def _open_lineage_nofollow(path: str | os.PathLike[str], flags: int, mode: int =
     already has the state root; and Windows symlink creation itself needs
     elevation or Developer Mode. It is strictly better than following links
     unconditionally, and better than crashing the spawn.
+
+    Strict readers require a regular file: a FIFO must not hang admission, and
+    rejecting a directory before handing it to ``fdopen`` closes the descriptor.
     """
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if not nofollow:
@@ -230,7 +267,16 @@ def _open_lineage_nofollow(path: str | os.PathLike[str], flags: int, mode: int =
         else:
             if stat.S_ISLNK(st.st_mode):
                 raise OSError(errno.ELOOP, "lineage registry is a symlink", os.fspath(path))
-    return os.open(path, flags | nofollow, mode)
+    if not regular:
+        return os.open(path, flags | nofollow, mode)
+    fd = os.open(path, flags | nofollow | getattr(os, "O_NONBLOCK", 0), mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "lineage path is not a regular file", os.fspath(path))
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
 
 
 def record_lineage(
@@ -358,7 +404,7 @@ def read_lineage(
     out: dict[str, dict[str, Any]] = {}
     try:
         try:
-            fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY)
+            fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY, regular=strict)
         except FileNotFoundError:
             return out
         with os.fdopen(fd, encoding="utf-8", errors="strict" if strict else "replace") as fh:
@@ -373,7 +419,16 @@ def read_lineage(
                 if not isinstance(child, str) or not child:
                     if strict:
                         raise ValueError("lineage row has no child session id")
-                elif child not in out:
+                    continue
+                if strict:
+                    origin = row.get("origin")
+                    if (
+                        not _LINEAGE_SESSION_ID.fullmatch(child)
+                        or not isinstance(origin, str)
+                        or not origin
+                    ):
+                        raise ValueError("lineage row has an invalid child or origin")
+                if child not in out:
                     out[child] = row
     except OSError:
         if strict:
@@ -6304,6 +6359,14 @@ def _approved_text(
         # A qualified typed answer is the judge's to read (R1-B2); the
         # question text is never approved by it, nor are picks beside it.
         return []
+    question_text = str(q.get("question") or "")
+    # A read-only / non-mutating ask never grants judge-free deterministic
+    # settlement for destructive calls (review R2-BLOCKER-1): its text and
+    # picked option still reach the judge, which verifies non-mutating use.
+    if _is_read_only_proposition(question_text) or any(
+        _is_read_only_proposition(str(o.get("label") or "")) for o in affirmed
+    ):
+        return []
     # Only the label: it is what the operator read and chose. The label's own
     # paths are approved; a description is context, never consent (R2-M1).
     out.extend(str(o.get("label") or "") for o in affirmed)
@@ -6311,7 +6374,7 @@ def _approved_text(
     yes_no = bool(picked) and bool(others) and all(_DECLINE_RE.search(lbl) for lbl in others)
     whole = all(_WHOLE_SET_OPTION_RE.fullmatch(str(o.get("label") or "")) for o in affirmed)
     if (yes_no and whole) or (typed and not picked):
-        out.append(str(q.get("question") or ""))
+        out.append(question_text)
     return out
 
 
@@ -6420,6 +6483,26 @@ class UnansweredAsk:
     #: An expired folded record can still contain a late answer or a decline.
     has_answer: bool = False
     expires_at: int = 0
+    #: Diagnostic only: real single-choice labels recorded with native proof.
+    #: The signature attests the answer, not the meaning of the question.
+    signed_picks: tuple[str, ...] = ()
+
+
+def _single_option_picks(
+    questions: Sequence[Mapping[str, Any]], answers: Mapping[str, Any]
+) -> Iterable[str]:
+    """Surface actual picks for diagnostics, never a typed restatement."""
+    for q in questions:
+        chosen = _kept_answer(q, answers)
+        if (
+            chosen
+            and len(chosen) == 1
+            and any(
+                isinstance(o, Mapping) and o.get("label") == chosen[0]
+                for o in q.get("options") or []
+            )
+        ):
+            yield chosen[0]
 
 
 #: Statuses that mean "the operator never answered".
@@ -6512,6 +6595,7 @@ def unanswered_asks(
     """
     try:
         from local_operator.asks import store
+        from local_operator.asks.surfaces import APP_SIGNATURE_PROOF
         from local_operator.paths import config_dir
 
         root = Path(state_root) if state_root is not None else config_dir()
@@ -6534,6 +6618,7 @@ def unanswered_asks(
             questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
             words = _ask_words(record, sid)
             answers = record.get("answers") or {}
+            answered_by = record.get("answered_by") or {}
             # One parser for consent and refusal (review R2-M3): a question
             # the operator's trusted answer kept is read exactly as consent
             # reads it (question + labels), so a path named only in its
@@ -6572,12 +6657,18 @@ def unanswered_asks(
                     untrusted_yes=words is None and _untrusted_yes(record, status, questions),
                     answered_at=int(record.get("revised_at") or record.get("answered_at") or 0),
                     trusted_answer=(
-                        str((record.get("answered_by") or {}).get("surface") or "")
-                        in TRUSTED_ASK_SURFACES
+                        str(answered_by.get("surface") or "") in TRUSTED_ASK_SURFACES
                         and not any(q.get("question_id") for q in questions)
                     ),
                     has_answer=bool(record.get("answered_at") or record.get("answers")),
                     expires_at=int(record.get("expires_at") or 0),
+                    signed_picks=(
+                        tuple(_single_option_picks(questions, answers))
+                        if words is not None
+                        and answered_by.get("surface") == "desktop"
+                        and answered_by.get("proof") == APP_SIGNATURE_PROOF
+                        else ()
+                    ),
                 )
             )
     return out
@@ -6633,8 +6724,10 @@ def _text_of(message: Any) -> str:
     return str(details.get("body") or details.get("text") or "")
 
 
-def read_origin(root: Path, session_id: str) -> dict[str, Any] | None:
+def read_origin(root: Path, session_id: str, *, strict: bool = False) -> dict[str, Any] | None:
     """``origin.json`` of a session; ``{}`` when it has none.
+
+    In strict mode, an empty on-disk object is malformed, not absent.
 
     Opened with ``O_NOFOLLOW`` and refused when the session directory itself
     is a symlink: a dangling ``ln -sf`` raised ``FileNotFoundError`` and so
@@ -6644,8 +6737,13 @@ def read_origin(root: Path, session_id: str) -> dict[str, Any] | None:
     directory = root / "sessions" / session_id
     if os.path.islink(directory):
         return None
+    path = directory / "origin.json"
     try:
-        fd = os.open(directory / "origin.json", os.O_RDONLY | os.O_NOFOLLOW)
+        fd = (
+            _open_lineage_nofollow(path, os.O_RDONLY, regular=True)
+            if strict
+            else os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        )
     except FileNotFoundError:
         return {} if os.path.isdir(directory) else None
     except OSError:
@@ -6655,7 +6753,7 @@ def read_origin(root: Path, session_id: str) -> dict[str, Any] | None:
             value = json.load(fh)
     except (OSError, ValueError):
         return None
-    return value if isinstance(value, dict) else None
+    return value if isinstance(value, dict) and (value or not strict) else None
 
 
 def session_lineage(
@@ -6663,6 +6761,7 @@ def session_lineage(
     ancestors: Sequence[str] = (),
     *,
     state_root: str | os.PathLike[str] | None = None,
+    strict: bool = False,
 ) -> tuple[list[str], bool]:
     """``(lineage, operator_opened)`` for ``session_id``.
 
@@ -6680,22 +6779,25 @@ def session_lineage(
     row, and an ``origin.json`` that is genuinely absent from a real session
     directory — how every session a person opened (terminal, desktop, phone)
     is stored. A missing ``origin.json`` alone is never enough.
+
+    Authority callers can opt in to ``strict``: an unreadable or unparseable
+    registry raises, and only a genuinely absent origin sidecar counts as absent.
+    Evidence callers keep the best-effort defaults.
     """
     from local_operator.paths import config_dir
 
     root = Path(state_root) if state_root is not None else config_dir()
-    valid = re.compile(r"[A-Za-z0-9_-]{1,64}")
-    registry = read_lineage(root)
+    registry = read_lineage(root, strict=strict)
     lineage: list[str] = []
     queue = [session_id, *ancestors]
     operator_opened = False
     while queue and len(lineage) < 32:
         sid = queue.pop(0)
-        if not sid or sid in lineage or not valid.fullmatch(sid):
+        if not sid or sid in lineage or not _LINEAGE_SESSION_ID.fullmatch(sid):
             continue
         lineage.append(sid)
         row = registry.get(sid)
-        origin = read_origin(root, sid)
+        origin = read_origin(root, sid, strict=strict)
         if sid == session_id:
             operator_opened = not ancestors and row is None and origin == {}
         pointers: list[object] = []

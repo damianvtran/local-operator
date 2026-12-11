@@ -1,5 +1,20 @@
 {
   "wire.harness_import_detail.omp_missing": "omp ایجنٹ ڈائریکٹری نہیں ملی",
   "wire.harness_import_detail.claude_missing": "Claude اسٹور نہیں ملا: {path}",
-  "wire.harness_import_detail.codex_missing": "Codex اسٹور نہیں ملا: {path}"
+  "wire.harness_import_detail.codex_missing": "Codex اسٹور نہیں ملا: {path}",
+  "wire.harness_import_detail.chatgpt_attachments_omitted": "منسلک فائلیں چھوڑ دی گئیں۔",
+  "wire.harness_import_detail.chatgpt_references_omitted": "حوالوں کا میٹا ڈیٹا اور مخصوص ساخت والے حوالے چھوڑ دیے گئے۔",
+  "wire.harness_import_detail.chatgpt_unsupported_content": "جو مواد یا خلاصہ امپورٹ نہیں ہو سکتا، اسے چھوڑ دیا گیا۔",
+  "wire.harness_import_detail.chatgpt_interactive_reply": "متن دستیاب ہو تو انٹرایکٹو مواد متن کی صورت میں دکھایا جاتا ہے۔",
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": "چھپے ہوئے، چیٹ کا حصہ نہ ہونے والے یا ٹول کے پیغامات چھوڑ دیے گئے۔",
+  "wire.harness_import_detail.chatgpt_malformed_unicode": "غلط حروف بدل دیے گئے۔",
+  "wire.harness_import_detail.chatgpt_alternate_branches": "اس شاخ سے باہر {count, plural, one {# نوڈ چھوڑ دیا گیا} other {# نوڈ چھوڑ دیے گئے}}۔",
+  "wire.harness_import_detail.chatgpt_no_supported_text": "اس شاخ میں چیٹ کا کوئی متن امپورٹ کے قابل نہیں۔",
+  "wire.harness_import_detail.chatgpt_duplicate_id": "گفتگو کی ID دہرائی گئی؛ ایک ہی نقل رکھی گئی۔",
+  "wire.harness_import_detail.chatgpt_malformed_path": "گفتگو کی فعال شاخ درست نہیں۔",
+  "wire.harness_import_detail.chatgpt_archive_unreadable": "فائل {file} نہیں پڑھی جا سکی۔",
+  "wire.harness_import_detail.chatgpt_archive_oversized": "{file} کا سائز فی فائل {limit, number} بائٹ کی حد سے زیادہ ہے۔",
+  "wire.harness_import_detail.chatgpt_record_oversized": "{file} میں ایک گفتگو کا سائز فی ریکارڈ {limit, number} بائٹ کی حد سے زیادہ ہے۔",
+  "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {# نامعتبر گفتگو} other {# نامعتبر گفتگوؤں}} کو {file} میں نظر انداز کیا گیا۔",
+  "wire.harness_import_detail.chatgpt_archive_changed": "فائل {file} بدل گئی ہے۔ پیش منظر دوبارہ بنائیں۔"
 }

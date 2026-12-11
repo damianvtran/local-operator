@@ -103,7 +103,7 @@ import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Mapping, MutableMapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 
 from local_operator import heavy_audit
 from local_operator.atomic_files import atomic_write_text
@@ -1007,6 +1007,42 @@ def _task_names(args: list[str]) -> list[str]:
     return names
 
 
+#: The bounded runner's file name (scripts/run_bounded.py).
+RUN_BOUNDED_SCRIPT = "run_bounded.py"
+
+
+def run_bounded_invocation(tokens: Sequence[str]) -> tuple[str, list[str]] | None:
+    """``(script token, run_bounded's own argv)`` when run_bounded is the program
+    ``tokens`` runs.
+
+    Only two shapes count, both positional: the script itself as the program
+    (``scripts/run_bounded.py …``), or a python interpreter whose FIRST argument
+    is the script (``.venv/bin/python scripts/run_bounded.py …``). A mention
+    anywhere else (``echo run_bounded.py``, a shell's ``$0``, ``python -c CODE
+    run_bounded.py``) is data, not the program; so is an interpreter option
+    whose attached value merely ends in the name (``python -X/x/run_bounded.py
+    evil.py``, ``-cCODE#/run_bounded.py``): a first argument starting with
+    ``-`` is an option, never the script. Interpreter options and
+    wrappers (``python -u``, ``env A=1 python``, ``uv run python``) are NOT
+    looked through: the classifier strips wrappers before calling this, and
+    heavy_scope deliberately does not, so those forms lose the guard's
+    headroom there (the safe direction).
+    """
+    if not tokens:
+        return None
+    program = os.path.basename(tokens[0])
+    if program == RUN_BOUNDED_SCRIPT:
+        return tokens[0], list(tokens[1:])
+    if (
+        _PYTHON.fullmatch(program)
+        and len(tokens) > 1
+        and not tokens[1].startswith("-")
+        and os.path.basename(tokens[1]) == RUN_BOUNDED_SCRIPT
+    ):
+        return tokens[1], list(tokens[2:])
+    return None
+
+
 def _classify_segment(
     tokens: list[str], cwd: str | None, depth: int = 0, seen: _Seen = frozenset()
 ) -> str | None:
@@ -1035,9 +1071,7 @@ def _classify_segment(
     if program in _SHELLS:
         script = _shell_c_string(args)
         return _classify_command(script, cwd, depth + 1, seen) if script is not None else None
-    if program == "run_bounded.py" or (
-        _PYTHON.fullmatch(program) and args[:1] and os.path.basename(args[0]) == "run_bounded.py"
-    ):
+    if run_bounded_invocation(tokens) is not None:
         # The bounded runner AGENTS.md prescribes for heavy runs: `… -- <cmd>`.
         rest = args[args.index("--") + 1 :] if "--" in args else []
         # The runner passes its environment on, so the assignments ride along.

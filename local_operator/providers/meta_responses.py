@@ -398,7 +398,15 @@ class MetaResponsesClient(OpenAICompatClient):
         self, request: ChatRequest, *, endpoint: str | None = None, scope: str | None = None
     ) -> dict[str, Any]:
         if request.tools and request.tool_choice == "required":
-            raise ProviderError(400, self._dialect_error("tool_choice_required"), retryable=False)
+            # Dialect refusals are made while BUILDING the body: the 400 is ours
+            # and nothing reached Meta, which ``agent_end.provider_failure``
+            # must report as ``request_sent: false`` with no status.
+            raise ProviderError(
+                400,
+                self._dialect_error("tool_choice_required"),
+                retryable=False,
+                request_sent=False,
+            )
         body = super()._build_responses_body(request, endpoint=endpoint, scope=scope)
         body.pop("tool_choice", None)
         # Retention stays stripped: Muse Code never sends it, so its effect on
@@ -426,7 +434,9 @@ class MetaResponsesClient(OpenAICompatClient):
         aliases = tool_aliases(request)
         for tool in body.get("tools", []):
             if tool.get("type") != "function":
-                raise ProviderError(400, self._dialect_error("custom_tools"), retryable=False)
+                raise ProviderError(
+                    400, self._dialect_error("custom_tools"), retryable=False, request_sent=False
+                )
             tool["name"] = aliases.get(tool["name"], tool["name"])
         _rename_items(body.get("input"), aliases)
         return body

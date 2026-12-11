@@ -37,6 +37,7 @@ from local_operator.secrets.errors import (
     SessionBrokerLost,
 )
 from local_operator.secrets.keys import key_path, write_private_file
+from local_operator.secrets.protocol import ensure_runtime_dir, rolling_path
 from local_operator.secrets.store import SecretStore
 
 _SUPPORTED = sys.platform == "darwin" or sys.platform.startswith("linux")
@@ -624,6 +625,17 @@ def test_a_roll_budget_running_out_inside_a_session_is_the_same_refusal(
     assert open_store_spy == []
 
 
+def _install_roll_sentinel(config_root: Path) -> None:
+    from local_operator.secrets.roll import _write_sentinel
+
+    marker = rolling_path(config_root)
+    # These fake liveness/roll paths never start a broker to prepare its rendezvous.
+    # A deep config root puts the marker in the private runtime fallback instead.
+    ensure_runtime_dir(marker.parent)
+    _write_sentinel(marker, 1)
+    assert marker.is_file()
+
+
 @pytest.mark.parametrize("comes_back", [True, False])
 def test_a_denial_during_a_live_roll_never_falls_back_inside_a_session(
     comes_back: bool,
@@ -639,10 +651,7 @@ def test_a_denial_during_a_live_roll_never_falls_back_inside_a_session(
     denial is retried within the one window and then either served through the
     broker (it came back) or refused — never the keyfile fallback.
     """
-    from local_operator.secrets.protocol import rolling_path
-    from local_operator.secrets.roll import _write_sentinel
-
-    _write_sentinel(rolling_path(config_root), 1)
+    _install_roll_sentinel(config_root)
     denials: list[float | None] = []
     monkeypatch.setattr(client, "ensure_broker", lambda base=None, **_: True)
 
@@ -669,10 +678,7 @@ def test_outside_a_session_a_roll_bounds_the_liveness_ping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """QA Q2: during a roll, the out-of-session ping shares the client's roll budget."""
-    from local_operator.secrets.protocol import rolling_path
-    from local_operator.secrets.roll import _write_sentinel
-
-    _write_sentinel(rolling_path(config_root), 1)
+    _install_roll_sentinel(config_root)
     seen: dict[str, object] = {}
 
     def fake_ensure(base=None, **kwargs):
@@ -843,11 +849,8 @@ def test_an_observed_roll_survives_a_liveness_ping_that_exhausts_the_budget(
 ) -> None:
     """S8 (a): the sentinel is seen, then the liveness ping spends the budget and
     the sentinel lapses meanwhile. "No broker" is the roll not finishing: refuse."""
-    from local_operator.secrets.protocol import rolling_path
-    from local_operator.secrets.roll import _write_sentinel
-
     monkeypatch.delenv(access.SESSION_ID_ENV, raising=False)
-    _write_sentinel(rolling_path(config_root), 1)
+    _install_roll_sentinel(config_root)
 
     def exhausted(base=None, **_kwargs):
         rolling_path(config_root).unlink()  # the sentinel lapses during the ping
@@ -864,12 +867,9 @@ def test_an_observed_roll_survives_a_sentinel_that_expires_before_the_retrieve(
 ) -> None:
     """S8 (b): liveness succeeds only AFTER the sentinel expired; the real client
     retrieval then meets silence. It must stay a roll refusal, never the fallback."""
-    from local_operator.secrets.protocol import rolling_path
-    from local_operator.secrets.roll import _write_sentinel
-
     monkeypatch.delenv(access.SESSION_ID_ENV, raising=False)
     monkeypatch.setattr(client, "ROLL_WAIT_S", 0.4)
-    _write_sentinel(rolling_path(config_root), 1)
+    _install_roll_sentinel(config_root)
 
     def late_liveness(base=None, **_kwargs):
         rolling_path(config_root).unlink()
@@ -922,12 +922,9 @@ def test_a_denial_after_the_observed_roll_expires_never_decrypts_locally(
     keyfile_store: SecretStore, config_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """S8 (a): seen at entry, lapsed before the retrieve, then DENIED: refuse."""
-    from local_operator.secrets.protocol import rolling_path
-    from local_operator.secrets.roll import _write_sentinel
-
     monkeypatch.delenv(access.SESSION_ID_ENV, raising=False)
     monkeypatch.setattr(client, "ROLL_WAIT_S", 0.4)
-    _write_sentinel(rolling_path(config_root), 1)
+    _install_roll_sentinel(config_root)
 
     def late_liveness(base=None, **_kwargs):
         rolling_path(config_root).unlink()
@@ -945,11 +942,8 @@ def test_access_refuses_a_denial_from_retrieve_when_it_saw_the_roll_at_entry(
 ) -> None:
     """S8 (a, access clause): whatever `retrieve` does, a denial reaching access
     after it observed the roll is refused, not handed to the keyfile fallback."""
-    from local_operator.secrets.protocol import rolling_path
-    from local_operator.secrets.roll import _write_sentinel
-
     monkeypatch.delenv(access.SESSION_ID_ENV, raising=False)
-    _write_sentinel(rolling_path(config_root), 1)
+    _install_roll_sentinel(config_root)
 
     def deny_after_expiry(name, base=None, **_kwargs):
         rolling_path(config_root).unlink()
@@ -967,9 +961,6 @@ def test_a_roll_first_seen_inside_retrieval_then_a_denial_never_decrypts_locally
 ) -> None:
     """S8 (b): no sentinel at entry; the first attempt meets the roll, every
     later one a denial after it lapsed. The observation inside retrieval holds."""
-    from local_operator.secrets.protocol import rolling_path
-    from local_operator.secrets.roll import _write_sentinel
-
     monkeypatch.delenv(access.SESSION_ID_ENV, raising=False)
     monkeypatch.setattr(client, "ROLL_WAIT_S", 0.4)
     attempts: list[int] = []
@@ -977,7 +968,7 @@ def test_a_roll_first_seen_inside_retrieval_then_a_denial_never_decrypts_locally
     def roll_then_deny(*_args: object, **_kwargs: object) -> dict[str, Any]:
         attempts.append(1)
         if len(attempts) == 1:
-            _write_sentinel(rolling_path(config_root), 1)
+            _install_roll_sentinel(config_root)
             raise BrokerUnavailable("the secret broker closed the connection")
         rolling_path(config_root).unlink(missing_ok=True)
         _deny()
@@ -996,13 +987,10 @@ def test_a_roll_that_starts_after_entry_refuses_when_no_broker_starts(
 ) -> None:
     """M4-1 (c): the sentinel appears only during the liveness ping, which then
     reports no broker. Re-sampled, that is the roll not finishing: refuse."""
-    from local_operator.secrets.protocol import rolling_path
-    from local_operator.secrets.roll import _write_sentinel
-
     monkeypatch.delenv(access.SESSION_ID_ENV, raising=False)
 
     def roll_begins(base=None, **_kwargs):
-        _write_sentinel(rolling_path(config_root), 1)
+        _install_roll_sentinel(config_root)
         return False
 
     monkeypatch.setattr(client, "ensure_broker", roll_begins)
@@ -1050,14 +1038,13 @@ def test_an_observed_roll_keeps_its_remaining_wait_and_then_serves(
     after the sentinel lapsed is retried and a broker that then answers serves.
     Without the forwarding the client would re-raise on the first attempt; with
     a re-armed budget the recorded deadlines would differ."""
-    from local_operator.secrets.protocol import encode_bytes, rolling_path
-    from local_operator.secrets.roll import _write_sentinel
+    from local_operator.secrets.protocol import encode_bytes
 
     monkeypatch.delenv(access.SESSION_ID_ENV, raising=False)
     clock = _FakeClock(100.0)
     monkeypatch.setattr(client, "time", clock)
     monkeypatch.setattr(access, "time", clock)
-    _write_sentinel(rolling_path(config_root), 1)
+    _install_roll_sentinel(config_root)
     entry_deadline = 100.0 + client.ROLL_WAIT_S
 
     def slow_liveness(base=None, *, deadline=None, **_kwargs):

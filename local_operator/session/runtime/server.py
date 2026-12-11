@@ -1847,6 +1847,209 @@ def notify_move_queued(session_id: str, root: Path) -> str:
     return ""
 
 
+def _cwd_move_host_hold(handle: Any) -> str:
+    """The reason a host with this handle could NEVER act on a cwd move, or ``""``.
+
+    One predicate for the watcher (``RuntimeServer._cwd_move_predicted_hold``)
+    and for the boot pass below, so the two cannot disagree about which hold a
+    request is under — a disagreement would announce the same request twice,
+    once per reason.
+    """
+    if not callable(getattr(handle, "may_refresh", None)) or not callable(
+        getattr(handle, "begin_retire", None)
+    ):
+        return "host_cannot_restart"
+    return ""
+
+
+async def _call_inline(call: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """The session-loop "hop" of a caller that is ALREADY on the session's loop."""
+    return await _maybe_await(call(*args, **kwargs))
+
+
+async def _announce_cwd_move_on(
+    handle: Any,
+    text: str,
+    raw: str,
+    *,
+    hop_fallback: Callable[..., Awaitable[Any]],
+) -> bool:
+    """Paint ``text`` and journal it on ``handle``'s session; say if the journal LANDED.
+
+    THE SAME PAIR ``note_update_failed`` uses, for the same reason: a hold
+    nobody hears about is the silent failure the hold exists to prevent.
+    ``queue_notice`` paints on every attached viewer (after the running
+    turn's answer when one is running), and ``journal_incident`` lands in the
+    live context — parked to the next boundary mid-turn — and the transcript,
+    so the next open replays it when nobody was watching.
+
+    BOTH RUN ON THE LOOP THAT OWNS THE SESSION, never on a runtime's own
+    thread: ``journal_incident`` takes the transcript's lock, which is bound
+    to the session's loop, and taking it from the registrant thread failed
+    the session's OWN turn persistence ("bound to a different event loop",
+    QA round 3, Q5 — intermittent, 1/5 runs on an embedded ``OperatorApp``).
+    A handle that offers ``call_on_session`` is asked to run the call there:
+    ``TuiSessionHandle`` (whose loop is the app's and which publishes no
+    ``session_loop``, so the ordinary hop would run it INLINE here) and
+    ``ServingSessionHandle`` (which hops to its published loop, or runs inline
+    for a caller already on it). Any other handle — a reduced host — goes
+    through ``hop_fallback``: the runtime's ordinary hop, or
+    :func:`_call_inline` for a boot that is on the session's loop already.
+
+    THE ANSWER IS THE JOURNAL'S, not the paint's: the journal is the copy the
+    MODEL reads, and the caller's "already announced" memo may only be written
+    for a notice that exists (agent review round 1, MAJOR-1). Landed means the
+    session had the method, the call did not raise, and it did not answer
+    ``False`` — ``Session.journal_incident`` answers ``False`` for a disposed
+    session or a failed transcript write; a host whose journal returns nothing
+    is taken at its word. Never raises.
+    """
+    hop = getattr(handle, "call_on_session", None)
+
+    async def on_session(name: str, *args: Any, **kwargs: Any) -> bool:
+        if callable(hop):
+            reached = False
+
+            def call(session: Any) -> Any:
+                nonlocal reached
+                method = getattr(session, name, None)
+                if not callable(method):
+                    return None
+                reached = True
+                return method(*args, **kwargs)
+
+            result = await cast(Callable[[Callable[[Any], Any]], Awaitable[Any]], hop)(call)
+            return reached and result is not False
+        method = getattr(getattr(handle, "_session", None), name, None)
+        if not callable(method):
+            return False
+        return await hop_fallback(method, *args, **kwargs) is not False
+
+    try:
+        await on_session("queue_notice", text, "warning")
+    except Exception:  # noqa: BLE001 -- a notice never breaks the runtime
+        logger.debug("queued move: could not paint the notice", exc_info=True)
+    try:
+        return await on_session("journal_incident", raw, rendered=f"[session incident] {text}")
+    except Exception:  # noqa: BLE001 -- the caller's log line is the record
+        logger.debug("queued move: could not journal the notice", exc_info=True)
+        return False
+
+
+async def _record_cwd_move_hold(
+    handle: Any,
+    root: Path,
+    session_id: str,
+    intent: Any,
+    reason: str,
+    *,
+    hop_fallback: Callable[..., Awaitable[Any]],
+) -> bool:
+    """Announce one hold, then record it on the marker — in that order.
+
+    JOURNAL FIRST, MARKER SECOND, and the order is the fix rather than a
+    preference: the marker's ``blocked_reason`` is the "already announced" memo
+    every later tick and every later boot trusts. Written first (as it was), a
+    journal that then failed left a marker claiming a notice nobody ever
+    received, and that memo silenced the hold for good (agent review round 1,
+    MAJOR-1). The cost of this order is the opposite failure — a notice whose
+    marker write then fails is repeated by the next process — and a repeated
+    true sentence is the cheaper of the two.
+
+    The marker write names ``intent``'s request, so a request that replaced it
+    while the journal was awaited is not marked with a reason it was never
+    announced under (``cwd_move.mark_blocked``).
+    """
+    from local_operator.session import cwd_move
+    from local_operator.tools.builtin import sessions_move_hold_sentence
+
+    landed = await _announce_cwd_move_on(
+        handle,
+        sessions_move_hold_sentence(reason, intent.destination_cwd),
+        f"cwd move held ({reason}): {intent.destination_cwd}",
+        hop_fallback=hop_fallback,
+    )
+    logger.warning(
+        "queued move: holding session %s in %s; moving to %s is blocked (%s)%s",
+        session_id,
+        intent.source_cwd or "?",
+        intent.destination_cwd,
+        reason,
+        "" if landed else " -- the notice could not be journalled, so it is not recorded",
+    )
+    if not landed:
+        return False
+    cwd_move.mark_blocked(root, session_id, reason, request_id=intent.request_id)
+    return True
+
+
+async def hold_unreachable_cwd_move_at_boot(handle: Any, session_id: str) -> bool:
+    """Tell a session its move did not happen BEFORE it is given its first turn.
+
+    THE CALLER IS ON THE SESSION'S LOOP, HOLDS A BUILT SESSION, AND HAS NOT YET
+    ADMITTED ANY WORK: ``process.amain`` calls this before its inbox drain (the
+    first thing in a runtime child that can open a turn — a cold peer message
+    is delivered there, before ``RuntimeServer`` even exists) and
+    ``exec_control.start_exec_control`` before the surface starts, which is
+    before the run's prompt. That position is the whole guarantee: the journal
+    row is appended to the live context by an awaited call that has returned
+    before the first turn can be built, so the first provider request carries
+    it. No timing is involved.
+
+    WHY NOT THE WATCHER, which reaches the same verdict on its own: it reaches
+    it at its first IDLE tick, as a task on another loop, and nothing ordered
+    that before the turn that woke the session. ``cwd_move.spawn_cwd_for_session``
+    withdraws a ``handoff`` whose destination is gone and starts the session
+    where it was, so the transcript's last word on location was the tool's
+    "the next start is in the new directory" — and the model took its first
+    step (a real ``bash`` call, measured on both the peer-wake and the
+    ``exec --resume`` route) in the OLD tree before the notice reached it
+    (agent review round 1, MAJOR-1). On the build before the withdrawal such a
+    session could not start at all; the notice arriving first is what makes
+    starting it sound.
+
+    THE SAME DECISION THE WATCHER MAKES, pulled forward rather than duplicated
+    in spirit: a ``queued`` request (the withdrawn handoff, or an orphan that
+    was never published toward a missing directory) on a host that could act on
+    it, whose destination fails ``resolve_destination``, not already recorded
+    under this reason. The marker write is the memo the watcher reads, so its
+    first tick finds the hold recorded and says nothing — still one notice per
+    request, across this boot and every later one. A journal that did not land
+    leaves the marker unmarked and the watcher's own attempt to follow.
+
+    Never raises: evidence must not block a boot. Returns whether the hold was
+    announced and recorded here.
+    """
+    reason = "destination_unavailable"
+    try:
+        from pathlib import Path
+
+        from local_operator.session import cwd_move
+
+        if not session_id:
+            return False
+        root = Path(config_dir())
+        intent = cwd_move.read_move_intent(root, session_id)
+        if intent is None or intent.stage != cwd_move.STAGE_QUEUED:
+            return False
+        if intent.blocked_reason == reason or _cwd_move_host_hold(handle):
+            return False
+        try:
+            cwd_move.resolve_destination(
+                intent.destination_cwd, effective_cwd=intent.destination_cwd
+            )
+        except cwd_move.CwdMoveRefused:
+            pass
+        else:
+            return False
+        return await _record_cwd_move_hold(
+            handle, root, session_id, intent, reason, hop_fallback=_call_inline
+        )
+    except Exception:  # noqa: BLE001 -- the watcher still announces it; never a boot gate
+        logger.warning("queued move: boot hold announcement skipped", exc_info=True)
+        return False
+
+
 def _running_loop() -> asyncio.AbstractEventLoop | None:
     """The loop this thread is running, or ``None`` on a plain thread.
 
@@ -2476,7 +2679,7 @@ def _input_surface_for(*, declared_origin: str, kind: str, locality: str, surfac
     if kind == "daemon" and locality == "remote":
         # A mobile daemon from before the ``origin`` tag: only it dials so.
         return "mobile"
-    if kind == "attach" and locality == "remote":
+    if kind == "attach" and (locality == "remote" or declared_origin == "ssh"):
         return "remote"
     if kind == "attach" and surface == "desktop":
         return "desktop"
@@ -3812,6 +4015,14 @@ class RuntimeServer:
         #: here once carried one request's hold onto the next (agent review
         #: round 2, m-a).
         self._cwd_move_watched_request = ""
+        #: The ``(request id, reason)`` of the last hold this runtime TRIED to
+        #: announce. The marker's ``blocked_reason`` is the durable memo, but it
+        #: is written only once the journal row landed, so a journal (or marker
+        #: write) that keeps failing would otherwise be retried — repainted and
+        #: re-logged — on every half-second tick. One attempt per reason per
+        #: request per process; the next boot tries again. Cleared where the
+        #: marker's own reason is cleared.
+        self._cwd_move_hold_attempted: tuple[str, str] | None = None
         #: The (session id, cwd) pair ``_note_session_cwd`` last recorded durably.
         self._cwd_noted: tuple[str, str] | None = None
         #: The one watcher task, started on the first ``queue_move`` op.
@@ -4682,36 +4893,15 @@ class RuntimeServer:
             # it. Additive and never a boot gate: without it desktop answers
             # stamp exactly as they did before (``asks/app_attest``).
             await self._start_attest_listener()
-            # BOOT RECONCILIATION (best-effort): a move whose confirmation was
-            # lost is settled against where THIS process actually booted, never
-            # reverted. Then the one move watcher starts; with no intent it reads
-            # a missing file and does nothing.
-            try:
-                from pathlib import Path
-
-                from local_operator.session import cwd_move
-
-                # THE SESSION'S DIRECTORY, NOT THIS PROCESS'S, and the difference
-                # is the whole check: ``launch._spawn_runtime`` passes no
-                # ``cwd=``, so a successor starts where the ENGAGING host stood
-                # and the directory the session actually uses rides
-                # ``LOP_MOBILE_CHILD_CWD`` into the record. Reconcile against
-                # ``Path.cwd()`` and the destination can never match — measured
-                # against a real spawn (the branch's e2e cell): the successor's
-                # record named the destination while the intent stayed `queued`
-                # forever, i.e. no move could ever commit in production.
-                cwd_move.reconcile_move(
-                    Path(getattr(self, "_config_root", None) or config_dir()),
-                    self._record.session_id,
-                    effective_cwd=str(self._record.cwd or ""),
-                )
-            except Exception:  # noqa: BLE001 -- evidence must not block a boot
-                logger.warning("session runtime: cwd-move boot reconcile skipped", exc_info=True)
-            # REGISTERED BEFORE THE WATCHER, so a tool call that queues a move
-            # while this runtime is still coming up finds it (see
-            # ``_HOSTED_RUNTIMES``).
+            # REGISTERED BEFORE PUBLICATION AND BEFORE THE WATCHER, so a tool
+            # call that queues a move while this runtime is still coming up finds
+            # it (see ``_HOSTED_RUNTIMES``): ``notify_move_queued`` then starts
+            # the watcher itself, and the boot's own start below is idempotent.
+            # A request that lands before this line is read from its durable
+            # marker by that same boot start. Either way the watcher's first step
+            # cannot run before the reconcile below: nothing between here and it
+            # awaits, so the task (even one a notify created) waits for the loop.
             self._register_queued_move_waker()
-            self._ensure_queued_move_watcher()
             # INSTALL THE PUBLISHER BEFORE ITS RECORD CAN BE READ, and the
             # ordering is the guarantee rather than housekeeping: ``_republish``
             # no-ops while ``self._publisher`` is unset, so a record made
@@ -4743,9 +4933,50 @@ class RuntimeServer:
                 # it removes whatever raced it and refuses what comes after;
                 # it is best-effort, so it cannot mask the original failure.
                 # (agent review round 1, R1-1.)
+                #
+                # No reconcile ran, so a move intent keeps exactly the stage it
+                # had: this runtime was never discoverable, so it observed
+                # nothing.
                 self._publisher = None
                 publisher.close()
                 raise
+            # BOOT RECONCILIATION (best-effort), ONLY NOW THAT THIS RUNTIME IS
+            # DISCOVERABLE: a move whose confirmation was lost is settled against
+            # where THIS process actually booted, never reverted. ``committed``
+            # means OBSERVED (``cwd_move.reconcile_move``) — a successor anyone
+            # can find in the destination — so it may only be written behind
+            # this pid's published record. Reconciling before the publish (as
+            # this once did) let a reader see ``committed`` with no record for
+            # the successor yet, and a first publish that then failed left the
+            # move ``committed`` for a runtime nobody could ever find (CI,
+            # v0.122.2: test_a_real_successor_boot_commits_the_move_and_nothing
+            # _else_does). Still before the watcher starts and before any model
+            # work: the watcher must read the settled stage, never act on a
+            # ``queued`` request this very boot has already carried out.
+            try:
+                from pathlib import Path
+
+                from local_operator.session import cwd_move
+
+                # THE SESSION'S DIRECTORY, NOT THIS PROCESS'S, and the difference
+                # is the whole check: ``launch._spawn_runtime`` passes no
+                # ``cwd=``, so a successor starts where the ENGAGING host stood
+                # and the directory the session actually uses rides
+                # ``LOP_MOBILE_CHILD_CWD`` into the record. Reconcile against
+                # ``Path.cwd()`` and the destination can never match — measured
+                # against a real spawn (the branch's e2e cell): the successor's
+                # record named the destination while the intent stayed `queued`
+                # forever, i.e. no move could ever commit in production.
+                cwd_move.reconcile_move(
+                    Path(getattr(self, "_config_root", None) or config_dir()),
+                    self._record.session_id,
+                    effective_cwd=str(self._record.cwd or ""),
+                )
+            except Exception:  # noqa: BLE001 -- evidence must not block a boot
+                logger.warning("session runtime: cwd-move boot reconcile skipped", exc_info=True)
+            # The one move watcher; with no intent it reads a missing file and
+            # does nothing.
+            self._ensure_queued_move_watcher()
             # The record now names this runtime's cwd; the session's durable copy
             # follows it (``_note_session_cwd``) so it outlives this process.
             self._note_session_cwd(self._record.session_id, self._record.cwd)
@@ -5000,6 +5231,18 @@ class RuntimeServer:
         for task in list(self._event_sends):
             task.cancel()
         self._event_sends.clear()
+        # THE MOVE WATCHER ENDS WITH THE RUNTIME, and is JOINED rather than left to
+        # the loop's teardown. A cwd request asked for mid-turn keeps it polling
+        # ("waiting") for as long as the host is busy, so a host that stops at the
+        # end of that turn -- every `lop exec` -- closed its loop under a live
+        # task: "Task was destroyed but it is pending!" on stderr, and, worse, a
+        # watcher that could still be between its read and its write while
+        # ``publish_queued_cwd_move_at_stop`` settles the same marker. Never the
+        # current task: the watcher's own retirement must not cancel itself.
+        watcher = self._queued_move_task
+        if watcher is not None and not watcher.done() and watcher is not asyncio.current_task():
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
         if self._server is not None:
             self._server.close()
         attest, self._attest = self._attest, None
@@ -6056,6 +6299,12 @@ class RuntimeServer:
                 victim = min(attaches, key=lambda c: c.last_seen)
                 self._drop_client(victim, reason="attach cap")
 
+        raw_origin = frame.get(ORIGIN_AUTH_KEY)
+        declared_origin = ""
+        if raw_origin == "mobile":
+            declared_origin = "mobile"
+        elif raw_origin == "ssh" and kind == "attach" and frame.get("surface") != "desktop":
+            declared_origin = "ssh"
         conn = _ClientConn(
             writer=writer,
             kind=kind,
@@ -6067,7 +6316,7 @@ class RuntimeServer:
             ),
             # ADR 0009: read ONCE here, for any kind, and only the exact value
             # counts; it is never read off an op frame.
-            origin="mobile" if frame.get(ORIGIN_AUTH_KEY) == "mobile" else "",
+            origin=declared_origin,
             slash_consumers=slash_consumers,
             wants_events=wants_events,
             wants_frontend=wants_frontend,
@@ -9277,9 +9526,12 @@ class RuntimeServer:
         except cwd_move.CwdMoveRefused:
             await self._note_cwd_move_blocked(root, cwd_move, intent, "destination_unavailable")
             return "waiting"
+        # The condition is gone (the directory came back), and so is this
+        # process's "already tried" for it: a destination that vanishes again
+        # is a new hold, announced again, exactly as the cleared marker says.
+        self._cwd_move_hold_attempted = None
         if intent.blocked_reason:
-            # The condition is gone (the directory came back): clear the notice
-            # in the same tick that acts on the request.
+            # Clear the notice in the same tick that acts on the request.
             cwd_move.mark_blocked(root, self._record.session_id, "")
 
         if self._cwd_move_successor_guaranteed():
@@ -9328,6 +9580,108 @@ class RuntimeServer:
             await self._handle_call_on_session_loop(request_stop)
         return "retiring"
 
+    def cwd_move_viewer_follows(self) -> bool:
+        """Whether an attached viewer will carry a queued cwd move itself. Never raises.
+
+        The public read of :meth:`_cwd_move_successor_guaranteed` for a host that
+        is about to stop, and it has to be taken BEFORE the teardown: closing the
+        runtime drops every client, after which "nobody is attached" is true of
+        every session and says nothing about who was following this one.
+        """
+        try:
+            return self._cwd_move_successor_guaranteed()
+        except Exception:  # noqa: BLE001 -- unknown is treated as "somebody follows"
+            return True
+
+    def publish_queued_cwd_move_at_stop(self) -> str:
+        """Hand a still-``queued`` cwd move to the record: this host is stopping.
+
+        THE STOP IS THE IDLE POINT THE REQUEST WAS WAITING FOR. A move asked for
+        mid-turn is consumed at the runtime's next point of idleness, and for a
+        host whose lifetime IS its run -- `lop exec`, so every session the
+        ``sessions`` tool spawns -- that point never arrives while it is alive:
+        the turn ends and the process leaves. The tool had already answered
+        "handing off ... the next thing to start it starts it in the new
+        directory", and nothing wrote the handoff, so the request was left
+        ``queued`` under a dead owner. The next engage then started a successor
+        in the OLD directory, which consumed the request as its own and retired
+        itself 0.17 s after it started -- under the peer message that had woken
+        it (2026-12-10, 0.120.0; see ``cwd_move.spawn_cwd_for_session``).
+
+        Same act as :meth:`_apply_queued_cwd_move` step 4, minus the retire that
+        is already happening: ``accept_handoff`` makes the destination the
+        session's recorded truth, so the next engage of any kind boots there.
+
+        CALLED AFTER THE RUNTIME'S LOOP HAS STOPPED (``ExecControl.aclose``), so
+        the watcher -- cancelled and joined in ``_shutdown_impl`` -- cannot be
+        between its own read and write of the same marker.
+
+        NOT EVERY QUEUED REQUEST IS PUBLISHED:
+
+        * a mesh move in flight owns this retirement (the same guard the idle
+          consumer applies);
+        * a host that could never restart the session was refused at the call,
+          and a marker reaching here was queued by another host;
+        * a destination that is gone is left ``queued`` and UNMARKED, on purpose:
+          the hold's announcement is keyed off the marker's reason
+          (``_note_cwd_move_blocked``), so recording it here, where nobody can be
+          told, would silence the runtime that boots next and can tell them.
+
+        The caller decides the one thing this cannot know after a teardown --
+        whether an attached viewer was going to follow (:meth:`cwd_move_viewer_follows`).
+
+        Returns ``"handoff"`` when it published and ``""`` otherwise. Never
+        raises: it runs in a teardown, and a marker that could not be written
+        must not change how the run ends (the next engage adopts an orphaned
+        request by itself, so the move is still not lost).
+        """
+        try:
+            if (
+                self._queued_move is not None
+                or self._queued_move_stage in _MOVE_IN_FLIGHT_STAGES
+                or self._retirement_committed
+            ):
+                return ""
+            from pathlib import Path
+
+            from local_operator.session import cwd_move
+
+            root = Path(getattr(self, "_config_root", None) or config_dir())
+            session_id = self._record.session_id
+            intent = cwd_move.read_move_intent(root, session_id)
+            if intent is None or intent.stage != cwd_move.STAGE_QUEUED:
+                return ""
+            if self._cwd_move_predicted_hold():
+                return ""
+            try:
+                cwd_move.resolve_destination(
+                    intent.destination_cwd, effective_cwd=intent.destination_cwd
+                )
+            except cwd_move.CwdMoveRefused:
+                logger.warning(
+                    "queued move: session %s stopped with its move to %s still queued; "
+                    "that directory is gone, so the request waits for the next runtime",
+                    session_id,
+                    intent.destination_cwd,
+                )
+                return ""
+            if cwd_move.accept_handoff(root, session_id, intent) is None:
+                return ""
+            logger.info(
+                "queued move: session %s stopped before its idle point; its move to %s "
+                "is handed to the next engage",
+                session_id,
+                intent.destination_cwd,
+            )
+            return "handoff"
+        except Exception:  # noqa: BLE001 -- a teardown step must not fail the run
+            logger.warning(
+                "queued move: could not hand off at stop for %s",
+                getattr(self._record, "session_id", "?"),
+                exc_info=True,
+            )
+            return ""
+
     def _cwd_move_predicted_hold(self) -> str:
         """The reason this runtime could NEVER act on a cwd move, or ``""``.
 
@@ -9343,11 +9697,7 @@ class RuntimeServer:
         and the next engage of any kind boots there, so the same fact only decides
         WHICH retirement shape is taken — see :meth:`_apply_queued_cwd_move`.
         """
-        if not callable(getattr(self._handle, "may_refresh", None)) or not callable(
-            getattr(self._handle, "begin_retire", None)
-        ):
-            return "host_cannot_restart"
-        return ""
+        return _cwd_move_host_hold(self._handle)
 
     def _cwd_move_successor_guaranteed(self) -> bool:
         """Whether some live viewer will adopt the destination and re-engage.
@@ -9388,24 +9738,29 @@ class RuntimeServer:
         which a runtime-wide memo got wrong (agent review round 2, m-a). The
         watcher ticks twice a second; nothing here runs again until the reason
         changes.
+
+        THE MEMO IS WRITTEN BEHIND THE JOURNAL, never ahead of it
+        (:func:`_record_cwd_move_hold`), so it cannot claim a notice that was
+        never recorded. What bounds the retries that order would otherwise
+        allow is ``_cwd_move_hold_attempted``, below.
         """
         if intent.blocked_reason == reason:
             return
-        updated = cwd_move.mark_blocked(root, self._record.session_id, reason)
-        if updated is None:
+        attempt = (str(intent.request_id), reason)
+        if self._cwd_move_hold_attempted == attempt:
             return
-        logger.warning(
-            "queued move: holding session %s in %s; moving to %s is blocked (%s)",
+        # Set BEFORE the awaits, and whatever they answer: this runtime tries a
+        # given hold once. The marker is written only behind a journal row that
+        # landed (``_record_cwd_move_hold``), so without this a failing journal
+        # would repaint the notice at the watcher's rate.
+        self._cwd_move_hold_attempted = attempt
+        await _record_cwd_move_hold(
+            self._handle,
+            root,
             self._record.session_id,
-            updated.source_cwd or "?",
-            updated.destination_cwd,
+            intent,
             reason,
-        )
-        from local_operator.tools.builtin import sessions_move_hold_sentence
-
-        await self._announce_cwd_move(
-            sessions_move_hold_sentence(reason, updated.destination_cwd),
-            f"cwd move held ({reason}): {updated.destination_cwd}",
+            hop_fallback=self._handle_call_on_session_loop,
         )
 
     async def _announce_cwd_move_expired(self, intent: Any) -> None:
@@ -9422,50 +9777,18 @@ class RuntimeServer:
             f"cwd move expired: {intent.destination_cwd}",
         )
 
-    async def _announce_cwd_move(self, text: str, raw: str) -> None:
+    async def _announce_cwd_move(self, text: str, raw: str) -> bool:
         """Tell the USER now and the AGENT at its next turn. Never raises.
 
-        THE SAME PAIR ``note_update_failed`` uses, for the same reason: a hold
-        nobody hears about is the silent failure the hold exists to prevent.
-        ``queue_notice`` paints on every attached viewer (after the running
-        turn's answer when one is running), and ``journal_incident`` lands in the
-        live context — parked to the next boundary mid-turn — and the transcript,
-        so the next open replays it when nobody was watching.
-
-        BOTH RUN ON THE LOOP THAT OWNS THE SESSION, never on this runtime's
-        thread: ``journal_incident`` takes the transcript's lock, which is bound
-        to the session's loop, and taking it from the registrant thread failed
-        the session's OWN turn persistence ("bound to a different event loop",
-        QA round 3, Q5 — intermittent, 1/5 runs on an embedded ``OperatorApp``).
-        A handle that offers ``call_on_session`` is asked to run the call there:
-        ``TuiSessionHandle`` (whose loop is the app's and which publishes no
-        ``session_loop``, so the ordinary hop would run it INLINE here) and
-        ``ServingSessionHandle`` (which hops to its published loop). Any other
-        handle — a reduced host — goes through the ordinary hop.
+        The pair, its loop discipline and the meaning of the answer are
+        :func:`_announce_cwd_move_on`'s — shared with the boot pass
+        (:func:`hold_unreachable_cwd_move_at_boot`), which announces the same
+        hold before this runtime exists. Here the reduced-host fallback is the
+        runtime's ordinary hop to the session's loop.
         """
-        hop = getattr(self._handle, "call_on_session", None)
-
-        async def on_session(name: str, *args: Any, **kwargs: Any) -> None:
-            if callable(hop):
-
-                def call(session: Any) -> Any:
-                    method = getattr(session, name, None)
-                    return method(*args, **kwargs) if callable(method) else None
-
-                await cast(Callable[[Callable[[Any], Any]], Awaitable[Any]], hop)(call)
-                return
-            method = getattr(getattr(self._handle, "_session", None), name, None)
-            if callable(method):
-                await self._handle_call_on_session_loop(method, *args, **kwargs)
-
-        try:
-            await on_session("queue_notice", text, "warning")
-        except Exception:  # noqa: BLE001 -- a notice never breaks the runtime
-            logger.debug("queued move: could not paint the notice", exc_info=True)
-        try:
-            await on_session("journal_incident", raw, rendered=f"[session incident] {text}")
-        except Exception:  # noqa: BLE001 -- the log line above is the record
-            logger.debug("queued move: could not journal the notice", exc_info=True)
+        return await _announce_cwd_move_on(
+            self._handle, text, raw, hop_fallback=self._handle_call_on_session_loop
+        )
 
     async def _queued_move_watch(self) -> None:
         """Watch for the queued move's safe point; then pause, announce, retire.

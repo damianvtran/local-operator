@@ -34,8 +34,12 @@ async def _type_and_submit(pilot, text: str) -> None:
     for char in text:
         await pilot.press({" ": "space", "/": "slash"}.get(char, char))
     await pilot.pause()
-    # First Enter accepts the picker's highlighted row, second Enter runs it:
-    # exactly the keystrokes the review reproduced the defect with.
+    # The keystrokes the review reproduced the defect with (Enter, Enter). An
+    # id typed IN FULL is unambiguous, so the FIRST Enter already completes and
+    # runs it (the editor's picker Enter rule, D16); only an ambiguous prefix
+    # needs the second. In a real flow that second Enter lands on the empty
+    # paste-key prompt and cancels it; here ``_login_flow`` is a recorder, so it
+    # lands nowhere and the assertion reads only which provider was started.
     await pilot.press("enter")
     await pilot.pause()
     await pilot.press("enter")

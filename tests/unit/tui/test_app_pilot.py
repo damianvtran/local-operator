@@ -74,6 +74,7 @@ from local_operator.tui.widgets.transcript import (
 )
 from local_operator.tui.widgets.welcome import WelcomeView
 from tests.unit.tui.conftest import (
+    BOOT_DEADLOCK_GUARD_S,
     await_session_boot,
     caret_cells,
     chevron_colour,
@@ -3437,10 +3438,63 @@ async def test_session_disposed_on_exit() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
+        # The app can only dispose a session it HOLDS, and it holds none until
+        # the boot worker has adopted it. One ``pilot.pause()`` does not join
+        # that worker (its first hop is the import warm-up THREAD): on a loaded
+        # shard ``/exit`` landed first, boot was cancelled before the factory
+        # had even been called, and ``session.disposed`` was read off an object
+        # the app never received (#5060 gate 48528822073, test (3.13, 1)). That
+        # is the app being right and this test measuring nothing -- see
+        # ``test_exit_before_the_factory_runs_builds_no_session`` below.
+        await await_session_boot(app)
+        assert app._session is session
         await pilot.press("slash", "e", "x", "i", "t", "enter")
         await pilot.pause()
+        assert not app.is_running
+    # Read after the block on purpose: leaving ``run_test`` awaits the app's own
+    # shutdown, ``on_unmount`` included, which is where dispose is awaited.
     assert session.disposed
+
+
+@pytest.mark.asyncio
+async def test_exit_before_the_factory_runs_builds_no_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quitting during the import warm-up cancels boot BEFORE the factory is called.
+
+    The interleaving behind ``test_session_disposed_on_exit``'s flake, held open
+    with a gate instead of left to runner load. Nothing was built, so there is
+    nothing to dispose and nothing leaked: the property is that the factory was
+    never called, not that some object the test happens to hold was torn down.
+    """
+    import threading
+
+    from local_operator import session_factory
+
+    release = threading.Event()
+    monkeypatch.setattr(
+        session_factory, "warm_session_imports", lambda: release.wait(BOOT_DEADLOCK_GUARD_S)
+    )
+    session = FakeSession()
+    built: list[FakeSession] = []
+
+    async def factory() -> FakeSession:
+        built.append(session)
+        return session
+
+    app = OperatorApp(factory)
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert app._session is None  # boot is parked in the warm-up thread
+            await pilot.press("slash", "e", "x", "i", "t", "enter")
+            await pilot.pause()
+            assert not app.is_running
+    finally:
+        release.set()  # never leave the warm-up thread parked past the test
+    assert built == []
+    assert app._session is None
+    assert not session.disposed
 
 
 # --- keybinding pilot tests (TUI-026) -------------------------------------

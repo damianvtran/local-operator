@@ -3925,6 +3925,11 @@ class SubagentComms:
                 "label": f"{spec.provider}/{spec.model_id}",
                 "requested_label": "",
             }
+            # Like the parent snapshot, use the name already resolved for this
+            # spec. Keep the selector for routing, and don't guess a name for
+            # settled children whose retained selector may be a different route.
+            if spec.display_name.strip():
+                model["display_name"] = spec.display_name
             effort = str(spec.reasoning_effort or "")
             choices = [str(rung) for rung in (spec.reasoning_efforts or ())]
             audio_capable = bool(getattr(spec, "supports_audio_input", False))

@@ -181,6 +181,7 @@ from local_operator.mcp.verbs import _home_relative
 from local_operator.model.effort import (
     configured_effort,
     next_effort,
+    resolve_configured_effort_in,
     resolve_effort_in,
 )
 from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
@@ -48737,7 +48738,7 @@ class OperatorApp(App[None]):
             # re-selects the model the fallback displaced — see
             # ``Session.set_model``.
             #
-            # Two sibling paths, and which one runs is the D2/D7 split:
+            # Which path runs is the D2/D7 split:
             #   * the persist form carries the CLAMPED saved rung, so saved and
             #     running agree (an Anthropic session whose `high` is only the
             #     seeded default must not store `high` while the band reads
@@ -48748,17 +48749,14 @@ class OperatorApp(App[None]):
             #   * the ordinary switch keeps the REMEMBERED-choice path, which
             #     deliberately FORGETS a pick the new model cannot take — that
             #     behaviour is pinned, and the clamp is a sibling for the case
-            #     where dropping the value silently is the failure.
-            if persist_default:
-                live_spec = self._spec_with_clamped_effort(spec, saved_effort or None)
-            elif apply_effort_override:
-                live_spec = self._spec_with_clamped_effort(spec, override_effort)
+            #     where dropping the value silently is the failure. A deliberate
+            #     entry into Radient Auto resets the choice instead.
+            if persist_default or apply_effort_override:
+                level = (saved_effort or None) if persist_default else override_effort
+                live_spec = self._spec_with_clamped_effort(spec, level)
+                session.set_model(self._spec_with_chosen_fast_mode(live_spec), explicit=True)
             else:
-                live_spec = self._spec_with_chosen_effort(spec)
-            session.set_model(
-                self._spec_with_chosen_fast_mode(live_spec),
-                explicit=True,
-            )
+                self._switch_model_with_chosen_effort(session, spec, _rehome=_rehome)
             self._probe_quota_after_switch(session)
             # A text-only model renders the history WITHOUT its images (see
             # ``Session._render_history``), so the estimate painted for the
@@ -48789,7 +48787,7 @@ class OperatorApp(App[None]):
         # live spec actually carries, read BACK from the spec so a target with no
         # ladder clears the choice rather than remembering a level it cannot
         # express. The ordinary switch leaves `_effort_choice` to
-        # `_spec_with_chosen_effort`, which owns it.
+        # `_switch_model_with_chosen_effort`, which owns it.
         if persist_default and not write_only:
             self._effort_choice = saved_effort or None
         elif apply_effort_override:
@@ -49868,6 +49866,11 @@ class OperatorApp(App[None]):
         NEAREST rung (ties downward) instead of being discarded, and a target
         with no ladder at all leaves the spec unchanged.
 
+        The STANDING-level rule applies (``resolve_configured_effort_in``): a
+        route whose own seed is a sentinel (Radient ``auto``) keeps it, so
+        ``/model saved`` and ``/model default radient/auto`` land where a fresh
+        boot of the same config lands (PR #5048 round 2, MINOR-a).
+
         ``requested=None`` is a no-op in practice: on every route that reaches
         this with no value, ``reasoning_default_effort == reasoning_effort`` at
         build time, so the resolver returns the level the spec already carries
@@ -49875,7 +49878,7 @@ class OperatorApp(App[None]):
         the resolver's own answer is the correct one when a caller does pass a
         ``None`` onto a spec whose two fields disagree.
         """
-        resolved = resolve_effort_in(
+        resolved = resolve_configured_effort_in(
             tuple(getattr(spec, "reasoning_efforts", ()) or ()),
             getattr(spec, "reasoning_default_effort", None),
             requested,
@@ -49883,6 +49886,40 @@ class OperatorApp(App[None]):
         if resolved is None or resolved == getattr(spec, "reasoning_effort", None):
             return spec
         return spec.model_copy(update={"reasoning_effort": resolved})
+
+    def _switch_model_with_chosen_effort(
+        self, session: Any, spec: Any, *, _rehome: bool = False
+    ) -> None:
+        """Apply a model switch (including the phone's `/model` hop).
+
+        A sign-in repair uses the same switch path but is not a new user choice:
+        keep carrying a supported effort instead of resetting it to Auto.
+        """
+        from local_operator.model.configure import is_switch_into_auto_router
+        from local_operator.model.effort import AUTO_EFFORT
+
+        current = getattr(session, "model", None)
+        if (
+            not _rehome
+            and getattr(spec, "reasoning_default_effort", None) == AUTO_EFFORT
+            and AUTO_EFFORT in spec.reasoning_efforts
+            and is_switch_into_auto_router(
+                (current.provider, current.model_id) if current is not None else None,
+                spec.provider,
+                spec.model_id,
+            )
+        ):
+            # Withdraw both the owner's durable choice and the terminal's local
+            # memory; otherwise it would reappear on the next ordinary switch.
+            session.set_model(
+                self._spec_with_chosen_fast_mode(spec), explicit=True, effort_choice=None
+            )
+            self._effort_choice = None
+            return
+        session.set_model(
+            self._spec_with_chosen_fast_mode(self._spec_with_chosen_effort(spec)),
+            explicit=True,
+        )
 
     def _spec_with_chosen_effort(self, spec: Any) -> Any:
         """``spec`` carrying the level the user picked, when the model takes it.
@@ -63059,10 +63096,7 @@ class OperatorApp(App[None]):
         # label — same reason as in ``_cmd_model``: a ``AttachedSession`` applies
         # ``set_model`` asynchronously and its label follows the owner's sync.
         new_label = f"{spec.provider}/{spec.model_id}"
-        session.set_model(
-            self._spec_with_chosen_fast_mode(self._spec_with_chosen_effort(spec)),
-            explicit=True,
-        )
+        self._switch_model_with_chosen_effort(session, spec)
         self._probe_quota_after_switch(session)
         self._effort_refusal_shown = None
         self._warm_usage_background()
@@ -66569,6 +66603,33 @@ class OperatorApp(App[None]):
             self._announce_on_splash(
                 message.text, message.kind, headline=getattr(message, "headline", "") or None
             )
+            return
+        if message.code in {
+            "tui.notices.plugin_oauth_waiting_tui",
+            "tui.notices.plugin_oauth_waiting_desktop",
+        } and message.params.get("provider") in ("Gmail", "Outlook"):
+            from local_operator.i18n.messages import render_record
+            from local_operator.i18n.text import active_locale
+            from local_operator.tui.i18n_status import (
+                technical_literal_spans,
+                technical_parameter_spans,
+                wrapped_display_rows,
+            )
+
+            # This handoff asks the user to act. Draw it at note weight, outside
+            # the tool ledger, and resolve against this terminal's locale.
+            record = render_record(message.code, message.params, locale=active_locale())
+            spans = technical_parameter_spans(record, message.params, ("provider",))
+            spans += technical_literal_spans(record, ("Ctrl+C",))
+
+            def display_rows(_raw: str, cells: int) -> list[str] | None:
+                return (
+                    wrapped_display_rows(record, cells, spans)
+                    if record.source_locale == "ur"
+                    else None
+                )
+
+            self._append_block(NoticeBlock(record.text, "note", display_rows=display_rows))
             return
         self._append_block(NoticeBlock(message.text, message.kind))
 

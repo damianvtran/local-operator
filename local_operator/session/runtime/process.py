@@ -6421,7 +6421,10 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # Deferred for startup cost, not to break a cycle: importing the owned
     # handle pulls the composition root, and `python -m` on this module must
     # not pay for it before the log file is configured in main().
-    from local_operator.session.runtime.server import RuntimeServer
+    from local_operator.session.runtime.server import (
+        RuntimeServer,
+        hold_unreachable_cwd_move_at_boot,
+    )
     from local_operator.session.runtime.serving import (
         ServingSessionHandle,
         spawn_owned_session,
@@ -6550,6 +6553,19 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # able to READ what the boot wrote). Draining after it would race the
     # engaging caller's own prompt and deliver a note written minutes ago after
     # one written just now.
+    # A MOVE THAT DID NOT HAPPEN IS SAID BEFORE ANYTHING IS ADMITTED. The engage
+    # that started this process may have withdrawn a recorded handoff because
+    # its destination is gone (``cwd_move.spawn_cwd_for_session``), which is why
+    # the session is here, in its old directory, under a transcript whose last
+    # word on the subject is "the next start is in the new one". The drain
+    # below is the first thing that can open a turn, so the hold is journalled
+    # into the live context ahead of it — awaited, on this loop — rather than
+    # left to the move watcher's first tick, which nothing ordered before that
+    # turn's first request (agent review round 1, MAJOR-1). No marker, one
+    # failed read; never raises.
+    await hold_unreachable_cwd_move_at_boot(
+        handle, str(getattr(getattr(handle, "_session", None), "session_id", "") or resume or "")
+    )
     # Ordinary boot admissions get first refusal, but a new automatic job
     # turn must not hold the boot socket (or its watchdog) behind a provider.
     # The live inbox watcher inherits the same obligation after publication.

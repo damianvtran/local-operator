@@ -7,6 +7,7 @@ client comes from a monkeypatched resolver.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -15,12 +16,17 @@ from typing import Any
 import pytest
 
 from local_operator import cli
+from local_operator.agent_shell import AGENT_SHELL_ENV
 from local_operator.config import ConfigManager
 from local_operator.hub_org import cli as hub_org_cli
 from local_operator.hub_org import eligibility
+from local_operator.hub_org import pull as pull_mod
+from local_operator.hub_sync import apply_origin
+from local_operator.hub_sync import provenance as prov
 from local_operator.providers.radient_credentials import configured_radient_base_url
+from local_operator.teams import TeamEditFields, TeamRegistry
 
-from .hub_org.test_pull import SKILL_ID, TENANT, FakeOrgHub, _skill_doc
+from .hub_org.test_pull import SKILL_ID, TEAM_ID, TENANT, FakeOrgHub, _skill_doc
 
 
 @pytest.fixture(autouse=True)
@@ -273,6 +279,78 @@ def test_adopt_link_via_the_cli_keeps_the_local_bytes(_isolated: Path, member_hu
     args = cli.build_cli_parser().parse_args(["hub", "org", "pull", "--yes", "--json"])
     assert hub_org_cli.command(args, _isolated) == 0
     assert (folder / "SKILL.md").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("present", "options"),
+    [(True, []), (True, ["--on-conflict", "adopt"]), (False, ["--no-subscribe"])],
+)
+def test_agent_org_pull_cannot_create_or_activate_a_team_link(
+    _isolated: Path, member_hub, present: bool, options: list[str], monkeypatch, capsys
+) -> None:
+    teams = TeamRegistry(_isolated)
+    if present:
+        teams.create_team(
+            TeamEditFields(name="org-team", manager="reviewer", instructions="Local.")
+        )
+    member_hub.teams[TEAM_ID] = {
+        "id": TEAM_ID,
+        "tenant_id": TENANT,
+        "name": "org-team",
+        "description": "",
+        "manager": "reviewer",
+        "members": [],
+        "instructions": "Hub.",
+    }
+    config = _isolated / "config.yml"
+    config_before = config.read_bytes() if config.exists() else None
+
+    def stored_rows() -> list[dict[str, Any]]:
+        registry = TeamRegistry(_isolated)
+        return [registry.get_team(row.id).model_dump(mode="json") for row in registry.list_teams()]
+
+    rows_before = stored_rows()
+    real = pull_mod.pull_all
+    triggers = []
+
+    def observe(*args: Any, **kwargs: Any) -> Any:
+        origin = apply_origin.current()
+        assert origin is not None
+        triggers.append(origin.trigger)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pull_mod, "pull_all", observe)
+    args = cli.build_cli_parser().parse_args(
+        ["hub", "org", "pull", "--kind", "team", "--yes", "--json", *options]
+    )
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+    assert hub_org_cli.command(args, _isolated) == 1
+    denied = json.loads(capsys.readouterr().out)["items"][0]
+    assert denied["outcome"] == "failed"
+    assert "Ask the operator to run this command themselves" in denied["detail"]
+    assert prov.iter_baselines(_isolated) == []
+    assert stored_rows() == rows_before
+    assert (config.read_bytes() if config.exists() else None) == config_before
+    assert not list((_isolated / "hub" / "backups").glob("team-*"))
+
+    monkeypatch.delenv(AGENT_SHELL_ENV)
+    assert hub_org_cli.command(args, _isolated) == 0
+    capsys.readouterr()
+    (record,) = prov.iter_baselines(_isolated)
+    assert record.identity is not None
+    baseline = prov.baseline_path(_isolated, "team", record.local_id)
+    before = baseline.read_bytes()
+    policy_before = apply_origin.team_subscription(_isolated, record.local_id)
+    assert policy_before is not None
+    assert policy_before["subscribed"] == ("--no-subscribe" not in options)
+
+    # An already-linked pull may still report the link, without changing it.
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+    assert hub_org_cli.command(args, _isolated) == 0
+    assert json.loads(capsys.readouterr().out)["items"][0]["outcome"] == "already-linked"
+    assert baseline.read_bytes() == before
+    assert apply_origin.team_subscription(_isolated, record.local_id) == policy_before
+    assert triggers == ["cli-agent", "cli", "cli-agent"]
 
 
 def test_last_sync_time_is_humanized(_isolated: Path, member_hub, capsys) -> None:

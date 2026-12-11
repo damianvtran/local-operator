@@ -325,7 +325,8 @@ def test_the_message_summarises_overflow_and_clips_user_text() -> None:
     message = proactive.compose_trigger_message(instances, overflow=3)
     assert "and 3 more stale project(s)." in message
     assert "x" * 400 not in message  # clipped, never the raw field
-    assert "message each linked session" in message
+    assert "session verify and record closure" in message
+    assert "live ownership, policy, review/CI and holds" in message
     assert "do not update the records yourself" in message
 
 
@@ -429,7 +430,8 @@ def test_compose_trigger_message_renders_enriched_fields_and_legacy_fallback() -
     assert "ab12cd34ef56 (live, busy, idle 2m)" in message
     assert "deadbeef0001 (wedged)" in message
     assert "legacy-id" in message
-    assert "message each linked session" in message
+    assert "session verify and record closure" in message
+    assert "live ownership, policy, review/CI and holds" in message
     assert "do not update the records yourself" in message
     assert "without expanding scope" in message
     assert "Actively unblock" in message

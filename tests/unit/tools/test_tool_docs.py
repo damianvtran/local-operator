@@ -376,7 +376,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (pending sign-in handoff, session a64fec9430f3): 1222 -> 1253
     # (+31), the `browser_handoff` field that keys a tab hold to one ask.
     # Measured through this test's own printed table; no other entry moved.
-    "ask": 1253,
+    "ask": 1306,
     "ask_withdraw": 389,
     # 295 -> 308 (highlights deliverables, #3392): the new ``deliver`` parameter
     # ("Files to show.") -- re-measured via this test's own print; bash is the only
@@ -748,7 +748,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
     # remediation trimmed the wire schema descriptions: 297 -> 182.
-    "harness_import": 182,
+    # Bulk selection re-measured at 217; read pagination adds two fields and
+    # concise help (217 -> 261). No other canonical count moved.
+    "harness_import": 261,
     # 675 -> 673 (child-attribution v1): the ``message`` field description was
     # rewritten to say that pause/cancel RECORD it as the stop reason. The new
     # wording is SHORTER than the old ("Body. Required for send/ask/steer/resume;
@@ -778,7 +780,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # 558 -> 650 (integrations update_channel): adds ``update_channel`` op plus
     # ``wake_min_severity``, ``configured_mentions``, and
     # ``allow_deterministic_runbooks`` fields.
-    "integrations": 650,
+    # 650 -> 678 (PR #5122, 76b3e79fe530): adds ``update_app`` to the purpose and
+    # op enum and updates existing ``name``/``description`` help, including that
+    # an empty description clears it. Only this row moved in the isolated
+    # canonical cl100k_base render.
+    "integrations": 678,
     # 350 -> 351 (video phase, 2026-10-10): the ``jobs`` description now says
     # "(task/bash/video)" — the video job type is a model-visible part of what
     # ``op='list'`` shows. One token, re-measured.
@@ -833,6 +839,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # inbox contract and badge-silent ``low`` semantics.
     "notify": 251,
     "patience": 330,
+    # Deferred native setup; measured by this test's printed table.
+    "plugins": 241,
     # RE-MEASURED 2026-10-20 (evidence-attachment discoverability): ``project``
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
     # names its occasion (frame/chart/log) and the copy-and-limit contract;

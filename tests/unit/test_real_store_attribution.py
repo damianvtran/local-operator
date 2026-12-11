@@ -18,6 +18,7 @@ import inspect
 import json
 import os
 import shutil
+import sys
 import time
 import types
 from pathlib import Path
@@ -342,7 +343,119 @@ def test_wrapped_remover_still_refuses_the_protected_store(
     store = _store(tmp_path / "s")
     module = _conftest_copy(monkeypatch, store)
     original = getattr(shutil.rmtree, "__wrapped__", shutil.rmtree)
-    guarded = module._guarded(original, positions=(0,))
+    guarded = module._guarded(original, paths=("path",), dir_fds=("dir_fd",))
     with pytest.raises(module.RealStoreTouched):
-        guarded(store / "s1")
+        guarded(path=store / "s1")
     assert (store / "s1").is_dir()
+
+
+@pytest.mark.parametrize("operation", ["unlink", "rmdir"])
+@pytest.mark.parametrize("supported", [True, False], ids=["native-dir-fd", "unsupported"])
+def test_wrapped_os_remover_preserves_capability_and_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, supported: bool
+) -> None:
+    store = _store(tmp_path / "s")
+    module = _conftest_copy(monkeypatch, store)
+    current = getattr(os, operation)
+    original = getattr(current, "__wrapped__", current)
+    # Exercise both capability states on every host, without changing the
+    # caller's process-wide platform metadata past this test.
+    native = {original} if supported else set()
+    monkeypatch.setattr(os, "supports_dir_fd", native.copy())
+    guarded = module._guarded(original, paths=("path",), dir_fds=("dir_fd",))
+    advertised = supported and sys.platform in {"linux", "darwin"}
+    assert os.supports_dir_fd == (native | {guarded} if advertised else native)
+    assert module._guarded(original, paths=("path",)) not in os.supports_dir_fd
+
+    protected = store / "disposable"
+    if operation == "unlink":
+        protected.write_text("sentinel")
+    else:
+        protected.mkdir()
+    with pytest.raises(module.RealStoreTouched, match="real session store"):
+        guarded(path=protected, dir_fd=-1)  # an absolute operand ignores the descriptor
+    assert protected.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"} or os.unlink not in os.supports_dir_fd,
+    reason="needs native directory descriptors with path lookup",
+)
+@pytest.mark.parametrize("operand", ["unlink", "symlink-entry", "rename-source", "rename-target"])
+def test_guard_refuses_the_protected_descriptor_operand_without_mutating_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operand: str
+) -> None:
+    store = _store(tmp_path / "s")
+    module = _conftest_copy(monkeypatch, store)
+    monkeypatch.chdir(tmp_path)
+
+    def no_mutation(*_args, **_kwargs):
+        pytest.fail("the protected operand reached the mutation delegate")
+
+    sentinel = store / "disposable"
+    sentinel.write_text("sentinel")
+    unrelated = tmp_path / sentinel.name
+    unrelated.write_text("other namespace")
+    if operand == "symlink-entry":
+        sentinel = store / "link"
+        sentinel.symlink_to(unrelated)
+
+    protected_fd = os.open(store, os.O_RDONLY)
+    try:
+        with pytest.raises(module.RealStoreTouched, match="real session store"):
+            if operand.startswith("rename"):
+                guarded = module._guarded(
+                    no_mutation, paths=("src", "dst"), dir_fds=("src_dir_fd", "dst_dir_fd")
+                )
+                if operand == "rename-source":
+                    guarded(sentinel.name, unrelated, src_dir_fd=protected_fd)
+                else:
+                    guarded(src=unrelated, dst=os.fsencode(sentinel.name), dst_dir_fd=protected_fd)
+            else:
+                guarded = module._guarded(no_mutation, paths=("path",), dir_fds=("dir_fd",))
+                guarded(Path(sentinel.name), dir_fd=protected_fd)
+    finally:
+        os.close(protected_fd)
+    assert sentinel.read_text() == ("other namespace" if operand == "symlink-entry" else "sentinel")
+    assert unrelated.read_text() == "other namespace"
+
+
+def test_guard_refuses_an_unverifiable_directory_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _conftest_copy(monkeypatch, _store(tmp_path / "s"))
+
+    def no_mutation(*_args, **_kwargs):
+        pytest.fail("an unverified operand reached the mutation delegate")
+
+    guarded = module._guarded(no_mutation, paths=("path",), dir_fds=("dir_fd",))
+    with pytest.raises(module.RealStoreTouched, match="cannot verify directory descriptor"):
+        guarded("disposable", dir_fd=-1)
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"} or os.unlink not in os.supports_dir_fd,
+    reason="needs native directory descriptors with path lookup",
+)
+def test_guard_forwards_authorized_descriptor_relative_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path / "s")
+    module = _conftest_copy(monkeypatch, store)
+    monkeypatch.chdir(store)
+    (store / "disposable").write_text("sentinel")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "disposable").write_text("unrelated fixture")
+    original = getattr(os.unlink, "__wrapped__", os.unlink)
+    monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd.copy())
+    guarded = module._guarded(original, paths=("path",), dir_fds=("dir_fd",))
+    assert guarded in os.supports_dir_fd
+
+    directory = os.open(scratch, os.O_RDONLY)
+    try:
+        guarded("disposable", dir_fd=directory)
+    finally:
+        os.close(directory)
+    assert not (scratch / "disposable").exists()
+    assert (store / "disposable").read_text() == "sentinel"

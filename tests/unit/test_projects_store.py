@@ -20,6 +20,7 @@ from typing import Any, get_args
 
 import pytest
 
+from local_operator import projects
 from local_operator.projects import (
     _ATTACHMENT_KINDS,
     _MAX_ROWS,
@@ -393,14 +394,26 @@ def test_a_near_identical_resend_is_an_update_not_a_refresh(
     assert outcome.project.progress_refreshed_at is None
 
 
-def test_clearing_progress_clears_the_freshness_pair(store: ProjectRegistry) -> None:
+def test_clearing_progress_does_not_restart_the_creation_window(
+    store: ProjectRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created_at = 1_700_000_000.0
+    now = created_at
+    monkeypatch.setattr(projects, "_utc_now", lambda: now)
     project = create(store)
-    store.update_project(project.id, ProjectEdit(progress="done"), reporter=SESSION_A)
+    window = PROJECT_PROGRESS_STALE_S
+    now += window + 1
+    reported = store.update_project(project.id, ProjectEdit(progress="done"), reporter=SESSION_A)
+    assert not progress_is_stale(reported.project, now=now, window=window)
+
     cleared = store.update_project(project.id, ProjectEdit(progress=""), reporter=SESSION_A)
-    assert cleared.project.progress == ""
-    assert cleared.project.progress_updated_at is None
-    assert cleared.project.progress_reported_by == ""
-    assert progress_is_stale(cleared.project)
+    row = ProjectRegistry(store.config_dir).get_project(project.id)
+    assert row == cleared.project
+    assert row.progress == "" and row.progress_updated_at is None
+    assert row.progress_reported_by == ""
+    assert [entry.text for entry in row.updates] == ["done"]
+    assert row.created_at == created_at and row.updated_at == now
+    assert progress_is_stale(row, now=now, window=window)
 
 
 def test_status_done_stamps_completion_only_on_the_transition(store: ProjectRegistry) -> None:
@@ -549,7 +562,7 @@ def test_the_view_reports_unknown_as_null_never_zero(
     }
     assert row["subagents"] is None
     assert row["todos"] is None
-    assert view["progress_stale"] is True
+    assert view["progress_stale"] is False
 
 
 def test_the_view_reads_title_roster_and_the_newest_todo_snapshot(
@@ -733,11 +746,12 @@ def test_the_staleness_window_reads_the_configured_hours(
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
     monkeypatch.setenv("HOME", str(home))
 
-    project = create(store, progress="still true")
+    project = create(store)
     row = store.get_project(project.id)
-    stamp = row.progress_updated_at
-    assert stamp is not None
+    stamp = row.created_at
+    assert row.progress_updated_at is None and row.updates == []
     assert not progress_is_stale(row, now=stamp + 2 * 3600 - 60)
+    assert not progress_is_stale(row, now=stamp + 2 * 3600)
     assert progress_is_stale(row, now=stamp + 2 * 3600 + 60)
 
     # Removing the key restores the default through the same resolver.
@@ -782,8 +796,8 @@ def test_every_new_line_appends_to_the_history(store) -> None:
     second = store.update_project(project.id, ProjectEdit(progress="second"), reporter=SESSION_B)
     assert [update.text for update in second.project.updates] == ["first", "second"]
 
-    # A refresh of the SAME text on a stale record re-stamps freshness but
-    # appends nothing (no new report); a clear appends nothing either.
+    # A refresh of the SAME text records a check without changing content age
+    # or appending a report; a clear appends nothing either.
     path = store.projects_dir / f"{project.id}.json"
     payload = json.loads(path.read_text())
     payload["progress_updated_at"] = 0.0
@@ -1207,13 +1221,31 @@ def test_in_flight_statuses_can_read_stale(store, status) -> None:
     assert progress_is_stale(row, now=stale_moment)
 
 
-def test_never_reported_is_stale_for_every_in_flight_status(store) -> None:
-    for status in ("planning", "active", "qa", "validation"):
-        project = create(store, name=f"nr-{status}", status=status)
-        assert progress_is_stale(project), status
-    for status in ("paused", "done", "archived"):
-        project = create(store, name=f"nr-settled-{status}", status=status)
-        assert not progress_is_stale(project), status
+@pytest.mark.parametrize(
+    "status", ["planning", "active", "qa", "validation", "paused", "done", "archived"]
+)
+def test_only_in_flight_projects_go_stale_without_a_report(store, status) -> None:
+    project = create(store, status=status)
+    window = PROJECT_PROGRESS_STALE_S
+    assert not progress_is_stale(project, now=project.created_at, window=window)
+    assert progress_is_stale(project, now=project.created_at + window + 60, window=window) is (
+        status in projects.PROJECT_LIVE_STATUSES
+    )
+
+
+@pytest.mark.parametrize("legacy_created_at", [None, 0.0])
+def test_legacy_rows_without_creation_time_have_no_grace(store, legacy_created_at) -> None:
+    project = create(store)
+    path = store.projects_dir / f"{project.id}.json"
+    payload = json.loads(path.read_text())
+    if legacy_created_at is None:
+        payload.pop("created_at")
+    else:
+        payload["created_at"] = legacy_created_at
+    path.write_text(json.dumps(payload))
+    row = ProjectRegistry(store.config_dir).get_project(project.id)
+    assert row.created_at == 0.0 and row.updated_at == project.updated_at
+    assert progress_is_stale(row, now=project.created_at, window=PROJECT_PROGRESS_STALE_S)
 
 
 def test_lifecycle_rows_written_before_the_extension_still_load(store) -> None:
@@ -1458,12 +1490,13 @@ def test_projects_for_session_is_membership_of_either_list(store) -> None:
 
 
 def test_the_completion_check_never_fires_through_a_coordination_link(store) -> None:
-    store.create_project(
+    filed = store.create_project(
         ProjectEdit(name="filed", progress="old"), coordination_sessions=[SESSION_B]
     )
-    assert stale_projects_for_session(store, SESSION_B) == []
-    create(store, name="worked")  # no progress: stale by construction
-    assert [p.name for p in stale_projects_for_session(store, SESSION_A)] == ["worked"]
+    worked = create(store, name="worked")
+    moment = max(filed.created_at, worked.created_at) + PROJECT_PROGRESS_STALE_S + 60
+    assert stale_projects_for_session(store, SESSION_B, now=moment) == []
+    assert [p.name for p in stale_projects_for_session(store, SESSION_A, now=moment)] == ["worked"]
 
 
 def test_a_refresh_quiets_the_completion_check_for_one_window(store) -> None:
