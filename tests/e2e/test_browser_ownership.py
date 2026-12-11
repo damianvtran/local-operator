@@ -1580,7 +1580,7 @@ async def test_retired_pin_does_not_reopen_pending_handoff(
         assert HANDOFF_REFS_FIELD not in reloaded.record
         assert reloaded.reopenable_handoff() is None
         assert ask_id in {
-            row["ask_id"] for row in store.outstanding_asks(session.ask_queue.records())
+            row["ask_id"] for row in store.outstanding_asks(session.ask_queue().records())
         }
 
         followup = await _tool(session, "synthetic-followup", "browser", args)
@@ -1594,7 +1594,7 @@ async def test_retired_pin_does_not_reopen_pending_handoff(
             {"method": "open", "has_tab": False},
         ]
         assert ask_id in {
-            row["ask_id"] for row in store.outstanding_asks(session.ask_queue.records())
+            row["ask_id"] for row in store.outstanding_asks(session.ask_queue().records())
         }
     finally:
         await session.dispose()
