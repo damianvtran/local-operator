@@ -194,13 +194,15 @@ def _write_json(
 @contextlib.contextmanager
 def _signer_lifecycle_lock(config_dir: Path) -> Iterator[None]:
     """Serialize guided staging with disconnect, even if grant state is inaccessible."""
+    from local_operator.secrets.keys import secrets_dir
     from local_operator.vault_agent.trust import _file_lock
 
-    # Only guided publication and disconnect take this lock, always before
-    # grant then HWM. Neither ordinary grant nor trust updates may acquire it.
+    # Beside the encrypted store, the lock can be created for a pre-existing
+    # signer even when the separate grant/HWM directory is read-only. Guided
+    # publication and disconnect both take it before grant, then HWM.
     with (
         _SIGNER_LIFECYCLE_THREAD_LOCK,
-        _file_lock(vault_dir(config_dir) / _SIGNER_LIFECYCLE_LOCK_NAME),
+        _file_lock(secrets_dir(config_dir) / _SIGNER_LIFECYCLE_LOCK_NAME),
     ):
         yield
 

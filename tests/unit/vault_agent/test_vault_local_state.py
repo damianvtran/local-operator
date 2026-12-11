@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from local_operator.hub_org import eligibility as hub
+from local_operator.secrets.keys import secrets_dir
 from local_operator.vault_agent import cli, eligibility, keys, trust
 
 from ._v21_harness import EID_V2, NOW, TENANT_V2, VAULT_V2, FixtureAuthority
@@ -454,8 +455,9 @@ def test_refresh_refuses_legacy_after_concurrent_first_pin(config_dir, monkeypat
 def test_grant_lock_refuses_links_to_signer_lock(config_dir: Path, link: str) -> None:
     with eligibility._signer_lifecycle_lock(config_dir):
         pass
+    signer_lock = secrets_dir(config_dir) / eligibility._SIGNER_LIFECYCLE_LOCK_NAME
     directory = eligibility.vault_dir(config_dir)
-    signer_lock = directory / eligibility._SIGNER_LIFECYCLE_LOCK_NAME
+    directory.mkdir(exist_ok=True)
     grant_lock = directory / eligibility._GRANT_LOCK_NAME
     if link == "symlink":
         grant_lock.symlink_to(signer_lock)
@@ -476,6 +478,12 @@ def test_grant_lock_refuses_links_to_signer_lock(config_dir: Path, link: str) ->
         ("legacy", "truncated_sidecar"),
         ("legacy", "grant_revision"),
         ("legacy", "grant_lock_readonly"),
+        pytest.param(
+            "legacy",
+            "vault_dir_readonly",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions"),
+        ),
+        ("legacy", "signer_lock_unavailable"),
         ("embedded", "none"),
         ("embedded", "grant_lock_open"),
         ("embedded", "grant_revision"),
@@ -524,7 +532,15 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
     saved_grant = grant_path.read_bytes()
     saved_revision = revision_path.read_bytes()
     grant_lock = path.parent / eligibility._GRANT_LOCK_NAME
-    if fault == "grant_lock_readonly":
+    signer_lock = secrets_dir(config_dir) / eligibility._SIGNER_LIFECYCLE_LOCK_NAME
+    if fault in ("vault_dir_readonly", "signer_lock_unavailable"):
+        # An upgrade from manual enrollment has a real signer but no lifecycle lock.
+        assert keys.load_seed(EID_V2, config_dir) == SEED
+        assert not signer_lock.exists()
+        assert not (path.parent / signer_lock.name).exists()
+    if fault == "signer_lock_unavailable":
+        signer_lock.mkdir()
+    elif fault == "grant_lock_readonly":
         grant_lock.chmod(0o400)
     elif fault == "grant_lock_open":
         real_open = os.open
@@ -561,17 +577,41 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
     saved = path.read_bytes()
     sidecar_before = sidecar.read_bytes() if sidecar.exists() else None
 
-    lock_failed = fault in ("grant_lock_readonly", "grant_lock_open")
+    before_revision_write = fault in (
+        "grant_lock_readonly",
+        "grant_lock_open",
+        "vault_dir_readonly",
+        "signer_lock_unavailable",
+    )
     complete = (layout == "legacy" or fault == "none") and not (
-        lock_failed or fault == "grant_revision"
+        before_revision_write or fault == "grant_revision"
     )
     cleared = complete or fault == "stop_unlink"
     args = build_cli_parser().parse_args(["vault", "disconnect"])
-    assert cli.main(args) == (cli.EXIT_OK if complete else cli.EXIT_NOT_CONNECTED)
-    assert keys.load_seed(EID_V2, config_dir) is None
+    if fault == "vault_dir_readonly":
+        # The access directory cannot create a lock or revision temp file, but
+        # the encrypted signer's separate parent is still writable.
+        assert os.access(signer_lock.parent, os.W_OK)
+        path.parent.chmod(0o500)
+    try:
+        if fault == "vault_dir_readonly":
+            assert not os.access(path.parent, os.W_OK)
+        code = cli.main(args)
+        if fault == "vault_dir_readonly":
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o500
+    finally:
+        if fault == "vault_dir_readonly":
+            path.parent.chmod(0o700)
+    assert code == (cli.EXIT_OK if complete else cli.EXIT_NOT_CONNECTED)
+    signer_lock_failed = fault == "signer_lock_unavailable"
+    signer_erased = keys.load_seed(EID_V2, config_dir) is None
+    assert signer_erased == (not signer_lock_failed)
+    if fault == "vault_dir_readonly":
+        assert signer_lock.is_file()
+        assert not (path.parent / signer_lock.name).exists()
     captured = capsys.readouterr()
     assert eligibility.is_floor_pinned_gen2(config_dir)
-    if lock_failed:
+    if before_revision_write:
         assert revision_path.read_bytes() == saved_revision
         assert grant_path.read_bytes() == saved_grant
         assert cache_path.read_bytes() == cache_before
@@ -600,10 +640,13 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
         assert not captured.err
         assert not stop.exists()
     else:
-        assert captured.err.splitlines() == [
-            "Removed this machine's Vault agent key. Local Vault cleanup did not finish.",
-            *guidance,
-        ]
+        message = (
+            "Could not confirm removal of this machine's Vault agent keys. "
+            "Local Vault cleanup was not attempted."
+            if signer_lock_failed
+            else "Removed this machine's Vault agent key. Local Vault cleanup did not finish."
+        )
+        assert captured.err.splitlines() == [message, *guidance]
         assert not captured.out
         assert stop.read_bytes() == stop_before
     if cleared:
