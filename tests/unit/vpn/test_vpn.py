@@ -475,6 +475,280 @@ def test_coordinator_focus_deferral_and_force_override(tmp_path: Path) -> None:
     assert adapter.connect_calls == ["Corp Prod"]
 
 
+# ---------------------------------------------------------------------------
+# Bounded focus deferral (micro-pause after 120s, hard cap at 300s)
+# ---------------------------------------------------------------------------
+
+_FOCUS_DETAIL = "Deferred reconnect to avoid browser focus theft"
+_CONNECTED_DETAIL = "Vendor reports Connected; no route, DNS, or canary probes configured"
+
+
+class _FocusRig:
+    """Fake clock, idle time and vendor state driving one long-lived coordinator."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        idle: float | None = 0.4,
+        defer_on_unknown_idle: bool | None = None,
+    ) -> None:
+        self.clock = 0.0
+        self.idle: float | None = idle
+        self.state: dict[str, str] = {"Corp Prod": "NotConnected"}
+        self.connect_calls: list[str] = []
+        self.store = StateStore(tmp_path)
+        rig = self
+
+        class _Adapter:
+            provider_name = "aws-vpn-client"
+
+            def observe(self, profile_name: str) -> dict[str, Any]:
+                return {"status": rig.state.get(profile_name, "NotConnected")}
+
+            def request_connect(self, profile_name: str) -> dict[str, Any]:
+                rig.connect_calls.append(profile_name)
+                rig.state[profile_name] = "Connected"
+                return {"ok": True, "status": "Connected"}
+
+            def discover_profiles(self) -> list[dict[str, Any]]:
+                return []
+
+        def _sleep(seconds: float) -> None:
+            rig.clock += seconds
+
+        self.coord = VpnCoordinator(
+            store=self.store,
+            adapters={"aws-vpn-client": _Adapter()},
+            notify_fn=lambda *_: True,
+            idle_fn=lambda: rig.idle,
+            lock_screen_fn=lambda: False,
+            sleep_fn=_sleep,
+            monotonic_fn=lambda: rig.clock,
+            defer_on_unknown_idle=defer_on_unknown_idle,
+        )
+
+    def ensure(self, at: float, *, idle: Any = "keep", **kwargs: Any) -> Any:
+        self.clock = at
+        if idle != "keep":
+            self.idle = idle
+        kwargs.setdefault("defer_while_active_s", 20.0)
+        return self.coord.ensure(
+            ProfileRequirement(name="Corp Prod", profile_name="Corp Prod"),
+            auth_timeout_s=2.0,
+            **kwargs,
+        )
+
+    def episode(self) -> float | None:
+        return self.coord._focus_deferral_since.get("Corp Prod")
+
+    def last_connect_event(self) -> str:
+        events = [e for e in self.store.load()["events"] if e["kind"] == "connect_requested"]
+        return str(events[-1]["detail"])
+
+
+def test_focus_deferral_cap_reconnects_active_user_after_300s(tmp_path: Path) -> None:
+    rig = _FocusRig(tmp_path, idle=0.4)
+
+    for at, idle in ((0.0, 0.4), (119.0, 3.5), (120.0, 2.9), (299.0, 0.4)):
+        rep = rig.ensure(at, idle=idle)
+        assert rep.verdict == "disconnected", at
+        assert rep.detail.startswith(_FOCUS_DETAIL), at
+        assert rig.episode() == 0.0
+    assert rig.connect_calls == []
+
+    rep = rig.ensure(300.0, idle=0.4)
+    assert rig.connect_calls == ["Corp Prod"]
+    assert rep.verdict == "connected_unverified"
+    assert rep.detail == (
+        "Reconnecting after 300s focus deferral cap (deferred 300s; user active 0.4s ago); "
+        + _CONNECTED_DETAIL
+    )
+    assert "focus_escalation=cap deferred_s=300" in rig.last_connect_event()
+    assert rig.episode() is None
+
+    # The next drop starts a fresh episode: no instant re-escalation, and a
+    # Connected poll in between leaves no annotation behind.
+    assert rig.ensure(310.0).detail == _CONNECTED_DETAIL
+    rig.state["Corp Prod"] = "NotConnected"
+    rep = rig.ensure(400.0, idle=0.4)
+    assert rep.detail.startswith(_FOCUS_DETAIL)
+    assert rig.episode() == 400.0
+    assert rig.connect_calls == ["Corp Prod"]
+
+
+def test_focus_deferral_micro_pause_admits_reconnect_after_120s(tmp_path: Path) -> None:
+    rig = _FocusRig(tmp_path, idle=0.2)
+    assert rig.ensure(0.0).detail.startswith(_FOCUS_DETAIL)
+    # Before 120s a micro-pause is not enough; after it, idle >= 3s is.
+    assert rig.ensure(90.0, idle=10.0).detail.startswith(_FOCUS_DETAIL)
+    assert rig.ensure(150.0, idle=2.99).detail.startswith(_FOCUS_DETAIL)
+    assert rig.connect_calls == []
+
+    rep = rig.ensure(180.0, idle=3.0)
+    assert rig.connect_calls == ["Corp Prod"]
+    assert rep.detail == (
+        "Reconnecting on 3.0s input pause after 180s focus deferral (pause threshold 3s); "
+        + _CONNECTED_DETAIL
+    )
+    assert "focus_escalation=micro_pause deferred_s=180" in rig.last_connect_event()
+    assert rig.episode() is None
+
+
+def test_focus_deferral_threshold_below_micro_pause_keeps_plain_admission(
+    tmp_path: Path,
+) -> None:
+    # With a 2s threshold the micro-pause tier is min(2, 3) = 2s: the ordinary
+    # threshold already admits, so no escalation wording or event field appears.
+    rig = _FocusRig(tmp_path, idle=1.0)
+    assert rig.ensure(0.0, defer_while_active_s=2.0).detail.startswith(_FOCUS_DETAIL)
+    rep = rig.ensure(200.0, idle=2.0, defer_while_active_s=2.0)
+    assert rig.connect_calls == ["Corp Prod"]
+    assert rep.detail == _CONNECTED_DETAIL
+    assert "focus_escalation" not in rig.last_connect_event()
+    assert rig.episode() is None
+
+
+def test_focus_deferral_cap_never_overrides_sibling_busy(tmp_path: Path) -> None:
+    rig = _FocusRig(tmp_path, idle=0.1)
+    rig.state["Sibling"] = "WaitingForIdentity"
+    peers = ("Sibling",)
+
+    assert rig.ensure(0.0, peer_profiles=peers).detail.startswith(_FOCUS_DETAIL)
+    for at in (300.0, 330.0, 600.0):
+        rep = rig.ensure(at, peer_profiles=peers)
+        assert rep.verdict == "disconnected"
+        # Controlled static detail, unannotated, so the peer_busy category holds.
+        assert rep.detail == vpn_coordinator._PEER_CONNECT_DEFER_DETAIL
+        assert rig.episode() == 0.0, "the escalated episode must survive the sibling wait"
+    assert rig.connect_calls == []
+
+    rig.state["Sibling"] = "Connected"
+    rep = rig.ensure(630.0, peer_profiles=peers)
+    assert rig.connect_calls == ["Corp Prod"]
+    assert rep.detail.startswith(
+        "Reconnecting after 300s focus deferral cap (deferred 630s; user active 0.1s ago); "
+    )
+    assert rig.episode() is None
+
+
+def test_focus_deferral_episode_resets_when_deferral_stops_applying(tmp_path: Path) -> None:
+    rig = _FocusRig(tmp_path, idle=0.3)
+
+    # Connected (or recovering) ends the episode.
+    assert rig.ensure(0.0).detail.startswith(_FOCUS_DETAIL)
+    rig.state["Corp Prod"] = "Reconnecting"
+    assert rig.ensure(200.0).verdict == "recovering"
+    assert rig.episode() is None
+    rig.state["Corp Prod"] = "NotConnected"
+    assert rig.ensure(250.0).detail.startswith(_FOCUS_DETAIL)
+    assert rig.ensure(549.0).detail.startswith(_FOCUS_DETAIL)
+    assert rig.episode() == 250.0
+
+    # An idle pause past the threshold ends it even when the sibling check then
+    # defers without connecting; the next active poll starts over.
+    rig.state["Sibling"] = "Connecting"
+    rep = rig.ensure(560.0, idle=25.0, peer_profiles=("Sibling",))
+    assert rep.detail == vpn_coordinator._PEER_CONNECT_DEFER_DETAIL
+    assert rig.episode() is None
+    rig.state["Sibling"] = "Connected"
+    rep = rig.ensure(600.0, idle=0.3, peer_profiles=("Sibling",))
+    assert rep.detail.startswith(_FOCUS_DETAIL)
+    assert rig.episode() == 600.0
+
+    # force=True keeps bypassing deferral and ends the episode.
+    rep = rig.ensure(610.0, force=True)
+    assert rig.connect_calls == ["Corp Prod"]
+    assert rep.detail == _CONNECTED_DETAIL
+    assert rig.episode() is None
+
+
+def test_focus_deferral_threshold_zero_never_defers(tmp_path: Path) -> None:
+    rig = _FocusRig(tmp_path, idle=0.0)
+    rep = rig.ensure(0.0, defer_while_active_s=0.0)
+    assert rig.connect_calls == ["Corp Prod"]
+    assert rep.detail == _CONNECTED_DETAIL
+    assert "focus_escalation" not in rig.last_connect_event()
+    assert rig.episode() is None
+
+
+def test_focus_deferral_cap_bounds_unknown_idle(tmp_path: Path) -> None:
+    rig = _FocusRig(tmp_path, idle=None, defer_on_unknown_idle=True)
+    unknown = vpn_coordinator._UNKNOWN_IDLE_DEFER_DETAIL
+    # No micro-pause tier without a readable idle time: only the cap admits.
+    for at in (0.0, 120.0, 299.0):
+        assert rig.ensure(at).detail == unknown
+    assert rig.connect_calls == []
+
+    rep = rig.ensure(300.0)
+    assert rig.connect_calls == ["Corp Prod"]
+    assert rep.detail == (
+        "Reconnecting after 300s focus deferral cap "
+        "(deferred 300s; macOS idle time unavailable); " + _CONNECTED_DETAIL
+    )
+    assert "idle_s=None focus_escalation=cap deferred_s=300" in rig.last_connect_event()
+
+
+def test_service_reuses_coordinator_so_focus_cap_spans_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg = ConfigManager(tmp_path / "cfg")
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.enabled"], True)
+    monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
+    rig = _FocusRig(tmp_path / "state", idle=0.4)
+
+    def _poll_sleep(step: float) -> None:
+        rig.clock += step
+
+    # 30s polls at t=0..330: the 11th poll (t=300) reaches the cap.
+    with caplog.at_level(logging.INFO, logger=vpn_service.__name__):
+        rc = vpn_service.run_service(
+            tmp_path / "cfg",
+            interval_s=30.0,
+            iterations=12,
+            coordinator=rig.coord,
+            sleep_fn=_poll_sleep,
+        )
+    assert rc == 0
+    assert rig.connect_calls == ["Corp Prod"]
+    assert caplog.messages == [
+        "vpn [disconnected] Corp Prod (NotConnected): "
+        f"{_FOCUS_DETAIL} (user active 0.4s ago < 20s threshold)",
+        "vpn [connected_unverified] Corp Prod (Connected): Reconnecting after 300s focus "
+        f"deferral cap (deferred 300s; user active 0.4s ago); {_CONNECTED_DETAIL}",
+    ]
+
+
+def test_service_log_key_strips_focus_escalation_prefix() -> None:
+    def _rep(verdict: str, status: str, detail: str) -> vpn_coordinator.ProbeReport:
+        return vpn_coordinator.ProbeReport(
+            requirement="Alpha",
+            profile_name="Alpha",
+            provider="aws-vpn-client",
+            verdict=verdict,
+            vendor_status=status,
+            detail=detail,
+        )
+
+    cap = "Reconnecting after 300s focus deferral cap (deferred 312s; user active 0.4s ago)"
+    pause = "Reconnecting on 3.4s input pause after 125s focus deferral (pause threshold 3s)"
+    orphan = vpn_coordinator._CANCELLED_ORPHAN_IDENTITY_DETAIL
+    for prefix in (cap, pause):
+        assert vpn_coordinator.strip_focus_escalation(f"{prefix}; {orphan}") == orphan
+        assert vpn_coordinator.strip_focus_escalation(prefix) == ""
+        assert vpn_service._log_state_key(
+            _rep("disconnected", "NotConnected", f"{prefix}; {orphan}")
+        ) == ("disconnected", "NotConnected", "cancelled_orphaned_identity")
+        assert vpn_service._log_state_key(
+            _rep("error", "Error", f"{prefix}; AWS VPN Client profile not found")
+        ) == vpn_service._log_state_key(_rep("error", "Error", "AWS VPN Client profile not found"))
+    # Ordinary details (including parenthesised ones) are left untouched.
+    retry = "AWS VPN Client CLI timed out; retrying automatically (1/3)"
+    assert vpn_coordinator.strip_focus_escalation(retry) == retry
+    assert vpn_coordinator.strip_focus_escalation(_CONNECTED_DETAIL) == _CONNECTED_DETAIL
+
+
 def test_coordinator_native_settle_and_single_saml_transaction(tmp_path: Path) -> None:
     clock = [0.0]
 

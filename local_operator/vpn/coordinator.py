@@ -12,6 +12,8 @@ SAFETY INVARIANTS:
   in flight.
 - Active-user focus deferral (``HIDIdleTime < defer_while_active_s``) prevents
   stealing browser focus while the operator is actively typing, unless forced.
+  It is bounded per continuous episode (see ``_FOCUS_DEFER_CAP_S``) so constant
+  activity cannot keep a dropped profile down indefinitely.
 - Persistent ``NeedsPerson`` breakers clear on fresh ``Connected``. A
   native-only stall can also clear on a confirmed disconnect, and a lock-screen
   auth timeout allows one post-unlock retry once the vendor confirms disconnect.
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import re
 import sys
 import time
 import uuid
@@ -130,6 +133,33 @@ _TRANSIENT_CONNECT_ERRORS = frozenset(
     }
 )
 _TRANSIENT_CONNECT_RETRY_LIMIT = 3
+# Bounded focus deferral. The idle threshold alone has no upper bound: a user who
+# never pauses for ``defer_while_active_s`` (default 20s) keeps a dropped profile
+# down indefinitely. Measured from the supervisor's service.log (2026-12-01..11):
+# 68 focus-deferral transitions (logged idle median 0.1s, max 18.6s, 12/68 >= 3s);
+# the 21 deferral episodes that ended in a reconnect lasted median 282s, 9 > 5 min,
+# 6 > 10 min, max 3051s (~51 min), each ending only when the user happened to pause.
+# The ladder trades at most one bounded focus interruption for a bounded outage:
+# - after 120s (four 30s polls) a short input pause, min(threshold, 3s), is enough:
+#   a natural reading/thinking gap, unlike a 20s pause active typing never yields;
+# - after 300s, reconnect regardless of activity (or of an unreadable idle time).
+# Episodes are timed with ``monotonic_fn`` (``mach_absolute_time`` on macOS), so
+# system sleep never counts toward the cap. The tracker lives in memory on the
+# coordinator: the supervisor reuses one coordinator across polls, while one-shot
+# CLI ``ensure`` runs start a fresh episode and therefore never escalate.
+_FOCUS_DEFER_MICRO_PAUSE_AFTER_S = 120.0
+_FOCUS_DEFER_MICRO_PAUSE_S = 3.0
+_FOCUS_DEFER_CAP_S = 300.0
+# Escalation details are prefixed onto the post-connect report detail as
+# ``"<escalation>; <detail>"``. Both formats below are controlled English strings
+# whose single parenthesised group closes the prefix, so the supervisor's log
+# dedup can strip it and keep categorising the underlying detail.
+_FOCUS_ESCALATION_PREFIX_RE = re.compile(r"^Reconnecting (?:after|on) [^()]*\([^()]*\)(?:; |$)")
+
+
+def strip_focus_escalation(detail: str) -> str:
+    """Return ``detail`` without a leading bounded-focus-deferral escalation note."""
+    return _FOCUS_ESCALATION_PREFIX_RE.sub("", detail or "", count=1)
 
 
 class _BreakerCause(StrEnum):
@@ -156,6 +186,23 @@ class _ConnectRejection:
     observed: tuple[Any, ...]
     error_code: str
     error_message: str
+
+
+@dataclasses.dataclass
+class _FocusGate:
+    """Per-``ensure()`` focus-deferral outcome, applied by ``ensure`` afterwards.
+
+    ``keep_episode`` is the only way an episode survives a call: every path that
+    does not explicitly keep it (Connected/recovering, idle user, threshold 0,
+    ``force``, a requested connect) ends it, so a stale start time can never
+    make a later, unrelated drop escalate early and steal focus.
+    """
+
+    keep_episode: bool = False
+    escalation: str | None = None
+    escalation_kind: str | None = None
+    deferred_s: float = 0.0
+    admitted: bool = False
 
 
 @dataclasses.dataclass
@@ -239,6 +286,9 @@ class VpnCoordinator:
             if defer_on_unknown_idle is None
             else bool(defer_on_unknown_idle)
         )
+        # Profile name -> monotonic start of its current continuous focus
+        # deferral episode. In memory only (see _FOCUS_DEFER_CAP_S).
+        self._focus_deferral_since: dict[str, float] = {}
 
     def probe(self, req: ProfileRequirement) -> ProbeReport:
         """Inspect readiness, clearing stale recovery or breaker state on sight of recovery."""
@@ -930,8 +980,98 @@ class VpnCoordinator:
         peer_profiles: Sequence[str] = (),
     ) -> ProbeReport:
         """Ensure a profile is ready, obeying lock, focus, settle, and breaker rules."""
+        gate = _FocusGate()
+        rep = self._ensure(
+            req,
+            auth_timeout_s=auth_timeout_s,
+            native_settle_s=native_settle_s,
+            defer_while_active_s=defer_while_active_s,
+            force=force,
+            peer_profiles=peer_profiles,
+            gate=gate,
+        )
+        if not gate.keep_episode:
+            self._focus_deferral_since.pop(req.name, None)
+        if gate.admitted and gate.escalation:
+            # Say why a reconnect interrupted an active user. Only when a connect
+            # was actually requested: a sibling-busy or paused outcome keeps its
+            # own controlled detail (and dedup category) untouched.
+            rep.detail = f"{gate.escalation}; {rep.detail}" if rep.detail else gate.escalation
+        return rep
+
+    def _focus_gate(
+        self,
+        req: ProfileRequirement,
+        idle_now: float | None,
+        defer_while_active_s: float,
+        gate: _FocusGate,
+    ) -> str | None:
+        """Return a focus-deferral detail, or ``None`` to admit the reconnect.
+
+        Applies the bounded ladder documented at ``_FOCUS_DEFER_CAP_S`` to both
+        the active-user and the unreadable-idle deferrals. Admission because the
+        user is idle (or idle is unknown and not deferred) leaves
+        ``gate.keep_episode`` False so ``ensure`` ends the episode.
+        """
+        if idle_now is None:
+            if not self.defer_on_unknown_idle:
+                return None
+        elif idle_now >= defer_while_active_s:
+            return None
+
+        now = self.monotonic_fn()
+        since = self._focus_deferral_since.setdefault(req.name, now)
+        elapsed = max(0.0, now - since)
+        gate.keep_episode = True
+        if elapsed >= _FOCUS_DEFER_CAP_S:
+            activity = (
+                "macOS idle time unavailable"
+                if idle_now is None
+                else f"user active {idle_now:.1f}s ago"
+            )
+            gate.escalation_kind = "cap"
+            gate.escalation = (
+                f"Reconnecting after {_FOCUS_DEFER_CAP_S:.0f}s focus deferral cap "
+                f"(deferred {elapsed:.0f}s; {activity})"
+            )
+        elif idle_now is not None and elapsed >= _FOCUS_DEFER_MICRO_PAUSE_AFTER_S:
+            micro_pause_s = min(defer_while_active_s, _FOCUS_DEFER_MICRO_PAUSE_S)
+            if idle_now < micro_pause_s:
+                return self._focus_defer_detail(idle_now, defer_while_active_s)
+            gate.escalation_kind = "micro_pause"
+            gate.escalation = (
+                f"Reconnecting on {idle_now:.1f}s input pause after {elapsed:.0f}s "
+                f"focus deferral (pause threshold {micro_pause_s:.0f}s)"
+            )
+        else:
+            return self._focus_defer_detail(idle_now, defer_while_active_s)
+        gate.deferred_s = elapsed
+        return None
+
+    @staticmethod
+    def _focus_defer_detail(idle_now: float | None, defer_while_active_s: float) -> str:
+        if idle_now is None:
+            return _UNKNOWN_IDLE_DEFER_DETAIL
+        return (
+            f"Deferred reconnect to avoid browser focus theft "
+            f"(user active {idle_now:.1f}s ago < {defer_while_active_s:.0f}s threshold)"
+        )
+
+    def _ensure(
+        self,
+        req: ProfileRequirement,
+        *,
+        auth_timeout_s: float,
+        native_settle_s: float,
+        defer_while_active_s: float,
+        force: bool,
+        peer_profiles: Sequence[str],
+        gate: _FocusGate,
+    ) -> ProbeReport:
         lock_fh = self.store.acquire_lock(non_blocking=True)
         if lock_fh is None:
+            # Nothing about this profile's focus episode was observed: keep it.
+            gate.keep_episode = True
             rep = self.probe(req)
             if rep.verdict != "error":
                 rep.detail = "Skipped: another coordinator reconnect is already in flight"
@@ -988,15 +1128,9 @@ class VpnCoordinator:
             # commits first and blocks request_connect below.
             idle_now = self.idle_fn()
             if not force and defer_while_active_s > 0:
-                if idle_now is None:
-                    if self.defer_on_unknown_idle:
-                        rep.detail = _UNKNOWN_IDLE_DEFER_DETAIL
-                        return rep
-                elif idle_now < defer_while_active_s:
-                    rep.detail = (
-                        f"Deferred reconnect to avoid browser focus theft "
-                        f"(user active {idle_now:.1f}s ago < {defer_while_active_s:.0f}s threshold)"
-                    )
+                focus_detail = self._focus_gate(req, idle_now, defer_while_active_s, gate)
+                if focus_detail is not None:
+                    rep.detail = focus_detail
                     return rep
 
             adapter = self.adapters[req.provider]
@@ -1076,16 +1210,27 @@ class VpnCoordinator:
                             pstate.pop("lock_screen_retry_used", None)
                             pstate.pop("stale_identity_retry_used", None)
                             pstate.pop("stale_identity_cancelled_episode", None)
+                        connect_detail = f"screen_locked={locked_now} idle_s={idle_now}"
+                        if gate.escalation_kind:
+                            connect_detail += (
+                                f" focus_escalation={gate.escalation_kind}"
+                                f" deferred_s={gate.deferred_s:.0f}"
+                            )
                         self.store.record_event(
                             data,
                             "connect_requested",
                             req.name,
-                            f"screen_locked={locked_now} idle_s={idle_now}",
+                            connect_detail,
                         )
                         changed = True
                     if changed:
                         self._save_observed_state(data, req.name, pstate)
                     if early_obs is None:
+                        # A requested connect ends the focus episode: a further
+                        # escalation must re-earn the full ladder, so an active
+                        # user sees at most one interruption per cap window.
+                        gate.keep_episode = False
+                        gate.admitted = True
                         connect_res = adapter.request_connect(req.profile_name)
                         if (connect_res or {}).get("ok") and "transient_connect_failures" in pstate:
                             pstate.pop("transient_connect_failures", None)
@@ -1140,6 +1285,10 @@ class VpnCoordinator:
                         rep.detail = _PEER_CONNECT_DEFER_DETAIL
                     elif rep.verdict == "disconnected":
                         rep.detail = _PEER_CONNECT_DEFER_DETAIL
+                    # The vendor refused because a sibling holds the slot, so no
+                    # SAML started for this profile: an escalated episode continues.
+                    gate.admitted = False
+                    gate.keep_episode = gate.escalation is not None
                     return rep
                 rep, current = self._observe(
                     req,
