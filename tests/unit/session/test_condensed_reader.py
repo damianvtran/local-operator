@@ -4792,8 +4792,8 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A painted model switch splits the initial wake from the quiet group; agent-only
-    MCP guidance does not paint. The grouped wake pages emit sparse
+    """A visible incident splits the initial wake from the quiet group. Agent-only
+    guidance does not paint. The grouped wake pages emit sparse
     ``invocation_start`` on split/wake wire ``CollapsedSegment``s while omitting it on
     ordinary user turns, and cleanly rebuilds v15 caches preserving ``naming``."""
     from local_operator.server.models.desktop_sessions import CollapsedSegment
@@ -4935,6 +4935,16 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
                 "kind": "custom",
                 "custom_type": "session_model_switch",
                 "details": {"text": "Model switched"},
+            },
+        ),
+        _entry_line(
+            "incident",
+            t0 + 112.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "session_incident",
+                "details": {"text": "The previous turn was interrupted"},
             },
         ),
     ]
@@ -5093,7 +5103,8 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
     def _assert_wire_shape(page: Any) -> None:
         entry_ids = [e["id"] for e in page.entries]
         assert "mcp-unavail" not in entry_ids
-        assert "model-switch" in entry_ids
+        assert "model-switch" not in entry_ids
+        assert "incident" in entry_ids
         assert "ans-7" in entry_ids
         # Exactly 4 collapsed segments total:
         # 1 plain turn + 1 initial wake + 1 QuietGroup(6 wakes) after pinned notice + 1 answer wake

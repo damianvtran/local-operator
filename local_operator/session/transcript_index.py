@@ -250,7 +250,9 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: ``preserved_naming``.
 #: 17: derives counts and condensed history without internal MCP availability
 #: notices. A frozen v16 prefix can otherwise keep offering stale notice rows.
-TRANSCRIPT_INDEX_VERSION = 17
+#: 18: hides model-switch context too, so v17 counts and condensed rows cannot
+#: keep surfacing a switch after the new projection policy takes effect.
+TRANSCRIPT_INDEX_VERSION = 18
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024
@@ -2940,14 +2942,14 @@ def _row_is_invisible(entry: dict[str, Any]) -> bool:
         is_ask_gate_divert_row,
         is_binding_notice_row,
         is_hidden_tool_row,
-        is_internal_mcp_notice_row,
+        is_internal_transcript_notice_row,
     )
 
     return (
         is_hidden_tool_row(entry)
         or is_ask_gate_divert_row(entry)
         or is_binding_notice_row(entry)
-        or is_internal_mcp_notice_row(entry)
+        or is_internal_transcript_notice_row(entry)
     )
 
 

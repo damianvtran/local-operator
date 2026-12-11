@@ -442,14 +442,16 @@ def test_the_account_change_notice_is_not_a_phone_row_in_either_arm() -> None:
     assert "m-bridge" in live, "the neighbouring delivery must still paint"
 
 
-def test_mcp_guidance_spends_no_phone_row_or_live_frame() -> None:
-    from local_operator.harness.message_types import (
-        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
-    )
+@pytest.mark.parametrize(
+    ("marker", "text"),
+    [
+        ("session_mcp_unavailable", "[session warning] MCP server 'fixture' is unavailable"),
+        ("session_model_switch", "[model switch] You are now running as test/new."),
+    ],
+)
+def test_internal_notice_spends_no_phone_row_or_live_frame(marker: str, text: str) -> None:
     from local_operator.harness.types import NoticeEvent, PeerMessageDeliveredEvent
 
-    marker = SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE
-    text = "[session warning] MCP server 'fixture' is unavailable"
     quote = Message.user(f"A user can quote {text}", id="quote")
     warning = CustomMessage(
         id="mcp-warning", custom_type=marker, attribution="system", details={"text": text}

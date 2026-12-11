@@ -127,7 +127,7 @@ _WARNING = "[session warning] MCP server 'fixture' is unavailable"
 _MARKER = "session_mcp_unavailable"
 
 
-def _older_owner_rows() -> list[dict[str, Any]]:
+def _older_owner_rows(marker: str = _MARKER) -> list[dict[str, Any]]:
     return [
         {"id": "incident", "kind": "notice", "custom_type": "session_incident", "text": _WARNING},
         {"id": "tool", "kind": "tool", "is_error": True, "text": _WARNING},
@@ -135,10 +135,10 @@ def _older_owner_rows() -> list[dict[str, Any]]:
         {
             "id": "legacy-typed",
             "kind": "notice",
-            "details": {"custom_kind": _MARKER},
+            "details": {"custom_kind": marker},
             "text": _WARNING,
         },
-        {"id": "typed", "kind": "notice", "custom_type": _MARKER, "text": _WARNING},
+        {"id": "typed", "kind": "notice", "custom_type": marker, "text": _WARNING},
         {"id": "answer", "kind": "assistant", "text": "real answer"},
     ]
 
@@ -252,7 +252,8 @@ def test_http_peer_history_crosses_hidden_pages_with_owner_auth(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query", [b"", b"tail=20&delta=1&have="])
-async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypatch, query):
+@pytest.mark.parametrize("marker", [_MARKER, "session_model_switch"])
+async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypatch, query, marker):
     import json
     from types import SimpleNamespace
 
@@ -264,8 +265,8 @@ async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypat
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     row = SessionRow(id="remote-chat", mtime=0.0, name="synthetic", owner_device="peer-b")
     monkeypatch.setattr(remote, "resolve_owner", lambda _root, sid: row if sid == row.id else None)
-    rows = _older_owner_rows()
-    # Leave the old warning at the newest raw edge so filtering after tail
+    rows = _older_owner_rows(marker)
+    # Leave the old notice at the newest raw edge so filtering after tail
     # slicing would displace the answer in the opted-in viewport.
     prefix = [
         {"id": f"prompt-{i}", "kind": "user", "text": "retained older prompt " * 8}

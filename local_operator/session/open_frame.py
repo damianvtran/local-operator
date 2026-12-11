@@ -628,10 +628,10 @@ def strip_entry(
     """
     from local_operator.harness.rows import (
         is_binding_notice_row,
-        is_internal_mcp_notice_row,
+        is_internal_transcript_notice_row,
     )
 
-    if is_binding_notice_row(entry) or is_internal_mcp_notice_row(entry):
+    if is_binding_notice_row(entry) or is_internal_transcript_notice_row(entry):
         # Apply the same display-only rule on direct open-frame reads as on
         # ordinary desktop/peer history. Never rewrite the stored transcript.
         return None

@@ -49,7 +49,7 @@ from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
 # every existing caller and test stays put; there is ONE definition, in the
 # host-free module (see its docstring).
 from local_operator.harness.rows import visible_transcript_rows  # noqa: F401
-from local_operator.harness.rows import is_internal_mcp_notice
+from local_operator.harness.rows import is_internal_transcript_notice
 from local_operator.harness.types import (
     HistoryDeltaEvent,
     ModelSpec,
@@ -4002,7 +4002,9 @@ class DesktopSessionBridge:
                 kept: list[Any] = []
                 hidden_ids: set[str] = set()
                 for row in raw_msgs:
-                    if isinstance(row, dict) and is_internal_mcp_notice(row.get("custom_type")):
+                    if isinstance(row, dict) and is_internal_transcript_notice(
+                        row.get("custom_type")
+                    ):
                         hidden_ids.add(str(row.get("id", "")))
                     else:
                         kept.append(row)
@@ -9299,7 +9301,9 @@ def _remote_page(rows: list[Any], *, limit: int) -> tuple[list[Any], bool]:
     """
     # The caller already resolved the raw cursor; typed guidance must not
     # consume slots in the now-bounded display window from a legacy runtime.
-    visible = [row for row in rows if not is_internal_mcp_notice(getattr(row, "custom_type", None))]
+    visible = [
+        row for row in rows if not is_internal_transcript_notice(getattr(row, "custom_type", None))
+    ]
     page = visible[-limit:]
     return page, len(visible) > len(page)
 

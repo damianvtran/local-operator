@@ -188,7 +188,8 @@ SESSION_CREDENTIAL_MESSAGE_TYPE = "session_credential"
 #: Rendered to a user message the same way as an incident, so the model NOTICES
 #: it is now answering as a different model rather than only seeing a changed
 #: static "Model:" line in the system prompt. Persisted, so a resumed session
-#: replays the switch history too.
+#: replays the switch history too. Human transcript projections drop this
+#: type; the selected/effective model is reported independently.
 SESSION_MODEL_SWITCH_MESSAGE_TYPE = "session_model_switch"
 
 #: Custom-message type journaled by the session when an MCP server that was

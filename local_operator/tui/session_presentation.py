@@ -18,7 +18,7 @@ from textual import events
 from textual.binding import Binding
 from textual.message import Message
 
-from local_operator.harness.rows import is_internal_mcp_notice
+from local_operator.harness.rows import is_internal_transcript_notice
 from local_operator.harness.types import ImageContent
 from local_operator.i18n.keys import tui_small as copy
 from local_operator.i18n.text import tr
@@ -1064,7 +1064,7 @@ def visible_settled_history(history: list[Any]) -> list[Any]:
     return [
         message
         for message in history
-        if not is_internal_mcp_notice(getattr(message, "custom_type", None))
+        if not is_internal_transcript_notice(getattr(message, "custom_type", None))
     ]
 
 

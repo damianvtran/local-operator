@@ -10999,17 +10999,22 @@ async def test_history_projects_out_binding_notice_spam_but_keeps_audit(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_mcp_guidance_is_not_in_history_or_reconnect_frames(tmp_path: Path) -> None:
-    from local_operator.harness.message_types import (
-        SESSION_INCIDENT_MESSAGE_TYPE,
-        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
-    )
+@pytest.mark.parametrize(
+    ("marker", "text"),
+    [
+        ("session_mcp_unavailable", "[session warning] MCP server 'fixture' is unavailable"),
+        ("session_model_switch", "[model switch] You are now running as test/new."),
+    ],
+)
+async def test_internal_notices_are_not_in_history_or_reconnect_frames(
+    tmp_path: Path, marker: str, text: str
+) -> None:
+    from local_operator.harness.message_types import SESSION_INCIDENT_MESSAGE_TYPE
     from local_operator.harness.types import CustomMessage, HistoryDeltaEvent, Message
 
-    text = "[session warning] MCP server 'fixture' is unavailable"
     warning = CustomMessage(
-        id="hidden-mcp",
-        custom_type=SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        id="hidden-notice",
+        custom_type=marker,
         attribution="system",
         details={"text": text},
     )
@@ -11023,7 +11028,7 @@ async def test_mcp_guidance_is_not_in_history_or_reconnect_frames(tmp_path: Path
     transcript = Transcript(tmp_path / "sessions" / "s1")
     await transcript.append_message(quote)
     await transcript.append_message(warning)
-    await transcript.append_custom(SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE, {"text": text})
+    await transcript.append_custom(marker, {"text": text})
     await transcript.append_message(incident)
     original = transcript.path.read_bytes()
     bridge = module.DesktopSessionBridge(tmp_path, "s1", str(tmp_path))
@@ -11047,10 +11052,14 @@ async def test_mcp_guidance_is_not_in_history_or_reconnect_frames(tmp_path: Path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("open_frame", [0, 1])
-async def test_desktop_history_limit_counts_past_mcp_guidance(move_api, open_frame) -> None:
+@pytest.mark.parametrize("marker", ["session_mcp_unavailable", "session_model_switch"])
+async def test_desktop_history_limit_counts_past_internal_notices(
+    move_api, open_frame, marker
+) -> None:
     from local_operator.harness.message_types import (
         SESSION_BINDING_NOTICE_MESSAGE_TYPE,
         SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
     )
     from local_operator.harness.types import CustomMessage, Message
     from local_operator.session.page_cache import load_transcript_page
@@ -11059,12 +11068,16 @@ async def test_desktop_history_limit_counts_past_mcp_guidance(move_api, open_fra
     sid = await app.state.desktop_sessions.create(str(root))
     directory = root / "sessions" / sid
     journal = Transcript(directory)
-    text = "[session warning] MCP server 'fixture' is unavailable"
+    text = (
+        "[model switch] You are now running as test/new."
+        if marker == "session_model_switch"
+        else "[session warning] MCP server 'fixture' is unavailable"
+    )
     await journal.append_message(Message.user(text, id="quoted"))
     await journal.append_message(
         CustomMessage(
             id="typed",
-            custom_type=SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+            custom_type=marker,
             attribution="system",
             details={"text": text},
         )
@@ -11098,9 +11111,12 @@ async def test_desktop_history_limit_counts_past_mcp_guidance(move_api, open_fra
     assert await load_transcript_page(directory, before_id="answer", limit=1) is raw
     assert journal.path.read_bytes() == original
 
-    # The same reader must not just replace the MCP notice with another row
-    # that the existing wire filter will discard.
-    for kind in (SESSION_BINDING_NOTICE_MESSAGE_TYPE, SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE):
+    # The replacement slot must not be spent on another invisible row.
+    for kind in (
+        SESSION_BINDING_NOTICE_MESSAGE_TYPE,
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+    ):
         await journal.append_message(CustomMessage(custom_type=kind, attribution="system"))
     await journal.append_message(Message.assistant("another answer", id="last"))
     mixed = await client.get(
@@ -11169,12 +11185,13 @@ async def test_cold_desktop_peer_skips_legacy_hidden_pages(
 
 
 @pytest.mark.asyncio
-async def test_live_desktop_peer_does_not_spend_slots_on_mcp_guidance(tmp_path) -> None:
+@pytest.mark.parametrize("marker", ["session_mcp_unavailable", "session_model_switch"])
+async def test_live_desktop_peer_does_not_spend_slots_on_internal_notices(tmp_path, marker) -> None:
     from local_operator.harness.types import CustomMessage
 
     rows = [
         Message.user("same words", id="quoted"),
-        CustomMessage(id="typed", custom_type="session_mcp_unavailable", attribution="system"),
+        CustomMessage(id="typed", custom_type=marker, attribution="system"),
         Message.assistant("answer", id="answer"),
     ]
     bridge = _remote_bridge_with(tmp_path, rows, {})
