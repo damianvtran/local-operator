@@ -525,13 +525,17 @@ def test_has_workspace_and_no_workspace_cannot_both_be_true() -> None:
 def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_without_ask() -> None:
     """Headless/non-interactive sessions (``no_ask=True``) receive concise
     zero-mid-turn narration and explicit in-scope task authorization, while
-    interactive sessions (``has_ask=True``) keep their exact interactive rules
-    and omit both ``no_ask`` clauses."""
+    interactive sessions (``has_ask=True``) receive natural mid-turn narration
+    guidance and omit both ``no_ask`` clauses."""
     headless = " ".join(_blocks(["read", "bash", "jobs", "wait"])[0].split())
     assert (
-        "Emit no prose between tool calls; invoke tools directly and save prose for the "
-        "final summary."
+        "Between-call text is re-billed each turn. Never restate the call's `i` intent or "
+        'open with filler ("Let me…"). Emit no prose between tool calls; invoke tools '
+        "directly and save prose for the final summary."
     ) in headless
+    assert "Communicate naturally" not in headless
+    assert "including brief visible text alongside tool calls" not in headless
+    assert "acknowledge non-trivial requests" not in headless
     assert "Speak only on material change" not in headless
     assert "user-visible and re-billed" not in headless
     assert (
@@ -557,9 +561,19 @@ def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_wi
     ) in headless
 
     interactive = " ".join(_blocks(_EVERY_GATED_TOOL)[0].split())
-    assert "Between-call text is user-visible and re-billed each turn." in interactive
-    assert "Speak only on material change" in interactive
+    assert (
+        "Communicate naturally as you work by including brief visible text alongside tool "
+        "calls at meaningful moments: acknowledge non-trivial requests as you start, "
+        "share what you found and your plan once research clarifies the problem, and "
+        "surface direction changes, blockers, or useful intermediate info while "
+        "continuing. Keep updates concise (1–2 sentences) and skip commentary on routine "
+        "steps (each call's `i` intent already labels the action)."
+    ) in interactive
+    assert "Between-call text is" not in interactive
+    assert "Speak only on material change" not in interactive
     assert "Emit no prose between tool calls" not in interactive
+    assert 'open with filler ("Let me…")' not in interactive
+    assert 'bare filler ("Let me…")' not in interactive
     assert "In this non-interactive session, the submitted task request" not in interactive
     assert "No `ask` tool in this session" not in interactive
     assert "carry out fixes requested by the task" not in interactive
@@ -570,6 +584,39 @@ def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_wi
         "Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for "
         "concurrent work."
     ) in interactive
+
+    # Interactive session with ``has_intent=False`` drops only the parenthetical
+    # ``i`` intent clause while keeping the natural narration sentence seamless.
+    interactive_no_intent_raw = build_system_blocks(
+        [_tool(name, intent=False) for name in _EVERY_GATED_TOOL],
+        skills_block=_KNOWLEDGE,
+        env_details="env",
+        date_str="2026-01-01",
+        host_has_browser=True,
+        host_has_console=True,
+    )[0]
+    interactive_no_intent = " ".join(interactive_no_intent_raw.split())
+    assert (
+        "Keep updates concise (1–2 sentences) and skip commentary on routine steps."
+        in interactive_no_intent
+    )
+    assert "(each call's `i` intent already labels the action)" not in interactive_no_intent
+    assert "`i` intent" not in interactive_no_intent
+    assert _seam_faults(interactive_no_intent_raw.split("## Session state updates")[0]) == []
+
+    # All four (has_ask/no_ask x has_intent) narration combinations join cleanly.
+    for ask_enabled in (True, False):
+        for intent_enabled in (True, False):
+            rendered = render_template(
+                "system.md",
+                {
+                    **_HOST,
+                    "has_ask": ask_enabled,
+                    "no_ask": not ask_enabled,
+                    "has_intent": intent_enabled,
+                },
+            )
+            assert _seam_faults(rendered) == [], (ask_enabled, intent_enabled)
 
     mcp_only = " ".join(_blocks(_MCP_ONLY)[0].split())
     assert "Run bounded `bash` commands synchronously" not in mcp_only

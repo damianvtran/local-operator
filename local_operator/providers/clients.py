@@ -9631,6 +9631,13 @@ class GoogleClient:
                         or _reported_token_count(raw_usage, "thoughtsTokenCount")
                     )
 
+        if stop_reason == "stop" and replay_calls:
+            # Gemini returns finishReason="STOP" even on functionCall turns. Match
+            # AnthropicClient, OpenAICompatClient, OpenAIResponsesClient, and
+            # GoogleAIUltraClient so tool-calling turns carry stop_reason="toolUse"
+            # and downstream UI condensation does not misclassify mid-turn narration
+            # as a completed-thought handover.
+            stop_reason = "toolUse"
         if usage is not None:
             yield StreamUsageEvent(usage=usage)
         error: str | None = None
