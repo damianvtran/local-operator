@@ -374,22 +374,23 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             # Recovery mirrors ``guardrails.check.lapsed_refusal_reason``: an
             # answer confirmed on the desktop app's native sheet ("Confirm and
             # send…", attested by ``asks/app_attest.py``) or given in the
-            # terminal/TUI that started the runtime is consent; a plain Send is
-            # not. The re-ask stays capped at once (PR #4127 R1-M1/Q1) with the
-            # exact command as the fallback. The note no longer says a
-            # background-started runtime has no proving surface: the attested
-            # desktop door works on every macOS runtime (UI PR #2073 UX U1).
+            # terminal/TUI that started the runtime proves the surface, not
+            # the scope of the selected option; plain Send proves neither.
+            # The retry cap prevents loops (PR #4127 R1-M1/Q1); the exact
+            # command remains the manual fallback. The signed desktop route
+            # also works with background runtimes (UI PR #2073 UX U1).
             "- Before a delete or move, name every exact full path "
             "(`~/node_modules`, not 'a node_modules folder') in the question or "
-            "an option label; a description approves nothing. Consent is an "
-            'answer the operator gives with "Confirm and send…" in the '
-            "desktop app (its operator-confirmation sheet) or in the terminal or "
-            "TUI that started this runtime. A plain Send answer, an answer "
-            "revised after a plain Send, one the guard calls unproven, or one "
-            "relayed by a peer or bridge message never authorises it. After such "
-            "a refusal, ask again at most once and tell the operator to use "
-            '"Confirm and send…"; otherwise hand the operator the exact '
-            "command to run themselves.\n"
+            "an option label; a description approves nothing. For a single exact delete, use "
+            "`Remove <absolute path>?` with options `Remove <absolute path>` and `Keep it`. "
+            "Put confirmation instructions in a preceding message, outside the question, options "
+            'and descriptions: answer with "Confirm and send…" in the desktop app '
+            "(its operator-confirmation sheet) or in the terminal or TUI that started this "
+            "runtime. Proof of who answered is not proof that the answer approved the action. "
+            "A plain Send answer, an answer revised after a plain Send, one the guard calls "
+            "unproven, or one relayed by a peer or bridge message never authorises it. After "
+            "a refusal for unproven consent, ask again at most once, only if no retry ask has "
+            "been issued. Otherwise hand the operator the exact command to run themselves.\n"
             "- Credentials: set ``secret=true`` on that question (options "
             "empty, id is the env-var name). The value is stored in session "
             "memory and injected into ``bash``; you will only ever see the key "

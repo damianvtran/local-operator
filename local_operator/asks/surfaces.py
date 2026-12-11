@@ -186,8 +186,8 @@ class ProvenSurface(str):
     persists it beside the stamp (agent review round 1, R1-m3) without
     widening four signatures. Everything that compares or prints the label
     still sees the bare string; :func:`by_record` is the one reader of
-    ``proof``. The guard reads ``answered_by.surface`` only, so ``proof`` is an
-    additive audit field and never consent by itself.
+    ``proof``. Guard's consent check reads ``answered_by.surface`` only;
+    ``proof`` is diagnostic and never consent by itself.
     """
 
     proof: str

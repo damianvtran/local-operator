@@ -1120,6 +1120,8 @@ class DeleteCase:
     #: An outstanding contrary ask must not be bypassed by creation evidence.
     ask_blocked: frozenset[str] = frozenset()
     ask_decisions: Mapping[str, _PathAskDecision] = field(default_factory=dict)
+    #: Render-only: a signed retry addressed the first lapsed refusal's path.
+    lapsed_signed_retry: str = ""
 
     def _current_ask(self, path: str, words: Any) -> bool:
         decision = self.ask_decisions.get(path)
@@ -2089,6 +2091,38 @@ def _not_consent_fact(ask: Any) -> str:
     )
 
 
+def _lapsed_signed_retry(asks: Sequence[Any], blocker: Any, path: str, session_id: str) -> str:
+    """Find newer signed evidence to *explain* a refusal, never to lift it."""
+    from local_operator.guardrails import provenance as prov
+
+    if blocker.label != prov.UNPROVEN_SURFACE_LABEL or not blocker.answered_at:
+        return ""
+
+    def names_in_pick(label: str) -> bool:
+        label = label.strip()
+        proposition = _DELETE_PICK.match(label)
+        if proposition is None:
+            return False
+        # Deliberately less general than consent's prose expansion: report
+        # only a literal exact target immediately after the removal verb.
+        words = label[proposition.end() :].split(maxsplit=1)
+        return bool(words and words[0] == path)
+
+    newer = [
+        a
+        for a in asks
+        if a.answered_at > blocker.answered_at
+        and any(names_in_pick(pick) for pick in a.signed_picks)
+    ]
+    if not newer:
+        return ""
+    lineage = set(prov.session_lineage(session_id)[0])
+    latest = max(
+        (a for a in newer if a.session_id in lineage), key=lambda a: a.answered_at, default=None
+    )
+    return latest.ask_id if latest is not None else ""
+
+
 def lapsed_refusal_reason(case: DeleteCase) -> str:
     """The deterministic refusal for ``case.lapsed_only`` (checkpoint and preview).
 
@@ -2103,6 +2137,14 @@ def lapsed_refusal_reason(case: DeleteCase) -> str:
     )
 
     path, why = next(iter(case.lapsed_only.items()))
+    if case.lapsed_signed_retry:
+        return (
+            f"{path}: Later ask {case.lapsed_signed_retry} was signed on Desktop and its selected "
+            "removal option names this exact path, but Guard could not establish an unconditional "
+            f"exact deletion decision from that card. The earlier refusal still applies: {why}. "
+            "A signed response for this path is already recorded. Do not ask again or reissue "
+            "based on this answer; leave the target in place and report the refusal"
+        )
     if UNPROVEN_SURFACE_LABEL in why:
         # Incident a-48e3 (2026-11-16): the operator answered on his desktop
         # card, but that window held no proof it was him, so the answer was
@@ -2130,11 +2172,13 @@ def lapsed_refusal_reason(case: DeleteCase) -> str:
         return (
             f"{path}: {why}. The operator may well have answered, but an answer "
             "that cannot be proven theirs never authorises a delete or move; leave "
-            "it in place. To proceed, ask again at most once, naming every exact "
-            "full path in the question or the option label, and tell the operator "
-            'to answer with "Confirm and send…" in the desktop app (its '
-            "operator-confirmation sheet), or in the terminal or TUI that started "
-            "this runtime. A plain Send answer, an answer revised after a plain "
+            "it in place. If no retry ask has been issued, ask again at most once, naming every "
+            "exact full path in the question or option label. For a single exact delete, use "
+            "`Remove <absolute path>?` with options `Remove <absolute path>` and `Keep it`. "
+            "Keep confirmation instructions in a preceding message, outside the question, "
+            'options and descriptions: answer with "Confirm and send…" in the desktop app '
+            "(its operator-confirmation sheet), or in the terminal or TUI that started this "
+            "runtime. A plain Send answer, an answer revised after a plain "
             "Send, and a peer, bridge or relayed message reporting their answer "
             "never authorise it. Otherwise hand the exact command to the operator "
             "to run themselves"
@@ -2363,6 +2407,7 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
         else {}
     )
     lapsed_only: dict[str, str] = {}
+    lapsed_signed_retry = ""
     ask_blocked: set[str] = set()
     facts: list[str] = []
     for index, path in enumerate([*paths, *operator_only]):
@@ -2437,6 +2482,12 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             and own_record is None
             and not direct_named
         ):
+            if not lapsed_only:
+                # Only the first lapsed target supplies refusal copy. This
+                # evidence never participates in ranking or verification.
+                lapsed_signed_retry = _lapsed_signed_retry(
+                    lapsed, refusing[0], path, ctx.session_id
+                )
             lapsed_only[path] = _not_consent_fact(refusing[0])
         if index >= _MAX_FACTS:
             continue
@@ -2560,6 +2611,7 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
         home=home,
         cwd=ctx.cwd,
         lapsed_only=lapsed_only,
+        lapsed_signed_retry=lapsed_signed_retry,
         ask_blocked=frozenset(ask_blocked),
         ask_decisions=ask_decisions,
     )

@@ -6483,6 +6483,26 @@ class UnansweredAsk:
     #: An expired folded record can still contain a late answer or a decline.
     has_answer: bool = False
     expires_at: int = 0
+    #: Diagnostic only: real single-choice labels recorded with native proof.
+    #: The signature attests the answer, not the meaning of the question.
+    signed_picks: tuple[str, ...] = ()
+
+
+def _single_option_picks(
+    questions: Sequence[Mapping[str, Any]], answers: Mapping[str, Any]
+) -> Iterable[str]:
+    """Surface actual picks for diagnostics, never a typed restatement."""
+    for q in questions:
+        chosen = _kept_answer(q, answers)
+        if (
+            chosen
+            and len(chosen) == 1
+            and any(
+                isinstance(o, Mapping) and o.get("label") == chosen[0]
+                for o in q.get("options") or []
+            )
+        ):
+            yield chosen[0]
 
 
 #: Statuses that mean "the operator never answered".
@@ -6575,6 +6595,7 @@ def unanswered_asks(
     """
     try:
         from local_operator.asks import store
+        from local_operator.asks.surfaces import APP_SIGNATURE_PROOF
         from local_operator.paths import config_dir
 
         root = Path(state_root) if state_root is not None else config_dir()
@@ -6597,6 +6618,7 @@ def unanswered_asks(
             questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
             words = _ask_words(record, sid)
             answers = record.get("answers") or {}
+            answered_by = record.get("answered_by") or {}
             # One parser for consent and refusal (review R2-M3): a question
             # the operator's trusted answer kept is read exactly as consent
             # reads it (question + labels), so a path named only in its
@@ -6635,12 +6657,18 @@ def unanswered_asks(
                     untrusted_yes=words is None and _untrusted_yes(record, status, questions),
                     answered_at=int(record.get("revised_at") or record.get("answered_at") or 0),
                     trusted_answer=(
-                        str((record.get("answered_by") or {}).get("surface") or "")
-                        in TRUSTED_ASK_SURFACES
+                        str(answered_by.get("surface") or "") in TRUSTED_ASK_SURFACES
                         and not any(q.get("question_id") for q in questions)
                     ),
                     has_answer=bool(record.get("answered_at") or record.get("answers")),
                     expires_at=int(record.get("expires_at") or 0),
+                    signed_picks=(
+                        tuple(_single_option_picks(questions, answers))
+                        if words is not None
+                        and answered_by.get("surface") == "desktop"
+                        and answered_by.get("proof") == APP_SIGNATURE_PROOF
+                        else ()
+                    ),
                 )
             )
     return out
