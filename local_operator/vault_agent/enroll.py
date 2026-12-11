@@ -192,7 +192,12 @@ def install_guided_enrollment(
             expected_tenant=attempt.selected_tenant,
             now=now,
         )
-        if receipt.state != "active" or receipt.generation < 2:
+        # A valid future-generation receipt may advance trust elsewhere, but
+        # guided enrolment must not commit a device the native reader cannot use.
+        if (
+            receipt.state != "active"
+            or receipt.generation != eligibility._NATIVE_ENROLLMENT_GENERATION
+        ):
             raise EnrolError(
                 "guided_endpoint_inactive", "Guided enrolment needs an active Gen 2 device."
             )
@@ -246,9 +251,13 @@ def _publish_guided_enrollment(
     revision: int,
     require_current: Callable[[], None],
 ) -> None:
-    # All access mutations, including the disconnect signer sweep, observe the
-    # grant lock first. Trust-only advances use the HWM lock and retain layout.
-    with eligibility._grant_lock(config_dir), trust._hwm_lock(config_dir):
+    # Keep the signer and its publication in the same lifecycle as disconnect,
+    # including rollback. Access state still takes grant before HWM.
+    with (
+        eligibility._signer_lifecycle_lock(config_dir),
+        eligibility._grant_lock(config_dir),
+        trust._hwm_lock(config_dir),
+    ):
         if eligibility._read_grant_revision(config_dir) != revision:
             raise EnrolError(
                 "guided_local_state_changed", "Local Vault access changed during enrolment."

@@ -113,6 +113,7 @@ def test_one_atomic_winner_and_no_replay_or_grant(guided: _Guided, monkeypatch) 
     assert "guided_local_state_changed" in (first, second)
     enrolled = eligibility.read_enrollment(config_dir)
     assert enrolled is not None and enrolled in (first, second)
+    assert eligibility._native_enrollment(enrolled, trust.read_hwm(config_dir)) == enrolled
     assert (enrolled.tenant_id, enrolled.eid, enrolled.state, enrolled.generation) == (
         TENANT_V2,
         EID_V2,
@@ -171,6 +172,33 @@ def test_signed_receipt_must_match_original_attempt(guided: _Guided, changes, co
     assert eligibility.grant_cache_revision(guided.root) == guided.attempt.access_revision
     assert not guided.hwm.exists()
     assert not store_path(guided.root).exists()
+
+
+def test_signed_future_generation_leaves_local_state_unchanged(guided: _Guided) -> None:
+    trust.check_and_advance_hwm(guided.root, generation=2, eid=_OTHER_EID, row_rev=7, ae=5)
+    before = guided.hwm.read_bytes()
+    receipt = guided.authority.sign_endpoint_receipt(pk32=guided.attempt.pk32, generation=3)
+    anchor = guided.authority.anchor()
+    bundle = guided.authority.make_bootstrap(generation=3)
+    bootstrap = anchor.verify_bootstrap(bundle, now=guided.now, persist_hwm=False)
+    # The trust layer can verify this future generation. Only guided publication
+    # must refuse it, because native access cannot use what it would commit.
+    verified = anchor.verify_endpoint_receipt(
+        receipt,
+        bootstrap=bootstrap,
+        expected_pk32=guided.attempt.pk32,
+        expected_tenant=guided.attempt.selected_tenant,
+        now=guided.now,
+    )
+    assert (verified.state, verified.generation) == ("active", 3)
+    _assert_refused(
+        guided, "guided_endpoint_inactive", raw_receipt=receipt, bootstrap_bundle=bundle
+    )
+    assert guided.hwm.read_bytes() == before
+    assert not (guided.hwm.parent / eligibility._GRANT_REVISION_NAME).exists()
+    assert not store_path(guided.root).exists()
+    assert eligibility.read_enrollment(guided.root) is None
+    assert not (guided.hwm.parent / eligibility.GRANT_NAME).exists()
 
 
 def test_derived_key_and_both_signatures_are_required(guided: _Guided) -> None:
@@ -416,7 +444,8 @@ def test_store_failure_after_commit_erases_only_exact_signer(
 def test_actual_disconnect_orders_with_guided_staging(guided: _Guided, monkeypatch, install_first):
     root = guided.root
     entered, waiting, release = threading.Event(), threading.Event(), threading.Event()
-    sweep, real_lock, real_replace = keys.delete_all_seeds, eligibility._grant_lock, os.replace
+    sweep = keys.delete_all_seeds
+    real_lock, real_replace = eligibility._signer_lifecycle_lock, os.replace
     out, err = io.StringIO(), io.StringIO()
 
     def pause() -> None:
@@ -424,7 +453,7 @@ def test_actual_disconnect_orders_with_guided_staging(guided: _Guided, monkeypat
         assert release.wait(5), "test never released the first operation"
 
     @contextmanager
-    def observe_grant_lock(target):
+    def observe_signer_lock(target):
         if entered.is_set():
             waiting.set()
         with real_lock(target):
@@ -441,7 +470,7 @@ def test_actual_disconnect_orders_with_guided_staging(guided: _Guided, monkeypat
             pause()
         return removed
 
-    monkeypatch.setattr(eligibility, "_grant_lock", observe_grant_lock)
+    monkeypatch.setattr(eligibility, "_signer_lifecycle_lock", observe_signer_lock)
     monkeypatch.setattr(os, "replace", wait_at_replace)
     monkeypatch.setattr(keys, "delete_all_seeds", wait_after_sweep)
     if not install_first:

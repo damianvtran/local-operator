@@ -449,6 +449,25 @@ def test_refresh_refuses_legacy_after_concurrent_first_pin(config_dir, monkeypat
     assert eligibility.is_floor_pinned_gen2(config_dir)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX lock-file link semantics")
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_grant_lock_refuses_links_to_signer_lock(config_dir: Path, link: str) -> None:
+    with eligibility._signer_lifecycle_lock(config_dir):
+        pass
+    directory = eligibility.vault_dir(config_dir)
+    signer_lock = directory / eligibility._SIGNER_LIFECYCLE_LOCK_NAME
+    grant_lock = directory / eligibility._GRANT_LOCK_NAME
+    if link == "symlink":
+        grant_lock.symlink_to(signer_lock)
+    else:
+        os.link(signer_lock, grant_lock)
+
+    # Do not hold the signer lock here: on regression, report a failed check
+    # instead of blocking the test on a nested flock of the same inode.
+    with pytest.raises(OSError), eligibility._grant_lock(config_dir):
+        pytest.fail("grant lock accepted a signer lock alias")
+
+
 @pytest.mark.parametrize(
     "layout,fault",
     [
@@ -456,7 +475,9 @@ def test_refresh_refuses_legacy_after_concurrent_first_pin(config_dir, monkeypat
         ("legacy", "hwm_lock"),
         ("legacy", "truncated_sidecar"),
         ("legacy", "grant_revision"),
+        ("legacy", "grant_lock_readonly"),
         ("embedded", "none"),
+        ("embedded", "grant_lock_open"),
         ("embedded", "grant_revision"),
         ("embedded", "hwm_lock"),
         ("embedded", "conflict"),
@@ -491,14 +512,30 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
         generation=2,
     )
     eligibility.write_grant(config_dir, grant)
+    _cache_native_status(config_dir, enrollment, monkeypatch)
     eligibility.set_local_stop(config_dir, True)
     stop_before = stop.read_bytes()
+    cache_path = path.parent / eligibility.ELIGIBILITY_NAME
+    cache_before = cache_path.read_bytes()
     revision = eligibility.grant_cache_revision(config_dir)
     before = trust.read_hwm(config_dir)
     revision_path = path.parent / eligibility._GRANT_REVISION_NAME
     grant_path = path.parent / eligibility.GRANT_NAME
     saved_grant = grant_path.read_bytes()
-    if fault == "grant_revision":
+    saved_revision = revision_path.read_bytes()
+    grant_lock = path.parent / eligibility._GRANT_LOCK_NAME
+    if fault == "grant_lock_readonly":
+        grant_lock.chmod(0o400)
+    elif fault == "grant_lock_open":
+        real_open = os.open
+
+        def fail_grant_lock_open(target, flags, *args, **kwargs):
+            if Path(target) == grant_lock:
+                raise OSError("synthetic grant lock open failure")
+            return real_open(target, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", fail_grant_lock_open)
+    elif fault == "grant_revision":
         revision_path.write_bytes(b'{"schema":1,"revision":')
     elif fault == "hwm_lock":
         trust._hwm_lock_path(config_dir).unlink(missing_ok=True)
@@ -524,14 +561,22 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
     saved = path.read_bytes()
     sidecar_before = sidecar.read_bytes() if sidecar.exists() else None
 
-    complete = (layout == "legacy" or fault == "none") and fault != "grant_revision"
+    lock_failed = fault in ("grant_lock_readonly", "grant_lock_open")
+    complete = (layout == "legacy" or fault == "none") and not (
+        lock_failed or fault == "grant_revision"
+    )
     cleared = complete or fault == "stop_unlink"
     args = build_cli_parser().parse_args(["vault", "disconnect"])
     assert cli.main(args) == (cli.EXIT_OK if complete else cli.EXIT_NOT_CONNECTED)
     assert keys.load_seed(EID_V2, config_dir) is None
     captured = capsys.readouterr()
     assert eligibility.is_floor_pinned_gen2(config_dir)
-    if fault == "grant_revision":
+    if lock_failed:
+        assert revision_path.read_bytes() == saved_revision
+        assert grant_path.read_bytes() == saved_grant
+        assert cache_path.read_bytes() == cache_before
+        assert trust.read_hwm(config_dir) == before
+    elif fault == "grant_revision":
         # An unknown CAS must not stop signer erasure or be reinitialized to
         # complete cleanup. Retain the grant, stop and floors for that refusal.
         assert revision_path.read_bytes() == b'{"schema":1,"revision":'

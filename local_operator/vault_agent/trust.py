@@ -330,8 +330,22 @@ def _file_lock(lock_path: Path) -> Iterator[None]:
     """Portable process lock on a dedicated file that is never replaced or unlinked."""
 
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow and lock_path.is_symlink():
+        raise OSError("Invalid Vault lock file")
+    flags = os.O_CREAT | os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
     try:
+        # A link between the lifecycle, grant and HWM names would make nested
+        # locking wait on itself. Check every name before taking its lock.
+        opened, named = os.fstat(fd), lock_path.lstat()
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(named.st_mode)
+            or opened.st_nlink != 1
+            or not os.path.samestat(opened, named)
+        ):
+            raise OSError("Invalid Vault lock file")
         if os.name == "nt":  # pragma: no cover - Windows xplat lock
             import msvcrt
 
