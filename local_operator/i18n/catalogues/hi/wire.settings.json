@@ -633,7 +633,7 @@
   "wire.settings.session_cleanup_remove_empty.label": "↳ खाली हटाएँ",
   "wire.settings.session_compression.description": "इतिहास पूरा रखा जाता है; पुरानी ट्रांसक्रिप्ट कंप्रेस होकर संग्रहीत होती हैं और अपने आप वापस पढ़ी जाती हैं। बंद: हर ट्रांसक्रिप्ट साधारण फ़ाइल ही रहती है।",
   "wire.settings.session_compression.title": "ट्रांसक्रिप्ट कंप्रेशन",
-  "wire.settings.session_compression_after_days.help": "कंप्रेशन चालू होने पर ही लागू। ट्रांसक्रिप्ट कंप्रेस होने से पहले कितने दिन आइडल; 1 से 3650 तक। डिफ़ॉल्ट 30।",
+  "wire.settings.session_compression_after_days.help": "कंप्रेशन चालू होने पर ही लागू। ट्रांसक्रिप्ट कंप्रेस होने से पहले कितने दिन आइडल; 1 से 3650 तक। डिफ़ॉल्ट 14।",
   "wire.settings.session_compression_after_days.label": "↳ (दिन) बाद कंप्रेस करें",
   "wire.settings.session_compression_enabled.choice.false.description": "हर ट्रांसक्रिप्ट जैसी है वैसी रहने दें",
   "wire.settings.session_compression_enabled.choice.true.description": "नीचे दी उम्र से पुरानी ट्रांसक्रिप्ट कंप्रेस करें",

@@ -879,7 +879,7 @@
  "wire.settings.session_cleanup_temporary_idle_minutes.label": "Delete temporary chats after",
  "wire.settings.session_compression.description": "History is kept in full; old transcripts are stored compressed and read back automatically. Off: every transcript stays as a plain file.",
  "wire.settings.session_compression.title": "Transcript compression",
- "wire.settings.session_compression_after_days.help": "Needs compression on. Days idle before a transcript is compressed; 1 to 3650. Default 30.",
+ "wire.settings.session_compression_after_days.help": "Needs compression on. Days idle before a transcript is compressed; 1 to 3650. Default 14.",
  "wire.settings.session_compression_after_days.label": "↳ compress after (days)",
  "wire.settings.session_compression_enabled.choice.false.description": "leave every transcript as it is",
  "wire.settings.session_compression_enabled.choice.false.label": "off",
