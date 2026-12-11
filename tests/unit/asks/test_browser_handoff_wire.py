@@ -110,7 +110,7 @@ def ui_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Loopba
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, _format: str, *_args: Any) -> None:
+        def log_message(self, format: str, *_args: Any) -> None:
             pass
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
