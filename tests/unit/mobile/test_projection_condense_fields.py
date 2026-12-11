@@ -447,6 +447,7 @@ def test_the_account_change_notice_is_not_a_phone_row_in_either_arm() -> None:
     [
         ("session_mcp_unavailable", "[session warning] MCP server 'fixture' is unavailable"),
         ("session_model_switch", "[model switch] You are now running as test/new."),
+        ("team_rederivation_notice", "Team 'test' now uses its current local definition."),
     ],
 )
 def test_internal_notice_spends_no_phone_row_or_live_frame(marker: str, text: str) -> None:

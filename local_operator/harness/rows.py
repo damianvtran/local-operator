@@ -581,19 +581,24 @@ def is_binding_notice_row(row: Any) -> bool:
 
 
 def is_internal_transcript_notice(custom_type: Any) -> bool:
-    """Whether this typed notice is context for the agent, not conversation.
+    """Whether this is internal context or bookkeeping, not conversation.
 
-    Keep the durable history and prompt replay intact. Model and MCP status
-    travel separately; never hide a real message based on its wording.
+    Keep the durable journal and agent state intact. Status and actionable
+    failures travel separately; never hide a real message based on its wording.
     """
     if not isinstance(custom_type, str):
         return False
     from local_operator.harness.message_types import (
         SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
         SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
     )
 
-    return custom_type in (SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE, SESSION_MODEL_SWITCH_MESSAGE_TYPE)
+    return custom_type in (
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
+    )
 
 
 def is_internal_transcript_notice_row(row: Any) -> bool:

@@ -11004,6 +11004,7 @@ async def test_history_projects_out_binding_notice_spam_but_keeps_audit(tmp_path
     [
         ("session_mcp_unavailable", "[session warning] MCP server 'fixture' is unavailable"),
         ("session_model_switch", "[model switch] You are now running as test/new."),
+        ("team_rederivation_notice", "Team 'test' now uses its current local definition."),
     ],
 )
 async def test_internal_notices_are_not_in_history_or_reconnect_frames(

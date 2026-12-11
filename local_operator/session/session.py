@@ -22739,16 +22739,11 @@ class Session:
         return ""
 
     async def _journal_team_rederivation(self) -> None:
-        """Journal a re-derived team binding ONCE, as a durable transcript notice.
+        """Record a re-derived team binding once for internal audit and recovery.
 
-        WHY A TRANSCRIPT ROW (review round 1, R1/S4 on #4983): the restore runs
-        in the owning runtime, and a TUI viewer, ``lop exec``, the desktop and
-        the phone never see that Session object, so an owner attribute reached
-        only an in-process TUI. A MESSAGE entry carrying a ``CustomMessage`` is
-        what every frontend replays (the desktop paints ``details.text``; the
-        TUI has a branch in ``session_presentation``; the phone falls to its
-        generic notice row). Not model-visible: the type is absent from
-        ``harness/render.py``'s injection set.
+        This row joins the binding audit to the session journal without adding
+        human transcript noise or injecting a new model turn. The model already
+        runs under the updated definition; attachment refusals surface separately.
 
         ONCE, AND NEVER LOST (review round 2, R2-4 on #4983). The pending
         record is cleared only AFTER the row is durably appended (or found
@@ -22756,7 +22751,7 @@ class Session:
         for the next caller (async_init, the attention tick, the next prompt)
         and a racing second caller finds the row and stops. The binding was
         already re-recorded at construction, so a process that exits before any
-        of those callers would otherwise never announce it: the first call on a
+        of those callers would otherwise never record it here: the first call on a
         Session therefore also re-arms the notice from ``team-rederivations.jsonl``
         when the newest row for the team produced the binding now in force and
         its transcript row is missing (:meth:`_unannounced_team_rederivation`).

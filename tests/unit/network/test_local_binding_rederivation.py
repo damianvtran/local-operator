@@ -764,10 +764,11 @@ async def test_the_serving_refusal_names_the_widening(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_viewer_paints_the_rederivation_notice(tmp_path: Path) -> None:
-    """R1: the notice is a transcript row, so a reader that never saw the
-    owning Session -- a cold replay, as a TUI viewer or the desktop does --
-    paints it through the TUI fold."""
+async def test_a_viewer_keeps_rederivation_in_the_journal_but_does_not_paint_it(
+    tmp_path: Path,
+) -> None:
+    """A cold terminal viewer never paints a routine re-derivation record."""
+    from local_operator.harness.types import CustomMessage, Message
     from local_operator.session.replay_cache import build_cold_replay
     from local_operator.tui.app import OperatorApp
     from tests.unit.tui.conftest import await_session_boot
@@ -786,7 +787,14 @@ async def test_a_viewer_paints_the_rederivation_notice(tmp_path: Path) -> None:
         directory, key=None, want_checkpoint=False, through_id=None, strict_cut=False
     )
     viewer = FakeSession()
-    viewer._history = list(replay.messages)  # type: ignore[attr-defined]
+    assert any(
+        isinstance(row, CustomMessage)
+        and row.custom_type == "team_rederivation_notice"
+        and row.details["text"] == expected
+        for row in replay.messages
+    )
+    quote = f"I saw Team '{TEAM}' now uses its current local definition in the log."
+    viewer._history = [*replay.messages, Message.user(quote)]  # type: ignore[attr-defined]
     app = OperatorApp(lambda: _factory(viewer))
     async with app.run_test(size=(200, 40)) as pilot:
         await await_session_boot(app)
@@ -794,8 +802,8 @@ async def test_a_viewer_paints_the_rederivation_notice(tmp_path: Path) -> None:
         app._project_settled_rows(list(viewer._history))  # type: ignore[attr-defined]
         await pilot.pause()
         shown = " ".join(_transcript_text(app).split())
-    assert f"Team '{TEAM}' now uses its current local definition" in shown, shown
-    assert " ".join(expected.split())[:80] in shown
+    assert quote in shown
+    assert " ".join(expected.split())[:80] not in shown
 
 
 # ---------------------------------------------------------------------------

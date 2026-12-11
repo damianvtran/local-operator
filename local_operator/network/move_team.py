@@ -1669,9 +1669,8 @@ def _compare_local_restore_exact(
 # WHY THIS DOES NOT REOPEN THE THREAT. Permissions cannot widen through this
 # path, arrivals/replicas/forks/reauthorize bindings never reach it, and every
 # re-derivation is journaled (``team-rederivations.jsonl``, naming each change
-# with its old and new digest and the checks that held) and announced once as a
-# durable transcript notice (``TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE``) every
-# surface replays.
+# with its old and new digest and the checks that held) with a matching internal
+# record (``TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE``) in the session journal.
 #
 # RESIDUAL, stated honestly: a local process that rewrites role PROSE (not
 # tools) changes what a resumed session does -- exactly as it already changes

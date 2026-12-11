@@ -250,8 +250,8 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: ``preserved_naming``.
 #: 17: derives counts and condensed history without internal MCP availability
 #: notices. A frozen v16 prefix can otherwise keep offering stale notice rows.
-#: 18: hides model-switch context too, so v17 counts and condensed rows cannot
-#: keep surfacing a switch after the new projection policy takes effect.
+#: 18: hides model-switch context and routine team re-derivation records, so
+#: v17 counts and condensed rows cannot keep surfacing those internal notices.
 TRANSCRIPT_INDEX_VERSION = 18
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.

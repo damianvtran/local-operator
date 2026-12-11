@@ -1060,7 +1060,7 @@ class SessionPresentation:
 
 
 def visible_settled_history(history: list[Any]) -> list[Any]:
-    """MCP guidance spends no visible row or paging budget; keep replay intact."""
+    """Internal notices spend no visible row or paging budget; keep replay intact."""
     return [
         message
         for message in history
@@ -1186,9 +1186,6 @@ def project_settled_rows(
         SESSION_INCIDENT_MESSAGE_TYPE,
         SESSION_SEND_NOTICE_MESSAGE_TYPE,
         TEAM_BRIDGE_MESSAGE_TYPE,
-    )
-    from local_operator.harness.message_types import (
-        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE as TEAM_REDERIVATION_CUSTOM_TYPE,
     )
 
     # The row DECISIONS this fold shares with the phone's. Held outside both
@@ -1671,18 +1668,6 @@ def project_settled_rows(
                 text, kind = divergence_notice(details)
                 self._append_block(NoticeBlock(text, kind=kind, fold_width=fold_width))
                 appended = True
-                continue
-            # A team binding re-derived from a prose-only or narrowing edit
-            # (``network/move_team.py`` "Local re-derivation"), journaled once
-            # by the owning runtime. A transcript row so a VIEWER paints it
-            # too. `note`: news the operator should know about, not a fault
-            # and not something to act on.
-            if getattr(message, "custom_type", None) == TEAM_REDERIVATION_CUSTOM_TYPE:
-                details = getattr(message, "details", None) or {}
-                text = str(details.get("text", "")).strip()
-                if text:
-                    self._append_block(NoticeBlock(text, kind="note", fold_width=fold_width))
-                    appended = True
                 continue
             # A compaction that did NOT run. Rendered here for the same
             # reason as the row above: a custom row with no renderer is a
