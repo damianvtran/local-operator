@@ -106,11 +106,14 @@ _HEADER_NO_ROUND = re.compile(
     re.IGNORECASE,
 )
 
-_FIELD = re.compile(
-    r"^[-+*#_\s]*+(?P<name>reviewer|scope|head(?:\s+under\s+test)?|verdict)[*_\s]*+[:"
-    rf"{_DASH}]\s*(?P<value>.*)$",
+# A code-formatted metadata label is still authoritative. Don't broaden verdict
+# syntax to match it: a code span containing a decision can be an example.
+_METADATA = re.compile(
+    r"^[-+*#_`•\s]*+(?P<name>reviewer|scope|head(?:\s+under\s+test)?)[*_`\s]*+"
+    rf"[{_DASH}]\s*(?P<value>.*)$",
     re.IGNORECASE,
 )
+_VERDICT_LABEL = re.compile(rf"^[-+*#_\s]*+verdict[*_\s]*+[{_DASH}]\s*(.*)$", re.IGNORECASE)
 #: ``##`` is accepted beside ``###``/``####``: #2112's agent reviews r1-r3 (the
 #: first three of the four rounds) head their verdict ``## Verdict`` and read as
 #: ``unstated`` without it. A survey of the 27 real convention comments on
@@ -122,7 +125,7 @@ _VERDICT_HEADING = re.compile(r"^#{2,4}[\s*_]*verdict[\s*_]*:?$", re.IGNORECASE)
 _SUMMARY_HEADING = re.compile(r"^(?:#{2,4}\s*)?(?:findings|summary|conclusion):?$", re.IGNORECASE)
 _EXAMPLE = re.compile(
     r"\b(?:(?:examples?|sample|template)(?: (?:output|verdict|response))?|"
-    r"(?:previous|prior|earlier) (?:round|verdict|review))\b[:* ]*+$|"
+    r"(?:previous|prior|earlier) (?:round|verdict|review)(?: #?\d+)?)\b[:* ]*+$|"
     r"^(?:if|once|when|only if|provided|assuming)\b|(?:said|wrote|quoted|reads?)\s*:$",
     re.IGNORECASE,
 )
@@ -163,15 +166,27 @@ _SHA = re.compile(r"\b(?P<sha>[0-9a-f]{7,40})\b")
 #: The verdict vocabulary, applied to the LEADING TOKEN of the verdict line after
 #: ``**``, backticks and a ``Verdict:`` label are stripped.
 _CHANGES = r"(?:changes[\s_-]+(?:required|requested)|request(?:ed)?[\s_-]+changes)"
+# Require a decision boundary for changes requests. 'Changes requested last
+# time are resolved' describes the history, not the decision at this head.
+_REFUSAL = (
+    r"not\s+(?:yet\s+)?(?:clean|terminal|safe|approved?)|"
+    rf"{_CHANGES}(?=$|\s*[{_DASH}.,;!(]|\s+(?:to|before|for|on this)\b)|"
+    r"i\s+(?:still\s+)?request\s+changes|do\s+not\s+merge"
+)
+# A FAIL/BLOCKED vote isn't a QA counter or a baseline comparison.
 _VERDICT_OPEN = re.compile(
-    rf"^(?:not\s+(?:yet\s+)?(?:clean|terminal|safe|approved?)|{_CHANGES}|fail(?:ed)?|blocked)\b",
+    rf"^(?:{_REFUSAL}|(?:fail(?:ed)?|blocked)"
+    rf"(?!\s*[{_DASH}]\s*(?:0|none|base(?:line)?|before)\b))\b",
     re.IGNORECASE,
 )
 _VERDICT_CLEAN = re.compile(
-    r"^(?:clean|pass(?:ed)?|approved?|terminal|lgtm|signs?\s+off)"
-    rf"(?=$|[.!;,(:—–]|-\s|\s+(?:[({_DASH}]|(?:at|on|for)\b))",
+    r"^(?:clean|pass(?:ed)?|approved?|terminal|lgtm|signs?\s+off)\b"
+    r"(?:\s+with\s+(?:nits?|follow[- ]?ups?)\b)?",
     re.IGNORECASE,
 )
+# Read conditions even when the token isn't followed by an allowed positive
+# suffix: 'Approved if ...' can veto a prior summary but can never approve.
+_CLEAN_TAIL = re.compile(rf"^(?:$|[.!;,(:—–]|-\s|\s+(?:[({_DASH}]|(?:at|on|for)\b))", re.IGNORECASE)
 
 #: A summary is a complete statement, not just the first promising word. Keep
 #: its span, not the explanation (often the whole review on the same line).
@@ -192,29 +207,42 @@ _TERMINAL = re.compile(
     re.IGNORECASE,
 )
 _ROUND_TERMINAL = re.compile(
-    r"\b(?:round\s+\d+\s+is|delta verification)\s+terminal(?=$|[.!;,)]|\s+(?:on|for)\b)",
+    r"(?:^|[—–-]\s*)(?:round\s+(\d+)\s+is|delta verification)\s+terminal"
+    r"(?=$|[.!;,)]|\s+(?:on|for)\b)",
     re.IGNORECASE,
+)
+_CONDITION = (
+    r"if|only if|once|when|unless|pending|provided|assuming|subject to|after|until|but|except|"
+    r"conditional(?:ly)?|with changes"
 )
 _QUALIFIED = re.compile(
     rf"^[\s{_DASH},;.!()]*+(?:terminal\b[\s{_DASH},;.!()]*+)?"
-    rf"(?:if|once|when|unless|pending|provided|assuming|subject to|after|until|but|except|"
-    rf"not|only|conditional(?:ly)?|would|with changes|{_CHANGES})\b|"
-    rf"^[\s{_DASH},]*(?:terminal\s*)?\?",
+    rf"(?:(?:{_CONDITION}|not|only|would|{_REFUSAL})\b|\?)",
     re.IGNORECASE,
 )
+_CONTINUATION = re.compile(rf"^(?:{_CONDITION})\b", re.IGNORECASE)
 #: Contrary evidence can veto an inferred approval, never create one. Look
 #: for a finding label or count, not e.g. the word FAIL in '0 FAIL'.
-_OPEN_COUNT = r"(?:[1-9]\d*|one|two)\s+(?:open\s+)?(?:blockers?|majors?)\b"
+_OPEN_COUNT = (
+    r"(?:there (?:is|are) )?(?:[1-9]\d*|one|two|an?)\s+"
+    r"(?:open\s+(?:blockers?|majors?)\b|(?:blockers?|majors?)\b"
+    r"(?:\s+(?:findings?|issues?))?(?=\s*[:.!;(]|$|"
+    r"\s+(?:remains?|must|needs?|(?:(?:is|are) )?(?:still )?(?:open|outstanding))\b))"
+)
 _OPEN_FINDING = re.compile(
-    r"^(?:\d+[.)]\s+)?[-+#|\s\[]*+(?:[A-Z]{1,3}-?\d+\b[\s:·(—|\[-]*+)?(?:blocker|major)\b"
-    rf"(?!\s*:\s*(?:none|0)\b)|^{_OPEN_COUNT}",
+    r"^(?:\d+[.)]\s+)?[-+#|\s\[]*+(?:[A-Z]{1,3}-?\d+\b[\s:·(—|\[-]*+)?"
+    r"(?:blocker|major|blocking issue)\b(?!\s*:\s*(?:none|0)\b)",
     re.IGNORECASE,
 )
 _CLOSED_FINDING = re.compile(
-    r"(?:[—–:|-]\s*|\bverified\s+)(?:fixed|resolved|rejected|deferred)\b", re.IGNORECASE
+    r"(?:^(?:-\d+)?[\s)\]]++(?:was |is )?|[—–:|-]\s*|\bverified\s+)"
+    r"(?:fixed|resolved|rejected|deferred)\b",
+    re.IGNORECASE,
 )
+# A separate objection, not a word somewhere in an explanation or an example.
 _CONTRADICTION = re.compile(
-    rf"\b(?:not\s+(?:yet\s+)?(?:terminal|approved|clean)\b|{_OPEN_COUNT})",
+    rf"(?:^|[.!;,]\s+)(?:(?:however|actually|but)[, ]+)?"
+    rf"(?:(?:{_REFUSAL})\b|{_OPEN_COUNT})|[.!;]\s+blocking issue:",
     re.IGNORECASE,
 )
 
@@ -558,12 +586,14 @@ def parse_comment(comment: Comment) -> ReviewPass | None:
         kind = "remediation" if plain.group("remediation") else "review"
         round_number = None
         qualifier = ""
-    fields = _scan_fields(lines, review=kind == "review")
+    fields = _scan_fields(lines, review=kind == "review", round_number=round_number)
     verdict = fields.get("verdict", "")
     head_field = fields.get("head", "")
     scope = fields.get("scope", "")
     reviewed_head = _reviewed_head(scope, head_field)
-    verdict_class = classify_verdict(verdict) if kind == "review" else STATE_UNSTATED
+    verdict_class = (
+        classify_verdict(verdict, round_number=round_number) if kind == "review" else STATE_UNSTATED
+    )
     remediation = parse_remediation(comment.body) if kind == "remediation" else ()
     return ReviewPass(
         lane=lane,
@@ -626,123 +656,168 @@ def _strip_wrapping_parens(text: str) -> str:
     return text
 
 
-def _quoted_lines(lines: Sequence[str]) -> list[bool]:
-    """Keep samples out of every verdict path, including the line below a heading.
+def _review_lines(lines: Sequence[str]) -> list[str]:
+    """Mask quoted/sample lines without losing line numbers or paragraph breaks.
 
-    A shorter or different fence in a code sample does not close the outer one.
-    Track it across the metadata window, since a sign-off may be much later.
+    A sample heading owns its section; a plain introduction owns the following
+    statement. Blank lines, metadata and nested verdict headings aren't the
+    statement. A shorter or different fence can't end an outer code sample.
     """
-    flags: list[bool] = []
+    visible = [""] * len(lines)
     fence = ""
     example = False
-    for line in lines:
-        stripped = line.strip()
+    section = 0
+    for index, line in enumerate(lines):
+        text = line.strip()
         if fence:
-            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+            if text.startswith(fence) and not text.strip(fence[0]):
                 fence = ""
-            flags.append(True)
-        elif stripped.startswith(("```", "~~~")):
-            fence = stripped[: len(stripped) - len(stripped.lstrip(stripped[0]))]
-            flags.append(True)
+            continue
+        if text.startswith(("```", "~~~")):
+            fence = text[: len(text) - len(text.lstrip(text[0]))]
             example = False
-        else:
-            flags.append(
-                example
-                or line.startswith(("    ", "\t"))
-                or stripped.startswith((">", '"', "'", "“"))
-            )
-            if stripped:
-                example = not _FIELD.match(stripped) and bool(_EXAMPLE.search(stripped))
-    return flags
+            continue
+        if not text or line.startswith(("    ", "\t")) or text.startswith((">", '"', "'", "“")):
+            continue
+        depth = len(text) - len(text.lstrip("#"))
+        heading = _SUMMARY_HEADING.fullmatch(text) or _VERDICT_HEADING.fullmatch(text)
+        if (example or section) and _HEADER.match(text):
+            continue
+        if section and depth and depth <= section and not heading:
+            section = 0
+            example = False
+        if section:
+            continue
+        if not example:
+            visible[index] = text
+        if heading or _METADATA.match(text):
+            continue
+        example = not _VERDICT_LABEL.match(text) and bool(_EXAMPLE.search(text))
+        if example:
+            section = depth
+    return visible
 
 
-def _scan_fields(lines: Sequence[str], *, review: bool) -> dict[str, str]:
-    """First metadata spelling wins; only the verdict can be outside the window."""
+def _scan_fields(lines: Sequence[str], *, review: bool, round_number: int | None) -> dict[str, str]:
+    """First real metadata spelling wins; only decisions reach past the window."""
     fields: dict[str, str] = {}
-    quoted = _quoted_lines(lines)
-    heading = ""
-    late = ""
-    body: list[tuple[int, str]] = []
-    for index, line in enumerate(lines[1:], 1):
-        stripped = line.strip()
-        if not stripped or quoted[index]:
+    visible = _review_lines(lines)
+    labels: list[tuple[int, str]] = []
+    body: list[int] = []
+    late = None
+    heading = None
+    fallback = None
+    for index, text in enumerate(visible[1:], 1):
+        if not text:
             continue
-        if _VERDICT_HEADING.fullmatch(stripped):
-            # A review may put its verdict on line 61 (#2094). Do not reach
-            # through a quote or sample to find a more favourable answer.
-            for pos in range(index + 1, min(index + 6, len(lines))):
-                if lines[pos].strip():
-                    if not quoted[pos] and not heading and not lines[pos].lstrip().startswith("|"):
-                        heading = lines[pos].strip()
-                    break
-            continue
-        match = _FIELD.match(stripped)
-        if match:
-            key = match.group("name").lower().split()[0]
-            value = match.group("value").strip()
-            if index < FIELD_SCAN_LINES and not heading:
-                fields.setdefault(key, value)
-            elif key == "verdict":
-                # Outside the metadata window the LAST labelled summary wins.
-                late = value
-        elif not _SUMMARY_HEADING.fullmatch(stripped):
-            body.append((index, stripped))
-    explicit = fields.get("verdict", late or heading)
-    fields["verdict"] = _review_verdict(explicit, body, last=len(lines) - 1) if review else explicit
+        if match := _METADATA.match(text):
+            if index < FIELD_SCAN_LINES:
+                key = match.group("name").lower().split()[0]
+                fields.setdefault(key, match.group("value").strip())
+        elif _VERDICT_HEADING.fullmatch(text):
+            # Check the original lines: don't reach through a masked sample.
+            heading = next(
+                (i for i in range(index + 1, min(index + 6, len(lines))) if lines[i].strip()),
+                None,
+            )
+        elif label := _VERDICT_LABEL.match(text):
+            value = label.group(1).strip()
+            if index < FIELD_SCAN_LINES:
+                labels.append((index, value))
+            else:
+                # Only the closing late label speaks for a long review (#2112).
+                late = (index, value)
+        elif not _SUMMARY_HEADING.fullmatch(text):
+            # A Verdict section can open with prose and end in a more specific
+            # label (#5156). Still check that prose for refusals/conditions.
+            if index == heading and not text.startswith("|") and not fallback:
+                fallback = (index, text)
+            body.append(index)
+    if late:
+        labels.append(late)
+    if fallback and not labels:
+        labels.append(fallback)
+    if review:
+        fields["verdict"] = _review_verdict(visible, labels, body, round_number)
+    elif labels:
+        fields["verdict"] = labels[0][1]
     return fields
 
 
-def _review_verdict(explicit: str, body: list[tuple[int, str]], *, last: int) -> str:
-    """A closing sign-off can strengthen a clean verdict, never reverse a refusal."""
-    if explicit and classify_verdict(explicit) in (STATE_FINDINGS_OPEN, STATE_UNSTATED):
-        return explicit
-    verdict = explicit
+def _review_verdict(
+    lines: Sequence[str], labels: list[tuple[int, str]], body: list[int], round_number: int | None
+) -> str:
+    """A sign-off can strengthen a clean verdict, never reverse a current refusal."""
+
+    def continued(index: int) -> bool:
+        return index + 1 < len(lines) and bool(_CONTINUATION.match(_strip_markup(lines[index + 1])))
+
+    verdict = ""
     closing = ""
     conflict = False
-    for position, (index, line) in enumerate(body):
+    for index, label in labels:
+        state = classify_verdict(label, round_number=round_number)
+        if state == STATE_FINDINGS_OPEN:
+            return label
+        if continued(index):
+            conflict = True
+        if not verdict or state == STATE_UNSTATED:
+            verdict = label
+
+    for position, index in enumerate(body):
+        line = lines[index]
         text = _strip_markup(line)
-        if _OPEN_FINDING.match(text) and not _CLOSED_FINDING.search(text):
+        finding = _OPEN_FINDING.match(text)
+        if finding and not _CLOSED_FINDING.search(text[finding.end() :]):
             conflict = True
         if line.startswith("|"):
             continue
         if objection := _VERDICT_OPEN.match(text):
-            # An isolated refusal outweighs an inferred approval. Keep prose
-            # like "Failed to reproduce" and "Changes requested last time" out.
+            # A bare refusal is a vote; 'Failed to reproduce' is not.
             tail = text[objection.end() :].strip()
             if tail.startswith("."):
                 return text[: objection.end() + 1]
-            if not tail or tail.startswith(("—", "–", "-", ":", "(", "!")):
+            if (
+                not text.lower().startswith(("fail", "blocked"))
+                or not tail
+                or tail.startswith(("—", "–", "-", ":", "(", "!"))
+            ):
                 return line
-            if text.lower().startswith("not ") or re.match(rf"{_CHANGES}\s+to\b", text, re.I):
-                return line
-        if text.lower().startswith("no ") and _CONTRADICTION.search(text):
+        if _CONTRADICTION.search(text):
+            conflict = True
+        # Check conditions on every candidate, even when an earlier summary
+        # already won. The following physical line may complete the sentence.
+        statement = _SUMMARY.match(text)
+        lead = statement or _VERDICT_CLEAN.match(text) or re.match(_NO_FINDINGS, text, re.I)
+        if lead and (_QUALIFIED.match(text[lead.end() :]) or continued(index)):
             conflict = True
         if line.startswith(("`", "-", ">")):
             continue
-        # Only a complete opening statement or final sign-off can stand
-        # without a label. Prose, tables and examples elsewhere are not votes.
-        statement = _SUMMARY.match(text)
         if not verdict and position == 0 and statement:
             verdict = text
-        elif not verdict and index < FIELD_SCAN_LINES and _VERDICT_CLEAN.match(text):
+        elif not verdict and index < FIELD_SCAN_LINES and lead:
             # The existing standalone **Clean — merge-ready.** form.
-            if line.startswith(("**", "__")) and line.endswith(("**", "__")):
+            if (
+                line.startswith(("**", "__"))
+                and line.endswith(("**", "__"))
+                and _CLEAN_TAIL.match(text[lead.end() :])
+            ):
                 verdict = line
-        if index == last:
+        if index == len(lines) - 1:
             if statement and statement.end() == len(text) and _TERMINAL.search(text):
                 closing = text
             elif verdict and re.fullmatch(r"terminal[.!]?", text, re.IGNORECASE):
                 closing = text
-            elif (lead := _VERDICT_CLEAN.match(text)) and _QUALIFIED.match(text[lead.end() :]):
-                conflict = True
 
-    state = classify_verdict(verdict)
-    if conflict or (verdict and state == STATE_UNSTATED):
+    state = classify_verdict(verdict, round_number=round_number)
+    if conflict:
         return ""
+    if verdict and state == STATE_UNSTATED:
+        return verdict
     if closing:
         return closing
     short = _SUMMARY.match(_strip_markup(verdict))
-    if short and classify_verdict(short.group()) == state:
+    if short and classify_verdict(short.group(), round_number=round_number) == state:
         return short.group()
     return verdict
 
@@ -754,18 +829,25 @@ def _strip_markup(text: str) -> str:
     return re.sub(r"^verdict\s*:\s*", "", text, flags=re.IGNORECASE).strip()
 
 
-def classify_verdict(verdict: str) -> str:
+def classify_verdict(verdict: str, *, round_number: int | None = None) -> str:
     """Classify the reviewer's statement, never search the body for approval."""
     text = _strip_markup(verdict)
     if _VERDICT_OPEN.match(text):
         return STATE_FINDINGS_OPEN
     summary = _SUMMARY.match(text)
     signal = summary or _VERDICT_CLEAN.match(text)
-    if not signal or _QUALIFIED.match(text[signal.end() :]) or _CONTRADICTION.search(text):
+    if not signal or _CONTRADICTION.search(text):
         return STATE_UNSTATED
-    # A terminal marker belongs to the decision itself, not a later example.
-    decision = summary.group() if summary else text.partition(". ")[0]
-    if _TERMINAL.search(decision) or _ROUND_TERMINAL.search(text):
+    tail = text[signal.end() :]
+    if _QUALIFIED.match(tail) or (not summary and not _CLEAN_TAIL.match(tail)):
+        return STATE_UNSTATED
+    # Only the decision and its immediate round declaration can close this
+    # pass. A different round or an example in the explanation can't do so.
+    decision, _, rest = text.partition(". ")
+    if _TERMINAL.search(summary.group() if summary else decision):
+        return STATE_TERMINAL
+    declaration = _ROUND_TERMINAL.search(decision) or _ROUND_TERMINAL.match(rest.lstrip())
+    if declaration and declaration.group(1) in (None, str(round_number)):
         return STATE_TERMINAL
     return STATE_CLEAN
 
