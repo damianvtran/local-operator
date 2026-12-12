@@ -1496,6 +1496,39 @@ async def test_provider_census_carries_the_suggested_model(desktop):
     }
 
 
+async def test_openai_subscription_suggestions_follow_the_available_route(desktop):
+    from local_operator.server.routes import models
+
+    client, app = desktop
+    app.include_router(models.router)
+    astra = {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra"}
+    sol = {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol"}
+
+    async def catalogue(reader):
+        response = await reader.get("/v1/models/providers")
+        assert response.headers["Cache-Control"] == "private, no-store"
+        rows = response.json()["result"]["providers"]
+        return next(row["suggestedModel"] for row in rows if row["id"] == "openai")
+
+    # Before sign-in the featured card leads with ChatGPT, not API keys.
+    row = await _census_row(client, "openai")
+    assert row["suggested_model"] == astra
+    assert {m["id"]: m["suggested_model"] for m in row["auth_methods"]} == {
+        "openai": astra,
+        "openai-device": astra,
+        "openai-api-key": sol,
+    }
+    store = app.state.desktop_auth.store
+    store.upsert_credential("openai", {"type": "api_key", "key": "synthetic"})
+    assert (await _census_row(client, "openai"))["suggested_model"] == sol
+    assert await catalogue(client) == sol
+    store.upsert_credential("openai", {"type": "oauth", "access": "synthetic"})
+    assert (await _census_row(client, "openai"))["suggested_model"] == astra
+    assert await catalogue(client) == astra
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as public:
+        assert await catalogue(public) == sol
+
+
 async def test_key_save_on_an_empty_config_sets_the_suggested_default(desktop):
     client, app = desktop
     response = await client.put(

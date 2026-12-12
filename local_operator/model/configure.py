@@ -67,8 +67,10 @@ from local_operator.model.catalogue import (
 )
 from local_operator.model.defaults import DEFAULT_MODEL_NAMES as _DEFAULT_MODEL_NAMES
 from local_operator.model.defaults import (
+    OAUTH_SUGGESTED_MODELS,
     RouteDefaultModel,
     default_model_for,
+    local_route_suggestion,
     suggested_model_for,
 )
 from local_operator.model.effort import (
@@ -1399,7 +1401,7 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         # comparison in the file that has to agree with that matcher.
         resolved_name = ""
 
-    return ModelSpec(
+    spec = ModelSpec(
         provider=canonical,
         model_id=str(model_name),
         auth_route_default=auth_route_default,
@@ -1455,6 +1457,9 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         supports_fast_mode=supports_fast_mode(canonical, model_name),
         display_name=resolved_name,
     )
+    # Only the omitted subscription ID carries route evidence without a
+    # credential. A bare model name might instead be an API or gateway pick.
+    return _openai_subscription_effort(spec, oauth=True) if auth_route_default else spec
 
 
 # ---------------------------------------------------------------------------
@@ -3722,7 +3727,9 @@ def configure_model(
         # disk-cached catalogue: one HTTP call a day, and never a blocked start.
         model_info = resolve_model_info(canonical, model_name, base=config_dir)
 
-    spec = build_model_spec(canonical, model_name, model_info)
+    spec = with_local_subscription_effort(
+        build_model_spec(canonical, model_name, model_info), config_dir
+    )
     if definition.local_setup:
         from local_operator.providers.local import local_model_info
 
@@ -3785,8 +3792,13 @@ def configure_model(
     if reasoning_effort:
         clamp = resolve_configured_effort_in if reasoning_effort_is_default else resolve_effort_in
         clamped = clamp(spec.reasoning_efforts, spec.reasoning_default_effort, reasoning_effort)
-        if clamped is not None and clamped != spec.reasoning_effort:
-            spec = spec.model_copy(update={"reasoning_effort": clamped})
+        if clamped is not None and (
+            clamped != spec.reasoning_effort or spec.reasoning_effort_model_only
+        ):
+            # A choice (even High itself) travels across credential changes.
+            spec = spec.model_copy(
+                update={"reasoning_effort": clamped, "reasoning_effort_model_only": False}
+            )
     # Radient base URL is env-overridable (legacy EnvConfig behaviour).
     # Anthropic / OpenAI SDK base-URL env overrides (ANTHROPIC_BASE_URL /
     # OPENAI_BASE_URL) are already resolved inside build_model_spec() via
@@ -3906,6 +3918,45 @@ def _openai_use_max_context_window(settings: Mapping[str, Any] | None) -> bool:
     return OPENAI_USE_MAX_CONTEXT_WINDOW
 
 
+def _openai_subscription_model(spec: ModelSpec) -> bool:
+    return spec.provider == "openai" and spec.model_id == OAUTH_SUGGESTED_MODELS["openai"].id
+
+
+def at_subscription_effort_default(spec: ModelSpec) -> bool:
+    """A dial at this level can be either a portable choice or a route-only seed."""
+    return (
+        _openai_subscription_model(spec)
+        and spec.reasoning_default_effort is not None
+        and spec.reasoning_effort == spec.reasoning_default_effort
+    )
+
+
+def with_local_subscription_effort(spec: ModelSpec, config_dir: Path | None) -> ModelSpec:
+    """Let startup and drafts share local route evidence without unpinning a literal ID."""
+    if config_dir is None or spec.auth_route_default or not _openai_subscription_model(spec):
+        return spec
+    return _openai_subscription_effort(
+        spec,
+        oauth=local_route_suggestion(spec.provider, config_dir) == OAUTH_SUGGESTED_MODELS["openai"],
+    )
+
+
+def _openai_subscription_effort(spec: ModelSpec, *, oauth: bool) -> ModelSpec:
+    """High belongs to this Codex recommendation, not GPT-6 or the API key."""
+    if not _openai_subscription_model(spec):
+        return spec
+    seed = "high" if oauth and "high" in spec.reasoning_efforts else None
+    if seed == spec.reasoning_default_effort:
+        return spec
+    # Discard only our own seed when the account changes; keep a user dial.
+    update: dict[str, Any] = {"reasoning_default_effort": seed}
+    if spec.reasoning_effort is None or (
+        spec.reasoning_effort_model_only and spec.reasoning_effort == spec.reasoning_default_effort
+    ):
+        update.update(reasoning_effort=seed, reasoning_effort_model_only=seed is not None)
+    return spec.model_copy(update=update)
+
+
 def auth_route_spec(spec: ModelSpec, access: OAuthAccess | None) -> ModelSpec:
     """Finalize an omitted ID against the credential used on this attempt."""
     if not spec.auth_route_default or access is None:
@@ -3919,16 +3970,23 @@ def auth_route_spec(spec: ModelSpec, access: OAuthAccess | None) -> ModelSpec:
     # The curated rows describe the model actually served; don't carry Neon's
     # limits to Express Flash. Keep the user's sampling/effort intent.
     resolved = build_model_spec(
-        spec.provider, suggestion.id, get_model_info(spec.provider, suggestion.id)
+        spec.provider,
+        RouteDefaultModel(suggestion.id),
+        get_model_info(spec.provider, suggestion.id),
     )
     effort = spec.reasoning_effort
+    if spec.reasoning_effort_model_only and effort == spec.reasoning_default_effort:
+        effort = None
     if effort is not None:
         effort = resolve_effort_in(
             resolved.reasoning_efforts, resolved.reasoning_default_effort, effort
         )
     return resolved.model_copy(
         update={
-            "auth_route_default": True,
+            "reasoning_effort_model_only": resolved.reasoning_effort_model_only and effort is None,
+            # Carry this attempt's dial, not the original request: a refused
+            # priority tier may already have been downgraded for the retry.
+            "fast_mode": spec.fast_mode and resolved.supports_fast_mode,
             "temperature": spec.temperature,
             "top_p": spec.top_p,
             "reasoning_effort": effort if effort is not None else resolved.reasoning_effort,
@@ -3942,7 +4000,7 @@ def context_spec_for_access(
     """Resolve limits for the credential actually selected by the dispatch path.
 
     No wire override exists: Codex's maximum is a local budgeting ceiling.
-    Sampling, effort and public API routing stay on the caller's original spec.
+    Sampling, chosen effort and public API routing stay on the caller's original spec.
     """
     if spec.provider not in ("openai", "meta-muse"):
         return spec
@@ -4012,6 +4070,8 @@ def context_spec_for_access(
             # The account's own statement replaces whatever the spec defaulted.
             update["supports_images_stated"] = True
         return spec.model_copy(update=update)
+    # Even a pinned model can move between a ChatGPT grant and an API key.
+    spec = _openai_subscription_effort(spec, oauth=access.kind == "oauth")
     return spec.model_copy(
         update={
             "context_window": window,
@@ -9645,7 +9705,7 @@ def _is_warm_keepalive_cache_hit(usage: Usage, provider: str) -> bool:
 # OpenAI-compatible wire formats. Restrict inference to documented exact IDs and
 # dated snapshots; future and aggregator models must not inherit these prices.
 _OPENAI_LONG_CONTEXT_MODELS = re.compile(
-    r"^(?:gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
+    r"^(?:gpt-6\.3-astra|gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
     r"gpt-5\.6-sol|gpt-5\.6-terra|gpt-5\.6-luna|gpt-5\.5|gpt-5\.5-pro|"
     r"gpt-5\.4|gpt-5\.4-pro)(?:-\d{4}-\d{2}-\d{2})?$"
 )
@@ -9655,7 +9715,7 @@ _OPENAI_LONG_CONTEXT_MODELS = re.compile(
 # twice Standard for these families, including their long-context rates. Other
 # tiers cannot inherit this rule: some have a different premium or no quote.
 _OPENAI_FAST_DOUBLE_MODELS = re.compile(
-    r"^(?:gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
+    r"^(?:gpt-6\.3-astra|gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
     r"gpt-5\.6-sol|gpt-5\.6-terra|gpt-5\.6-luna)(?:-\d{4}-\d{2}-\d{2})?$"
 )
 # These two older Fast rows have only a short-context quote and one is 2.5x,
