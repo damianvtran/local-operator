@@ -76,6 +76,9 @@ export function staysVisibleWhileCollapsed(record: CondenseRecord): boolean {
 	 * chronological order.
 	 */
 	if (record.kind === "ask_response" || record.kind === "ask_timeout") return true;
+	// A linked user-action notice tells the operator a running tool is waiting on
+	// them; keep it visible outside collapsed tool groups until the tool settles.
+	if (record.kind === "notice" && record.userAction !== undefined) return true;
 	return isTerminalMarker(record);
 }
 
@@ -393,7 +396,8 @@ function internalEpisodeBoundary(record: CondenseRecord): boolean {
 		if (record.customType === "hub_message") return false;
 		return !isInternalEpisodeOrigin(record);
 	}
-	if (record.kind === "notice") return !isInternalEpisodeOrigin(record);
+	if (record.kind === "notice")
+		return record.userAction !== undefined || !isInternalEpisodeOrigin(record);
 	// Failed, stopped, or never-sent tool calls roll up cleanly inside their
 	// tool group (staying visibly marked in red when expanded) rather than
 	// popping out and splitting the group; only interactive `ask` tools stay
