@@ -65,6 +65,7 @@ from typing import Any, Final, Protocol
 from . import activity as _act
 from . import decisions as _dec
 from . import posture as _pst
+from . import team_names as _team_names
 from .consent import canonical_json
 
 #: C4 work-only wire contract (frozen with agent-server).
@@ -767,6 +768,12 @@ def _sanitize_model_id(raw: Any) -> str | None:
     return None
 
 
+def valid_team_label(value: Any) -> bool:
+    """The ``team_label`` grammar the server's ``ValidTeamLabel`` mirrors (no normalization)."""
+
+    return _valid_trace_optional_field("team_label", value)
+
+
 def _sanitize_team_label(raw: Any) -> str | None:
     """Normalize and validate one ``team_label``, forbidding slashes, colons, URLs, and tokens."""
 
@@ -1319,8 +1326,20 @@ def build_payload(
     namespace_epoch: int | None = None,
     nonce: str | None = None,
     observability_enrichment: bool = False,
+    team_names: Mapping[str, _team_names.NameProof] | None = None,
 ) -> dict[str, Any]:
-    """The signed v2 work-only payload. Refuses posture, unknown families, and bad values."""
+    """The signed v2 work-only payload. Refuses posture, unknown families, and bad values.
+
+    Three decision projections, each keeping the same per-record IDs:
+    NAMED (enrichment plus a proven ``team_label``/``team_grant`` pair), ENRICHED
+    UNNAMED (the default when the server accepts enrichment) and LEGACY (the
+    six-key core). ``team_names`` maps ``record_id`` to a name the caller has
+    already proven equal to the eligible bound name; any queued ``team_label``
+    text NOT backed by such a proof is discarded here, at signing, because the
+    queued copy is only text the buffer happened to capture. With names
+    disabled (:func:`team_names.names_enabled`) no proof is honoured, so the
+    signed bytes are exactly what the enriched/legacy projections always were.
+    """
 
     payload: dict[str, Any] = {
         "schema": BATCH_SCHEMA,
@@ -1360,6 +1379,15 @@ def build_payload(
             if not validate_record(family, entry):
                 # Never echo the value: it is exactly what must not travel.
                 raise ValueError("guard ingest record carries a value outside its closed grammar")
+            if family == FAMILY_DECISIONS and observability_enrichment is True and team_names:
+                # Attached AFTER validation: the queue grammar never admits a
+                # ``team_grant`` key, so a stored row cannot smuggle one in. Only a
+                # decision that qualifies as a security event may carry a name.
+                named = _team_names.team_name_wire_fields(team_names.get(str(entry["record_id"])))
+                if named and _team_names.qualifies_as_security_event(
+                    entry.get("outcome"), entry.get("rule_class")
+                ):
+                    entry.update(named)
             rows.append(entry)
         if rows:
             clean[family] = rows
@@ -1370,14 +1398,23 @@ def build_payload(
     return payload
 
 
-def _sign_domain(key: Any, domain: bytes, payload: Mapping[str, Any]) -> dict[str, Any]:
+def signing_key_id(key: Any) -> str:
+    """The ``key_id`` that :func:`sign` stamps for ``key`` (derived from its PUBLIC half only).
+
+    The dispatcher compares it with the envelope's own ``key_id`` under the gate so
+    a signature parked across a key change is never sent.
+    """
+
     from local_operator.guard import install_key
 
-    public = install_key.public_raw(key)
+    return hashlib.sha256(install_key.public_raw(key)).hexdigest()[:32]
+
+
+def _sign_domain(key: Any, domain: bytes, payload: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "payload": dict(payload),
         "alg": "Ed25519",
-        "key_id": hashlib.sha256(public).hexdigest()[:32],
+        "key_id": signing_key_id(key),
         "signature": _b64(key.sign(domain + canonical_json(dict(payload)))),
     }
 
@@ -1504,6 +1541,12 @@ def carries_observability_enrichment(payload: Mapping[str, Any]) -> bool:
     return any(
         _DECISION_OPTIONAL_KEYS.intersection(row) for row in payload.get("decisions", ())
     ) or any(_TRACE_ENRICHMENT_KEYS.intersection(row) for row in payload.get("traces", ()))
+
+
+def carries_team_name(payload: Mapping[str, Any]) -> bool:
+    """Whether a signed batch carries any decision team name (or its grant handle)."""
+
+    return any("team_label" in row or "team_grant" in row for row in payload.get("decisions", ()))
 
 
 def _enriched_batch_id(payload: Mapping[str, Any]) -> str:
