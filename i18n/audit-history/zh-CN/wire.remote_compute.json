@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.remote_compute",
-  "history_sha256": "1498c9933501ab8b679f5033617d8e90ebf4e8a2767071687172517ad5e090c5",
+  "history_sha256": "fe30da25919c6c9e9b9c06fcfb3bf608b48bd6c13680505da11326b788dc9d71",
   "entries": [
     {
       "locale": "zh-CN",
@@ -171,6 +171,77 @@
       },
       "status": "passed",
       "note": "zh-CN/wire.remote_compute: independent i18n audit round 3 on head f02a1a8b6fccaa16b8b8c84853c4d42fefd27a01 — run_limit now leads with waiting or cancelling and names no delete, run_limit_legacy carries the legacy delete remedy, the permanence warning and the confirmation, both against en and the rewritten context notes; locale_verdict PASS, 0 blocker, 0 major; r3-m1..r3-n3 are deferred and none gates."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.remote_compute",
+      "source_sha256": "7950fd0832425b74010df5684c284e33248d449c9bb90cc56739bbca36fc4ede",
+      "context_sha256": "22a40c237862d1e0668b8928c18606b0e2a9d11408596f38d9f150846132cffa",
+      "target_sha256": "047dff0559aa4b38cd6f8b70b054ea9804f9df527afc9f7bc1fa902c0d51d07d",
+      "translator": {
+        "agent": "PR coder lane (team lopdev, role coder). The single commit ccd4a5ea0 (author Ola Fagbemi) introduced the key into the en source and all seven target catalogues in one change; the translator session id and served model are not recorded in the commit, so they are not asserted here.",
+        "model": null,
+        "date": "2026-11-26"
+      },
+      "auditor": {
+        "agent": "independent i18n audit, round 1 (team lopdev), dispatched by the manager for this PR: session d7e5bebcbcb4. Did not author the English or the translations and made no edit, commit, push or GitHub post on the branch.",
+        "session": "d7e5bebcbcb4",
+        "model": "deepseek/deepseek-flash",
+        "fallback": "none observed",
+        "date": "2026-11-26",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 1
+        },
+        "finding_ids": [
+          "n2"
+        ],
+        "head": "ccd4a5ea0b264c6cb1b3700b56b5b307880fb1c7"
+      },
+      "status": "passed",
+      "round": "radient-r1",
+      "keys_audited": 1,
+      "note": "Independent round-1 i18n audit of the single key this PR added to wire.remote_compute (wire.remote_compute.hosting_radient_only, placeholder {hosting}), each value read in full against the en source and catalogues/en/wire.remote_compute.context.json at head ccd4a5ea0 (worktree rc-radient-hosting), with disk asserted byte-identical to `git show HEAD:` for the en source, the en sidecar and all seven target catalogues before hashing. DELTA SCOPE: `git diff 26887b85f..ccd4a5ea0` adds exactly this one key to every one of the 8 locales — 0 changed, 0 removed, no other namespace file touched — so the 43 carried values are the bytes the previous passed row already audited. MECHANICAL: key parity vs en; {hosting} exactly once in every locale, never renamed or reordered; '--hosting' 3x, '--remote' 1x, lowercase 'radient' 1x in all 8; 'Radient' Latin and capitalised in all 8; NFC; no Cc/Cf characters (no bidi controls); no leading/trailing whitespace. COPY ACCURACY against the code, not the prose: hosting.py::remote_hosting_model accepts absent or radient and raises RemoteHostingRefused otherwise, so \"leave --hosting out, or pass --hosting radient\" is exact; cli.py::_submit calls it before the repository/credential work, so the refusal precedes any request; {hosting} is failure.hosting, the value the operator typed; the desktop route calls remote_hosting_model() with no hosting argument and so can never emit this sentence, keeping the sidecar role (CLI runtime message for lop exec --remote) accurate. zh-CN: 因此/省略/改为 are natural, full-width ：for the prose colon, \"托管\" matching the shipped \"AI托管平台\"/\"覆盖托管平台\", no 请. n2 NIT: mixes Chinese/Latin spacing conventions in one sentence (spaces around \"Radient\", none in \"因此--hosting\"). Cosmetic; the zh-CN guide says no space between Chinese text and Latin runs. Also recorded, not locale-specific: n4 NIT on the en context sidecar calls radient \"a product name\" where it is the hosting identifier the flag carries (label only, the operative keep-byte-identical instruction is right). Verdict: PASS, 0 blocker, 0 major; deferred findings are follow-ups and do not affect this value's correctness. Served model deepseek/deepseek-flash, no provider fallback."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.remote_compute",
+      "source_sha256": "184290c99a188e777e2e81dc15dea10e730d7fd0bfe88916d9a38bf611bef2d1",
+      "context_sha256": "9c5da1e4a8adcb1ab76cc4436d7dbdc4ce129a6e08f63148f2375a68c0f8610a",
+      "target_sha256": "bed54c770c3bf822fd1546a08ff61ebba954f6abf591694dcda3d57a6d335cf3",
+      "translator": {
+        "agent": "carry-forward row: nothing was translated for it. The merged bytes are the union of two already-audited drafts — main's 64-key namespace (PR c01406efc and its audit rounds, receipt pr-c01406efc-r3) and this PR's key wire.remote_compute.hosting_radient_only (commit ccd4a5ea0, receipt radient-r1)",
+        "session": "deb385678bc3 (main strand), ccd4a5ea0 author (this PR's strand)",
+        "model": "deepseek/deepseek-flash",
+        "date": "2026-12-07",
+        "fallback": "none observed"
+      },
+      "auditor": {
+        "agent": "no independent linguistic audit was run for this receipt: it records a MECHANICAL UNION PROOF recomputed by the manager-dispatched rebase coder (team radientdev-2, session 17f810c09b94) against both strands' independently audited receipts, from git objects rather than memory. The audits it BINDS are those two receipts; the row adds no new copy to audit and claims no linguistic verdict of its own.",
+        "session": "17f810c09b94",
+        "model": "deepseek/deepseek-flash",
+        "fallback": "none observed",
+        "date": "2026-12-07",
+        "result": "union proof clean; no linguistic verdict claimed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "finding_ids": [],
+        "locale_verdict": "MECHANICAL UNION PROOF, not a linguistic audit"
+      },
+      "status": "passed",
+      "note": "PR #4633 rebased onto main 612d54f66: carry-forward receipt for the merged wire.remote_compute, en 184290c99a18 = exact union of two independently audited sets, proved byte-level here. (a) MAIN STRAND: removing wire.remote_compute.hosting_radient_only from the current en file and from this locale, re-serialised with the canonical writer (json.dumps indent 2, sort_keys, ensure_ascii False, trailing newline), reproduces exactly main's en 8b465ec610aa and this locale's a1ab13b44822 — the bytes receipt pr-c01406efc-r3 audited. (b) THIS PR'S STRAND: the merged value of wire.remote_compute.hosting_radient_only is byte-identical to the value commit ccd4a5ea0 shipped and receipt radient-r1 audited at en 7950fd083242; the only values that differ from that strand are wire.remote_compute.alone and wire.remote_compute.run_limit, which are main's audited rewrites and therefore identical to main's bytes under (a). Current en adds nothing beyond those two sets (65 keys = 64 + 1). Key set equals en in all 8 locales; no value was re-translated, so no new semantic surface; the canonical writer reproduces every file byte for byte. This row moves the freshness pin onto the merged bytes and claims nothing about copy it did not read.",
+      "round": "pr4633-r2-merge"
     }
   ]
 }
