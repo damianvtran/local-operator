@@ -5463,10 +5463,10 @@ class Session:
         #: the run's work, not teardown leftovers).
         self._headless_host = False
         self._job_label = job_label
-        #: The role a subagent was launched as (``task(agent=...)``), for the
-        #: ``agent_type`` field forwarded hooks receive. Empty on a top-level
-        #: session and on a role-less child (reported as ``task``).
+        #: Hooks keep the launch key (including ``team:<name>`` and ``task``).
         self._agent_type = agent_type
+        #: The child builder stamps the role that actually runs, if any.
+        self._subagent_role: str | None = None
         self._parent_display_name = parent_display_name
         self._subagent_comms = subagent_comms
         self.agent_registry = agent_registry
@@ -28464,9 +28464,12 @@ class Session:
             _guard_rt.set_session_team(self._config_dir, self._session_id, _guard_team_id or None)
             _guard_ctx_token = _guard_rt._ACTIVE_SESSION.set((self._config_dir, self._session_id))
             _guard_team_token = _guard_rt._ACTIVE_TEAM.set(_guard_team_id or None)
+            # Snapshot this turn's speaker, not the team name or a job label. A
+            # child inherits team lineage, not the manager's profile; only the
+            # closed workflow class may reach the trace.
             _guard_rt.begin_active_trace(
                 workflow_class=_guard_rt._act.workflow_class_of(
-                    getattr(self, "_agent_role", None) or getattr(self, "_agent_name", None)
+                    self._subagent_role if self._job_id is not None else self.active_agent
                 ),
                 team_id=_guard_team_id or None,
             )
