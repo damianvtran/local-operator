@@ -1199,6 +1199,16 @@ def _showing(shown: int, available: int) -> str:
     return f"Showing {shown} of {count} rows."
 
 
+def _factor_fields(factor: Mapping[str, Any], *, compact: bool = False) -> list[str]:
+    extra = () if compact else ("last_seen_day", "detail")
+    bits = _quoted_fields(factor, "kind", "key", "label", *extra)
+    if _finite_number(factor.get("count")) is not None:
+        bits.append(f"count={_safe_count(factor['count'])}")
+    if (share := _finite_number(factor.get("share_pct"))) is not None:
+        bits.append(f"share={_fmt_pct_value(share)}")
+    return bits
+
+
 def _format_advisory_actionability(item: Mapping[str, Any], indent: str) -> list[str]:
     lines: list[str] = []
     factors = item.get("leading_factors")
@@ -1207,11 +1217,7 @@ def _format_advisory_actionability(item: Mapping[str, Any], indent: str) -> list
         for factor in factors[:10]:  # Same local bound as advisory analysis rows.
             if not isinstance(factor, Mapping):
                 continue
-            bits = _quoted_fields(factor, "kind", "key", "label", "last_seen_day", "detail")
-            if _finite_number(factor.get("count")) is not None:
-                bits.append(f"count={_safe_count(factor['count'])}")
-            if (share := _finite_number(factor.get("share_pct"))) is not None:
-                bits.append(f"share={_fmt_pct_value(share)}")
+            bits = _factor_fields(factor)
             if bits:
                 rows.append(f"{indent}    * " + ", ".join(bits))
         lines.extend([f"{indent}  Leading factors (server-supplied):", *rows])
@@ -1243,6 +1249,12 @@ def _format_advisory_actionability(item: Mapping[str, Any], indent: str) -> list
 def _format_advisory_handoff(item: Mapping[str, Any], *, compact: bool = False) -> str:
     handoff = item.get("agent")
     if isinstance(handoff, Mapping):
+        # A malformed advisory can fall through generic sanitization. Only
+        # render a canonical, allowlisted native read, never raw agent fields.
+        if handoff != _project_advisory_handoff(
+            {"console_path": handoff.get("console_path"), "mcp_args": handoff}
+        ):
+            return ""
         if compact:
             # Keep the projected native read arguments when explanatory scope
             # and Console context would displace selectors on a crowded page.
@@ -1779,6 +1791,179 @@ def _format_advisory_state_update(org_name: str, data: Mapping[str, Any]) -> str
     return "\n".join(lines)
 
 
+class _InsightBudget:
+    """Admit whole rows or evidence blocks, counting their newline separators once."""
+
+    def __init__(self, free: int) -> None:
+        self.free = free
+
+    def take(self, target: list[str], row: str) -> bool:
+        if len(row) + 1 > self.free:
+            return False
+        target.append(row)
+        self.free -= len(row) + 1
+        return True
+
+
+def _compact_advisory(item: Mapping[str, Any]) -> list[str]:
+    lines: list[str] = []
+    factors = item.get("leading_factors")
+    if isinstance(factors, list) and factors and isinstance(factor := factors[0], Mapping):
+        bits = _factor_fields(factor, compact=True)
+        if bits:
+            lines.append("    Leading factor (server-supplied): " + ", ".join(bits))
+    playbook = item.get("remediation")
+    summary = _quoted_fields(playbook, "summary") if isinstance(playbook, Mapping) else []
+    summary = summary or _quoted_fields(item, "recommended_action")
+    if not summary and isinstance(playbook, Mapping):
+        steps = playbook.get("steps")
+        if isinstance(steps, list) and steps and isinstance(steps[0], Mapping):
+            summary = _quoted_fields(steps[0], "title")
+    if summary:
+        lines.append("    Remediation (reference only): " + ", ".join(summary))
+    if isinstance(playbook, Mapping) and (bits := _quoted_fields(playbook, "verify")):
+        lines.append("    Verification (server-supplied): " + ", ".join(bits))
+    return lines
+
+
+def _compact_advisories(data: Mapping[str, Any], budget: _InsightBudget) -> list[str]:
+    lines: list[str] = []
+    if counts := _format_advisory_status_counts(data.get("advisory_status_counts")):
+        budget.take(lines, counts)
+
+    # Reserve both headings and the longest possible row notices. A noisy
+    # current list must not silently swallow the entire handled section.
+    groups = [
+        (heading, items)
+        for key, heading in (
+            ("advisories", "Advisories (server-supplied data):"),
+            ("handled_advisories", "Handled advisories (server-supplied data):"),
+        )
+        if isinstance(items := data.get(key), list) and items
+    ]
+    discovered: list[tuple[list[str], Mapping[str, Any]]] = []
+    reserved = sum(
+        len(heading) + len(_showing(len(items) - 1, len(items))) + 2 for heading, items in groups
+    )
+    if reserved > budget.free:
+        return lines
+    budget.free -= reserved
+    rows: list[list[str]] = []
+    for heading, items in groups:
+        rows.append([heading])
+        shown = 0
+        for item in items[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(item, Mapping):
+                continue
+            entry: list[str] = []
+            if budget.take(entry, _format_advisory_header(item, compact=True)):
+                shown += 1
+                rows.append(entry)
+                discovered.append((entry, item))
+        if notice := _showing(shown, len(items)):
+            rows.append([notice])
+
+    # Spend space across advisories, not down the first playbook. Handoffs
+    # come exclusively from the same projected read fields as the full view.
+    for entry, item in discovered:
+        if hint := _format_advisory_handoff(item, compact=True):
+            budget.take(entry, "    " + hint)
+    for layer in zip_longest(*(_compact_advisory(item) for _, item in discovered)):
+        for (entry, _), row in zip(discovered, layer, strict=True):
+            if row:
+                budget.take(entry, row)
+    return [*lines, *chain.from_iterable(rows)]
+
+
+class _InsightRows:
+    """A heading and whole rows, counted against the supplied list, not the display cap."""
+
+    def __init__(self, heading: str, rows: list[str], supplied: int) -> None:
+        self.heading = heading
+        self.rows = rows
+        self.supplied = supplied
+        self.shown: list[str] = []
+
+    def render(self, rows: list[str]) -> list[str]:
+        lines = [self.heading, *rows]
+        if notice := _showing(len(rows), self.supplied):
+            lines.append(notice)
+        return lines
+
+    def take(self, budget: _InsightBudget, row: str) -> None:
+        # The notice grows at 10 rows and disappears when the last row fits.
+        # Charge only its change: the zero-row rendering is already reserved.
+        shown = len(self.shown)
+        before = _showing(shown, self.supplied)
+        after = _showing(shown + 1, self.supplied)
+        # The new row replaces the prior notice, keeping its newline.
+        cost = len(row) - len(before) + (len(after) + 1 if after else 0)
+        if cost <= budget.free:
+            self.shown.append(row)
+            budget.free -= cost
+
+
+def _format_insight_view(
+    data: Mapping[str, Any],
+    lead: list[str],
+    *breakdowns: _InsightRows,
+    health: list[str] | None = None,
+    events: _InsightRows | None = None,
+) -> str:
+    from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
+
+    advisories = _format_advisory_sections(data)
+    full_lines = [*lead]
+    for section in breakdowns:
+        full_lines.extend([section.heading, *section.rows])
+    if health:
+        full_lines.extend(health)
+    if events:
+        full_lines.extend(events.render(events.rows))
+    full = "\n".join([*full_lines, *advisories])
+    if len(full) <= TOOL_OUTPUT_LIMIT_CHARS:
+        return full
+
+    narrow = "Narrow with from_day/to_day or review Guard in Console."
+    if events:
+        narrow = (
+            "Narrow with from_day/to_day, event_type, severity, guardrail_id or limit. "
+            "Review Guard in Console for more detail."
+        )
+    limited = "Display limited. Some rows or detail omitted. " + narrow
+    # Reserve every heading and zero-row notice (including empty/partial
+    # scans) before optional detail. Only fixed labels and counts go here.
+    sections = [events, *breakdowns] if events else list(breakdowns)
+    reserved = sum(len(line) + 1 for section in sections for line in section.render([]))
+    health_omitted = "Health: omitted by the display limit."
+    if health:
+        reserved += len(health_omitted) + 1
+    budget = _InsightBudget(TOOL_OUTPUT_LIMIT_CHARS - len(limited) - reserved)
+    lines: list[str] = []
+    for line in lead:
+        budget.take(lines, line)
+    lines.append(limited)
+    # A cohort count is meaningful only alongside its entire rendered section.
+    if advisories and not budget.take(lines, "\n".join(advisories)):
+        lines.extend(_compact_advisories(data, budget))
+
+    # Give the event result first choice, then share space across rollups
+    # one row at a time. Keep the familiar section order in the final read.
+    for layer in zip_longest(*(section.rows for section in sections)):
+        for section, row in zip(sections, layer, strict=True):
+            if row is not None:
+                section.take(budget, row)
+    for section in breakdowns:
+        lines.extend(section.render(section.shown))
+    if health:
+        budget.free += len(health_omitted) + 1
+        if not budget.take(lines, "\n".join(health)):
+            lines.append(health_omitted)
+    if events:
+        lines.extend(events.render(events.shown))
+    return "\n".join(lines)
+
+
 def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
     lines = [f"Personal Guard insights for {_org_label(org_name)}:"]
     lines.extend(_format_coverage(data))
@@ -1814,9 +1999,10 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
     if cache_line:
         lines.append(cache_line)
 
+    lead, lines = lines, []
+    breakdowns: list[_InsightRows] = []
     by_model = data.get("by_model")
     if isinstance(by_model, list) and by_model:
-        lines.append("Models:")
         for row in by_model[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
@@ -1828,10 +2014,11 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
                 f"est_cost={_fmt_cost_with_split(row)}"
             )
+        breakdowns.append(_InsightRows("Models:", lines, len(by_model)))
 
+    lines = []
     by_harness = data.get("by_harness")
     if isinstance(by_harness, list) and by_harness:
-        lines.append("Harnesses:")
         for row in by_harness[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
@@ -1850,7 +2037,9 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             if row.get("estimated_usd_cost") is not None:
                 harness_line += f", est_cost={_fmt_cost_with_split(row)}"
             lines.append(harness_line)
+        breakdowns.append(_InsightRows("Harnesses:", lines, len(by_harness)))
 
+    lines = []
     health = data.get("health")
     if isinstance(health, Mapping):
         lines.append(
@@ -1887,8 +2076,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
         if h_stale_skills:
             lines.append(f"  Stale skills: {h_stale_skills}")
 
-    lines.extend(_format_advisory_sections(data))
-    return "\n".join(lines)
+    return _format_insight_view(data, lead, *breakdowns, health=lines)
 
 
 def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
@@ -1905,6 +2093,7 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
         if parts:
             lines.append("Summary: " + ", ".join(parts))
 
+    breakdowns: list[_InsightRows] = []
     by_guardrail = data.get("by_guardrail")
     if isinstance(by_guardrail, list) and by_guardrail:
         guardrail_lines: list[str] = []
@@ -1921,8 +2110,11 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
                 f"total={_safe_count(row.get('total'))}"
             )
         if guardrail_lines:
-            lines.append(f"By guardrail ({len(by_guardrail)}):")
-            lines.extend(guardrail_lines)
+            breakdowns.append(
+                _InsightRows(
+                    f"By guardrail ({len(by_guardrail)}):", guardrail_lines, len(by_guardrail)
+                )
+            )
 
     by_member = data.get("by_member")
     if isinstance(by_member, list) and by_member:
@@ -1939,17 +2131,16 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
                 f"excessive_guardrail_reports={_safe_count(row.get('excessive_guardrail_reports'))}"
             )
         if member_lines:
-            lines.append(f"By member ({len(by_member)}):")
-            lines.extend(member_lines)
+            breakdowns.append(
+                _InsightRows(f"By member ({len(by_member)}):", member_lines, len(by_member))
+            )
 
+    event_rows: list[str] = []
     events = data.get("events")
     if isinstance(events, list) and events:
-        shown_events = 0
-        lines.append("Events (server-supplied):")
         for ev in events[:_MAX_DISPLAY_ROWS]:
             if not isinstance(ev, Mapping):
                 continue
-            shown_events += 1
             etype = _safe_text(ev.get("event_type") or ev.get("kind") or "event", cap=64)
             sev = _safe_text(ev.get("severity") or "", cap=16)
             when = _safe_text(ev.get("occurred_at") or ev.get("day") or "", cap=32)
@@ -1980,17 +2171,14 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
             line = f"- [{sev.upper() or 'INFO'}] {etype} at {when} (member={who})"
             if diag_bits:
                 line += " | " + ", ".join(diag_bits)
-            lines.append(line)
-        if notice := _showing(shown_events, len(events)):
-            lines.append(notice)
+            event_rows.append(line)
+        result = _InsightRows("Events (server-supplied):", event_rows, len(events))
+    elif data.get("events_truncated") is True:
+        result = _InsightRows("Events: no rows returned in this partial scan.", [], 0)
     else:
-        if data.get("events_truncated") is True:
-            lines.append("Events: no rows returned in this partial scan.")
-        else:
-            lines.append("Events: none in this window.")
+        result = _InsightRows("Events: none in this window.", [], 0)
 
-    lines.extend(_format_advisory_sections(data))
-    return "\n".join(lines)
+    return _format_insight_view(data, lines, *breakdowns, events=result)
 
 
 def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
@@ -2148,21 +2336,6 @@ def _format_diagnostic_member_breakdowns(m: Mapping[str, Any]) -> tuple[list[str
     return key_rows, lines
 
 
-def _compact_diagnostic_advisory(item: Mapping[str, Any]) -> list[str]:
-    lines: list[str] = []
-    factors = item.get("leading_factors")
-    if isinstance(factors, list) and factors and isinstance(factor := factors[0], Mapping):
-        bits = _quoted_fields(factor, "kind", "key", "label")
-        if _finite_number(factor.get("count")) is not None:
-            bits.append(f"count={_safe_count(factor['count'])}")
-        if bits:
-            lines.append("    Leading factor (server-supplied): " + ", ".join(bits))
-    playbook = item.get("remediation")
-    if isinstance(playbook, Mapping) and (bits := _quoted_fields(playbook, "verify")):
-        lines.append("    Verification (server-supplied): " + ", ".join(bits))
-    return lines
-
-
 def _format_diagnostics(
     org_name: str, data: Mapping[str, Any], *, max_chars: int | None = None
 ) -> str:
@@ -2251,14 +2424,8 @@ def _format_diagnostics(
                 return fallback
         return ""
 
-    def take(target: list[str], row: str) -> bool:
-        nonlocal free
-        size = len(row) + 1  # separator, including for multi-line detail blocks
-        if size > free:
-            return False
-        target.append(row)
-        free -= size
-        return True
+    space = _InsightBudget(free)
+    take = space.take
 
     detail_omitted = False
 
@@ -2287,7 +2454,7 @@ def _format_diagnostics(
     if (
         has_next_page
         or returned > len(members)
-        or sum(len(row) + 1 for row in member_headings) > free
+        or sum(len(row) + 1 for row in member_headings) > space.free
     ):
         take(row_hints, narrow)
 
@@ -2333,7 +2500,10 @@ def _format_diagnostics(
                 discovered.append((rows, item))
     handoff_indent = "    "
     handoffs = [_format_advisory_handoff(item) for _, item in discovered]
-    if sum(len(handoff) + len(handoff_indent) + 1 for handoff in handoffs if handoff) > free:
+    actions = [(rows, _compact_advisory(item)) for rows, item in discovered]
+    # Drop explanatory handoff context before it crowds out actionability.
+    hint_size = sum(len(hint) + len(handoff_indent) + 1 for hint in handoffs if hint)
+    if hint_size + sum(len(row) + 1 for _, block in actions for row in block) > space.free:
         handoffs = [_format_advisory_handoff(item, compact=True) for _, item in discovered]
     for (rows, _), handoff in zip(discovered, handoffs, strict=True):
         if handoff:
@@ -2348,8 +2518,8 @@ def _format_diagnostics(
         for row in breakdowns[i][1]:
             take_detail(heading, row)
     take_detail(lead, summary_line)
-    for rows, item in discovered:
-        for row in _compact_diagnostic_advisory(item):
+    for rows, block in actions:
+        for row in block:
             take(rows, row)
 
     details: list[str] = []
