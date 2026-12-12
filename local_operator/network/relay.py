@@ -15564,7 +15564,9 @@ class RelayServer:
             # against a ``device`` invite must never be able to stand in for the
             # human confirmation that invite promises, so the row is the only
             # authority here and a token's own claim is never read.
-            pool_join = stored_invite.member_kind == "pool"
+            # Default missing ``member_kind`` (e.g. minimal invite stubs) fail-closed
+            # to ``"device"`` so human confirmation is never bypassed.
+            pool_join = getattr(stored_invite, "member_kind", "device") == "pool"
             attestation: VerifiedAttestation | None = None
             if pool_join:
                 attestation = _verified_pool_attestation(
