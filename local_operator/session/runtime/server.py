@@ -2904,6 +2904,55 @@ class AckDetail:
 
 
 @dataclass
+class _PendingFrame:
+    """One pre-sync FIFO slot, possibly an append run straddling the owner's cut.
+
+    Only the latest frame owns the cumulative fields (including inline UI).
+    Retain earlier text by ordinal until the winning subscription is known;
+    concatenating it sooner can replay a prefix that the snapshot already owns.
+    """
+
+    frame: dict[str, Any]
+    earlier: list[tuple[int, str]] = field(default_factory=list)
+    earlier_bytes: int = 0
+
+    def try_append(self, frame: dict[str, Any]) -> bool:
+        data, prior = frame["data"], self.frame["data"]
+        if not isinstance(data, LiveEventPayload) or not isinstance(prior, LiveEventPayload):
+            return False
+        key = mergeable_frame_key(frame)
+        if key is None or key != mergeable_frame_key(self.frame) or data.ordinal <= prior.ordinal:
+            return False
+        # Same escaped-byte arithmetic as the live FIFO. A run keeps neither
+        # old message shells nor entries for empty (e.g. widget-only) beats.
+        delta = prior["delta"]
+        size = self.earlier_bytes + len(json.dumps(delta).encode()) - 2
+        if size + _frame_line_bytes(frame) > _MAX_LINE_BYTES:
+            return False
+        if delta:
+            self.earlier.append((prior.ordinal, delta))
+        self.earlier_bytes = size
+        self.frame = frame
+        return True
+
+    def after(self, cut: int) -> _PendingFrame | None:
+        data = self.frame["data"]
+        if isinstance(data, LiveEventPayload) and data.ordinal <= cut:
+            return None
+        if self.earlier and self.earlier[0][0] <= cut:
+            self.earlier = [(n, text) for n, text in self.earlier if n > cut]
+            self.earlier_bytes = sum(len(json.dumps(text).encode()) - 2 for _, text in self.earlier)
+        return self
+
+    def materialize(self) -> dict[str, Any]:
+        if not self.earlier:
+            return self.frame
+        data = self.frame["data"]
+        delta = "".join(text for _, text in self.earlier) + data["delta"]
+        return _merged_frame_head(self.frame, {**data, "delta": delta})
+
+
+@dataclass
 class _ClientConn:
     """One authenticated control connection in the runtime's registry.
 
@@ -3110,7 +3159,7 @@ class _ClientConn:
     # Updates can be scheduled back to this loop while the owner-loop
     # subscription call is returning. Hold them until the sync frame is queued;
     # dropping them creates an immediate sequence hole at every busy join.
-    frontend_pending: list[dict[str, Any]] = field(default_factory=list)
+    frontend_pending: list[_PendingFrame] = field(default_factory=list)
     # The winning desktop bind's owner-local text cut, not a wire sequence.
     live_cut: int = 0
     # Flipped only AFTER welcome + canonical frontend_sync are queued. Raw
@@ -5932,17 +5981,20 @@ class RuntimeServer:
                 )
             if oversize is None and conn.inline_ui:
                 _fit_sync_history_inline_ui(sync_frame, served_window)
+            if conn.surface == "desktop":
+                # Retire covered slots before yielding to the write. Late
+                # callbacks now see this same cut at admission, while the
+                # suffix still waits behind the sync in producer FIFO order.
+                conn.live_cut = sync.snapshot._live_ordinal
+                conn.frontend_pending = [
+                    suffix
+                    for pending in conn.frontend_pending
+                    if (suffix := pending.after(conn.live_cut)) is not None
+                ]
             await self._send_to(conn, sync_frame)
             conn.frontend_ready = True
-            if conn.surface == "desktop":
-                conn.live_cut = sync.snapshot._live_ordinal
             for pending in conn.frontend_pending:
-                # Pre-bind events are in the snapshot; a raw update that
-                # raced the send belongs *after* it, in producer FIFO order.
-                data = pending["data"]
-                if isinstance(data, LiveEventPayload) and data.ordinal <= conn.live_cut:
-                    continue
-                self._enqueue_client_frame(conn, pending)
+                self._enqueue_client_frame(conn, pending.materialize())
             conn.frontend_pending.clear()
             if conn.wants_events:
                 # Raw events ride the same FIFO as the canonical deltas and are
@@ -11574,13 +11626,15 @@ class RuntimeServer:
     def _enqueue_after_sync(self, conn: _ClientConn, frame: dict[str, Any]) -> None:
         if conn.frontend_ready:
             self._enqueue_client_frame(conn, frame)
+        elif conn.frontend_pending and conn.frontend_pending[-1].try_append(frame):
+            return
         elif len(conn.frontend_pending) >= _EVENT_QUEUE_MAX:
             # A join that cannot install its boundary before this many
             # edges is already stale. Reconnect for a fresh snapshot rather
             # than retain an unbounded suffix.
             self._drop_client(conn, reason="frontend pending overflow before ready")
         else:
-            conn.frontend_pending.append(frame)
+            conn.frontend_pending.append(_PendingFrame(frame))
 
     def _enqueue_client_frame(
         self, conn: _ClientConn, frame: dict[str, Any], *, drop_on_overflow: bool = True

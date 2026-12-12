@@ -813,6 +813,16 @@ _MESSAGE_PHASE: dict[type, int] = {
     MessageEndEvent: 3,
 }
 
+# Only these raw events advance the desktop's live-message seed. They share
+# the lifetime of the socket that supplied the seed, unlike history and notices.
+_DESKTOP_LIVE_EVENTS = (
+    MessageStartEvent,
+    MessageUpdateEvent,
+    MessageEndEvent,
+    AgentStartEvent,
+    AgentEndEvent,
+)
+
 
 def _inline_attachment_references(value: Any, store: AttachmentStore) -> tuple[Any, int]:
     """Copy ``value`` with every attachment reference inlined, or ``value`` itself.
@@ -6387,6 +6397,19 @@ class AttachedSession:
         # The rejected dial's buffered suffix belongs to its refused epoch.
         # connect, initial binding and recovery all share this discard boundary.
         self._pending_frontend_updates = None
+        if self._surface == "desktop" and self._pending_observer_ids:
+            # A retry seeds the whole message from a different socket. Its
+            # suffix cannot include undelivered beats from this rejected dial.
+            # Keep already-observed backlog and independent journal work.
+            kept: list[AgentEvent[Any]] = []
+            for event in self._buffered_events:
+                if id(event) in self._pending_observer_ids and isinstance(
+                    event, _DESKTOP_LIVE_EVENTS
+                ):
+                    self._pending_observer_ids.discard(id(event))
+                else:
+                    kept.append(event)
+            self._buffered_events = kept
         if client is None:
             return
         # ``abandon`` rather than ``close``: this closure is ours, not the
@@ -8947,16 +8970,7 @@ class AttachedSession:
         # Existing viewers still consume the original raw event. Keep the
         # facade's silent seed current for a second viewer joining *this*
         # connection; no new canonical sequence or subscriber notification.
-        if self._frontend_store is not None and isinstance(
-            event,
-            (
-                MessageStartEvent,
-                MessageUpdateEvent,
-                MessageEndEvent,
-                AgentStartEvent,
-                AgentEndEvent,
-            ),
-        ):
+        if self._frontend_store is not None and isinstance(event, _DESKTOP_LIVE_EVENTS):
             self._frontend_store._fold_live_event(event)
 
     def _on_wire_event(self, data: dict[str, Any]) -> None:

@@ -5298,7 +5298,8 @@ def _restore_desktop_text(
     cut: _LiveText,
     sidecar: dict[str, Any] | None,
 ) -> None:
-    for event in snapshot.get("live_events", []):
+    live_events = snapshot.get("live_events", [])
+    for index, event in enumerate(live_events):
         if event.get("type") != "message_update":
             continue
         message = event.get("message") or {}
@@ -5315,7 +5316,7 @@ def _restore_desktop_text(
         elif not message["content"] and not sidecar:
             # No prose yet (e.g. a still-open widget fence). A start alone
             # keeps the empty prefix authoritative for the first visible beat.
-            snapshot["live_events"].remove(event)
+            del live_events[index]
             return
         event["delta"] = ""
         if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:

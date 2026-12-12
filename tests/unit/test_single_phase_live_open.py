@@ -23,6 +23,7 @@ from local_operator.harness.types import (
     MessageEndEvent,
     MessageStartEvent,
     MessageUpdateEvent,
+    NoticeEvent,
 )
 from local_operator.mobile import attach_client
 from local_operator.mobile.types import SessionRecord
@@ -301,6 +302,64 @@ async def test_warm_bridge_snapshot_owns_prefix_through_its_event_watermark(tmp_
         await pool.close()
 
 
+def _streaming_sync(sid: str, message: Message, text: str) -> FrontendSync:
+    return _make_sync(
+        sid,
+        streaming=True,
+        live_events=[
+            MessageStartEvent(message=message).model_dump(mode="json"),
+            MessageUpdateEvent(message=Message.assistant(text, id=message.id)).model_dump(
+                mode="json"
+            ),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lifecycle", [False, True])
+async def test_rejected_desktop_bind_cannot_replay_its_suffix_after_redial(
+    tmp_path: Path, lifecycle: bool
+) -> None:
+    sid = "c01d9a000005"
+    _seed_journal(tmp_path, sid, turns=1)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None
+            message = Message.assistant()
+
+            remote._ready_for_events = False
+            remote._install_frontend(_streaming_sync(sid, message, "A").snapshot, publish=False)
+            delivered: list[Any] = []
+            observed: list[Any] = []
+            remote.subscribe(delivered.append)
+            remote._observe_events(observed.append)
+            # A journal gap and a notice still need delivery, even when the
+            # first dial is cancelled during the history read after sync.
+            gap = remote._history_delta([Message.assistant("earlier")])
+            remote._emit_or_buffer(gap)
+            notice = NoticeEvent(text="keep", kind="info")
+            remote._on_wire_event(notice.model_dump(mode="json"))
+            if lifecycle:
+                remote._on_wire_event(AgentStartEvent(generation=7).model_dump(mode="json"))
+            remote._on_wire_event(
+                MessageUpdateEvent(message=message, delta="B").model_dump(mode="json")
+            )
+            remote._discard_rejected_client()
+            assert remote._pending_observer_ids <= set(map(id, remote._buffered_events))
+            remote._install_frontend(_streaming_sync(sid, message, "ABC").snapshot, publish=False)
+            remote._finish_sync()
+            live = bridge.state()["snapshot"]["live_events"]
+            assert live[-1]["message"]["content"] == [{"type": "text", "text": "ABC"}]
+            for events in (delivered, observed):
+                assert gap in events and notice in events
+                assert [e.delta for e in events if e.type == "message_update"] == [""]
+                assert [e.generation for e in events if e.type == "agent_start"] == [1]
+    finally:
+        await pool.close()
+
+
 @pytest.mark.asyncio
 async def test_same_socket_refresh_does_not_reappend_text_covered_by_its_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -314,19 +373,7 @@ async def test_same_socket_refresh_does_not_reappend_text_covered_by_its_snapsho
             assert remote is not None
             message = Message.assistant()
 
-            def snapshot(text: str) -> FrontendSync:
-                return _make_sync(
-                    sid,
-                    streaming=True,
-                    live_events=[
-                        MessageStartEvent(message=message).model_dump(mode="json"),
-                        MessageUpdateEvent(
-                            message=Message.assistant(text, id=message.id)
-                        ).model_dump(mode="json"),
-                    ],
-                )
-
-            remote._install_frontend(snapshot("A").snapshot, publish=False)
+            remote._install_frontend(_streaming_sync(sid, message, "A").snapshot, publish=False)
             remote._finish_sync()
             before = bridge.sequence
 
@@ -337,7 +384,7 @@ async def test_same_socket_refresh_does_not_reappend_text_covered_by_its_snapsho
                     remote._on_wire_event(
                         MessageUpdateEvent(message=message, delta="B").model_dump(mode="json")
                     )
-                return snapshot("AB").model_dump(mode="json")
+                return _streaming_sync(sid, message, "AB").model_dump(mode="json")
 
             with monkeypatch.context() as patch:
                 patch.setattr(

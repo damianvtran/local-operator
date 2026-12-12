@@ -5336,25 +5336,23 @@ class _BoundButUnsentHandle(FakeHandle):
 
 
 async def _dial_frontend(
-    record: registry.SessionRecord,
+    record: registry.SessionRecord, *, surface: str | None = None
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """Open + auth a full-TUI viewer; consume the welcome projection.
+    """Open + auth a frontend viewer; consume the welcome projection.
 
     Deliberately does NOT read the ``frontend_sync``: the point of every test
     below is what happens while that frame is still missing.
     """
     reader, writer = await asyncio.open_connection("127.0.0.1", record.control_port, limit=1 << 20)
-    writer.write(
-        json.dumps(
-            {
-                "key": record.control_key,
-                "client": "attach",
-                "events": True,
-                "frontend_state": True,
-            }
-        ).encode()
-        + b"\n"
-    )
+    hello: dict[str, object] = {
+        "key": record.control_key,
+        "client": "attach",
+        "events": True,
+        "frontend_state": True,
+    }
+    if surface is not None:
+        hello["surface"] = surface
+    writer.write(json.dumps(hello).encode() + b"\n")
     await writer.drain()
     assert json.loads(await asyncio.wait_for(reader.readline(), timeout=5))["op"] in _WELCOME_OPS
     return reader, writer
@@ -5461,13 +5459,19 @@ async def test_a_cancel_is_admitted_pre_sync() -> None:
 
 
 @pytest.mark.asyncio
-async def test_desktop_join_keeps_the_delta_between_capture_and_sync_write() -> None:
+@pytest.mark.parametrize("burst", ["single", "before", "after", "across"])
+async def test_desktop_join_keeps_the_delta_between_capture_and_sync_write(burst: str) -> None:
     from local_operator.harness.types import (
         Message,
         MessageStartEvent,
         MessageUpdateEvent,
     )
+    from local_operator.session.runtime.server import _EVENT_QUEUE_MAX
 
+    # Delay the pre-cut callbacks until the sync is held. Identical tokens on
+    # both sides of the cut make content-based deduplication observably wrong.
+    before = _EVENT_QUEUE_MAX + 1 if burst in {"before", "across"} else 0
+    after = _EVENT_QUEUE_MAX + 1 if burst in {"after", "across"} else 0
     handle = _BoundButUnsentHandle()
     runtime = RuntimeServer(handle, kind="tui")
     await runtime.start_in_process()
@@ -5476,39 +5480,77 @@ async def test_desktop_join_keeps_the_delta_between_capture_and_sync_write() -> 
         message = Message.assistant()
         handle.emit_event(MessageStartEvent(message=message))
         # A is folded before subscription, but its relay callback is late.
-        prior = MessageUpdateEvent(message=message, delta="A")
-        handle._frontend._fold_live_event(prior)
-        record = runtime._record
-        reader, writer = await asyncio.open_connection("127.0.0.1", record.control_port)
-        hello = {
-            "key": record.control_key,
-            "client": "attach",
-            "surface": "desktop",
-            "events": True,
-            "frontend_state": True,
-        }
-        writer.write(json.dumps(hello).encode() + b"\n")
-        await writer.drain()
+        prior = [MessageUpdateEvent(message=message, delta="A")]
+        prior.extend(MessageUpdateEvent(message=message, delta="go ") for _ in range(before))
+        for event in prior:
+            handle._frontend._fold_live_event(event)
+        reader, writer = await _dial_frontend(runtime._record, surface="desktop")
         assert await asyncio.to_thread(handle.bound.wait, 5)
         assert handle._event_handler is not None
-        handle._event_handler(handle._event_projection.dump(prior))
+        for event in prior:
+            handle._event_handler(handle._event_projection.dump(event))
+        for _ in range(after):
+            handle.emit_event(MessageUpdateEvent(message=message, delta="go "))
         handle.emit_event(MessageUpdateEvent(message=message, delta="B"))
         handle.hold_gate.set()
-        assert json.loads(await reader.readline())["op"] in _WELCOME_OPS
-        seed = json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
+        raw = await asyncio.wait_for(reader.readline(), timeout=5)
+        assert raw, "desktop disconnected before sync"
+        seed = json.loads(raw)
         assert seed["op"] == "frontend_sync"
         handle.emit_event(MessageUpdateEvent(message=message, delta="C"))
-        assert (await _until(reader, "event"))["data"]["delta"] == "B"
+        suffix = ""
+        while not suffix.endswith("B"):
+            suffix += (await _until(reader, "event"))["data"]["delta"]
+        assert suffix == "go " * after + "B"
         assert (await _until(reader, "event"))["data"]["delta"] == "C"
         update = seed["data"]["snapshot"]["live_events"][-1]
-        assert update["message"]["content"] == [{"type": "text", "text": "A"}]
+        prefix = "A" + "go " * before
+        assert update["message"]["content"] == [{"type": "text", "text": prefix}]
         assert update["delta"] == ""
         writer.write(b'{"op":"frontend_sync","req":1}\n')
         await writer.drain()
         result = await _until(reader, "result", 1)
         update = result["data"]["snapshot"]["live_events"][-1]
-        assert update["message"]["content"] == [{"type": "text", "text": "ABC"}]
+        assert update["message"]["content"] == [{"type": "text", "text": prefix + suffix + "C"}]
         assert update["delta"] == ""
+    finally:
+        handle.hold_gate.set()
+        if writer is not None:
+            writer.close()
+            await writer.wait_closed()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_join_still_reconnects_on_nonmergeable_pending_overflow(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from local_operator.harness.types import Message, MessageEndEvent, MessageStartEvent
+    from local_operator.session.runtime.server import _EVENT_QUEUE_MAX
+
+    handle = _BoundButUnsentHandle()
+    runtime = RuntimeServer(handle, kind="tui")
+    await runtime.start_in_process()
+    writer = None
+    try:
+        reader, writer = await _dial_frontend(runtime._record, surface="desktop")
+        assert await asyncio.to_thread(handle.bound.wait, 5)
+        # Distinct lifecycle edges cannot share a queue slot, even for a
+        # desktop viewer. Overflow must force a new seed, not drop an edge.
+        for _ in range(_EVENT_QUEUE_MAX // 2):
+            message = Message.assistant()
+            handle.emit_event(MessageStartEvent(message=message))
+            handle.emit_event(MessageEndEvent(message=message))
+        last = Message.assistant()
+        handle.emit_event(MessageStartEvent(message=last))
+        assert await asyncio.wait_for(reader.readline(), timeout=5) == b""
+        assert "frontend pending overflow before ready" in caplog.text
+        writer.close()
+        await writer.wait_closed()
+        handle.hold_gate.set()
+        reader, writer = await _dial_frontend(runtime._record, surface="desktop")
+        seed = await _until(reader, "frontend_sync")
+        assert seed["data"]["snapshot"]["live_events"][-1]["message"]["id"] == last.id
     finally:
         handle.hold_gate.set()
         if writer is not None:
