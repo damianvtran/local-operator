@@ -5659,6 +5659,8 @@ class PeerLink:
         self.link_up_hooks = True
         self.peer_addr = ""
         self.opened_at = time.time()
+        # Receiver-local proof, set only by successful verified admission.
+        self.admitted_monotonic_ns: int | None = None
         self.last_frame_at = time.time()
         #: The reader's monotonic timeout and writer's wall-idle check can race;
         #: the relay claims their single idle audit row under its links lock.
@@ -9257,6 +9259,7 @@ class RelayServer:
                 self.redial.connected(link.device_id)
                 try:
                     link.start()
+                    link.admitted_monotonic_ns = time.monotonic_ns()
                 except BaseException:
                     # A LINK IN THE TABLE IS A LINK THAT IS RUNNING, and the caller is
                     # about to unwind: leave neither half of that behind.
@@ -19646,6 +19649,29 @@ class RelayServer:
             }
         return {"state": "unknown", "build": {}, "build_source": "", "at": None}
 
+    def _link_status_rows(self) -> list[dict[str, Any]]:
+        # Copy under the admission/close lock, not from a racy iteration over
+        # the live table. The admission clock is never derived from member rows.
+        with self._links_lock:
+            return [
+                {
+                    "link_id": link.link_id,
+                    "device_id": link.device_id,
+                    "network_id": link.network_id,
+                    "epoch": link.epoch,
+                    "phase": link.phase,
+                    "frames_in": link.frames_in,
+                    "frames_out": link.frames_out,
+                    # Direction, not MemberRole/admin policy. Old/incomplete
+                    # rows stay visible but their missing evidence proves nothing.
+                    "role": getattr(getattr(link, "result", None), "role", None),
+                    "alive": getattr(link, "alive", None),
+                    "closing": getattr(link, "closing", None),
+                    "admitted_monotonic_ns": getattr(link, "admitted_monotonic_ns", None),
+                }
+                for link in self.links.values()
+            ]
+
     def status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Install state, health, links, log paths — what ``lop network status`` prints.
 
@@ -19682,25 +19708,7 @@ class RelayServer:
                 self.network_summary(row, report=reports.get(row.network_id))
                 for row in store.list_networks(self.root)
             ],
-            "links": [
-                {
-                    "link_id": link.link_id,
-                    "device_id": link.device_id,
-                    "network_id": link.network_id,
-                    "epoch": link.epoch,
-                    "phase": link.phase,
-                    "frames_in": link.frames_in,
-                    "frames_out": link.frames_out,
-                    # Append-only same-owner status. This role is connection
-                    # direction (listener/dialer), NOT MemberRole/admin policy.
-                    # Preserve old rows even for an incomplete link: only the
-                    # new file consumer denies absent/unknown live evidence.
-                    "role": getattr(getattr(link, "result", None), "role", None),
-                    "alive": getattr(link, "alive", None),
-                    "closing": getattr(link, "closing", None),
-                }
-                for link in self.links.values()
-            ],
+            "links": self._link_status_rows(),
             "audit_degraded": self.audit.degraded,
             "audit_degraded_reason": self.audit.degraded_reason,
             # HOW FAR THE FILE HAS GOT, against how far this log has got, exposed

@@ -719,6 +719,9 @@ class BrokerError:
     #: promise about the owner's account — a proven 3 h reopening would otherwise be
     #: rendered "for another 5 min", and repeated every 5 min. Never on the wire.
     retry_after_is_floor: bool = False
+    #: Why this borrower's held slot ended, only when _held_or observed it lapse.
+    #: Local diagnosis, never on the wire or written to the broker's retry cache.
+    held_lapse: str = ""
 
     def as_borrower_error(self) -> BrokerError:
         """Normalize the additive busy reason ONLY at upgraded consumer edges.

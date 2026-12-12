@@ -125,6 +125,10 @@ if TYPE_CHECKING:
     from local_operator.model.discovery import DiscoveredModel
     from local_operator.providers.auth_store import AuthStore, OAuthAccess
     from local_operator.providers.clients import WireClient
+    from local_operator.providers.failover import (
+        FallbackDispatchHandler,
+        PinnedBindingReader,
+    )
     from local_operator.providers.usage import UsageReport
     from local_operator.providers.usage_cache import UsageCacheStore
 
@@ -5707,6 +5711,15 @@ class SessionStreamFn:
         """
         self._route_handler = handler
 
+    def set_fallback_dispatch_handler(self, handler: FallbackDispatchHandler | None) -> None:
+        """Let a child relay distinguish a selected route from one that can dispatch."""
+        self._route_state.on_fallback_dispatch = handler
+
+    def set_pinned_binding_reader(self, read_binding: PinnedBindingReader) -> None:
+        # This stream is a fork, but its auth store is shared. Never install
+        # this strict diagnostic reader on the legacy credential resolver.
+        self._route_state.pinned_binding_reader = read_binding
+
     def set_credential_binding(self, recorder: Any | None) -> None:
         """Install the mesh credential binding recorder for this session.
 
@@ -5746,6 +5759,7 @@ class SessionStreamFn:
         from local_operator.providers.failover import FallbackTarget
 
         self._route_state.active = FallbackTarget(selector, effort)
+        self._route_state.active_reason = ""  # no current in-memory reason on a restored route
         self._route_state.quota_pinned = False
         self._route_state.cancel_primary_probe()
         # The same minimum grace the live driver gives a fresh pin (60s):
@@ -6917,6 +6931,59 @@ class SessionStreamFn:
             self._settings,
             base=getattr(self._auth_store, "_config_dir", None),
         )
+
+    async def _schedule_returned_owner_probe(self, model: ModelSpec) -> None:
+        """Queue the existing probe on authenticated return, not on a timer."""
+        from local_operator.providers.failover import RetrySettings
+
+        route = self._route_state
+        selector = f"{model.provider}/{model.model_id}"
+        refusal = route.pinned_owner_unavailable
+        if (
+            refusal is None
+            or route.active is None
+            or route.owner_return_probe_used
+            or route.primary_probe_pending  # leave an ordinary recovery probe alone
+            or refusal.return_witness is None
+            or route.launch_pin != selector
+            or self._primary_selector != selector
+        ):
+            return
+        retry = RetrySettings.from_settings(self._settings)
+        if not retry.enabled or not retry.model_fallback:
+            return
+        active = route.active
+        if not await asyncio.to_thread(refusal.return_witness):
+            return
+        if (
+            route.pinned_owner_unavailable is not refusal
+            or route.active != active
+            or route.primary_probe_pending
+            or route.launch_pin != selector
+            or self._primary_selector != selector
+            or self._quota_recheck_for not in (None, selector)
+        ):
+            return  # the episode ended or the model changed during the read
+
+        async def announce() -> None:
+            from local_operator.i18n.keys import wire_providers_pinned_route
+            from local_operator.i18n.messages import render_resolved
+
+            try:
+                await self._notice(
+                    render_resolved(wire_providers_pinned_route.retrying(selector=selector)),
+                    "info",
+                )
+            except Exception:  # noqa: BLE001 - a notice must not fail a turn
+                logger.debug("credential owner return notice failed")
+
+        # Keep the fallback (and its cooldown) until the primary actually
+        # answers. Spend the signal on the queue, not on a later successful
+        # response, so failure cannot re-arm it at every user message.
+        if not route.owner_return_probe_used and route.schedule_primary_probe(
+            route.primary_probe_reason, on_start=announce
+        ):
+            route.owner_return_probe_used = True
 
     async def preflight_usage(self, model: ModelSpec, *, consume_boundary: bool = True) -> None:
         """Check reliable OAuth quota once per user-message boundary.
@@ -8410,7 +8477,13 @@ class SessionStreamFn:
             )
             self._note_cache_prefix(request)
         if request.purpose == "turn" and not request.same_route_retry:
+            at_message_boundary = self._message_boundary_pending
             await self.preflight_usage(request.model)
+            # A message can generate several turn streams across tool calls.
+            # Only the one spending the user-message token can read a return
+            # signal. Standalone/switch preflights and helpers never arm it.
+            if at_message_boundary:
+                await self._schedule_returned_owner_probe(request.model)
         current_credential_id = (
             self._auth_store.session_credential_id(request.model.provider, self._session_id)
             if request.cache_diagnostics_previous_id is not None

@@ -2459,21 +2459,25 @@ class AuthStore:
             return creds
         return [c for c in creds if c.disabled_cause is None]
 
-    def current_credential_ids(self, provider: str) -> frozenset[int] | None:
-        """Enabled owner-row ids, or None when inventory is not authoritative.
+    def current_credential_ids(
+        self, provider: str, *, include_disabled: bool = False
+    ) -> frozenset[int] | None:
+        """Owner-row ids, or None when inventory is not authoritative.
 
         A mesh cooldown can name a row that disappeared since the holder saw it.
         Dropping such an exclusion is safe only after a successful CURRENT read:
         list_credentials intentionally maps a missing connection to [], whereas
         policy must distinguish that unknown from a verified empty pool. Read
         metadata only; choosing a cascade needs no decrypted bearer payloads.
+        The pin diagnosis includes disabled rows: unusable is not unconfigured.
         """
         conn = self._ro_conn if self._read_only else self._conn
         if conn is None or (self._read_only and self.read_only_sidecar_present()):
             return None
         try:
             rows = conn.execute(
-                "SELECT id FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL",
+                "SELECT id FROM auth_credentials WHERE provider = ?"
+                + ("" if include_disabled else " AND disabled_cause IS NULL"),
                 (self._storage_id(provider),),
             ).fetchall()
         except sqlite3.Error:

@@ -1,0 +1,4 @@
+{
+  "wire.providers.pinned_route.no_dispatch": "访问提供商失败：{state, select, hold_ended {无法连接凭据所属设备；离线保留期已结束} local_missing {未为固定路由配置凭据} other {无法连接凭据所属设备；无可用的已借用凭据}}",
+  "wire.providers.pinned_route.retrying": "正在重试{selector}：检测到凭据所属设备有新活动。"
+}

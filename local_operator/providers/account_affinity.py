@@ -288,6 +288,14 @@ class WireHintCapture:
 
     hint: CacheAffinityHint | None = None
     inline_ui_source_version: Literal[1] | None = None
+    native_completion: bool = False
+
+
+def record_wire_completion() -> None:
+    """Record an adapter's explicit success in the current attempt only."""
+    capture = _wire_attempt.get()
+    if capture is not None:
+        capture.native_completion = True
 
 
 def record_inline_ui_wire_receipt(version: Literal[1] | None) -> None:

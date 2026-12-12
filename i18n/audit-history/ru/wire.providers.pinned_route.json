@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.providers.pinned_route",
+  "history_sha256": "b55221640ee7b8796c977f1d964b8df01104e75f589a3591e8637b815a35c57d",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "wire.providers.pinned_route",
+      "source_sha256": "3e5f2066b8a363c39e6a8c1f02f5c92e6e7bc717960e663196d614a23575ab7d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "ac5a80956381"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "f2885e7167df",
+        "result": "passed",
+        "findings": 0
+      },
+      "secondary_auditor": {
+        "agent": "i18n-auditor",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10",
+        "session": "2f0cec13ce54",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Original independently audited copy; unchanged in the cleared map.",
+      "candidate_map_sha256": "815fea262beafe5eda162dab6ca2bd6995c0ddab23a33b87acd2544157ec2143",
+      "catalogue_sha256": "18c53015480e3f22f7c7ee78dfbf7eb39db9b2577b23969a5a68dac8585d4d8b"
+    }
+  ]
+}

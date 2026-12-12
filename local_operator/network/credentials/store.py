@@ -42,8 +42,10 @@ import dataclasses
 import logging
 import time
 import weakref
+from collections.abc import Iterator
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Collection, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Collection, Protocol, cast
 
 from local_operator.network.credentials.client import MeshCredentialClient, key_for
 from local_operator.network.credentials.types import (
@@ -164,6 +166,21 @@ def build_auth_store(config_dir: Path | None = None, *, db_path: str | Path | No
     return MeshAwareAuthStore(local, mesh=client, config_dir=config_dir)
 
 
+if TYPE_CHECKING:
+    from local_operator.providers.failover import (
+        PinnedBindingReader,
+        PinnedCredentialResolution,
+    )
+
+
+@dataclasses.dataclass
+class _OwnerRefusalRead:
+    provider: str
+    session_id: str
+    binding_reader: PinnedBindingReader | None
+    resolution: PinnedCredentialResolution
+
+
 #: The refusal codes :meth:`MeshAwareAuthStore.borrowed_refresh_refusal` may restate:
 #: the held refusal's own two (``client._note_refresh_outcome``).
 _REFRESH_REFUSAL_CODES: frozenset[str] = frozenset({"refresh_failed", "grant_invalid"})
@@ -196,6 +213,9 @@ class MeshAwareAuthStore:
         #: The broker's last refusal per key, so a turn that ends with no bearer can
         #: say WHY in the broker's own sentence (see :meth:`no_credential_reason`).
         self._refusals: dict[str, BrokerError] = {}
+        self._owner_refusal_read: ContextVar[_OwnerRefusalRead | None] = ContextVar(
+            "owner_refusal_read", default=None
+        )
         #: Optional sink notified after each successful serve, installed by the
         #: session factory for the durable credential binding (see
         #: :meth:`set_serve_sink`). ``None`` — every other construction site —
@@ -650,9 +670,11 @@ class MeshAwareAuthStore:
 
         mesh = self._mesh
         if mesh is None:
+            self._note_owner_refusal(key, session_id, None)
             return None
         if key == provider:
             if not effective_access(provider, root=self.config_dir, mesh=mesh).eligible:
+                self._note_owner_refusal(key, session_id, None)
                 return None
         elif not mesh.should_borrow(key):
             return None
@@ -662,10 +684,15 @@ class MeshAwareAuthStore:
         slot_pair = (key, session_id, force_refresh)
         existing = self._grants.get(slot_pair)
         if existing is not None and not existing.done():
-            return await asyncio.shield(existing)
+            result = await asyncio.shield(existing)
+            # This resolve sees the outcome, not another caller's pre-dial
+            # scope. Coalescing stays unchanged and cannot confer probe proof.
+            self._note_owner_refusal(key, session_id, result)
+            return result
         loop = asyncio.get_running_loop()
         slot: asyncio.Future[Any] = loop.create_future()
         self._grants[slot_pair] = slot
+        witness: Callable[[], bool] | None = None
         try:
             # The two selection inputs a local turn's selector reads from its own
             # store, sent for the owner's selector (``owner.grant`` step 2e). Only
@@ -678,14 +705,26 @@ class MeshAwareAuthStore:
             demoted = self._demoted(key)
             if demoted:
                 selection["demote_credential_ids"] = demoted
-            grant = await mesh.grant_async(
-                key,
-                session_id=session_id,
-                model_id=model_id,
-                force_refresh=force_refresh,
-                provider=provider,
-                **selection,
+            read = self._owner_refusal_read.get()
+            capture = (
+                mesh.observe_borrow_refusal(key, session_id, read.binding_reader)
+                if isinstance(mesh, MeshCredentialClient)
+                and read is not None
+                and (read.provider, read.session_id) == (key, session_id)
+                and read.binding_reader is not None
+                else contextlib.nullcontext()
             )
+            with capture as observation:
+                grant = await mesh.grant_async(
+                    key,
+                    session_id=session_id,
+                    model_id=model_id,
+                    force_refresh=force_refresh,
+                    provider=provider,
+                    **selection,
+                )
+            if observation is not None:
+                witness = observation.witness
         except BaseException as exc:
             slot.set_exception(exc)
             raise
@@ -708,6 +747,7 @@ class MeshAwareAuthStore:
         if key == provider and isinstance(grant, (Grant, BrokerError)):
             note_resolution(self.config_dir, provider, grant)
         slot.set_result(grant)
+        self._note_owner_refusal(key, session_id, grant, witness=witness)
         return grant
 
     def _credential_id(self, key: str, grant: Grant) -> int:
@@ -860,6 +900,74 @@ class MeshAwareAuthStore:
             bound_s=credentials_pkg.owner_wait_s(self.config_dir),
             poll_s=credentials_pkg.OWNER_WAIT_POLL_S,
         )
+
+    @contextlib.contextmanager
+    def capture_owner_refusal(
+        self, provider: str, session_id: str, binding_reader: PinnedBindingReader | None
+    ) -> Iterator[PinnedCredentialResolution]:
+        """An empty result here is evidence about THIS resolve, not a sibling."""
+        from local_operator.providers.failover import PinnedCredentialResolution
+
+        resolution = PinnedCredentialResolution()
+        token = self._owner_refusal_read.set(
+            _OwnerRefusalRead(provider, session_id, binding_reader, resolution)
+        )
+        try:
+            yield resolution
+        finally:
+            self._owner_refusal_read.reset(token)
+
+    def _note_owner_refusal(
+        self,
+        key: str,
+        session_id: str,
+        result: Grant | BrokerError | None,
+        *,
+        witness: Callable[[], bool] | None = None,
+    ) -> None:
+        read = self._owner_refusal_read.get()
+        if read is None or (read.provider, read.session_id) != (key, session_id):
+            return
+        from local_operator.network.credentials.client import _HOLDABLE_REFUSALS
+        from local_operator.network.credentials.github import is_github_key
+        from local_operator.providers.failover import BorrowedOwnerUnavailable
+
+        resolution = read.resolution
+        previous, resolution.owner_unavailable = resolution.owner_unavailable, None
+        resolution.reason = None
+        resolution.limit_ms = None
+        if not isinstance(result, BrokerError) or result.key != key:
+            return
+        resolution.reason = result.message or None
+        if result.code == "quota_blocked":
+            resolution.limit_ms = max(0, int(result.retry_after_ms or 0))
+        owner = result.owner_device
+        if (
+            result.code not in _HOLDABLE_REFUSALS
+            or not owner
+            or is_mcp_key(key)
+            or is_github_key(key)
+            or is_device_bound_provider(key)
+        ):
+            return
+        # An OAuth miss may be followed by an API-key lookup after the first
+        # removed a lapsed slot. Only the same owner/key's transport refusal
+        # preserves the lapse; only this actual dial can supply a witness.
+        lapse = result.held_lapse or (
+            previous.held_lapse if previous is not None and previous.owner == owner else ""
+        )
+        resolution.owner_unavailable = BorrowedOwnerUnavailable(owner, lapse, witness)
+
+    def current_credential_ids(
+        self, provider: str, *, include_disabled: bool = False
+    ) -> frozenset[int] | None:
+        # Synthetic borrowed descriptors are not part of the local inventory.
+        read = getattr(self._local, "current_credential_ids", None)
+        if not callable(read):
+            return None
+        # Optional on a duck-typed local store; this is AuthStore's return contract.
+        read_ids = cast("Callable[..., frozenset[int] | None]", read)
+        return read_ids(provider, include_disabled=include_disabled)
 
     def no_credential_reason(self, provider: str) -> str | None:
         """The broker's sentence for why ``provider`` has no bearer, or ``None``.

@@ -1,0 +1,4 @@
+{
+  "wire.providers.pinned_route.no_dispatch": "provider failure: {state, select, hold_ended {credential owner is unreachable; the offline hold has ended} local_missing {no credential configured for the pinned route} other {credential owner is unreachable; no usable held credential}}",
+  "wire.providers.pinned_route.retrying": "Retrying {selector}: new activity from its credential owner."
+}

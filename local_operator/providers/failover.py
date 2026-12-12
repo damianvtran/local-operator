@@ -36,6 +36,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import AbstractContextManager, nullcontext
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
@@ -54,6 +55,8 @@ from local_operator.harness.types import (
     StreamModelEvent,
     StreamReasoningDelta,
     StreamStartEvent,
+    StreamTextDelta,
+    StreamToolCallDelta,
     StreamUsageEvent,
     TextContent,
     Usage,
@@ -1105,6 +1108,29 @@ def _format_retry_delay(delay_ms: int) -> str:
     return f"{seconds}s"
 
 
+# A strict read of the ACTUAL requesting transcript. None is a known absence;
+# an unreadable or mismatched transcript raises instead of returning None.
+PinnedBindingReader = Callable[[str, str], tuple[str, str] | None]
+
+
+@dataclasses.dataclass(frozen=True)
+class BorrowedOwnerUnavailable:
+    """Local broker evidence from an empty resolve; never a grant or public payload."""
+
+    owner: str = dataclasses.field(repr=False)
+    held_lapse: str = ""
+    return_witness: Callable[[], bool] | None = dataclasses.field(default=None, repr=False)
+
+
+@dataclasses.dataclass
+class PinnedCredentialResolution:
+    """Only this resolve's outcome, including when no borrow was attempted."""
+
+    owner_unavailable: BorrowedOwnerUnavailable | None = None
+    reason: str | None = dataclasses.field(default=None, repr=False)
+    limit_ms: int | None = None
+
+
 class ProviderError(RenderedStreamError):
     """A provider call failed, in a way the frame has to NAME.
 
@@ -1150,6 +1176,8 @@ class ProviderError(RenderedStreamError):
     accepted: bool | None = None
     attempt_observed: bool = False
     last_attempt: "ProviderError | None" = None
+    borrowed_owner_unavailable: BorrowedOwnerUnavailable | None = None
+    local_credential_missing: bool = False
 
     def __init__(
         self,
@@ -3896,6 +3924,9 @@ RouteChangeHandler = Callable[[FallbackTarget, str], Awaitable[None] | None]
 #: without the clear edge the band keeps naming the fallback after the primary
 #: recovered, which is the same lie in the other direction.
 RouteSettleHandler = Callable[[FallbackTarget | None, str], Awaitable[None] | None]
+# The final bool distinguishes a real turn from a shared-route helper; both
+# can actually dispatch but only the former supplies normal-turn evidence.
+FallbackDispatchHandler = Callable[[ModelSpec, str, bool], Awaitable[None]]
 
 
 @dataclasses.dataclass
@@ -3935,8 +3966,8 @@ class FailoverRouteState:
     #: ``None`` on every parent session and every inherit-child, which is the
     #: property every pin policy in this module is gated on. Set ONCE, at
     #: child build (``SessionStreamFn.mark_launch_pin``, called from
-    #: ``harness/subagent.py``), because a child's run is one message and the
-    #: pin has no later boundary at which it could be re-decided.
+    #: ``harness/subagent.py``). A one-message child never reaches a second
+    #: boundary; nothing tries to reclaim its pin in the background.
     launch_pin: str | None = None
     #: Per-target bench: ``(selector, effort) -> earliest ms it may be asked
     #: again``. Written when a FALLBACK target exhausts its provider during a
@@ -3970,6 +4001,17 @@ class FailoverRouteState:
     #: notice and to switching its own dial off, so the band stops asserting
     #: ``fast`` over requests that are being served standard.
     on_fast_refused: Callable[[str, str], Awaitable[None] | None] | None = None
+    #: Only pinned children with a parent relay install this. An activated
+    #: target may still have no credential, so activation alone is not proof.
+    on_fallback_dispatch: FallbackDispatchHandler | None = None
+    pinned_binding_reader: PinnedBindingReader | None = dataclasses.field(default=None, repr=False)
+    active_reason: str = ""
+    primary_probe_on_start: Callable[[], Awaitable[None]] | None = None
+    #: Why the original pin had no dispatch. Later fallback hops may exhaust
+    #: their own accounts, but cannot change this episode's reason or owner.
+    pinned_owner_unavailable: BorrowedOwnerUnavailable | None = None
+    pinned_local_credential_missing: bool = False
+    owner_return_probe_used: bool = False
 
     def fast_refused_for(self, selector: str) -> bool:
         return selector in self.fast_refused
@@ -3992,7 +4034,12 @@ class FailoverRouteState:
         else:
             self.fast_refused.discard(selector)
 
-    def schedule_primary_probe(self, reason: str = "primary model recovered") -> bool:
+    def schedule_primary_probe(
+        self,
+        reason: str = "primary model recovered",
+        *,
+        on_start: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
         """Arm a one-shot primary probe for the next stream walk without settling.
 
         Returns ``False`` when no fallback is pinned. Leaves ``active``,
@@ -4004,6 +4051,7 @@ class FailoverRouteState:
             return False
         self.primary_probe_pending = True
         self.primary_probe_reason = reason or "primary model recovered"
+        self.primary_probe_on_start = on_start
         return True
 
     def consume_primary_probe(self) -> str | None:
@@ -4011,14 +4059,14 @@ class FailoverRouteState:
         if not self.primary_probe_pending:
             return None
         reason = self.primary_probe_reason
-        self.primary_probe_pending = False
-        self.primary_probe_reason = "primary model recovered"
+        self.cancel_primary_probe()
         return reason
 
     def cancel_primary_probe(self) -> None:
         """Clear any pending primary probe without changing the active route."""
         self.primary_probe_pending = False
         self.primary_probe_reason = "primary model recovered"
+        self.primary_probe_on_start = None
 
     def rearm_primary_cooldown(
         self,
@@ -4082,6 +4130,7 @@ class FailoverRouteState:
             )
         self.quota_pinned = quota
         self.active = target
+        self.active_reason = reason
         if self.on_change is not None:
             result = self.on_change(target, reason)
             if inspect.isawaitable(result):
@@ -4127,8 +4176,12 @@ class FailoverRouteState:
         through :meth:`clear_settled` instead.
         """
         self.active = None
+        self.active_reason = ""
         self.primary_retry_at_ms = 0
         self.quota_pinned = False
+        self.pinned_owner_unavailable = None
+        self.pinned_local_credential_missing = False
+        self.owner_return_probe_used = False
         self.cancel_primary_probe()
 
     async def clear_settled(self, reason: str) -> None:
@@ -4285,12 +4338,20 @@ def settle_reason_for_target(
     investigation ran into. Only ADDS detail: the leading words "provider
     failure" stay, so a reader matching on them keeps working.
     """
-    if reported is None:
+    pin = route_state.launch_pin
+    owner_unavailable = route_state.pinned_owner_unavailable
+    if pin is not None and owner_unavailable is not None:
+        cause = _no_dispatch_reason(
+            "hold_ended" if owner_unavailable.held_lapse else "owner_unavailable"
+        )
+        reason = f"provider failure: {cause}"
+    elif pin is not None and route_state.pinned_local_credential_missing:
+        reason = f"provider failure: {_no_dispatch_reason('local_missing')}"
+    elif reported is None:
         reason = "provider failure"
     else:
         status = f" HTTP {reported.status}" if reported.status else ""
         reason = f"provider failure: {reported.kind or 'unknown'}{status}"
-    pin = route_state.launch_pin
     if pin is not None and pinned_family_rank(pin, target.selector) == PIN_FAMILY_CROSS_VENDOR:
         # "Loudly" for the cross-family opt-in: a pinned child crossing to
         # another vendor states it in the reason every reader forwards.
@@ -4692,6 +4753,42 @@ class FailoverAuthStore(Protocol):
 
 
 @runtime_checkable
+class PinnedResolutionSource(Protocol):
+    def capture_owner_refusal(
+        self, provider: str, session_id: str, binding_reader: PinnedBindingReader | None
+    ) -> AbstractContextManager[PinnedCredentialResolution]: ...
+
+
+def _capture_pinned_owner_refusal(
+    auth: FailoverAuthStore,
+    provider: str,
+    session_id: str,
+    binding_reader: PinnedBindingReader | None,
+) -> AbstractContextManager[PinnedCredentialResolution]:
+    """Keep optional capability narrowing local to the fresh resolve's capture."""
+    if isinstance(auth, PinnedResolutionSource):
+        return auth.capture_owner_refusal(provider, session_id, binding_reader)
+    return nullcontext(PinnedCredentialResolution())
+
+
+@runtime_checkable
+class LocalCredentialInventory(Protocol):
+    def current_credential_ids(
+        self, provider: str, *, include_disabled: bool = False
+    ) -> frozenset[int] | None: ...
+
+
+@runtime_checkable
+class BrokerReasonSource(Protocol):
+    def no_credential_reason(self, provider: str) -> str | None: ...
+
+
+@runtime_checkable
+class BrokerLimitSource(Protocol):
+    def no_credential_limit(self, provider: str) -> int | None: ...
+
+
+@runtime_checkable
 class CredentialLister(Protocol):
     """A store that can enumerate what it holds for a provider.
 
@@ -5046,6 +5143,78 @@ class _AttemptLedger:
     last: ProviderError | None = None
 
 
+@dataclasses.dataclass
+class _AttemptOutcome:
+    """Terminal and response facts for one adapter invocation, never the whole walk."""
+
+    owner_return_probe: bool
+    has_answer_text: bool = False
+    saw_tool_delta: bool = False
+    clean_final_stop: bool = False
+    successful_terminal: bool = False
+    failed_terminal: bool = False
+    error_terminal: bool = False
+
+    def observe(self, event: StreamEvent) -> None:
+        if isinstance(event, StreamEndEvent):
+            self.successful_terminal = (
+                event.stop_reason in ("stop", "length", "toolUse") and not event.error
+            )
+            if self.owner_return_probe:
+                self.clean_final_stop = self.successful_terminal and event.stop_reason == "stop"
+            if not self.successful_terminal:
+                self.failed_terminal = True
+                self.error_terminal |= event.stop_reason != "aborted"
+        elif self.owner_return_probe:
+            if isinstance(event, StreamTextDelta) and not self.has_answer_text:
+                self.has_answer_text = bool(event.delta.strip())
+            elif isinstance(event, StreamToolCallDelta):
+                self.saw_tool_delta = True
+
+    @property
+    def final_answer(self) -> bool:
+        # Reasoning, length cutoffs, and tool rounds can show work without
+        # finishing the answer. Even a "stop" with pending tool output is ambiguous.
+        return self.clean_final_stop and self.has_answer_text and not self.saw_tool_delta
+
+
+def _raise_if_dispatch_aborted(signal: AbortSignal | None) -> None:
+    if signal is not None and signal.aborted:
+        raise ProviderError(
+            None, signal.reason or "aborted", kind="aborted", retryable=False, request_sent=False
+        )
+
+
+async def _settle_primary_attempt(
+    route_state: FailoverRouteState,
+    outcome: _AttemptOutcome,
+    probe_reason: str,
+    *,
+    native_completion: bool,
+    probing_primary: bool,
+    probe_tracker: _PrimaryProbeTracker | None,
+    signal: AbortSignal | None,
+) -> None:
+    aborted = signal is not None and signal.aborted
+    if not outcome.failed_terminal and (
+        not outcome.owner_return_probe
+        or (native_completion and outcome.final_answer and not aborted)
+    ):
+        # Keep ordinary settle semantics. Only the early owner-return edge
+        # requires an affirmative adapter receipt as well as a usable reply.
+        await route_state.clear_settled(probe_reason)
+    elif (
+        probing_primary
+        and (outcome.error_terminal or (outcome.owner_return_probe and not outcome.failed_terminal))
+        and not aborted
+    ):
+        # Unproven responses keep the route pinned under its existing cooldown.
+        # A cancelled terminal leaves it alone.
+        route_state.rearm_primary_cooldown(60_000, quota=False)
+        if probe_tracker is not None:
+            probe_tracker.rearmed = True
+
+
 def _is_abort_error(exc: BaseException, signal: AbortSignal | None) -> bool:
     if isinstance(exc, asyncio.CancelledError):
         return True
@@ -5285,12 +5454,19 @@ async def _stream_with_failover_events(
     full_targets = list(targets)
     probing_primary = False
     probe_reason = "primary model recovered"
+    announce_probe: Callable[[], Awaitable[None]] | None = None
+    pinned_primary_turn = (
+        route_state is not None and pin_selector == primary_selector and request.purpose == "turn"
+    )
     if route_state is not None:
         # Non-turn helpers (compaction, aside, clearance, project_sync,
         # compaction_advisor) run with ``isolated=False`` to share the active
         # route, but must NOT consume a pending primary probe or emit recovery
         # switches from inside a background helper call.
-        consumed_probe = route_state.consume_primary_probe() if request.purpose == "turn" else None
+        consumed_probe = None
+        if request.purpose == "turn":
+            announce_probe = route_state.primary_probe_on_start
+            consumed_probe = route_state.consume_primary_probe()
         if route_state.active in targets:
             active_idx = targets.index(route_state.active)
             if consumed_probe is not None:
@@ -5307,10 +5483,12 @@ async def _stream_with_failover_events(
         elif consumed_probe is not None:
             probe_reason = consumed_probe
             probing_primary = route_state.active is not None
+    owner_return_probe = probing_primary and announce_probe is not None
     if _probe_tracker is not None:
         _probe_tracker.active = probing_primary
 
     reported: ProviderError | None = None
+    reported_target: FallbackTarget | None = None
     reported_score = -1
     clients: dict[tuple[str, str | None], "WireClient"] = {}
     rng = random.Random()
@@ -5329,7 +5507,7 @@ async def _stream_with_failover_events(
         429 correctly and would otherwise mention the revoked credential
         nowhere at all.
         """
-        nonlocal reported, reported_score
+        nonlocal reported, reported_score, reported_target
         # BEFORE the slot decision, and before every log line below: an error
         # that loses the slot is only ever read by whoever follows the log, so
         # a model name attached only on the winning branch would leave exactly
@@ -5347,7 +5525,7 @@ async def _stream_with_failover_events(
         if score >= reported_score:
             if reported is not None:
                 logger.warning("superseded by a more diagnostic failure: %s", diagnostic(reported))
-            reported, reported_score = error, score
+            reported, reported_score, reported_target = error, score, target
         else:
             logger.warning(
                 "%s failed: %s",
@@ -5432,6 +5610,11 @@ async def _stream_with_failover_events(
                 _probe_tracker.rearmed = False
         if signal is not None and signal.aborted:
             raise ProviderError(None, signal.reason or "aborted", retryable=False, kind="aborted")
+        if probing_primary and target == primary_target and announce_probe is not None:
+            # A queued signal is not a retry notice until the actual walk starts
+            # asking the primary. The active fallback is still pinned here.
+            await announce_probe()
+            announce_probe = None
 
         is_primary = selector == primary_selector
         provider, _model_id = parse_selector(selector)
@@ -5486,6 +5669,7 @@ async def _stream_with_failover_events(
             current_request = current_request.with_model(
                 current_request.model.model_copy(update={"fast_mode": False})
             )
+        fallback_reason: str | None = None
         if (
             route_state is not None
             and target != primary_target
@@ -5503,11 +5687,27 @@ async def _stream_with_failover_events(
             # A pin placed on quota evidence (a 429 walk, not a transport
             # outage) is re-probed at every message boundary when
             # ``usageAwareFallback`` is enabled. Transport pins keep the cooldown.
-            await route_state.activate(
-                target,
-                settle_reason_for_target(route_state, target, reported),
-                cooldown_ms=cooldown_ms,
-                quota=pin_quota,
+            if (
+                pinned_primary_turn
+                and reported_target == primary_target
+                and reported is not None
+                and not route_state.owner_return_probe_used
+            ):
+                # Helpers can set the shared route, not supply its turn proof.
+                # A real primary attempt (including a normal cooldown revisit)
+                # can still establish evidence if a helper got there first.
+                route_state.pinned_owner_unavailable = reported.borrowed_owner_unavailable
+                route_state.pinned_local_credential_missing = reported.local_credential_missing
+            reason = settle_reason_for_target(route_state, target, reported)
+            await route_state.activate(target, reason, cooldown_ms=cooldown_ms, quota=pin_quota)
+            fallback_reason = (
+                (route_state.active_reason or reason) if route_state.active == target else reason
+            )
+        elif route_state is not None and target != primary_target:
+            # Reusing a shared route is still a dispatch; it need not publish
+            # another route transition just to disclose the first real hop.
+            fallback_reason = route_state.active_reason or settle_reason_for_target(
+                route_state, target, reported
             )
         state = AuthRetryKeyState()
         error: BaseException | None = None
@@ -5580,10 +5780,26 @@ async def _stream_with_failover_events(
                     selection_context,
                 )
 
-                with selection_context(
-                    current_request,
-                    retry.account_selection_policy if settings is not None else None,
-                    endpoint_mode=endpoint_mode_resolver(client, current_request),
+                # Only a fresh empty resolve is no-dispatch evidence. A broker
+                # refusal during rotation cannot replace the upstream 401/5xx.
+                capture: AbstractContextManager[PinnedCredentialResolution | None] = nullcontext()
+                if (
+                    pinned_primary_turn
+                    and target == primary_target
+                    and error is None
+                    and last_access is None
+                    and route_state is not None
+                ):
+                    capture = _capture_pinned_owner_refusal(
+                        auth, provider, session_id or "", route_state.pinned_binding_reader
+                    )
+                with (
+                    capture as refusal_read,
+                    selection_context(
+                        current_request,
+                        retry.account_selection_policy if settings is not None else None,
+                        endpoint_mode=endpoint_mode_resolver(client, current_request),
+                    ),
                 ):
                     access = await _resolve_access_for_provider(
                         auth,
@@ -5713,7 +5929,9 @@ async def _stream_with_failover_events(
                     # (the primary outranks every hop), so a tail written here
                     # could promise a hop that has since failed. The walk's
                     # end adds it once, from the final state.
-                    missing = _no_credential_error(auth, provider, model_id=spec.model_id)
+                    missing = _no_credential_error(
+                        auth, provider, model_id=spec.model_id, resolution=refusal_read
+                    )
                     waiter = owner_waits.get(route_key)
                     if (
                         waiter is not None
@@ -5723,7 +5941,11 @@ async def _stream_with_failover_events(
                         # The sweep after a wait found the owner STILL away: say so,
                         # with how long this turn waited (PR-D). Same class and the
                         # same pre-wire stamp as the sentence it replaces.
-                        missing = _owner_wait_expired_error(waiter, owner_waited_s) or missing
+                        waited = _owner_wait_expired_error(waiter, owner_waited_s)
+                        if waited is not None:
+                            waited.borrowed_owner_unavailable = missing.borrowed_owner_unavailable
+                            waited.local_credential_missing = missing.local_credential_missing
+                            missing = waited
                     record(missing, primary=is_primary, target=target)
                     # A borrowed quota refusal states the owner's reset; a fallback
                     # hop that is benched below waits it out like a local 429's
@@ -5825,12 +6047,25 @@ async def _stream_with_failover_events(
             receipt_pending = request.inline_ui_hint is not None
             sent_at_ms = int(time.time() * 1000)
             sent_monotonic = time.monotonic()
-            successful_terminal = False
-            failed_terminal = False
-            error_terminal = False
+            outcome = _AttemptOutcome(owner_return_probe=owner_return_probe)
             # A violated caller invariant is not a provider outage: do not
             # rotate credentials, silently change models, or retry it.
             current_request.validate_required_images()
+            # Credential eligibility is already decided (including keyless routes).
+            # Only the pinned notice path owns a late abort check; other paths
+            # leave adapter entry unchanged. A selection-time abort on that path
+            # must escape before provider failure ranking or credential rotation.
+            fallback_notice: tuple[FallbackDispatchHandler, str] | None = None
+            if (
+                route_state is not None
+                and fallback_reason is not None
+                and pin_selector is not None
+                and route_state.launch_pin == pin_selector
+            ):
+                notice_callback = route_state.on_fallback_dispatch
+                if notice_callback is not None:
+                    fallback_notice = (notice_callback, fallback_reason)
+                    _raise_if_dispatch_aborted(signal)
             try:
                 turn_state = current_request._codex_turn_state
                 if turn_state is not None:
@@ -5842,6 +6077,13 @@ async def _stream_with_failover_events(
                     )
                     scope = scope_for(current_request, key, access) if callable(scope_for) else None
                     turn_state.observe_attempt(*(scope or ("", "")))
+                if fallback_notice is not None:
+                    dispatch_notice, notice_reason = fallback_notice
+                    _raise_if_dispatch_aborted(signal)
+                    await dispatch_notice(
+                        current_request.model, notice_reason, request.purpose == "turn"
+                    )
+                    _raise_if_dispatch_aborted(signal)
                 async for event in capture_wire_stream(
                     client.stream(current_request, key, oauth_access=access), attempt_hint
                 ):
@@ -5860,16 +6102,10 @@ async def _stream_with_failover_events(
                             yield receipt
                         else:
                             buffered.append(receipt)
-                    if isinstance(event, StreamEndEvent):
-                        successful_terminal = (
-                            event.stop_reason in ("stop", "length", "toolUse") and not event.error
-                        )
-                        failed_terminal = failed_terminal or not successful_terminal
-                        if not successful_terminal and event.stop_reason != "aborted":
-                            error_terminal = True
+                    outcome.observe(event)
                     if (
                         provider == "google-ai-ultra"
-                        and successful_terminal
+                        and outcome.successful_terminal
                         and isinstance(event, StreamEndEvent)
                     ):
                         await _retain_ultra_outcome(auth, access, sent_at_ms)
@@ -5914,27 +6150,20 @@ async def _stream_with_failover_events(
                 # ``is_model_routing_flap``). Recorded for isolated errands too;
                 # a naming call's 200 is exactly as much proof the id exists.
                 note_selector_served(spec)
-                if route_state is not None and target == primary_target:
-                    if not failed_terminal:
-                        # Settled, not silent: while a fallback was pinned the front
-                        # end has been displaying THAT model, so the primary serving
-                        # again is exactly the edge its display needs. An error or
-                        # abort StreamEndEvent is not recovery and keeps the pin
-                        # intact. A no-op when nothing was pinned (see
-                        # `clear_settled`).
-                        await route_state.clear_settled(probe_reason)
-                    elif (
-                        error_terminal
-                        and probing_primary
-                        and not (signal is not None and signal.aborted)
-                    ):
-                        # Non-abort in-band error terminal: keep the pin active
-                        # and re-arm cooldown so the next boundary does not
-                        # immediately hammer the primary with an expired deadline.
-                        # User aborts (``stop_reason == "aborted"``) leave it alone.
-                        route_state.rearm_primary_cooldown(60_000, quota=False)
-                        if _probe_tracker is not None:
-                            _probe_tracker.rearmed = True
+                if (
+                    route_state is not None
+                    and target == primary_target
+                    and (request.purpose == "turn" or route_state.pinned_owner_unavailable is None)
+                ):
+                    await _settle_primary_attempt(
+                        route_state,
+                        outcome,
+                        probe_reason,
+                        native_completion=attempt_hint.native_completion,
+                        probing_primary=probing_primary,
+                        probe_tracker=_probe_tracker,
+                        signal=signal,
+                    )
                 if _probe_tracker is not None and target == primary_target:
                     _probe_tracker.in_primary = False
                 if route_state is not None:
@@ -5954,13 +6183,13 @@ async def _stream_with_failover_events(
                 # priority is as much a routing decision as removing it.
                 if not request.isolated:
                     _clear_demotion(auth, provider, access)
-                    if failed_terminal:
+                    if outcome.failed_terminal:
                         _invalidate_account_affinity(auth, provider, session_id, access, sent_at_ms)
                     hint = attempt_hint.hint
                     retain = getattr(auth, "record_account_success", None)
                     if (
-                        successful_terminal
-                        and not failed_terminal
+                        outcome.successful_terminal
+                        and not outcome.failed_terminal
                         and hint is not None
                         and callable(retain)
                     ):
@@ -7350,8 +7579,21 @@ def _owner_wait_expired_error(waiter: Any, waited_s: float) -> ProviderError | N
     return _mark_prewire_refusal(ProviderError(None, reason, retryable=True, kind="unknown"))
 
 
+def _no_dispatch_reason(
+    state: Literal["hold_ended", "local_missing", "owner_unavailable"],
+) -> str:
+    from local_operator.i18n.keys import wire_providers_pinned_route
+    from local_operator.i18n.messages import render_resolved
+
+    return render_resolved(wire_providers_pinned_route.no_dispatch(state=state))
+
+
 def _no_credential_error(
-    auth: FailoverAuthStore, provider: str, *, model_id: str | None = None
+    auth: FailoverAuthStore,
+    provider: str,
+    *,
+    model_id: str | None = None,
+    resolution: PinnedCredentialResolution | None = None,
 ) -> ProviderError:
     """Say WHY no bearer could be resolved, distinguishing two opposite causes.
 
@@ -7365,54 +7607,50 @@ def _no_credential_error(
     promises ``get_api_key``) fall back to the original wording, which is the
     correct message whenever the answer is genuinely unknown.
     """
-    # A STORE THAT KNOWS THE REAL REASON SAYS IT FIRST. The mesh-aware store
-    # (``network.credentials.store``) lists a synthetic row for a credential it
-    # borrows from another device, so the row count below would diagnose an
-    # offline owner as "rate limited, a token refresh failed…" — sending the user
-    # to wait out a limit that does not exist. Its broker has already written the
-    # true sentence, naming the owner device and the local remedy. Duck-typed
-    # rather than a Protocol import: this module must not import the network
-    # package, and every other store simply lacks the method.
-    reason_for = getattr(auth, "no_credential_reason", None)
-    if callable(reason_for):
+    reason: str | None = None
+    limit_ms: int | None = None
+    owner_unavailable = resolution.owner_unavailable if resolution is not None else None
+    if resolution is not None:
+        # An ineligible or unattempted borrow has no current refusal; the
+        # shared legacy map can still hold a sibling's unrelated answer.
+        reason, limit_ms = resolution.reason, resolution.limit_ms
+    elif isinstance(auth, BrokerReasonSource):
         try:
-            reason = reason_for(provider)
+            reason = auth.no_credential_reason(provider)
+            if reason and isinstance(auth, BrokerLimitSource):
+                limit_ms = auth.no_credential_limit(provider)
         except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
-            reason = None
-        if isinstance(reason, str) and reason:
-            # A BORROWED LOGIN'S QUOTA IS A QUOTA (2026-11-12, lop-remote-node-2): the
-            # owner refused ``quota_blocked``, which is the same fact as a local
-            # account resting, so it carries ``kind="quota"`` and the owner's reset
-            # like one. Labelled ``unknown`` it read as an unclassified fault in every
-            # display ("unknown: … is rate-limited"). Verbatim keeps the broker's
-            # sentence free of a "rate limit or quota exceeded:" stutter; the walk
-            # still advances to the next target below, as for any empty resolve.
-            limit_for = getattr(auth, "no_credential_limit", None)
-            try:
-                limit_ms = limit_for(provider) if callable(limit_for) else None
-            except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
-                limit_ms = None
-            if isinstance(limit_ms, int) and not isinstance(limit_ms, bool):
-                limited = ProviderError(
-                    None,
-                    reason,
-                    retryable=True,
-                    kind="quota",
-                    retry_after_ms=limit_ms or None,
-                )
-                setattr(limited, VERBATIM_MESSAGE_ATTR, True)
-                setattr(limited, BORROWED_QUOTA_ATTR, True)
-                return _mark_prewire_refusal(limited)
-            # Kind ``unknown`` with no status renders the sentence verbatim (see
-            # ``ProviderError.__str__``): it is already written for a person, and a
-            # "rate limit or quota exceeded:" label in front would be the lie this
-            # branch exists to remove. Retryable, like a block: the owner coming
-            # back is exactly the kind of change the loop-back sweep can find.
-            return _mark_prewire_refusal(
-                ProviderError(None, reason, retryable=True, kind="unknown")
+            pass
+    if owner_unavailable is not None:
+        # Same ranking/rendering as before; only settle/probe consumes this
+        # typed no-dispatch fact. Do not turn an absent owner into provider auth.
+        text = reason or _no_dispatch_reason(
+            "hold_ended" if owner_unavailable.held_lapse else "owner_unavailable"
+        )
+        missing = ProviderError(None, text, retryable=True, kind="unknown")
+        missing.borrowed_owner_unavailable = owner_unavailable
+        return _mark_prewire_refusal(missing)
+    if isinstance(reason, str) and reason:
+        # Owner quota is the same backpressure as a resting local login. Keep
+        # its retry deadline and verbatim wording without reading the shared
+        # refusal twice on the scoped path.
+        if isinstance(limit_ms, int) and not isinstance(limit_ms, bool):
+            limited = ProviderError(
+                None, reason, retryable=True, kind="quota", retry_after_ms=limit_ms or None
             )
+            setattr(limited, VERBATIM_MESSAGE_ATTR, True)
+            setattr(limited, BORROWED_QUOTA_ATTR, True)
+            return _mark_prewire_refusal(limited)
+        return _mark_prewire_refusal(ProviderError(None, reason, retryable=True, kind="unknown"))
+
+    inventory: frozenset[int] | None = None
+    if resolution is not None and isinstance(auth, LocalCredentialInventory):
+        try:
+            inventory = auth.current_credential_ids(provider, include_disabled=True)
+        except Exception:  # noqa: BLE001 - unknown inventory is not an empty inventory
+            pass
     rows: list["StoredCredential"] = []
-    if isinstance(auth, CredentialLister):
+    if isinstance(auth, CredentialLister) and (resolution is None or inventory):
         try:
             rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
         except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
@@ -7447,9 +7685,13 @@ def _no_credential_error(
             )
         rows = [selected]
     if not rows:
-        return _mark_prewire_refusal(
-            ProviderError(None, f"No API key configured for provider '{provider}'", retryable=False)
+        if resolution is not None and (inventory is None or inventory):
+            return _mark_prewire_refusal(ProviderError(None, "provider failure", retryable=False))
+        missing = ProviderError(
+            None, f"No API key configured for provider '{provider}'", retryable=False
         )
+        missing.local_credential_missing = inventory == frozenset()
+        return _mark_prewire_refusal(missing)
     dead = _dead_grant_error(auth, provider)
     if dead is not None:
         return dead

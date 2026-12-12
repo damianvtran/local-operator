@@ -218,20 +218,7 @@ class HeldPolicyStore:
                     )
                 elif not exists or not established:
                     raise PolicyUnknown("missing established held-policy evidence")
-                doc = self._read(self.path)
-                marker = self._read(self.marker)
-                self._validate(doc)
-                if doc["revision"] >= MAX_COUNTER - 1:
-                    raise PolicyUnknown("held-policy revision exhausted")
-                if type(marker.get("schema")) is not int:
-                    raise PolicyUnknown("invalid held-policy marker")
-                if marker != {
-                    "schema": 1,
-                    "network_id": self.network_id,
-                    "recipient": self.recipient,
-                    "incarnation": doc["incarnation"],
-                }:
-                    raise PolicyUnknown("held-policy incarnation mismatch")
+                doc = self.snapshot()
                 before = copy.deepcopy(doc)
                 yield doc
                 if doc != before:
@@ -242,6 +229,24 @@ class HeldPolicyStore:
             raise
         except Exception as exc:
             raise PolicyUnknown("held-policy evidence unavailable") from exc
+
+    def snapshot(self) -> dict[str, Any]:
+        """Read established evidence without initializing, locking or reviving it."""
+        doc = self._read(self.path)
+        marker = self._read(self.marker)
+        self._validate(doc)
+        if doc["revision"] >= MAX_COUNTER - 1:
+            raise PolicyUnknown("held-policy revision exhausted")
+        if type(marker.get("schema")) is not int:
+            raise PolicyUnknown("invalid held-policy marker")
+        if marker != {
+            "schema": 1,
+            "network_id": self.network_id,
+            "recipient": self.recipient,
+            "incarnation": doc["incarnation"],
+        }:
+            raise PolicyUnknown("held-policy incarnation mismatch")
+        return doc
 
     def stamp(self, doc: dict[str, Any], owner: str, key: str) -> Stamp:
         row = next((x for x in doc["entries"] if (x["owner"], x["key"]) == (owner, key)), None)
