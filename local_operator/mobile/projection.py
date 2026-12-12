@@ -3558,6 +3558,12 @@ class ProjectionFold:
         if isinstance(event, AgentStartEvent):
             p.streaming = True
             self._streaming_ended = False
+            # Mirror Desktop #2318 and ``AgentEndEvent``: if a prior turn never
+            # delivered ``AgentEndEvent`` before the next run starts, clear any
+            # lingering turn-scoped waiting notices and ephemeral nested eval
+            # sub-calls so they cannot bleed into the new turn.
+            self._retire_all_tool_action_notices()
+            self._retire_all_ephemeral_nested_calls()
             if self._idle_invocation_receipt_pending or self._idle_user_opener_pending:
                 # Either an idle wake/peer/monitor/job receipt already claimed
                 # ``invocation_start=True`` or an idle user prompt already opened
@@ -4048,26 +4054,26 @@ class ProjectionFold:
                 )
                 self._append(entry)
                 self._tool_action_notice_ids[call_id] = entry.id
-                return
-            # ``kind`` rides into ``details`` as the phone's ``severity``. This
-            # fold is the phone's ONLY view of a LIVE notice, `NoticeRow` reads
-            # the glyph and the ink from that field alone, and dropping it drew
-            # every live warning as the quiet ``·`` in ``text-ink-dim`` -- the
-            # tier this surface's own test file calls "a receipt nobody has to
-            # read" -- while the SAME event, replayed after a reconnect, took
-            # the branch below and rendered amber ``!``. One event, two inks,
-            # decided by whether the client attached before or after it
-            # (design round 1, D1; measured, replay ``{'severity': 'warning'}``
-            # against live ``{}``). The three kinds map 1:1 onto the phone's
-            # ``info|warning|error``.
-            self._append(
-                TranscriptEntry(
-                    id=f"nt-{time.time_ns()}",
-                    kind="notice",
-                    text=_compact(event.text, 400),
-                    details={"severity": event.kind},
+            else:
+                # ``kind`` rides into ``details`` as the phone's ``severity``. This
+                # fold is the phone's ONLY view of a LIVE notice, `NoticeRow` reads
+                # the glyph and the ink from that field alone, and dropping it drew
+                # every live warning as the quiet ``·`` in ``text-ink-dim`` -- the
+                # tier this surface's own test file calls "a receipt nobody has to
+                # read" -- while the SAME event, replayed after a reconnect, took
+                # the branch below and rendered amber ``!``. One event, two inks,
+                # decided by whether the client attached before or after it
+                # (design round 1, D1; measured, replay ``{'severity': 'warning'}``
+                # against live ``{}``). The three kinds map 1:1 onto the phone's
+                # ``info|warning|error``.
+                self._append(
+                    TranscriptEntry(
+                        id=f"nt-{time.time_ns()}",
+                        kind="notice",
+                        text=_compact(event.text, 400),
+                        details={"severity": event.kind},
+                    )
                 )
-            )
         elif isinstance(event, SteeringDeliveredEvent):
             p.queued_count = max(0, p.queued_count - event.count)
         elif isinstance(event, SubagentStartEvent):

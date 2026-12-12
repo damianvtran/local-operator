@@ -1047,15 +1047,17 @@ export function Transcript({
 	const heldLive = useMemo(() => {
 		const prior = retained.current?.scrollKey === scrollKey ? retained.current.rows : [];
 		const certifiedPeerIds = certifiedPeerCycleMemberIds([...prior, ...entries]);
+		const liveKeys = new Set(entries.map((entry) => rowKey(entry)));
 		const next = new Map<string, TranscriptEntry>();
 		// Never resurrect transient live-only rows (`attention="user_action"`
 		// notices or ephemeral nested `eval` sub-calls) once the daemon retires
-		// them from `entries`; ordinary aged-off durable rows stay retained in
-		// chronological order.
+		// them from `entries`; while still present in `entries`, preserve their
+		// `prior` Map slot so they stay in chronological order ahead of
+		// subsequent rows (e.g. a mid-run steer or parallel tool call).
 		for (const entry of prior) {
-			if (!isTransientLiveEntry(entry, certifiedPeerIds)) {
-				next.set(rowKey(entry), entry);
-			}
+			const key = rowKey(entry);
+			if (isTransientLiveEntry(entry, certifiedPeerIds) && !liveKeys.has(key)) continue;
+			next.set(key, entry);
 		}
 		for (const entry of entries) next.set(rowKey(entry), entry);
 		return [...next.values()].slice(-2000);
@@ -1238,9 +1240,11 @@ export function Transcript({
 		/* One ordered list upserted by live/replay-stable row identity. Keep
 		   rows that slide out of the wire frame and all explicit history pages;
 		   trimming either creates a hole or pins the cursor to the same page.
-		   Guard against older daemons that never retired settled ephemeral
-		   nested `eval` sub-calls: drop any settled nested row once its outer
-		   `eval` call has settled (preserving certified `peer_cycle` children). */
+		   Guard against older pre-#5154 daemons that never retired ephemeral
+		   nested `eval` sub-calls: drop any ephemeral nested row (including
+		   stuck `running`/`composing`/`queued` or multi-level nested rows) once
+		   any ancestor outer `eval` call has settled, while preserving
+		   certified `peer_cycle` children. */
 		const certifiedPeerIds = certifiedPeerCycleMemberIds([
 			...older,
 			...heldLive,
@@ -1262,15 +1266,12 @@ export function Transcript({
 		}
 		const isSettledEphemeralNested = (entry: TranscriptEntry): boolean => {
 			if (!isEphemeralNestedEvalTool(entry, certifiedPeerIds)) return false;
-			if (
-				entry.tool_state === "running" ||
-				entry.tool_state === "composing" ||
-				entry.tool_state === "queued"
-			) {
-				return false;
+			let outer = outerEvalCallId(entry.tool_call_id);
+			while (outer !== null) {
+				if (settledToolIds.has(outer)) return true;
+				outer = outerEvalCallId(outer);
 			}
-			const outer = outerEvalCallId(entry.tool_call_id);
-			return outer !== null && settledToolIds.has(outer);
+			return false;
 		};
 		const heldMap = new Map<string, TranscriptEntry>();
 		for (const entry of older) heldMap.set(rowKey(entry), entry);

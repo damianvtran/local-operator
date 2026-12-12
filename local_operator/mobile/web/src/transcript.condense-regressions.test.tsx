@@ -295,4 +295,175 @@ describe("transient live rows and legacy notice fallback", () => {
 		});
 		expect(getHistory).toHaveBeenCalledWith("legacy-notice-paging", "msg-hidden-1", 120);
 	});
+
+	it("keeps an active user_action notice before a subsequent steer across repaints and retires it cleanly", () => {
+		const u1 = entry("u1", "user", "Connect my workspace");
+		const oauthRunning = entry("tc-oauth", "tool", "", {
+			tool_name: "bash", tool_call_id: "oauth", tool_state: "running", summary: "run oauth",
+		});
+		const waiting = entry("nt-action-oauth", "notice", "Complete OAuth in your browser.", {
+			details: { severity: "info", attention: "user_action", tool_call_id: "oauth" },
+		});
+		const steer = entry("s1", "steer", "Use the work profile");
+
+		const anchorsOf = (container: HTMLElement) =>
+			Array.from(
+				container.querySelectorAll("[data-completion-anchor]"),
+				(el) => el.getAttribute("data-completion-anchor"),
+			);
+
+		// Frame 1: running tool, waiting notice, then a mid-run steer.
+		const view = render(
+			<Transcript pid="ua-steer-order" entries={[u1, oauthRunning, waiting, steer]} streaming />,
+		);
+		const order1 = anchorsOf(view.container);
+		expect(order1.indexOf("nt-action-oauth")).toBeGreaterThan(-1);
+		expect(order1.indexOf("s1")).toBeGreaterThan(-1);
+		expect(order1.indexOf("nt-action-oauth")).toBeLessThan(order1.indexOf("s1"));
+
+		// Frame 2: streaming assistant reply arrives while waiting notice is still live.
+		// heldLive must preserve nt-action-oauth's Map slot ahead of s1 (zero reorder).
+		const streamingReply = entry("a1", "assistant", "Waiting for OAuth confirmation...", {
+			final: false,
+		});
+		view.rerender(
+			<Transcript
+				pid="ua-steer-order"
+				entries={[u1, oauthRunning, waiting, steer, streamingReply]}
+				streaming
+			/>,
+		);
+		const order2 = anchorsOf(view.container);
+		expect(order2.indexOf("nt-action-oauth")).toBeGreaterThan(-1);
+		expect(order2.indexOf("s1")).toBeGreaterThan(-1);
+		expect(order2.indexOf("nt-action-oauth")).toBeLessThan(order2.indexOf("s1"));
+		expect(order2.indexOf("s1")).toBeLessThan(order2.indexOf("a1"));
+
+		// Frame 3: daemon retires nt-action-oauth once oauth settles; it must vanish completely.
+		const oauthDone = entry("tc-oauth", "tool", "", {
+			tool_name: "bash", tool_call_id: "oauth", tool_state: "done", summary: "run oauth",
+		});
+		const finalReply = entry("a1", "assistant", "Workspace connected.", { final: true });
+		view.rerender(
+			<Transcript
+				pid="ua-steer-order"
+				entries={[u1, oauthDone, steer, finalReply]}
+				streaming={false}
+			/>,
+		);
+		expect(screen.queryByText("Complete OAuth in your browser.")).toBeNull();
+		expect(anchorsOf(view.container)).not.toContain("nt-action-oauth");
+		expect(screen.getByText("Workspace connected.")).toBeTruthy();
+	});
+
+	it("keeps an active nested eval sub-call before a parallel bash tool across repaints and retires it cleanly", () => {
+		const nestedId = `eval1:${HEX_A}`;
+		const u1 = entry("u1", "user", "Inspect workspace");
+		const evalRunning = entry("tc-eval1", "tool", "", {
+			tool_name: "eval", tool_call_id: "eval1", tool_state: "running", summary: "eval script",
+		});
+		const nestedLive = entry(`tc-${nestedId}`, "tool", "", {
+			tool_name: "read", tool_call_id: nestedId, tool_state: "done", summary: "read nested.py",
+		});
+		const bashRunning = entry("tc-bash2", "tool", "", {
+			tool_name: "bash", tool_call_id: "bash2", tool_state: "running", summary: "run bash2",
+		});
+
+		const expandAllTurns = (container: HTMLElement) => {
+			for (const btn of Array.from(container.querySelectorAll("[data-condensed-turn] > button"))) {
+				if (btn.getAttribute("aria-expanded") !== "true") fireEvent.click(btn);
+			}
+		};
+		const anchorsOf = (container: HTMLElement) =>
+			Array.from(
+				container.querySelectorAll("[data-completion-anchor]"),
+				(el) => el.getAttribute("data-completion-anchor"),
+			);
+
+		// Frame 1: outer eval, nested sub-call, then parallel bash tool.
+		const view = render(
+			<Transcript
+				pid="nested-parallel-order"
+				entries={[u1, evalRunning, nestedLive, bashRunning]}
+				streaming
+			/>,
+		);
+		expandAllTurns(view.container);
+		const order1 = anchorsOf(view.container);
+		expect(order1.indexOf(`tc-${nestedId}`)).toBeGreaterThan(-1);
+		expect(order1.indexOf("tc-bash2")).toBeGreaterThan(-1);
+		expect(order1.indexOf(`tc-${nestedId}`)).toBeLessThan(order1.indexOf("tc-bash2"));
+
+		// Frame 2: parallel bash tool updates while nested sub-call is still live in entries.
+		// heldLive must keep tc-eval1:<HEX_A> BEFORE tc-bash2 (zero reorder).
+		const bashUpdated = entry("tc-bash2", "tool", "", {
+			tool_name: "bash", tool_call_id: "bash2", tool_state: "done", summary: "run bash2",
+		});
+		view.rerender(
+			<Transcript
+				pid="nested-parallel-order"
+				entries={[u1, evalRunning, nestedLive, bashUpdated]}
+				streaming
+			/>,
+		);
+		expandAllTurns(view.container);
+		const order2 = anchorsOf(view.container);
+		expect(order2.indexOf(`tc-${nestedId}`)).toBeGreaterThan(-1);
+		expect(order2.indexOf("tc-bash2")).toBeGreaterThan(-1);
+		expect(order2.indexOf(`tc-${nestedId}`)).toBeLessThan(order2.indexOf("tc-bash2"));
+
+		// Frame 3: eval1 settles and daemon retires nestedLive; it must be removed cleanly.
+		const evalDone = entry("tc-eval1", "tool", "", {
+			tool_name: "eval", tool_call_id: "eval1", tool_state: "done", summary: "eval script",
+		});
+		view.rerender(
+			<Transcript
+				pid="nested-parallel-order"
+				entries={[u1, evalDone, bashUpdated, entry("a1", "assistant", "Done.")]}
+				streaming={false}
+			/>,
+		);
+		expandAllTurns(view.container);
+		expect(screen.queryByText("read nested.py")).toBeNull();
+		const order3 = anchorsOf(view.container);
+		expect(order3).not.toContain(`tc-${nestedId}`);
+		expect(order3.indexOf("tc-eval1")).toBeLessThan(order3.indexOf("tc-bash2"));
+	});
+
+	it("drops still-running 1-level and 2-level nested eval sub-calls from pre-#5154 daemons once outer eval settles", () => {
+		const level1Id = `eval1:${HEX_A}`;
+		const level2Id = `${level1Id}:${HEX_B}`;
+		const rows = [
+			entry("u1", "user", "Run nested script"),
+			entry("tc-eval1", "tool", "", {
+				tool_name: "eval", tool_call_id: "eval1", tool_state: "interrupted", summary: "eval outer",
+			}),
+			entry(`tc-${level1Id}`, "tool", "", {
+				tool_name: "eval", tool_call_id: level1Id, tool_state: "running", summary: "nested level 1",
+			}),
+			entry(`tc-${level2Id}`, "tool", "", {
+				tool_name: "read", tool_call_id: level2Id, tool_state: "running", summary: "nested level 2",
+			}),
+			entry("a1", "assistant", "Stopped."),
+		];
+		const view = render(
+			<Transcript
+				pid="pre5154-stuck-nested"
+				entries={rows}
+				streaming={false}
+				renderTailContent={(hasActiveToolGroup) => (
+					<div data-testid="active-group-state">{String(hasActiveToolGroup)}</div>
+				)}
+			/>,
+		);
+		expect(screen.getByTestId("active-group-state").textContent).toBe("false");
+		expect(view.container.textContent).not.toContain("Working");
+
+		for (const btn of Array.from(view.container.querySelectorAll("[data-condensed-turn] > button"))) {
+			if (btn.getAttribute("aria-expanded") !== "true") fireEvent.click(btn);
+		}
+		expect(screen.getByText("eval outer")).toBeTruthy();
+		expect(screen.queryByText("nested level 1")).toBeNull();
+		expect(screen.queryByText("nested level 2")).toBeNull();
+	});
 });

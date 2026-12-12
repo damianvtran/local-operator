@@ -5839,3 +5839,127 @@ def test_agent_end_retires_abandoned_live_tool_rows_and_accepts_late_end() -> No
     assert run_row.tool_state == "done"
     assert run_row.elapsed_s == 1.2
     assert run_row.details.get("args") == {"command": "echo hi"}
+
+
+def test_user_action_notice_advances_version_and_skips_bump_on_reject() -> None:
+    """R1-M1: accepted ``attention='user_action'`` notices (both initial and
+    replacement for a running tool) must fall through to ``_bump()`` so
+    ``MobileDaemon._connect_phone`` pushes a repaint, while rejected notices
+    (non-running tool, missing id, or blank text) leave ``version`` unchanged."""
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+
+    # Rejected: tool has not started yet, missing call id, or blank text.
+    v_before = fold.projection.version
+    fold.fold_event(
+        NoticeEvent(text="Too early", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    fold.fold_event(NoticeEvent(text="No call id", kind="info", attention="user_action"))
+    fold.fold_event(
+        NoticeEvent(text="   ", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert fold.projection.version == v_before
+
+    # Rejected: tool is queued, not yet running.
+    fold.fold_event(
+        ToolCallComposeEvent(
+            tool_call_id="c1", tool_name="bash", argument_bytes=8, dictation_complete=True
+        )
+    )
+    v_queued = fold.projection.version
+    fold.fold_event(
+        NoticeEvent(text="Still queued", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert fold.projection.version == v_queued
+
+    # Accepted initial notice for running tool increments version.
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c1", tool_name="bash", args={}))
+    v_running = fold.projection.version
+    fold.fold_event(
+        NoticeEvent(
+            text="Complete OAuth sign-in (step 1).",
+            kind="info",
+            attention="user_action",
+            tool_call_id="c1",
+        )
+    )
+    assert fold.projection.version == v_running + 1
+
+    # Rejected blank-text notice for the running tool does not bump version or drop notice.
+    fold.fold_event(
+        NoticeEvent(text="  \n\t ", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert fold.projection.version == v_running + 1
+    assert [r.text for r in fold.projection.transcript if r.kind == "notice"] == [
+        "Complete OAuth sign-in (step 1)."
+    ]
+
+    # Accepted replacement notice for the same running tool increments version again.
+    fold.fold_event(
+        NoticeEvent(
+            text="Approve permissions in your browser (step 2).",
+            kind="warning",
+            attention="user_action",
+            tool_call_id="c1",
+        )
+    )
+    assert fold.projection.version == v_running + 2
+    assert [r.text for r in fold.projection.transcript if r.kind == "notice"] == [
+        "Approve permissions in your browser (step 2)."
+    ]
+
+    # Once the tool settles, a late notice is rejected without bumping version.
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="c1",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="c1", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+        )
+    )
+    v_settled = fold.projection.version
+    fold.fold_event(
+        NoticeEvent(text="Too late", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert fold.projection.version == v_settled
+
+
+def test_agent_start_retires_lingering_transient_rows_when_agent_end_skipped() -> None:
+    """R1-m2: ``AgentStartEvent`` retires lingering ``user_action`` notices and
+    ephemeral nested ``eval`` sub-calls from turn 1 when ``AgentEndEvent`` was
+    skipped before turn 2 starts (matching Desktop #2318)."""
+    outer_id = "call_eval_t1"
+    nested_id = f"{outer_id}:{'0123456789abcdef' * 2}"
+
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id=outer_id, tool_name="eval", args={}))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id=nested_id, tool_name="read", args={}))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c_auth", tool_name="bash", args={}))
+    fold.fold_event(
+        NoticeEvent(
+            text="Approve login in browser.",
+            kind="info",
+            attention="user_action",
+            tool_call_id="c_auth",
+        )
+    )
+
+    assert [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"] == [
+        outer_id,
+        nested_id,
+        "c_auth",
+    ]
+    assert [r.id for r in fold.projection.transcript if r.kind == "notice"] == ["nt-action-c_auth"]
+
+    # Skip AgentEndEvent and begin turn 2 directly.
+    fold.fold_event(AgentStartEvent(generation=2))
+
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+    assert [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"] == [
+        outer_id,
+        "c_auth",
+    ]
+    assert fold._tool_action_notice_ids == {}
+    assert fold._ephemeral_nested_calls == {}
