@@ -6535,7 +6535,9 @@ class OpenAICompatClient:
                     receipt, pending = pending, None
                     yield receipt
                 yield event
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            # Abort cancels the pump in the tail read. It still drains usage
+            # before cancellation propagates; GeneratorExit must never yield.
             if pending is not None:
                 yield pending
             raise

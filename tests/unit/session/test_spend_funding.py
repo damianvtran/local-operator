@@ -269,7 +269,7 @@ async def test_codex_window_requires_direct_metered_success(case):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["disconnect", "late_error", "unsupported_reason"])
+@pytest.mark.parametrize("failure", ["disconnect", "cancel", "late_error", "unsupported_reason"])
 async def test_codex_failed_tail_keeps_one_unattributed_receipt(failure):
     headers = {
         "x-codex-primary-used-percent": "100",
@@ -288,12 +288,15 @@ async def test_codex_failed_tail_keeps_one_unattributed_receipt(failure):
     class Dropped(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield _sse(done).encode()
+            if failure == "cancel":
+                # An abort cancels the pump in the next socket read, after usage arrived.
+                raise asyncio.CancelledError
             raise httpx.ReadError("mock disconnect")
 
     def serve(request):
         if not failing:
             return httpx.Response(200, headers=headers, text=_sse(done))
-        if failure == "disconnect":
+        if failure in ("disconnect", "cancel"):
             return httpx.Response(200, headers=headers, stream=Dropped())
         if failure == "late_error":
             body = _sse(done, {"type": "error", "code": "server_error", "message": "mock"})
@@ -316,7 +319,7 @@ async def test_codex_failed_tail_keeps_one_unattributed_receipt(failure):
         assert control.estimated_usd_cost and control.estimated_usd_cost > 0
         failing = True
         events = []
-        with pytest.raises(ProviderError):
+        with pytest.raises(asyncio.CancelledError if failure == "cancel" else ProviderError):
             async for event in _stream(http, "openai", "gpt-6-astra", history=history):
                 events.append(event)
         (receipt,) = (e.usage for e in events if isinstance(e, StreamUsageEvent))
