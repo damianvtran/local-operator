@@ -1875,49 +1875,92 @@ def _compact_advisories(data: Mapping[str, Any], budget: _InsightBudget) -> list
     return [*lines, *chain.from_iterable(rows)]
 
 
+class _InsightRows:
+    """A heading and whole rows, counted against the supplied list, not the display cap."""
+
+    def __init__(self, heading: str, rows: list[str], supplied: int) -> None:
+        self.heading = heading
+        self.rows = rows
+        self.supplied = supplied
+        self.shown: list[str] = []
+
+    def render(self, rows: list[str]) -> list[str]:
+        lines = [self.heading, *rows]
+        if notice := _showing(len(rows), self.supplied):
+            lines.append(notice)
+        return lines
+
+    def take(self, budget: _InsightBudget, row: str) -> None:
+        # The notice grows at 10 rows and disappears when the last row fits.
+        # Charge only its change: the zero-row rendering is already reserved.
+        shown = len(self.shown)
+        before = _showing(shown, self.supplied)
+        after = _showing(shown + 1, self.supplied)
+        # The new row replaces the prior notice, keeping its newline.
+        cost = len(row) - len(before) + (len(after) + 1 if after else 0)
+        if cost <= budget.free:
+            self.shown.append(row)
+            budget.free -= cost
+
+
 def _format_insight_view(
     data: Mapping[str, Any],
     lead: list[str],
-    *breakdowns: list[str],
-    event_rows: list[str] | None = None,
+    *breakdowns: _InsightRows,
+    health: list[str] | None = None,
+    events: _InsightRows | None = None,
 ) -> str:
     from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
 
-    def events(shown: int) -> list[str]:
-        if event_rows is None:
-            return []
-        rows = ["Events (server-supplied):", *event_rows[:shown]]
-        if notice := _showing(shown, len(data["events"])):
-            rows.append(notice)
-        return rows
-
     advisories = _format_advisory_sections(data)
-    full = "\n".join(
-        [*lead, *chain.from_iterable(breakdowns), *events(len(event_rows or [])), *advisories]
-    )
+    full_lines = [*lead]
+    for section in breakdowns:
+        full_lines.extend([section.heading, *section.rows])
+    if health:
+        full_lines.extend(health)
+    if events:
+        full_lines.extend(events.render(events.rows))
+    full = "\n".join([*full_lines, *advisories])
     if len(full) <= TOOL_OUTPUT_LIMIT_CHARS:
         return full
 
-    # Keep full advisory evidence if only the breakdowns crowded it out. A
-    # cohort count is meaningful only alongside its entire rendered section.
-    limited = (
-        "Display limited. Some rows or detail omitted. "
-        "Narrow with from_day/to_day or review Guard in Console."
-    )
-    budget = _InsightBudget(TOOL_OUTPUT_LIMIT_CHARS - len(limited))
+    narrow = "Narrow with from_day/to_day or review Guard in Console."
+    if events:
+        narrow = (
+            "Narrow with from_day/to_day, event_type, severity, guardrail_id or limit. "
+            "Review Guard in Console for more detail."
+        )
+    limited = "Display limited. Some rows or detail omitted. " + narrow
+    # Reserve every heading and zero-row notice (including empty/partial
+    # scans) before optional detail. Only fixed labels and counts go here.
+    sections = [events, *breakdowns] if events else list(breakdowns)
+    reserved = sum(len(line) + 1 for section in sections for line in section.render([]))
+    health_omitted = "Health: omitted by the display limit."
+    if health:
+        reserved += len(health_omitted) + 1
+    budget = _InsightBudget(TOOL_OUTPUT_LIMIT_CHARS - len(limited) - reserved)
     lines: list[str] = []
     for line in lead:
         budget.take(lines, line)
     lines.append(limited)
+    # A cohort count is meaningful only alongside its entire rendered section.
     if advisories and not budget.take(lines, "\n".join(advisories)):
         lines.extend(_compact_advisories(data, budget))
+
+    # Give the event result first choice, then share space across rollups
+    # one row at a time. Keep the familiar section order in the final read.
+    for layer in zip_longest(*(section.rows for section in sections)):
+        for section, row in zip(sections, layer, strict=True):
+            if row is not None:
+                section.take(budget, row)
     for section in breakdowns:
-        if section:
-            budget.take(lines, "\n".join(section))
-    if event_rows is not None:
-        for shown in range(len(event_rows), -1, -1):
-            if budget.take(lines, "\n".join(events(shown))):
-                break
+        lines.extend(section.render(section.shown))
+    if health:
+        budget.free += len(health_omitted) + 1
+        if not budget.take(lines, "\n".join(health)):
+            lines.append(health_omitted)
+    if events:
+        lines.extend(events.render(events.shown))
     return "\n".join(lines)
 
 
@@ -1957,9 +2000,9 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
         lines.append(cache_line)
 
     lead, lines = lines, []
+    breakdowns: list[_InsightRows] = []
     by_model = data.get("by_model")
     if isinstance(by_model, list) and by_model:
-        lines.append("Models:")
         for row in by_model[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
@@ -1971,11 +2014,11 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
                 f"est_cost={_fmt_cost_with_split(row)}"
             )
+        breakdowns.append(_InsightRows("Models:", lines, len(by_model)))
 
-    models, lines = lines, []
+    lines = []
     by_harness = data.get("by_harness")
     if isinstance(by_harness, list) and by_harness:
-        lines.append("Harnesses:")
         for row in by_harness[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
@@ -1994,8 +2037,9 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             if row.get("estimated_usd_cost") is not None:
                 harness_line += f", est_cost={_fmt_cost_with_split(row)}"
             lines.append(harness_line)
+        breakdowns.append(_InsightRows("Harnesses:", lines, len(by_harness)))
 
-    harnesses, lines = lines, []
+    lines = []
     health = data.get("health")
     if isinstance(health, Mapping):
         lines.append(
@@ -2032,7 +2076,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
         if h_stale_skills:
             lines.append(f"  Stale skills: {h_stale_skills}")
 
-    return _format_insight_view(data, lead, models, harnesses, lines)
+    return _format_insight_view(data, lead, *breakdowns, health=lines)
 
 
 def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
@@ -2049,7 +2093,7 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
         if parts:
             lines.append("Summary: " + ", ".join(parts))
 
-    lead, lines = lines, []
+    breakdowns: list[_InsightRows] = []
     by_guardrail = data.get("by_guardrail")
     if isinstance(by_guardrail, list) and by_guardrail:
         guardrail_lines: list[str] = []
@@ -2066,10 +2110,12 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
                 f"total={_safe_count(row.get('total'))}"
             )
         if guardrail_lines:
-            lines.append(f"By guardrail ({len(by_guardrail)}):")
-            lines.extend(guardrail_lines)
+            breakdowns.append(
+                _InsightRows(
+                    f"By guardrail ({len(by_guardrail)}):", guardrail_lines, len(by_guardrail)
+                )
+            )
 
-    guardrails, lines = lines, []
     by_member = data.get("by_member")
     if isinstance(by_member, list) and by_member:
         member_lines: list[str] = []
@@ -2085,13 +2131,13 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
                 f"excessive_guardrail_reports={_safe_count(row.get('excessive_guardrail_reports'))}"
             )
         if member_lines:
-            lines.append(f"By member ({len(by_member)}):")
-            lines.extend(member_lines)
+            breakdowns.append(
+                _InsightRows(f"By member ({len(by_member)}):", member_lines, len(by_member))
+            )
 
-    event_rows: list[str] | None = None
+    event_rows: list[str] = []
     events = data.get("events")
     if isinstance(events, list) and events:
-        event_rows = []
         for ev in events[:_MAX_DISPLAY_ROWS]:
             if not isinstance(ev, Mapping):
                 continue
@@ -2126,13 +2172,13 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
             if diag_bits:
                 line += " | " + ", ".join(diag_bits)
             event_rows.append(line)
+        result = _InsightRows("Events (server-supplied):", event_rows, len(events))
+    elif data.get("events_truncated") is True:
+        result = _InsightRows("Events: no rows returned in this partial scan.", [], 0)
     else:
-        if data.get("events_truncated") is True:
-            lines.append("Events: no rows returned in this partial scan.")
-        else:
-            lines.append("Events: none in this window.")
+        result = _InsightRows("Events: none in this window.", [], 0)
 
-    return _format_insight_view(data, lead, guardrails, lines, event_rows=event_rows)
+    return _format_insight_view(data, lines, *breakdowns, events=result)
 
 
 def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
