@@ -223,11 +223,24 @@ _QUALIFIED = re.compile(
 _CONTINUATION = re.compile(rf"^(?:{_CONDITION})\b", re.IGNORECASE)
 #: Contrary evidence can veto an inferred approval, never create one. Look
 #: for a finding label or count, not e.g. the word FAIL in '0 FAIL'.
-_OPEN_COUNT = (
-    r"(?:there (?:is|are) )?(?:[1-9]\d*|one|two|an?)\s+"
-    r"(?:open\s+(?:blockers?|majors?)\b|(?:blockers?|majors?)\b"
-    r"(?:\s+(?:findings?|issues?))?(?=\s*[:.!;(]|$|"
-    r"\s+(?:remains?|must|needs?|(?:(?:is|are) )?(?:still )?(?:open|outstanding))\b))"
+_OPEN_STATUS = r"(?:open|outstanding|unresolved)"
+_CLOSED_STATUS = r"(?:fixed|resolved|closed|rejected|deferred)"
+_FINDING_COUNT = re.compile(
+    rf"\b(?:(?P<discount>was|were|had|{_CLOSED_STATUS}|no longer|not(?: find| see)?)"
+    r"\s+(?:still\s+)?)?"
+    rf"(?:[1-9]\d*|one|two|an?)\s+(?:(?P<status>{_OPEN_STATUS})\s+)?"
+    r"(?:blockers?|majors?)\b(?:\s+(?:findings?|issues?)\b)?",
+    re.IGNORECASE,
+)
+_OPEN_COUNT_TAIL = re.compile(
+    r"\s*(?:[:.!;()]|$)|\s+(?:(?:is|are)\s+)?(?:still\s+)?"
+    rf"(?:remains?|must|needs?|affecting|to fix|{_OPEN_STATUS})\b",
+    re.IGNORECASE,
+)
+_CLOSED_COUNT_TAIL = re.compile(
+    rf"\s+(?:(?:(?:is|are|was|were|has been|have been)\s+)?(?:now\s+)?{_CLOSED_STATUS}|"
+    r"(?:on|in) (?:the )?(?:previous|prior|last) (?:head|round|review))\b",
+    re.IGNORECASE,
 )
 _OPEN_FINDING = re.compile(
     r"^(?:\d+[.)]\s+)?[-+#|\s\[]*+(?:[A-Z]{1,3}-?\d+\b[\s:·(—|\[-]*+)?"
@@ -242,7 +255,7 @@ _CLOSED_FINDING = re.compile(
 # A separate objection, not a word somewhere in an explanation or an example.
 _CONTRADICTION = re.compile(
     rf"(?:^|[.!;,]\s+)(?:(?:however|actually|but)[, ]+)?"
-    rf"(?:(?:{_REFUSAL})\b|{_OPEN_COUNT})|[.!;]\s+blocking issue:",
+    rf"(?:{_REFUSAL})\b|[.!;]\s+blocking issue:",
     re.IGNORECASE,
 )
 
@@ -744,6 +757,20 @@ def _scan_fields(lines: Sequence[str], *, review: bool, round_number: int | None
     return fields
 
 
+def _contradicts_approval(text: str) -> bool:
+    # Unlike a refusal, a count can sit anywhere ("I found one MAJOR", even
+    # inside a parenthesis). Only discount history for that particular count:
+    # a resolved finding and a current one can share the same line.
+    if _CONTRADICTION.search(text):
+        return True
+    for count in _FINDING_COUNT.finditer(text):
+        if count["discount"] or _CLOSED_COUNT_TAIL.match(text, count.end()):
+            continue
+        if count["status"] or _OPEN_COUNT_TAIL.match(text, count.end()):
+            return True
+    return False
+
+
 def _review_verdict(
     lines: Sequence[str], labels: list[tuple[int, str]], body: list[int], round_number: int | None
 ) -> str:
@@ -783,7 +810,7 @@ def _review_verdict(
                 or tail.startswith(("—", "–", "-", ":", "(", "!"))
             ):
                 return line
-        if _CONTRADICTION.search(text):
+        if _contradicts_approval(text):
             conflict = True
         # Check conditions on every candidate, even when an earlier summary
         # already won. The following physical line may complete the sentence.
@@ -836,7 +863,7 @@ def classify_verdict(verdict: str, *, round_number: int | None = None) -> str:
         return STATE_FINDINGS_OPEN
     summary = _SUMMARY.match(text)
     signal = summary or _VERDICT_CLEAN.match(text)
-    if not signal or _CONTRADICTION.search(text):
+    if not signal or _contradicts_approval(text):
         return STATE_UNSTATED
     tail = text[signal.end() :]
     if _QUALIFIED.match(tail) or (not summary and not _CLEAN_TAIL.match(tail)):

@@ -524,6 +524,41 @@ def test_no_approval_from_examples_prose_conditions_or_conflicts(text):
 @pytest.mark.parametrize(
     "text",
     [
+        "No blockers. There is still one open MAJOR affecting login.",
+        "No blockers. I found one MAJOR.",
+        "No blockers. I resolved one MAJOR but found one MAJOR affecting login.",
+        "No blockers. Still 1 MAJOR open.",
+        "No blockers. There are still two open blockers.",
+        "No blockers. One MAJOR still remains.",
+        "No blockers. One MAJOR is unresolved.",
+        "No blockers.\nThere is still one MAJOR to fix.",
+        "Verdict: APPROVED — TERMINAL (one MAJOR remains open)",
+    ],
+)
+@pytest.mark.parametrize("closing", ["", "\n\nAPPROVED — TERMINAL"])
+def test_current_count_vetoes_both_short_summary_and_signoff(text, closing):
+    assert _only_pass(_ROUND4_TOP + text + closing).verdict_class == STATE_UNSTATED
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "There was one open MAJOR on the previous head.",
+        "One MAJOR was resolved.",
+        "One open MAJOR has been resolved.",
+        "We fixed one MAJOR.",
+        "This is no longer a blocker.",
+        "I did not find a blocker.",
+        "A major update was released.",
+    ],
+)
+def test_count_in_past_or_unrelated_prose_does_not_veto_summary(evidence):
+    assert _only_pass(_ROUND4_TOP + "No blockers. " + evidence).verdict_class == STATE_CLEAN
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         "Verdict: NOT clean\n\nAPPROVED — TERMINAL",
         "No blockers.\n\n**FAIL**\n\nAPPROVED — TERMINAL",
         "**Not terminal yet.**\n\nAPPROVED — TERMINAL",
