@@ -23,6 +23,7 @@ import stat
 from dataclasses import dataclass
 from typing import Literal
 
+from lop_osworld_v2_adapter import fleet
 from lop_osworld_v2_adapter.taskfile import TaskDescriptor
 
 from local_operator.evaluation.adapters.api import ScopedInfraValue
@@ -115,6 +116,8 @@ class ProvisioningPlan:
     # bundle shows which grows were faithful. Defaulted only so hand-built plans
     # in tests stay terse; ``resolve`` always sets it.
     volume_source: VolumeSource | None = None
+    # Cloud-free plans need no budget. AwsProvider never accepts an absent one.
+    fleet_policy: fleet.Fleet | None = None
 
     def tag_dict(self) -> dict[str, str]:
         return dict(self.tags)
@@ -125,6 +128,17 @@ def _infra(infra_values: tuple[ScopedInfraValue, ...], name: str) -> str:
         if value.name == name:
             return value.value
     raise ProvisioningError(f"required infra value {name!r} was not supplied")
+
+
+def resolve_fleet(infra_values: tuple[ScopedInfraValue, ...]) -> fleet.Fleet | None:
+    # The stripped worker must use the scoped RPC values, never ambient env.
+    values: dict[str, str] = {}
+    for item in infra_values:
+        if item.name in (fleet.RUN, fleet.LEDGER, fleet.HOURS, fleet.TRIAL):
+            if item.purpose != "benchmark_compute" or item.name in values:
+                raise ProvisioningError(f"{item.name} requires one benchmark_compute value")
+            values[item.name] = item.value
+    return fleet.Fleet.parse(values) if values else None
 
 
 def resolve(
@@ -156,15 +170,17 @@ def resolve(
     file_base_url = _infra(infra_values, "OSWORLD_FILE_BASE_URL")
 
     # The client token is the idempotency key for run_instances. Minting it
-    # from the episode ID makes a retried reset_start reuse the same launch
-    # rather than double-allocate, and makes the resource_ref self-describing
+    # from the episode ID keeps SDK retries idempotent inside a reservation
+    # (a second reset is refused), and makes the resource_ref self-describing
     # for a rescue worker that has only the descriptor.
     client_token = hashlib.sha256(f"lop-osworld-v2|{episode_id}".encode()).hexdigest()[:32]
 
+    policy = resolve_fleet(infra_values)
     tags = (
         ("Name", f"lop-ep-{episode_id}"),
         ("lop:episode", episode_id),
         ("lop:adapter", "osworld-v2"),
+        *(policy.tags().items() if policy else ()),
     )
 
     return ProvisioningPlan(
@@ -182,6 +198,7 @@ def resolve(
         tags=tags,
         client_token=client_token,
         volume_source=volume_source,
+        fleet_policy=policy,
     )
 
 

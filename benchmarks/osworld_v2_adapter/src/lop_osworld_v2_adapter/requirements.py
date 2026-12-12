@@ -22,6 +22,7 @@ import ast
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 
+from lop_osworld_v2_adapter import fleet
 from lop_osworld_v2_adapter.provisioning import resolve_proxy_policy
 from lop_osworld_v2_adapter.taskfile import TaskDescriptor
 from lop_osworld_v2_adapter.vendor_bridge import SECRET_ENV_NAMES, USER_SIM_KEY_ENV
@@ -93,6 +94,11 @@ _OPTIONAL_INFRA = (
     "OSWORLD_ENABLE_PROXY",
     "OSWORLD_INPUTS_ROOT",
     "OSWORLD_TTL_SECONDS",
+    # Optional on the common wire (includes the fake); mandatory at AWS send.
+    fleet.RUN,
+    fleet.LEDGER,
+    fleet.HOURS,
+    fleet.TRIAL,
     # The runner always pins the effective policy; optional preserves older
     # invocation compatibility while making adapters reject silent omissions.
     "OSWORLD_ACTION_SETTLE_POLICY",

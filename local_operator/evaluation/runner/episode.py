@@ -214,6 +214,11 @@ DISCLOSED_INFRA_METADATA_KEYS: Mapping[str, str] = MappingProxyType(
         # makes a run whose operator asked for different guest hardware
         # identifiable from its bundle alone.
         "AWS_ROOT_VOLUME_SIZE": "aws_root_volume_size_override",
+        # Refuse old adapter builds that would silently ignore admission or
+        # trial hardware. The controller-local ledger path is not public copy.
+        "OSWORLD_RUN_ID": "osworld_run_id",
+        "OSWORLD_INSTANCE_HOURS": "osworld_instance_hours",
+        "OSWORLD_GP3_TRIAL_MIBPS": "osworld_gp3_trial_mibps",
         # Network policy changes comparability too: older adapters must refuse
         # this request rather than seal a disabled-policy claim while enabling it.
         "OSWORLD_ENABLE_PROXY": "osworld_enable_proxy_override",

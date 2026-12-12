@@ -657,7 +657,8 @@ async def test_aws_secrets_build_the_provider_and_never_touch_the_environment(
     assert creds.secret_access_key == "marker-aws-secret"
     assert creds.session_token is None
     assert captured[0]["region"] == "test-AWS_REGION"
-    assert captured[0]["lease_ref"] == f"lop-ttl-{episode_id}"
+    assert captured[0]["lease_ref"].startswith(cleanup_mod.ATTEMPT_PREFIX)
+    assert len(captured[0]["lease_ref"]) <= 64
     assert captured[0]["ttl_seconds"] == aws_mod.DEFAULT_TTL_SECONDS
     # Nothing new in the environment carries a secret value.
     added = {k: v for k, v in os.environ.items() if before.get(k) != v}

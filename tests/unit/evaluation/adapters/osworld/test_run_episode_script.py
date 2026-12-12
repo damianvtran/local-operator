@@ -16,12 +16,15 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
+from lop_osworld_v2_adapter import fleet
 
 from local_operator.evaluation.evidence.verify import verify_bundle
 from local_operator.evaluation.runner.route_ids import fold_model_id, unfold_model_id
@@ -188,6 +191,14 @@ def test_an_instance_type_override_is_disclosed_in_the_sealed_manifest(
     reaches the bundle except through the manifest the parent seals.
     """
 
+    ledger = durable_path / "private-fleet.sqlite"
+    policy = {
+        fleet.RUN: "matched-trial",
+        fleet.HOURS: "6",
+        fleet.TRIAL: "250",
+        fleet.LEDGER: str(ledger),
+    }
+    fleet.Fleet.parse(policy).initialize()
     selector = _selector_file(durable_path / "adapter", adapter_wheel)
     run_root = durable_path / "run"
 
@@ -215,6 +226,7 @@ def test_an_instance_type_override_is_disclosed_in_the_sealed_manifest(
             *INFRA,
             "--infra",
             "AWS_INSTANCE_TYPE=m5.xlarge",
+            *(arg for k, v in policy.items() for arg in ("--infra", f"{k}={v}")),
         ],
         {"AWS_ACCESS_KEY_ID": CANARY_KEY, "AWS_SECRET_ACCESS_KEY": CANARY_SECRET},
     )
@@ -228,6 +240,13 @@ def test_an_instance_type_override_is_disclosed_in_the_sealed_manifest(
     assert report.valid, [issue.code for issue in report.issues]
     assert report.manifest is not None
     assert report.manifest.metadata["aws_instance_type_override"] == "m5.xlarge"
+    assert report.manifest.metadata["osworld_run_id"] == "matched-trial"
+    assert report.manifest.metadata["osworld_instance_hours"] == "6"
+    assert report.manifest.metadata["osworld_gp3_trial_mibps"] == "250"
+    assert str(ledger) not in report.manifest.model_dump_json()
+    # The real worker parsed the scoped policy, but the fake never rents a guest.
+    with closing(sqlite3.connect(ledger)) as db:
+        assert db.execute("SELECT count(*) FROM leases").fetchone() == (0,)
 
 
 def test_script_fails_pre_bundle_on_a_missing_secret_naming_only_the_ref(

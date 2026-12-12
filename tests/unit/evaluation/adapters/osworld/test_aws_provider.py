@@ -32,6 +32,7 @@ import pytest
 from botocore.stub import ANY, Stubber
 from lop_osworld_v2_adapter import (
     cleanup,
+    fleet,
     guest_disk,
     guest_xcursor,
     provisioning,
@@ -64,6 +65,8 @@ from tests.unit.evaluation.adapters.osworld import fixtures
 
 REGION = "us-east-1"
 EPISODE = "ep-aws-test"
+LEASE = cleanup.ATTEMPT_PREFIX + "1" * 32
+_FLEET: dict[str, str] = {}
 # The episode-owned, absolute, workspace-external cache root the adapter mints
 # in reset_start. Tests pass a fresh tmp path; allocate refuses without one.
 _CACHE_ROOT_ARG = "cache_root"
@@ -91,6 +94,10 @@ def _hermetic_aws(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-credentials"))
+    monkeypatch.setitem(_FLEET, fleet.RUN, "test-run")
+    monkeypatch.setitem(_FLEET, fleet.LEDGER, str(tmp_path / "fleet.db"))
+    monkeypatch.setitem(_FLEET, fleet.HOURS, "2")
+    fleet.Fleet.parse(_FLEET).initialize()
 
 
 INSTANCE = "i-0123456789abcdef0"
@@ -101,6 +108,7 @@ def _infra() -> tuple[ScopedInfraValue, ...]:
     return tuple(
         ScopedInfraValue(name=name, purpose="benchmark_compute", value=value)
         for name, value in (
+            *_FLEET.items(),
             ("AWS_REGION", REGION),
             ("AWS_SUBNET_ID", "subnet-1"),
             ("AWS_SECURITY_GROUP_ID", "sg-1"),
@@ -213,7 +221,7 @@ def _provider(stubs: _Stubs, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> 
     return AwsProvider(
         CREDS,
         region=REGION,
-        lease_ref=f"lop-ttl-{EPISODE}",
+        lease_ref=LEASE,
         ttl_seconds=3600,
         clients=stubs.clients,
         sleep=stubs.sleep,
@@ -221,8 +229,9 @@ def _provider(stubs: _Stubs, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> 
     )
 
 
-def _tags() -> list[dict[str, str]]:
-    return [{"Key": k, "Value": v} for k, v in _plan().tags]
+def _tags(plan: provisioning.ProvisioningPlan) -> list[dict[str, str]]:
+    assert plan.tag_dict()["osworld:run"] == "test-run"
+    return [{"Key": k, "Value": v} for k, v in (*plan.tags, ("lop:lease", LEASE))]
 
 
 def _expect_describe_images(stubs: _Stubs) -> None:
@@ -248,6 +257,7 @@ def _expect_run_instances(
     plan: provisioning.ProvisioningPlan | None = None,
     *,
     volume_gb: int | None = None,
+    throughput: int = 1000,
 ) -> None:
     # ``plan`` defaults to the standard one so every existing caller is
     # unchanged; a caller testing a resolved override passes its own.
@@ -283,15 +293,15 @@ def _expect_run_instances(
                     "Ebs": {
                         "VolumeSize": expected_volume,
                         "VolumeType": "gp3",
-                        "Throughput": 1000,
+                        "Throughput": throughput,
                         "Iops": 4000,
                         "DeleteOnTermination": True,
                     },
                 }
             ],
             "TagSpecifications": [
-                {"ResourceType": "instance", "Tags": _tags()},
-                {"ResourceType": "volume", "Tags": _tags()},
+                {"ResourceType": "instance", "Tags": _tags(plan)},
+                {"ResourceType": "volume", "Tags": _tags(plan)},
             ],
         },
     )
@@ -302,7 +312,7 @@ def _expect_create_schedule(stubs: _Stubs) -> None:
         "create_schedule",
         {"ScheduleArn": "arn:aws:scheduler:us-east-1:1:schedule/default/x"},
         {
-            "Name": f"lop-ttl-{EPISODE}",
+            "Name": LEASE,
             "ScheduleExpression": ANY,
             "FlexibleTimeWindow": {"Mode": "OFF"},
             "ActionAfterCompletion": "DELETE",
@@ -491,6 +501,83 @@ async def test_allocate_launches_with_client_token_and_both_tag_specs(
     assert envs[0].reset_calls == [{"id": "task_plain", "instruction": "do it"}]
     # Readiness probed the guest's control port on the public IP.
     assert stubs.http_calls == ["http://203.0.113.5:5000/terminal"]
+
+
+def test_paid_launch_requires_fleet_even_if_ambient_values_exist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key, value in _FLEET.items():
+        monkeypatch.setenv(key, value)
+    infra = tuple(item for item in _infra() if item.name not in _FLEET)
+    plan = provisioning.resolve(_task(), episode_id=EPISODE, infra_values=infra)
+    with _Stubs() as stubs, pytest.raises(AllocationError, match="fleet budget"):
+        _provider(stubs, monkeypatch)._run_instance(plan)
+
+
+def test_matched_trial_is_labelled_on_both_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(_FLEET, fleet.LEDGER, str(tmp_path / "trial.db"))
+    monkeypatch.setitem(_FLEET, fleet.TRIAL, "250")
+    fleet.Fleet.parse(_FLEET).initialize()
+    plan = _plan()
+    assert plan.tag_dict()["osworld:gp3-trial-mibps"] == "250"
+    with _Stubs() as stubs:
+        _expect_describe_images(stubs)
+        _expect_run_instances(stubs, plan, throughput=250)
+        assert _provider(stubs, monkeypatch)._run_instance(plan) == INSTANCE
+        stubs.ec2_stub.assert_no_pending_responses()
+
+
+@pytest.mark.asyncio
+async def test_uncertain_launch_stays_charged_and_duplicate_rescue_cannot_claim_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _Stubs() as stubs:
+        _expect_describe_images(stubs)
+        stubs.ec2_stub.add_response("run_instances", {"Instances": []})
+        with pytest.raises(AllocationError, match="no instance"):
+            _provider(stubs, monkeypatch)._run_instance(_plan())
+        refs = cleanup.CleanupRefs.mint(EPISODE, paid=True)
+        assert refs.lease_ref != LEASE
+        _expect_describe_images(stubs)
+        duplicate = AwsProvider(
+            CREDS, region=REGION, lease_ref=refs.lease_ref, clients=stubs.clients
+        )
+        with pytest.raises(fleet.FleetError, match="already reserved"):
+            duplicate._run_instance(_plan())
+        # Exactly the first lease was charged, not a second on refusal.
+        budget = fleet.Fleet.parse(_FLEET)
+        budget.reserve("last", 3600)
+        with pytest.raises(fleet.FleetError, match="exhausted"):
+            budget.reserve("another", 1)
+        plan = cleanup.build_cleanup_plan(EPISODE, refs)
+        rescue = cleanup.CleanupRefs.from_descriptor_actions(plan.actions)
+        assert rescue == refs
+        filters = _tag_filters() + [{"Name": "tag:lop:lease", "Values": [refs.lease_ref]}]
+        stubs.ec2_stub.add_response(
+            "describe_instances", {"Reservations": []}, {"Filters": filters}
+        )
+        stubs.sched_stub.add_client_error(
+            "delete_schedule", "ResourceNotFoundException", expected_params={"Name": refs.lease_ref}
+        )
+        provider = AwsProvider.for_teardown(
+            CREDS, region=REGION, lease_ref=rescue.lease_ref, clients=stubs.clients
+        )
+        assert await provider.terminate(rescue.instance_ref) == cleanup.EVIDENCE_INSTANCE_ABSENT
+        assert await provider.delete_schedule(rescue.lease_ref) == cleanup.EVIDENCE_SCHEDULE_ABSENT
+        # An old descriptor's broader lookup must not hit the winner either.
+        stubs.ec2_stub.add_response(
+            "describe_instances",
+            _instance("running", Tags=[{"Key": "lop:lease", "Value": LEASE}]),
+            {"Filters": _tag_filters()},
+        )
+        legacy = AwsProvider.for_teardown(
+            CREDS, region=REGION, lease_ref=f"lop-ttl-{EPISODE}", clients=stubs.clients
+        )
+        assert await legacy.terminate(rescue.instance_ref) == cleanup.EVIDENCE_INSTANCE_ABSENT
+        stubs.ec2_stub.assert_no_pending_responses()
+        stubs.sched_stub.assert_no_pending_responses()
 
 
 @pytest.mark.asyncio
@@ -1464,8 +1551,11 @@ async def test_a_second_environment_on_one_provider_re_arms_the_reset_window(
         _expect_run_instances(stubs)
         _expect_create_schedule(stubs)
         _expect_running(stubs)
+        # The reset-window regression needs two environments, not a duplicate
+        # launch of the same episode (now correctly refused by the fleet).
+        second = provisioning.resolve(_task(), episode_id="ep-next", infra_values=_infra())
         _expect_describe_images(stubs)
-        _expect_run_instances(stubs)
+        _expect_run_instances(stubs, plan=second)
         _expect_create_schedule(stubs)
         _expect_running(stubs)
         envs: list[_RetryingFakeEnv] = []
@@ -1482,7 +1572,7 @@ async def test_a_second_environment_on_one_provider_re_arms_the_reset_window(
             task_factory=lambda t: {"id": t.task_id, "instruction": "do it"},
         )
         await provider.allocate(_plan(), _task(), cache_root=_cache_root(tmp_path))
-        await provider.allocate(_plan(), _task(), cache_root=_cache_root(tmp_path))
+        await provider.allocate(second, _task(), cache_root=_cache_root(tmp_path))
         stubs.ec2_stub.assert_no_pending_responses()
     assert [env.setup_calls for env in envs] == [2, 2], (
         "each environment's own retry must survive; a 1 here means the window "
@@ -2600,7 +2690,10 @@ def test_audit_lists_instances_volumes_and_schedules_or_empty() -> None:
                             {
                                 "InstanceId": INSTANCE,
                                 "State": {"Name": "running"},
-                                "Tags": [{"Key": "lop:episode", "Value": EPISODE}],
+                                "Tags": [
+                                    {"Key": "lop:episode", "Value": EPISODE},
+                                    {"Key": "lop:lease", "Value": LEASE},
+                                ],
                             }
                         ]
                     }
@@ -2618,7 +2711,13 @@ def test_audit_lists_instances_volumes_and_schedules_or_empty() -> None:
         )
         stubs.sched_stub.add_response(
             "list_schedules",
-            {"Schedules": [{"Name": f"lop-ttl-{EPISODE}", "State": "ENABLED"}]},
+            {
+                "Schedules": [
+                    {"Name": f"lop-ttl-{EPISODE}", "State": "ENABLED"},
+                    {"Name": LEASE, "State": "ENABLED"},
+                    {"Name": cleanup.ATTEMPT_PREFIX + "2" * 32, "State": "ENABLED"},
+                ]
+            },
             {"NamePrefix": "lop-ttl-"},
         )
         found = AwsProvider.audit(stubs.clients)
@@ -2628,6 +2727,8 @@ def test_audit_lists_instances_volumes_and_schedules_or_empty() -> None:
         ("instance", INSTANCE, EPISODE),
         ("volume", "vol-1", None),
         ("schedule", f"lop-ttl-{EPISODE}", EPISODE),
+        ("schedule", LEASE, EPISODE),
+        ("schedule", cleanup.ATTEMPT_PREFIX + "2" * 32, None),
     ]
 
     with _Stubs() as stubs:
@@ -2754,8 +2855,9 @@ async def test_a_root_volume_smaller_than_the_ami_snapshot_is_refused_before_lau
         # Both numbers and the remedy, which is the entire point of the check.
         assert "20" in message and "30" in message
         assert "AWS_ROOT_VOLUME_SIZE" in message
-        # No run_instances was queued, and none was attempted.
+        # No run_instances was queued, and the same episode can still reserve.
         stubs.ec2_stub.assert_no_pending_responses()
+        fleet.Fleet.parse(_FLEET).reserve(EPISODE, 7200)
 
 
 @pytest.mark.asyncio

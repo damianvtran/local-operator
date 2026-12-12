@@ -497,7 +497,7 @@ class OSWorldV2Adapter:
         # ADAPTER CONTRACT (episode.py:289-292): prepare must not create
         # environment resources. This method performs no cloud API call and
         # does not construct the provider. It stores the infra values, resolves
-        # a pure plan (when the task is already known), mints the deterministic
+        # a pure plan (when the task is already known), mints the symbolic
         # cleanup refs, and returns the plan the parent persists BEFORE any
         # side effect exists.
         # Cheapest possible refusal for an environment that cannot produce a
@@ -524,7 +524,12 @@ class OSWorldV2Adapter:
         tool_path = provisioning.resolve_evaluator_tool_path(
             params.infra_values, forbidden_roots=(str(self._workspace_root),)
         )
-        self._refs = cleanup_mod.CleanupRefs.mint(params.episode_id)
+        provisioning.resolve_fleet(params.infra_values)
+        paid = self._provider_factory is None and self._read_provider_config().get("provider") in (
+            None,
+            "aws",
+        )
+        self._refs = cleanup_mod.CleanupRefs.mint(params.episode_id, paid=paid)
         self._infra_values = params.infra_values
         vendor_bridge.inject_infra_environment(params.infra_values)
         vendor_bridge.inject_evaluator_tool_path(tool_path)
@@ -946,11 +951,8 @@ class OSWorldV2Adapter:
             parsed = int(override) if override is not None else None
         except ValueError as error:
             raise AdapterStateError("OSWORLD_TTL_SECONDS is not an integer") from error
-        # The wall budget is not on the adapter wire (it is the runner's
-        # BudgetAuthorization), so the derivation here sees only the
-        # operator override or the default. The runner-side derivation from
-        # ``wall_milliseconds`` is deferred: DESIGN §B.5 wants it, but
-        # carrying the budget over RPC is a schema change of its own.
+        # The wall budget is not on the adapter wire. run_episode supplies
+        # its derived lease here unless the operator already supplied one.
         return ttl_seconds_for(None, override=parsed)
 
     def _verify_inputs_root(self) -> None:
