@@ -1513,9 +1513,21 @@ async def test_a_deep_verdict_survives_a_mixed_200_304_refresh(
     assert lane["state"] == "terminal", lane
 
 
+def test_partial_refresh_only_upgrades_the_comment_piece_it_fetched():
+    """A legacy review parse is not current just because comments refetched."""
+    prior = _entry(
+        validators={name: {"etag": name} for name in ("summary", "comments", "reviews")},
+        convention={"pieces": {"comments": [], "reviews": []}},
+    )
+    assert set(service._validators_of(prior)) == {"summary"}
+    rebuilt = service._build_entry(REF, prior, _outcome({"comments": []}), github.ADAPTER)
+    assert set(service._validators_of(rebuilt)) == {"summary", "comments"}
+
+
 @pytest.mark.asyncio
-async def test_a_piece_with_no_stored_parse_refetches_instead_of_reading_the_capped_copy(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("legacy_parse", ["missing", "outdated"])
+async def test_a_piece_without_a_current_parse_refetches_instead_of_reading_the_capped_copy(
+    tmp_path: Path, monkeypatch, legacy_parse: str
 ) -> None:
     """The one rebuild path that DID parse a trimmed body.
 
@@ -1528,6 +1540,8 @@ async def test_a_piece_with_no_stored_parse_refetches_instead_of_reading_the_cap
     import httpx
 
     body = _deep_verdict_body()
+    if legacy_parse == "outdated":
+        body = body.partition("**Verdict:")[0] + "APPROVED — TERMINAL\n"
     sent: list[tuple[str, bool]] = []  # (comment-piece path, carried If-None-Match)
     _COMMENTS_PATH, _REVIEWS_PATH = "/repos/o/r/issues/7/comments", "/repos/o/r/pulls/7/reviews"
 
@@ -1545,10 +1559,21 @@ async def test_a_piece_with_no_stored_parse_refetches_instead_of_reading_the_cap
     await service.refresh_keys(tmp_path, [REF])
     entry = cache.read_entry(tmp_path, REF)
     assert entry is not None
-    legacy = {k: v for k, v in entry.items() if k != "convention"}
-    legacy["lanes"] = []
-    cache.write_entry(tmp_path, legacy, ref=REF)
+    if legacy_parse == "outdated":
+        # Before #2358's sign-off was understood, even a full-body parse
+        # persisted an unstated verdict. Neither a 304 nor the disk copy can fix it.
+        assert "APPROVED" not in entry["pieces"]["comments"][0]["body"]
+        entry["convention"].pop("versions", None)
+        for item in (entry["lanes"][0], entry["convention"]["pieces"]["comments"][0]):
+            item.update(verdict_class="unstated", verdict="")
+        entry["lanes"][0]["state"] = "unstated"
+    else:
+        entry.pop("convention")
+        entry["lanes"] = []
+    cache.write_entry(tmp_path, entry, ref=REF)
     cache._reset_for_tests()
+    if legacy_parse == "outdated":
+        assert _agent_lane(tmp_path)["state"] == "unstated"
 
     async def forced_pass() -> list[tuple[str, bool]]:
         cache.clear_key_backoff(REF.key)

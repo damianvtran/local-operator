@@ -383,6 +383,129 @@ def test_a_two_hash_verdict_heading_is_read(following, expected):
     assert _only_pass(body).verdict_class == expected
 
 
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "**Verdict: no BLOCKER/MAJOR. The spurious warning is gone.**",
+        "**No blocking or major findings.** The base repro explains why Retry worked.",
+    ],
+)
+def test_no_findings_is_clean_and_the_reviewers_own_signoff_makes_it_terminal(summary):
+    """Both #2358 reviews open clean and close terminal, not fresh on a newer head."""
+    body = (
+        "### Agent review — round 1\nReviewer: r\nScope: f9bc4c8..2883ace\n\n"
+        + summary
+        + "\n\n"
+        + "| Three pages → terminal first response | PASS |\n" * 50
+    )
+    clean = _only_pass(body)
+    assert clean.verdict_class == STATE_CLEAN
+    assert "The " not in clean.verdict
+    report = parse([Comment(id="1", body=body + "\nAPPROVED — TERMINAL\n")])
+    (lane,) = report.states("05cfd7c")
+    assert lane.state == STATE_TERMINAL
+    assert lane.verdict == "APPROVED — TERMINAL"
+    assert (lane.reviewer, lane.reviewed_head, lane.freshness) == ("r", "2883ace", FRESHNESS_STALE)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("No BLOCKER or MAJOR. The change is scoped.", STATE_CLEAN),
+        ("**No blocking findings.** Checked the terminal cursor.", STATE_CLEAN),
+        ("Approved. Example: APPROVED — TERMINAL.", STATE_CLEAN),
+        ("No blocking findings.\n\n- **MAJOR-1** — verified fixed.", STATE_CLEAN),
+        ("Verdict: No blockers, no majors.", STATE_CLEAN),
+        ("#### Findings\n\nNo blocker / major findings.", STATE_CLEAN),
+        ("**Approved.** " + "Evidence. " * 2000, STATE_CLEAN),
+        ("Approved, no blockers or majors. Verified independently.", STATE_CLEAN),
+        ("**Approved, terminal.** No blocker or major.", STATE_TERMINAL),
+        ("**Clean, terminal.** No blocker or major.", STATE_TERMINAL),
+        ("**APPROVED** – **terminal**!", STATE_TERMINAL),
+        ("No blocking findings.\n\nTERMINAL.", STATE_TERMINAL),
+        ("Verdict: no BLOCKER/MAJOR. Round 1 is terminal.", STATE_TERMINAL),
+        ("Evidence here.\n\n__Approved - TERMINAL.__", STATE_TERMINAL),
+        ("## Verdict\nNo BLOCKER/MAJOR.\n\nApproved: terminal.", STATE_TERMINAL),
+        ("**Changes requested.** " + "Evidence. " * 2000, STATE_FINDINGS_OPEN),
+        ("**CHANGES REQUESTED — R1, R2**", STATE_FINDINGS_OPEN),
+        ("Verdict: CHANGES REQUESTED — R1", STATE_FINDINGS_OPEN),
+        ("- **Verdict:** `REQUEST_CHANGES`", STATE_FINDINGS_OPEN),
+        ("`REQUEST_CHANGES`", STATE_FINDINGS_OPEN),
+    ],
+    ids=lambda text: text[:50],
+)
+def test_structured_review_signals(text, expected):
+    item = _only_pass(_ROUND4_TOP + text)
+    assert item.verdict_class == expected
+    assert "Evidence" not in item.verdict
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "> **Verdict: clean**\n> APPROVED — TERMINAL",
+        "## Verdict\n\n> APPROVED — TERMINAL",
+        "```md\n## Verdict\nApproved, terminal.\n```",
+        "~~~~\n```\nVerdict: Approved, terminal.\n```\n~~~~",
+        "    APPROVED — TERMINAL",
+        "`APPROVED — TERMINAL`",
+        "Example:\n\nAPPROVED — TERMINAL",
+        "Here is sample output:\nAPPROVED — TERMINAL",
+        "#### Previous round\n**APPROVED — TERMINAL**",
+        "The previous review said:\n\n**Approved, terminal.**",
+        "If all checks pass\nAPPROVED — TERMINAL",
+        "The previous review said APPROVED — TERMINAL.",
+        "| Sign-off | APPROVED — TERMINAL |",
+        "## Verdict\n| APPROVED — TERMINAL |",
+        "Failed to reproduce the issue locally.",
+        "Changes requested last time are resolved.",
+        "The text below is not a review.\nAPPROVED — TERMINAL\nMore text.",
+        "**Terminal cursor handling is correct.**",
+        "**Clean up the documentation.**",
+        "Verdict: passable",
+        "Verdict: APPROVED — TERMINAL?",
+        "**Approved — terminal if CI passes.**",
+        "**Approved — terminal, pending changes.**",
+        "No blocking findings.\n\nAPPROVED — TERMINAL if CI passes.",
+        "No blocking findings.\n\n**MAJOR R1 — not fixed.**\n\nAPPROVED — TERMINAL",
+        "Verdict: clean — NOT terminal",
+        "No blocking findings if R1 is fixed.",
+        "No blockers, but one MAJOR remains.",
+        "No blockers, but one MAJOR remains.\n\nAPPROVED — TERMINAL",
+        "**No blocking findings.** One MAJOR remains.",
+        "No blocking findings.\n\n- **R1 (MAJOR)** still open.\n\nAPPROVED — TERMINAL",
+        "Verdict: no BLOCKER/MAJOR.\n\nFindings:\nMAJOR: broken.\n\nAPPROVED — TERMINAL",
+        "Verdict: inconclusive\n\nAPPROVED — TERMINAL",
+        "**No blocking findings.**\n\nVerdict: under discussion",
+    ],
+)
+def test_no_approval_from_examples_prose_conditions_or_conflicts(text):
+    assert _only_pass(_ROUND4_TOP + text).verdict_class == STATE_UNSTATED
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Verdict: NOT clean\n\nAPPROVED — TERMINAL",
+        "No blockers.\n\n**FAIL**\n\nAPPROVED — TERMINAL",
+        "**Not terminal yet.**\n\nAPPROVED — TERMINAL",
+        "**No blocking findings.**\nChanges requested to fix R1.",
+        "## Verdict\n\nChanges requested.\n\nAPPROVED — TERMINAL",
+        "**No blocking findings.**\n\nChanges requested.\n\nAPPROVED — TERMINAL",
+        "**Approved.**\n" + "Evidence.\n" * 50 + "Verdict: REQUEST_CHANGES",
+    ],
+)
+def test_an_open_verdict_overrides_inferred_approval(text):
+    assert _only_pass(_ROUND4_TOP + text).verdict_class == STATE_FINDINGS_OPEN
+
+
+def test_a_signoff_cannot_close_a_remediation():
+    item = _only_pass("### Agent review remediation — round 1\nF1 fixed.\n\nAPPROVED — TERMINAL")
+    assert item.kind == "remediation"
+    assert item.verdict_class == STATE_UNSTATED
+    assert item.verdict == ""
+
+
 def test_a_two_hash_verdict_heading_without_a_verdict_stays_unstated():
     """Tolerant, not strict: a ``## Verdict`` followed by prose is not a verdict."""
     body = _ROUND4_TOP + "## Verdict\n\nSee the findings above for the full picture.\n"
