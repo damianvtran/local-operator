@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from local_operator.agents import AgentRegistry
-from local_operator.harness.jobs import AsyncJob
+from local_operator.harness.jobs import AsyncJob, humanize_subagent_label
 from local_operator.harness.types import ModelSpec
 from local_operator.model.configure import (
     ModelSelectionRefused,
@@ -37,6 +37,13 @@ SUGGESTION_PICK = f"openrouter/{SUGGESTED}"
 DEFAULT_PICK = f"openrouter/{DEFAULT}"
 WirePost = tuple[str, str | None, int]
 
+# Launch normalization (#5163) stores the natural label, so the wake notice
+# interpolates 'Wire', not the authored slug 'wire'. Derive the expected
+# form through the product's own humanizer so this tracks the invariant
+# (notified under the normalized label) rather than a hardcoded spelling.
+_WIRE_LABEL = humanize_subagent_label("wire")
+_WIRE_WAKE_PREFIX = f"background job '{_WIRE_LABEL}' "
+
 
 def _is_parent_wake(model: str, last: dict[str, Any]) -> bool:
     # A job result can start an independent parent turn. Match the notification,
@@ -52,9 +59,7 @@ def _is_parent_wake(model: str, last: dict[str, Any]) -> bool:
         text_parts = [part.get("text") for part in content if isinstance(part, dict)]
     else:
         return False
-    return any(
-        isinstance(text, str) and text.startswith("background job 'wire' ") for text in text_parts
-    )
+    return any(isinstance(text, str) and text.startswith(_WIRE_WAKE_PREFIX) for text in text_parts)
 
 
 @asynccontextmanager
@@ -121,7 +126,7 @@ def test_parent_wake_classifier_keeps_inherited_child_posts(plain: bool) -> None
     def message(text: str, role: str = "user") -> dict[str, Any]:
         return {"role": role, "content": text if plain else [{"type": "text", "text": text}]}
 
-    notice = "background job 'wire' completed:\nserved offline"
+    notice = f"background job '{_WIRE_LABEL}' completed:\nserved offline"
     assert _is_parent_wake(PARENT, message(notice))
     assert not _is_parent_wake(PARENT, message("Wire test."))
     assert not _is_parent_wake(PARENT, message(f"Continue wire test.\n{notice}"))

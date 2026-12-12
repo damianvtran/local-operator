@@ -415,11 +415,13 @@ def test_tree_renders_nested_labels_indented_by_depth() -> None:
         ),
     )
     lines = _lines(_snapshot(agents=agents))
-    reviewer = next(line for line in lines if "reviewer" in line)
-    scout = next(line for line in lines if "scout" in line)
-    coder = next(line for line in lines if "coder" in line)
+    # Rendered labels are launch-normalized natural forms (#5163): the raw
+    # ``reviewer``/``scout``/``coder`` slugs render capitalized.
+    reviewer = next(line for line in lines if "Reviewer" in line)
+    scout = next(line for line in lines if "Scout" in line)
+    coder = next(line for line in lines if "Coder" in line)
 
-    assert reviewer.index("reviewer") < scout.index("scout") < coder.index("coder")
+    assert reviewer.index("Reviewer") < scout.index("Scout") < coder.index("Coder")
     assert "└" in scout and "└" in coder
     # No ├ and no │ continuation runs, at any depth: that is a match to how
     # /analytics and /session already draw their trees.
@@ -751,7 +753,7 @@ async def test_live_capture_reads_the_session_subagent_graph() -> None:
     live = collect_live(session, theme="dusk", size=(100, 30))
     assert live.running == 1
     assert [node.label for node in live.tree] == ["reviewer"]
-    assert "reviewer" in _text(None, live)
+    assert "Reviewer" in _text(None, live)
 
 
 # -- the resolved import path -------------------------------------------------
@@ -1675,8 +1677,9 @@ def test_an_unmeasured_fleet_never_renders_as_a_measured_zero() -> None:
     assert "0 sessions + 0 subagents" not in text
     assert f"4 runtimes · trajectories {UNKNOWN}" in text
     assert "4 of 4 runtimes did not report" in _unwrapped(text)
-    # And the tree it would have contradicted is still drawn.
-    assert "reviewer" in text
+    # And the tree it would have contradicted is still drawn (rendered
+    # natural label, per #5163 launch normalization).
+    assert "Reviewer" in text
 
 
 def test_a_partially_reported_fleet_hedges_the_figure_itself() -> None:

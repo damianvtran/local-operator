@@ -36,6 +36,7 @@ from typing import Any, AsyncIterator, cast
 
 import pytest
 
+from local_operator.harness.jobs import humanize_subagent_label
 from local_operator.harness.types import (
     ChatRequest,
     StreamEndEvent,
@@ -50,6 +51,12 @@ from tests.unit.session.shutdown_accounting import ShutdownAccounting
 _PARENT_MARKER = "PSTART-parent-turn"
 _CHILD_MARKER = "CCHILD-child-turn"
 _GRAND_MARKER = "GGGG-grandchild-turn"
+
+# Launch normalization (#5163) stores task labels in natural form, so a
+# ``label="kid"`` launch registers/delivers as ``Kid``. Derive the expected
+# forms through the product humanizer (tracks the invariant, not spelling).
+_KID_LABEL = humanize_subagent_label("kid")
+_GRAND_LABEL = humanize_subagent_label("grand")
 
 #: A wire item that parks the stream forever (until the consumer cancels it) --
 #: the shape a real provider takes when it stops answering.
@@ -90,9 +97,9 @@ class Wire:
         # auto-delivered back into the session that owns it as a new turn
         # (existing harness behaviour this matrix must not fight). Routed per
         # OWNER by the job's label so concurrent deliveries cannot swap turns.
-        if "background job 'kid'" in text:
+        if f"background job '{_KID_LABEL}'" in text:
             return "delivery-root"
-        if "background job 'grand'" in text:
+        if f"background job '{_GRAND_LABEL}'" in text:
             return "delivery-child"
         return "helper"
 
@@ -592,7 +599,7 @@ async def test_episode_recorded_spend_refuses_native_task_child(scratch: Any, wi
         # child distinguishes shared admission from a task that never launched.
         (start,) = starts
         job = session.jobs.get(start.job_id)
-        assert job is not None and job.type == "task" and job.label == "kid"
+        assert job is not None and job.type == "task" and job.label == _KID_LABEL
         assert job.status == "completed" and job.settled_at is not None
         shutdown = await session.shutdown_owned_work("recorded-spend task test")
         assert shutdown.complete and shutdown.observer_callback_errors == 0
