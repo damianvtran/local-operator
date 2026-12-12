@@ -551,13 +551,18 @@ def test_tool_rows_gate_on_what_the_session_actually_holds() -> None:
     assert [row.name for row in rows] == ["send"]
 
 
-def test_the_secret_roster_row_describes_only_this_machines_store() -> None:
-    """The existing local tool is recommendable, with no remote-store ambiguity."""
+@pytest.mark.parametrize("vault_open", [False, True])
+def test_the_secret_roster_row_describes_only_this_machines_store(
+    monkeypatch: pytest.MonkeyPatch, vault_open: bool
+) -> None:
+    """The recommendation describes the local store even when Vault ops are offered."""
     from local_operator.harness.types import ToolContext
-    from local_operator.tools.secret_tool import build_secret_tool
+    from local_operator.tools import secret_tool
 
-    tool = build_secret_tool(ToolContext())
+    monkeypatch.setattr(secret_tool, "_vault_gate_open", lambda: vault_open)
+    tool = secret_tool.build_secret_tool(ToolContext())
     assert tool is not None
+    assert ("vault_resolve" in tool.parameters["properties"]["op"]["enum"]) is vault_open
 
     rows = session_factory._tool_roster_rows([tool])
 

@@ -875,7 +875,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # No other entry moved.
     "read_public_copy": 133,
     "read_variable": 67,
-    "secret": 131,
+    "secret": 147,
     # NEW in this ledger (profile proposals, PR #3704): ``skill`` became a
     # deferred DEFAULT tool, so the default surface this test walks now renders
     # it; 427 tokens through this test's printed table, schema unchanged.

@@ -177,17 +177,14 @@ def _vault_gate_open() -> bool:
         return False
 
 
-#: The tool description IS the interface — the only guidance a model reliably
-#: reads — so it states WHEN to reach for this, not merely what it does. It is
-#: also schema that ships on EVERY request in every session and subagent (the
-#: footprint ladder), so each clause has to earn its tokens: the store-a-
-#: credential-when-it-is-handed-over nudge and "retrieve NEVER returns the
-#: value" change behaviour and stay; the rationale and the how-to-use mechanics
-#: (bash/eval forms, when not to store) live in `guide://credentials`, which
-#: costs nothing until it is read.
+#: The recommendation roster takes only the first sentence. Keep the local
+#: encrypted-store purpose there so local credential work isn't routed to Vault,
+#: even when the full schema also advertises gated Vault operations. The rest is
+#: sent with every published schema; leave the mechanics in guide://credentials.
 _DESCRIPTION = (
-    "Store supplied or lasting credentials with a description. Retrieve hides values; never "
-    "expose them. Call delete (session/stored) for one-time approval, not /credential or ask."
+    "Store and use secrets in this machine's encrypted store (`lop secret`). "
+    "Store supplied or long-lived ones with a description. Retrieve never returns values. "
+    "Never expose them. Call delete (session/stored) for one-time approval, not /credential or ask."
 )
 
 
