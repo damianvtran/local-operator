@@ -27,7 +27,7 @@ def test_mobile_requires_exact_observed_token_and_never_reads_on_subscription() 
     (directory / "transcript.jsonl").write_text("")
     store = AttentionStore()
     a, b = str(uuid.uuid4()), str(uuid.uuid4())
-    store.publish(f"session/{sid}", a, "answer-a", "complete")
+    store.publish(f"session/{sid}", a, "answer-a", "complete", human_at_ms=100)
     daemon = MobileDaemon(port=0, password="isolated-test")
     row = SimpleNamespace(mtime=1e30)
     daemon.table._attention_states = store.state_many([f"session/{sid}"])
@@ -49,6 +49,7 @@ def test_mobile_requires_exact_observed_token_and_never_reads_on_subscription() 
         == 404
     )
     store.publish(f"session/{sid}", b, "answer-b", "complete")
+    assert store.state(f"session/{sid}")["human_unread"]["completion_token"] == a
     # The token of the PREVIOUS completion is now superseded. It must not be
     # answered with a 200 whose body says `unseen`: the phone's completion view
     # stops retrying on any resolved call, so that answer left the mark on for

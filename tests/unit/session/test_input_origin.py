@@ -136,6 +136,39 @@ async def test_a_mobile_prompt_stamps_mobile_and_a_later_tui_prompt_flips_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["remote", "mobile"])
+async def test_exec_machine_witness_is_per_submission(tmp_path: Path, surface: str) -> None:
+    import asyncio
+
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    session = make_session(tmp_path, _stream(3))
+    session.set_conversation_name("Workstream")  # No auxiliary naming request in the script.
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    try:
+        # exec_session.submit translates LOCAL_OPERATOR_AGENT_SHELL here, both
+        # on workstream spawn and when an agent resumes an existing session.
+        assert await handle.run_headless_prompt("machine spawn", owner_typed=False)
+        initial = await session.refresh_attention()
+        assert initial["completion_token"] and initial["human_unread"] is None
+        await handle.prompt(
+            "real operator",
+            command_id="remote-human",
+            wait_complete=True,
+            owner_typed=False,
+            input_surface=surface,
+        )
+        human = (await session.refresh_attention())["human_unread"]
+        assert human
+        assert await handle.run_headless_prompt("machine resume", owner_typed=False)
+        final = await session.refresh_attention()
+        assert final["completion_token"] != human["completion_token"]
+        assert final["human_unread"] == human
+    finally:
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_wake_run_inherits_the_last_driver(tmp_path: Path) -> None:
     stream = _stream(2)
     session = make_session(tmp_path, stream)
@@ -149,8 +182,11 @@ async def test_a_wake_run_inherits_the_last_driver(tmp_path: Path) -> None:
         after = await session.refresh_attention()
         assert before and after["human_unread"] == before
         assert after["completion_token"] != before["completion_token"]
-        read = await session.acknowledge_attention(before["completion_token"])
-        assert read["human_unread"] is None and read["unseen"]
+        from local_operator.session.attention import SupersededCompletionToken
+
+        with pytest.raises(SupersededCompletionToken):
+            await session.acknowledge_attention(before["completion_token"])
+        assert (await session.refresh_attention())["human_unread"] == before
     finally:
         await session.dispose()
 

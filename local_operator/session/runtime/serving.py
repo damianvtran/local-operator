@@ -867,8 +867,12 @@ def _file_admission_for(
 INPUT_SURFACE_SENDER_KEY = "input_surface"
 
 
-def _owner_sender(owner_typed: bool, input_surface: str | None = None) -> dict[str, Any]:
+def _owner_sender(
+    owner_typed: bool, input_surface: str | None = None, *, machine_input: bool = False
+) -> dict[str, Any]:
     sender: dict[str, Any] = {} if owner_typed else {REMOTE_ORIGIN_SENDER_KEY: True}
+    if machine_input:
+        sender["machine_input"] = True
     sender[INPUT_SURFACE_SENDER_KEY] = input_surface if input_surface is not None else "tui"
     return sender
 
@@ -931,6 +935,7 @@ class _PromptCommand:
     input_surface: str | None = None
     # Only the in-memory warm prompt carries this negotiation, not the spool.
     inline_ui: bool = False
+    machine_input: bool = False
 
     def __iter__(self):  # type: ignore[no-untyped-def]
         # Tuple compatibility for older diagnostics that inspect the queue.
@@ -4836,6 +4841,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> str:
         """Admit one ordinary prompt; the receipt is its durable append.
 
@@ -5097,7 +5103,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -5153,7 +5159,9 @@ class ServingSessionHandle(SessionHandle):
                         text,
                         mode="mailbox",
                         wake=True,
-                        sender=_owner_sender(owner_typed, input_surface),
+                        sender=_owner_sender(
+                            owner_typed, input_surface, machine_input=machine_input
+                        ),
                         inline_ui=inline_ui,
                         source=SOURCE_USER,
                         command_id=command_id,
@@ -5190,6 +5198,7 @@ class ServingSessionHandle(SessionHandle):
                     files=files,
                     harness_injected=harness_injected,
                     owner_typed=owner_typed,
+                    machine_input=machine_input,
                     delivery=delivery,
                     mesh_origin=mesh_origin,
                     _file_admission=_file_admission,
@@ -5261,6 +5270,7 @@ class ServingSessionHandle(SessionHandle):
             audio=audio_blocks_decoded,
             documents=document_blocks_decoded,
             owner_typed=owner_typed,
+            machine_input=machine_input,
             mesh_origin=dict(mesh_origin) if mesh_origin is not None else None,
             _file_capture=file_capture,
             input_surface=input_surface,
@@ -5786,6 +5796,10 @@ class ServingSessionHandle(SessionHandle):
                 command_id=str(uuid.uuid4()),
                 wait_complete=True,
                 owner_typed=owner_typed,
+                # Only this exec entry point receives the agent-shell bit
+                # from exec_session.submit. Elsewhere a non-owner prompt can
+                # be a person on a phone or peer, including in this runtime.
+                machine_input=not owner_typed,
                 # Headless exec runs in the owner's own process: a local admission.
                 _file_admission=_file_admission_for("local", (), "prompt"),
             )
@@ -6325,6 +6339,8 @@ class ServingSessionHandle(SessionHandle):
                         fields["_file_capture"] = command._file_capture
                     if "owner_typed" in parameters and not command.owner_typed:
                         fields["owner_typed"] = False
+                    if "machine_input" in parameters and command.machine_input:
+                        fields["machine_input"] = True
                     if "mesh_origin" in parameters and command.mesh_origin is not None:
                         fields["mesh_origin"] = command.mesh_origin
                     if "input_surface" in parameters and command.input_surface is not None:
@@ -6443,6 +6459,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> str:
         # ``owner_typed``: see ``prompt`` — False for a remote connection's steer.
         # ``mesh_origin``: see ``prompt`` — the receiver-minted stamp, carried to
@@ -6517,6 +6534,7 @@ class ServingSessionHandle(SessionHandle):
                     carries_attachments=carries_attachments,
                     harness_injected=harness_injected,
                     owner_typed=owner_typed,
+                    machine_input=machine_input,
                     delivery=delivery,
                     mesh_origin=mesh_origin,
                     _file_admission=_file_admission,
@@ -6615,6 +6633,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> tuple[str, bool]:
         """The admission half of :meth:`steer`, once its blocks are decoded.
 
@@ -6656,7 +6675,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -6702,7 +6721,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -6752,6 +6771,8 @@ class ServingSessionHandle(SessionHandle):
             fields["harness_injected"] = harness_injected
         if "owner_typed" in parameters and not owner_typed:
             fields["owner_typed"] = False
+        if "machine_input" in parameters and machine_input:
+            fields["machine_input"] = True
         # The busy-send delivery mode: probed like the fields above, so a
         # session that predates the keyword never receives it. Added only
         # when the wire carried one, so a legacy steer stays byte-identical.

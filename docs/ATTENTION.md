@@ -42,14 +42,18 @@ disposed, and the dispose rung sets that flag before the turn's `finally`
 publishes.
 Copied fork journals cannot reuse another conversation's token.
 
-A receipt names the completion the caller actually OBSERVED: the current
-completion, or the latest direct answer still retained beneath ambient work.
-Both paths advance the same read watermark **only through that token**. If
-A is the last direct reply and B a later wake, viewing A returns a 2xx with
-`human_unread: null`, `unseen: true` and B's token. That is not a read of B.
-Another direct reply C supersedes A. Other stale tokens are refused with 409
-(`superseded_completion_token`, `detail.code` on Desktop and `code` on mobile)
-unless already read. Re-read the state; never infer a read from 2xx alone.
+By default a receipt names the **current completion**. As before, success
+means the conversation is read. A stale token while the conversation is
+unseen is refused with 409 (`superseded_completion_token`, `detail.code` on
+Desktop and `code` on mobile); bulk calls report `superseded` for that item.
+
+Desktop alone may explicitly target the latest retained direct reply with
+`human: true` on a single `/seen` body (also forwarded to the owner) or on
+an individual bulk item. Send it only when the rendered `human_unread` token
+A differs from the current completion B. That advances the same watermark
+**only through A**: a 2xx can return `human_unread: null`, `unseen: true` and
+B's token. Another direct reply C supersedes A even with this opt-in.
+Mobile, TUI and older Desktop callers keep the current-completion rule.
 
 Runtime epoch, transcript mtime, heartbeat time and stream sequence are not
 completion clocks. The SQLite engine serializes writers across processes. All
@@ -122,8 +126,11 @@ contains:
 - `human_unread`: `{sequence, completion_token, anchor_id, kind, at_ms}` or
   explicit `null` (older servers omit it). A visible reply or failure after
   actual human input counts, not inherited origin, notification eligibility,
-  internal messages, an unconsumed prompt or an injected continuation. Its
-  original token, anchor and clock survive later ambient work and replay.
+  internal messages, agent-shell exec submissions (including resumes), an
+  unconsumed prompt or an injected continuation. Its original token, anchor
+  and clock survive later ambient work and replay. If a direct write defers,
+  the next ambient journal snapshot carries the owed marker and publishes it
+  first. This uses the existing latest-marker index, not a transcript scan.
   Old records without evidence do not acquire a direct-input stamp. The
   origin-only peer catalogue carries the read target, not ambient anchors.
   Open asks, approvals and unread `notify` revisions are separate: reading
@@ -284,7 +291,8 @@ deliberately relaxed, and the relaxation is narrow enough to state:
 enumerates, token-bound; no automatic path may acknowledge anything.** The
 surface sends the completions it actually rendered — one `(conversation,
 token)` pair each — and the store compares every pair against that
-conversation's CURRENT completion inside one write transaction. A completion
+conversation's CURRENT completion (or the explicitly selected Desktop reply
+target above) inside one write transaction. A completion
 published after the render is not in the batch, so it stays unread, and the
 caller learns which items did not clear (`superseded`, `unknown`) rather than a
 success that moved a watermark no surface can see. Clearing is therefore not a

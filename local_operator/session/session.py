@@ -474,6 +474,9 @@ BRIDGE_CARD_FALLBACK_ATTEMPTS = 3
 #: owner typing at this machine, so it never authorizes a card-free account
 #: profile save (operator: "a peer ... request never authorizes an edit").
 REMOTE_PROMPT_KEY = "lop_remote_prompt"
+# An agent-shell exec is not a human reply target. Keep its narrower witness
+# distinct from remote_origin: a remote operator is still a person.
+MACHINE_INPUT_KEY = "lop_machine_input"
 
 #: Bind the deciding callback to the run that actually called it. A shared
 #: Session can serve a monitor while its foreground pipeline is active; a
@@ -574,9 +577,11 @@ def _owner_team_restore_notice(refusal: TeamIdentityRefused, owner_copy: Msg | N
     return f"{render_resolved(owner_copy)}\n{_with_team_remedy(refusal)}"
 
 
-def _stamp_remote_prompt(message: Any) -> None:
+def _stamp_remote_prompt(message: Any, *, machine_input: bool = False) -> None:
     payload = dict(getattr(message, "provider_payload", None) or {})
     payload[REMOTE_PROMPT_KEY] = True
+    if machine_input:
+        payload[MACHINE_INPUT_KEY] = True
     message.provider_payload = payload
 
 
@@ -5281,6 +5286,7 @@ class Session:
         #: non-``complete`` verdict while this is set).
         self._attention_run_settle_intent: bool = False
         self._attention_restored = False
+        self._attention_published_token: str | None = None
         #: SERIALISES THIS SESSION'S OWN PUBLICATION CRITICAL SECTIONS. Held by both
         #: :meth:`_publish_attention_outcome` (journal append + store insert) and
         #: :meth:`_republish_journalled_outcome` (journal read + store insert), and
@@ -5299,8 +5305,8 @@ class Session:
         self._attention_publish_lock = asyncio.Lock()
         #: Set while a DEFERRED attention publication is still only in the
         #: transcript journal, so THIS process retries it instead of leaving the
-        #: completion to a boot that an idle session may never have. Armed only by
-        #: a real ``AttentionWriteDeferred`` (see
+        #: completion to a boot that an idle session may never have. Armed by
+        #: a real ``AttentionWriteDeferred`` or a carried reply (see
         #: :meth:`_schedule_attention_republish`), which is what keeps it from
         #: becoming a warning per tick, and cleared by a newer outcome, by a
         #: successful republish, by a non-contention store failure, or when the
@@ -13321,6 +13327,7 @@ class Session:
         audio: Sequence[AudioContent] | None = None,
         documents: Sequence[DocumentContent] | None = None,
         owner_typed: bool = True,
+        machine_input: bool = False,
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
         input_surface: str = "tui",
@@ -13615,8 +13622,8 @@ class Session:
                 self._file_owner().bind(user.id, _file_capture)
                 if producer_command_id:
                     self._file_owner().admissions.pop(producer_command_id, None)
-            if not owner_typed:
-                _stamp_remote_prompt(user)
+            if not owner_typed or machine_input:
+                _stamp_remote_prompt(user, machine_input=machine_input)
             _stamp_mesh_origin(user, mesh_origin)
             # ADR 0009: which surface typed this, decided by the runtime from the
             # connection (``input_surface``; ``tui`` for the in-process owner).
@@ -13751,6 +13758,7 @@ class Session:
         documents: Sequence[DocumentContent] | None = None,
         harness_injected: bool = False,
         owner_typed: bool = True,
+        machine_input: bool = False,
         delivery: BusyDelivery | str | None = None,
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
@@ -13840,8 +13848,8 @@ class Session:
             self._file_owner().bind(message.id, _file_capture)
             if producer_command_id:
                 self._file_owner().admissions.pop(producer_command_id, None)
-        if not owner_typed:
-            _stamp_remote_prompt(message)
+        if not owner_typed or machine_input:
+            _stamp_remote_prompt(message, machine_input=machine_input)
         _stamp_mesh_origin(message, mesh_origin)
         # ADR 0009: a steer is human input, so it flips the run it lands in (a
         # phone steer into a desk-started run makes that run mobile-origin).
@@ -14933,6 +14941,7 @@ class Session:
             owner_typed=not bool((getattr(line, "sender", None) or {}).get("remote_origin")),
             _file_capture=self._take_file_continuation(command_id),
             input_surface=spooled_input_surface(line),
+            machine_input=(getattr(line, "sender", None) or {}).get("machine_input") is True,
             inline_ui=spooled_inline_ui(line),
         )
         # AFTER the steer, for the reason ``process._run_owner_prompt`` gives:
@@ -22998,7 +23007,8 @@ class Session:
         viewer's tick can both call it. It re-reads the journal EVERY time on
         purpose: what must land is whatever marker the transcript holds *now*,
         never the token that happened to be deferred. A later turn may have
-        superseded that token, and republishing the older one would be a revive.
+        superseded that token. Only the latest snapshot can say whether an
+        older direct reply is still owed before this turn.
 
         THAT RE-READ IS NOT WHAT MAKES THE OUTCOME ORDERED, and the comment here
         used to claim it was. `completions.sequence` is INSERT order, so the read
@@ -23020,6 +23030,8 @@ class Session:
             AttentionStore,
             AttentionWriteDeferred,
             conversation_identity,
+            journalled_reply,
+            publish_journalled,
         )
 
         async with self._attention_publish_lock:
@@ -23028,7 +23040,7 @@ class Session:
             if not (
                 isinstance(saved, dict)
                 and saved.get("conversation_id") == identity
-                and saved.get("eligible", True)
+                and (saved.get("eligible", True) or journalled_reply(saved, identity) is not None)
             ):
                 self._attention_republish_due = False
                 return True
@@ -23058,24 +23070,7 @@ class Session:
                 # worker (it cannot be killed; publish is idempotent by token)
                 # and returns False so the latch stays armed for the next rung.
                 await asyncio.wait_for(
-                    asyncio.to_thread(
-                        AttentionStore().publish,
-                        identity,
-                        saved["token"],
-                        saved["anchor"],
-                        saved["kind"],
-                        reason=str(saved.get("reason") or ""),
-                        cause=str(saved.get("cause") or ""),
-                        # §14.3: the marker carries the run's computed value; a
-                        # pre-notify marker (key absent) means notify=1 — its
-                        # behaviour, verbatim.
-                        notify=bool(saved.get("notify", True)),
-                        # ADR 0009: replayed verbatim too; absent reads as
-                        # ``unknown`` origin and no open ask.
-                        origin=str(saved.get("origin") or ""),
-                        needs_user=bool(saved.get("needs_user", False)),
-                        human_at_ms=saved.get("human_at_ms", 0),
-                    ),
+                    asyncio.to_thread(publish_journalled, AttentionStore(), identity, saved),
                     timeout=ATTENTION_PUBLISH_OFFLOAD_CEILING_S,
                 )
             except TimeoutError:
@@ -23105,6 +23100,7 @@ class Session:
                     exc_info=True,
                 )
                 return True
+            self._attention_published_token = saved["token"]
             self._attention_republish_due = False
             return True
 
@@ -23162,8 +23158,8 @@ class Session:
     def _schedule_attention_republish(self, attempt: int = 0) -> None:
         """Arm the latch and put the republish ladder in flight.
 
-        ARMED ONLY BY A REAL DEFERRAL -- an ``AttentionWriteDeferred`` out of a
-        publish, or a boot-restore meeting one -- never by a tick and never by a
+        Armed by an ``AttentionWriteDeferred`` out of publish or boot-restore,
+        or by a silent marker carrying an unconfirmed reply. Never by a tick or a
         guess that the store might be busy. That is what makes the latch a
         statement about a LOST publication rather than a poll, and what keeps it
         from costing a warning per tick.
@@ -23556,7 +23552,9 @@ class Session:
                 # carries. Everything else this branch records is unchanged.
                 delegated = self._delegated_input_of(message)
                 if delegated is None:
-                    self._run_direct_input = True
+                    payload = getattr(message, "provider_payload", None)
+                    if not (isinstance(payload, Mapping) and payload.get(MACHINE_INPUT_KEY)):
+                        self._run_direct_input = True
                     self._advance_input_epoch()
                 else:
                     self._adopt_delegated_person_stamp(delegated)
@@ -24919,13 +24917,39 @@ class Session:
             return False
         return (await self._quiet_end_refusal()) is not None or self._run_one_shot_notify_requested
 
-    async def _publish_attention_outcome(self) -> None:
+    async def _journal_attention_marker(self, marker: dict[str, Any]) -> dict[str, Any]:
+        """Replace the indexed journal head under ``_attention_publish_lock``.
+
+        The ladder latch is a retry budget, not proof of delivery (it can
+        expire). Only a successful publication or a NEW direct answer retires
+        an owed reply. After restart a redundant replay is safe by token.
+        """
         from local_operator.session.attention import (
             ATTENTION_CUSTOM_TYPE,
+            journalled_reply,
+        )
+
+        if not marker.get("human_at_ms"):
+            previous = self._transcript.latest_custom(ATTENTION_CUSTOM_TYPE)
+            if previous and previous.get("token") != self._attention_published_token:
+                reply = journalled_reply(previous, marker["conversation_id"])
+                if reply is not None:
+                    marker["pending_reply"] = reply
+        await self._transcript.append_custom(ATTENTION_CUSTOM_TYPE, marker)
+        # This snapshot supersedes any old broad deferral. An ineligible end
+        # has no publish of its own, so keep the existing ladder for the reply.
+        self._attention_republish_due = False
+        if not marker.get("eligible", True) and "pending_reply" in marker:
+            self._schedule_attention_republish()
+        return marker
+
+    async def _publish_attention_outcome(self) -> None:
+        from local_operator.session.attention import (
             AttentionStore,
             AttentionWriteDeferred,
             conversation_identity,
             provisional_anchor,
+            publish_journalled,
         )
 
         outcome = self._attention_outcome
@@ -24958,16 +24982,6 @@ class Session:
             )
             return
         self._attention_run_settled = True
-        # A NEWER OUTCOME SUPERSEDES A PENDING REPUBLISH (ordering guard). The
-        # ladder's job is to publish the journal's LATEST marker, so an outcome
-        # arriving now is the newest thing there is; this line stops any rung in
-        # flight from republishing on behalf of the deferral it was armed for. It
-        # is cleared here rather than after the publish because the publish below
-        # re-arms it if the store defers THIS outcome -- the newest fact wins
-        # either way. What makes the ordering hold is the LOCK below, not this
-        # line: a rung that read the journal before this marker existed must not be
-        # able to insert the older completion after it (review round 1, MAJOR-1).
-        self._attention_republish_due = False
         # A delegating parent's first idle boundary is not a finished task.
         delegated = any(job.type == "task" and job.status == "running" for job in self.jobs.list())
         messages = [
@@ -25075,8 +25089,7 @@ class Session:
                 or (delegated and not needs_user)
                 or (self._run_ended_quiet(outcome) and not needs_user)
             ):
-                await self._transcript.append_custom(
-                    ATTENTION_CUSTOM_TYPE,
+                await self._journal_attention_marker(
                     {
                         "conversation_id": conversation_identity(self._transcript.directory),
                         "token": token,
@@ -25110,8 +25123,7 @@ class Session:
             )
             # The journal precedes publication: runtime death between these writes
             # is repaired idempotently on resume, without fabricating a new token.
-            await self._transcript.append_custom(
-                ATTENTION_CUSTOM_TYPE,
+            marker = await self._journal_attention_marker(
                 {
                     "conversation_id": conversation_identity(self._transcript.directory),
                     "token": token,
@@ -25143,20 +25155,11 @@ class Session:
                 try:
                     self._attention = await asyncio.wait_for(
                         asyncio.to_thread(
-                            AttentionStore().publish,
-                            conversation_identity(self._transcript.directory),
-                            token,
-                            anchor,
-                            kind,
-                            reason=reason,
-                            cause=cause,
-                            notify=notify,
-                            origin=origin,
-                            needs_user=needs_user,
-                            human_at_ms=human_at_ms,
+                            publish_journalled, AttentionStore(), marker["conversation_id"], marker
                         ),
                         timeout=ATTENTION_PUBLISH_OFFLOAD_CEILING_S,
                     )
+                    self._attention_published_token = token
                 except TimeoutError as expired:
                     raise AttentionWriteDeferred(
                         "store write still running after "
@@ -25297,10 +25300,7 @@ class Session:
         takes the LAST marker of this type (``_import_transcript_outcome``,
         ``Session.refresh_attention``).
         """
-        from local_operator.session.attention import (
-            ATTENTION_CUSTOM_TYPE,
-            conversation_identity,
-        )
+        from local_operator.session.attention import conversation_identity
 
         token = self._attention_run_token
         if token is None:
@@ -25322,8 +25322,7 @@ class Session:
                 getattr(self, "session_id", "?"),
                 token,
             )
-            await self._transcript.append_custom(
-                ATTENTION_CUSTOM_TYPE,
+            await self._journal_attention_marker(
                 {
                     "conversation_id": conversation_identity(self._transcript.directory),
                     "token": token,
@@ -25377,11 +25376,11 @@ class Session:
         method is the run's remaining writer.
         """
         from local_operator.session.attention import (
-            ATTENTION_CUSTOM_TYPE,
             AttentionStore,
             AttentionWriteDeferred,
             conversation_identity,
             provisional_anchor,
+            publish_journalled,
         )
 
         token = self._attention_run_token
@@ -25397,8 +25396,7 @@ class Session:
             anchor = provisional_anchor(token)
             # The journal precedes publication, exactly as the outcome path
             # does: a replay re-lands the same row idempotently by token.
-            await self._transcript.append_custom(
-                ATTENTION_CUSTOM_TYPE,
+            marker = await self._journal_attention_marker(
                 {
                     "conversation_id": conversation_identity(self._transcript.directory),
                     "token": token,
@@ -25411,15 +25409,9 @@ class Session:
             )
             try:
                 self._attention = await asyncio.to_thread(
-                    AttentionStore().publish,
-                    conversation_identity(self._transcript.directory),
-                    token,
-                    anchor,
-                    kind,
-                    reason=reason,
-                    cause=cause,
-                    notify=False,
+                    publish_journalled, AttentionStore(), marker["conversation_id"], marker
                 )
+                self._attention_published_token = token
             except AttentionWriteDeferred as deferred:
                 # Same contract as the outcome path: the durable marker above
                 # keeps the closure, and the republish ladder retries it

@@ -460,6 +460,24 @@ async def test_a_legacy_spooled_row_replays_exactly_as_today(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_spooled_exec_keeps_machine_provenance(tmp_path: Path) -> None:
+    directory = tmp_path / "sess"
+    directory.mkdir()
+    session, handle, _ = _stamp_session(directory)
+    try:
+        handle._updating = PAIR
+        assert await handle.run_headless_prompt("automated check", owner_typed=False)
+        handle._updating = ""
+        assert await child_mod._drain_inbox_into(handle) == 1
+        await _settle_drain(handle)
+        state = await session.refresh_attention()
+        assert state["completion_token"] and state["human_unread"] is None
+        assert _history_user_rows(session)[-1].provider_payload["lop_machine_input"] is True
+    finally:
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_an_ordinary_spooled_prompt_replays_unstamped(tmp_path: Path) -> None:
     """Negative control: the carriage cannot stamp a person's message."""
     directory = tmp_path / "sess"

@@ -813,8 +813,8 @@ readings.
 | GET `.../{id}/events` | optional `epoch`, `after_seq`, `frontend_replace=1`, `entry_ts=1`, `open_frame=1`, `condensed=1`, `display_mode=by-turn\|by-response`, `hide_cross_session=0\|1` | authenticated SSE, `data: <DesktopSessionFrame>` (**read envelope**). `entry_ts=1`, `open_frame=1`, and `condensed=1` govern the page embedded in the open frame's snapshot, exactly as on `GET .../{id}` |
 | POST `.../{id}/watch` | `{subscription_id,visible,can_notify}` | `{lease_seconds:45}`; disconnected/wrong-session ID404 (**read envelope**; the visible lease still creates residency) |
 | POST `.../{id}/notified` | `{completion_token}` | `{claimed:bool}`; cold, never marks read |
-| POST `.../{id}/seen` | `{completion_token}` | `AttentionState`; 409 when the token is not this conversation's current completion |
-| POST `/v1/desktop/attention/seen` | `{items:[{session_id,completion_token}]}`, 1..500 items | `{read:[<store state>], superseded:[session_id], unknown:[session_id]}`; cold, 200 even when nothing cleared |
+| POST `.../{id}/seen` | `{completion_token,human?}` | `AttentionState`; default current completion, or explicit retained reply (below) |
+| POST `/v1/desktop/attention/seen` | `{items:[{session_id,completion_token,human?}]}`, 1..500 items | `{read:[<store state>], superseded:[session_id], unknown:[session_id]}`; cold, 200 even when nothing cleared |
 
 
 ### Pre-engaging a new chat (`session_draft_warm: 1`)
@@ -920,7 +920,8 @@ below every page row; a row whose own rank the walk reaches still comes back
 there as an ordinary row -- the row union is id-keyed -- but it is never a
 second extra.
 
-`POST .../{id}/seen` is the read receipt, and **a 2xx from it means this
+`POST .../{id}/seen` with `{completion_token}` is the default read receipt,
+and **a 2xx from it means this
 conversation is read**: `unseen: false`, the receipt advanced through the token's
 sequence, both computed inside the same write transaction that admitted the call.
 Two 409s are refusals that move nothing, and both mean the caller is looking at a
@@ -933,21 +934,31 @@ that names, which is the projection it is already subscribed to. The receipt
 contract itself, including the anchors and the mobile parity, is in
 [ATTENTION.md](ATTENTION.md).
 
+**Retained direct reply (opt-in).** When the displayed `human_unread` names
+an older token A than the current completion B, send
+`{"completion_token":"<A>","human":true}` to read A only. This strict boolean
+is optional (default `false`) and travels to the owner for a remote session.
+The owner still compares against its current direct reply: a newer direct
+reply supersedes A. On success apply the returned state: `human_unread` clears
+but `unseen` can stay true and `completion_token` still names B. Without the
+opt-in A is superseded while B is unread. Do not send the flag for B.
+
 #### Clearing a pile (`POST /v1/desktop/attention/seen`)
 
 The bulk sibling of that receipt, for the sidebar gesture that clears every
 mark at once. The body carries the completions the CLIENT rendered — one
-`{session_id, completion_token}` per row — and the server derives the
+`{session_id, completion_token, human?}` per row — and the server derives the
 conversation identity from the session id, so a caller cannot write a receipt
 for a conversation it could not enumerate. There is no "mark everything read"
 form; the sweep is refused by construction rather than by policy (see
-ATTENTION.md, R10).
+ATTENTION.md, R10). `human: true` opts in **per item** as above; a batch-wide
+flag is rejected (422).
 
 Per item, in input order, inside ONE write transaction:
 
 | Verdict | Meaning | What the caller may claim |
 |---|---|---|
-| `read` | the token is this conversation's current completion (or it was already read); listed in `read` with that conversation's post-write state | that row is read |
+| `read` | current completion, explicitly targeted retained reply, or already read; includes the post-write state | the target is read; check `unseen` for broad state |
 | `superseded` | a real completion of that conversation that a newer one has replaced; nothing written | nothing — the row stays unread, and the receipt names it |
 | `unknown` | no such completion: a session this machine has no directory for, a foreign root, or a token never published | nothing |
 

@@ -262,7 +262,10 @@ def test_a_completion_published_after_the_render_is_never_cleared(
     write, so a newer result survives a stale receipt."""
     cfg, daemon = _fixture(tmp_path, monkeypatch, "aaaaaaaaaaaa", "bbbbbbbbbbbb")
     client = _logged_in(daemon)
-    rendered_a = _publish("aaaaaaaaaaaa")
+    rendered_a = str(uuid.uuid4())
+    AttentionStore().publish(
+        "session/aaaaaaaaaaaa", rendered_a, "result", "complete", human_at_ms=100
+    )
     rendered_b = _publish("bbbbbbbbbbbb")
     newer_a = _publish("aaaaaaaaaaaa")  # lands AFTER a phone rendered rendered_a
 

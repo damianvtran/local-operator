@@ -889,6 +889,7 @@ def receipt_on_owner(
     *,
     token: str,
     peer: str,
+    human: bool = False,
 ) -> dict[str, Any]:
     """Clear a read receipt on ``peer``, where the conversation (and its mark) lives.
 
@@ -907,7 +908,7 @@ def receipt_on_owner(
     """
     from local_operator.network import mobility
 
-    return mobility.receipt(session_id, token=token, peer=peer, root=root)
+    return mobility.receipt(session_id, token=token, peer=peer, root=root, human=human)
 
 
 def invite(root: Path | None, network: str, *, role: str, device: str = "") -> dict[str, Any]:

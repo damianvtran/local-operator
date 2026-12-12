@@ -713,22 +713,36 @@ async def test_retained_reply_is_a_read_target_but_not_a_sweep(tmp_path, monkeyp
         assert cold["completion_token"] == ambient
         route = f"/v1/desktop/sessions/{sid}/seen"
         if bulk:
+            url = "/v1/desktop/attention/seen"
+            target = {"session_id": sid, "completion_token": reply}
+            invalid = await client.post(url, json={"items": [target], "human": True})
+            assert invalid.status_code == 422  # No batch-wide opt-in.
             response = await client.post(
-                "/v1/desktop/attention/seen",
+                url,
                 json={
                     "items": [
-                        {"session_id": sid, "completion_token": old},
-                        {"session_id": sid, "completion_token": reply},
+                        {**target, "completion_token": old, "human": True},
+                        target,  # Same token, different intent: still superseded.
+                        {**target, "human": True},
                     ]
                 },
             )
             assert response.status_code == 200
-            assert response.json()["result"]["superseded"] == [sid]
+            assert response.json()["result"]["superseded"] == [sid, sid]
             [read] = response.json()["result"]["read"]
         else:
-            stale = await client.post(route, json={"completion_token": old})
-            assert stale.status_code == 409
-            response = await client.post(route, json={"completion_token": reply})
+            for body in (
+                {"completion_token": old, "human": True},
+                {"completion_token": reply},
+                {"completion_token": reply, "human": False},
+            ):
+                stale = await client.post(route, json=body)
+                assert stale.status_code == 409
+                assert stale.json()["detail"]["code"] == "superseded_completion_token"
+            invalid = await client.post(route, json={"completion_token": reply, "human": 1})
+            assert invalid.status_code == 422
+            assert store.state(conversation)["revision"] == [3, 0]
+            response = await client.post(route, json={"completion_token": reply, "human": True})
             assert response.status_code == 200
             read = response.json()["result"]
         assert read["revision"] == [3, 2] and read["unseen"]
@@ -739,7 +753,8 @@ async def test_retained_reply_is_a_read_target_but_not_a_sweep(tmp_path, monkeyp
             conversation, str(uuid.uuid4()), "failure", "error", human_at_ms=300
         )
         assert newer["human_unread"]["kind"] == "error"
-        assert (await client.post(route, json={"completion_token": reply})).status_code == 409
+        stale = await client.post(route, json={"completion_token": reply, "human": True})
+        assert stale.status_code == 409
         assert restarted.state(conversation) == newer
 
 
@@ -1047,7 +1062,8 @@ async def test_the_single_receipt_route_answers_in_its_own_nouns(tmp_path, monke
         route = f"/v1/desktop/sessions/{sid}/seen"
 
         # A real full volume, raised from the store call the route makes.
-        def full(self, conversation, observed):  # noqa: ANN001 — mirrors the method
+        def full(self, conversation, observed, *, human=False):  # noqa: ANN001
+            assert human is False
             error = sqlite3.OperationalError("database or disk is full")
             error.sqlite_errorname = "SQLITE_FULL"
             raise error

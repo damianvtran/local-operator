@@ -1096,6 +1096,62 @@ def _classify_orphaned_run(
     return "error", "", CUT_OFF_UNKNOWN
 
 
+def journalled_reply(saved: Any, identity: str) -> dict[str, Any] | None:
+    """Latest direct marker, possibly carried across a deferred ambient tail.
+
+    The journal's custom-type index is last-value-wins. Carry at most ONE
+    pending direct marker, never a chain of wake markers or a fork's receipt.
+    """
+    if not isinstance(saved, dict) or saved.get("conversation_id") != identity:
+        return None
+    reply = saved if saved.get("human_at_ms") else saved.get("pending_reply")
+    if not isinstance(reply, dict) or reply.get("conversation_id") != identity:
+        return None
+    stamp = reply.get("human_at_ms")
+    if (
+        type(stamp) is int
+        and 0 < stamp < 2**63
+        and reply.get("kind") in {"complete", "error"}
+        and reply.get("eligible", True)
+    ):
+        return reply
+    return None
+
+
+def publish_journalled(
+    store: AttentionStore, identity: str, saved: dict[str, Any]
+) -> dict[str, Any]:
+    """Land the owed reply BEFORE a later marker can take its sequence.
+
+    Each insert is idempotent by token. A crash or deferral between them
+    leaves the same indexed snapshot for the ladder/boot to finish, without
+    moving an existing receipt or making an older answer the latest row.
+    """
+
+    def publish(marker: dict[str, Any]) -> dict[str, Any]:
+        return store.publish(
+            identity,
+            marker["token"],
+            marker["anchor"],
+            marker["kind"],
+            reason=str(marker.get("reason") or ""),
+            cause=str(marker.get("cause") or ""),
+            # Pre-notify journals notified; missing ADR 0009 facts mean
+            # unknown origin and no open ask, not inferred human input.
+            notify=bool(marker.get("notify", True)),
+            origin=str(marker.get("origin") or ""),
+            needs_user=bool(marker.get("needs_user", False)),
+            human_at_ms=marker.get("human_at_ms", 0),
+        )
+
+    reply = journalled_reply(saved, identity)
+    if reply is not None and reply is not saved:
+        state = publish(reply)
+        if not saved.get("eligible", True):
+            return state
+    return publish(saved)
+
+
 def _import_transcript_outcome(
     transcript: Any,
     store: AttentionStore | None = None,
@@ -1152,6 +1208,11 @@ def _import_transcript_outcome(
         and started.get("conversation_id") == identity
         and (not isinstance(saved, dict) or saved.get("token") != started.get("token"))
     ):
+        # An interrupted successor can have a start but no journalled end.
+        # Its provisional row must not take the sequence of an owed reply.
+        reply = journalled_reply(saved, identity)
+        if reply is not None:
+            publish_journalled(store, identity, reply)
         token = started["token"]
         live_owner, _ = _run_record_evidence(transcript.directory)
         if live_owner is not None:
@@ -1196,6 +1257,8 @@ def _import_transcript_outcome(
         store.publish(identity, token, provisional_anchor(token), kind, reason=reason, cause=cause)
         return kind, cause, reason, str(token)
     if isinstance(saved, dict) and saved.get("conversation_id") == identity:
+        if saved.get("eligible", True) or journalled_reply(saved, identity) is not None:
+            publish_journalled(store, identity, saved)
         if saved.get("eligible", True):
             # The dying runtime's own marker, replayed VERBATIM — including its
             # kind, cause and reason. This is the one path that can report a
@@ -1204,23 +1267,6 @@ def _import_transcript_outcome(
             kind = str(saved.get("kind") or "")
             cause = str(saved.get("cause") or "")
             reason = str(saved.get("reason") or "")
-            store.publish(
-                identity,
-                saved["token"],
-                saved["anchor"],
-                kind,
-                reason=reason,
-                cause=cause,
-                # §14: replayed VERBATIM, including its notify value; a marker
-                # written before the field (key absent) means notify=1 — its
-                # behaviour, exactly.
-                notify=bool(saved.get("notify", True)),
-                # ADR 0009: replayed verbatim; a pre-field marker reads as
-                # ``unknown`` origin and no open ask.
-                origin=str(saved.get("origin") or ""),
-                needs_user=bool(saved.get("needs_user", False)),
-                human_at_ms=saved.get("human_at_ms", 0),
-            )
             if kind in {"error", "retired"} and is_cut_off_cause(cause):
                 # A CUT-OFF the dying runtime could not narrate itself. Its own
                 # `_journal_cut_off_once` is refused by `journal_incident`'s
@@ -1309,7 +1355,14 @@ BULK_RECEIPT_SESSION_ID_PATTERN = r"^(?:[a-f0-9]{12}|[a-f0-9]{32})$"
 BULK_RECEIPT_SESSION_ID_RE = re.compile(BULK_RECEIPT_SESSION_ID_PATTERN)
 
 
-def acknowledge_session_receipt(root: Path, session_id: str, token: str) -> dict[str, Any]:
+# Old callers enumerate (identity, token). Only an explicit True in a third
+# slot targets a retained reply; duplicate tokens can carry different intents.
+ReceiptTarget = tuple[str, str] | tuple[str, str, bool]
+
+
+def acknowledge_session_receipt(
+    root: Path, session_id: str, token: str, *, human: bool = False
+) -> dict[str, Any]:
     """Acknowledge ONE session's read receipt, on the root that holds the session.
 
     THE ONE IMPLEMENTATION, shared by the two ends that can run it: the desktop
@@ -1333,7 +1386,9 @@ def acknowledge_session_receipt(root: Path, session_id: str, token: str) -> dict
 
     if not path.is_dir() or not is_user_session(path):
         raise KeyError("Unknown session")
-    return AttentionStore(root / "attention.db").acknowledge(f"session/{session_id}", token)
+    return AttentionStore(root / "attention.db").acknowledge(
+        f"session/{session_id}", token, human=human
+    )
 
 
 _VERIFIED_INODES_MAXSIZE = 32
@@ -2413,9 +2468,20 @@ class AttentionStore:
             ):
                 return self._state(conn, conversation)
             existing = conn.execute(
-                "SELECT conversation, anchor, kind FROM completions WHERE token=?", (token,)
+                "SELECT conversation, anchor, kind, human_at_ms FROM completions WHERE token=?",
+                (token,),
             ).fetchone()
-            if existing and tuple(existing) != (conversation, anchor, kind):
+            # A real failure uses the SAME synthetic anchor and kind as a
+            # mid-turn bootstrap error. A first positive stamp distinguishes
+            # that correction from a replay; never demote it on stale import.
+            repair_error = (
+                existing is not None
+                and kind == "error"
+                and anchor == provisional_anchor(token)
+                and human_at_ms > 0
+                and not existing[3]
+            )
+            if existing and (tuple(existing)[:3] != (conversation, anchor, kind) or repair_error):
                 if not _supersedes_provisional(existing, conversation, token, anchor):
                     raise ValueError("completion token belongs to another outcome")
                 conn.execute(
@@ -2444,6 +2510,11 @@ class AttentionStore:
                 # state under the old revision and then ignore the next change.
                 conn.execute(_APPEND_SUPERSEDE, (conversation,))
                 conn.execute(_PRUNE_SUPERSEDE_LOG, (_SUPERSEDE_LOG_RETENTION,))
+            # An ignored INSERT still writes sqlite_sequence. A carried reply
+            # can legitimately replay twice (bootstrap, then the next turn);
+            # its already-landed token must not consume another sequence.
+            if existing is not None:
+                return self._state(conn, conversation)
             conn.execute(
                 "INSERT OR IGNORE INTO completions"
                 "(conversation,token,anchor,kind,reason,cause,notify,origin,needs_user,"
@@ -2528,11 +2599,13 @@ class AttentionStore:
             ).fetchone()[0]
         return (row[0], row[1], supersedes)
 
-    def acknowledge(self, conversation: str, token: str) -> dict[str, Any]:
+    def acknowledge(self, conversation: str, token: str, *, human: bool = False) -> dict[str, Any]:
         """Advance only through the observed token, never through server 'now'.
 
-        The current completion OR the current human outcome can be read. The
-        second token may be older: acknowledging the answer that actually
+        By default only the current completion can be read: legacy callers
+        treat success as clearing broad unread. With explicit ``human=True``
+        the current human outcome can ALSO be read. Its token may be
+        older: acknowledging the answer that actually
         rendered must not acknowledge later background work. In that case a
         successful response still reports broad ``unseen`` and the current
         completion, but ``human_unread`` clears. A newer human reply supersedes
@@ -2556,16 +2629,18 @@ class AttentionStore:
         """
         if not isinstance(token, str) or len(token) != 36 or not self.path.exists():
             raise ValueError("unknown completion token")
-        return self._retry_write(lambda: self._acknowledge_once(conversation, token))
+        return self._retry_write(lambda: self._acknowledge_once(conversation, token, human=human))
 
-    def _acknowledge_once(self, conversation: str, token: str) -> dict[str, Any]:
+    def _acknowledge_once(self, conversation: str, token: str, *, human: bool) -> dict[str, Any]:
         """One attempt at :meth:`acknowledge`'s transaction, on its own connection."""
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            return self._read_through(conn, conversation, token)
+            return self._read_through(conn, conversation, token, human=human)
 
     @staticmethod
-    def _read_through(conn: sqlite3.Connection, conversation: str, token: str) -> dict[str, Any]:
+    def _read_through(
+        conn: sqlite3.Connection, conversation: str, token: str, *, human: bool
+    ) -> dict[str, Any]:
         """Single and bulk receipts compare the same two heads under BEGIN IMMEDIATE."""
         row = conn.execute(
             "SELECT sequence FROM completions WHERE conversation=? AND token=?",
@@ -2573,13 +2648,13 @@ class AttentionStore:
         ).fetchone()
         if row is None:
             raise ValueError("unknown completion token")
-        latest, human, acknowledged = conn.execute(
+        latest, reply, acknowledged = conn.execute(
             "SELECT (SELECT MAX(sequence) FROM completions WHERE conversation=?), "
             "(SELECT MAX(sequence) FROM completions WHERE conversation=? AND human_at_ms > 0), "
             "COALESCE((SELECT acknowledged FROM receipts WHERE conversation=?),0)",
             (conversation, conversation, conversation),
         ).fetchone()
-        if row[0] not in (latest, human) and acknowledged < latest:
+        if row[0] != latest and acknowledged < latest and not (human is True and row[0] == reply):
             raise SupersededCompletionToken
         conn.execute(
             "INSERT INTO receipts(conversation,acknowledged) VALUES(?,?) "
@@ -2589,7 +2664,7 @@ class AttentionStore:
         )
         return AttentionStore._state(conn, conversation)
 
-    def acknowledge_many(self, items: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
+    def acknowledge_many(self, items: Sequence[ReceiptTarget]) -> list[dict[str, Any]]:
         """Acknowledge several completions in ONE transaction, verdicts per item.
 
         The bulk half of :meth:`acknowledge`, and the SAME decision per item --
@@ -2605,7 +2680,8 @@ class AttentionStore:
              "status": "read" | "superseded" | "unknown",
              "state": dict | None}   # post-write state iff status == "read"
 
-        * ``read`` -- this token is a current completion or human outcome, or
+        * ``read`` -- this token is a current completion, the current human
+          outcome for an item explicitly targeting it (third element True), or
           the conversation is already read. The receipt moves to
           ``MAX(existing, sequence)`` and ``state`` is computed in the same
           snapshot. Already-read items report ``read`` and move nothing, so a
@@ -2656,7 +2732,7 @@ class AttentionStore:
                     "status": "unknown",
                     "state": None,
                 }
-                for conversation, token in items
+                for conversation, token, *_ in items
             ]
         # CONTENTION IS RIDDEN OUT HERE, like its single-item sibling: the whole
         # batch is ONE transaction, so a retry re-runs it from scratch on a
@@ -2666,7 +2742,7 @@ class AttentionStore:
         # (``POST /v1/desktop/attention/seen``, the sidebar clear-all).
         return self._retry_write(lambda: self._acknowledge_many_once(items))
 
-    def _acknowledge_many_once(self, items: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
+    def _acknowledge_many_once(self, items: Sequence[ReceiptTarget]) -> list[dict[str, Any]]:
         """One attempt at :meth:`acknowledge_many`'s batch, on its own connection.
 
         Builds its own verdict list rather than sharing one across attempts: a
@@ -2680,17 +2756,19 @@ class AttentionStore:
                 "status": "unknown",
                 "state": None,
             }
-            for conversation, token in items
+            for conversation, token, *_ in items
         ]
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            for result in results:
+            for result, item in zip(results, items):
                 token = result["completion_token"]
                 if not isinstance(token, str) or len(token) != 36:
                     continue
                 conversation = result["conversation_id"]
                 try:
-                    result["state"] = self._read_through(conn, conversation, token)
+                    result["state"] = self._read_through(
+                        conn, conversation, token, human=len(item) == 3 and item[2] is True
+                    )
                 except SupersededCompletionToken:
                     result["status"] = "superseded"
                 except ValueError:
