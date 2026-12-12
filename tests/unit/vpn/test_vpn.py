@@ -1613,7 +1613,12 @@ def test_coordinator_pause_never_reconnects_and_single_flight_skips(tmp_path: Pa
 # ---------------------------------------------------------------------------
 
 
-def test_service_retires_cleanly_when_disabled_and_manages_caffeinate(tmp_path: Path) -> None:
+def test_service_retires_cleanly_when_disabled_and_manages_caffeinate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The daemon owns its process handlers; this in-process test must not leave
+    # them installed in a pytest worker that goes on to test Ctrl-C.
+    monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
     manager = ConfigManager(tmp_path)
     # Disabled by default -> immediate clean exit 0.
     assert vpn_service.run_service(tmp_path, iterations=5, sleep_fn=lambda _: None) == 0
@@ -2223,6 +2228,8 @@ def test_b1_vendor_stderr_secrets_discarded_at_adapter_boundary(
         assert secret_marker not in json.dumps(rep.to_dict())
 
         # Service cycle and CLI JSON doctor output must also stay free of raw stderr.
+        # Keep the daemon from replacing the shared pytest worker's signal handlers.
+        monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
         vpn_service.run_service(
             tmp_path,
             iterations=1,
