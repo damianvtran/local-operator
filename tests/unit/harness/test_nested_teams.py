@@ -338,7 +338,7 @@ async def test_a_team_launch_stamps_the_team_prefixed_agent_on_job_and_origin(tm
     origin = json.loads(origin_path.read_text())
     assert origin["origin"] == "subagent"
     assert origin["agent"] == "team:pod"
-    assert origin["label"] == "lead"
+    assert origin["label"] == "Lead"
     await root.dispose()
 
 
