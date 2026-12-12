@@ -696,58 +696,61 @@ async def create_agent_speech(
         if not model_name:
             raise ValueError("Model name is not configured.")
 
-        model_info_client: Optional[Union[OpenRouterClient, RadientClient]] = None
-        if hosting == "openrouter":
-            # Store-first like the rest of the provider-key surface.
-            from local_operator.providers.registry import provider_env_key
+        # Only a classifier miss needs the model. Even constructing it may resolve
+        # another credential and synchronously fetch the hosting provider's listing.
+        async def build_executor() -> ServerExecutor:
+            model_info_client: Optional[Union[OpenRouterClient, RadientClient]] = None
+            if hosting == "openrouter":
+                # Store-first like the rest of the provider-key surface.
+                from local_operator.providers.registry import provider_env_key
 
-            raw_key = provider_env_key("openrouter", base=config_manager.config_dir)
-            if raw_key:
-                model_info_client = OpenRouterClient(SecretStr(raw_key))
-            else:
-                logger.warning("OpenRouter hosting selected but OPENROUTER_API_KEY not found.")
-        elif hosting == "radient":
-            from local_operator.providers.radient_credentials import (
-                resolve_radient_credential,
+                raw_key = provider_env_key("openrouter", base=config_manager.config_dir)
+                if raw_key:
+                    model_info_client = OpenRouterClient(SecretStr(raw_key))
+                else:
+                    logger.warning("OpenRouter hosting selected but OPENROUTER_API_KEY not found.")
+            elif hosting == "radient":
+                from local_operator.providers.radient_credentials import (
+                    resolve_radient_credential,
+                )
+
+                api_key = await resolve_radient_credential(
+                    config_manager.config_dir,
+                    env_config.radient_api_base_url,
+                    store=provider_auth_store,
+                )
+                if api_key:
+                    model_info_client = RadientClient(api_key, env_config.radient_api_base_url)
+                else:
+                    logger.warning("Radient hosting selected but RADIENT_API_KEY not found.")
+
+            model_config = configure_model(
+                hosting=hosting,
+                model_name=model_name,
+                config_dir=config_manager.config_dir,
+                # Pass the agent's knobs THROUGH, including "unset". The former
+                # `or 0.2`/`or 0.9` re-asserted the app-wide constants that the
+                # per-family sampling policy exists to stop sending, so an agent
+                # with no stored preference had one invented for it here — and it
+                # also silently rewrote a deliberate 0.0 into 0.2, `or` being false
+                # for a legitimate zero.
+                temperature=agent.temperature,
+                top_p=agent.top_p,
+                top_k=agent.top_k,
+                max_tokens=agent.max_tokens,
+                stop=agent.stop,
+                frequency_penalty=agent.frequency_penalty,
+                presence_penalty=agent.presence_penalty,
+                seed=agent.seed,
+                model_info_client=model_info_client,
+                env_config=env_config,
             )
-
-            api_key = await resolve_radient_credential(
-                config_manager.config_dir,
-                env_config.radient_api_base_url,
-                store=provider_auth_store,
+            return ServerExecutor(
+                model_configuration=model_config,
+                config_manager=config_manager,
+                agent_registry=agent_registry,
+                agent=agent,
             )
-            if api_key:
-                model_info_client = RadientClient(api_key, env_config.radient_api_base_url)
-            else:
-                logger.warning("Radient hosting selected but RADIENT_API_KEY not found.")
-
-        model_config = configure_model(
-            hosting=hosting,
-            model_name=model_name,
-            config_dir=config_manager.config_dir,
-            # Pass the agent's knobs THROUGH, including "unset". The former
-            # `or 0.2`/`or 0.9` re-asserted the app-wide constants that the
-            # per-family sampling policy exists to stop sending, so an agent
-            # with no stored preference had one invented for it here — and it
-            # also silently rewrote a deliberate 0.0 into 0.2, `or` being false
-            # for a legitimate zero.
-            temperature=agent.temperature,
-            top_p=agent.top_p,
-            top_k=agent.top_k,
-            max_tokens=agent.max_tokens,
-            stop=agent.stop,
-            frequency_penalty=agent.frequency_penalty,
-            presence_penalty=agent.presence_penalty,
-            seed=agent.seed,
-            model_info_client=model_info_client,
-            env_config=env_config,
-        )
-        executor = ServerExecutor(
-            model_configuration=model_config,
-            config_manager=config_manager,
-            agent_registry=agent_registry,
-            agent=agent,
-        )
 
         # The voicing descriptor: the configured dials, with ``gender``
         # resolved from the classifier ONLY when the setting says ``auto`` (the
@@ -759,7 +762,7 @@ async def create_agent_speech(
             ("speech", "voice", "gender"), DEFAULT_GENDER
         )
         if configured_gender == "auto":
-            resolved_gender = await determine_voice(agent, executor)
+            resolved_gender = await determine_voice(agent, build_executor)
         else:
             resolved_gender = str(configured_gender)
 

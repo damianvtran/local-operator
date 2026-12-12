@@ -32,6 +32,9 @@ class _CountingExecutor:
         self.gender = gender
         self.calls = 0
 
+    async def __call__(self):
+        return self
+
     async def invoke_model(self, messages):
         self.calls += 1
         return _ClassifierResponse(f"<gender>{self.gender}</gender>")

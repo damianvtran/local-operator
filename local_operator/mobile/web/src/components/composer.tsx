@@ -1285,7 +1285,6 @@ export function Composer({
 	   must never append to a draft it did not record into). */
 	const dictationEpochRef = useRef(0);
 	const dictationActiveRef = useRef(false);
-	const dictationCancelledRef = useRef(false);
 	/* U5: the in-flight transcribe request, so the status row's cancel aborts
 	   it rather than only hiding the wait. Null whenever nothing is in flight. */
 	const transcribeAbortRef = useRef<AbortController | null>(null);
@@ -1943,7 +1942,6 @@ export function Composer({
 	    safe while the permission prompt is still up (the epoch refuses the
 	    stream when it resolves). */
 	const cancelDictation = () => {
-		dictationCancelledRef.current = true;
 		dictationActiveRef.current = false;
 		dictationEpochRef.current++;
 		clearDictationTimers();
@@ -1975,7 +1973,9 @@ export function Composer({
 	};
 
 	const startDictation = async () => {
-		if (dictationRef.current !== "idle" || !micAvailable) return;
+		/* The UI stays idle until capture actually starts. Let the FIRST tap own
+		   the permission request; restarting it would throw away the faster grant. */
+		if (dictationActiveRef.current || dictationRef.current !== "idle" || !micAvailable) return;
 		/* A fresh take replaces a failed one: the retained blob is released, so a
 		   Retry can never resend speech the user has already moved past. */
 		lastTakeRef.current = null;
@@ -1984,7 +1984,6 @@ export function Composer({
 		setNotice("");
 		setDictationNotice("");
 		const epoch = ++dictationEpochRef.current;
-		dictationCancelledRef.current = false;
 		dictationActiveRef.current = true;
 		let stream: MediaStream;
 		try {
@@ -2010,22 +2009,27 @@ export function Composer({
 		try {
 			const mimeType = pickRecorderMime((mime) => MediaRecorder.isTypeSupported(mime));
 			recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+			chunksRef.current = [];
+			/* A cancelled recorder can still deliver its final data and stop events
+			   AFTER a retry has taken ownership of the refs. */
+			recorder.ondataavailable = (event) => {
+				if (recorderRef.current !== recorder) return;
+				if (event.data && event.data.size > 0) chunksRef.current.push(event.data);
+			};
+			recorder.onstop = () => {
+				if (recorderRef.current === recorder) void finishDictation(recorder);
+			};
+			/* start() itself can throw. Publish ownership only after it succeeds;
+			   recorder events are delivered in subsequent tasks. */
+			recorder.start(1000);
+			streamRef.current = stream;
+			recorderRef.current = recorder;
 		} catch {
 			stream.getTracks().forEach((track) => track.stop());
 			dictationActiveRef.current = false;
 			setError("Couldn't start recording. Check your microphone and try again.");
 			return;
 		}
-		streamRef.current = stream;
-		recorderRef.current = recorder;
-		chunksRef.current = [];
-		recorder.ondataavailable = (event) => {
-			if (event.data && event.data.size > 0) chunksRef.current.push(event.data);
-		};
-		recorder.onstop = () => {
-			void finishDictation(recorder);
-		};
-		recorder.start(1000);
 		setRecordSeconds(0);
 		setDictation("recording");
 		dictationTimerRef.current = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
@@ -2078,7 +2082,6 @@ export function Composer({
 		if (recorderRef.current === recorder) recorderRef.current = null;
 		const chunks = chunksRef.current;
 		chunksRef.current = [];
-		if (dictationCancelledRef.current) return;
 		if (chunks.length === 0) {
 			dictationActiveRef.current = false;
 			endDictatedSend();
@@ -2093,9 +2096,8 @@ export function Composer({
 
 	    The single path a fresh recording AND a Retry run: the blob is the only
 	    input, so a retry resends the same bytes through the same append, the same
-	    provenance note and the same completion notice. `dictationCancelledRef` is
-	    the attempt's guard, so a cancel or a send during a retry drops the result
-	    exactly as it does during a first attempt. */
+	    provenance note and the same completion notice. The per-request signal
+	    stays aborted even if another press has already started a new take. */
 	const transcribeTake = async (blob: Blob) => {
 		setDictationFailure(null);
 		setDictation("transcribing");
@@ -2111,7 +2113,7 @@ export function Composer({
 				sessionId: projection.session_id,
 			});
 		} catch (e) {
-			if (dictationCancelledRef.current) return;
+			if (controller.signal.aborted) return;
 			dictationActiveRef.current = false;
 			endDictatedSend();
 			/* KEEP THE TAKE: a refusal that answers the same way twice still gets
@@ -2132,7 +2134,7 @@ export function Composer({
 		/* A send (or unmount) may have cancelled while the request was out: the
 		   result is DISCARDED — appending it after the draft moved out would be
 		   a clobber by another name. */
-		if (dictationCancelledRef.current) return;
+		if (controller.signal.aborted) return;
 		dictationActiveRef.current = false;
 		/* The take is spent: the words are in the box, so there is nothing left
 		   for a Retry to resend. */
@@ -2189,9 +2191,6 @@ export function Composer({
 	const retryDictation = () => {
 		const take = lastTakeRef.current;
 		if (take === null || dictationRef.current !== "idle") return;
-		/* This is a FRESH attempt: clear the previous attempt's cancel guard
-		   before the request goes out (a cancel after this still wins). */
-		dictationCancelledRef.current = false;
 		dictationActiveRef.current = true;
 		endDictatedSend();
 		setDictationNotice("");
@@ -2245,21 +2244,11 @@ export function Composer({
 		if (value.trim() === "") provenanceRef.current = emptyProvenance();
 	};
 
-	/* Navigating away must not leave the microphone hot (or a permission
-	   prompt pending): the cleanup releases tracks and discards any in-flight
-	   result. */
+	/* A route change can reuse this composer. Cancel the old conversation's
+	   permission prompt, live recorder, upload or retained take just as on unmount. */
 	useEffect(() => {
 		return () => cancelDictation();
 		// eslint-disable-next-line react-hooks/exhaustive-deps -- refs + stable setters only
-	}, []);
-
-	/* A different conversation is a different composer: the failed take was
-	   recorded into this one, so a route change releases it. Unmount (a sign-out
-	   reloads the SPA) is covered by the cleanup above. */
-	useEffect(() => {
-		lastTakeRef.current = null;
-		setDictationFailure(null);
-		// eslint-disable-next-line react-hooks/exhaustive-deps -- a ref and a stable setter
 	}, [pid]);
 
 	const send = async (raw: string, op?: "prompt" | "steer") => {
