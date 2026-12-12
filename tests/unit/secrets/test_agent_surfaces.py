@@ -92,6 +92,19 @@ async def _call(op: str, **kwargs: object):
     return await execute_secret("call-1", {"op": op, **kwargs}, AbortSignal(), None, ToolContext())
 
 
+def test_published_secret_tool_explains_deletion_without_a_second_prompt(isolated: Path) -> None:
+    """Keep the approved path discoverable after compacting the eager schema."""
+    from local_operator.tools.registry import create_tools
+
+    (tool,) = create_tools(ToolContext(), ["secret"])
+    assert "one-time approval" in tool.description and "not /credential or ask" in tool.description
+    properties = tool.parameters["properties"]
+    assert "delete" in properties["op"]["enum"]
+    assert properties["scope"]["enum"] == ["session", "stored"]
+    assert tool.parameters["required"] == ["op"]
+    assert tool.parameters["additionalProperties"] is False
+
+
 @pytest.mark.asyncio
 async def test_store_then_retrieve_never_returns_the_value(isolated: Path) -> None:
     """The whole inversion: retrieve confirms and instructs, and does not tell."""

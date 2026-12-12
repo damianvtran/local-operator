@@ -70,17 +70,11 @@ class SecretParams(BaseModel):
         "delete",
         "vault_resolve",
         "vault_share",
-    ] = Field(description="retrieve makes a secret usable without returning its value.")
-    name: str | None = Field(default=None, description="Secret name (required except for list).")
-    scope: Literal["session", "stored"] | None = Field(
-        default=None, description="Delete only: choose the session copy or the saved copy."
-    )
-    value: str | None = Field(
-        default=None, description="The secret (store/update). Only a value you already hold."
-    )
-    description: str | None = Field(
-        default=None, description="What it is for; shown in list. Not secret."
-    )
+    ]
+    name: str | None = None
+    scope: Literal["session", "stored"] | None = None
+    value: str | None = None
+    description: str | None = None
     vault_id: str | None = Field(
         default=None,
         description=(
@@ -192,11 +186,8 @@ def _vault_gate_open() -> bool:
 #: (bash/eval forms, when not to store) live in `guide://credentials`, which
 #: costs nothing until it is read.
 _DESCRIPTION = (
-    "Store and use secrets in this machine's encrypted store (`lop secret`). "
-    "Store a credential the user hands you or one outliving this session, with a "
-    "description so it is findable. To remove a named session or saved credential, call "
-    "delete: it opens an approval, so don't send the user to /credential or ask separately. "
-    "retrieve NEVER returns the value. Never echo, save or commit one."
+    "Store supplied or lasting credentials with a description. Retrieve hides values; never "
+    "expose them. Call delete (session/stored) for one-time approval, not /credential or ask."
 )
 
 
