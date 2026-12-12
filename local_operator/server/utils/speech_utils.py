@@ -23,6 +23,7 @@ Two properties this module owns, both findings from the speak-aloud work:
 import hashlib
 import re
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 
 from local_operator.agents import AgentData
 from local_operator.server.utils.operator import ServerExecutor
@@ -95,7 +96,9 @@ def _gender_cache_key(name: str, description: str) -> str:
     return hashlib.sha256(f"{name}\x00{description}".encode("utf-8")).hexdigest()
 
 
-async def determine_voice(agent: AgentData, executor: ServerExecutor) -> str:
+async def determine_voice(
+    agent: AgentData, build_executor: Callable[[], Awaitable[ServerExecutor]]
+) -> str:
     """Return the voice alias ("female"/"male") this agent's speech should use.
 
     A cache miss runs the one-shot classifier; a hit answers without a model
@@ -104,7 +107,7 @@ async def determine_voice(agent: AgentData, executor: ServerExecutor) -> str:
 
     Args:
         agent: The agent data.
-        executor: The ServerExecutor providing the one-shot completion.
+        build_executor: Configure the one-shot completion only on a miss.
 
     Returns:
         The voice alias: exactly the classifier's answer, resolved to a
@@ -120,6 +123,7 @@ async def determine_voice(agent: AgentData, executor: ServerExecutor) -> str:
         agent_name=agent.name, agent_description=agent.description
     )
     messages = [ConversationRecord(role=ConversationRole.USER, content=prompt)]
+    executor = await build_executor()
     response = await executor.invoke_model(messages)
     gender = parse_gender_from_xml(str(response.content))
 

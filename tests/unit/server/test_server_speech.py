@@ -758,6 +758,52 @@ def _voiced_config(tmp_path: Path) -> ConfigManager:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gender", ["male", "auto"])
+async def test_agent_speech_only_builds_a_model_on_a_classifier_miss(tmp_path, gender):
+    """Exercise the real resolver, alias cache, descriptor and synthesis cascade."""
+    from collections import OrderedDict
+
+    from local_operator import settings_io
+    from local_operator.server.utils import speech_utils
+
+    config = _voiced_config(tmp_path)
+    settings_io.write_setting(config, settings_io.BY_KEY["speech.voice.gender"], gender)
+    store = _speech_store(tmp_path)
+    registry = MagicMock()
+    agent = _agent()
+    registry.get_agent.return_value = agent
+    client = _credentialed_client()
+
+    async def speak() -> str:
+        response = await create_agent_speech(
+            agent.id, _agent_speech_request(), client, registry, store, config, _env_config()
+        )
+        assert response.status_code == 200 and response.body == b"audio_data"
+        return client.create_speech_response.call_args.kwargs["voice_descriptor"]["gender"]
+
+    with (
+        patch.object(speech_utils, "_GENDER_CACHE", OrderedDict()),
+        patch("local_operator.server.routes.speech.configure_model") as configure,
+        patch("local_operator.server.routes.speech.ServerExecutor") as executor,
+    ):
+        classify = AsyncMock(
+            side_effect=[
+                SimpleNamespace(content=f"<gender>{g}</gender>") for g in ("female", "male")
+            ]
+        )
+        executor.return_value.invoke_model = classify
+        expected = "female" if gender == "auto" else "male"
+        assert await speak() == expected
+        assert await speak() == expected
+        calls = 1 if gender == "auto" else 0
+        assert configure.call_count == executor.call_count == classify.await_count == calls
+
+        agent.description = "A different persona"
+        assert await speak() == "male"
+        assert configure.call_count == executor.call_count == classify.await_count == calls * 2
+
+
+@pytest.mark.asyncio
 async def test_create_agent_speech_uses_the_elevenlabs_contract(tmp_path):
     """The descriptor is sent; no legacy provider/voice/speed/instructions ride along.
 

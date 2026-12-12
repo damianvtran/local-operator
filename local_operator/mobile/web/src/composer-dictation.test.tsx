@@ -7,7 +7,7 @@
 // provenance. happy-dom has no MediaRecorder or getUserMedia, so both are
 // stubbed here — which is exactly the seam the design says cannot be
 // unit-proven end to end (QA owns the real-engine cell).
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
@@ -118,19 +118,23 @@ function projection(): SessionProjection {
 	} as unknown as SessionProjection;
 }
 
-function renderComposer() {
-	return render(
+function composer(pid = "p1") {
+	return (
 		<Composer
 			ended={false}
-			pid="p1"
+			pid={pid}
 			projection={projection()}
 			onOpenModels={() => {}}
 			onReturnToModels={() => {}}
 			onOpenEffort={() => {}}
 			effortOpen={false}
 			onCloseEffort={() => {}}
-		/>,
+		/>
 	);
+}
+
+function renderComposer() {
+	return render(composer());
 }
 
 function field(): HTMLTextAreaElement {
@@ -221,6 +225,91 @@ describe("mic visibility", () => {
 	it("is shown when a path is available and the browser can record", () => {
 		renderComposer();
 		expect(screen.getByRole("button", { name: "start voice input" })).toBeTruthy();
+	});
+});
+
+describe("microphone acquisition", () => {
+	function holdPermission() {
+		let grant!: (stream: unknown) => void;
+		getUserMedia.mockReturnValueOnce(new Promise((resolve) => { grant = resolve; }));
+		return grant;
+	}
+
+	it("keeps the first request and its first chunk when tapped again during startup", async () => {
+		const grant = holdPermission();
+		renderComposer();
+		const mic = screen.getByRole("button", { name: "start voice input" });
+		expect(getUserMedia).not.toHaveBeenCalled();
+		fireEvent.click(mic);
+		expect(getUserMedia).toHaveBeenCalledOnce();
+		fireEvent.click(mic);
+		const stream = { getTracks: () => [{ stop: trackStop }] };
+		grant(stream);
+		await screen.findByRole("button", { name: "stop and transcribe" });
+		expect(getUserMedia).toHaveBeenCalledOnce();
+		expect(FakeRecorder.instances[0].stream).toBe(stream);
+		FakeRecorder.instances[0].emitChunk("first");
+		fireEvent.click(screen.getByRole("button", { name: "stop and transcribe" }));
+		await waitFor(() => expect(mockedTranscribe).toHaveBeenCalledOnce());
+		expect(await mockedTranscribe.mock.calls[0][0].text()).toBe("first");
+		expect(trackStop).toHaveBeenCalledOnce();
+	});
+
+	it.each(["unmount", "conversation switch"])("releases a late grant after %s without starting capture", async (action) => {
+		const grant = holdPermission();
+		const view = renderComposer();
+		fireEvent.click(screen.getByRole("button", { name: "start voice input" }));
+		if (action === "unmount") view.unmount();
+		else view.rerender(composer("p2"));
+		grant({ getTracks: () => [{ stop: trackStop }] });
+		await waitFor(() => expect(trackStop).toHaveBeenCalledOnce());
+		expect(FakeRecorder.instances).toHaveLength(0);
+	});
+
+	it("discards a late grant after a send without disturbing the retry", async () => {
+		const grant = holdPermission();
+		renderComposer();
+		fireEvent.change(field(), { target: { value: "typed" } });
+		fireEvent.click(screen.getByRole("button", { name: "start voice input" }));
+		fireEvent.click(screen.getByRole("button", { name: "send" }));
+		const current = await startRecording();
+		const lateStop = vi.fn();
+		grant({ getTracks: () => [{ stop: lateStop }] });
+		await waitFor(() => expect(lateStop).toHaveBeenCalledOnce());
+		expect(FakeRecorder.instances).toEqual([current]);
+		expect(trackStop).not.toHaveBeenCalled();
+	});
+
+	it("releases a failed recorder start and permits another press", async () => {
+		const start = vi.spyOn(FakeRecorder.prototype, "start").mockImplementationOnce(() => {
+			throw new DOMException("start failed", "NotSupportedError");
+		});
+		try {
+			renderComposer();
+			fireEvent.click(screen.getByRole("button", { name: "start voice input" }));
+			await waitFor(() => expect(trackStop).toHaveBeenCalledOnce());
+			expect(mockedTranscribe).not.toHaveBeenCalled();
+			expect((await startRecording()).state).toBe("recording");
+		} finally {
+			start.mockRestore();
+		}
+	});
+
+	it("ignores a cancelled recorder's queued events after a retry", async () => {
+		renderComposer();
+		const old = await startRecording();
+		const queuedStop = old.onstop;
+		old.onstop = null;
+		fireEvent.click(screen.getByRole("button", { name: "cancel recording" }));
+		const current = await startRecording();
+		current.emitChunk("new");
+		old.emitChunk("discarded");
+		queuedStop?.();
+		expect(trackStop).toHaveBeenCalledOnce();
+		expect(mockedTranscribe).not.toHaveBeenCalled();
+		fireEvent.click(screen.getByRole("button", { name: "stop and transcribe" }));
+		await waitFor(() => expect(mockedTranscribe).toHaveBeenCalledOnce());
+		expect(await mockedTranscribe.mock.calls[0][0].text()).toBe("new");
 	});
 });
 
@@ -520,10 +609,14 @@ describe("empty transcript, discards and cancels", () => {
 			expect(screen.getByRole("button", { name: "start voice input" })).toBeTruthy(),
 		);
 
-		// The late answer is dropped: the abort was a discard, not a pause.
-		held!({ text: "too late", provider: "radient", model: null, path: "provider_stt_radient" });
-		await new Promise((r) => setTimeout(r, 0));
+		// The late answer is still dropped after the next take has started.
+		const current = await startRecording();
+		await act(async () => {
+			held!({ text: "too late", provider: "radient", model: null, path: "provider_stt_radient" });
+		});
 		expect(field().value).toBe("");
+		expect(current.state).toBe("recording");
+		expect(screen.getByRole("button", { name: "stop and transcribe" })).toBeTruthy();
 	});
 });
 
