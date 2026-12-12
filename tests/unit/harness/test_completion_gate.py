@@ -359,6 +359,8 @@ class TestBuildWarmCompletionAuditPrompt:
             "The remaining defects have been fixed.",
             "Every unresolved bug was addressed and closed.",
             "No errors remain. I fixed the remaining issues.",
+            "There is no pending payment left on the account.",
+            "Unrelated optional forms were not submitted.",
         ],
     )
     def test_ignores_volitional_closure_and_resolved_issue_mentions(self, text: str) -> None:
@@ -402,6 +404,9 @@ class TestBuildWarmCompletionAuditPrompt:
                 "The bubble move is probably unsaved; press Ctrl+S to persist it.",
                 "unsaved",
             ),
+            ("Both orders remain in pending payment status.", "pending payment"),
+            ("The final enrollment form is still unsubmitted.", "unsubmitted"),
+            ("The booking is still pending confirmation.", "still pending"),
         ],
     )
     def test_still_catches_live_or_negated_defects_and_inability(

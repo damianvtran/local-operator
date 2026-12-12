@@ -3515,8 +3515,8 @@ class TestMatchedEvaluationHooks:
         )
         assert cfg_defaults.warm_audit_rounds == 1
         assert cfg_defaults.warm_audit_only_on_caveats is False
-        assert cfg_defaults.warm_audit_max_requests == 6
-        assert cfg_defaults.warm_audit_clean_max_requests == 4
+        assert cfg_defaults.warm_audit_max_requests == 14
+        assert cfg_defaults.warm_audit_clean_max_requests == 10
 
         for bad_rounds in (-1, 3, True, False):
             with pytest.raises(ValidationError):
@@ -3620,7 +3620,7 @@ class TestMatchedEvaluationHooks:
             main(["--config", str(cfg_default_path), "--warm-audit-clean-max-requests", "99"]) == 2
         )
         assert [c.warm_audit_rounds for c in seen_configs] == [1, 0, 0, 2]
-        assert [c.warm_audit_clean_max_requests for c in seen_configs] == [4, 4, 4, 3]
+        assert [c.warm_audit_clean_max_requests for c in seen_configs] == [10, 10, 10, 3]
         assert [c.warm_audit_only_on_caveats for c in seen_configs] == [False, False, False, True]
 
     @pytest.mark.asyncio
@@ -5316,3 +5316,68 @@ class TestMatchedEvaluationHooks:
         assert calls == [("sdk", False)]
         assert outcome["status"] == "failed"
         assert "internal prompt bug" in str(outcome.get("error", ""))
+
+    @pytest.mark.asyncio
+    async def test_convergence_steer_fires_before_wrapup_steer_on_long_episodes(
+        self, tmp_path: Path
+    ) -> None:
+        steers: list[str] = []
+
+        class SlowSteerFake(FakeSession):
+            def steer(self, text: str, **_kwargs: Any) -> None:
+                steers.append(text)
+
+            async def prompt(
+                self,
+                text: str,
+                images: Sequence[ImageContent] | None = None,
+                **_kwargs: Any,
+            ) -> None:
+                del text, images
+                self._is_streaming = True
+                await asyncio.sleep(0.18)
+                self._is_streaming = False
+                msg = Message(
+                    role="assistant", content=[TextContent(text="Done.")], stop_reason="stop"
+                )
+                self.emit_event(MessageEndEvent(message=msg))
+                self.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = SlowSteerFake(on_prompt=lambda *_a, **_k: None)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "convergence_steer",
+            wall_s=0.30,
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: b"",
+            convergence_steer_lead_s=0.25,
+            min_wall_for_convergence_steer_s=0.20,
+            wrapup_steer_lead_s=0.18,
+            min_wall_for_wrapup_steer_s=0.20,
+        )
+        assert outcome["status"] == "completed"
+        assert len(steers) == 2
+        assert "Time check" in steers[0]
+        assert "Approaching time limit" in steers[1]
+
+    def test_kickoff_prompt_includes_ask_guidance_only_when_ask_dir_configured(
+        self, tmp_path: Path
+    ) -> None:
+        without_ask = build_kickoff_prompt(_base_config(tmp_path / "no_ask"))
+        with_ask = build_kickoff_prompt(
+            _base_config(tmp_path / "with_ask", ask_dir=str(tmp_path / "ask_dir"))
+        )
+        assert "clarify instead of guessing" not in without_ask
+        assert "clarify instead of guessing" in with_ask
+        assert "contact-sheet grid" in without_ask
+        assert "in place" in without_ask

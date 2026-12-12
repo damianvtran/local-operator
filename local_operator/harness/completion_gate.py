@@ -324,6 +324,17 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
         False,
     ),
+    # Uncompleted final transactions/submissions left pending or unconfirmed
+    # (guarded against negations like "no pending payment" or restraint subjects).
+    (
+        re.compile(
+            r"\b(?:pending\s+payment|still\s+pending|unsubmitted|"
+            r"not\s+(?:submitted|confirmed|booked|enrolled|paid))\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+    ),
     # Explicit remaining/unresolved defect callouts (guarded against resolved
     # references in detect_self_reported_caveats) and handoff "To finish:" cues.
     (
@@ -483,13 +494,14 @@ def build_warm_completion_audit_prompt(
             [
                 (
                     "1. Verify persisted deliverables first: run ONE compound check of actual "
-                    "saved outputs (exact requested paths/in-place updates, formats/values/errors, "
-                    f"live app/browser state{visual_clause}) against EVERY requirement."
+                    "saved outputs (exact paths/in-place updates, untouched constrained files, "
+                    f"values/formulas/errors, live app/browser state{visual_clause}) against "
+                    "EVERY requirement."
                 ),
                 (
-                    "2. Fix, do not caveat: fix any unmet requirement, partial update, stale "
-                    "graphic/chart/formula/field, unpersisted state, visual artifact, or wrong "
-                    "filename now and re-verify instead of caveating it."
+                    "2. Fix, do not caveat: finish any pending submission/payment/confirmation "
+                    "and fix any unmet requirement, partial update, stale chart/formula/field, "
+                    "unpersisted state, visual defect, or wrong filename now and re-verify."
                 ),
                 ("3. Conclude concisely once your check confirms every requirement passes."),
             ]
@@ -499,15 +511,16 @@ def build_warm_completion_audit_prompt(
             [
                 (
                     "1. Fast exit if already verified: if you ALREADY ran a direct check of "
-                    "every requested deliverable and constraint after your final edit/action "
-                    "and every requirement passed, reply concisely now with no tool calls."
+                    "every requested deliverable, exact in-place filename, final submission/"
+                    "confirmation, and constraint after your final edit/action and all passed, "
+                    "reply concisely now with no tool calls."
                 ),
                 (
                     "2. Otherwise verify & fix now: run ONE compact compound check of actual "
-                    "saved outputs (exact requested paths/in-place updates, formats/values/errors, "
-                    f"live app/browser state{visual_clause}) against EVERY requirement; fix any "
-                    "unmet item, stale output, visual defect/overlap, unpersisted state, or "
-                    "wrong filename and re-verify instead of caveating it."
+                    "saved outputs (exact paths/in-place updates, untouched constrained files, "
+                    f"values/errors, live app/browser state{visual_clause}) against EVERY "
+                    "requirement; finish any pending action and fix any unmet item, stale "
+                    "output, visual defect/overlap, unpersisted state, or wrong filename now."
                 ),
             ]
         )
