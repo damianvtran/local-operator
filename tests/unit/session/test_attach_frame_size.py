@@ -61,7 +61,11 @@ from local_operator.mobile.attach_client import (
 )
 from local_operator.mobile.types import SessionProjection, SubagentRow
 from local_operator.session.attached import AttachedSession
-from local_operator.session.attention import REASON_WIRE_CHARS, AttentionStore, provisional_anchor
+from local_operator.session.attention import (
+    REASON_WIRE_CHARS,
+    AttentionStore,
+    provisional_anchor,
+)
 from local_operator.session.frontend_state import (
     _DERIVED_STATE_LABELS,
     _MODEL_CATALOGUE_LINE_LIMIT,
