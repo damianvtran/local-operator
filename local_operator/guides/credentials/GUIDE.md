@@ -153,6 +153,22 @@ original — still works and is still the right tool when you have a plaintext
 copy to compare with. The fingerprint is for when you do not: it answers the
 same question with no value-bearing pipeline to get wrong.
 
+## Removing a named credential
+
+Use `secret(op="delete", name="NAME")` when the user asks you to remove a
+credential. The tool shows a one-time approval through the normal approvals
+mechanism, even if routine approvals are set to Auto. Do not ask the user to
+run `/credential` or send a separate `ask` for consent. Nothing is removed if
+the approval is declined or no one can answer it; don't retry that deletion via
+a shell command.
+
+A session credential (including one entered with `/credential`) and a saved
+credential are separate copies. Use `scope="session"` to remove the current
+session's copy only, or `scope="stored"` for the encrypted local store. If the
+name exists in both and the user's request does not identify which, clarify the
+scope before requesting approval. This does not revoke the credential with its
+provider or remove provider-managed sign-ins.
+
 ## When a human has to see the bytes
 
 The path set aside for that is `--reveal`, at a terminal:

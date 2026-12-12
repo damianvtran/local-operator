@@ -675,6 +675,19 @@
         "team_bridge/integrations.py": 2
       }
     },
+    "wire.credential_delete": {
+      "reason": "Credential deletion consent rendered in-process by secrets/approval_copy.py; the approval detail and terminal prompt carry finished text, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/secrets/approval_copy.py",
+          "symbol": "delete_detail / delete_confirmation",
+          "note": "each key is rendered with _t before secret_tool raises the approval with a string detail or session_factory prints the terminal question"
+        }
+      ],
+      "references": {
+        "secrets/approval_copy.py": 5
+      }
+    },
     "wire.hub_pull": {
       "reason": "Hub pull and Team subscription consent copy rendered in-process by hub_org/consent.py; the queued questions, option labels and descriptions carry finished strings, never catalogue keys",
       "render_points": [

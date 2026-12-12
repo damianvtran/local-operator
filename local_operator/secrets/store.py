@@ -47,6 +47,7 @@ from local_operator.secrets.crypto import (
 from local_operator.secrets.errors import (
     IncompatibleStore,
     InvalidSecretName,
+    SecretChanged,
     SecretCorrupt,
     SecretExists,
     SecretNotFound,
@@ -277,6 +278,15 @@ class SecretRecord:
     updated_at: float
     last_used_at: float | None
     origin: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class SecretDeleteTarget:
+    """Host-held identity of one approved record version, never its value."""
+
+    name: str
+    record_id: str
+    nonce: bytes
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -1404,10 +1414,28 @@ class SecretStore:
                     connection.execute("ROLLBACK")
                 raise
 
+    def prepare_delete(self, name: str) -> SecretDeleteTarget:
+        """Pin the canonical name to the exact version about to be shown for approval."""
+        canonical = validate_name(name)
+        _validate_role(canonical, "agent")
+        with closing(self._open(for_write=False)) as connection:
+            row = self._row_for(connection, canonical)
+            record, _ = self._decode(row)
+            return SecretDeleteTarget(record.name, record.record_id, bytes(row[4]))
+
     def delete(
-        self, name: str, *, role: str = "agent", session_id: str | None = None
+        self,
+        name: str,
+        *,
+        role: str = "agent",
+        session_id: str | None = None,
+        expected: SecretDeleteTarget | None = None,
     ) -> SecretRecord:
         """Remove a secret, returning what was removed.
+
+        With ``expected``, check the approved identity and update revision under
+        the same write lock as the DELETE. Re-reading outside this transaction
+        would leave a race where another session could replace the credential.
 
         ``role`` re-asserts the namespace rule here too, and this is the
         destructive half of the boundary: a delete is unrecoverable (the
@@ -1424,7 +1452,15 @@ class SecretStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 self._guard_key_epoch(connection)
-                record, _ = self._decode(self._row_for(connection, canonical))
+                row = self._row_for(connection, canonical)
+                record, _ = self._decode(row)
+                # Re-sealing uses a fresh nonce, including a same-name update
+                # at the same clock tick. Retrieval does not change the nonce.
+                if (
+                    expected is not None
+                    and SecretDeleteTarget(record.name, record.record_id, bytes(row[4])) != expected
+                ):
+                    raise SecretChanged("The saved credential changed while awaiting approval.")
                 connection.execute("DELETE FROM secrets WHERE id = ?", (record.record_id,))
                 audit.append(
                     connection,

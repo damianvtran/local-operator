@@ -51,7 +51,7 @@ async def test_short_post_on_a_roomy_card_allows_in_one_key() -> None:
         pending = asyncio.ensure_future(_gate(session)(COMMUNITY_POST_GATE, _card_text("hi all")))
         await _wait_prompt(pilot, app)
         card = app.query(ApprovalPrompt).first()
-        assert not card._post_unread()
+        assert not card._detail_unread()
         await pilot.press("y")
         assert await asyncio.wait_for(pending, 3) is True
 
@@ -121,7 +121,7 @@ async def test_roomy_card_names_the_hidden_rows_and_the_key() -> None:
         pending = asyncio.ensure_future(_gate(session)(COMMUNITY_POST_GATE, _card_text(LONG)))
         await _wait_prompt(pilot, app)
         card = app.query(ApprovalPrompt).first()
-        assert card._post_unread()
+        assert card._detail_unread()
         assert any("v reads it all" in row for row in card.render_lines_for_test())
         await pilot.press("v")
         await _settle(pilot)

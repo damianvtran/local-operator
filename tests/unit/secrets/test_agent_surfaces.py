@@ -16,11 +16,13 @@ import shlex
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import local_operator
+from local_operator.harness.approval import CREDENTIAL_DELETE_GATE
 from local_operator.harness.types import AbortSignal, ToolContext
 from local_operator.redaction_shapes import REDACTION_MARKER
 from local_operator.secrets.promote import promote_session_credential
@@ -90,6 +92,19 @@ async def _call(op: str, **kwargs: object):
     return await execute_secret("call-1", {"op": op, **kwargs}, AbortSignal(), None, ToolContext())
 
 
+def test_published_secret_tool_explains_deletion_without_a_second_prompt(isolated: Path) -> None:
+    """Keep the approved path discoverable after compacting the eager schema."""
+    from local_operator.tools.registry import create_tools
+
+    (tool,) = create_tools(ToolContext(), ["secret"])
+    assert "one-time approval" in tool.description and "not /credential or ask" in tool.description
+    properties = tool.parameters["properties"]
+    assert "delete" in properties["op"]["enum"]
+    assert properties["scope"]["enum"] == ["session", "stored"]
+    assert tool.parameters["required"] == ["op"]
+    assert tool.parameters["additionalProperties"] is False
+
+
 @pytest.mark.asyncio
 async def test_store_then_retrieve_never_returns_the_value(isolated: Path) -> None:
     """The whole inversion: retrieve confirms and instructs, and does not tell."""
@@ -145,10 +160,193 @@ async def test_store_refuses_to_overwrite_and_update_replaces(isolated: Path) ->
 
 @pytest.mark.asyncio
 async def test_delete_removes_and_missing_name_is_rejected(isolated: Path) -> None:
-    await _call("store", name="K", value="v")
-    assert not (await _call("delete", name="K")).is_error
+    from local_operator.secrets.access import open_store
+
+    value_marker = "disposable-test-value"
+    await _call("store", name="K", value=value_marker)
+    refused = await _call("delete", name="K")
+    assert refused.is_error
+    assert refused.details is not None and refused.details["code"] == "approval_unavailable"
+    assert open_store().describe("K").name == "K"
+
+    async def approve(title: str, card: str) -> bool:
+        assert title == CREDENTIAL_DELETE_GATE
+        assert "'K'" in card and "encrypted credential store" in card
+        assert value_marker not in card
+        assert open_store().describe("K").name == "K", "nothing was removed before consent"
+        return True
+
+    result = await execute_secret(
+        "remove-k", {"op": "delete", "name": "K"}, context=ToolContext(person_approval=approve)
+    )
+    assert not result.is_error, result.text
     assert (await _call("retrieve", name="K")).is_error
     assert (await _call("retrieve")).is_error, "a name is required"
+
+
+@pytest.mark.asyncio
+async def test_legacy_markdown_approval_renders_the_complete_literal_name(isolated: Path) -> None:
+    from markdown_it import MarkdownIt
+
+    from local_operator.secrets.access import open_store
+
+    name = "/fixture/[VISIBLE](https://example.invalid/UNSEEN)`__KEY__"
+    store = open_store(create=True)
+    store.set(name, b"saved-dummy")
+
+    async def decline(title: str, card: str) -> bool:
+        assert title == CREDENTIAL_DELETE_GATE
+        inline = [part for token in MarkdownIt().parse(card) for part in (token.children or [])]
+        assert not any(part.type in ("link_open", "strong_open") for part in inline)
+        assert [part.content for part in inline if part.type == "code_inline"] == [
+            "'/fixture/[VISIBLE](https://example.invalid/UNSEEN)\\x60__KEY__'"
+        ]
+        return False
+
+    result = await execute_secret(
+        "literal-name",
+        {"op": "delete", "name": name},
+        context=ToolContext(person_approval=decline),
+    )
+    assert result.is_error and store.describe(name).name == name
+
+
+@pytest.mark.asyncio
+async def test_rtl_terminal_keeps_the_whole_quoted_target_together(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from local_operator import session_factory
+    from local_operator.i18n import catalogues
+    from local_operator.i18n.text import set_active_locale
+    from local_operator.secrets.access import open_store
+
+    class Terminal:
+        def isatty(self) -> bool:
+            return True
+
+    namespace = "wire.credential_delete"
+    assert namespace not in catalogues.wire_bundle("ur")["namespaces"]
+    messages = catalogues.load_catalogue("ur", namespace)
+
+    def deny(prompt: str) -> str:
+        assert prompt == messages[f"{namespace}.card.confirm"] + " [y/N] "
+        return "n"
+
+    set_active_locale("ur")
+    monkeypatch.setattr(sys, "stdin", Terminal())
+    monkeypatch.setattr(session_factory, "_fullscreen_app_owns_terminal", lambda: False)
+    monkeypatch.setattr("builtins.input", deny)
+    name = "/team/DEMO_KEY.v2"
+    store = open_store(create=True)
+    store.set(name, b"saved-dummy")
+    result = await execute_secret(
+        "rtl-decline",
+        {"op": "delete", "name": name},
+        context=ToolContext(person_approval=session_factory._make_request_approval(True)),
+    )
+    assert result.is_error
+    assert (
+        capsys.readouterr().out
+        == messages[f"{namespace}.card.stored"].replace("{name}", f"\u2066`{name!r}`\u2069") + "\n"
+    )
+    assert store.describe(name).name == name
+
+
+@pytest.mark.asyncio
+async def test_delete_infers_session_only_copy_without_creating_a_store(isolated: Path) -> None:
+    from local_operator.secrets.keys import store_path
+
+    variables = VariableStore()
+    variables.store_credential("Demo key", "disposable")
+    journal: list[tuple[str, str]] = []
+
+    async def approve(title: str, card: str) -> bool:
+        assert title == CREDENTIAL_DELETE_GATE
+        assert "'DEMO_KEY'" in card and "this session only" in card
+        assert variables.credential_names() == ["DEMO_KEY"]
+        return True
+
+    def announce(name: str, *, action: str, replaced: bool) -> None:
+        assert not replaced
+        journal.append((name, action))
+
+    result = await execute_secret(
+        "forget-one",
+        {"op": "delete", "name": "demo key"},
+        context=ToolContext(
+            variables=variables,
+            request_approval=approve,
+            journal_credential=announce,
+        ),
+    )
+    assert not result.is_error, result.text
+    assert variables.credential_names() == []
+    assert journal == [("DEMO_KEY", "forgot")]
+    assert not store_path().exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_does_not_guess_the_scope(isolated: Path) -> None:
+    from local_operator.secrets.access import open_store
+
+    store = open_store(create=True)
+    store.set("DEMO_KEY", b"saved-dummy")
+    variables = VariableStore()
+    variables.store_credential("DEMO_KEY", "session-dummy")
+
+    async def unexpected(*args):
+        pytest.fail("a missing or ambiguous target should not raise an approval")
+
+    result = await execute_secret(
+        "ambiguous",
+        {"op": "delete", "name": "DEMO_KEY"},
+        context=ToolContext(variables=variables, person_approval=unexpected),
+    )
+    assert result.is_error and result.details is not None
+    assert result.details["code"] == "scope_required"
+    assert variables.credential_names() == ["DEMO_KEY"]
+    assert store.describe("DEMO_KEY").name == "DEMO_KEY"
+    missing = await execute_secret(
+        "missing",
+        {"op": "delete", "name": "ABSENT"},
+        context=ToolContext(variables=variables, person_approval=unexpected),
+    )
+    assert missing.is_error and "ABSENT" in missing.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["session", "stored"])
+async def test_approval_cannot_remove_a_replaced_version(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    from local_operator.secrets import store as store_module
+    from local_operator.secrets.access import open_store
+
+    name = "DEMO_KEY"
+    # A timestamp-based version check would accept this same-tick update.
+    monkeypatch.setattr(store_module, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
+    store = open_store(create=True)
+    store.set(name, b"saved-dummy")
+    variables = VariableStore()
+    variables.store_credential(name, "session-dummy")
+
+    async def update_and_approve(_title: str, _card: str) -> bool:
+        if scope == "stored":
+            store.update(name, b"rotated-saved-dummy")
+        else:
+            variables.store_credential(name, "rotated-session-dummy")
+        return True
+
+    result = await execute_secret(
+        "stale",
+        {"op": "delete", "name": name, "scope": scope},
+        context=ToolContext(variables=variables, person_approval=update_and_approve),
+    )
+    assert result.is_error and result.details is not None
+    assert result.details["code"] == "target_changed"
+    assert variables.credential_names() == [name]
+    assert store.describe(name).name == name
+    assert not any(row.event == "delete" for row in store.audit_entries())
 
 
 @pytest.mark.asyncio

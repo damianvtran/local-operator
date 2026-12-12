@@ -325,6 +325,12 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "the finished question and option labels as plain strings, never a "
         "catalogue key"
     ),
+    # The localized delete copy took hi's eager total to 78,726 B, above
+    # 77,824 B. No client resolves these keys; only the host renders them.
+    "wire.credential_delete": (
+        "Credential deletion consent rendered in-process by secrets/approval_copy.py; "
+        "the approval detail and terminal prompt carry finished text, never a catalogue key"
+    ),
     # Deferred rather than raising the eager total ceiling (PR #5093, merge
     # gate run 48614010868): hi reached 78,269 B against 77,824 B, and this
     # namespace accounts for 1,955 B. The host renders both consent cards

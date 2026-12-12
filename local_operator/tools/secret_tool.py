@@ -70,14 +70,11 @@ class SecretParams(BaseModel):
         "delete",
         "vault_resolve",
         "vault_share",
-    ] = Field(description="retrieve makes a secret usable without returning its value.")
-    name: str | None = Field(default=None, description="Secret name (required except for list).")
-    value: str | None = Field(
-        default=None, description="The secret (store/update). Only a value you already hold."
-    )
-    description: str | None = Field(
-        default=None, description="What it is for; shown in list. Not secret."
-    )
+    ]
+    name: str | None = None
+    scope: Literal["session", "stored"] | None = None
+    value: str | None = None
+    description: str | None = None
     vault_id: str | None = Field(
         default=None,
         description=(
@@ -180,19 +177,14 @@ def _vault_gate_open() -> bool:
         return False
 
 
-#: The tool description IS the interface — the only guidance a model reliably
-#: reads — so it states WHEN to reach for this, not merely what it does. It is
-#: also schema that ships on EVERY request in every session and subagent (the
-#: footprint ladder), so each clause has to earn its tokens: the store-a-
-#: credential-when-it-is-handed-over nudge and "retrieve NEVER returns the
-#: value" change behaviour and stay; the rationale and the how-to-use mechanics
-#: (bash/eval forms, when not to store) live in `guide://credentials`, which
-#: costs nothing until it is read.
+#: The recommendation roster takes only the first sentence. Keep the local
+#: encrypted-store purpose there so local credential work isn't routed to Vault,
+#: even when the full schema also advertises gated Vault operations. The rest is
+#: sent with every published schema; leave the mechanics in guide://credentials.
 _DESCRIPTION = (
     "Store and use secrets in this machine's encrypted store (`lop secret`). "
-    "Store a credential the user hands you or one outliving this session, with a "
-    "description so it is findable; a non-technical user uses /credential. retrieve NEVER "
-    "returns the value. Never echo, save or commit one."
+    "Store supplied or long-lived ones with a description. Retrieve never returns values. "
+    "Never expose them. Call delete (session/stored) for one-time approval, not /credential or ask."
 )
 
 
@@ -219,16 +211,12 @@ def _describe_secret_approval(args: dict[str, Any], _cwd: str) -> str:
 
 
 def _secret_call_approval_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
-    """Per-call tier: ``vault_share`` owns its own metadata-only confirmation gate.
+    """Self-gated verbs first resolve the target, then raise one exact card.
 
-    Returning ``"read"`` for ``vault_share`` prevents the outer loop from
-    double-prompting with a generic card before ``_op_vault_share`` resolves
-    ``source_store`` and runs its own confirmation gate (mandatory person-only
-    ``VAULT_SHARE_GATE`` for persistent ``lop secret`` credentials; default-on
-    write-tier confirmation for session credentials). Mirrors
-    ``team_bridge.tool``'s ``community_post`` pattern.
+    There is no mutation in a self-gated verb before its own confirmation. A
+    generic write-tier card would double-prompt, and auto mode can bypass it.
     """
-    if str(args.get("op") or "") == "vault_share":
+    if str(args.get("op") or "") in ("delete", "vault_share"):
         return "read"
     return "write"
 
@@ -263,10 +251,8 @@ def build_secret_tool(context: ToolContext) -> AgentTool | None:
         label="Secret",
         description=_DESCRIPTION + (_VAULT_CLAUSE if vault_open else ""),
         parameters=_vault_schema(SecretParams.model_json_schema(), vault_open),
-        # write tier: store/update/delete mutate a durable, encrypted store the
-        # operator owns, and `delete` is irreversible — the value is kept
-        # nowhere else. `retrieve` is a read, but the approval tier is per tool
-        # rather than per verb and the safe direction is to prompt.
+        # Store/update mutate durable data. Delete and vault_share prepare
+        # their own exact approvals instead of taking the generic write gate.
         approval_tier="write",
         call_approval_tier=_secret_call_approval_tier,
         describe_approval=_describe_secret_approval,
@@ -311,7 +297,7 @@ async def execute_secret(
     """Dispatch one ``secret`` verb against the encrypted store."""
     from local_operator.tools.builtin import _error, _text
 
-    del signal, on_update
+    del on_update
     if args.get("op") == "vault_resolve":
         from local_operator.vault_agent.resolve import (
             PAYMENT_CARD_RESOLVE_REFUSED,
@@ -335,6 +321,10 @@ async def execute_secret(
 
         return _validation_error(tool_call_id, "secret", exc)
 
+    if params.scope is not None and params.op != "delete":
+        return _error(  # i18n: ignore model-facing tool argument validation
+            tool_call_id, "secret", "'scope' is only supported for 'delete'."
+        )
     if params.op == "vault_resolve":
         return await _op_vault_resolve(tool_call_id, params, context)
     if params.op == "vault_share":
@@ -366,6 +356,8 @@ async def execute_secret(
         )
 
     try:
+        if params.op == "delete":
+            return await _op_delete(tool_call_id, name, params.scope, signal, context)
         # `create=True` only for the verb that legitimately creates a store.
         # A `retrieve` against a store that does not exist must say so rather
         # than initialise an empty one and then report the secret missing —
@@ -416,9 +408,9 @@ async def execute_secret(
             # the one trail the operator relies on. Existence is the whole
             # question this verb answers.
             #
-            # The store's `role` defaults to "agent" on describe/delete, so this
-            # agent surface cannot inspect or remove a `LOP_PROVIDER_*` row — the
-            # same boundary `set`/`get` enforce. Nothing is passed here on
+            # The store's `role` defaults to "agent" on describe, so this agent
+            # surface cannot inspect a `LOP_PROVIDER_*` row — the same boundary
+            # `set`/`get` and the delete path enforce. Nothing is passed here on
             # purpose: defaulting to the restrictive side means a future verb
             # added without a role argument is denied rather than served.
             record = store.describe(name)
@@ -443,14 +435,6 @@ async def execute_secret(
                 "secret",
                 "\n".join(lines),
                 details={"op": "describe", "name": record.name},
-            )
-        if params.op == "delete":
-            store.delete(name, session_id=session_id())
-            return _text(
-                tool_call_id,
-                "secret",
-                f"Deleted {name}. The value is not recoverable.",
-                details={"op": "delete", "name": name},
             )
         records = store.list()
         # PROVIDER ROWS ARE NOT THE AGENT'S TO ENUMERATE (round-2 review, R2,
@@ -533,6 +517,132 @@ async def execute_secret(
         # it (missing secret, damaged record, store written by a newer runtime,
         # broker down) instead of retrying blindly.
         return _error(tool_call_id, "secret", str(exc))
+
+
+async def _op_delete(
+    tool_call_id: str,
+    name: str,
+    scope: Literal["session", "stored"] | None,
+    signal: AbortSignal | None,
+    context: ToolContext | None,
+) -> ToolResult:
+    """Resolve one local copy by metadata, then confirm before deleting it."""
+    from local_operator.harness.approval import (
+        CREDENTIAL_DELETE_GATE,
+        ApprovalUnavailableError,
+        ask_approval,
+    )
+    from local_operator.harness.bridge_egress import context_is_latched
+    from local_operator.i18n.resolve import locale_direction
+    from local_operator.i18n.text import active_locale
+    from local_operator.paths import config_dir
+    from local_operator.secrets.access import open_store, session_id
+    from local_operator.secrets.approval_copy import delete_detail
+    from local_operator.secrets.errors import SecretChanged, SecretNotFound
+    from local_operator.secrets.keys import store_path
+    from local_operator.session.credential_ops import run_credential_verb
+    from local_operator.tools.builtin import _error, _text
+    from local_operator.variables import normalize_credential_key
+
+    def refused(code: str, text: str) -> ToolResult:
+        # The consent card above this result is localized; receipts feed the model.
+        return _error(tool_call_id, "secret", text, details={"op": "delete", "code": code})
+
+    variables = context.variables if context is not None else None
+    session_record = None
+    if scope != "stored" and variables is not None:
+        key = normalize_credential_key(name)
+        session_record = next((row for row in variables.list_credentials() if row.key == key), None)
+    saved_record = None
+    base = config_dir()
+    if scope != "session" and (session_record is None or store_path(base).exists()):
+        # A session copy can be removed on a machine that has never created an
+        # encrypted store. Do not treat a locked/damaged store as an absent copy.
+        try:
+            saved_record = open_store(base).prepare_delete(name)
+        except SecretNotFound:
+            if session_record is None:
+                raise
+    if session_record is not None and saved_record is not None:
+        return refused(
+            "scope_required",
+            "This credential exists in both the current session and the encrypted store. "
+            "Use scope='session' or scope='stored' to remove one named copy; nothing was removed.",
+        )
+    if saved_record is not None:
+        target = saved_record.name
+    elif session_record is not None:
+        target = session_record.key
+    else:
+        return refused("not_found", f"No session credential named {name!r} was found.")
+    # A single inline-code token preserves the identifier on older Desktop
+    # builds that render approval details as Markdown. Plain surfaces show
+    # the same literal between backticks. Escape internal backticks, format
+    # controls and repeated spaces so even a link-shaped name stays data.
+    label = repr(target).replace("  ", r"\x20\x20").replace("`", r"\x60")
+    display_name = "`" + label + "`"
+    # Keep the entire literal together in RTL prose so slashes and quotes
+    # cannot swap ends. Only our paired controls are live; repr escapes others.
+    if locale_direction(active_locale()) == "rtl":
+        display_name = f"\u2066{display_name}\u2069"
+    card = delete_detail(display_name, stored=saved_record is not None)
+    if context is None or (gate := context.person_approval or context.request_approval) is None:
+        return refused(
+            "approval_unavailable",
+            "Credential removal needs one-time approval from the user. "
+            "No approval surface is available on this run; nothing was removed.",
+        )
+    try:
+        approved = await ask_approval(
+            gate,
+            CREDENTIAL_DELETE_GATE,
+            card,
+            context.job_id,
+            bridge_latched=context_is_latched(context),
+        )
+    except ApprovalUnavailableError as exc:
+        return refused(
+            "approval_unavailable", f"Approval unavailable ({exc.reason}); nothing was removed."
+        )
+    if not approved or (signal is not None and signal.aborted):
+        return refused("not_approved", "Credential removal was not approved; nothing was removed.")
+
+    if saved_record is not None:
+        try:
+            # Do not keep a vault key in the tool's frame while the person
+            # decides. Reopening also rechecks the current store availability.
+            open_store(base).delete(
+                target, session_id=context.session_id or session_id(), expected=saved_record
+            )
+        except (SecretChanged, SecretNotFound):
+            return refused(
+                "target_changed",
+                "The saved credential changed since the prompt; nothing was removed.",
+            )
+        removed_scope = "stored"
+        receipt = f"Deleted {label} from the encrypted credential store on this computer."
+    else:
+        outcome = await run_credential_verb(
+            variables,
+            context.journal_credential,
+            "forget",
+            target,
+            "",
+            expected=session_record,
+        )
+        if not outcome.get("removed"):
+            return refused(
+                "target_changed",
+                "The session credential changed since the prompt; nothing was removed.",
+            )
+        removed_scope = "session"
+        receipt = f"Removed {label} from this session only."
+    return _text(
+        tool_call_id,
+        "secret",
+        receipt,
+        details={"op": "delete", "name": target, "scope": removed_scope},
+    )
 
 
 #: Every Vault-sourced session credential lives under this prefix, whatever name

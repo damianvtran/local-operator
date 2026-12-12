@@ -312,11 +312,16 @@ VAULT_SHARE_GATE = "vault share"
 #: confirmation (or fail closed headless) before outbound egress.
 PLUGIN_SEND_CONFIRM_GATE = "plugin outbound send confirmation"
 
+#: Removing a credential is irreversible even when it is only held in this
+#: session. A standing tool grant is not consent to lose this specific copy.
+CREDENTIAL_DELETE_GATE = "credential delete"
+
 #: Gates no auto mode may answer. A frozenset so a new member is one line.
 _PERSON_ONLY_GATES: frozenset[str] = frozenset(
     {
         ACCOUNT_PROFILE_GATE,
         COMMUNITY_POST_GATE,
+        CREDENTIAL_DELETE_GATE,
         GUARD_CONSENT_GATE,
         VAULT_SHARE_GATE,
         PLUGIN_SEND_CONFIRM_GATE,
@@ -1883,6 +1888,7 @@ __all__ = [
     "CARD_APPROVAL_REFUSED_NOTICE",
     "OPERATOR_AUTHORITY_REQUIRED_NOTICE",
     "OPERATOR_FD_FLAG",
+    "CREDENTIAL_DELETE_GATE",
     "PLUGIN_SEND_CONFIRM_GATE",
     "REARM_KEPT_BY_AUTO_NOTICE",
     "SUPERVISOR_FD_FLAG",

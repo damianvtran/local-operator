@@ -32,6 +32,7 @@ from local_operator import sdk, session_factory
 from local_operator.harness.approval import (
     ACCOUNT_PROFILE_GATE,
     COMMUNITY_POST_GATE,
+    CREDENTIAL_DELETE_GATE,
     GUARD_CONSENT_GATE,
     PLUGIN_SEND_CONFIRM_GATE,
     VAULT_SHARE_GATE,
@@ -54,6 +55,7 @@ from local_operator.session.session import Session
 PERSON_ONLY = [
     ACCOUNT_PROFILE_GATE,
     COMMUNITY_POST_GATE,
+    CREDENTIAL_DELETE_GATE,
     GUARD_CONSENT_GATE,
     PLUGIN_SEND_CONFIRM_GATE,
     VAULT_SHARE_GATE,

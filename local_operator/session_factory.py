@@ -1128,13 +1128,22 @@ def _make_request_approval(
         # emits. An absent stdin has to read the way a pipe does: nobody can be
         # asked. Same guard, and the same reason, as ``exec_startup``'s
         # declaration gate at its ``sys.stdin`` test.
+        from local_operator.harness.approval import (
+            COMMUNITY_POST_GATE,
+            CREDENTIAL_DELETE_GATE,
+            VAULT_SHARE_GATE,
+        )
+
         stdin_is_tty = sys.stdin is not None and sys.stdin.isatty()
         if not stdin_is_tty:
-            print(
-                f"approval required but no tty; run with --yolo to auto-approve "
-                f"(tool '{tool_name}')",
-                file=sys.stderr,
-            )
+            if tool_name != CREDENTIAL_DELETE_GATE:
+                # The credential tool reports this refusal itself; --yolo is
+                # never a remedy for a one-time deletion decision.
+                print(
+                    f"approval required but no tty; run with --yolo to auto-approve "
+                    f"(tool '{tool_name}')",
+                    file=sys.stderr,
+                )
             # Then REFUSE IN A TYPED WAY rather than returning ``False``.
             # Every call site renders a ``False`` as "User denied approval ..."
             # — its copy for a person who answered, which is a lie here: this
@@ -1167,14 +1176,9 @@ def _make_request_approval(
                 tool_name,
             )
             return False
-        from local_operator.harness.approval import (
-            COMMUNITY_POST_GATE,
-            VAULT_SHARE_GATE,
-        )
-
-        if tool_name in (COMMUNITY_POST_GATE, VAULT_SHARE_GATE):
-            # A community post or Vault share card is approved for its EXACT
-            # fields, so the one-line prompt below cannot carry it:
+        if tool_name in (COMMUNITY_POST_GATE, CREDENTIAL_DELETE_GATE, VAULT_SHARE_GATE):
+            # This card is approved for its EXACT fields, so the one-line
+            # prompt below cannot carry it:
             # ``sanitize_prompt_line`` flattens and cuts at 500 characters with
             # no marker, and a ``y`` would then approve fields the person never
             # saw (review R2-1 for community posts, S-3 for Vault share
@@ -1187,13 +1191,19 @@ def _make_request_approval(
             # so a raw-length limit silently dropped the tail of any line with
             # a zero-width joiner, direction mark or soft hyphen (review R3-1).
             card_lines = [
-                sanitize_prompt_line(line, limit=sys.maxsize) for line in description.splitlines()
+                sanitize_prompt_line(
+                    line, limit=sys.maxsize, keep_isolates=tool_name == CREDENTIAL_DELETE_GATE
+                )
+                for line in description.splitlines()
             ]
-            question = (
-                "Publish the community post shown above in full? [y/N] "
-                if tool_name == COMMUNITY_POST_GATE
-                else "Share this secret to Radient Vault as shown above? [y/N] "
-            )
+            if tool_name == COMMUNITY_POST_GATE:
+                question = "Publish the community post shown above in full? [y/N] "
+            elif tool_name == VAULT_SHARE_GATE:
+                question = "Share this secret to Radient Vault as shown above? [y/N] "
+            else:
+                from local_operator.secrets.approval_copy import delete_confirmation
+
+                question = f"{delete_confirmation()} [y/N] "
             try:
                 await asyncio.to_thread(print, "\n".join(card_lines), flush=True)
                 answer = await asyncio.to_thread(
