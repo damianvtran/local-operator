@@ -16,7 +16,8 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -1616,41 +1617,59 @@ def _verify_frame_geometry(data: bytes, frame: Any) -> None:
         )
 
 
-def persist_rescue(root: Path, descriptor: RescueDescriptor) -> Path:
-    """Parent-owned atomic persistence before any prepare/reset side effect."""
+@contextmanager
+def _rescue_slot(root: Path) -> Iterator[int]:
+    # Lock the stable directory, not the inode that promotion replaces. Keep
+    # compare-and-replace/unlink atomic with respect to other parents and sweeps;
+    # no worker RPC or cloud operation runs under this lock.
+    import fcntl
+
+    directory_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        yield directory_fd
+    finally:
+        os.close(directory_fd)
+
+
+def persist_rescue(
+    root: Path, descriptor: RescueDescriptor, *, previous: RescueDescriptor | None = None
+) -> Path:
+    """Claim an empty inbox slot, or promote only our own provisional plan."""
 
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = root / _RESCUE_FILE
     fd, temporary = tempfile.mkstemp(prefix=".rescue-", dir=root)
     try:
-        os.fchmod(fd, 0o600)
-        payload = descriptor.to_canonical_json()
-        view = memoryview(payload)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError("rescue write made no progress")
-            view = view[written:]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.replace(temporary, path)
-        directory_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(fd, 0o600)
+            stream.write(descriptor.to_canonical_json())
+            stream.flush()
+            os.fsync(fd)
+        with _rescue_slot(root) as directory_fd:
+            if previous is None:
+                # Publish a complete file, never even briefly replacing an
+                # interrupted winner's only record of its per-attempt lease.
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    raise SupervisionError(
+                        "episode already has a pending rescue descriptor"
+                    ) from None
+            else:
+                if load_pending_rescue(root) != previous:
+                    raise SupervisionError("provisional rescue descriptor no longer owned")
+                os.replace(temporary, path)
             os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    except Exception:
+    finally:
         try:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
-        raise
     return path
 
 
-def discard_rescue(root: Path) -> None:
+def discard_rescue(root: Path, descriptor: RescueDescriptor) -> None:
     """Remove a descriptor whose every cleanup action was confirmed.
 
     The descriptor is the rescue INBOX: a sweep treats each ``rescue.json`` it
@@ -1668,16 +1687,16 @@ def discard_rescue(root: Path) -> None:
     already-retired obligation and terminate a successor's resources.
     """
 
-    path = root / _RESCUE_FILE
     try:
-        os.unlink(path)
+        with _rescue_slot(root) as directory_fd:
+            # A late sweep may have confirmed an earlier lease, not the
+            # successor that now occupies the same episode directory.
+            if load_pending_rescue(root) != descriptor:
+                return
+            os.unlink(root / _RESCUE_FILE)
+            os.fsync(directory_fd)
     except FileNotFoundError:
         return
-    directory_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
 
 
 def load_pending_rescue(root: Path) -> RescueDescriptor | None:

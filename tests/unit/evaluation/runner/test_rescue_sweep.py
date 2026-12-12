@@ -19,21 +19,29 @@ from local_operator.evaluation.adapters.api import (
     ResolvedSecret,
     SecretRef,
 )
-from local_operator.evaluation.adapters.supervisor import persist_rescue
-from local_operator.evaluation.lifecycle import record_cleanup
+from local_operator.evaluation.adapters.supervisor import (
+    SupervisionError,
+    discard_rescue,
+    load_pending_rescue,
+    persist_rescue,
+)
+from local_operator.evaluation.lifecycle import CleanupPlan, record_cleanup
+from local_operator.evaluation.runner.episode import _provisional_cleanup_plan
 from local_operator.evaluation.runner.rescue_sweep import sweep_rescue_root
 from local_operator.evaluation.runner.secrets import MissingSecret, StaticSecretResolver
 from tests.unit.evaluation.runner.conftest import cleanup_plan, handshake, selector
 
 
-def _descriptor(tmp_path: Path, episode_id: str, *refs: str) -> RescueDescriptor:
+def _descriptor(
+    tmp_path: Path, episode_id: str, *refs: str, plan: CleanupPlan | None = None
+) -> RescueDescriptor:
     tmp_path.mkdir(parents=True, exist_ok=True)
     return RescueDescriptor(
         schema_version=ADAPTER_SCHEMA_VERSION,
         selector=selector(tmp_path),
         handshake=handshake(tmp_path),
         episode_id=episode_id,
-        cleanup_plan=cleanup_plan(episode_id),
+        cleanup_plan=plan or cleanup_plan(episode_id),
         secret_refs=tuple(SecretRef(name=name) for name in refs),
         infra_values=(),
         artifact_root=str(tmp_path),
@@ -97,6 +105,55 @@ async def test_sweep_rescues_each_descriptor_with_its_secrets_and_retires_only_c
     assert launches == [sentinel_launch, sentinel_launch]
     assert not (root / "ep-done" / "rescue.json").exists()
     assert (root / "ep-stuck" / "rescue.json").exists()
+
+
+def test_only_one_parent_can_claim_an_episode_even_with_identical_plans(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    slot = tmp_path / "rescue" / "ep"
+    descriptor = _descriptor(tmp_path / "adapter", "ep")
+    start = Barrier(2)
+
+    def claim() -> bool:
+        start.wait()
+        try:
+            persist_rescue(slot, descriptor)
+        except SupervisionError as error:
+            assert "pending rescue" in str(error)
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        attempts = [workers.submit(claim) for _ in range(2)]
+        assert sum(attempt.result() for attempt in attempts) == 1
+    assert load_pending_rescue(slot) == descriptor
+    assert not list(slot.glob(".rescue-*"))
+
+
+@pytest.mark.asyncio
+async def test_late_promotion_and_sweep_cannot_displace_a_new_claim(tmp_path: Path) -> None:
+    root = tmp_path / "rescue"
+    slot = root / "ep"
+    first = _descriptor(tmp_path, "ep", plan=_provisional_cleanup_plan("ep", 10))
+    successor = _descriptor(tmp_path, "ep", plan=_provisional_cleanup_plan("ep", 10))
+    final = _descriptor(tmp_path, "ep")
+    persist_rescue(slot, first)
+
+    async def rescue(descriptor: RescueDescriptor, **kwargs: Any) -> _Aggregate:
+        # Another rescuer finishes while this sweep is waiting on its worker.
+        discard_rescue(slot, descriptor)
+        with pytest.raises(SupervisionError, match="no longer owned"):
+            persist_rescue(slot, final, previous=first)
+        assert load_pending_rescue(slot) is None  # no resurrection
+        persist_rescue(slot, successor)
+        with pytest.raises(SupervisionError, match="no longer owned"):
+            persist_rescue(slot, final, previous=first)
+        return _aggregate(descriptor, complete=True, code="session-closed")
+
+    [entry] = await sweep_rescue_root(root, StaticSecretResolver({}), rescue=rescue)
+    assert entry.complete and load_pending_rescue(slot) == successor
+    assert not list(slot.glob(".rescue-*"))
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,9 @@
 This is the LEAK DETECTOR the operator relies on around a paid run. Every
 instance and volume the adapter creates carries ``lop:adapter=osworld-v2``
 (applied atomically in ``run_instances`` TagSpecifications), and every TTL
-lease is an EventBridge schedule named ``lop-ttl-<episode_id>``. So one
+lease is an EventBridge schedule prefixed ``lop-ttl-``. Guarded leases join
+back to the episode through the instance's ``lop:lease`` tag; an orphaned
+schedule may have an unknown episode. Legacy names embed the episode. So one
 tag-filtered query per resource kind is a complete inventory, and the
 assertion after every episode is that it prints ``[]``.
 

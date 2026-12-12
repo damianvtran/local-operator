@@ -41,6 +41,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import time
 from importlib.metadata import distribution
 from pathlib import Path
@@ -497,7 +498,7 @@ class OSWorldV2Adapter:
         # ADAPTER CONTRACT (episode.py:289-292): prepare must not create
         # environment resources. This method performs no cloud API call and
         # does not construct the provider. It stores the infra values, resolves
-        # a pure plan (when the task is already known), mints the deterministic
+        # a pure plan (when the task is already known), mints the symbolic
         # cleanup refs, and returns the plan the parent persists BEFORE any
         # side effect exists.
         # Cheapest possible refusal for an environment that cannot produce a
@@ -524,7 +525,12 @@ class OSWorldV2Adapter:
         tool_path = provisioning.resolve_evaluator_tool_path(
             params.infra_values, forbidden_roots=(str(self._workspace_root),)
         )
-        self._refs = cleanup_mod.CleanupRefs.mint(params.episode_id)
+        provisioning.resolve_fleet(params.infra_values)
+        paid = self._provider_factory is None and self._read_provider_config().get("provider") in (
+            None,
+            "aws",
+        )
+        self._refs = cleanup_mod.CleanupRefs.mint(params.episode_id, paid=paid)
         self._infra_values = params.infra_values
         vendor_bridge.inject_infra_environment(params.infra_values)
         vendor_bridge.inject_evaluator_tool_path(tool_path)
@@ -946,11 +952,8 @@ class OSWorldV2Adapter:
             parsed = int(override) if override is not None else None
         except ValueError as error:
             raise AdapterStateError("OSWORLD_TTL_SECONDS is not an integer") from error
-        # The wall budget is not on the adapter wire (it is the runner's
-        # BudgetAuthorization), so the derivation here sees only the
-        # operator override or the default. The runner-side derivation from
-        # ``wall_milliseconds`` is deferred: DESIGN §B.5 wants it, but
-        # carrying the budget over RPC is a schema change of its own.
+        # The wall budget is not on the adapter wire. run_episode supplies
+        # its derived lease here unless the operator already supplied one.
         return ttl_seconds_for(None, override=parsed)
 
     def _verify_inputs_root(self) -> None:
@@ -1385,11 +1388,27 @@ class OSWorldV2Adapter:
         return "attempted", cleanup_mod.EVIDENCE_KIND_UNSUPPORTED, elapsed()
 
     async def begin_rescue(self, params: BeginRescueParams) -> AckResult:
-        # Rebuild refs from the descriptor's plan alone. The rescue worker has
-        # never run prepare; this is the proof the refs are self-describing.
-        self._refs = cleanup_mod.CleanupRefs.from_descriptor_actions(
-            params.descriptor.cleanup_plan.actions
-        )
+        actions = params.descriptor.cleanup_plan.actions
+        # Before prepare returns, only the parent-authored worker session can
+        # exist. Its ref is a UUID4 (formerly the episode ID). Let cleanup emit
+        # the normal close receipt without constructing a cloud provider.
+        first = actions[0]  # CleanupPlan is nonempty; the parent sets its own timeout.
+        if (
+            len(actions) == 1
+            and first.action_id == "close-session"
+            and first.kind == "close_session"
+            and first.max_attempts == 2
+            and (
+                first.resource_ref == params.episode_id
+                or re.fullmatch(
+                    r"session-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", first.resource_ref
+                )
+            )
+        ):
+            return AckResult()
+
+        # Every other plan must carry all three refs, even during rescue.
+        self._refs = cleanup_mod.CleanupRefs.from_descriptor_actions(actions)
         self._infra_values = params.descriptor.infra_values
         self._secrets = {secret.name: secret.value for secret in params.secrets}
         # A rescue worker still needs a provider to terminate the instance.

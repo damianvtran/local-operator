@@ -77,6 +77,116 @@ def test_scope_normalization_cannot_bypass_policy_disclosure(prefix: str) -> Non
     }
 
 
+@pytest.mark.parametrize("engagement", ["reply", "session"])
+@pytest.mark.parametrize(
+    "channel, entry",
+    [
+        ("--infra", "OSWORLD_RUN_ID=matched-A"),
+        ("--infra-ref", "benchmark_compute:OSWORLD_FLEET_LEDGER=LEDGER"),
+        ("--infra-ref", "OSWORLD_INSTANCE_HOURS=HOURS"),
+        ("--infra", "benchmark_compute:OSWORLD_GP3_TRIAL_MIBPS=250"),
+    ],
+)
+@pytest.mark.parametrize("identity", [[], ["--episode-id", ""], ["--episode-id", "  "]])
+def test_fleet_requires_an_explicit_episode_before_lookup_or_launch(
+    tmp_path, capsys, engagement, channel, entry, identity
+) -> None:
+    root = tmp_path / "must-not-exist"
+    status = run_episode.main(
+        [
+            "--selector",
+            str(tmp_path / "unread.json"),
+            "--task-id",
+            "synthetic",
+            "--route",
+            "test/model",
+            "--run-root",
+            str(root),
+            "--engagement",
+            engagement,
+            "--no-store",
+            channel,
+            entry,
+            *identity,
+        ]
+    )
+    assert status == run_episode.EXIT_PREFLIGHT
+    assert "--episode-id" in capsys.readouterr().err
+    assert not root.exists()
+
+
+def test_reply_ref_run_id_is_checked_before_spend_and_distinct_repeats_verify(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    import json
+    from pathlib import Path
+
+    from local_operator.evaluation.adapters.api import Requirement
+    from local_operator.evaluation.evidence.verify import verify_bundle
+    from local_operator.evaluation.runner import host_secrets
+    from local_operator.evaluation.runner.secrets import StaticSecretResolver
+    from tests.unit.evaluation.runner import conftest as rig
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    store = StaticSecretResolver({"RUN_REF": "matched-A", "OTHER_REF": "unrelated-fixture"})
+    monkeypatch.setattr(host_secrets, "CredentialStoreResolver", lambda _: store)
+    monkeypatch.setattr(run_episode, "_open_store", lambda _: (None, tmp_path))
+    selector = tmp_path / "selector.json"
+    selected = rig.selector(tmp_path)
+    selector.write_text(selected.model_dump_json())
+    tasks = Path(selected.workspace) / "tasks"
+    tasks.mkdir()
+    (tasks / f"{rig.TASK_ID}.py").write_text("# offline fixture\n")
+    root = tmp_path / "run"
+    # Use the in-process runner's temporary roots; the CLI requires durable
+    # storage in production. Everything after launch is a real Reply bundle.
+    monkeypatch.setattr(run_episode, "build_config", lambda root, **_: rig.build_config(root))
+    argv = [
+        "--selector",
+        str(selector),
+        "--task-id",
+        rig.TASK_ID,
+        "--route",
+        "test/model",
+        "--run-root",
+        str(root),
+        "--model-client",
+        "scripted-finish",
+        "--secret",
+        "OTHER_REF",
+    ]
+    by_ref = ["--infra-ref", "benchmark_compute:OSWORLD_RUN_ID=RUN_REF"]
+    inline = ["--infra", "OSWORLD_RUN_ID=matched-A"]
+    for episode_id, infra, refused in (
+        ("matched-A-task-001-1", by_ref, True),
+        ("matched-A-task-001-1", inline, False),
+        ("arm-task-001-1", by_ref, False),
+        ("arm-task-001-2", by_ref, False),
+    ):
+        adapter = rig.FakeAdapter(
+            tmp_path,
+            episode_id,
+            declared_requirements=tuple(
+                Requirement(requirement_id=name, kind="infra", name=name, required=False)
+                for name in ("OSWORLD_RUN_ID", "OSWORLD_ACTION_SETTLE_POLICY")
+            ),
+        )
+        monkeypatch.setattr(run_episode.AdapterSupervisor, "launch", lambda _: adapter)
+        status = run_episode.main([*argv, *infra, "--episode-id", episode_id])
+        output = capsys.readouterr()
+        if refused:
+            assert status == run_episode.EXIT_PREFLIGHT, output.out
+            assert not root.exists() and not adapter.calls
+            assert "--episode-id" in output.err and "matched-A" not in output.err
+        else:
+            assert status == 0, (output.out, output.err)
+            assert adapter.calls.count("reset_start") == 1
+            report = verify_bundle(Path(json.loads(output.out)["bundle_root"]))
+            assert report.valid and report.manifest is not None
+            assert report.manifest.episode_id == episode_id
+            assert report.manifest.metadata["osworld_run_id"] == "matched-A"
+
+
 def test_missing_settle_policy_is_pinned_for_episode_and_manifest() -> None:
     parsed = run_episode._parse_infra(["AWS_REGION=us-east-1"], "benchmark_compute")
     normalized = run_episode._ensure_action_settle_policy(parsed, "benchmark_compute")

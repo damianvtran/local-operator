@@ -5712,6 +5712,20 @@ class TestCleanupSettlesTheRescueDescriptor:
         return run, adapter, rescued
 
     @pytest.mark.asyncio
+    async def test_a_retry_cannot_overwrite_or_retire_a_pending_descriptor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_scratch: Path
+    ) -> None:
+        run, adapter, rescued = self._fixture(tmp_path, monkeypatch, short_scratch)
+        # A pending inbox slot is occupied even if the current worker cannot
+        # decode its contents. Admission must not try to repair or sweep it.
+        path = tmp_path / "rescue" / "rescue.json"
+        path.write_bytes(b"pending owner")
+        outcome = await run()
+        assert outcome.status == "failed"
+        assert "prepare" not in adapter.calls and "reset_start" not in adapter.calls
+        assert not rescued and path.read_bytes() == b"pending owner"
+
+    @pytest.mark.asyncio
     async def test_a_clean_cleanup_discards_the_descriptor(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_scratch: Path
     ) -> None:
