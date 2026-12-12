@@ -9,6 +9,57 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def keenable_cancel_button() -> Msg:
+    return Msg("web_search.keenable.cancel_button", {})
+
+
+def keenable_change_cancelled() -> Msg:
+    return Msg("web_search.keenable.change_cancelled", {})
+
+
+def keenable_confirm_button() -> Msg:
+    return Msg("web_search.keenable.confirm_button", {})
+
+
+def keenable_confirm_title() -> Msg:
+    return Msg("web_search.keenable.confirm_title", {})
+
+
+def keenable_detail() -> Msg:
+    return Msg("web_search.keenable.detail", {})
+
+
+def keenable_meaning_opt_in() -> Msg:
+    return Msg("web_search.keenable.meaning_opt_in", {})
+
+
+def keenable_not_listed() -> Msg:
+    return Msg("web_search.keenable.not_listed", {})
+
+
+def keenable_refusal_unlisted() -> Msg:
+    return Msg("web_search.keenable.refusal_unlisted", {})
+
+
+def keenable_selection_notice(*, privacy_url: str, pricing_url: str) -> Msg:
+    return Msg(
+        "web_search.keenable.selection_notice",
+        {"privacy_url": privacy_url, "pricing_url": pricing_url},
+    )
+
+
+def keenable_setup() -> Msg:
+    return Msg("web_search.keenable.setup", {})
+
+
+def keenable_state_opt_in() -> Msg:
+    return Msg("web_search.keenable.state_opt_in", {})
+
+
+def keenable_stored_api_key() -> Msg:
+    return Msg("web_search.keenable.stored_api_key", {})
+
+
 def marker_credits() -> Msg:
     return Msg("web_search.marker.credits", {})
 

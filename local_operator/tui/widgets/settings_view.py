@@ -62,6 +62,7 @@ from local_operator.i18n import catalogues
 from local_operator.i18n.keys import tui_settings_view as _sv
 from local_operator.i18n.keys import tui_settings_view_chrome as _svc
 from local_operator.i18n.keys import tui_small as _x
+from local_operator.i18n.keys import web_search as _ws
 from local_operator.i18n.keys import tui_sound as _sound_keys
 from local_operator.i18n.messages import Msg, _namespace_for
 from local_operator.i18n.text import active_locale, register_refresh, tr, tr_record
@@ -79,6 +80,7 @@ from local_operator.tui.i18n_status import (
 )
 from local_operator.tui.provider_state import ProviderStateRow, provider_state_label
 from local_operator.tui.widgets.command_picker import ghost_for
+from local_operator.tui.widgets.keenable_confirm import KeenableConfirmScreen
 from local_operator.tui.widgets.model_picker import ModelRow, rank_rows
 from local_operator.tui.widgets.subagent_view import HintButton
 from local_operator.tui.widgets.tool_card import truncate_cells
@@ -2624,17 +2626,26 @@ class SettingsView(Vertical):
                 if disarmed:
                     self._repaint()
                 return
-            if not self._save(lambda: settings_io.reset_setting(self._manager, owner)):
-                return
-            self.post_message(
-                SettingsChanged(owner.key, settings_io.read_setting(self._manager, owner))
+
+            def _choice_reset_landed() -> None:
+                self.post_message(
+                    SettingsChanged(owner.key, settings_io.read_setting(self._manager, owner))
+                )
+                self._revert_preview()
+                self._expanded = None
+                self._repaint()
+                self._select_setting_row(owner.key)
+                self._repaint()
+                self._scroll_to_selection()
+
+            self._gated(
+                owner,
+                resetting=True,
+                commit=lambda confirmation: settings_io.reset_setting(
+                    self._manager, owner, keenable_confirmation=confirmation
+                ),
+                landed=_choice_reset_landed,
             )
-            self._revert_preview()
-            self._expanded = None
-            self._repaint()
-            self._select_setting_row(owner.key)
-            self._repaint()
-            self._scroll_to_selection()
             return
         if row is None or row.setting is None or row.kind != "setting":
             if disarmed:
@@ -2694,15 +2705,110 @@ class SettingsView(Vertical):
             if disarmed:
                 self._repaint()
             return
-        if not self._save(lambda: settings_io.reset_setting(self._manager, setting)):
-            return
-        self.post_message(
-            SettingsChanged(setting.key, settings_io.read_setting(self._manager, setting))
+
+        def _reset_landed() -> None:
+            self.post_message(
+                SettingsChanged(setting.key, settings_io.read_setting(self._manager, setting))
+            )
+            # Set AFTER `_save`, which clears `_notice` on success. Empty for every
+            # ordinary reset, so this adds no message where the value column
+            # already shows the change landing.
+            self._notice = cleared_notice
+            self._repaint()
+
+        self._gated(
+            setting,
+            resetting=True,
+            commit=lambda confirmation: settings_io.reset_setting(
+                self._manager, setting, keenable_confirmation=confirmation
+            ),
+            landed=_reset_landed,
         )
-        # Set AFTER `_save`, which clears `_notice` on success. Empty for every
-        # ordinary reset, so this adds no message where the value column
-        # already shows the change landing.
-        self._notice = cleared_notice
+
+    def _keenable_activation_request(
+        self,
+        setting: settings_io.Setting,
+        *,
+        value: Any = None,
+        resetting: bool = False,
+    ) -> settings_io.KeenableActivationRequest | None:
+        """The disclosure and its bound token when this write or reset would first activate Keenable."""
+        return settings_io.keenable_activation_request(
+            self._manager.get_config().values,
+            setting,
+            value=value,
+            resetting=resetting,
+        )
+
+    def _gated(
+        self,
+        setting: settings_io.Setting,
+        *,
+        commit: Callable[[str | None], None],
+        landed: Callable[[], None],
+        value: Any = None,
+        resetting: bool = False,
+        after_confirm: Callable[[], None] | None = None,
+    ) -> bool:
+        """Run one write or reset, asking FIRST when it would turn Keenable on.
+
+        Returns True only when the change landed right now. A change that first
+        turns Keenable on is NOT saved here: the full disclosure card is shown
+        and nothing is written until the operator confirms it (cancel leaves
+        Settings exactly as it was). ``commit(confirmation)`` is the one write;
+        ``landed()`` runs the page's own follow-ups once it is stored, and
+        ``after_confirm()`` the caller's tail when that happened after a card.
+
+        A yes is bound, not a flag: it is the token issued for this operation,
+        this normalized value and the provider/exclusion state the card was
+        shown for, and the library checks it again under the config lock. If
+        anything moved after the card was shown (a sibling setting, another
+        process, the proposed value), the library raises
+        :class:`~local_operator.settings_io.KeenableActivationUnconfirmed` with
+        a fresh token and the card is shown again for that state instead of
+        saving.
+        """
+
+        def attempt(confirmation: str | None) -> bool:
+            try:
+                stored = self._save(lambda: commit(confirmation))
+            except settings_io.KeenableActivationUnconfirmed as refusal:
+                # Bound NOW: `refusal` is unbound when this block ends, and the
+                # card's answer arrives later.
+                fresh = refusal.token
+                self._ask_keenable(refusal.notice, lambda confirmed: resume(confirmed, fresh))
+                return False
+            if stored:
+                landed()
+            return stored
+
+        def resume(confirmed: bool, confirmation: str) -> None:
+            if not confirmed:
+                self._keenable_cancelled()
+                return
+            if attempt(confirmation) and after_confirm is not None:
+                after_confirm()
+
+        request = self._keenable_activation_request(setting, value=value, resetting=resetting)
+        if request is not None:
+            self._ask_keenable(request.notice, lambda confirmed: resume(confirmed, request.token))
+            return False
+        return attempt(None)
+
+    def _ask_keenable(self, notice: str, resume: Callable[[bool], None]) -> None:
+        """Show the full disclosure; ``resume(True)`` only after an explicit confirm."""
+        self._error = ""
+
+        def answered(confirmed: bool | None) -> None:
+            resume(bool(confirmed))
+
+        self.app.push_screen(KeenableConfirmScreen(notice), answered)
+
+    def _keenable_cancelled(self) -> None:
+        """Nothing was saved; say so and leave every value as it was."""
+        self._error = ""
+        self._notice = tr("web_search")(_ws.keenable_change_cancelled())
+        self._notice_alert = False
         self._repaint()
 
     def _save(self, action: Callable[[], None]) -> bool:
@@ -2725,6 +2831,9 @@ class SettingsView(Vertical):
         """
         try:
             action()
+        except settings_io.KeenableActivationUnconfirmed:
+            # Not a failure: the caller shows the disclosure card and decides.
+            raise
         except settings_io.ConfigUnreadableError as error:
             self._error = _svc.error_config_unreadable(
                 file="config.yml", error=_detail_param(error)
@@ -2757,33 +2866,54 @@ class SettingsView(Vertical):
         self._notice = ""
         return True
 
-    def _write(self, setting: Setting, value: Any) -> None:
-        """Store ``value`` and report it, or hold the reason it was refused."""
+    def _write(
+        self,
+        setting: Setting,
+        value: Any,
+        *,
+        after_confirm: Callable[[], None] | None = None,
+    ) -> bool:
+        """Store ``value`` and report it, or hold the reason it was refused.
+
+        True when it landed now. A write that would first turn Keenable on is
+        held for the operator's confirmation instead (see :meth:`_gated`):
+        False here, and ``after_confirm`` runs only if it is confirmed and saved.
+        """
         # Cleared BEFORE the write: a write this page makes can be refused by the
         # gate of a process it is not (`_take_gate_kept_notice`), and the record
         # is read after the save because `_save` clears this slot on success.
         self._notice_alert = False
-        if not self._save(lambda: settings_io.write_setting(self._manager, setting, value)):
-            return
-        self.post_message(SettingsChanged(setting.key, value))
-        self._notice_alert = self._take_gate_kept_notice(setting.key)
-        # A `tool_approval_mode: auto` write is a DEFAULT for new sessions. When
-        # an attached runtime owns the live gate, the file write alone would
-        # leave the session the user is looking at prompting while this page
-        # reported success — the same two-truths split the `/approvals` handler
-        # documents. The platform's existing authority-bearing route is
-        # `default auto`; asking the app to send it is what turns the write into
-        # the operator's own instruction to the process that holds the gate.
-        # The answer arrives as :class:`SettingsGateRoute`, because the route is
-        # a socket round-trip and this page must report the ACTUAL outcome.
-        route = getattr(self.app, "route_approvals_default_from_page", None)
-        if (
-            setting.key == "tool_approval_mode"
-            and str(value).strip().lower() == "auto"
-            and callable(route)
-        ):
-            route(self)
-        self._repaint()
+
+        def landed() -> None:
+            self.post_message(SettingsChanged(setting.key, value))
+            self._notice_alert = self._take_gate_kept_notice(setting.key)
+            # A `tool_approval_mode: auto` write is a DEFAULT for new sessions. When
+            # an attached runtime owns the live gate, the file write alone would
+            # leave the session the user is looking at prompting while this page
+            # reported success — the same two-truths split the `/approvals` handler
+            # documents. The platform's existing authority-bearing route is
+            # `default auto`; asking the app to send it is what turns the write into
+            # the operator's own instruction to the process that holds the gate.
+            # The answer arrives as :class:`SettingsGateRoute`, because the route is
+            # a socket round-trip and this page must report the ACTUAL outcome.
+            route = getattr(self.app, "route_approvals_default_from_page", None)
+            if (
+                setting.key == "tool_approval_mode"
+                and str(value).strip().lower() == "auto"
+                and callable(route)
+            ):
+                route(self)
+            self._repaint()
+
+        return self._gated(
+            setting,
+            value=value,
+            commit=lambda confirmation: settings_io.write_setting(
+                self._manager, setting, value, keenable_confirmation=confirmation
+            ),
+            landed=landed,
+            after_confirm=after_confirm,
+        )
 
     def on_settings_gate_route(self, message: SettingsGateRoute) -> None:
         """Paint the gate owner's verdict where the page can be read.
@@ -3456,11 +3586,19 @@ class SettingsView(Vertical):
             # the subagent tiers, "" and absent mean the same thing to their
             # consumers, and storing the empty string leaves a key in the file
             # that reads as a deliberate choice of nothing.
-            if not self._save(lambda: settings_io.reset_setting(self._manager, setting)):
-                return
-            self._cancel_edit()
-            self.post_message(SettingsChanged(setting.key, setting.default))
-            self._repaint()
+            def _unset_landed() -> None:
+                self._cancel_edit()
+                self.post_message(SettingsChanged(setting.key, setting.default))
+                self._repaint()
+
+            self._gated(
+                setting,
+                resetting=True,
+                commit=lambda confirmation: settings_io.reset_setting(
+                    self._manager, setting, keenable_confirmation=confirmation
+                ),
+                landed=_unset_landed,
+            )
             return
         try:
             value = settings_io.coerce(setting, text)
@@ -3473,10 +3611,15 @@ class SettingsView(Vertical):
             self._error = problem
             self._repaint()
             return
-        self._write(setting, value)
-        if not self._error:
+
+        def _close_editor() -> None:
             self._cancel_edit()
             self._repaint()
+
+        # A write held for the Keenable disclosure card leaves the editor open
+        # (nothing is saved yet); it closes only once the change lands.
+        if self._write(setting, value, after_confirm=_close_editor) and not self._error:
+            _close_editor()
 
     def _chain_edit(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
         """A working copy of the cascade and the BASE snapshot it was read from.

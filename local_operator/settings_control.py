@@ -40,7 +40,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from local_operator import settings_io
-from local_operator.settings_io import ConfigUnreadableError
+from local_operator.settings_io import ConfigUnreadableError, KeenableActivationUnconfirmed
 
 if TYPE_CHECKING:
     from local_operator.config import ConfigManager
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 __all__ = [
     "OPERATOR_ONLY",
     "ConfigUnreadableError",
+    "KeenableActivationUnconfirmed",
     "apply",
     "is_default",
     "read",
@@ -144,6 +145,13 @@ def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> None:
     ``empty_unsets`` row is the clear-to-unset gesture, everything else is
     ``write_setting``. Raises ``ConfigUnreadableError`` (file unreadable) and
     ``ValueError`` (the registry's own refusal), so callers catch one surface.
+
+    A write or clear that would FIRST turn Keenable on is refused with
+    :class:`KeenableActivationUnconfirmed`, decided under the config lock against
+    freshly reloaded state (``settings_io`` owns the check). This seam never
+    passes a ``keenable_confirmation``: sending searches to a third party is the
+    operator's decision, and a standing tool approval is not that decision.
+    Edits that do not activate it keep working.
     """
     if setting.key in OPERATOR_ONLY:
         raise ValueError(

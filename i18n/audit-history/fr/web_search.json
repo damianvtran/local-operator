@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "web_search",
-  "history_sha256": "326524f206302d427fbbeafe75943f9a7cf964b77470840d4aebd5518efc55fd",
+  "history_sha256": "cbc346e920519806c1797d76e6db8bec1ca7fb7f9a41566f616c1ddd0b811187",
   "entries": [
     {
       "locale": "fr",
@@ -144,6 +144,40 @@
       },
       "status": "passed",
       "note": "Round 2, PR #4569 head 5bfa50d8bf0a1db1739807b76b778163681929b7. Minor findings carry corrected strings above and in the PR comment; applying them changes target_sha256 without voiding this pass, but a changed source_sha256 does."
+    },
+    {
+      "locale": "fr",
+      "namespace": "web_search",
+      "source_sha256": "30286fbd40070c768e2be5c69d2abd4273b4b47c1bdcbbe11d4d09e4421fbc2d",
+      "context_sha256": "13040fb28556d7a3130e13de6717eae72c45a035272d25d391cec31769c95cda",
+      "target_sha256": "101e4f2f363da40a885a955b019588697b8f96240fb94fbf0675b337324bfa46",
+      "translator": {
+        "agent": "KGKallasmaa (PR #4832 implementer; moved web_search.keenable keys into web_search and drafted locale strings)",
+        "session": null,
+        "session_kind": "not an independent i18n-translator session",
+        "model": "not an independent i18n-translator agent",
+        "model_kind": "implementer-drafted; not a delegated i18n-translator",
+        "date": "2026-12-07",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "none: the implementer cannot self-audit under docs/I18N.md",
+        "session": null,
+        "session_kind": "no independent auditor session was run",
+        "model": "none",
+        "model_kind": "no independent audit",
+        "date": "2026-12-07",
+        "fallback": "none",
+        "result": "pending",
+        "findings": "not independently audited",
+        "unresolved_blocker_major": "unknown pending independent audit",
+        "finding_detail": "Translations were drafted by the PR implementer. High-visibility safety copy (selection_notice) still needs a second independent audit. This receipt records current bytes without claiming a pass.",
+        "independent_from_translator": "false",
+        "scope": "new web_search.keenable.* keys added to the existing web_search namespace",
+        "namespace_finding_detail": "pending independent audit of 9 new keys against en + context sidecar, glossary and locale style guide"
+      },
+      "status": "pending-independent-audit",
+      "note": "PR #4832 review round 2: keys moved from the English-only web_search.keenable namespace into web_search. Changing the en source hash stales prior passed rows. This receipt is an honest pending entry, not a manufactured pass."
     }
   ]
 }

@@ -3442,14 +3442,14 @@ async def test_a_key_that_writes_reveals_its_row_before_it_writes(
     seen: dict[str, Any] = {}
     real_write = settings_io.write_setting
 
-    def _spy(manager: Any, setting: Any, value: Any) -> Any:
+    def _spy(manager: Any, setting: Any, value: Any, **kwargs: Any) -> Any:
         # Sampled BEFORE the value reaches disk, so `bytes_at_write` is what the
         # file held while the row was still being revealed.
         config = tmp_path / "config.yml"
         seen["bytes_at_write"] = config.read_bytes() if config.exists() else b""
         offset = view._body.scroll_offset.y
         seen["visible_at_write"] = offset <= view._selected < offset + view._body.size.height
-        return real_write(manager, setting, value)
+        return real_write(manager, setting, value, **kwargs)
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 30)) as pilot:

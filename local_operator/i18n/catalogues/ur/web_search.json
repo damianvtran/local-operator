@@ -30,5 +30,17 @@
   "web_search.native.no_credential": "{vendor} تلاش کے پاس اس مرحلے کے لیے کوئی قابلِ استعمال کریڈینشل نہیں؛ دوبارہ سائن اِن کریں یا {vendor} API کلید محفوظ کریں۔",
   "web_search.native.access_plan": "پلان سائن اِن / پلان کلید",
   "web_search.native.detail_plan": "{vendor} کی بلٹ اِن ویب تلاش، آپ کے {plan} میں شامل؛ کوئی اضافی رقم نہیں",
-  "web_search.native.detail_search_api": "{vendor} کا تلاش API (کوئی ماڈل ٹرن نہیں)؛ آپ کی {vendor} کلید پر فی تلاش معمولی فیس لگتی ہے"
+  "web_search.native.detail_search_api": "{vendor} کا تلاش API (کوئی ماڈل ٹرن نہیں)؛ آپ کی {vendor} کلید پر فی تلاش معمولی فیس لگتی ہے",
+  "web_search.keenable.selection_notice": "Keenable ہر تلاش کی استفسار وصول کرتا ہے اور اسے اور واپس کیے گئے نتائج کو اپنی ڈیفالٹ ڈیٹا پالیسی ({privacy_url}) کے تحت لاگ کرتا ہے۔ keyless leg ہمیشہ اسی پالیسی پر رہتا ہے، بشمول پہلی کوشش جب zero data retention کے اہل کلید محفوظ ہو۔ راز یا ذاتی ڈیٹا تلاش نہ کریں۔ KEENABLE_API_KEY کے محفوظ ہونے پر، مفت ماہانہ الاؤنس سے زائد کلید والی تلاشوں کا بل لگتا ہے ({pricing_url})۔",
+  "web_search.keenable.not_listed": "keenable خارج نہیں ہے، لیکن یہ صرف opt-in ہے اور ابھی تلاش کی زنجیر میں نہیں؛ محفوظ کلید اسے شامل نہیں کرتی۔ To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.detail": "صرف opt-in: اسے `local-operator search order` میں نام دیں (جو web_search.providers لکھتا ہے)؛ صرف `search enable`/`search setup` اسے شامل نہیں کرتے۔ Keyless MCP تلاش (مفت، شرح محدود)؛ KEENABLE_API_KEY حدود بڑھاتی ہے اور مفت ماہانہ الاؤنس کے بعد بل لگتا ہے۔ Keenable ہر استفسار اور اس کے نتائج ڈیفالٹ ڈیٹا پالیسی پر لاگ کرتا ہے، keyless ہمیشہ؛ راز یا ذاتی ڈیٹا تلاش نہ کریں۔",
+  "web_search.keenable.setup": "keenable opt-in ہے اور بغیر کلید کام کرتا ہے (مفت MCP درجہ)۔ Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
+  "web_search.keenable.state_opt_in": "opt-in",
+  "web_search.keenable.meaning_opt_in": "`search order` (web_search.providers) میں نام دینے تک استعمال نہیں ہوتا",
+  "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order.",
+  "web_search.keenable.stored_api_key": "KEENABLE_API_KEY محفوظ کر لی گئی۔",
+  "web_search.keenable.confirm_title": "Turn on Keenable web search?",
+  "web_search.keenable.confirm_button": "Turn on Keenable",
+  "web_search.keenable.cancel_button": "Cancel",
+  "web_search.keenable.change_cancelled": "Cancelled. No settings were changed."
 }

@@ -24853,6 +24853,20 @@ async def execute_setting(
             "setting",
             "The configuration file cannot be read. Repair it before saving.",
         )
+    except settings_control.KeenableActivationUnconfirmed as exc:
+        # MODEL-FACING, so English by design and keyed by a stable code rather
+        # than by prose. The operator's localized disclosure (``exc.notice``) is
+        # for the operator's own surfaces and is not what the model is handed. A
+        # standing tool approval is not consent to send searches to Keenable.
+        return _error(
+            tool_call_id,
+            "setting",
+            "Refused: this change would turn on Keenable web search, which sends the "
+            "operator's search queries to a third party. Only the operator can opt in. "
+            "Tell them to run `local-operator search order <providers...> keenable` or "
+            "use /settings. Edits that do not turn it on still work.",
+            details={"key": setting.key, "code": exc.code},
+        )
     except ValueError as exc:
         # The registry's / the contract's own refusal, verbatim: the sentence
         # the /settings page shows for the same input, never a paraphrase.
