@@ -41,6 +41,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import time
 from importlib.metadata import distribution
 from pathlib import Path
@@ -1387,11 +1388,27 @@ class OSWorldV2Adapter:
         return "attempted", cleanup_mod.EVIDENCE_KIND_UNSUPPORTED, elapsed()
 
     async def begin_rescue(self, params: BeginRescueParams) -> AckResult:
-        # Rebuild refs from the descriptor's plan alone. The rescue worker has
-        # never run prepare; this is the proof the refs are self-describing.
-        self._refs = cleanup_mod.CleanupRefs.from_descriptor_actions(
-            params.descriptor.cleanup_plan.actions
-        )
+        actions = params.descriptor.cleanup_plan.actions
+        # Before prepare returns, only the parent-authored worker session can
+        # exist. Its ref is a UUID4 (formerly the episode ID). Let cleanup emit
+        # the normal close receipt without constructing a cloud provider.
+        first = actions[0]  # CleanupPlan is nonempty; the parent sets its own timeout.
+        if (
+            len(actions) == 1
+            and first.action_id == "close-session"
+            and first.kind == "close_session"
+            and first.max_attempts == 2
+            and (
+                first.resource_ref == params.episode_id
+                or re.fullmatch(
+                    r"session-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", first.resource_ref
+                )
+            )
+        ):
+            return AckResult()
+
+        # Every other plan must carry all three refs, even during rescue.
+        self._refs = cleanup_mod.CleanupRefs.from_descriptor_actions(actions)
         self._infra_values = params.descriptor.infra_values
         self._secrets = {secret.name: secret.value for secret in params.secrets}
         # A rescue worker still needs a provider to terminate the instance.

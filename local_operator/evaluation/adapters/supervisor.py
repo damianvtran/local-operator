@@ -1663,7 +1663,10 @@ def persist_rescue(
                 os.replace(temporary, path)
             os.fsync(directory_fd)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
     return path
 
 
