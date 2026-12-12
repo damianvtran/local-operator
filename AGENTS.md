@@ -94,9 +94,16 @@ anything.
 
 - `<dir>` must be a literal absolute path that is absent or empty, outside this
   checkout and outside `~/.local-operator` (a session scratchpad is inside it).
-- It refuses `HEAVY=0`, `MEMORY_MB=0`, an old `lop`, and macOS. Inside a bash
+- An empty `ISOLATED=` is refused, never treated as "not isolated".
+- It refuses `HEAVY=0`, `MEMORY_MB=0`, an old `lop`, macOS, and a lease file on
+  a btrfs subvolume (its fdinfo device differs from `stat`'s). Inside a bash
   call it also refuses `MEMORY_MB=`/`TIMEOUT=`: set `memory_mb`/`timeout` on the
   bash call instead.
+- `RESUME=1` needs the SAME `<dir>`: its `MARKER` must name this checkout, base
+  and head.
+- Run one `test-affected` per worktree and branch at a time. Another run there
+  writes to the same progress-record dir, and the controller cross-check then
+  refuses with exit 78 ("another test-affected run on this worktree/branch").
 - `TIMEOUT=<s>` sets the run's RuntimeMaxSec.
 - Tests that need the systemd user bus skip under it.
 

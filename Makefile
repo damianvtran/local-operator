@@ -177,15 +177,17 @@ AFFECTED_HEAVY = $(if $(filter command line,$(origin HEAVY)),$(HEAVY))
 #
 # ISOLATED=<abs dir> runs the selector in isolated HOST STATE (HOME, config,
 # XDG, TMPDIR, credential env; NOT a filesystem sandbox) under the node's one
-# heavy slot: scripts/affected_isolated.py (see its docstring and AGENTS.md).
-# TIMEOUT=<s> sets that run's RuntimeMaxSec (else heavy run's default).
-# Command line only, like the three above. The values are DATA: $(value ...)
-# keeps make from expanding a `$` in them, and they reach the launcher as
-# exported variables quoted by the shell ("$$VAR"), never spliced into the
-# recipe text, so no quote, `;` or `$` in them is ever parsed by a shell.
-AFFECTED_ISOLATED = $(if $(filter command line,$(origin ISOLATED)),$(value ISOLATED))
+# heavy slot: scripts/affected_isolated.py. TIMEOUT=<s> sets its RuntimeMaxSec.
+# Branches on WHETHER ISOLATED was given on the command line, never on its
+# value: `ISOLATED=` (a borrowed, unset $ISO) must reach the launcher and be
+# refused, not silently run the host-env recipe. The values are DATA:
+# $(value ...) keeps make from expanding them, `unexport` stops make from
+# exporting (and so expanding, `$(shell ...)` included) the raw command-line
+# variables into the recipe env, and the shell sees them only as "$$VAR".
+AFFECTED_ISOLATED = $(filter command line,$(origin ISOLATED))
 ifneq ($(AFFECTED_ISOLATED),)
-test-affected: export LOP_AFFECTED_ISO_ROOT = $(AFFECTED_ISOLATED)
+unexport ISOLATED MEMORY_MB TIMEOUT
+test-affected: export LOP_AFFECTED_ISO_ROOT = $(value ISOLATED)
 test-affected: export LOP_AFFECTED_ISO_MEMORY_MB = $(if $(filter command line,$(origin MEMORY_MB)),$(value MEMORY_MB))
 test-affected: export LOP_AFFECTED_ISO_TIMEOUT = $(if $(filter command line,$(origin TIMEOUT)),$(value TIMEOUT))
 endif

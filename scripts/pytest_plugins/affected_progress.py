@@ -160,27 +160,18 @@ class Recorder:
 
 
 # --- isolated child-path proof (scripts/affected_isolated.py, E5) -------------
-#
-# WHY: `make test-affected ISOLATED=<abs>` claims that EVERY pytest process of
-# its launch ran with the isolated HOME/config/XDG/TMPDIR. Only those processes
-# can attest that, and a single row cannot approve `-n 2`: the launcher must be
-# able to match each controller to every xdist gateway it started (a crashed
-# worker's replacement gets a NEW gateway id) and each gateway to exactly one
-# worker row. So, when PROOF_ENV is set (the shim sets it, with a fresh nonce,
-# to a file it pre-created), each process appends JSON rows:
-#   open    controller, at configure: its paths and the record it writes
-#   worker  each worker, at configure: its id, the controller pid handed down
-#           through workerinput, its ppid, its paths
-#   close   controller, at unconfigure: every gateway id it started / saw down
-# One os.write per row on an O_APPEND fd: rows from concurrent processes never
-# interleave. No O_CREAT: a missing file fails loudly, never a silent proof.
+# WHY: `make test-affected ISOLATED=` must prove EVERY pytest process of its
+# launch ran in the iso paths, and one row must not approve `-n 2`. With
+# PROOF_ENV set (by the shim, to a file it created, with a per-launch nonce):
+# the controller appends `open` (its paths, its record) and, at unconfigure,
+# `close` listing every xdist gateway it started (a replacement worker gets a
+# new id); each worker appends `worker` with the controller pid handed down
+# through workerinput. One os.write per row on O_APPEND: rows never interleave.
+# No O_CREAT: a missing file fails loudly instead of proving nothing.
 
 PROOF_ENV = "LOP_AFFECTED_ISOLATED_PROOF"
 NONCE_ENV = "LOP_AFFECTED_ISOLATED_NONCE"
-#: The workerinput key the controller passes its own pid down with.
 CONTROLLER_PID_KEY = "lop_affected_controller_pid"
-#: The process-state paths each row reports (scripts/affected_isolated.py
-#: compares them with the iso ones).
 PROOF_PATH_VARS = (
     "HOME",
     "LOCAL_OPERATOR_CONFIG_DIR",
@@ -194,7 +185,12 @@ PROOF_PATH_VARS = (
 )
 
 
-def _append_proof(path: str, row: dict[str, Any]) -> None:
+def _append_proof(path: str, kind: str, nonce: str, **fields: Any) -> None:
+    import sys
+
+    row = {"kind": kind, "nonce": nonce, "pid": os.getpid()}
+    row.update(ppid=os.getppid(), executable=sys.executable, **fields)
+    row["paths"] = {name: os.environ.get(name) for name in PROOF_PATH_VARS}
     fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     try:
         os.write(fd, (json.dumps(row, sort_keys=True) + "\n").encode())
@@ -202,93 +198,41 @@ def _append_proof(path: str, row: dict[str, Any]) -> None:
         os.close(fd)
 
 
-def _process_facts(nonce: str) -> dict[str, Any]:
-    """What this process itself runs with. `package` is where `local_operator`
-    resolves from, found without importing it (find_spec of a top-level
-    package executes nothing)."""
-    import importlib.util
-    import sys
-
-    try:
-        spec = importlib.util.find_spec("local_operator")
-    except (ImportError, ValueError):
-        spec = None
-    origin = spec.origin if spec is not None else None
-    return {
-        "nonce": nonce,
-        "pid": os.getpid(),
-        "ppid": os.getppid(),
-        "paths": {name: os.environ.get(name) for name in PROOF_PATH_VARS},
-        "executable": sys.executable,
-        "package": os.path.dirname(origin) if origin else None,
-    }
-
-
 class ProofRecorder:
-    """Controller side: hand the pid down, list every gateway, close the proof."""
+    """Controller side: hand its pid down, list every gateway, close the proof."""
 
     def __init__(self, path: str, nonce: str) -> None:
-        self._path = path
-        self._nonce = nonce
+        # Captured now: an in-process run scrubs the variables at collection.
+        self._path, self._nonce = path, nonce
         self._gateways: list[str] = []
-        self._down: list[str] = []
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_xdist_newgateway(self, gateway: Any) -> None:
-        # Fires for every worker xdist starts, replacements included.
         self._gateways.append(str(gateway.id))
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_configure_node(self, node: Any) -> None:
-        # Runs before workerinput is sent, so the worker can name its controller.
+        # Before workerinput is sent, so the worker can name its controller.
         node.workerinput[CONTROLLER_PID_KEY] = os.getpid()
 
-    @pytest.hookimpl(optionalhook=True)
-    def pytest_testnodedown(self, node: Any, error: object) -> None:
-        self._down.append(str(node.gateway.id))
-
     def pytest_unconfigure(self) -> None:
-        _append_proof(
-            self._path,
-            {
-                "kind": "close",
-                "role": "controller",
-                "nonce": self._nonce,
-                "pid": os.getpid(),
-                "gateways": list(self._gateways),
-                "down": list(self._down),
-            },
-        )
-
-
-def _proof_configure(config: pytest.Config) -> None:
-    path = os.environ.get(PROOF_ENV, "")
-    if not path:
-        return
-    nonce = os.environ.get(NONCE_ENV, "")
-    facts = _process_facts(nonce)
-    if _is_worker(config):
-        workerinput = config.workerinput  # type: ignore[attr-defined]
-        _append_proof(
-            path,
-            {
-                "kind": "worker",
-                "role": "worker",
-                "workerid": workerinput.get("workerid"),
-                "controller_pid": workerinput.get(CONTROLLER_PID_KEY),
-                **facts,
-            },
-        )
-        return
-    _append_proof(
-        path,
-        {"kind": "open", "role": "controller", "record": os.environ.get(RECORD_ENV), **facts},
-    )
-    config.pluginmanager.register(ProofRecorder(path, nonce), "affected-progress-proof")
+        _append_proof(self._path, "close", self._nonce, gateways=list(self._gateways))
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    _proof_configure(config)
+    proof, nonce = os.environ.get(PROOF_ENV, ""), os.environ.get(NONCE_ENV, "")
+    workerinput = getattr(config, "workerinput", None)
+    if proof and workerinput is not None:
+        _append_proof(
+            proof,
+            "worker",
+            nonce,
+            workerid=workerinput.get("workerid"),
+            controller_pid=workerinput.get(CONTROLLER_PID_KEY),
+        )
+    elif proof:
+        _append_proof(proof, "open", nonce, record=os.environ.get(RECORD_ENV))
+        config.pluginmanager.register(ProofRecorder(proof, nonce), "affected-progress-proof")
     path = os.environ.get(RECORD_ENV, "")
     if path and not _is_worker(config):
         config.pluginmanager.register(Recorder(path), "affected-progress-recorder")

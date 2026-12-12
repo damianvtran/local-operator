@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -23,7 +24,6 @@ from scripts import affected_isolated, affected_tests
 from scripts.pytest_plugins import affected_progress
 
 NONCE = "ab" * 16
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _run(tmp_path: Path, workers: str, body: str = "def test_a():\n    pass\n") -> Path:
@@ -59,7 +59,7 @@ def _run(tmp_path: Path, workers: str, body: str = "def test_a():\n    pass\n") 
     return proof
 
 
-def _rows(proof: Path) -> list[dict]:
+def _rows(proof: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in proof.read_text().splitlines()]
 
 
@@ -145,7 +145,6 @@ def test_a_replaced_worker_is_listed_and_proven(tmp_path: Path) -> None:
     closes = [r for r in proj_rows if r["kind"] == "close"]
     workers = sorted(r["workerid"] for r in proj_rows if r["kind"] == "worker")
     assert len(closes) == 1
-    assert "gw0" in closes[0]["down"]
     assert len(closes[0]["gateways"]) == 3, closes
     assert workers == sorted(closes[0]["gateways"])
     assert affected_isolated.verify_proof_rows(proj_rows, NONCE).problems == []
@@ -172,10 +171,8 @@ def test_a_real_xdist_run_in_the_iso_environment_passes_e5_with_its_paths(tmp_pa
     proof = tmp_path / f"childpaths-{NONCE}.jsonl"
     proof.touch(mode=0o600)
     env = affected_isolated.iso_env(iso, os.environ, str(proof), NONCE)
-    # What the selector adds on top (record_env), plus this checkout for the
-    # `local_operator` lookup (the real run's venv imports it from the root).
+    # What the selector adds on top (record_env).
     affected_tests.record_env(env, tmp_path / "rec.jsonl", None)
-    env["PYTHONPATH"] += os.pathsep + str(REPO_ROOT)
     done = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "2", "test_x.py"],
         cwd=proj,
@@ -186,11 +183,11 @@ def test_a_real_xdist_run_in_the_iso_environment_passes_e5_with_its_paths(tmp_pa
     )
     assert done.returncode == 0, done.stdout + done.stderr
     expect = affected_isolated.Expected(
-        paths=affected_isolated.iso_paths(iso), interpreter=sys.executable, root=str(REPO_ROOT)
+        paths=affected_isolated.iso_paths(iso), interpreter=sys.executable
     )
     report = affected_isolated.verify_proof_rows(_rows(proof), NONCE, expect)
     assert report.problems == [] and (report.controllers, report.workers) == (1, 2)
     # And the same run judged against ANOTHER home is refused.
     other = dict(affected_isolated.iso_paths(str(tmp_path / "elsewhere")))
-    wrong = affected_isolated.Expected(paths=other, interpreter=sys.executable, root=str(REPO_ROOT))
+    wrong = affected_isolated.Expected(paths=other, interpreter=sys.executable)
     assert affected_isolated.verify_proof_rows(_rows(proof), NONCE, wrong).problems
