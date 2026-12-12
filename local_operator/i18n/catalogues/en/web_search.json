@@ -30,5 +30,17 @@
   "web_search.native.no_credential": "{vendor} search has no usable credential for this leg; sign in again or store a {vendor} API key.",
   "web_search.native.access_plan": "plan sign-in / plan key",
   "web_search.native.detail_plan": "{vendor}'s built-in web search, included in your {plan}; moves no cash",
-  "web_search.native.detail_search_api": "{vendor}'s search API (no model turn); bills a small per-search fee to your {vendor} key"
+  "web_search.native.detail_search_api": "{vendor}'s search API (no model turn); bills a small per-search fee to your {vendor} key",
+  "web_search.keenable.selection_notice": "This change turns Keenable on for your web searches. Keenable receives each search query and logs it and the returned results on its default data policy ({privacy_url}). Searches made without a key are always on that policy, including the first attempt when a stored key qualifies for zero data retention. Do not search for secrets or personal data. With KEENABLE_API_KEY stored, keyed searches past the free monthly allowance are billed ({pricing_url}). To turn Keenable off again, run `local-operator search disable keenable` (in the TUI: `/search disable keenable`).",
+  "web_search.keenable.not_listed": "keenable is not excluded, but it is opt-in only and is NOT in the search chain yet; a stored key does not add it. To use it, name it in `search order <providers...> keenable`.",
+  "web_search.keenable.detail": "Opt-in only: name it in `local-operator search order` (which writes web_search.providers); `search enable`/`search setup` alone do not add it. Keyless MCP search (free, rate-limited); KEENABLE_API_KEY raises the limits and is billed past the free monthly allowance. Keenable logs each query and its results on its default data policy, keyless always; do not search for secrets or personal data.",
+  "web_search.keenable.setup": "keenable is opt-in and works keyless (free MCP tier). Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
+  "web_search.keenable.state_opt_in": "opt-in",
+  "web_search.keenable.meaning_opt_in": "not used until you name it in `search order` (web_search.providers)",
+  "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order. To use it, name it in `search order <providers...> keenable`.",
+  "web_search.keenable.stored_api_key": "Stored KEENABLE_API_KEY.",
+  "web_search.keenable.confirm_title": "Turn on Keenable web search?",
+  "web_search.keenable.confirm_button": "Turn on Keenable",
+  "web_search.keenable.cancel_button": "Cancel",
+  "web_search.keenable.change_cancelled": "Cancelled. No settings were changed."
 }

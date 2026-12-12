@@ -30,5 +30,17 @@
   "web_search.native.no_credential": "Tìm kiếm {vendor} không có thông tin xác thực dùng được cho bước này; hãy đăng nhập lại hoặc lưu khóa API {vendor}.",
   "web_search.native.access_plan": "đăng nhập gói / khóa gói",
   "web_search.native.detail_plan": "Tìm kiếm web tích hợp của {vendor}, đã bao gồm trong {plan} của bạn; không phát sinh phí",
-  "web_search.native.detail_search_api": "API tìm kiếm của {vendor} (không có lượt mô hình); tính một khoản phí nhỏ mỗi lần tìm kiếm vào khóa {vendor} của bạn"
+  "web_search.native.detail_search_api": "API tìm kiếm của {vendor} (không có lượt mô hình); tính một khoản phí nhỏ mỗi lần tìm kiếm vào khóa {vendor} của bạn",
+  "web_search.keenable.selection_notice": "Keenable nhận mỗi truy vấn tìm kiếm và ghi nhật ký truy vấn đó cùng kết quả trả về theo chính sách dữ liệu mặc định ({privacy_url}). keyless leg luôn nằm dưới chính sách đó, kể cả lần thử đầu khi đã lưu một khóa đủ điều kiện zero data retention. Đừng tìm kiếm bí mật hoặc dữ liệu cá nhân. Khi đã lưu KEENABLE_API_KEY, các tìm kiếm có khóa vượt hạn mức miễn phí hàng tháng sẽ bị tính phí ({pricing_url}).",
+  "web_search.keenable.not_listed": "keenable không bị loại trừ, nhưng chỉ là opt-in và CHƯA có trong chuỗi tìm kiếm; khóa đã lưu không thêm nó vào. To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.detail": "Chỉ opt-in: nêu tên nó trong `local-operator search order` (ghi web_search.providers); chỉ `search enable`/`search setup` thì không thêm nó. Tìm kiếm MCP keyless (miễn phí, giới hạn tốc độ); KEENABLE_API_KEY nâng giới hạn và bị tính phí khi vượt hạn mức miễn phí hàng tháng. Keenable ghi mỗi truy vấn và kết quả theo chính sách dữ liệu mặc định, keyless luôn luôn; đừng tìm kiếm bí mật hoặc dữ liệu cá nhân.",
+  "web_search.keenable.setup": "keenable là opt-in và hoạt động không cần khóa (bậc MCP miễn phí). Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
+  "web_search.keenable.state_opt_in": "opt-in",
+  "web_search.keenable.meaning_opt_in": "không dùng cho đến khi bạn nêu tên nó trong `search order` (web_search.providers)",
+  "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order.",
+  "web_search.keenable.stored_api_key": "Đã lưu KEENABLE_API_KEY.",
+  "web_search.keenable.confirm_title": "Turn on Keenable web search?",
+  "web_search.keenable.confirm_button": "Turn on Keenable",
+  "web_search.keenable.cancel_button": "Cancel",
+  "web_search.keenable.change_cancelled": "Cancelled. No settings were changed."
 }

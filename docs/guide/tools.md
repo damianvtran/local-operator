@@ -71,6 +71,7 @@ spends can be rotated (or listed) ahead of a free leg.
 | Tavily | Keyless, `TAVILY_API_KEY`, or OAuth MCP | Priority prefix (keyed: paid band) |
 | Exa | Keyless MCP (no key needed), or `EXA_API_KEY` | Automatic (free; keyed: paid band) |
 | Parallel | Keyless MCP (no key needed), or `PARALLEL_API_KEY` | Automatic (free; keyed: paid band) |
+| Keenable | Keyless MCP (no key needed), or `KEENABLE_API_KEY` | Opt-in (name it in `local-operator search order …`, which writes `web_search.providers`; `search enable`/`setup` alone do not add it; not automatic). Keenable logs each query and its results on its [default data policy](https://docs.keenable.ai/data-privacy.md), keyless always; a stored key is billed past the free monthly allowance. The full notice is shown before you opt in (confirm it in `/settings` or Desktop; the agent `setting` tool cannot opt in for you); turn it off with `local-operator search disable keenable` |
 | Perplexity | Anonymous or `PERPLEXITY_API_KEY` | Automatic (best-effort; keyed: paid band) |
 | DeepSeek | Model login or `DEEPSEEK_API_KEY` | Automatic (paid) |
 | Brave | `BRAVE_API_KEY` | Automatic (paid) |

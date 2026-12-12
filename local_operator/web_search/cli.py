@@ -6,7 +6,7 @@ import argparse
 import getpass
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from local_operator.config import ConfigManager
 from local_operator.i18n.cli_help import help_text
@@ -24,6 +24,7 @@ _API_KEY_NAMES: dict[SearchProviderId, str] = {
     "brave": "BRAVE_API_KEY",
     "exa": "EXA_API_KEY",
     "parallel": "PARALLEL_API_KEY",
+    "keenable": "KEENABLE_API_KEY",
     "serpapi": "SERPAPI_API_KEY",
 }
 TAVILY_MCP_URL = "https://mcp.tavily.com/mcp/"
@@ -234,7 +235,7 @@ def _setup_provider(args: argparse.Namespace) -> int:
                     "paid band -- tried only after the free providers. Pass --api-key "
                     "to store a separate key."
                 )
-        elif provider_id in ("exa", "parallel"):
+        elif provider_id in ("exa", "parallel", "keenable"):
             if args.api_key:
                 _store_api_key(provider_id)
             else:
@@ -257,11 +258,23 @@ def _setup_provider(args: argparse.Namespace) -> int:
         # DuckDuckGo, Tavily keyless, and Perplexity anonymous need no secret.
         # Exa/Parallel always SERVED without a key too; `--api-key` only stores
         # the higher-limit credential for them.
+        if provider_id == "keenable":
+            from local_operator.web_search.providers import (
+                KEENABLE_SELECTION_NOTICE,
+                keenable_enable_would_activate,
+            )
+            from local_operator.web_search.service import load_search_settings
+
+            if keenable_enable_would_activate(load_search_settings(manager)):
+                print(KEENABLE_SELECTION_NOTICE)
         settings = set_provider_enabled(manager, provider_id, True)
     except (OSError, ValueError) as error:
         print(f"error: {error}")
         return 1
 
+    if provider_id == "keenable":
+        _print_keenable_status(settings, config_dir, stored_key=bool(args.api_key))
+        return 0
     if provider_id in ("exa", "parallel"):
         # Their free tier is the DEFAULT, and the key switches transports rather
         # than merely raising a limit, so the landing line has to say which one is
@@ -286,6 +299,25 @@ def _setup_provider(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_keenable_status(
+    settings: WebSearchSettings,
+    config_dir: Path | None,
+    *,
+    stored_key: bool = False,
+) -> None:
+    """Keenable is explicit-only: enable/setup clear an exclusion, they never list it.
+
+    The landing line says whether it is actually in the chain (and names
+    `search order` when it is not); the data notice follows once it is.
+    """
+    from local_operator.i18n.keys import web_search as web_search_copy
+    from local_operator.i18n.text import tr
+
+    if stored_key:
+        print(tr("web_search")(web_search_copy.keenable_stored_api_key()))
+    _print_landing(settings, config_dir, "keenable")
+
+
 def _print_landing(
     settings: WebSearchSettings,
     config_dir: Path | None,
@@ -299,6 +331,7 @@ def _print_landing(
     when it cannot serve yet, the command that fixes that (round-1 U4).
     """
     from local_operator.web_search.providers import (
+        provider_landing_is_complete,
         provider_landing_line,
         provider_statuses,
     )
@@ -310,10 +343,17 @@ def _print_landing(
     if status is None:
         print(f"{provider_id} enabled.")
         return
-    print(f"{provider_landing_line(provider_id, status)}.")
+    line = provider_landing_line(provider_id, status)
+    # A catalogue sentence owns its own punctuation; the rest get the CLI's stop.
+    print(line if provider_landing_is_complete(provider_id, status) else f"{line}.")
 
 
 async def _test_search(args: argparse.Namespace) -> int:
+    from local_operator.web_search.providers import (
+        PROVIDER_OPT_IN_REQUIRED,
+        ProviderRefusedError,
+        provider_refusal,
+    )
     from local_operator.web_search.service import WebSearchService, load_search_settings
 
     manager, config_dir = _stack()
@@ -325,7 +365,28 @@ async def _test_search(args: argparse.Namespace) -> int:
             forced_provider=args.provider,
         )
     except Exception as error:
-        print(f"error: {error}")
+        # The human boundary is the non-JSON path only. A ProviderRefusedError's text
+        # is MODEL-FACING English with a stable code; a person at the terminal gets
+        # the same refusal from the whole-message catalogue entry in their language.
+        # `--json` is the machine path: it keeps the pre-existing `error: <text>`
+        # line in English whatever the locale, with the same exit status.
+        if (
+            not args.json
+            and isinstance(error, ProviderRefusedError)
+            and error.code == PROVIDER_OPT_IN_REQUIRED
+        ):
+            from local_operator.i18n.resolve import resolve_language
+
+            print(
+                provider_refusal(
+                    cast("SearchProviderId", error.provider_id),
+                    service.settings,
+                    config_dir,
+                    locale=resolve_language(),
+                )
+            )
+        else:
+            print(f"error: {error}")
         return 1
     if args.json:
         print(json.dumps(response.model_dump(mode="json"), indent=2))
@@ -344,6 +405,7 @@ def search_command(args: argparse.Namespace) -> int:
     """Dispatch ``search`` configuration and smoke-test commands."""
     from local_operator.web_search.providers import provider_order_note
     from local_operator.web_search.service import (
+        load_search_settings,
         set_provider_enabled,
         set_provider_order,
         set_search_enabled,
@@ -364,6 +426,14 @@ def search_command(args: argparse.Namespace) -> int:
         print("Web search disabled. Reload a running session to remove the tool.")
         return 0
     if command in ("enable", "disable"):
+        if command == "enable" and args.provider == "keenable":
+            from local_operator.web_search.providers import (
+                KEENABLE_SELECTION_NOTICE,
+                keenable_enable_would_activate,
+            )
+
+            if keenable_enable_would_activate(load_search_settings(manager)):
+                print(KEENABLE_SELECTION_NOTICE)
         settings = set_provider_enabled(manager, args.provider, command == "enable")
         if command == "disable":
             # Name the way back: `disable` is the only verb that can leave a chain
@@ -372,6 +442,8 @@ def search_command(args: argparse.Namespace) -> int:
                 f"{args.provider} excluded; it will not be used by any search until "
                 f"you run `local-operator search enable {args.provider}`."
             )
+        elif args.provider == "keenable":
+            _print_keenable_status(settings, config_dir)
         else:
             _print_landing(settings, config_dir, args.provider)
         return 0
@@ -380,6 +452,16 @@ def search_command(args: argparse.Namespace) -> int:
         print(f"Web search balance strategy: {args.strategy}")
         return 0
     if command == "order":
+        prior = load_search_settings(manager)
+        from local_operator.web_search.providers import (
+            KEENABLE_SELECTION_NOTICE,
+            keenable_order_would_activate,
+        )
+
+        if keenable_order_would_activate(prior, list(args.providers)):
+            # The selection point for an explicit-only provider: say what it does
+            # with the data before the order is saved and any search can reach it.
+            print(KEENABLE_SELECTION_NOTICE)
         settings = set_provider_order(manager, args.providers)
         # The receipt is DERIVED from the resolver, not hardcoded: naming a paid
         # provider writes a prefix entry that the resolver hoists into the paid band,

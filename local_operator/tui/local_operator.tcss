@@ -3523,6 +3523,57 @@ MoveWorkingSetConfirmScreen .move-workset {
 }
 
 
+/* ── Settings: the Keenable confirmation card ──────────────────────────── *
+ *
+ * The same content-sized card as the `/move` confirmation above. The title
+ * and the buttons are pinned; only the disclosure scrolls, in a budget the
+ * screen measures (`_fit` in keenable_confirm.py, which mirrors these numbers). */
+KeenableConfirmScreen {
+    align: center middle;
+    background: $lo-sunken;
+}
+
+KeenableConfirmScreen .keenable-confirm {
+    width: 86;
+    max-width: 95%;
+    height: auto;
+    max-height: 90%;
+    background: $lo-overlay;
+    padding: 1 2;
+    layout: vertical;
+}
+
+#keenable-confirm-title {
+    text-style: bold;
+    color: $lo-fg;
+}
+
+#keenable-confirm-body {
+    width: 100%;
+    height: auto;
+    color: $lo-fg;
+    background: $lo-overlay;
+    scrollbar-size-vertical: 1;
+}
+
+#keenable-confirm-text {
+    width: 100%;
+    height: auto;
+    color: $lo-fg;
+}
+
+#keenable-confirm-buttons {
+    width: 100%;
+    height: auto;
+    min-height: 3;
+    align-horizontal: right;
+}
+
+#keenable-confirm-buttons Button {
+    margin-left: 2;
+}
+
+
 /* ── /links: the URL picker ────────────────────────────────────────────── *
  *
  * A content-sized card over the dimmed transcript, like `/move`: a short list

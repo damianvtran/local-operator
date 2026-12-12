@@ -32,6 +32,7 @@ SearchProviderId = Literal[
     "brave",
     "exa",
     "parallel",
+    "keenable",
     "serpapi",
     "searxng",
     "openai",

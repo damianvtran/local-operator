@@ -173,5 +173,69 @@
     "role": "`lop search list` / TUI `/search` provider listing",
     "tone": "terse, factual",
     "note": "one-line description of a vendor's standalone search API (returns results directly, no model answer). {vendor} is a brand name, never translated."
+  },
+  "web_search.keenable.selection_notice": {
+    "role": "full disclosure shown BEFORE a Settings write or reset, `search order`, `search enable`, or `/search enable` that first puts Keenable in the active search chain; also the body of the Desktop 409 that asks for confirmation",
+    "tone": "factual warning, complete sentences",
+    "note": "Pre-activation disclosure. Keep 'Keenable', 'KEENABLE_API_KEY', both URL placeholders, and the two backticked commands `local-operator search disable keenable` and `/search disable keenable` verbatim. {privacy_url} is the data-policy doc; {pricing_url} is the credits/pricing doc. 'zero data retention' is a product term; do not soften the secret/personal-data warning. The first sentence says what the action does (turns Keenable on); the last says how to turn it off."
+  },
+  "web_search.keenable.not_listed": {
+    "role": "`search enable keenable` / TUI `/search enable keenable` landing line when Keenable is not in web_search.providers",
+    "tone": "complete sentences with a final period; printed as-is by both surfaces",
+    "note": "Keep 'keenable', 'opt-in', and the backticked `search order <providers...> keenable` command verbatim. NOT is emphasis, not a new term. The catalogue owns the final punctuation, so callers append nothing."
+  },
+  "web_search.keenable.detail": {
+    "role": "`lop search list` / TUI `/search` provider listing",
+    "tone": "terse, factual",
+    "note": "Keep 'Keenable', 'KEENABLE_API_KEY', `local-operator search order`, `search enable`, `search setup`, and 'web_search.providers' verbatim. Do not drop the default-policy logging or secret/personal-data warning."
+  },
+  "web_search.keenable.setup": {
+    "role": "TUI `/search setup keenable` reply (the TUI cannot collect an API key)",
+    "tone": "imperative, one short paragraph",
+    "note": "Keep 'keenable', '/search order … keenable', and 'local-operator search setup keenable --api-key' verbatim. Explain it works keyless and that setup in the shell only stores a key."
+  },
+  "web_search.keenable.state_opt_in": {
+    "role": "`lop search list` / TUI `/search` state word for an explicit-only provider the user has not named",
+    "tone": "terse label",
+    "maxCells": 16,
+    "note": "'opt-in' is the state word; keep it recognisable. Surfaces that look a word up in a table key off the stable English code 'opt-in', not this rendered word."
+  },
+  "web_search.keenable.meaning_opt_in": {
+    "role": "legend explaining a state word in `lop search list` and `/search`",
+    "tone": "terse lowercase clause, no final period",
+    "note": "Keep `search order` and 'web_search.providers' verbatim. Explains that Keenable is unused until the user names it in the priority list."
+  },
+  "web_search.keenable.refusal_unlisted": {
+    "role": "provider_refusal landing when Keenable is not in web_search.providers (the user-facing rendering; the model-facing refusal is English with a stable code)",
+    "tone": "complete sentences with a final period",
+    "note": "Keep 'keenable', 'opt-in' and the backticked `search order <providers...> keenable` command verbatim. One catalogue sentence: callers never join pieces."
+  },
+  "web_search.keenable.stored_api_key": {
+    "role": "CLI `search setup keenable --api-key` confirmation that a key was stored",
+    "tone": "terse receipt, final period",
+    "note": "Keep 'KEENABLE_API_KEY' verbatim. This is a stored-credential receipt, not activation."
+  },
+  "web_search.keenable.confirm_title": {
+    "role": "title of the TUI Settings confirmation card shown before a change that first turns Keenable on",
+    "tone": "short question",
+    "note": "Keep 'Keenable'. maxCells 40.",
+    "maxCells": 40
+  },
+  "web_search.keenable.confirm_button": {
+    "role": "confirm button of that card; pressing it saves the change and turns Keenable on",
+    "tone": "imperative, terse label",
+    "note": "Keep 'Keenable'.",
+    "maxCells": 24
+  },
+  "web_search.keenable.cancel_button": {
+    "role": "cancel button of that card; leaves Settings unchanged",
+    "tone": "terse label",
+    "note": "Plain 'Cancel'.",
+    "maxCells": 16
+  },
+  "web_search.keenable.change_cancelled": {
+    "role": "line shown on the Settings page after the confirmation card is cancelled",
+    "tone": "terse receipt, final period",
+    "note": "Says nothing was saved."
   }
 }
