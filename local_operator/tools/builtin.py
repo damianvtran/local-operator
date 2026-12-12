@@ -73,6 +73,7 @@ from typing import Any, BinaryIO, Literal, NamedTuple, cast, get_args, get_origi
 from urllib.parse import parse_qsl, quote, urlparse, urlsplit, urlunsplit
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -1917,7 +1918,8 @@ def _describe_task_approval(args: dict[str, Any], cwd: str) -> str:
     hinge on prose the user is not going to read from a gate line. The label
     is a short name the caller chose precisely to stand in for the work.
     """
-    label = " ".join(str(args.get("label") or "").split())
+    name = args.get("display_name", args.get("label"))
+    label = " ".join(str(name or "").split())
     return f"subagent: {label}" if label else "subagent"
 
 
@@ -37224,6 +37226,12 @@ def _advertise_task_model(parameters: dict[str, Any], model_choice: bool) -> dic
     return parameters
 
 
+# Advertise only display_name, but accept old calls and keep the exact label
+# used for job receipts and addressing. Supplying both is an extra field.
+_TASK_NAME = AliasChoices("display_name", "label")
+_TASK_NAME_HINT = "Short task in the user's language, e.g. 'Check media uploads'."
+
+
 class TaskItem(BaseModel):
     """One slice of a task batch."""
 
@@ -37250,8 +37258,8 @@ class TaskItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    label: str = Field(description="Short label for this subagent (shown in the jobs list).")
-    prompt: str = Field(description="The full instructions this subagent runs.")
+    label: str = Field(validation_alias=_TASK_NAME, description=_TASK_NAME_HINT)
+    prompt: str = Field(description="Full instructions.")
     # Free-form rather than a Literal: roles are user data, so the valid set is
     # whatever the operator's registry holds plus the packaged starters, and
     # baking today's names into the schema would make an operator-authored role
@@ -37321,15 +37329,11 @@ class TaskParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     label: str | None = Field(
-        default=None,
-        description="Single-task form: short label for the subagent.",
+        default=None, validation_alias=_TASK_NAME, description=_TASK_NAME_HINT
     )
-    prompt: str | None = Field(
-        default=None,
-        description="Single-task form: the instructions the subagent runs.",
-    )
+    prompt: str | None = Field(default=None, description="Single task: full instructions.")
     # Mirrors of the TaskItem fields for the SINGLE-task form. Without these,
-    # ``task(label=..., prompt=..., agent="reviewer")`` — the most natural way
+    # ``task(display_name=..., prompt=..., agent="reviewer")`` — the most natural way
     # to ask for one reviewer — fails schema validation (extra="forbid"), and
     # the caller has to discover that a role is only reachable through the
     # batch form. Observed live: a model hit exactly that error, then retried
@@ -37394,17 +37398,17 @@ class TaskParams(BaseModel):
         if self.model is not None and self.effort is not None:
             raise ValueError("pass either model or effort, not both")
         if (self.label is None) != (self.prompt is None):
-            raise ValueError("single-task form needs both label and prompt")
+            raise ValueError("single-task form needs both display_name and prompt")
         single = self.label is not None
         if single and self.tasks:
-            raise ValueError("pass either 'tasks' (batch) or label/prompt, not both")
+            raise ValueError("pass either 'tasks' (batch) or display_name/prompt, not both")
         if not single and (self.agent or self.effort or self.model):
             # Silently ignoring these would be worse than refusing: the caller
             # believes it asked for a role, and every child in the batch would
             # run without one.
             raise ValueError("in the batch form, set 'agent'/'effort'/'model' on each tasks[] item")
         if not single and not self.tasks:
-            raise ValueError("nothing to launch: pass 'tasks' or label/prompt")
+            raise ValueError("nothing to launch: pass 'tasks' or display_name/prompt")
         if not single and not self.context.strip() and len(self.tasks) == 1:
             # Allowed, but the batch-of-one without context is just the
             # single form with extra steps; no error, the model learns from

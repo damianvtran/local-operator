@@ -68,6 +68,74 @@ async def _call(
     return await tool.execute("call-1", args, None, None, context)  # type: ignore[operator]
 
 
+def test_task_schema_advertises_only_display_name(tmp_path):
+    schema = _tools(_engine_context(tmp_path, AsyncJobManager()))["task"].parameters
+    item = schema["$defs"]["TaskItem"]
+    for form in (schema, item):
+        assert "display_name" in form["properties"]
+        assert "label" not in form["properties"]
+    # Only the batch item can require a name unconditionally.
+    assert "display_name" not in schema.get("required", [])
+    assert set(item["required"]) == {"display_name", "prompt"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["display_name", "label"])
+async def test_task_approval_and_launch_preserve_the_name(tmp_path, key):
+    manager = AsyncJobManager()
+    context = _engine_context(tmp_path, manager)
+    tools = _tools(context)
+    name = "Vérifier le Wi-Fi sur iOS"
+    args = {key: name, "prompt": "Test the connection."}
+    preview = tools["task"].describe_approval
+    assert preview is not None
+    assert preview(args, context.cwd) == f"subagent: {name}"
+
+    result = await _call(tools, "task", args, context)
+    assert not result.is_error and result.details is not None
+    assert result.details["label"] == name
+    assert name in result.text
+    job = manager.get(result.details["job_id"])
+    assert job is not None and job.label == name
+    await wait_for(lambda: job.status == "completed")
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_task_batch_preserves_distinct_names_and_legacy_labels(tmp_path):
+    manager = AsyncJobManager()
+    context = _engine_context(tmp_path, manager)
+    tasks = [
+        {"display_name": "画像を確認", "prompt": "Inspect the image."},
+        {"display_name": "Check uploads", "prompt": "Check uploads."},
+        {"label": "check-uploads", "prompt": "Read the logs."},
+    ]
+    result = await _call(_tools(context), "task", {"tasks": tasks}, context)
+    assert not result.is_error and result.details is not None
+    jobs = result.details["jobs"]
+    assert [job["label"] for job in jobs] == ["画像を確認", "Check uploads", "check-uploads"]
+    for entry in jobs:
+        job = manager.get(entry["job_id"])
+        assert job is not None and job.label == entry["label"]
+        assert job.label in result.text
+    await wait_for(lambda: all(job.status == "completed" for job in manager.list()))
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_task_rejects_both_name_keys_before_any_launch(tmp_path):
+    manager = AsyncJobManager()
+    context = _engine_context(tmp_path, manager)
+    tools = _tools(context)
+    both = {"display_name": "Check uploads", "label": "other", "prompt": "Test uploads."}
+    valid = {"display_name": "Check downloads", "prompt": "Test downloads."}
+    for args in (both, {"tasks": [valid, both]}):
+        result = await _call(tools, "task", args, context)
+        assert result.is_error and "invalid arguments" in result.text
+        assert not manager.list()
+    await manager.dispose()
+
+
 @pytest.mark.asyncio
 async def test_task_registers_a_job_and_returns_its_id(tmp_path):
     manager = AsyncJobManager()
