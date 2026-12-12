@@ -61,7 +61,7 @@ from local_operator.mobile.attach_client import (
 )
 from local_operator.mobile.types import SessionProjection, SubagentRow
 from local_operator.session.attached import AttachedSession
-from local_operator.session.attention import AttentionStore
+from local_operator.session.attention import REASON_WIRE_CHARS, AttentionStore, provisional_anchor
 from local_operator.session.frontend_state import (
     _DERIVED_STATE_LABELS,
     _MODEL_CATALOGUE_LINE_LIMIT,
@@ -705,7 +705,7 @@ def test_a_restored_fat_checkpoint_is_capped_on_the_way_in() -> None:
 _BOUNDED_COLLECTION_FIELDS = {
     # One replacement snapshot, never a per-turn receipt/history collection:
     # bounded conversation/token/anchor/kind plus a two-integer SQLite watermark.
-    "attention": "fixed-shape latest outcome and read watermark, not accumulated history",
+    "attention": "latest outcome, one retained human reply and read watermark, not history",
     "context_breakdown": "one entry per tool; bounded by the tool inventory",
     # Issue #2014: three short identifiers (speaker / team / role_of_speaker),
     # REBUILT from the session on every refresh rather than appended to. It can
@@ -1353,21 +1353,38 @@ def _all_year_base_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str
         # never reaches the wire (see `_row_only_event`).
         for index, job in enumerate(_jobs(200, 500, event=_row_only_event))
     ]
-    # Exercise the real authority's complete, non-empty snapshot: an earlier
-    # read plus a newer unread outcome. A new attention payload field must get
-    # an explicit size-policy review instead of hiding behind dict[str, Any].
+    # Exercise the real authority's complete snapshot: a read watermark, an
+    # unread human reply and a later automated outcome. Seed only the empty
+    # store's counter to charge full-width SQLite integers without a long history.
     attention_dir = tmp_path_factory.mktemp("all-year-attention")
     attention_store = AttentionStore(attention_dir / "attention.db")
+    max_int = 2**63 - 1
+    with contextlib.closing(attention_store._connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO sqlite_sequence(name, seq) VALUES ('completions', ?)", (max_int - 3,)
+        )
     read_token = str(uuid.uuid4())
     attention_store.publish("session/s1", read_token, "old-result", "complete")
     attention_store.acknowledge("session/s1", read_token)
+    # A direct error's completion-<UUID> anchor costs more than a successful
+    # reply's message id, even accounting for the shorter kind string.
+    reply_token = str(uuid.uuid4())
+    attention_store.publish(
+        "session/s1",
+        reply_token,
+        provisional_anchor(reply_token),
+        "error",
+        human_at_ms=max_int,
+    )
+    latest_token = str(uuid.uuid4())
     attention = attention_store.publish(
         "session/s1",
-        str(uuid.uuid4()),
-        "new-result",
+        latest_token,
+        provisional_anchor(latest_token),
         "error",
         reason="R" * 5_000,
         cause="runtime-killed",
+        origin="job_result",
     )
     assert set(attention) == {
         "conversation_id",
@@ -1378,6 +1395,8 @@ def _all_year_base_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str
         "revision",
         "reason",
         "cause",
+        # Exactly one target, not a second reason or an array of replies.
+        "human_unread",
         # §14's ``notify``: ONE BOOL per conversation. O(1) bytes — "true" /
         # "false", 4-5 on the wire — fixed width, unable to grow with the
         # session, so the store's string caps (which bound ``reason`` and
@@ -1392,14 +1411,20 @@ def _all_year_base_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str
         "origin",
         "needs_user",
     }
+    assert attention["human_unread"] == {
+        "sequence": max_int - 1,
+        "completion_token": reply_token,
+        "anchor_id": provisional_anchor(reply_token),
+        "kind": "error",
+        "at_ms": max_int,
+    }
     # Published at the store's own cap: the field is one string per
     # conversation, and the ceiling this fixture exists to police is why it is
     # capped rather than passed through.
-    from local_operator.session.attention import REASON_WIRE_CHARS
-
     assert len(attention["reason"]) == REASON_WIRE_CHARS
     assert attention["cause"] == "runtime-killed"
-    assert attention["unseen"] and attention["revision"] == [2, 1]
+    assert attention["completion_token"] == latest_token
+    assert attention["unseen"] and attention["revision"] == [max_int, max_int - 2]
 
     base_usage_components = [
         FrontendUsage.model_validate(_receipt(index).model_dump(mode="json"))
