@@ -1620,7 +1620,7 @@ def bedrock_family_model_info(model_id: str) -> Optional[ModelInfo]:
 
 
 openai_models: Dict[str, ModelInfo] = {
-    # GPT-6.2 Sol is the default on both API and Codex. Carry the short-context
+    # GPT-6.2 Sol is the API-key default. Carry the short-context
     # rate, as for the other OpenAI long-context models; the pricing layer
     # applies the documented >272k tier separately.
     # https://developers.openai.com/api/docs/models/gpt-6.2-sol
@@ -1637,6 +1637,24 @@ openai_models: Dict[str, ModelInfo] = {
         supports_prompt_cache=True,
         supports_responses_api=True,
         description="OpenAI's go-to model for coding and agents at scale.",
+        recommended=True,
+    ),
+    # Codex subscription recommendation. Standard rates and limits from
+    # https://developers.openai.com/api/docs/models/gpt-6.3-astra (2026-12-12).
+    # Account-specific Codex context limits still take precedence at dispatch.
+    "gpt-6.3-astra": ModelInfo(
+        id="gpt-6.3-astra",
+        name="GPT-6.3 Astra",
+        input_price=8.0,
+        output_price=40.0,
+        cache_writes_price=10.0,
+        cache_reads_price=0.4,
+        max_tokens=128_000,
+        context_window=1_050_000,
+        supports_images=True,
+        supports_prompt_cache=True,
+        supports_responses_api=True,
+        description="OpenAI's flagship model for complex coding and professional work.",
         recommended=True,
     ),
     # GPT-6 Astra remains available for explicit selection.

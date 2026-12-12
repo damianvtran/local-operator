@@ -75,6 +75,74 @@ def catalogue(monkeypatch):
     return calls
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "effort", "route", "wire_id", "wire_effort"),
+    [
+        ("", None, "subscription", "gpt-6.3-astra", "high"),
+        ("", "low", "subscription", "gpt-6.3-astra", "low"),
+        ("", None, "late-oauth", "gpt-6.3-astra", "high"),
+        ("", None, "key-override", "gpt-6.2-sol", None),
+        ("", "high", "key-override", "gpt-6.2-sol", "high"),
+        ("gpt-6.3-astra", None, "subscription", "gpt-6.3-astra", "high"),
+        ("gpt-6.3-astra", None, "key-override", "gpt-6.3-astra", None),
+        ("gpt-6.2-sol", None, "subscription", "gpt-6.2-sol", None),
+    ],
+)
+async def test_openai_subscription_effort_follows_the_wire_route(
+    tmp_path, monkeypatch, model, effort, route, wire_id, wire_effort
+):
+    import json
+
+    import httpx
+
+    from local_operator.harness.types import ChatRequest, Message
+    from local_operator.providers.clients import CODEX_RESPONSES_URL, client_for_spec
+
+    catalogue(monkeypatch)
+    seen = []
+
+    def handler(request):
+        seen.append((str(request.url), json.loads(request.content)))
+        return httpx.Response(
+            200,
+            content=b'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+            b'data: {"type":"response.completed","response":{"output":[]}}\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    oauth = {"type": "oauth", "access": "synthetic", "org_id": "account-a"}
+    try:
+        if route != "late-oauth":
+            store.upsert_credential("openai", oauth)
+        spec = configure.configure_model(
+            "openai", model, config_dir=tmp_path, reasoning_effort=effort
+        ).spec
+        if route == "late-oauth":
+            store.upsert_credential("openai", oauth)
+        elif route == "key-override":
+            store.set_runtime_api_key("openai", "synthetic-key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async for _ in stream_with_failover(
+                ChatRequest(model=spec, messages=[Message.user("hello")]),
+                store,
+                None,
+                lambda target: client_for_spec(target, http_client=http),
+                session_id="synthetic-openai-default",
+            ):
+                pass
+    finally:
+        store.close()
+    [(url, body)] = seen
+    assert (url == CODEX_RESPONSES_URL) is (route != "key-override")
+    assert body["model"] == wire_id
+    assert body.get("reasoning", {}).get("effort") == wire_effort
+    if route != "late-oauth" and spec.model_id == "gpt-6.3-astra":
+        assert spec.reasoning_default_effort == "high"
+        assert spec.reasoning_effort == (effort or "high")
+
+
 def test_complete_public_registry_does_not_bypass_account_catalogue(monkeypatch):
     calls = catalogue(monkeypatch)
     spec = ModelSpec(provider="openai", model_id="gpt-5.6-sol", context_window=1050000)
