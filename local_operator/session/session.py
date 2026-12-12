@@ -1604,6 +1604,9 @@ SESSION_CAPABILITY_TOOLS: tuple[str, ...] = (
     # Owner-only lifecycle: the warm factory does not hold a live typed turn
     # or the MCP manager that is later attached to this Session.
     "plugins",
+    # The reference journal exists only on the live session. Append rather
+    # than regrouping the music tools so the existing wire prefix stays fixed.
+    "upload_music_reference",
 )
 
 #: The subset of :data:`SESSION_CAPABILITY_TOOLS` whose createIf reads the

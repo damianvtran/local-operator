@@ -3239,6 +3239,7 @@ _TOOL_ROSTER_NAMES: tuple[str, ...] = (
     "generate_music",
     "modify_music",
     "music_status",
+    "upload_music_reference",
 )
 
 #: One tool row's description bound — the same scannable-row precedent the

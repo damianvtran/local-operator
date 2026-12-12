@@ -634,9 +634,8 @@ async def test_every_session_gated_tool_is_in_the_merge_set(
     from local_operator.tools import video_tool
 
     monkeypatch.setattr(video_tool, "video_provider_reachable", lambda *a, **k: True)
-    # The music trio carries the same kind of second gate: a persisted Radient
-    # login (``music_tool._available``), which a bare CI host never holds, so
-    # without this presence-only stub the trio is absent on CI only.
+    # The music tools also require a persisted Radient login, which a bare
+    # CI host never holds. Stub only that presence probe, not the builders.
     from local_operator.tools import music_tool
 
     monkeypatch.setattr(music_tool, "radient_available", lambda *a, **k: True)
@@ -714,9 +713,8 @@ async def test_a_late_installed_ask_is_described_in_the_prompt_not_just_advertis
     # credential so it is IN the merge set's contribution this test asserts on
     # (a bare CI host has no provider key and the pair never appears).
     monkeypatch.setattr(video_tool, "video_provider_reachable", lambda *a, **k: True)
-    # The music trio carries the same kind of second gate: a persisted Radient
-    # login (``music_tool._available``), which a bare CI host never holds, so
-    # without this presence-only stub the trio is absent on CI only.
+    # The music tools also require a persisted Radient login, which a bare
+    # CI host never holds. Stub only that presence probe, not the builders.
     from local_operator.tools import music_tool
 
     monkeypatch.setattr(music_tool, "radient_available", lambda *a, **k: True)
@@ -739,6 +737,72 @@ async def test_a_late_installed_ask_is_described_in_the_prompt_not_just_advertis
         # Deferrable capabilities still get the compact inventory entry, not an
         # eager schema. Use this session's partition so a host pin isn't exempt.
         assert deferred <= described - advertised
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed_in,excluded", [(True, False), (False, False), (True, True)])
+async def test_music_reference_discovery_and_person_gate_on_the_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool, excluded: bool
+) -> None:
+    """The warm factory cannot build the upload tool; only the live merge can.
+
+    An unattended session can discover status, but discovery is not consent
+    to send a clip. Exercise the actual read and upload through the turn loop.
+    """
+    from unittest.mock import AsyncMock
+
+    from local_operator.tools import music_tool
+
+    # Synthetic calls must not start the process-wide analytics writer.
+    monkeypatch.setattr("local_operator.analytics.record_tool_call", lambda *_: None)
+    monkeypatch.setattr(music_tool, "radient_available", lambda *_: signed_in)
+    request = AsyncMock()
+    monkeypatch.setattr(music_tool.MusicClient, "request", request)
+    name = "upload_music_reference"
+    enabled = ("read", "generate_music") if excluded else ("read", "generate_music", name)
+    transcript = Transcript(tmp_path / "sessions" / "f00d01cab1")
+    warm = ToolContext(cwd=str(tmp_path), session_dir=str(transcript.directory))
+    tools = create_tools(warm, enabled=enabled)
+    assert [tool.name for tool in tools] == ["read"]
+    hooks = _KnowledgeHooks()
+    stream = RecordingStream()
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=tools,
+        construction_tools=frozenset(enabled),
+        transcript=transcript,
+        system_blocks_provider=_make_system_blocks_provider(tools, transcript, hooks),
+        cwd=str(tmp_path),
+    )
+    try:
+        session.set_knowledge_hooks(hooks)
+        await session.prompt("Which music tools are available?")
+        available = signed_in and not excluded
+        assert ("generate_music" in stream.described()) is signed_in
+        assert (name in stream.described()) is available
+        assert (name in {row.name for row in hooks.tool_roster}) is available
+        assert name not in stream.advertised()
+
+        stream.calls.append(("read", {"path": f"tool://{name}"}))
+        await session.prompt("Read the reference tool's schema.")
+        read = stream.requests[-1].messages[-1]
+        assert read.role == "tool"
+        assert name not in stream.advertised()  # frozen until the next turn
+        if not available:
+            assert "Unknown tool" in read.text
+            return
+        assert "`reference_id`" in read.text and "NEXT TURN" in read.text
+
+        stream.calls.append((name, {"path": "owned.wav"}))
+        await session.prompt("Use my reference clip.")
+        (schema,) = (tool for tool in stream.requests[-1].tools if tool.name == name)
+        assert "reference_id" in schema.parameters["properties"]
+        result = stream.requests[-1].messages[-1]
+        assert result.role == "tool" and "music_upload_approval_unavailable" in result.text
+        request.assert_not_called()
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio
