@@ -58,6 +58,7 @@ from local_operator.guardrails.classify import (
 )
 from local_operator.guardrails.judge import (
     GUARDRAILS_JUDGE_TIMEOUT_DEFAULT,
+    MAX_DELETE_COMMAND_CHARS,
     POLICY_WRITE_SYSTEM_PROMPT,
     JudgeBrief,
     JudgeCall,
@@ -115,6 +116,23 @@ def mask_credential_paths(text: str, masks: list[tuple[re.Pattern[str], str]]) -
     for pattern, label in masks:
         text = pattern.sub(lambda _m, lab=label: lab, text)
     return text
+
+
+def _output_redactor(env: Mapping[str, str]) -> Callable[[str], str]:
+    """Share per-call masking with preview, including non-path credential values."""
+    from local_operator.redaction_shapes import scrub_values
+    from local_operator.secrets.runtime import scrub
+    from local_operator.tools.shell_env import is_credential_shaped
+
+    values = [value for name, value in env.items() if is_credential_shaped(name)]
+    masks = credential_path_masks(env)
+
+    def redact(text: str) -> str:
+        # Paths first: the value scrubber would otherwise mask only the exact
+        # value and leave a resolved spelling or tail of it behind.
+        return scrub_values(scrub(mask_credential_paths(text, masks)), values)
+
+    return redact
 
 
 def _safe_text(text: str) -> str:
@@ -379,8 +397,20 @@ REFUSAL_SCOPE = (
 )
 
 
-def _targets_text(verdict: Verdict) -> str:
-    flagged = verdict.flagged_targets or verdict.targets
+def _targets_text(verdict: Verdict, *, redact: Callable[[str], str] = _safe_text) -> str:
+    flagged = verdict.flagged_targets
+    if not flagged and builtin_branch(verdict, critical_override=False) == BUILTIN_JUDGE:
+        # The resolver can raise the whole call to HIGH (e.g. an indirect
+        # function call) even when every concrete path ranked LOW. Preserve
+        # the reason, not an innocent path. Non-judge branches (e.g. vanished
+        # operands) retain their resolved rows. Scrub before folding/clipping:
+        # a function name may contain a secret spanning the journal limit.
+        reasons = verdict.reasons[:6]
+        detail = "; ".join(" ".join(redact(r).split()) for r in reasons)
+        if len(detail) > 500 or len(verdict.reasons) > len(reasons):
+            detail = detail[:500] + " …"
+        return f"call-level review: {detail}" if detail else "an unresolvable target"
+    flagged = flagged or verdict.targets
     parts = [f"{t.shown or t.path} ({t.reason})" for t in flagged[:6]]
     if len(flagged) > 6:
         parts.append(f"… and {len(flagged) - 6} more")
@@ -681,6 +711,21 @@ def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
     if verdict.vanished_delete_operands:
         return BUILTIN_REFUSE_VANISHED
     return BUILTIN_JUDGE
+
+
+def incomplete_delete_review(
+    command: str, targets: str, *, redact: Callable[[str], str] = _safe_text
+) -> str:
+    """Only for bash calls that actually need the dangerous-delete judge."""
+    # A prefix (or a masked span) may hide the very effect under review. No
+    # ALLOW, even with a valid citation, can establish what was left out.
+    if len(command) > MAX_DELETE_COMMAND_CHARS:
+        reason = f"the bash command exceeds the {MAX_DELETE_COMMAND_CHARS}-character review limit"
+    elif redact(command) != command:
+        reason = "redaction prevents review of the complete bash command"
+    else:
+        return ""
+    return review_text(DANGEROUS_DELETE_RULE, reason, targets)
 
 
 def _vanished_delete_text() -> str:
@@ -3006,11 +3051,17 @@ async def _decide_delete(
             destructive=True,
             warnings=list(verdict.warnings),
         )
+    if tool_name == "bash" and (refusal := incomplete_delete_review(command, targets)):
+        _journal(DANGEROUS_DELETE_RULE, risk_name, "block", 0.0, targets, "incomplete review")
+        return GuardOutcome(
+            blocked=True, text=refusal, rule=DANGEROUS_DELETE_RULE, risk=risk_name, destructive=True
+        )
     eligible = _scope_eligible(case, verdict, ctx) if forked_judge else {}
     result = await run_judge(
         JudgeBrief(
             tool=tool_name,
             call_text=command,
+            complete_bash=tool_name == "bash",
             flagged=targets,
             policy=rule.body if rule else "",
             question=rule.question if rule else "",
@@ -3098,6 +3149,7 @@ async def _decide_delete(
             targets,
             # A verification failure after an ALLOW is a real refusal.
             no_verdict=result.no_verdict and reason == result.reason,
+            paths=bool(verdict.flagged_targets),
             worktree=worktree_flagged(verdict),
         ),
         rule=DANGEROUS_DELETE_RULE,
@@ -3238,17 +3290,7 @@ async def check_tool_call(
     logging exception message text, command args, or paths that might contain
     sensitive data (only exception type, rule/tool name, and code location).
     """
-    from local_operator.redaction_shapes import scrub_values
-    from local_operator.secrets.runtime import scrub
-    from local_operator.tools.shell_env import is_credential_shaped
-
-    values = [value for name, value in ctx.env.items() if is_credential_shaped(name)]
-    masks = credential_path_masks(ctx.env)
-
-    def redact(text: str) -> str:
-        # Paths first: the value scrubber would otherwise mask only the exact
-        # value and leave a resolved spelling or tail of it behind.
-        return scrub_values(scrub(mask_credential_paths(text, masks)), values)
+    redact = _output_redactor(ctx.env)
 
     def private(call: JudgeCall) -> JudgeCall:
         async def private_judge(system: str, prompt: str) -> str:

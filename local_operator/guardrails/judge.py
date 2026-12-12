@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -34,6 +35,11 @@ GUARDRAILS_JUDGE_TIMEOUT_DEFAULT = 30.0
 JudgeCall = Callable[[str, str], Awaitable[str]]
 
 _MAX_COMMAND_CHARS = 2000
+# Match the harness verifier's request budget for built-in bash reviews only.
+# The field example (n=1, median=max 5,151 ASCII chars) lost its tail at 2,000;
+# guardrail test shell literals (n=1,531, median 29, max 741) missed that case.
+# Count the original command, including whitespace, before any fence escaping.
+MAX_DELETE_COMMAND_CHARS = 8_000
 _MAX_USER_CHARS = 1000
 _MAX_INTENT_CHARS = 300
 #: One <targets> fact line: path, history evidence, the ledger row (with its
@@ -163,6 +169,9 @@ class JudgeBrief:
     #: Replaces ``JUDGE_SYSTEM_PROMPT`` for a call that is not a deletion (the
     #: policy-write review). Empty keeps the delete/rule prompt.
     system: str = ""
+    #: Only the built-in bash delete review requires the entire command. User
+    #: rules (even on bash) and policy reviews retain their existing budgets.
+    complete_bash: bool = False
 
 
 @dataclass(frozen=True)
@@ -188,15 +197,30 @@ def _clip(text: str, limit: int) -> str:
 
 
 def render_brief(brief: JudgeBrief) -> str:
-    # R8/S9: the call and the intent are model-authored, so they are fenced as
-    # data; a fence-closing tag inside them is neutralised so the text cannot
-    # step outside its block.
-    call = _clip(brief.call_text, _MAX_COMMAND_CHARS).replace("</call>", "<\\/call>")
-    lines = [
-        f"Tool: {brief.tool}",
-        f"<call>\n{call}\n</call>",
-        f"Flagged because: {brief.flagged}",
-    ]
+    def fence(tag: str, text: str) -> str:
+        if brief.complete_bash:
+            # Neither close a fence nor open look-alike operator blocks, even
+            # in agent-chosen names. Preserve shell redirects and heredocs.
+            text = re.sub(
+                r"<(?=\s*(?:/\s*)?(?:call|operator|targets|evidence|intent|unverified)\b)",
+                "&lt;",
+                text,
+                flags=re.I,
+            )
+        else:
+            text = text.replace(f"</{tag}>", f"<\\/{tag}>")
+        return f"<{tag}>\n{text}\n</{tag}>"
+
+    # The checkpoint refuses oversize calls before dispatch. Never fall back
+    # to a prefix here, even if a future caller misses that preflight.
+    call = brief.call_text
+    if not brief.complete_bash:
+        call = _clip(call, _MAX_COMMAND_CHARS)
+    elif len(call) > MAX_DELETE_COMMAND_CHARS:
+        raise ValueError("incomplete bash review")
+    lines = [f"Tool: {brief.tool}", fence("call", call)]
+    if not brief.complete_bash:
+        lines.append(f"Flagged because: {brief.flagged}")
     if brief.policy:
         lines.append(f"Policy: {_clip(brief.policy, _MAX_USER_CHARS)}")
     if brief.question:
@@ -230,8 +254,7 @@ def render_brief(brief: JudgeBrief) -> str:
         lines.append(f"Excluded as untrusted (not shown): {brief.excluded}")
     if brief.evidence:
         listed = "\n".join(_clip(e, _MAX_INTENT_CHARS * 2) for e in brief.evidence)
-        listed = listed.replace("</evidence>", "<\\/evidence>")
-        lines.append(f"<evidence>\n{listed}\n</evidence>")
+        lines.append(fence("evidence", listed))
     elif brief.target_facts:
         # Not "no evidence": the ledger facts in <targets> may still prove
         # creation (live case 2026-11-11, compacted history).
@@ -239,13 +262,13 @@ def render_brief(brief: JudgeBrief) -> str:
             "Evidence: (no creating tool call found in this session's, its parents' or "
             "its subagents' history; see each target's ledger fact)"
         )
-    if brief.target_facts:
+    if brief.target_facts or brief.complete_bash:
         facts = "\n".join(_clip(f, _MAX_FACT_CHARS) for f in brief.target_facts)
-        facts = facts.replace("</targets>", "<\\/targets>")
-        lines.append(f"<targets>\n{facts}\n</targets>")
+        if brief.complete_bash:
+            facts = f"Flagged because: {brief.flagged}\n{facts}"
+        lines.append(fence("targets", facts))
     if brief.intent:
-        intent = _clip(brief.intent, _MAX_INTENT_CHARS).replace("</intent>", "<\\/intent>")
-        lines.append(f"<intent>\n{intent}\n</intent>")
+        lines.append(fence("intent", _clip(brief.intent, _MAX_INTENT_CHARS)))
     return "\n\n".join(lines)
 
 
