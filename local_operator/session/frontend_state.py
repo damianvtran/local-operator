@@ -4120,6 +4120,62 @@ def attach_frame_attention(value: Any) -> Any:
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class _LiveText:
+    """One immutable extent of the current answer, not a string rebuilt per token.
+
+    Only the owning store appends. A worker serializing an earlier capture
+    reads at most its end, even if the same message has continued or ended.
+    """
+
+    message_id: str
+    parts: list[str]
+    end: int
+
+    def append(self, delta: str) -> _LiveText:
+        if not delta:
+            return self
+        self.parts.append(delta)
+        return _LiveText(self.message_id, self.parts, self.end + 1)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _LiveText:
+        # A public clone owns its storage and can never inspect a later token.
+        return _LiveText(self.message_id, self.parts[: self.end], self.end)
+
+
+def _resume_live_text(live: list[dict[str, Any]], message_id: str) -> _LiveText | None:
+    """Recover a desktop relay's first append basis from the owner's seed."""
+    for item in reversed(live):
+        kind = item.get("type")
+        if kind not in {"message_start", "message_update"}:
+            continue
+        message = item.get("message") or {}
+        if message.get("id") != message_id:
+            return None
+        if kind == "message_start":
+            return _LiveText(message_id, [], 0)
+        body = "".join(
+            block["text"]
+            for block in message.get("content", [])
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+        if body:
+            return _LiveText(message_id, [body], 1).append(item.get("delta", ""))
+        envelope = item.get("inline_ui")
+        rows = envelope.get("messages") if isinstance(envelope, dict) else None
+        overlay = rows.get(message_id) if isinstance(rows, dict) else None
+        delta = item.get("delta")
+        if isinstance(overlay, dict) and isinstance(delta, str) and overlay.get("text") == delta:
+            # A marked owner can attest even an empty projected widget basis.
+            return _LiveText(message_id, [delta], 1)
+        # Legacy owners keep a start AND just the last delta. Neither their
+        # chunk nor anything appended to it can attest the missing prefix.
+        return None
+    return None
+
+
 class FrontendSessionState(BaseModel):
     """Versioned JSON-safe source of truth for one standard terminal UI."""
 
@@ -4127,6 +4183,8 @@ class FrontendSessionState(BaseModel):
 
     # Owned by the same immutable cut as live_events; never in a generic dump.
     _live_inline_ui: dict[str, Any] | None = PrivateAttr(default=None)
+    _live_text: _LiveText | None = PrivateAttr(default=None)
+    _live_ordinal: int = PrivateAttr(default=0)
 
     state_version: int = FRONTEND_STATE_VERSION
     session_id: str
@@ -5079,7 +5137,9 @@ def job_trajectory_wire_value(rows: Any) -> list[dict[str, Any]]:
     return [_wire_value(row) for row in (rows or ())]
 
 
-def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) -> dict[str, Any]:
+def sync_wire_payload(
+    sync: FrontendSync, *, inline_ui_capable: bool = False, desktop: bool = False
+) -> dict[str, Any]:
     """Serialize one attach snapshot with job trajectories left OUT.
 
     The runtime's socket refuses a line over ``server._MAX_LINE_BYTES`` (1 MiB),
@@ -5203,6 +5263,12 @@ def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) ->
         # remote ask instead of the Asks panel.
         _bound_usage_diagnostics_in_place(payload, snapshot)
         _yield_asks_when_the_frame_has_no_room(snapshot, payload)
+        # Only desktop treats a body as a replacement. Other consumers append
+        # the delta even on rebind, so their seed must not change underneath them.
+        if desktop and sync.snapshot._live_text is not None:
+            _restore_desktop_text(
+                payload, snapshot, sync.snapshot._live_text, sync.snapshot._live_inline_ui
+            )
         # The inline UI sidecar attaches LAST, after every yield above: it is
         # an optional enrichment of a live row whose prose already rides the
         # frame, so it may only spend the room the frame has left. Attaching it
@@ -5224,6 +5290,44 @@ def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) ->
                         event.pop("inline_ui")
                     break
     return payload
+
+
+def _restore_desktop_text(
+    payload: dict[str, Any],
+    snapshot: dict[str, Any],
+    cut: _LiveText,
+    sidecar: dict[str, Any] | None,
+) -> None:
+    live_events = snapshot.get("live_events", [])
+    for index, event in enumerate(live_events):
+        if event.get("type") != "message_update":
+            continue
+        message = event.get("message") or {}
+        if message.get("id") != cut.message_id:
+            continue
+        # This is the caller-owned dump. The projected text already includes
+        # the last delta, so the desktop's body + delta rule counts it once.
+        text = "".join(cut.parts[: cut.end])
+        content = message.get("content", [])
+        delta = event.get("delta", "")
+        message["content"] = [block for block in content if block.get("type") != "text"]
+        if text:
+            message["content"].append({"type": "text", "text": text})
+        elif not message["content"] and not sidecar:
+            # No prose yet (e.g. a still-open widget fence). A start alone
+            # keeps the empty prefix authoritative for the first visible beat.
+            del live_events[index]
+            return
+        event["delta"] = ""
+        if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+            # Never truncate a BODY: it is proof of a complete prefix. Fall
+            # back to the honest delta-only shape, without an exact overlay.
+            message["content"] = []
+            event.pop("inline_ui", None)
+            event["delta"] = delta
+            if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+                event["delta"] = delta[-1:]
+        return
 
 
 def _bound_usage_diagnostics_in_place(payload: dict[str, Any], snapshot: dict[str, Any]) -> None:
@@ -7677,6 +7781,29 @@ class FrontendStateStore:
             if job.type == "task" and job.status == "running" and not job.queued
         )
 
+    def continue_live_message(self, incoming: FrontendSessionState) -> FrontendSessionState:
+        """Refresh everything except a desktop socket's uninterrupted message stream."""
+        previous = self._state
+        kinds = {"message_start", "message_update"}
+        live = [event for event in incoming.live_events if event.get("type") not in kinds]
+        # An ended or rotated message must not be resurrected if the history
+        # read filters its now-durable end out of the buffered suffix.
+        active = {
+            event["message"]["id"]
+            for event in incoming.live_events
+            if event.get("type") in kinds and (event.get("message") or {}).get("id")
+        }
+        retained = [
+            event
+            for event in previous.live_events
+            if event.get("type") in kinds and (event.get("message") or {}).get("id") in active
+        ]
+        state = incoming.model_copy(update={"live_events": live + retained})
+        if retained:
+            state._live_text = previous._live_text
+            state._live_inline_ui = previous._live_inline_ui
+        return state
+
     def live_events_copy(self) -> list[Any]:
         """A caller-owned copy of ``live_events`` alone, without the whole-state clone.
 
@@ -7988,6 +8115,12 @@ class FrontendStateStore:
         # Outside the section: one writer per store (see ``_publish_lock``), so
         # reading the outgoing state here cannot race, and the row walk is
         # proportional to the roster, which the section must never be.
+        # A canonical clear may arrive without the matching raw end (e.g.
+        # a refresh after disconnect). Retire that message's private extent
+        # too; a late orphan cannot use it as evidence of a complete prefix.
+        if not state.live_events and self._state.live_events:
+            state._live_text = None
+            state._live_inline_ui = None
         self._bump_revisions(self._state, state)
         with self._publish_lock:
             self._state = state
@@ -10219,11 +10352,14 @@ class FrontendStateStore:
         sidecar = data.pop("inline_ui", None)
         kind = str(data.get("type", ""))
         live = list(self._state.live_events)
+        text = self._state._live_text
         if kind in {"agent_start", "agent_end"}:
+            text = None
             live = []
         elif kind == "message_start":
             message = data.get("message") or {}
             if message.get("role") != "user":
+                text = None
                 live = [
                     item
                     for item in live
@@ -10231,9 +10367,23 @@ class FrontendStateStore:
                 ]
                 live.append(data)
         elif kind == "message_update":
+            message = data.get("message") or {}
+            message_id = message.get("id")
+            if not message_id or message.get("role") != "assistant":
+                text = None
+            elif getattr(getattr(event, "message", None), "_inline_ui_source_version", None) == 1:
+                # The marked projector already produced the WHOLE safe prose.
+                # Never buffer provider source or concatenate these snapshots.
+                text = _LiveText(message_id, [data["delta"]], 1)
+            else:
+                if text is None or text.message_id != message_id:
+                    text = _resume_live_text(live, message_id)
+                if text is not None:
+                    text = text.append(data["delta"])
             live = [item for item in live if item.get("type") != "message_update"]
             live.append(data)
         elif kind == "message_end":
+            text = None
             live = [
                 item for item in live if item.get("type") not in {"message_start", "message_update"}
             ]
@@ -10333,7 +10483,12 @@ class FrontendStateStore:
         # Silent replacement: no delta and no sequence move, so only the pointer
         # needs installing against a reader.
         state = self._state.model_copy(update={"live_events": live})
+        state._live_text = text
         if kind in {"agent_start", "agent_end", "message_start", "message_update", "message_end"}:
+            # Unlike frontend.sequence, this moves on every text beat. Keep
+            # the mark on the event itself until its (possibly late) relay.
+            state._live_ordinal = self._state._live_ordinal + 1
+            event._live_ordinal = state._live_ordinal
             state._live_inline_ui = sidecar if kind == "message_update" else None
         self._install(state)
 

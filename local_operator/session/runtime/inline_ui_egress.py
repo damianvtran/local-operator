@@ -119,6 +119,14 @@ def replace_text_content(data: dict[str, Any], text: str) -> None:
         data["content"] = out
 
 
+class LiveEventPayload(dict[str, Any]):
+    """Carry the owner's cut to the socket loop, never into encoded JSON."""
+
+    def __init__(self, data: dict[str, Any], ordinal: int) -> None:
+        super().__init__(data)
+        self.ordinal = ordinal
+
+
 class InlineUiEvents:
     """Project append-only live updates and authoritative final messages.
 
@@ -217,6 +225,8 @@ class InlineUiEvents:
                 self._finish(data, message_id, {"text": ""})
         if event.type in {"message_start", "message_end", "agent_start", "agent_end"}:
             self._reset()
+        if not reconnect_seed and event._live_ordinal:
+            return LiveEventPayload(data, event._live_ordinal)
         return data
 
     def _finish(

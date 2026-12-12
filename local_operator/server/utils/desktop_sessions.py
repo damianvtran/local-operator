@@ -712,7 +712,9 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
             sequence=state.sequence,
             snapshot=state,
             live_cursor=state.history_cursor,
-        )
+        ),
+        desktop=True,
+        inline_ui_capable=True,
     )
     snapshot = payload.get("snapshot")
     if isinstance(snapshot, dict):
