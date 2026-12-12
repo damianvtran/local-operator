@@ -811,6 +811,9 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
                     existing.cache_write_1h_tokens + component.cache_write_1h_tokens
                 ),
                 "reasoning_tokens": existing.reasoning_tokens + component.reasoning_tokens,
+                "reasoning_tokens_reported": bool(
+                    existing.reasoning_tokens_reported and component.reasoning_tokens_reported
+                ),
                 "usd_cost": (
                     None
                     if existing.usd_cost is None
@@ -11477,6 +11480,7 @@ def _aggregate_usage(usages: list[Usage]) -> Usage:
         cache_write_5m_tokens=sum(u.cache_write_5m_tokens for u in usages),
         cache_write_1h_tokens=sum(u.cache_write_1h_tokens for u in usages),
         reasoning_tokens=sum(u.reasoning_tokens for u in usages),
+        reasoning_tokens_reported=bool(usages) and all(u.reasoning_tokens_reported for u in usages),
         context_tokens=last_context,
         cost_components=components,
         billing_basis=(

@@ -25,7 +25,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, TextIO
 
 #: A single JSONL line larger than this is skipped rather than materialised.
 MAX_LINE_BYTES = 16 * 1024 * 1024
@@ -65,38 +65,60 @@ class AgentFileTooLarge(ValueError):
     """A confined auxiliary file exceeds its caller's byte limit."""
 
 
-def read_agent_file(
-    agent_dir: Path, name: str, *, subdirectory: str | None = None, limit: int
-) -> bytes:
-    """Read one regular file below a chosen source root, without following links.
-
-    Resolve-then-open alone leaves a swap window. Pin the directory descriptors
-    and refuse symlinks at both the subdirectory and file components. Fail closed
-    where those primitives are unavailable rather than using an unsafe fallback.
-    """
-    components = (name,) if subdirectory is None else (subdirectory, name)
+def _validate_components(components: tuple[str, ...]) -> None:
     if any(part in ("", ".", "..") or "/" in part or "\\" in part for part in components):
         raise ValueError("agent file components must be single names")
+
+
+@contextlib.contextmanager
+def open_source_directory(root: Path | int, *components: str) -> Iterator[int]:
+    """Walk from a trusted root (or pinned fd) without following any links.
+
+    Resolve-then-open leaves a swap window. Pin directories at each step, and
+    fail closed where descriptor-relative opens are unavailable.
+    """
+    _validate_components(components)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory = getattr(os, "O_DIRECTORY", 0)
     if not (nofollow and directory and os.open in os.supports_dir_fd):
         raise OSError("confined agent-file reads are unavailable")
+    flags = os.O_RDONLY | nofollow | directory
     with contextlib.ExitStack() as stack:
-        dir_flags = os.O_RDONLY | nofollow | directory
-        parent = os.open(agent_dir, dir_flags)
-        stack.callback(os.close, parent)
-        if subdirectory is not None:
-            parent = os.open(subdirectory, dir_flags, dir_fd=parent)
+        if isinstance(root, int):
+            parent = root
+        else:
+            parent = os.open(root, flags)
             stack.callback(os.close, parent)
-        fd = os.open(name, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=parent)
-        stack.callback(os.close, fd)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError("agent file is not a regular file")
-        if info.st_size > limit:
+        for component in components:
+            parent = os.open(component, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        yield parent
+
+
+@contextlib.contextmanager
+def open_source_file(root: Path | int, *components: str, name: str) -> Iterator[BinaryIO]:
+    """Open a regular source file read-only, never following a final symlink."""
+    _validate_components((name,))
+    with open_source_directory(root, *components) as parent:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("agent file is not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                yield handle
+        finally:
+            os.close(fd)
+
+
+def read_agent_file(
+    agent_dir: Path, name: str, *, subdirectory: str | None = None, limit: int
+) -> bytes:
+    """Read one bounded auxiliary file under a chosen source root."""
+    components = () if subdirectory is None else (subdirectory,)
+    with open_source_file(agent_dir, *components, name=name) as handle:
+        if os.fstat(handle.fileno()).st_size > limit:
             raise AgentFileTooLarge
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            data = handle.read(limit + 1)
+        data = handle.read(limit + 1)
         if len(data) > limit:
             raise AgentFileTooLarge
         return data
@@ -127,18 +149,23 @@ def fingerprint(path: Path) -> dict[str, Any]:
     }
 
 
-def sha256_prefix(path: Path, length: int) -> str:
-    """Hash exactly ``length`` leading bytes (bounded by a short read)."""
+def sha256_stream_prefix(handle: BinaryIO, length: int) -> str:
+    """Hash at most ``length`` bytes from a newly opened source handle."""
     digest = hashlib.sha256()
     remaining = max(0, int(length))
-    with Path(path).open("rb") as handle:
-        while remaining > 0:
-            chunk = handle.read(min(65536, remaining))
-            if not chunk:
-                break
-            digest.update(chunk)
-            remaining -= len(chunk)
+    while remaining > 0:
+        chunk = handle.read(min(65536, remaining))
+        if not chunk:
+            break
+        digest.update(chunk)
+        remaining -= len(chunk)
     return digest.hexdigest()
+
+
+def sha256_prefix(path: Path, length: int) -> str:
+    """Hash exactly ``length`` leading bytes (bounded by a short read)."""
+    with Path(path).open("rb") as handle:
+        return sha256_stream_prefix(handle, length)
 
 
 def sha256_file(path: Path) -> str:
@@ -172,24 +199,49 @@ def iter_jsonl(
     if size > MAX_SOURCE_BYTES:
         raise ValueError(f"source exceeds the {MAX_SOURCE_BYTES} byte import cap")
     with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for number, line in enumerate(handle, 1):
-            if len(line) > MAX_LINE_BYTES:
-                if stats is not None:
-                    stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
-                    stats["oversized_lines"] = stats.get("oversized_lines", 0) + 1
-                continue
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                value = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                if stats is not None:
-                    stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
-                    stats["malformed_lines"] = stats.get("malformed_lines", 0) + 1
-                continue
-            if isinstance(value, dict):
-                yield number, value
+        yield from iter_jsonl_stream(handle, stats=stats)
+
+
+def iter_jsonl_stream(
+    handle: TextIO, *, stats: dict[str, int] | None = None, max_chars: int | None = None
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Parse the same logical lines from paths and already-confined descriptors."""
+
+    def readline() -> str:
+        nonlocal max_chars
+        # Use the historical decoded-line limit, not a second UTF-8 byte cap.
+        # A confined caller may separately bound the read even if the file grows.
+        cap = MAX_LINE_BYTES + 1
+        if max_chars is None:
+            return handle.readline(cap)
+        line = handle.readline(min(cap, max_chars))
+        max_chars -= len(line)
+        return line
+
+    number = 0
+    while line := readline():
+        number += 1
+        if len(line) > MAX_LINE_BYTES:
+            if stats is not None:
+                stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
+                stats["oversized_lines"] = stats.get("oversized_lines", 0) + 1
+            # Drain only this line in bounded pieces. Its suffix may itself
+            # look like a valid JSON row; never mistake it for the next line.
+            while line and not line.endswith("\n"):
+                line = readline()
+            continue
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            if stats is not None:
+                stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
+                stats["malformed_lines"] = stats.get("malformed_lines", 0) + 1
+            continue
+        if isinstance(value, dict):
+            yield number, value
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:

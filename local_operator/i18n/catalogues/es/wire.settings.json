@@ -633,7 +633,7 @@
   "wire.settings.session_cleanup_remove_empty.label": "↳ eliminar vacíos",
   "wire.settings.session_compression.description": "El historial se conserva completo; las transcripciones antiguas se guardan comprimidas y se vuelven a leer automáticamente. Desactivado: cada transcripción sigue siendo un archivo sin comprimir.",
   "wire.settings.session_compression.title": "Compresión de transcripciones",
-  "wire.settings.session_compression_after_days.help": "Requiere la compresión activada. Días de inactividad antes de comprimir una transcripción: de 1 a 3650. Predeterminado: 30.",
+  "wire.settings.session_compression_after_days.help": "Requiere la compresión activada. Días de inactividad antes de comprimir una transcripción: de 1 a 3650. Predeterminado: 14.",
   "wire.settings.session_compression_after_days.label": "↳ comprimir después de (días)",
   "wire.settings.session_compression_enabled.choice.false.description": "dejar cada transcripción como está",
   "wire.settings.session_compression_enabled.choice.true.description": "comprimir las transcripciones tras la antigüedad de abajo",

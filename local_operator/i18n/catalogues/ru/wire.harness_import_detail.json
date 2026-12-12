@@ -1,5 +1,20 @@
 {
   "wire.harness_import_detail.omp_missing": "каталог агента omp не найден",
   "wire.harness_import_detail.claude_missing": "хранилище Claude не найдено в {path}",
-  "wire.harness_import_detail.codex_missing": "хранилище Codex не найдено в {path}"
+  "wire.harness_import_detail.codex_missing": "хранилище Codex не найдено в {path}",
+  "wire.harness_import_detail.chatgpt_attachments_omitted": "Вложения пропущены.",
+  "wire.harness_import_detail.chatgpt_references_omitted": "Пропущены метаданные цитирования и структурированные ссылки.",
+  "wire.harness_import_detail.chatgpt_unsupported_content": "Неподдерживаемый контент или сводка пропущены.",
+  "wire.harness_import_detail.chatgpt_interactive_reply": "Интерактивный контент показан как текст, если он доступен.",
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": "Пропущены скрытые сообщения, записи не для чата и сообщения инструментов.",
+  "wire.harness_import_detail.chatgpt_malformed_unicode": "Недопустимые символы заменены.",
+  "wire.harness_import_detail.chatgpt_alternate_branches": "{count, plural, one {Пропущен # узел} few {Пропущено # узла} many {Пропущено # узлов} other {Пропущено # узла}} вне этой ветки.",
+  "wire.harness_import_detail.chatgpt_no_supported_text": "В этой ветке нет поддерживаемого текста чата.",
+  "wire.harness_import_detail.chatgpt_duplicate_id": "ID диалога дублируется; сохранена одна копия.",
+  "wire.harness_import_detail.chatgpt_malformed_path": "У диалога недопустимая активная ветка.",
+  "wire.harness_import_detail.chatgpt_archive_unreadable": "Не удалось прочитать {file}.",
+  "wire.harness_import_detail.chatgpt_archive_oversized": "Размер {file} превышает лимит в {limit, number} байт на файл.",
+  "wire.harness_import_detail.chatgpt_record_oversized": "Диалог в {file} превышает лимит в {limit, number} байт на запись.",
+  "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {Пропущен # некорректный диалог} few {Пропущено # некорректных диалога} many {Пропущено # некорректных диалогов} other {Пропущено # некорректного диалога}} в {file}.",
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} изменился. Повторите предварительный просмотр."
 }

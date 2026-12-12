@@ -1,5 +1,20 @@
 {
   "wire.harness_import_detail.omp_missing": "omp एजेंट डायरेक्टरी नहीं मिली",
   "wire.harness_import_detail.claude_missing": "{path} पर कोई Claude स्टोर नहीं मिला",
-  "wire.harness_import_detail.codex_missing": "{path} पर कोई Codex स्टोर नहीं मिला"
+  "wire.harness_import_detail.codex_missing": "{path} पर कोई Codex स्टोर नहीं मिला",
+  "wire.harness_import_detail.chatgpt_attachments_omitted": "संलग्न फ़ाइलें छोड़ दी गईं।",
+  "wire.harness_import_detail.chatgpt_references_omitted": "उद्धरणों का मेटाडेटा और संरचित संदर्भ छोड़ दिए गए।",
+  "wire.harness_import_detail.chatgpt_unsupported_content": "असमर्थित सामग्री या सारांश छोड़ दिए गए।",
+  "wire.harness_import_detail.chatgpt_interactive_reply": "इंटरैक्टिव सामग्री का टेक्स्ट उपलब्ध हो तो उसे दिखाया जाता है।",
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": "छिपे हुए, गैर-चैट या टूल के संदेश छोड़ दिए गए।",
+  "wire.harness_import_detail.chatgpt_malformed_unicode": "अमान्य वर्ण बदल दिए गए।",
+  "wire.harness_import_detail.chatgpt_alternate_branches": "इस शाखा के बाहर के {count, plural, one {# नोड को छोड़ दिया गया} other {# नोड छोड़ दिए गए}}।",
+  "wire.harness_import_detail.chatgpt_no_supported_text": "इस शाखा में चैट का कोई समर्थित टेक्स्ट नहीं है।",
+  "wire.harness_import_detail.chatgpt_duplicate_id": "बातचीत की ID दोहराई गई; एक ही प्रति रखी गई।",
+  "wire.harness_import_detail.chatgpt_malformed_path": "बातचीत की सक्रिय शाखा अमान्य है।",
+  "wire.harness_import_detail.chatgpt_archive_unreadable": "फ़ाइल {file} नहीं पढ़ी जा सकी।",
+  "wire.harness_import_detail.chatgpt_archive_oversized": "{file} का आकार प्रति फ़ाइल {limit, number} बाइट की सीमा से ज़्यादा है।",
+  "wire.harness_import_detail.chatgpt_record_oversized": "{file} में एक बातचीत का आकार प्रति रिकॉर्ड {limit, number} बाइट की सीमा से ज़्यादा है।",
+  "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {# अमान्य बातचीत} other {# अमान्य बातचीतों}} को {file} पढ़ते समय छोड़ दिया गया।",
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} बदल गई है। फिर से पूर्वावलोकन करें।"
 }

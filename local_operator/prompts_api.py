@@ -250,6 +250,7 @@ TOOL_GATED_PROSE_FLAGS: dict[str, frozenset[str]] = {
     "has_eval": frozenset({"eval"}),
     "has_todo": frozenset({"todo"}),
     "has_jobs": frozenset({"jobs", "wait"}),
+    "has_wait": frozenset({"wait"}),
     "has_subagents": frozenset({"task", "hub"}),
     "has_sessions": frozenset({"sessions", "send"}),
     "has_tags": frozenset({"tags"}),
@@ -412,10 +413,19 @@ def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
     seed.setdefault("notify_joins", bool(seed["no_reply_joins"] or seed["has_no_reply"]))
     seed.setdefault("has_tools_lead", bool(seed["notify_joins"] or seed.get("has_notify")))
     seed.setdefault("has_bash_jobs", bool(seed["has_shell"] and seed.get("has_jobs", True)))
-    seed.setdefault("spill_joins", bool(seed["has_bash_jobs"] or seed["has_eval"]))
+    seed.setdefault("eval_joins", bool(seed["has_bash_jobs"] or seed.get("has_wait", True)))
+    seed.setdefault(
+        "spill_joins",
+        bool(seed["has_bash_jobs"] or seed.get("has_wait", True) or seed["has_eval"]),
+    )
     seed.setdefault(
         "has_spill_line",
-        bool(seed["has_bash_jobs"] or seed["has_eval"] or seed["has_resources"]),
+        bool(
+            seed["has_bash_jobs"]
+            or seed.get("has_wait", True)
+            or seed["has_eval"]
+            or seed["has_resources"]
+        ),
     )
     seed.setdefault("has_scratch_line", bool(seed["has_files"] or seed["has_resources"]))
     # Interactive resource catalog prose (`guide://`, `skill://`, `<guides>`,

@@ -376,25 +376,34 @@ async def test_the_reminder_leaves_no_trace_in_the_transcript_or_the_event_strea
 
 
 @pytest.mark.asyncio
-async def test_a_project_with_no_progress_is_stale_by_construction(tmp_path) -> None:
-    """A linked project that has never carried a line is stale by
-    construction (§V2.C): the first honest line is still owed, and the nudge
-    asks for it explicitly rather than quoting an age that does not exist."""
+@pytest.mark.parametrize("expired", [False, True], ids=["new", "overdue"])
+async def test_unreported_project_is_nudged_only_after_grace(tmp_path, expired: bool) -> None:
     store = ProjectRegistry(tmp_path / "config")
-    registered(store, "brand-new")
-    # The nudge turn answers in prose: a wordless stop on a person-asked turn
-    # is re-asked once (wordless-stop recovery), which would add a fourth
-    # request the count below does not admit.
+    project_id = registered(store, "unreported")
+    if expired:
+        # Advance the age of the persisted creation time, not a fake report.
+        path = store.projects_dir / f"{project_id}.json"
+        payload = json.loads(path.read_text())
+        payload["created_at"] = time.time() - PROJECT_PROGRESS_STALE_S - 60
+        path.write_text(json.dumps(payload))
+        store = ProjectRegistry(store.config_dir)
+
+    # A nudge asks explicitly for the first report, not the age of content
+    # that doesn't exist. Answer it in prose to avoid wordless-stop recovery.
     stream = ScriptedStream([worked_turn(), prose("Nothing to add."), prose("No progress yet.")])
     session = make_session(tmp_path, stream, store=store)
+    try:
+        await session.prompt("check")
 
-    await session.prompt("check")
-
-    assert len(stream.requests) == 3
-    nudges = stream.reminders(2)
-    assert len(nudges) == 1
-    assert "- brand-new [active] — no progress recorded" in nudges[0]
-    await session.dispose()
+        assert len(stream.requests) == (3 if expired else 2)
+        nudges = [n for index in range(len(stream.requests)) for n in stream.reminders(index)]
+        if expired:
+            assert len(nudges) == 1
+            assert "- unreported [active] — no progress recorded" in nudges[0]
+        else:
+            assert nudges == []
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio

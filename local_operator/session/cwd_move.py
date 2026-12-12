@@ -9,7 +9,10 @@ the two — so it is a document on disk, not state in memory.
 THE STAGES ARE THE RECONCILIATION AXIS, and there are five:
 
 * ``queued``    — asked for, not yet observed. The effective cwd is unchanged.
-  A LIVE runtime consumes it at its next idle point, by retiring.
+  A LIVE runtime consumes it at its next idle point, by retiring. A host that
+  STOPS first publishes it on the way out, and one that could not (it was
+  killed) leaves an ORPHAN the next engage publishes instead — see
+  :func:`orphaned_request`; a request never depends on its asker surviving.
 * ``handoff``   — the destination is now the session's RECORDED TRUTH, written
   just before the asking runtime retires. Nothing has been observed running
   there yet; the next engage boots at the destination and THAT boot promotes
@@ -365,7 +368,12 @@ def _with_stage(intent: MoveIntent, stage: str, **overrides: Any) -> MoveIntent:
 
 
 def mark_blocked(
-    root: Path, session_id: str, reason: str, *, now: float | None = None
+    root: Path,
+    session_id: str,
+    reason: str,
+    *,
+    now: float | None = None,
+    request_id: str = "",
 ) -> MoveIntent | None:
     """Record why the consumer could not act on the intent, so it is visible.
 
@@ -379,9 +387,18 @@ def mark_blocked(
     gives way to another — it is a log of "how long has this not worked" and is
     deliberately not a clock that decides anything any more (the TTL it once
     fed is gone; see the module docstring). Clearing the record resets it.
+
+    ``request_id`` NAMES THE REQUEST THE REASON WAS ANNOUNCED FOR. The reason is
+    the announcement's memo (a hold is told once per reason per request), and
+    the caller journals BEFORE it writes — an await sits between its read and
+    this write. A request that replaced the announced one in that gap must not
+    inherit a reason nobody was told about it: the document is returned
+    untouched, and the new request is announced on its own.
     """
     intent = read_move_intent(root, session_id)
     if intent is None or intent.stage not in DISPLACEABLE_STAGES:
+        return intent
+    if request_id and intent.request_id != request_id:
         return intent
     if intent.blocked_reason == reason and (reason == "" or intent.blocked_at > 0):
         return intent
@@ -474,15 +491,19 @@ class HandoffUnreadable(HandoffRefused):
 
 
 class HandoffDestinationUnavailable(HandoffRefused):
-    """The recorded destination cannot be entered any more, so the move cannot be made.
+    """The directory a ``committed`` move put the session in cannot be entered any more.
 
     THE ENGAGE-SIDE HALF OF THE DESTINATION CHECK the runtime's own consumer has
-    always made (``_apply_queued_cwd_move`` step 3): a handoff is DESIGNED to
-    wait, and a scratch or mounted destination can be gone by the time the next
-    engage arrives. Substituting it anyway forked the session into a directory
-    that was not there and the boot then reconciled the request ``committed``,
-    which nothing rolls back (agent review round 1, MAJOR-1). Refusing keeps the
-    handoff intact, so a directory that comes back is still honoured.
+    always made (``_apply_queued_cwd_move`` step 3). Substituting a vanished
+    destination forked the session into a directory that was not there and the
+    boot then reconciled the request ``committed``, which nothing rolls back
+    (agent review round 1, MAJOR-1), so the engage side checks too.
+
+    RAISED FOR ``committed`` ONLY. There the session was observed living in the
+    destination and no older directory is still its own, so the caller is told. A
+    ``handoff`` that has not been observed anywhere is withdrawn instead and the
+    session starts where it was, held with a reason — see
+    :func:`spawn_cwd_for_session` for why a refusal was the wrong answer there.
     """
 
     code = "handoff_destination_unavailable"
@@ -532,6 +553,63 @@ def recorded_move(root: Path, session_id: str) -> MoveIntent | None:
     return intent
 
 
+def session_is_hosted(root: Path, session_id: str) -> bool:
+    """Whether some process still holds this session, read from its transcript lease.
+
+    THE QUESTION "IS ANYBODY LEFT TO ACT ON A ``queued`` REQUEST". A ``queued``
+    request belongs to the runtime that is running the session, and the lease is
+    what says one is: every host (a runtime process, an embedded TUI, `lop exec`)
+    holds it for exactly as long as it has the session. ``owner_pid`` cannot
+    answer this — it names the process that ASKED, which need not be the one that
+    is running the session now, and a bare pid can be recycled, where the lease
+    reader checks the claim's birth fields.
+
+    UNCERTAIN COUNTS AS HOSTED. An unprovable claim must not let a caller treat
+    the request as abandoned: the cost of a wrong "hosted" is the old behaviour
+    (the request waits for a runtime's idle point), the cost of a wrong "nobody"
+    is publishing a destination under a runtime that is still working in the
+    source. A read, never an acquisition (``session_lease.lease_holder``).
+    """
+    try:
+        from local_operator.session_lease import lease_holder
+
+        _pid, verdict = lease_holder(session_dir(root, session_id))
+    except Exception:  # noqa: BLE001 -- an unreadable lease is not proof of absence
+        return True
+    return verdict != "none"
+
+
+def orphaned_request(root: Path, session_id: str) -> MoveIntent | None:
+    """A ``queued`` request whose session NOBODY is running any more, or ``None``.
+
+    HOW ONE COMES TO EXIST. The asking runtime is meant to act on its own request
+    at its next idle point, and a host can stop before that point arrives: a
+    `lop exec` run ends with its turn (observed 2026-12-10 on 0.120.0 — the tool
+    answered "handing off" and the process exited with the request still
+    ``queued``), a runtime is killed mid-turn, a machine restarts. The request
+    outlives all of those by design; what did not survive is anyone to consume it.
+    """
+    intent = read_move_intent(root, session_id)
+    if intent is None or intent.stage != STAGE_QUEUED:
+        return None
+    if session_is_hosted(root, session_id):
+        return None
+    return intent
+
+
+def _old_directory(pending: MoveIntent, requested: str) -> str:
+    """Where a session whose destination is gone starts instead: where it was.
+
+    The record's source when it can still be entered; otherwise whatever the
+    caller named, minus the one answer that is known to be wrong (the vanished
+    destination itself), which degrades to "no opinion" for the spawn boundary's
+    own fallbacks.
+    """
+    if pending.source_cwd and os.path.isdir(pending.source_cwd):
+        return pending.source_cwd
+    return "" if same_directory(requested, pending.destination_cwd) else requested
+
+
 def spawn_cwd_for_session(root: Path, session_id: str, requested_cwd: str | None) -> str:
     """The directory to START a session in, honouring a recorded handoff.
 
@@ -556,19 +634,69 @@ def spawn_cwd_for_session(root: Path, session_id: str, requested_cwd: str | None
       that boots there reconciles the record as ``superseded``, which is how the
       cancelled move is reported.
 
-    FAIL CLOSED, TWICE. An unreadable record raises :class:`HandoffUnreadable`
-    and a destination that cannot be entered any more raises
-    :class:`HandoffDestinationUnavailable`; a caller that cannot proceed must say
-    so rather than start the session somewhere the record contradicts.
+    AN ORPHANED ``queued`` REQUEST IS PUBLISHED HERE, for a caller with no opinion.
+    ``queued`` normally says nothing about where the next process starts — the
+    runtime that is running the session acts on it at its own idle point. When no
+    process holds the session any more (:func:`orphaned_request`) that runtime is
+    gone, and starting a successor in the OLD directory only to have it consume
+    the request is the incident this closes: a peer message cold-woke such a
+    session, the successor booted in the source, found the request, recorded the
+    handoff and retired itself 0.17 s later (``runtime-exit.json``: ``socket-stop``,
+    ``requested``), the sender was told "delivered and woke", and no turn ever
+    ran. A cold session is at an idle point by definition, so the request is
+    acted on at the one boundary that exists: it becomes the ``handoff`` its
+    asker never wrote, and this start lands in the destination.
+
+    ONLY THE EMPTY SENTINEL TRIGGERS THAT, and the limit is deliberate. The
+    headless producers (a peer message, the phone relay, an API errand) carry no
+    directory. A caller that NAMES one is either an attached viewer — which
+    learns a new directory only from the ``retiring`` frame of the runtime it is
+    attached to, so redirecting its spawn would leave it pointing at the old
+    tree — or `lop exec`, which is its own host and hands the request off when it
+    stops (``RuntimeServer.publish_queued_cwd_move_at_stop``). Both keep exactly
+    the answer they got before: the directory they named.
+
+    A DESTINATION THAT IS GONE IS NOT A REASON TO REFUSE THE SESSION — not while
+    the move is still unobserved. A ``handoff`` is designed to wait, so a scratch
+    or mounted destination can vanish in the gap; refusing the engage there left
+    a headless session that no message or wake could start again, with the reason
+    shown only to whichever caller happened to try. Instead the publication is
+    WITHDRAWN (``handoff`` -> ``queued``, the same rollback a refused retire
+    uses) and the session starts where it was. The host that boots finds the
+    request's destination missing BEFORE it admits its first turn
+    (``runtime.server.hold_unreachable_cwd_move_at_boot``), announces the hold —
+    painted for the operator, journalled so the agent's first request carries
+    it — and only then records ``destination_unavailable`` on the marker; its
+    watcher acts on the request by itself if the directory comes back. Nothing
+    is committed toward a directory that is not there (the defect the old
+    refusal was written against), and nothing is dropped in silence.
+
+    FAIL CLOSED WHERE THE RECORD IS THE ONLY TRUTH. An unreadable record raises
+    :class:`HandoffUnreadable`. A ``committed`` move whose destination is gone
+    raises :class:`HandoffDestinationUnavailable`: the session was OBSERVED living
+    there, so there is no older directory that is still its own, and a caller
+    must say so rather than start it somewhere the record contradicts.
 
     Cost on the ordinary path is one `stat` — no record, no work. ``None`` is
     accepted as "no directory given" for the duck-typed callers that carry an
     optional (agent review round 2, NIT).
     """
-    pending = recorded_move(root, session_id)
     requested = str(requested_cwd or "")
-    if pending is None:
+    if not marker_path(root, session_id).is_file():
+        # THE ORDINARY PATH'S ONE `stat`: a session that never asked to move has
+        # no document, and nothing below runs for it.
         return requested
+    pending = recorded_move(root, session_id)
+    orphan: MoveIntent | None = None
+    if pending is None:
+        # A caller that named a directory is done here, as before; only the
+        # caller the orphan rule is for goes on to read the session's lease.
+        if requested.strip():
+            return requested
+        orphan = orphaned_request(root, session_id)
+        if orphan is None:
+            return requested
+        pending = orphan
     if (
         requested.strip()
         and not same_directory(requested, pending.source_cwd)
@@ -578,13 +706,23 @@ def spawn_cwd_for_session(root: Path, session_id: str, requested_cwd: str | None
     try:
         resolve_destination(pending.destination_cwd, effective_cwd=pending.destination_cwd)
     except CwdMoveRefused as refused:
-        raise HandoffDestinationUnavailable(
-            pending.destination_cwd,
-            f"this session's recorded move is to {pending.destination_cwd}, which can no "
-            "longer be entered — recreate that directory, or start it from an existing directory "
-            "other than the recorded source with "
-            f"`cd /existing/directory && lop exec --resume {session_id} 'continue'`",
-        ) from refused
+        if pending.stage == STAGE_COMMITTED:
+            raise HandoffDestinationUnavailable(
+                pending.destination_cwd,
+                f"this session's recorded move is to {pending.destination_cwd}, which can no "
+                "longer be entered — recreate that directory, or start it from an existing "
+                "directory other than the recorded source with "
+                f"`cd /existing/directory && lop exec --resume {session_id} 'continue'`",
+            ) from refused
+        if pending.stage == STAGE_HANDOFF:
+            # Withdraw the publication; the request itself stays, for the
+            # runtime that boots to hold with a reason (see the docstring).
+            rollback_handoff(root, session_id, pending)
+        return _old_directory(pending, requested)
+    if orphan is not None and accept_handoff(root, session_id, orphan) is None:
+        # Cancelled or replaced between the read and this write: a later request
+        # owns the document, and its destination is not this one's to start in.
+        return requested
     return pending.destination_cwd
 
 

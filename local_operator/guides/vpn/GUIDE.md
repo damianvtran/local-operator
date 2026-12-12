@@ -79,6 +79,16 @@ opt-in right in chat:
   check if `ioreg` times out or returns no match under load. If macOS idle time
   still cannot be read, automatic reconnects fail closed and defer rather than
   risking browser focus theft (`--force` overrides).
+  The deferral is bounded per continuous episode so constant activity cannot
+  keep a dropped profile down: after 120s of deferral a short input pause
+  (the lower of `vpn.defer_while_active_s` and 3s) is enough, and after 300s
+  the supervisor reconnects regardless of activity or unreadable idle time.
+  The status/log detail then starts with `Reconnecting after 300s focus
+  deferral cap (...)` or `Reconnecting on <n>s input pause (...)`, and the
+  `connect_requested` event records `focus_escalation=`. Episodes use the
+  monotonic clock (sleep does not count) and reset once the profile connects
+  or recovers, a reconnect is requested, or the user is idle past the
+  threshold. Sibling-profile busy deferral still wins over the cap.
 - **Persistent circuit breaker (`NeedsPerson`) & stale `WaitingForIdentity`
   cleanup:** If SAML/SSO times out or AWS VPN Client is still `Connecting` or
   `Reconnecting` about two minutes after the first observed native recovery,
@@ -87,6 +97,30 @@ opt-in right in chat:
   restarts. At the cutoff the coordinator rechecks the vendor and operator
   controls. If AWS later confirms `NotConnected` or `Disconnected`, a
   native-only breaker can release into the normal focus-guarded reconnect path.
+- **Automatic cycle of a stalled native reconnect:** while the supervisor is
+  running, a native-only stall does not alert straight away. Its status reads
+  `AWS VPN Client recovery stalled; cycling the connection once automatically
+  if it stays stuck`. If AWS VPN
+  Client is still `Connecting` or `Reconnecting` 180 seconds later (awake
+  time; sleep does not count, and a supervisor restart starts the wait again),
+  the supervisor rechecks the vendor and operator controls and runs one guarded
+  `aws-vpn-client disconnect`. Once AWS confirms `NotConnected`, the normal
+  focus-guarded, sibling-serialized reconnect runs; the log line starts with
+  `Cycled stalled AWS VPN Client recovery once (disconnect, then reconnect)`.
+  A stall that recovers by itself, or that the cycle fixes, sends no alert.
+  The alert is sent when the cycle fails (the client is back in `Connecting`
+  or `Reconnecting`, the disconnect fails, or the reconnect is rejected or
+  stalls again), or when it cannot run (paused, observe-only, or the client
+  moved to an SSO prompt). A failed status read is not a failure: the
+  supervisor tries again at the next poll, and alerts once only if AWS VPN
+  Client stays unreadable for 360 seconds in a row while it waits to cycle or
+  to reconnect. If the vendor leaves recovery just before the disconnect, no
+  disconnect is sent and the cycle stays unused. At most one cycle runs per
+  incident, across restarts, until the profile is `Connected` again;
+  `lop vpn reset-breaker` or `ensure --force` start over. A one-shot
+  `lop vpn ensure` (for example with the supervisor disabled) never cycles
+  and alerts as soon as the stall trips, as before. Other breaker causes
+  alert as soon as they trip.
   Likewise, if SAML/SSO timed out while the screen was locked, once the screen
   is unlocked and AWS confirms `NotConnected` or `Disconnected`, the
   coordinator allows one focus-guarded retry (if that retry also fails, the
@@ -106,9 +140,10 @@ opt-in right in chat:
   breaker), and (2) an open identity breaker stuck in `WaitingForIdentity` for
   at least 180 seconds with no fresher manual login attempt (`updated_at`),
   cancelling once per episode to unblock sibling profiles while keeping the
-  breaker open. The supervisor **never** disconnects a `Connected`,
-  `Connecting`, or `Reconnecting` tunnel, never interrupts active native
-  recovery or a fresh manual login, and never spawns a second SAML transaction.
+  breaker open. The supervisor **never** disconnects a `Connected` tunnel,
+  only disconnects a `Connecting` or `Reconnecting` one in the single bounded
+  stalled-recovery cycle above, never interrupts a fresh manual login, and
+  never spawns a second SAML transaction.
 - **Recovering manually:** Reconnect the profile once in AWS VPN Client; sign in
   or complete MFA only if prompted. The supervisor still checks the vendor at
   each poll and clears the breaker when it observes `Connected`. It does not

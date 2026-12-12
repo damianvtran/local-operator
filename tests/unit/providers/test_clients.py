@@ -5073,6 +5073,103 @@ class TestRefusalsAreSurfacedNotSwallowed:
         assert end.stop_reason == "stop"
         assert end.error is None
 
+    @pytest.mark.parametrize("narration", [None, "Checking the config first."])
+    async def test_google_function_call_stop_finish_normalizes_to_tool_use(
+        self, narration: str | None
+    ) -> None:
+        """Gemini sends ``finishReason="STOP"`` even on ``functionCall`` turns;
+        normalize to ``toolUse`` while keeping any preceding narration text."""
+        chunks: list[dict[str, Any]] = []
+        if narration is not None:
+            chunks.append({"candidates": [{"content": {"parts": [{"text": narration}]}}]})
+        chunks.append(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [{"functionCall": {"name": "read", "args": {"path": "a.py"}}}]
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=_sse(chunks),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        client = GoogleClient(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        events = await _collect(
+            client.stream(
+                ChatRequest(model=_spec("google", "gemini-2.5-pro"), messages=[Message.user("hi")]),
+                "g-key",
+            )
+        )
+        text = "".join(e.delta for e in events if isinstance(e, StreamTextDelta))
+        tool_deltas = [e for e in events if isinstance(e, StreamToolCallDelta)]
+        end = self._end(events)
+        assert text == (narration or "")
+        assert len(tool_deltas) == 1
+        assert tool_deltas[0].name == "read"
+        assert end.stop_reason == "toolUse"
+        assert end.error is None
+
+    @pytest.mark.parametrize(
+        ("finish_reason", "expected_stop", "expect_error"),
+        [
+            ("MAX_TOKENS", "length", False),
+            ("SAFETY", "refusal", True),
+            ("MALFORMED_FUNCTION_CALL", "error", True),
+        ],
+    )
+    async def test_google_non_stop_finish_with_function_call_is_preserved(
+        self, finish_reason: str, expected_stop: str, expect_error: bool
+    ) -> None:
+        """Normalization only rewrites ``stop`` -> ``toolUse``; truncation,
+        refusals, and provider errors stay intact even after a ``functionCall``."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=_sse(
+                    [
+                        {
+                            "candidates": [
+                                {
+                                    "content": {
+                                        "parts": [
+                                            {
+                                                "functionCall": {
+                                                    "name": "read",
+                                                    "args": {"path": "a.py"},
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "finishReason": finish_reason,
+                                }
+                            ]
+                        }
+                    ]
+                ),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        client = GoogleClient(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        events = await _collect(
+            client.stream(
+                ChatRequest(model=_spec("google", "gemini-2.5-pro"), messages=[Message.user("hi")]),
+                "g-key",
+            )
+        )
+        end = self._end(events)
+        assert end.stop_reason == expected_stop
+        assert (end.error is not None) is expect_error
+
     async def test_mock_refuse_trigger_emits_the_full_shape(self) -> None:
         """``[refuse]`` exists so the whole path can be exercised against a
         real running app; it must produce the same event shape a real wire

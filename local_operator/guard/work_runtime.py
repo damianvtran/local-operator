@@ -467,15 +467,15 @@ class WorkSessionBuffer:
             merged["team_label"] = self.team_name
         # Backfill per-turn attribution (e.g. model_id, team_label) onto decisions captured
         # during this trace without overwriting any exact context already captured at emit time.
+        turn_decisions = self.decisions[self._trace_decision_start_idx :]
         turn_meta = ingest.sanitize_decision_metadata(merged)
         if turn_meta:
-            start_idx = min(self._trace_decision_start_idx, len(self.decisions))
-            for rec in self.decisions[start_idx:]:
+            for rec in turn_decisions:
                 existing = self._decision_context.setdefault(rec.record_id, {})
                 for k, v in turn_meta.items():
                     existing.setdefault(k, v)
-        if self.decisions:
-            counts = _diag.count_guardrail_decisions(self.decisions)
+        if turn_decisions:
+            counts = _diag.count_guardrail_decisions(turn_decisions)
             for key, val in counts.items():
                 if key not in merged:
                     merged[key] = val
@@ -1317,7 +1317,8 @@ class WorkV2Uploader:
         event_ceiling: int | None = None
         event_resigns_left = 1
         any_work_found = False
-        for _ in range(16):
+        event_attempts = 16
+        while event_attempts:
             prep = self._prepare_event_chunk(
                 host=host,
                 queue=queue,
@@ -1326,7 +1327,7 @@ class WorkV2Uploader:
                 install_id=install_id,
                 min_day=min_day,
                 ceiling=event_ceiling,
-                enriched=enriched is True,
+                enriched=enriched,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -1336,27 +1337,30 @@ class WorkV2Uploader:
                     return report
                 break
             any_work_found = True
-            if enriched is None:
-                # Only read status for an eligible, nonempty upload. The next
-                # preparation rechecks local authority after this round trip.
-                enriched = read_observability_enrichment(client, tenant_id, install_id) is True
-                continue
             chunk: dict[str, list[QueuedV2Row]] = prep["chunk"]
             all_rows: list[QueuedV2Row] = prep["all_rows"]
-            envelope: dict[str, Any] = prep["envelope"]
             namespace_epoch: int | None = prep["namespace_epoch"]
-
-            # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
-            res = ingest.send(client, envelope)
-            if self._enriched_invalid(res, envelope):
-                if ingest.is_wire_rejection(res.status_code, res.code) and (
-                    read_observability_enrichment(client, tenant_id, install_id) is False
-                ):
-                    # Re-prepare under the handoff lock and sign the deterministic legacy
-                    # projection; queue rows and per-record IDs stay unchanged.
-                    enriched = False
+            if enriched is None:
+                # Probe only for authorized, nonempty work. A valid observation
+                # re-enters preparation (and rechecks authority) without spending a send.
+                enriched = read_observability_enrichment(client, tenant_id, install_id)
+                if enriched is not None:
                     continue
-                res = ingest.IngestResult("retry", res.code)
+                res = ingest.IngestResult("retry", "guard_capability_unknown")
+            else:
+                event_attempts -= 1
+                envelope: dict[str, Any] = prep["envelope"]
+                # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
+                res = ingest.send(client, envelope)
+                if self._enriched_invalid(res, envelope):
+                    if ingest.is_wire_rejection(res.status_code, res.code) and (
+                        read_observability_enrichment(client, tenant_id, install_id) is False
+                    ):
+                        # Re-prepare and sign the deterministic legacy projection;
+                        # queue rows and per-record IDs stay unchanged.
+                        enriched = False
+                        continue
+                    res = ingest.IngestResult("retry", res.code)
             if res.kind == "resign":
                 if event_resigns_left > 0:
                     event_resigns_left -= 1
@@ -1395,14 +1399,17 @@ class WorkV2Uploader:
                 for fam, rows in chunk.items():
                     report.sent_records[fam] = report.sent_records.get(fam, 0) + len(rows)
                 continue
-            if res.kind in ("revoked", "device_revoked", "paused"):
+            # An unknown capability is destination-wide. Leave both families for
+            # the normal V2 retry cadence instead of probing again in the trace loop.
+            if enriched is None or res.kind in ("revoked", "device_revoked", "paused"):
                 return report
             break
 
         # 2. Trace detail batches (`POST /v1/guard/traces`, guard_trace_v2).
         trace_ceiling: int | None = None
         trace_resigns_left = 1
-        for _ in range(16):
+        trace_attempts = 16
+        while trace_attempts:
             prep = self._prepare_trace_chunk(
                 host=host,
                 queue=queue,
@@ -1411,7 +1418,7 @@ class WorkV2Uploader:
                 install_id=install_id,
                 min_day=min_day,
                 ceiling=trace_ceiling,
-                enriched=enriched is True,
+                enriched=enriched,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -1421,22 +1428,25 @@ class WorkV2Uploader:
                     return report
                 break
             any_work_found = True
-            if enriched is None:
-                enriched = read_observability_enrichment(client, tenant_id, install_id) is True
-                continue
             chunk_traces: list[QueuedV2Row] = prep["rows"]
-            envelope = prep["envelope"]
             namespace_epoch = prep["namespace_epoch"]
-
-            # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
-            tres = ingest.send_traces(client, envelope)
-            if self._enriched_invalid(tres, envelope):
-                if ingest.is_wire_rejection(tres.status_code, tres.code) and (
-                    read_observability_enrichment(client, tenant_id, install_id) is False
-                ):
-                    enriched = False
+            if enriched is None:
+                enriched = read_observability_enrichment(client, tenant_id, install_id)
+                if enriched is not None:
                     continue
-                tres = ingest.IngestResult("retry", tres.code)
+                tres = ingest.IngestResult("retry", "guard_capability_unknown")
+            else:
+                trace_attempts -= 1
+                envelope = prep["envelope"]
+                # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
+                tres = ingest.send_traces(client, envelope)
+                if self._enriched_invalid(tres, envelope):
+                    if ingest.is_wire_rejection(tres.status_code, tres.code) and (
+                        read_observability_enrichment(client, tenant_id, install_id) is False
+                    ):
+                        enriched = False
+                        continue
+                    tres = ingest.IngestResult("retry", tres.code)
             if tres.kind == "resign":
                 if trace_resigns_left > 0:
                     trace_resigns_left -= 1
@@ -1534,7 +1544,7 @@ class WorkV2Uploader:
         install_id: str,
         min_day: str,
         ceiling: int | None,
-        enriched: bool,
+        enriched: bool | None,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -1575,27 +1585,28 @@ class WorkV2Uploader:
             if not chunk:
                 return {"status": "empty"}
 
+            prepared: dict[str, Any] = {
+                "status": "ready",
+                "chunk": chunk,
+                "all_rows": [r for rows in chunk.values() for r in rows],
+                "namespace_epoch": consent.get("namespace_epoch"),
+            }
+            if enriched is None:
+                # Eligibility for the capability read is not evidence to build or sign a wire.
+                return prepared
             families = {fam: [r.body for r in rows] for fam, rows in chunk.items()}
-            all_rows = [r for rows in chunk.values() for r in rows]
-            namespace_epoch = consent.get("namespace_epoch")
             payload = ingest.build_payload(
                 tenant=tenant_id,
                 install_id=install_id,
                 collection_rev=int(consent["collection_rev"]),
                 revocation_gen=int(consent["revocation_gen"]),
-                namespace_epoch=namespace_epoch,
+                namespace_epoch=prepared["namespace_epoch"],
                 families=families,
                 ts=int(self._clock()),
                 observability_enrichment=enriched,
             )
-            envelope = ingest.sign(key, payload)
-            return {
-                "status": "ready",
-                "chunk": chunk,
-                "all_rows": all_rows,
-                "envelope": envelope,
-                "namespace_epoch": namespace_epoch,
-            }
+            prepared["envelope"] = ingest.sign(key, payload)
+            return prepared
 
     def _prepare_trace_chunk(
         self,
@@ -1607,7 +1618,7 @@ class WorkV2Uploader:
         install_id: str,
         min_day: str,
         ceiling: int | None,
-        enriched: bool,
+        enriched: bool | None,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -1645,24 +1656,25 @@ class WorkV2Uploader:
             if not valid_traces:
                 return {"status": "empty"}
 
-            namespace_epoch = consent.get("namespace_epoch")
+            prepared: dict[str, Any] = {
+                "status": "ready",
+                "rows": valid_traces,
+                "namespace_epoch": consent.get("namespace_epoch"),
+            }
+            if enriched is None:
+                return prepared
             payload = ingest.build_trace_payload(
                 tenant=tenant_id,
                 install_id=install_id,
                 collection_rev=int(consent["collection_rev"]),
                 revocation_gen=int(consent["revocation_gen"]),
-                namespace_epoch=namespace_epoch,
+                namespace_epoch=prepared["namespace_epoch"],
                 traces=[ingest.trace_for_upload(r.body) for r in valid_traces],
                 ts=int(self._clock()),
                 observability_enrichment=enriched,
             )
-            envelope = ingest.sign_trace(key, payload)
-            return {
-                "status": "ready",
-                "rows": valid_traces,
-                "envelope": envelope,
-                "namespace_epoch": namespace_epoch,
-            }
+            prepared["envelope"] = ingest.sign_trace(key, payload)
+            return prepared
 
     @staticmethod
     def _live_consent(host: GuardConsentHost, tenant_id: str) -> dict[str, Any] | None:
@@ -2219,9 +2231,8 @@ def finish_work_session(
             finish_enrichment: dict[str, Any] = dict(env_diag)
             if binding.team_name:
                 finish_enrichment.setdefault("team_label", binding.team_name)
-            if buf.decisions:
-                finish_enrichment.update(_diag.count_guardrail_decisions(buf.decisions))
-            # Finalize any still-open trace on Finish.
+            # Finalize any still-open trace on Finish. The buffer supplies its
+            # turn-local decision counts; session totals must never backfill a trace.
             if buf.current_trace() is not None:
                 buf.end_trace(outcome=_act.TERMINAL_DONE, enrichment=finish_enrichment)
             if "model_id" not in finish_enrichment:

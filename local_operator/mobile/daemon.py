@@ -3888,7 +3888,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     from local_operator.harness.rows import completion_notice
     from local_operator.mobile.projection import (
         cap_projection_frame,
-        is_mcp_guidance_notice,
+        is_internal_projected_notice,
     )
     from local_operator.mobile.types import TranscriptEntry, advance_received_age
 
@@ -3908,7 +3908,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     visible = [
         row
         for row in projection.transcript
-        if not is_mcp_guidance_notice(row.kind, row.custom_type, row.details)
+        if not is_internal_projected_notice(row.kind, row.custom_type, row.details)
     ]
     if len(visible) != len(projection.transcript):
         projection = copy.copy(projection)

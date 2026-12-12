@@ -85,7 +85,7 @@ from local_operator.harness.rows import (
     is_harness_chrome,
     is_harness_injection,
     is_harness_notice_row,
-    is_internal_mcp_notice,
+    is_internal_transcript_notice,
     is_quiet_turn_call,
     is_quiet_turn_name,
     is_quiet_turn_result,
@@ -2399,7 +2399,9 @@ def fold_messages_to_entries(
             continue
         # MCP availability is agent context. Don't spend a tail row or move an
         # invocation boundary when projecting an attach seed or history page.
-        if isinstance(message, CustomMessage) and is_internal_mcp_notice(message.custom_type):
+        if isinstance(message, CustomMessage) and is_internal_transcript_notice(
+            message.custom_type
+        ):
             continue
         if invocation_start_message_ids and message.id in invocation_start_message_ids:
             pending_invocation_start = True
@@ -3111,9 +3113,9 @@ def bind_owner_identity(
     return cast(Callable[[], None], subscribe(on_update, internal=True))
 
 
-def is_mcp_guidance_notice(kind: Any, custom_type: Any, details: Any) -> bool:
-    """Recognize a notice from either generation of the phone projection."""
-    return kind == "notice" and is_internal_mcp_notice(
+def is_internal_projected_notice(kind: Any, custom_type: Any, details: Any) -> bool:
+    """Recognize an internal notice on both current and legacy relay frames."""
+    return kind == "notice" and is_internal_transcript_notice(
         custom_type or (details.get("custom_kind") if isinstance(details, dict) else None)
     )
 
@@ -3464,7 +3466,7 @@ class ProjectionFold:
         # Typed context metadata is invisible, including to the peer grouping
         # state machine. In particular it must not reset a pending peer cycle.
         if isinstance(event, PeerMessageDeliveredEvent) and (
-            event.custom_type == "session_state" or is_internal_mcp_notice(event.custom_type)
+            event.custom_type == "session_state" or is_internal_transcript_notice(event.custom_type)
         ):
             return
         self._fold_event(event)
@@ -4186,7 +4188,7 @@ class ProjectionFold:
         # delivery rows, consume the tail budget, or emit a changed frame.
         if (
             custom_type == "session_state"
-            or is_internal_mcp_notice(custom_type)
+            or is_internal_transcript_notice(custom_type)
             or cross_session_hidden()
         ):
             return

@@ -581,7 +581,8 @@ def test_projection_delta_append_upsert_trim_remove_meta_and_digest_parity() -> 
 
 
 @pytest.mark.asyncio
-async def test_projection_delta_preserves_last_sent_across_unchanged_seed() -> None:
+@pytest.mark.parametrize("marker", ["session_mcp_unavailable", "session_model_switch"])
+async def test_projection_delta_preserves_last_sent_across_unchanged_seed(marker: str) -> None:
     """Connecting with ?have=<digest>&delta=1 gets `unchanged` then `projection_delta`."""
     daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
     sid = "d317a0000001"
@@ -596,7 +597,6 @@ async def test_projection_delta_preserves_last_sent_across_unchanged_seed() -> N
         control_key="k",
     )
     entry = SessionEntry(rec)
-    marker = "session_mcp_unavailable"
     base_rows = (
         [
             TranscriptEntry(id="old-mcp", kind="notice", text="MCP offline", custom_type=marker),

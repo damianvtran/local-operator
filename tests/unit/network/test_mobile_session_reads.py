@@ -364,7 +364,7 @@ async def test_capped_older_owner_sse_seed_recovers_visible_tail(
         # Emulate the old owner's history fold too. The returned warning-only
         # page must prove exhaustion without putting a warning on the HTTP wire.
         with monkeypatch.context() as legacy:
-            legacy.setattr(mobile_projection, "is_internal_mcp_notice", lambda _: False)
+            legacy.setattr(mobile_projection, "is_internal_transcript_notice", lambda _: False)
             return real_read(root, session_id, frame)
 
     pool = remote.RemoteViews()

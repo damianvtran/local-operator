@@ -57,7 +57,10 @@ from local_operator.harness.message_types import (
     SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
     TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
 )
-from local_operator.harness.rows import is_visible_transcript_row
+from local_operator.harness.rows import (
+    is_internal_transcript_notice,
+    is_visible_transcript_row,
+)
 from local_operator.harness.types import (
     ATTACHMENT_KINDS,
     CACHE_DIAGNOSTICS_ID_KEY,
@@ -7479,8 +7482,16 @@ def context_preserved_turn_ids(entries: Sequence[TranscriptEntry]) -> set[str]:
     return set()
 
 
+def _is_audit_message_row(entry: TranscriptEntry) -> bool:
+    # Agent guidance is kept in the journal for model replay, but must not spend
+    # one of the human audit pager's bounded message slots.
+    return entry.type == ENTRY_MESSAGE and not is_internal_transcript_notice(
+        entry.payload.get("custom_type")
+    )
+
+
 def first_message_index(entries: Sequence[TranscriptEntry]) -> int | None:
-    """Index of the journal's first message row, or ``None`` if it has none.
+    """Index of the first audit message row, or ``None`` if there is none.
 
     The audit chain's termination test. Paging stops when a page's window
     reaches this index and NOT before — that is the whole point of the audit
@@ -7488,7 +7499,7 @@ def first_message_index(entries: Sequence[TranscriptEntry]) -> int | None:
     ``start == 0`` that a later edit can quietly redefine.
     """
     for index, entry in enumerate(entries):
-        if entry.type == ENTRY_MESSAGE:
+        if _is_audit_message_row(entry):
             return index
     return None
 
@@ -7524,15 +7535,13 @@ def audit_slice(
     end_index = max(0, min(end_index, len(entries)))
     if prunes is None:
         prunes = collect_prunes(entries)
-    # Walk back over journal rows until ``limit`` MESSAGE rows are in hand.
-    # Non-message rows (customs, prunes, checkpoints) are free to include: they
-    # cost nothing to skip and stopping on them would make the window's size
-    # depend on journal noise rather than on rows the reader sees.
+    # Walk back until ``limit`` audit message rows are in hand. Non-message
+    # entries and typed agent guidance do not determine the window's size.
     start = end_index
     counted = 0
     while start > 0 and counted < limit:
         start -= 1
-        if entries[start].type == ENTRY_MESSAGE:
+        if _is_audit_message_row(entries[start]):
             counted += 1
     # Never BEGIN a window inside a tool group. A tool result row is rendered
     # on the card of the call above it, so a window whose first row is a result
@@ -7543,13 +7552,18 @@ def audit_slice(
     # this walks a handful of rows.
     while start > 0 and start < end_index:
         row = entries[start]
-        if row.type != ENTRY_MESSAGE or str(row.payload.get("role", "")) != "tool":
+        if row.type != ENTRY_MESSAGE or (
+            _is_audit_message_row(row) and row.payload.get("role") != "tool"
+        ):
             break
         start -= 1
     out: list[AgentMessage] = []
     indices: list[int] = []
     for offset in range(start, end_index):
-        message = _replay_row(entries[offset], attachments, prunes)
+        row = entries[offset]
+        if row.type == ENTRY_MESSAGE and not _is_audit_message_row(row):
+            continue
+        message = _replay_row(row, attachments, prunes)
         if message is not None:
             out.append(message)
             indices.append(offset)

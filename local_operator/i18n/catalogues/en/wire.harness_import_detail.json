@@ -1,5 +1,20 @@
 {
   "wire.harness_import_detail.omp_missing": "no omp agent directory found",
   "wire.harness_import_detail.claude_missing": "no Claude store at {path}",
-  "wire.harness_import_detail.codex_missing": "no Codex store at {path}"
+  "wire.harness_import_detail.codex_missing": "no Codex store at {path}",
+  "wire.harness_import_detail.chatgpt_attachments_omitted": "Attachments skipped.",
+  "wire.harness_import_detail.chatgpt_references_omitted": "Citation metadata and structured references skipped.",
+  "wire.harness_import_detail.chatgpt_unsupported_content": "Unsupported content or summary skipped.",
+  "wire.harness_import_detail.chatgpt_interactive_reply": "Interactive content shown as text when available.",
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": "Hidden, non-chat, or tool messages skipped.",
+  "wire.harness_import_detail.chatgpt_malformed_unicode": "Invalid characters replaced.",
+  "wire.harness_import_detail.chatgpt_alternate_branches": "Skipped {count, plural, one {# node outside this branch} other {# nodes outside this branch}}.",
+  "wire.harness_import_detail.chatgpt_no_supported_text": "No supported chat text on this branch.",
+  "wire.harness_import_detail.chatgpt_duplicate_id": "Duplicate conversation ID; kept one copy.",
+  "wire.harness_import_detail.chatgpt_malformed_path": "Conversation has an invalid active branch.",
+  "wire.harness_import_detail.chatgpt_archive_unreadable": "Could not read {file}.",
+  "wire.harness_import_detail.chatgpt_archive_oversized": "{file} exceeds the {limit, number}-byte file limit.",
+  "wire.harness_import_detail.chatgpt_record_oversized": "A conversation in {file} exceeds the {limit, number}-byte record limit.",
+  "wire.harness_import_detail.chatgpt_invalid_records": "Skipped {count, plural, one {# invalid conversation} other {# invalid conversations}} in {file}.",
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} changed. Preview it again."
 }

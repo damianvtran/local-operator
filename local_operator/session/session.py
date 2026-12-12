@@ -22739,16 +22739,11 @@ class Session:
         return ""
 
     async def _journal_team_rederivation(self) -> None:
-        """Journal a re-derived team binding ONCE, as a durable transcript notice.
+        """Record a re-derived team binding once for internal audit and recovery.
 
-        WHY A TRANSCRIPT ROW (review round 1, R1/S4 on #4983): the restore runs
-        in the owning runtime, and a TUI viewer, ``lop exec``, the desktop and
-        the phone never see that Session object, so an owner attribute reached
-        only an in-process TUI. A MESSAGE entry carrying a ``CustomMessage`` is
-        what every frontend replays (the desktop paints ``details.text``; the
-        TUI has a branch in ``session_presentation``; the phone falls to its
-        generic notice row). Not model-visible: the type is absent from
-        ``harness/render.py``'s injection set.
+        This row joins the binding audit to the session journal without adding
+        human transcript noise or injecting a new model turn. The model already
+        runs under the updated definition; attachment refusals surface separately.
 
         ONCE, AND NEVER LOST (review round 2, R2-4 on #4983). The pending
         record is cleared only AFTER the row is durably appended (or found
@@ -22756,7 +22751,7 @@ class Session:
         for the next caller (async_init, the attention tick, the next prompt)
         and a racing second caller finds the row and stops. The binding was
         already re-recorded at construction, so a process that exits before any
-        of those callers would otherwise never announce it: the first call on a
+        of those callers would otherwise never record it here: the first call on a
         Session therefore also re-arms the notice from ``team-rederivations.jsonl``
         when the newest row for the team produced the binding now in force and
         its transcript row is missing (:meth:`_unannounced_team_rederivation`).
@@ -31547,8 +31542,15 @@ class Session:
         provider: str = "",
         model: str = "",
         failover_from: str = "",
-    ) -> None:
+    ) -> bool:
         """Persist and surface WHY the session last failed.
+
+        Returns whether the row LANDED (transcript and live context): ``False``
+        for a disposed session, an empty ``raw`` or a failed transcript write.
+        Most callers have nothing to do with the answer; the cwd-move hold does
+        — its marker records "already announced", and that must not be written
+        over a notice that was never recorded (``_record_cwd_move_hold`` in
+        ``session.runtime.server``).
 
         The failover cascade rotates credentials and models and its notices
         reach the UI, but without this the MODEL never learned the
@@ -31615,7 +31617,7 @@ class Session:
         from local_operator.incidents import format_incident_message
 
         if self._disposed or not raw:
-            return
+            return False
         failing_provider = provider or self._model.provider
         failing_model_id = model or self._model.model_id
         # THE SELECTION, stated by the one object that owns it. The failover
@@ -31673,6 +31675,8 @@ class Session:
                 self._append_or_park_journal(message)
         except OSError:
             logger.warning("could not journal session incident", exc_info=True)
+            return False
+        return True
 
     async def _journal_cut_off_once(self, token: str, reason: str, cause: str) -> None:
         """Narrate one run's cut-off into the transcript, at most once.
@@ -34418,8 +34422,8 @@ class Session:
         """Two-tier completion-time project check at the yield boundary.
 
         Tier 1 (0 LLM calls) is the deterministic staleness fast-path for
-        work-linked in-flight projects older than ``projects.stale_after_hours``
-        (or missing progress) on any worked turn.
+        work-linked in-flight projects on any worked turn, measured against
+        ``projects.stale_after_hours`` from the report or, without one, from creation.
 
         Tier 2 (at most 1 warm-prefix fork per user turn) runs only when Tier 1
         did not fire and a high-signal condition holds on a work-linked

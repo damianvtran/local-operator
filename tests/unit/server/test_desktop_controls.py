@@ -1003,10 +1003,9 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
         8 * 1024 * 1024 * 1024,
         "bytes",
     )
-    # The compression age is the third bounded row whose unit a renderer needs:
-    # it arrived with the compression setting, and "after 30" is only renderable
-    # as days. Pinned here so the projection's unit set stays CLOSED rather than
-    # "whatever the registry most recently added".
+    # The compression age is the third bounded row whose unit a renderer needs.
+    # Pin it so the projection's unit set stays CLOSED rather than "whatever the
+    # registry most recently added".
     compression_age = rows["session.compression.after_days"]
     assert (
         compression_age["kind"],
@@ -1014,7 +1013,7 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
         compression_age["maximum"],
         compression_age["unit"],
     ) == ("int", 1, 3650, "days")
-    assert compression_age["default"] == 30
+    assert compression_age["value"] == compression_age["default"] == 14
     assert compression_age["gated_by"] == "session.compression.enabled"
     # The status command interval is the fourth: "every 30" is only renderable
     # as seconds, and its bounds are the runner's own clamp.

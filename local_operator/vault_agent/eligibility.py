@@ -51,15 +51,19 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
 from local_operator.vault_agent import wire
 from local_operator.vault_agent.client import VAULT_ID_RE
+
+if TYPE_CHECKING:
+    from local_operator.vault_agent import trust
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +73,12 @@ GRANT_NAME = "agent_access.json"
 _GRANT_REVISION_NAME = "agent_access_revision.json"
 _GRANT_LOCK_NAME = "agent_access.lock"
 _GRANT_THREAD_LOCK = threading.Lock()
+_SIGNER_LIFECYCLE_LOCK_NAME = ".signer_lifecycle.lock"
+_SIGNER_LIFECYCLE_THREAD_LOCK = threading.Lock()
 ENROLLMENT_NAME = "enrollment.json"
 LOCAL_STOP_NAME = "local_stop.json"
 
+_NATIVE_ENROLLMENT_GENERATION = 2
 _VALID_ENDPOINT_STATES = frozenset({"active", "paused", "revoked"})
 
 #: Same horizon as the hub record: a plan lapse cannot keep the verb offered
@@ -185,6 +192,22 @@ def _write_json(
 
 
 @contextlib.contextmanager
+def _signer_lifecycle_lock(config_dir: Path) -> Iterator[None]:
+    """Serialize guided staging with disconnect, even if grant state is inaccessible."""
+    from local_operator.secrets.keys import secrets_dir
+    from local_operator.vault_agent.trust import _file_lock
+
+    # Beside the encrypted store, the lock can be created for a pre-existing
+    # signer even when the separate grant/HWM directory is read-only. Guided
+    # publication and disconnect both take it before grant, then HWM.
+    with (
+        _SIGNER_LIFECYCLE_THREAD_LOCK,
+        _file_lock(secrets_dir(config_dir) / _SIGNER_LIFECYCLE_LOCK_NAME),
+    ):
+        yield
+
+
+@contextlib.contextmanager
 def _grant_lock(config_dir: Path) -> Iterator[None]:
     from local_operator.vault_agent.trust import _file_lock
 
@@ -195,15 +218,35 @@ def _grant_lock(config_dir: Path) -> Iterator[None]:
 def _read_grant_revision(config_dir: Path) -> int:
     path = vault_dir(config_dir) / _GRANT_REVISION_NAME
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        info = path.lstat()
     except FileNotFoundError:
         return 0  # Pre-CAS installations have no revision until the first mutation.
-    except (ValueError, UnicodeError) as exc:
+    # Only absence is revision zero: a dangling link or non-file must not make
+    # an old attempt current or block the locked reader indefinitely.
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Invalid grant cache revision")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Duplicate grant cache revision field")
+        return data
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(path, flags), encoding="utf-8") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                raise OSError("Invalid grant cache revision")
+            raw = json.load(handle, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
         raise OSError("Invalid grant cache revision") from exc
     if (
         not isinstance(raw, dict)
-        or raw.get("schema") != SCHEMA
-        or type(raw.get("revision")) is not int
+        or raw.keys() != {"schema", "revision"}
+        or type(raw["schema"]) is not int
+        or raw["schema"] != SCHEMA
+        or type(raw["revision"]) is not int
         or raw["revision"] < 1
     ):
         raise OSError("Invalid grant cache revision")
@@ -279,19 +322,52 @@ def set_local_stop(config_dir: Path, stopped: bool) -> None:
             _set_local_stop_unlocked(config_dir, stopped)
 
 
-def _set_local_stop_unlocked(config_dir: Path, stopped: bool) -> None:
+def _set_local_stop_unlocked(
+    config_dir: Path, stopped: bool, *, strict_clear: bool = False
+) -> None:
     path = vault_dir(config_dir) / LOCAL_STOP_NAME
     if stopped:
         _write_json(path, {"stopped": True, "stopped_at": int(time.time())})
     else:
-        with contextlib.suppress(OSError):
-            path.unlink()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            if strict_clear:
+                raise
 
 
 # -- Gen 2 Authority enrolment record (keyed by ``eid`` = ``vep_...``) ----------
 
+# In-memory additions to Enrollment must not implicitly change a disk schema.
+_ENROLLMENT_FIELDS = frozenset(
+    {
+        "eid",
+        "tenant_id",
+        "ae",
+        "row_rev",
+        "tm_inc",
+        "generation",
+        "key_fingerprint",
+        "state",
+        "label",
+        "claimed_bridge_hint",
+        "authority_time",
+        "krl_epoch",
+        "floor_serial",
+    }
+)
 
-def _enrollment_from_mapping(data: Mapping[str, Any]) -> Enrollment | None:
+
+def _enrollment_payload(enrollment: Enrollment) -> dict[str, Any]:
+    return {key: getattr(enrollment, key) for key in _ENROLLMENT_FIELDS}
+
+
+def _enrollment_from_mapping(
+    data: Mapping[str, Any], *, complete: bool = False
+) -> Enrollment | None:
+    # Only the legacy sidecar may supply defaults for fields older clients omitted.
+    if complete and data.keys() != _ENROLLMENT_FIELDS:
+        return None
     eid = data.get("eid")
     tenant_id = data.get("tenant_id")
     key_fingerprint = data.get("key_fingerprint")
@@ -313,6 +389,10 @@ def _enrollment_from_mapping(data: Mapping[str, Any]) -> Enrollment | None:
     floor_serial = data.get("floor_serial", 0)
     for num in (ae, row_rev, tm_inc, generation, authority_time, krl_epoch, floor_serial):
         if isinstance(num, bool) or not isinstance(num, int) or num < 0:
+            return None
+        # The complete snapshot projects a signed receipt, not unconstrained
+        # JSON integers. Keep the historical schema-1 sidecar acceptance here.
+        if complete and num > wire._U64_MAX:
             return None
     assert isinstance(ae, int) and isinstance(row_rev, int) and isinstance(generation, int)
     assert isinstance(tm_inc, int) and isinstance(authority_time, int)
@@ -340,71 +420,135 @@ def _enrollment_from_mapping(data: Mapping[str, Any]) -> Enrollment | None:
     )
 
 
-def read_enrollment(config_dir: Path, *, check_hwm: bool = True) -> Enrollment | None:
-    """Read the persisted Gen 2 Authority enrolment, rejecting stale ``row_rev``/``ae``/floor."""
-
-    path = vault_dir(Path(config_dir)) / ENROLLMENT_NAME
-    data = _read_json(path)
-    if data is None:
-        return None
-    enr = _enrollment_from_mapping(data)
-    if enr is None:
-        return None
-    if check_hwm:
+def _legacy_enrollment_present(config_dir: Path) -> bool:
+    try:
+        (vault_dir(config_dir) / ENROLLMENT_NAME).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
         from local_operator.vault_agent import trust
 
-        try:
-            hwm = trust.read_hwm(config_dir)
-        except trust.TrustError:
-            return None
-        if hwm.generation > enr.generation:
-            return None
-        if hwm.endpoint_row_revs.get(enr.eid, 0) > enr.row_rev:
-            return None
-        if hwm.endpoint_ae.get(enr.eid, 0) > enr.ae:
-            return None
+        raise trust._unreadable_hwm() from exc
+    return True
+
+
+def _read_enrollment_state(config_dir: Path) -> tuple[trust.TrustHWM, Enrollment | None, bool]:
+    """Read HWM, enrollment and legacy veto from the same committed state on schema 2."""
+    from local_operator.vault_agent import trust
+
+    snapshot = trust._read_hwm_snapshot(config_dir)
+    if snapshot.schema == trust._HWM_ENVELOPE_SCHEMA:
+        return snapshot.hwm, snapshot.enrollment, True
+    present = _legacy_enrollment_present(config_dir)
+    data = _read_json(vault_dir(config_dir) / ENROLLMENT_NAME) if present else None
+    enr = _enrollment_from_mapping(data) if data is not None else None
+    return snapshot.hwm, enr, present or snapshot.hwm.generation >= 2
+
+
+def read_enrollment(config_dir: Path, *, check_hwm: bool = True) -> Enrollment | None:
+    """Read Gen 2 enrolment; status may skip freshness, never snapshot validation."""
+    from local_operator.vault_agent import trust
+
+    try:
+        hwm, enr, _ = _read_enrollment_state(config_dir)
+    except trust.TrustError:
+        return None
+    if (
+        check_hwm
+        and enr is not None
+        and (
+            hwm.generation > enr.generation
+            or hwm.endpoint_row_revs.get(enr.eid, 0) > enr.row_rev
+            or hwm.endpoint_ae.get(enr.eid, 0) > enr.ae
+        )
+    ):
+        return None
     return enr
 
 
 def write_enrollment(config_dir: Path, enrollment: Enrollment) -> None:
+    from local_operator.vault_agent import trust
+
     if not wire.ENDPOINT_ID_V2_RE.fullmatch(enrollment.eid):
         raise ValueError("enrollment eid must be an Authority vep_<32 hex> id")
-    with _grant_lock(config_dir):
+    payload = _enrollment_payload(enrollment)
+    # Same lock order as native grant publication. A trust advance must not
+    # overwrite a newer enrollment, and an enrollment write cannot lower HWMs.
+    with _grant_lock(config_dir), trust._hwm_lock(config_dir):
+        snapshot = trust._read_hwm_snapshot(config_dir)
+        embedded = snapshot.schema == trust._HWM_ENVELOPE_SCHEMA
+        if embedded and (
+            _enrollment_from_mapping(payload, complete=True) is None
+            or not trust._hwm_covers_enrollment(snapshot.hwm, enrollment)
+        ):
+            raise trust._unreadable_hwm()
         _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
-        _write_json(
-            vault_dir(config_dir) / ENROLLMENT_NAME,
-            {
-                "eid": enrollment.eid,
-                "tenant_id": enrollment.tenant_id,
-                "ae": enrollment.ae,
-                "row_rev": enrollment.row_rev,
-                "tm_inc": enrollment.tm_inc,
-                "generation": enrollment.generation,
-                "key_fingerprint": enrollment.key_fingerprint,
-                "state": enrollment.state,
-                "label": enrollment.label,
-                "claimed_bridge_hint": enrollment.claimed_bridge_hint,
-                "authority_time": enrollment.authority_time,
-                "krl_epoch": enrollment.krl_epoch,
-                "floor_serial": enrollment.floor_serial,
-            },
-        )
+        if embedded:
+            trust._write_hwm(config_dir, replace(snapshot, enrollment=enrollment))
+        else:
+            _write_json(vault_dir(config_dir) / ENROLLMENT_NAME, payload)
 
 
-def clear_enrollment(config_dir: Path) -> None:
-    with _grant_lock(config_dir):
-        _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+def _clear_enrollment_unlocked(config_dir: Path, snapshot: trust._HwmSnapshot) -> None:
+    from local_operator.vault_agent import trust
+
+    if snapshot.schema == trust._HWM_ENVELOPE_SCHEMA:
+        if snapshot.enrollment is not None:
+            trust._write_hwm(config_dir, replace(snapshot, enrollment=None))
+    else:
         (vault_dir(config_dir) / ENROLLMENT_NAME).unlink(missing_ok=True)
 
 
-def clear_device_access(config_dir: Path) -> None:
-    """Forget the grant and enrollment in one CAS transition; retain the trust HWM."""
-    with _grant_lock(config_dir):
+def clear_enrollment(config_dir: Path) -> None:
+    from local_operator.vault_agent import trust
+
+    with _grant_lock(config_dir), trust._hwm_lock(config_dir):
+        snapshot = trust._read_hwm_snapshot(config_dir)
         _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
-        directory = vault_dir(config_dir)
-        (directory / GRANT_NAME).unlink(missing_ok=True)
-        (directory / ENROLLMENT_NAME).unlink(missing_ok=True)
-        _set_local_stop_unlocked(config_dir, False)
+        _clear_enrollment_unlocked(config_dir, snapshot)
+
+
+class _DeviceAccessCleanupError(Exception):
+    """The signer sweep completed but forgetting the local access state did not."""
+
+    def __init__(self, removed: int) -> None:
+        super().__init__()
+        self.removed = removed
+
+
+def clear_device_access(config_dir: Path) -> int:
+    """Erase all signers and forget local access without ever resetting HWMs."""
+    from local_operator.vault_agent import keys, trust
+
+    with _signer_lifecycle_lock(config_dir):
+        # Erasure must not depend on being able to lock or read grant state.
+        # Hold the lifecycle lock until cleanup finishes so guided staging
+        # cannot introduce a signer between the sweep and revision advance.
+        removed = keys.delete_all_seeds(config_dir)
+        try:
+            with _grant_lock(config_dir):
+                # Invalidate in-flight publications even if enrollment ownership
+                # is unclear. Neither the cache nor its CAS counter decides it.
+                _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+                (vault_dir(config_dir) / GRANT_NAME).unlink(missing_ok=True)
+                # Layout changes require the grant lock; an HWM-only advance retains
+                # the existing schema. A known legacy layout needs no HWM lock to
+                # unlink its sidecar, whose contents need not be readable.
+                snapshot = trust._read_hwm_snapshot(config_dir)
+                if snapshot.schema == trust.HWM_SCHEMA:
+                    _clear_enrollment_unlocked(config_dir, snapshot)
+                else:
+                    with trust._hwm_lock(config_dir):
+                        # An HWM advance may have committed since the layout read.
+                        snapshot = trust._read_hwm_snapshot(config_dir)
+                        if snapshot.schema != trust._HWM_ENVELOPE_SCHEMA:
+                            raise trust._unreadable_hwm()
+                        _clear_enrollment_unlocked(config_dir, snapshot)
+                # Clear the stop only after the entire access cleanup succeeded.
+                _set_local_stop_unlocked(config_dir, False, strict_clear=True)
+        except Exception as exc:
+            raise _DeviceAccessCleanupError(removed) from exc
+        return removed
 
 
 def clear_eligibility(config_dir: Path) -> None:
@@ -417,16 +561,13 @@ def clear_eligibility(config_dir: Path) -> None:
 def is_floor_pinned_gen2(config_dir: Path) -> bool:
     """True when persisted HWMs or enrolment pin this device to Generation >= 2."""
 
-    if (vault_dir(Path(config_dir)) / ENROLLMENT_NAME).exists():
-        return True
     from local_operator.vault_agent import trust
 
     try:
-        hwm = trust.read_hwm(config_dir)
+        return _legacy_enrollment_present(config_dir) or trust.read_hwm(config_dir).generation >= 2
     except trust.TrustError:
         # Fail closed: corrupt HWM never permits Gen 1 fallback.
         return True
-    return hwm.generation >= 2
 
 
 # -- the gate -------------------------------------------------------------------
@@ -451,15 +592,8 @@ def _record_open(
     )
 
 
-def _native_enrollment(config_dir: Path) -> Enrollment | None:
-    from local_operator.vault_agent import trust
-
-    enr = read_enrollment(config_dir, check_hwm=False)
-    if enr is None or enr.generation != 2:
-        return None
-    try:
-        hwm = trust.read_hwm(config_dir)
-    except trust.TrustError:
+def _native_enrollment(enr: Enrollment | None, hwm: trust.TrustHWM) -> Enrollment | None:
+    if enr is None or enr.generation != _NATIVE_ENROLLMENT_GENERATION:
         return None
     # Only a verified Authority endpoint receipt pins BOTH per-eid values.
     # A missing HWM is not evidence, and an older enrollment cannot be reused.
@@ -534,10 +668,10 @@ def _gate(config_dir: Path) -> Gate | None:
 
     # Gen 2 Authority-enrolled path: keyed strictly by Authority ``eid`` (vep_...),
     # never by Team Bridge ``bep_...``, and never silently falls back to Gen 1.
-    enr_path = vault_dir(config_dir) / ENROLLMENT_NAME
-    if enr_path.exists():
-        enr = _native_enrollment(config_dir)
-        if enr is None or enr.state != "active" or enr.tenant_id not in orgs:
+    hwm, stored, pinned = _read_enrollment_state(config_dir)
+    enr = _native_enrollment(stored, hwm)
+    if enr is not None:
+        if enr.state != "active" or enr.tenant_id not in orgs:
             return None
         data = _read_json(vault_dir(config_dir) / ELIGIBILITY_NAME)
         if data is None or not _native_record_open(data, enr, _configured_base_url(config_dir)):
@@ -554,8 +688,8 @@ def _gate(config_dir: Path) -> Gate | None:
             key_fingerprint=enr.key_fingerprint,
         )
 
-    # Never silently fall back to Gen 1 once trust HWMs pin generation >= 2.
-    if is_floor_pinned_gen2(config_dir):
+    # Invalid or forgotten Gen 2 enrollment does not reopen legacy access.
+    if pinned:
         return None
 
     # Explicit Gen 1 fallback path (legacy Team Bridge owner + eligibility.json).
@@ -705,9 +839,14 @@ def _native_status(
 
 def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
     from local_operator.hub_org import eligibility as hub
+    from local_operator.vault_agent import trust
 
     path = vault_dir(config_dir) / ELIGIBILITY_NAME
-    enr = _native_enrollment(config_dir)
+    try:
+        hwm, stored, pinned = _read_enrollment_state(config_dir)
+        enr = _native_enrollment(stored, hwm)
+    except trust.TrustError:
+        enr, pinned = None, True
     if not force:
         data = _read_json(path)
         if data is not None:
@@ -761,7 +900,8 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
             return Observation(state="no_endpoint", tenant_id=enr.tenant_id, endpoint_id=enr.eid)
         tenant = enr.tenant_id
         endpoint_id = enr.eid
-    elif is_floor_pinned_gen2(config_dir):
+    elif pinned or is_floor_pinned_gen2(config_dir):
+        # An initially legacy root can pin Gen 2 during credential lookup.
         _write_closed(config_dir)
         return Observation(state="not_team" if not orgs else "no_endpoint")
     else:

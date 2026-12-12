@@ -376,7 +376,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (pending sign-in handoff, session a64fec9430f3): 1222 -> 1253
     # (+31), the `browser_handoff` field that keys a tab hold to one ask.
     # Measured through this test's own printed table; no other entry moved.
-    "ask": 1253,
+    "ask": 1306,
     "ask_withdraw": 389,
     # 295 -> 308 (highlights deliverables, #3392): the new ``deliver`` parameter
     # ("Files to show.") -- re-measured via this test's own print; bash is the only
@@ -780,7 +780,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # 558 -> 650 (integrations update_channel): adds ``update_channel`` op plus
     # ``wake_min_severity``, ``configured_mentions``, and
     # ``allow_deterministic_runbooks`` fields.
-    "integrations": 650,
+    # 650 -> 678 (PR #5122, 76b3e79fe530): adds ``update_app`` to the purpose and
+    # op enum and updates existing ``name``/``description`` help, including that
+    # an empty description clears it. Only this row moved in the isolated
+    # canonical cl100k_base render.
+    "integrations": 678,
     # 350 -> 351 (video phase, 2026-10-10): the ``jobs`` description now says
     # "(task/bash/video)" — the video job type is a model-visible part of what
     # ``op='list'`` shows. One token, re-measured.

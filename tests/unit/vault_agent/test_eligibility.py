@@ -285,11 +285,24 @@ def test_unenrolled_native_device_is_directed_to_enroll(config_dir, signed_gen2_
     assert not signed_gen2_person.answers
 
 
-@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("sync,embedded", [(False, False), (True, False), (True, True)])
 def test_native_cli_handoff_checks_authority_before_connected(
-    config_dir, signed_gen2_person, monkeypatch, sync
+    config_dir, signed_gen2_person, monkeypatch, sync, embedded
 ) -> None:
     from .test_agent_handoff import seal
+
+    if embedded:
+        # The fixture's signed receipt already pinned both endpoint counters.
+        # Install that same state as schema 2 without calling any product emitter.
+        sidecar = eligibility.vault_dir(config_dir) / eligibility.ENROLLMENT_NAME
+        enrollment = json.loads(sidecar.read_bytes())
+        del enrollment["schema"]
+        hwm_path = sidecar.with_name(trust.HWM_NAME)
+        hwm = json.loads(hwm_path.read_bytes())
+        sidecar.unlink()
+        hwm_path.write_text(
+            json.dumps(dict(hwm, schema=2, enrollment=enrollment)), encoding="utf-8"
+        )
 
     auth = FixtureAuthority()
     now = int(time.time())

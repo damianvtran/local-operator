@@ -20,6 +20,7 @@
   "cli.vault.status_not_connected": "No conectado: esta clave no tiene ninguna aprobación activa. Ejecuta `lop vault connect`.",
   "cli.vault.disconnected": "{count, plural, one {Se eliminó la clave de agente de esta máquina.} many {Se eliminaron # de claves de agente de esta máquina.} other {Se eliminaron # claves de agente de esta máquina.}} Este agente ya no puede leer ninguna bóveda.",
   "cli.vault.nothing_to_remove": "Esta máquina no tiene ninguna clave de agente que eliminar.",
+  "cli.vault.disconnect_incomplete": "{result, select, cleanup {{count, plural, =0 {No se encontraron claves de agente de Vault en esta máquina.} one {Se eliminó # clave de agente de Vault de esta máquina.} many {Se eliminaron # de claves de agente de Vault de esta máquina.} other {Se eliminaron # claves de agente de Vault de esta máquina.}} La limpieza local de Vault no se completó.} other {No se pudo confirmar que se eliminaran las claves de agente de Vault de esta máquina. No se intentó la limpieza local de Vault.}}",
   "cli.vault.revoke_hint": "Para revocar el acceso que diste, abre la página “Agent access” de la consola:",
   "cli.vault.title": "Acceso de agentes a Radient Vault · {org}",
   "cli.vault.title_bare": "Acceso de agentes a Radient Vault",

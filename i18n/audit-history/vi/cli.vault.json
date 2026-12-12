@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "cli.vault",
-  "history_sha256": "46518dd53c9e94ab068754f38022d2f25cdb9d96e96d5cee032f124a677308d8",
+  "history_sha256": "5172e0b44985c89aa503561c64272da06b303d7c2ab81a7332765a296c2a4b1c",
   "entries": [
     {
       "locale": "vi",
@@ -131,6 +131,72 @@
           "fixture_limits": "Synthetic read-only, not packaged or live Vault. Production locale resolution unchanged; generated key functions loaded in memory. Not full locale/state coverage or Urdu terminal shaping."
         }
       }
+    },
+    {
+      "namespace": "cli.vault",
+      "source_sha256": "04717710bf9f3dec82c0da9f5d691437762f950955e35e4b2f7b3a40b3917ea0",
+      "translator": {
+        "agent": "i18n-translator",
+        "session_id": "bc22830ec968",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "fallback": null
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session_id": "69be5b2e1fdd",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "fallback": null,
+        "result": "passed",
+        "findings": 0,
+        "report_sha256": "f3f9f52abcc8463be2b0d8cd090a5897725fd551fd98e7a45cdfd2c622834cf0"
+      },
+      "status": "passed",
+      "note": "Source copy passed. Viewed UR 40x14 PTY reconstruction: count 2, unfinished cleanup, unchanged hint and full URL; no clipping. Existing Urdu shaping and hard-wrap limitations remain. PTY merges streams.",
+      "metadata": {
+        "source_context_sha256": "99b4e8085e14776106a2f0323208d7df2a42722825295752e807d01a9c44c8c1",
+        "audit_scope": "integrated copy with representative Urdu terminal review",
+        "round": 2,
+        "audited_added_keys": 1,
+        "carried_unchanged_keys": 54,
+        "safety_auditor": {
+          "agent": "i18n-auditor",
+          "session_id": "fa4fb86cf723",
+          "model": "openai/gpt-6.2-sol",
+          "date": "2026-12-10",
+          "fallback": null,
+          "result": "passed",
+          "findings": 0,
+          "report_sha256": "aade13f53a8e76afebe93b83a92ec1f55c03392bda1f1ec483eecef180cda1db"
+        },
+        "render_evidence": {
+          "scope": "representative Urdu offscreen Console reconstruction of synthetic merged PTY; no native shaping or all-locale render claim",
+          "producer_session_id": "37c3c1a97856",
+          "verified_utc_date": "2026-12-10",
+          "auditor_sessions": [
+            "69be5b2e1fdd",
+            "fa4fb86cf723"
+          ],
+          "geometry": {
+            "columns": 40,
+            "rows": 14,
+            "occupied_rows": 7,
+            "image_px": [
+              626,
+              420
+            ]
+          },
+          "artifact_sha256": {
+            "vault-disconnect-urdu-console.png": "3abf398e14759008bb7d6e69a7f469cf5ae0e16540566d247a6eedcbfef81d4e",
+            "vault-disconnect-urdu-console-viewport.txt": "e472d740053354eca0d7bdbb397e139c3ff5b29873b7593320b782fd597f0d27",
+            "vault_cli_probe.py": "5b4ef71977c3ce39f015b38a9c19f0182a12af915f9ab3fd86d53442b8d711ba"
+          },
+          "limits": "Existing bidi/shaping and mid-word wrap also visible in unchanged hint; PTY cannot attest exit code or separate streams. Probe read, not run by auditors."
+        },
+        "target_sha256": "ba39764de4e23956c9a9cf684b01533609602f6ded0da062f18b27e1b7d327a9"
+      },
+      "locale": "vi"
     }
   ]
 }

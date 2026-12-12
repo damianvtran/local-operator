@@ -96,6 +96,18 @@ def test_browser_cleanup_and_no_engine_install(queued: str) -> None:
     assert "Never install or script a browser engine" in queued
 
 
+def test_browser_handoff_guidance_renders_for_the_enabled_tools() -> None:
+    queued_browser = _flat({**_FULL, "has_ask": True, "ask_queued": True})
+    assert "act in your exact tab, set `browser_handoff=true` on `ask`" in queued_browser
+    assert "use `browser action=retain` with a reason" in queued_browser
+    assert "Skip routine `close` on a handoff still needed by the user" in queued_browser
+    assert "name the host (desktop Browser Canvas or paired extension)" in queued_browser
+    for flags in ({"has_ask": False}, {"has_ask": True, "ask_inline": True}):
+        rendered = _flat({**_FULL, **flags})
+        assert "browser_handoff=true" not in rendered
+        assert "use `browser action=retain` with a reason" in rendered
+
+
 def test_a_browserless_session_still_may_not_install_an_engine() -> None:
     text = _flat({"has_browser": False, "no_browser": True})
     assert "Never install or script a browser engine" in text

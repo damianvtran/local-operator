@@ -1408,10 +1408,8 @@ def settle_triggers(
 def _trigger_project_still_stale(root: Path, project_id: str) -> bool:
     """The AUTHORITATIVE staleness re-check at consume (design §2.2's belt).
 
-    Mirrors ``project_staleness._is_stale``: returns False if the row is gone,
-    not stale, refreshed within the configured window, or a brand-new
-    empty-progress/unstamped row still inside its ``created_at`` grace period.
-    Never raises.
+    Mirrors ``project_staleness._is_stale``: the store owns staleness (including
+    creation grace), and a recent refresh assertion quiets the wake. Never raises.
     """
     try:
         from local_operator.projects import (
@@ -1426,17 +1424,9 @@ def _trigger_project_still_stale(root: Path, project_id: str) -> bool:
             return False
         now = time.time()
         window = stale_after_s(root)
-        if not progress_is_stale(project, now=now, window=window):
-            return False
-        if progress_asserted_within(project, now=now, window=window):
-            return False
-        if (
-            (not project.progress or project.progress_updated_at is None)
-            and project.created_at > 0
-            and (now - project.created_at) <= window
-        ):
-            return False
-        return True
+        return progress_is_stale(project, now=now, window=window) and not progress_asserted_within(
+            project, now=now, window=window
+        )
     except Exception:  # noqa: BLE001 — a verify failure drops the instance
         logger.debug("aida: could not re-verify project %s", project_id, exc_info=True)
         return False

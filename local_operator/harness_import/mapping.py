@@ -23,7 +23,7 @@ import base64
 from dataclasses import dataclass, field
 from typing import Any
 
-from local_operator.compaction.tokens import count_text_tokens
+from local_operator.compaction.tokens import approx_text_tokens
 from local_operator.harness.types import (
     Content,
     ImageContent,
@@ -115,6 +115,22 @@ def _clean_images(images: list[ImageContent], warnings: list[str]) -> list[Image
     return kept
 
 
+def _clean_ordered_content(
+    blocks: list[TextContent | ImageContent], stats: dict[str, int], warnings: list[str]
+) -> list[Content]:
+    # Validate and redact in place in the sequence, not in separate media buckets.
+    content: list[Content] = []
+    for block in blocks:
+        if isinstance(block, TextContent):
+            clean, count = redact_text(block.text)
+            stats["redactions"] += count
+            if clean:
+                content.append(TextContent(text=clean))
+        else:
+            content.extend(_clean_images([block], warnings))
+    return content
+
+
 def build_mapped_session(
     events: list[SourceEvent],
     *,
@@ -151,15 +167,18 @@ def build_mapped_session(
                 mapped.warnings.append(warning)
             continue
         if event.kind == "user":
-            text = _clean_text_list(event.text, stats)
-            images = _clean_images(event.images, mapped.warnings)
-            if not text and not images:
+            if event.ordered_content is None:
+                text = _clean_text_list(event.text, stats)
+                content: list[Content] = [TextContent(text=block) for block in text]
+                content.extend(_clean_images(event.images, mapped.warnings))
+            else:
+                content = _clean_ordered_content(event.ordered_content, stats, mapped.warnings)
+                text = [block.text for block in content if isinstance(block, TextContent)]
+            if not content:
                 stats["skipped"] += 1
                 continue
             entry_id = stable_entry_id(source, source_session_id, event.source_event_id, ordinal)
             ordinal += 1
-            content: list[Content] = [TextContent(text=block) for block in text]
-            content.extend(images)
             message = Message(role="user", content=content, id=entry_id)
             mapped.messages[entry_id] = message
             row = TranscriptEntry(entry_id, ts, ENTRY_MESSAGE, {"kind": CUSTOM_KIND_MESSAGE})
@@ -222,12 +241,15 @@ def build_mapped_session(
                 )
                 continue
             seen_tool_results.add(call_id)
-            tool_content: list[Content] = []
-            for block in result.get("content") or []:
-                clean, count = redact_text(str(block))
-                stats["redactions"] += count
-                tool_content.append(TextContent(text=clean))
-            tool_content.extend(_clean_images(event.images, mapped.warnings))
+            if event.ordered_content is None:
+                tool_content: list[Content] = []
+                for block in result.get("content") or []:
+                    clean, count = redact_text(str(block))
+                    stats["redactions"] += count
+                    tool_content.append(TextContent(text=clean))
+                tool_content.extend(_clean_images(event.images, mapped.warnings))
+            else:
+                tool_content = _clean_ordered_content(event.ordered_content, stats, mapped.warnings)
             entry_id = stable_entry_id(source, source_session_id, event.source_event_id, ordinal)
             ordinal += 1
             message = Message(
@@ -449,7 +471,7 @@ def _resolve_compactions(
         if index >= anchor_index:
             break
         text = " ".join(
-            _redact_again(block) for block in emission.event.text if block.strip()
+            _redact_again(block) for block in _event_text(emission.event) if block.strip()
         ).strip()
         if not text or emission.row.id in seen:
             continue
@@ -458,7 +480,8 @@ def _resolve_compactions(
     kept: list[dict[str, str]] = []
     tokens = 0
     for turn in reversed(turns):
-        cost = count_text_tokens(turn["text"]) + 1
+        # Import estimates must be reproducible offline, even on a cold cache.
+        cost = approx_text_tokens(turn["text"]) + 1
         if kept and tokens + cost > IMPORT_PRESERVED_TURN_CAP:
             break
         kept.append(turn)
@@ -478,13 +501,19 @@ def _redact_again(text: str) -> str:
     return redact_text(text)[0]
 
 
+def _event_text(event: SourceEvent) -> list[str]:
+    if event.ordered_content is None:
+        return event.text
+    return [block.text for block in event.ordered_content if isinstance(block, TextContent)]
+
+
 def _estimate_before(emissions: list[_Emission], index: int) -> int:
     total = 0
     for emission in emissions[:index]:
-        for block in emission.event.text:
-            total += count_text_tokens(block)
+        for block in _event_text(emission.event):
+            total += approx_text_tokens(block)
         for call in emission.event.tool_calls:
-            total += count_text_tokens(str(call.get("arguments") or ""))
+            total += approx_text_tokens(str(call.get("arguments") or ""))
     return total
 
 

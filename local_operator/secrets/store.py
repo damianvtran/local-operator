@@ -22,6 +22,7 @@ and it will instead ask the broker, with this layer unchanged.
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import os
 import sqlite3
@@ -811,6 +812,28 @@ class SecretStore:
         an agent through the tool — is in, so the reserved prefix is refused
         by default rather than only when someone remembers to ask.
         """
+        return self._insert(
+            name,
+            value,
+            description=description,
+            kind=kind,
+            role=role,
+            session_id=session_id,
+            origin=origin,
+        )
+
+    def _insert(
+        self,
+        name: str,
+        value: bytes,
+        *,
+        description: str,
+        role: str,
+        kind: str = "string",
+        session_id: str | None = None,
+        origin: dict[str, Any] | None = None,
+        before_commit: Callable[[str], None] | None = None,
+    ) -> SecretRecord:
         canonical = validate_name(name)
         _validate_role(canonical, role)
         description = _validate_description(description)
@@ -868,9 +891,14 @@ class SecretStore:
                     session_id=session_id,
                     pid=os.getpid(),
                 )
+                # A staging caller needs the store-minted ID before COMMIT can
+                # take effect, not from a return that might fail after COMMIT.
+                if before_commit is not None:
+                    before_commit(record_id)
                 connection.execute("COMMIT")
             except BaseException:
-                connection.execute("ROLLBACK")
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
             generation_written = generation
         self._restrict_modes()
@@ -1352,6 +1380,39 @@ class SecretStore:
                 connection.execute("ROLLBACK")
                 raise
         return removed
+
+    def _delete_staged_delegation(self, name: str, record_id: str, value: bytes) -> None:
+        """Erase only our exact staged signer; rotation changes its seal, not its identity."""
+        canonical = validate_name(name)
+        _validate_role(canonical, "delegation")
+        index = name_index(self._master_key, canonical)
+        with closing(self._open(for_write=True)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._guard_key_epoch(connection)
+                row = connection.execute(
+                    f"SELECT {_RECORD_COLUMNS} FROM secrets WHERE id = ? AND name_index = ?",
+                    (record_id, index),
+                ).fetchone()
+                if row is not None:
+                    record, saved = self._decode(row)
+                    # The ID excludes delete/recreate. The sealed name and
+                    # value also exclude a replacement of the same record.
+                    if record.name == canonical and hmac.compare_digest(saved, value):
+                        connection.execute("DELETE FROM secrets WHERE id = ?", (record_id,))
+                        audit.append(
+                            connection,
+                            event="delete",
+                            ts=time.time(),
+                            outcome="ok",
+                            secret_id=record_id,
+                            pid=os.getpid(),
+                        )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
 
     def prepare_delete(self, name: str) -> SecretDeleteTarget:
         """Pin the canonical name to the exact version about to be shown for approval."""

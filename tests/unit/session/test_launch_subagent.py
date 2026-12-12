@@ -3949,6 +3949,101 @@ async def test_a_top_level_scout_whose_session_holds_no_bash_declares_none(tmp_p
     await session.dispose()
 
 
+def _surface(session) -> dict[str, str]:
+    """Tool name -> approval tier, plus the shell root and the confinement flag."""
+    return {
+        **{tool.name: str(tool.approval_tier) for tool in session._tools},
+        "<shell_root>": "set" if session._build_tool_context().shell_write_root else "none",
+        "<readonly_shell>": str(bool(getattr(session, "_readonly_shell", False))),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False], ids=["sandbox", "no-sandbox"])
+async def test_the_pre_shell_and_bash_pinned_scout_get_the_same_surface(
+    tmp_path, monkeypatch, available
+):
+    """``move_team._floor_shell_pin_only`` restores a binding whose scout
+    gained ONLY the ``bash`` pin, on the claim that the floor already granted
+    exactly that shell. Prove the claim both ways on every runtime path a
+    restored team's scout takes -- spawn, a resumed existing child (the same
+    builder, with ``resume_dir`` and the carried ``restricted``), a
+    descendant, and a top-level attach: the 1.2.0 allowlist (no ``bash``) and
+    the 1.3.0 one (``bash`` pinned) give IDENTICAL tool names and approval
+    tiers, a ``read``-tier sandboxed shell when the host can enforce it, NO
+    shell when it cannot, and never a write, edit, eval or delegation tool."""
+    from local_operator.agent_profiles import AgentProfile
+    from local_operator.harness import subagent as subagent_mod
+
+    _sandbox(monkeypatch, available=available)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    pre = tuple(_PRE_SHELL_SCOUT_TOOLS.split(","))
+    surfaces: dict[str, list[dict[str, str]]] = {}
+    for label, tools in (("pre-shell", pre), ("bash-pinned", (*pre[:3], "bash", *pre[3:]))):
+        base = tmp_path / label
+        parent = make_session(base, OneShotStream())
+        profile = AgentProfile(name="scout", tools=tools)
+
+        async def build(
+            parent_session, job_id, *, agent="scout", prof: AgentProfile | None = profile, **extra
+        ):
+            return await subagent_mod._build_child_session(
+                label="research",
+                prompt="p",
+                parent_session=parent_session,
+                model_spec=None,
+                job_id=job_id,
+                agent=agent,
+                profile=prof,
+                **extra,
+            )
+
+        spawned = await build(parent, "job-spawn")
+        spawned_surface = _surface(spawned)
+        resume_dir = spawned.transcript.directory
+        await spawned.dispose()
+        resumed = await build(parent, "job-spawn", resume_dir=resume_dir, restricted=True)
+        descendant = await build(resumed, "job-grandchild", agent="task", prof=None)
+        surfaces[label] = [spawned_surface, _surface(resumed), _surface(descendant)]
+        for session in (descendant, resumed):
+            await session.dispose()
+        await parent.dispose()
+    assert surfaces["pre-shell"] == surfaces["bash-pinned"]
+    for surface in surfaces["pre-shell"]:
+        if available:
+            assert surface.get("bash") == "read" and surface["<shell_root>"] == "set", surface
+        else:
+            assert "bash" not in surface and surface["<shell_root>"] == "none", surface
+    # The scout itself, spawned or resumed: no write, edit, eval, browser or
+    # delegation tool at either pin list. It holds no ``task``, so the
+    # descendant above is reachable only by direct construction; it is
+    # compared for the shell rule only (a plain child's own inventory is not
+    # this role's and is unchanged by the pin).
+    for surface in surfaces["pre-shell"][:2]:
+        assert {"write", "edit", "eval", "browser", "task"}.isdisjoint(surface), surface
+
+    # Top-level attach of the installed row, at each tag.
+    top: dict[bool, dict[str, str]] = {}
+    for pre_shell_row in (True, False):
+        session = _session_with_bash(
+            tmp_path / f"top-{pre_shell_row}",
+            monkeypatch,
+            available=available,
+            pre_shell_row=pre_shell_row,
+        )
+        assert session.attach_agent_profile("scout")
+        top[pre_shell_row] = {
+            **_surface(session),
+            "<declared>": ",".join(sorted(session.attached_profile_tools)),
+        }
+        await session.dispose()
+    assert top[True] == top[False]
+    assert ("bash" in top[True]["<declared>"].split(",")) is available
+    if available:
+        assert top[True]["bash"] == "read"
+    assert {"write", "edit", "eval", "task"}.isdisjoint(top[True]["<declared>"].split(","))
+
+
 def test_the_shell_floor_names_rule() -> None:
     """THE name-level rule both paths share, on its own: add with a root,
     strip without one, never duplicate, keep order."""

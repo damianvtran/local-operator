@@ -23,11 +23,13 @@ from local_operator.harness.types import (
     ToolExecutionEndEvent,
     ToolResult,
 )
+from local_operator.harness_import import manifest
 from local_operator.harness_import.jobs import JOBS
 from local_operator.harness_import.service import (
     HarnessImportService,
     target_session_id,
 )
+from local_operator.harness_import.sources.chatgpt import ChatGPTAdapter
 from local_operator.harness_import.sources.omp import OmpAdapter, encode_cwd
 from local_operator.harness_import.types import ImportResult, SourceSession
 from local_operator.memory import MemoryIdentity, MemoryStore
@@ -83,6 +85,8 @@ async def _agent_wire(
     args: dict[str, Any],
     *,
     follow: Callable[[str], dict[str, Any] | None] | None = None,
+    history: list[Message | CustomMessage] | None = None,
+    provider_inputs: list[dict[str, Any]] | None = None,
 ) -> tuple[list[ToolResult], dict[str, str]]:
     # Stub the provider, not the path to it: only the actual Responses wire
     # text can drive the next call. ToolResult.details is host-only.
@@ -91,7 +95,10 @@ async def _agent_wire(
     wire: dict[str, str] = {}
 
     async def stream(request: ChatRequest, _signal):
-        for item in _messages_to_openai_responses(request.messages, request.model, request=request):
+        payload = _messages_to_openai_responses(request.messages, request.model, request=request)
+        if provider_inputs is not None:
+            provider_inputs.extend(payload)
+        for item in payload:
             if item.get("type") == "function_call_output":
                 output = item["output"]
                 assert isinstance(output, str)
@@ -114,7 +121,7 @@ async def _agent_wire(
     variables = VariableStore(env={})
     results: list[ToolResult] = []
     async for event in AgentLoop().run(
-        [Message.user("Import the requested conversations")],
+        [*(history or ()), Message.user("Import the requested conversations")],
         LoopContext(tools=[tool], tool_context=context),
         make_config(
             stream,
@@ -469,6 +476,223 @@ async def test_agent_import_follows_token_from_openai_responses_wire(import_home
 
 
 @pytest.mark.asyncio
+async def test_agent_loop_one_chatgpt_approval_imports_only_previewed_ids(import_home):
+    home, config = import_home
+    inbox = config / "imports" / "inbox" / "chatgpt"
+    inbox.mkdir(parents=True)
+    fixture = FIXTURES / "chatgpt" / "conversations-000.json"
+    shard = inbox / fixture.name
+    shutil.copyfile(fixture, shard)
+    selector = {"source": "chatgpt", "all": True, "include_memory": False}
+    approvals: list[str] = []
+    late_shard = inbox / "conversations-001.json"
+
+    async def approve(name: str, summary: str) -> bool:
+        assert name == "harness_import"
+        approvals.append(summary)
+        assert not JOBS.jobs and not (config / "sessions").exists()
+        # An arrival after preview must not expand a source-scoped approval.
+        late = json.loads(shard.read_bytes())[1]
+        late["conversation_id"] = "late-paper"
+        late_shard.write_text(json.dumps([late]), encoding="utf-8")
+        return True
+
+    def follow(preview: str) -> dict[str, Any]:
+        assert not approvals and not JOBS.jobs
+        token = _WIRE_HANDLE.search(preview)
+        assert token and "2 matched session(s)" in preview
+        assert "Alternate branches omitted" in preview and "SUMMARY MARKER" not in preview
+        return dict(op="import", confirm=True, preview_token=token[1], **selector)
+
+    owner = ToolContext(cwd=str(home), session_id="chatgpt-wire-test", request_approval=approve)
+    results, wire = await _agent_wire(owner, {"op": "preview", **selector}, follow=follow)
+    assert len(approvals) == 1 and "2 selected: ChatGPT" in approvals[0]
+    assert "omp" not in approvals[0] and "Paper shapes" not in approvals[0]
+    assert len(results) == 2 and not results[1].is_error, wire
+    job_id = await _wait_for_job(results[1])
+    status = await _agent_call(owner, {"op": "status", "job_id": job_id})
+    assert len(JOBS.jobs) == 1 and "imported: 2" in status.text
+    rows = _details(status)["result"]["sessions"]
+    assert {(row["source"], row["source_id"]) for row in rows} == {
+        ("chatgpt", "paper-fold"),
+        ("chatgpt", "paper-cut"),
+    }
+    assert {path.name for path in (config / "sessions").iterdir()} == {
+        target_session_id("chatgpt", "paper-fold"),
+        target_session_id("chatgpt", "paper-cut"),
+    }
+    fold = Transcript(config / "sessions" / target_session_id("chatgpt", "paper-fold"))
+    assert [msg.text for msg in fold.build_llm_history() if isinstance(msg, Message)] == [
+        "How do I fold this?",
+        "Fold **once** (`a < b`).",
+    ]
+    assert shard.read_bytes() == fixture.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_binds_staged_content_but_imports_unchanged_sibling(
+    import_home, monkeypatch
+):
+    home, config = import_home
+    inbox = config / "imports" / "inbox" / "chatgpt"
+    inbox.mkdir(parents=True)
+    shard = inbox / "conversations.json"
+    fold, cut = json.loads((FIXTURES / "chatgpt" / "conversations-000.json").read_bytes())
+    promoted = {**cut, "conversation_id": "promoted", "current_node": "missing"}
+    unchanged = {**cut, "conversation_id": "unchanged"}
+    records = [fold, promoted, unchanged]
+    shard.write_text(json.dumps(records), encoding="utf-8")
+    initial_digests = {hashlib.sha256(json.dumps(row).encode()).hexdigest() for row in records}
+    selector = {"source": "chatgpt", "all": True, "include_memory": True}
+    memory_cohorts: list[set[str]] = []
+    real_read_memory = ChatGPTAdapter.read_memory
+
+    def observe_memory(adapter, sessions):
+        memory_cohorts.append({row.source_id for row in sessions})
+        return real_read_memory(adapter, sessions)
+
+    monkeypatch.setattr(ChatGPTAdapter, "read_memory", observe_memory)
+    restaged_marker = "SYNTHETIC_UNAPPROVED_REPLAY"
+    approvals: list[str] = []
+
+    async def approve(_name: str, summary: str) -> bool:
+        assert not JOBS.jobs and not (config / "sessions").exists()
+        approvals.append(summary)
+        # A same-ID rewrite AND an unsupported -> full change while the card
+        # is open must both fail, without pinning the whole shard's identity.
+        fold["mapping"]["active-answer"]["message"]["metadata"]["model_dil_v2"][
+            "fallbackMarkdown"
+        ] = restaged_marker
+        promoted["current_node"] = cut["current_node"]
+        shard.write_text(json.dumps(list(reversed(records))), encoding="utf-8")
+        return True
+
+    def follow(preview: str) -> dict[str, Any]:
+        token = _WIRE_HANDLE.search(preview)
+        assert token and "3 matched session(s)" in preview and "1 matched without" in preview
+        assert not approvals and not (config / "sessions").exists()
+        return dict(op="import", confirm=True, preview_token=token[1], **selector)
+
+    owner = ToolContext(cwd=str(home), session_id="restaging-wire", request_approval=approve)
+    results, wire = await _agent_wire(owner, {"op": "preview", **selector}, follow=follow)
+    assert len(results) == 2 and len(approvals) == 1 and "3 selected: ChatGPT" in approvals[0]
+    job_id = await _wait_for_job(results[1])
+    status_results, status_wire = await _agent_wire(owner, {"op": "status", "job_id": job_id})
+    (status,) = status_results
+    reported = _details(status)["result"]
+    assert memory_cohorts == [{"paper-fold", "promoted", "unchanged"}, {"unchanged"}]
+    assert {row["source_id"]: row["outcome"] for row in reported["sessions"]} == {
+        "paper-fold": "failed",
+        "promoted": "failed",
+        "unchanged": "imported",
+    }
+    assert {
+        row["session_id"]
+        for row in reported["warnings"]
+        if row["code"] == "snapshot_changed_since_preview"
+    } == {"paper-fold", "promoted"}
+    assert {p.name for p in (config / "sessions").iterdir()} == {
+        target_session_id("chatgpt", "unchanged")
+    }
+    public = json.dumps([_details(results[0]), wire, status_wire, reported])
+    assert restaged_marker not in public
+    final_digests = {hashlib.sha256(json.dumps(row).encode()).hexdigest() for row in records}
+    assert all(digest not in public for digest in initial_digests | final_digests)
+    assert "snapshot_digest" not in public and "snapshot_identities" not in public
+    assert json.loads(shard.read_bytes()) == list(reversed(records))
+
+
+@pytest.mark.asyncio
+async def test_agent_import_replays_only_visible_redacted_chatgpt_text(import_home):
+    home, config = import_home
+    inbox = config / "imports" / "inbox" / "chatgpt"
+    inbox.mkdir(parents=True)
+    shard = inbox / "conversations.json"
+    raw = json.loads((FIXTURES / "chatgpt" / "conversations-000.json").read_bytes())[0]
+    nodes = raw["mapping"]
+    assignment_value = "Z" * 40  # Synthetic shape, not a real credential.
+    nodes["prompt"]["message"]["content"]["parts"] = [
+        "Line one.\nLine two.\nOPENAI_API_",
+        {"content_type": "text", "text": "KEY=" + assignment_value[:19]},
+        assignment_value[19:] + "\n\nOrdinary ",
+        "multipart text.",
+    ]
+    answer = nodes["active-answer"]["message"]
+    answer["channel"] = "final"
+    answer["metadata"]["model_dil_v2"]["fallbackMarkdown"] = " \n "
+    answer["content"]["parts"] = ["Plain answer.\n", "Emoji: \ud83d", "\ude00; lone: \ud800"]
+    private_markers = ("SYNTH_PRIVATE_ANALYSIS", "SYNTH_AMBIGUOUS_CHANNEL")
+    for node, parent, channel, text in (
+        ("commentary", "active-answer", "commentary", "Visible commentary."),
+        ("ambiguous", "commentary", "scratchpad", private_markers[1]),
+        ("analysis-leaf", "ambiguous", "analysis", private_markers[0]),
+    ):
+        nodes[node] = {
+            "id": node,
+            "parent": parent,
+            "message": {
+                "author": {"role": "assistant"},
+                "recipient": "all",
+                "channel": channel,
+                "content": {"content_type": "text", "parts": [text]},
+            },
+        }
+    raw["current_node"] = "analysis-leaf"
+    shard.write_text(json.dumps([raw]), encoding="utf-8")
+    before = _sha(shard)
+    selector = {"source": "chatgpt", "all": True, "include_memory": False}
+    approvals: list[str] = []
+
+    async def approve(_name: str, summary: str) -> bool:
+        assert not JOBS.jobs and not (config / "sessions").exists()
+        approvals.append(summary)
+        return True
+
+    def follow(preview: str) -> dict[str, Any]:
+        token = _WIRE_HANDLE.search(preview)
+        assert token and not approvals
+        return dict(op="import", confirm=True, preview_token=token[1], **selector)
+
+    owner = ToolContext(cwd=str(home), session_id="visible-replay", request_approval=approve)
+    results, wire = await _agent_wire(owner, {"op": "preview", **selector}, follow=follow)
+    assert len(results) == 2 and len(approvals) == 1
+    job_id = await _wait_for_job(results[1])
+    target = config / "sessions" / target_session_id("chatgpt", "paper-fold")
+    history = Transcript(target).build_llm_history()
+    turns = [(message.role, message.text) for message in history if isinstance(message, Message)]
+    assert turns == [
+        (
+            "user",
+            f"Line one.\nLine two.\nOPENAI_API_KEY={REDACTION_MARKER}\n\nOrdinary multipart text.",
+        ),
+        ("assistant", "Plain answer.\nEmoji: 😀; lone: �"),
+        ("assistant", "Visible commentary."),
+    ]
+    receipt = manifest.read_manifest(target)
+    assert receipt is not None and receipt["active_leaf_source_id"] == "analysis-leaf"
+    assert receipt["active_branch_source_ids"][:4] == [
+        "analysis-leaf",
+        "ambiguous",
+        "commentary",
+        "active-answer",
+    ]
+    # Exercise actual provider serialization of the imported native history,
+    # not only the masked report returned by the tool.
+    provider_inputs: list[dict[str, Any]] = []
+    status_results, status_wire = await _agent_wire(
+        owner, {"op": "status", "job_id": job_id}, history=history, provider_inputs=provider_inputs
+    )
+    assert _details(status_results[0])["result"]["redactions"] == 1
+    native = b"".join(path.read_bytes() for path in target.iterdir() if path.is_file())
+    wire_text = json.dumps([wire, status_wire, provider_inputs], ensure_ascii=False)
+    assert "Visible commentary." in wire_text and "Emoji: 😀; lone: �" in wire_text
+    assert REDACTION_MARKER in wire_text
+    for marker in (*private_markers, assignment_value[:19], assignment_value[19:]):
+        assert marker not in wire_text and marker.encode() not in native
+    assert _sha(shard) == before
+
+
+@pytest.mark.asyncio
 async def test_agent_loop_one_approval_binds_two_source_batch(import_home):
     home, config = import_home
     claude, omp = _two_sources(home)
@@ -573,6 +797,100 @@ async def test_agent_loop_one_approval_binds_two_source_batch(import_home):
     ]
     assert {path: _sha(path) for path in source_digests} == source_digests
     assert {path: _sha(path) for path in target_digests} == target_digests
+
+
+@pytest.mark.asyncio
+async def test_agent_antigravity_mixed_batch_has_one_approval_and_auditable_outcomes(import_home):
+    home, config = import_home
+    conversation = "ab13ebf9-0cba-4100-8142-c61503f6c587"
+    gemini = home / ".gemini"
+
+    def journal(product, sid):
+        path = gemini / product / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True)
+        return path
+
+    app = journal("antigravity", conversation)
+    shutil.copyfile(FIXTURES / "antigravity" / "antigravity-native.jsonl", app)
+    cli = journal("antigravity-cli", conversation)
+    cli.write_bytes(app.read_bytes() + b'{"truncated":')
+    missing = "ab13ebf9-0cba-4100-8142-c61503f6c588"
+    journal("antigravity-ide", missing)
+    omp = home / ".omp" / "agent" / "sessions" / "--tmp--" / f"{SESSION_ID}.jsonl"
+    shared_source_id = f"app:{conversation}"
+    omp.write_bytes(omp.read_bytes().replace(SESSION_ID.encode(), shared_source_id.encode()))
+    before = {path: _sha(path) for path in (app, cli, omp)}
+    selector = {"sources": ["omp", "antigravity"], "all": True, "include_memory": False}
+    cards: list[tuple[str, str]] = []
+
+    async def approve(name: str, summary: str) -> bool:
+        cards.append((name, summary))
+        assert not JOBS.jobs and not list(config.iterdir())
+        return True
+
+    def follow(preview: str) -> dict[str, Any]:
+        assert not cards
+        assert "antigravity_malformed_json: line 10" in preview
+        assert "antigravity_transcript_missing" in preview
+        assert "antigravity_media_omitted" in preview
+        token = _WIRE_HANDLE.search(preview)
+        assert token
+        return dict(op="import", confirm=True, preview_token=token[1], **selector)
+
+    owner = ToolContext(cwd=str(home), session_id="antigravity-wire-test", request_approval=approve)
+    (preview, started), wire = await _agent_wire(
+        owner, {"op": "preview", **selector}, follow=follow
+    )
+    assert not preview.is_error and not started.is_error, wire
+    assert len(cards) == 1 and cards[0][0] == "harness_import"
+    assert "4 selected: Antigravity, omp" in cards[0][1]
+    job_id = await _wait_for_job(started)
+    status = await _agent_call(owner, {"op": "status", "job_id": job_id})
+    assert len(cards) == 1
+    assert "imported: 2" in status.text and "unavailable: 2" in status.text
+    result = _details(status)["result"]
+    rows = {(row["source"], row["source_id"]): row for row in result["sessions"]}
+    imported = rows[("antigravity", shared_source_id)]
+    assert imported["outcome"] == "imported" and imported["tool_calls"] == 3
+    assert "image_blob_missing" in imported["warnings"]
+    omp_row = rows[("omp", shared_source_id)]
+    assert omp_row["outcome"] == "imported"
+    assert imported["target_session_id"] != omp_row["target_session_id"]
+    assert rows[("antigravity", f"cli:{conversation}")]["outcome"] == "metadata_only"
+    assert rows[("antigravity", f"ide:{missing}")]["warnings"] == ["antigravity_transcript_missing"]
+    assert str(gemini) not in json.dumps(result) and "file:///" not in status.text
+
+    # Resume the persisted target in the real loop. The stream only renders
+    # the provider wire locally; historical tool calls must not execute.
+    directory = config / "sessions" / imported["target_session_id"]
+    transcript = Transcript(directory)
+    history = transcript.build_llm_history()
+    assert len(history) == 8
+    resumed_requests: list[list[dict[str, Any]]] = []
+
+    async def resume_stream(request: ChatRequest, _signal):
+        resumed_requests.append(
+            _messages_to_openai_responses(request.messages, request.model, request=request)
+        )
+        yield StreamEndEvent(stop_reason="stop")
+
+    async for event in AgentLoop().run(
+        [Message.user("Continue from the imported sample")],
+        LoopContext(messages=history),
+        make_config(resume_stream, model=ModelSpec(provider="openai", model_id="gpt-4.1")),
+        None,
+    ):
+        assert not isinstance(event, ToolExecutionEndEvent)
+    (resumed_wire,) = resumed_requests
+    calls = [item["call_id"] for item in resumed_wire if item.get("type") == "function_call"]
+    results = [
+        item["call_id"] for item in resumed_wire if item.get("type") == "function_call_output"
+    ]
+    assert calls == results == ["call_ag_1_0", "call_ag_1_1", "call_ag_6_0"]
+    replay = json.dumps(resumed_wire)
+    assert "Check the sample drawing." in replay and "Continue from the imported sample" in replay
+    assert "Checkpoint recorded." not in replay and "Synthetic ambient metadata" not in replay
+    assert {path: _sha(path) for path in before} == before
 
 
 @pytest.mark.asyncio
@@ -742,6 +1060,245 @@ async def test_terminal_status_sanitizes_foreign_warning_text(import_home, monke
         )
     assert 'failed: omp "omp-synthetic" →' not in text
     assert not list((config / "sessions").iterdir())
+
+
+@pytest.mark.asyncio
+async def test_one_approval_imports_only_selected_claude_project_memory(import_home):
+    home, config = import_home
+    first, _ = _two_sources(home)
+    root = first.parents[2]
+    other = root / "projects" / "other"
+    unselected = root / "projects" / "unselected"
+    mock_token = "-".join(("synthetic", "example", "731"))
+    private_path = config / "secrets" / "synthetic-private"
+    for project in (first.parent, other, unselected):
+        (project / "memory").mkdir(parents=True)
+
+    # All the new transcripts claim the same, unselected cwd. Only the
+    # canonical parent directory has authority to pick an auto-memory store.
+    def add_session(project: Path, sid: str) -> None:
+        record = {
+            "sessionId": sid,
+            "type": "user",
+            "uuid": sid,
+            "cwd": str(unselected),
+            "message": {"role": "user", "content": "Synthetic conversation"},
+        }
+        (project / f"{sid}.jsonl").write_text(json.dumps(record) + "\n")
+
+    add_session(first.parent, "same-project")
+    add_session(other, "other-project")
+    add_session(unselected, "not-selected")
+    (root / "settings.json").write_text(
+        json.dumps({"autoMemoryDirectory": str(unselected / "memory")})
+    )
+    unselected_note = unselected / "memory" / "notes.md"
+    unselected_note.write_text("Unselected fixture uses a nacre key.\n")
+    (other / "memory" / "escaped.md").symlink_to(unselected_note)
+    (first.parent / "memory" / "notes.md").write_text(
+        "Shared fixture uses a spruce latch.\n\n"
+        f"DEMO_API_TOKEN={mock_token}\n\n"
+        f"Private locator: {private_path}\n"
+    )
+    (other / "memory" / "MEMORY.md").write_text(
+        "- [Unselected address](../../unselected/memory/notes.md)\n"
+        "- [Topic details](notes.md) — travel and materials\n"
+        "- The fixture's audit uses a papaya stamp.\n"
+    )
+    (other / "memory" / "notes.md").write_text(
+        "---\nname: Other fixture\ntype: user\n---\n"
+        "The other fixture uses a zircon hinge.\n\n"
+        "```sh\nSYNTHETIC_COMMAND_THAT_MUST_NOT_BE_MEMORY\n```\n"
+    )
+    before = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    cards: list[str] = []
+
+    async def approve(name: str, summary: str) -> bool:
+        assert name == "harness_import" and not JOBS.jobs and not list(config.iterdir())
+        cards.append(summary)
+        return True
+
+    owner = ToolContext(cwd=str(home), session_id="agent-import-test", request_approval=approve)
+    selector = {
+        "session_ids": {"claude": ["sess-claude", "same-project", "other-project"]},
+        "include_instructions": False,
+    }
+    preview = await _agent_call(owner, {"op": "preview", **selector})
+    assert not preview.is_error and not cards
+    assert _details(preview)["total_sessions"] == 3
+    assert _details(preview)["total_memory_records"] == 3
+    assert _details(preview)["projected_global_tokens"] == 0
+    job_id = await _wait_for_job(
+        await _agent_call(
+            owner,
+            {
+                "op": "import",
+                **selector,
+                "confirm": True,
+                "preview_token": _details(preview)["preview_token"],
+            },
+        )
+    )
+    status = await _agent_call(owner, {"op": "status", "job_id": job_id})
+    (card,) = cards
+    assert "3 selected: Claude Code" in card and "include_memory=true" in card
+    assert len(JOBS.jobs) == 1
+    assert "Approved: 3; imported: 3" in status.text
+    assert "Untethered memory saved for review" in status.text
+    result = _details(status)["result"]
+    assert (result["state"], result["memory_imported"], result["memory_skipped"]) == ("done", 2, 1)
+    assert {row["source_id"] for row in result["sessions"]} == set(
+        selector["session_ids"]["claude"]
+    )
+    review_path = Path(result["memory_review_paths"]["claude"])
+    assert review_path == config / "imports" / "memory-review-claude.jsonl"
+    (review,) = [json.loads(line) for line in review_path.read_text().splitlines()]
+    assert (
+        "spruce latch" in review["body"] and review["reason"] == "work_state_without_target_session"
+    )
+    assert mock_token not in repr(review) and str(private_path) not in repr(review)
+    assert "nacre key" not in repr(review)
+
+    for row in result["sessions"]:
+        target = row["target_session_id"]
+        bank = MemoryStore(config, MemoryIdentity(session_id=target), config / "sessions" / target)
+        hits = bank.search("fixture", scope="session")
+        if row["source_id"] == "other-project":
+            assert {hit["body"] for hit in hits} == {
+                "The other fixture uses a zircon hinge.",
+                "The fixture's audit uses a papaya stamp.",
+            }
+        else:
+            assert not hits
+        assert not bank.search("fixture", scope="global")
+    assert {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    } == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutation", ["replacement", "duplicate", "same-name", "ambiguous-preview", "shared-claim"]
+)
+async def test_approved_claude_memory_refuses_only_the_changed_project(import_home, mutation: str):
+    home, config = import_home
+    projects = home / ".claude" / "projects"
+    original = projects / "a-original-project"
+    unexpected = projects / "z-unexpected-project"
+    stable = projects / "stable-project"
+    sid = "selected-fixture"
+    stable_id = "stable-fixture"
+
+    def add_project(project: Path, session_id: str, memory: str) -> None:
+        target = project / "memory"
+        target.mkdir(parents=True)
+        (target / "note.md").write_text(memory)
+        (project / f"{session_id}.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "sessionId": session_id,
+                    "uuid": session_id,
+                    "message": {"role": "user", "content": f"Fixture transcript from {memory}"},
+                }
+            )
+            + "\n"
+        )
+
+    add_project(original, sid, "The fixture uses an amber clamp.")
+    add_project(stable, stable_id, "The fixture uses a lilac seal.")
+    ids = [sid, stable_id]
+    if mutation == "shared-claim":
+        sibling = "shared-project-fixture"
+        original_jsonl = (original / f"{sid}.jsonl").read_text()
+        (original / f"{sibling}.jsonl").write_text(original_jsonl.replace(sid, sibling))
+        ids.append(sibling)
+    if mutation == "ambiguous-preview":
+        add_project(unexpected, sid, "The fixture uses a plum panel.")
+    cards: list[str] = []
+
+    def source_snapshot() -> dict[Path, tuple[str, int]]:
+        return {
+            path: (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+            for path in projects.rglob("*")
+            if path.is_file()
+        }
+
+    after_approval: dict[Path, tuple[str, int]] = {}
+
+    async def approve(name: str, summary: str) -> bool:
+        assert name == "harness_import" and not JOBS.jobs and not list(config.iterdir())
+        cards.append(summary)
+        if mutation in ("replacement", "same-name"):
+            original.rename(home / "displaced-synthetic-project")
+        if mutation == "shared-claim":
+            (original / f"{sid}.jsonl").rename(home / "displaced-synthetic-transcript.jsonl")
+        if mutation != "ambiguous-preview":
+            target = original if mutation == "same-name" else unexpected
+            add_project(target, sid, "The fixture uses a plum panel.")
+        after_approval.update(source_snapshot())
+        return True
+
+    context = ToolContext(cwd=str(home), session_id="claude-pin-test", request_approval=approve)
+    selector = {"session_ids": {"claude": ids}}
+    previews, preview_wire = await _agent_wire(context, {"op": "preview", **selector})
+    (preview,) = previews
+    assert not preview.is_error and not cards
+    details = _details(preview)
+    ambiguous = mutation in ("ambiguous-preview", "duplicate")
+    assert details["total_memory_records"] == (1 if mutation == "ambiguous-preview" else 2)
+    if mutation == "ambiguous-preview":
+        assert "multiple projects claim this session" in preview_wire["call-1"]
+    job_id = await _wait_for_job(
+        await _agent_call(
+            context,
+            {
+                "op": "import",
+                **selector,
+                "confirm": True,
+                "preview_token": details["preview_token"],
+            },
+        )
+    )
+    statuses, status_wire = await _agent_wire(context, {"op": "status", "job_id": job_id})
+    (status,) = statuses
+    assert not status.is_error and len(cards) == 1 and len(JOBS.jobs) == 1
+    result = _details(status)["result"]
+    assert result["state"] == "done" and result["memory_imported"] == 1
+    assert not result["memory_review_paths"]
+    code = "ambiguous" if ambiguous else "changed"
+    assert any(
+        warning["session_id"] == sid and warning["code"] == f"claude_project_memory_{code}"
+        for warning in result["warnings"]
+    )
+    assert "Claude project memory omitted" in status_wire["call-1"]
+    exposed = repr((details, preview_wire, cards, result, status_wire))
+    assert "claude_project_pins" not in exposed
+    for project in original, unexpected, stable:
+        assert project.name not in exposed
+        assert hashlib.sha256(project.name.encode()).hexdigest()[:24] not in exposed
+    for row in result["sessions"]:
+        target_id = row["target_session_id"]
+        if not target_id:
+            continue
+        bank = MemoryStore(
+            config, MemoryIdentity(session_id=target_id), config / "sessions" / target_id
+        )
+        bodies = {hit["body"] for hit in bank.search("fixture", scope="session")}
+        assert bodies == (
+            {"The fixture uses a lilac seal."} if row["source_id"] == stable_id else set()
+        )
+        assert not bank.search("fixture", scope="global")
+    assert any(
+        row["source_id"] == stable_id and row["target_session_id"] for row in result["sessions"]
+    )
+    assert source_snapshot() == after_approval
 
 
 @pytest.mark.asyncio

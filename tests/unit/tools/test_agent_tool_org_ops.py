@@ -358,6 +358,32 @@ def test_granted_safe_pull_applies(_isolated: Path, member_hub) -> None:
     assert (_isolated / "skills" / "acme-style" / "SKILL.md").is_file()
 
 
+def test_a_granted_pull_writes_under_the_hosts_authorization(
+    _isolated: Path, member_hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every hub write of an agent's org pull is journaled as ``org_pull`` with
+    the HOST's ``authorized_by`` (here an answered ask), the evidence a bound
+    session reads before adopting a team roster addition the pull applied
+    (network/move_team.py, "Hub roster additions")."""
+    from local_operator.hub_org import pull as pull_mod
+    from local_operator.hub_sync import apply_origin
+    from tests.unit.hub_org.test_pull import _skill_doc
+
+    member_hub.skills[SKILL_A] = _skill_doc("acme-style", "x\n")
+    seen: list[Any] = []
+    real = pull_mod.pull_all
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(apply_origin.current())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pull_mod, "pull_all", spy)
+    result, _ = _scoped_run(_isolated, {"op": "org_pull", "kinds": "skill"}, lambda _i: "ask:a-1")
+    assert not result.is_error
+    assert seen == [apply_origin.ApplyOrigin("org_pull", "ask:a-1")]
+    assert apply_origin.current() is None  # Nothing leaks past the call.
+
+
 def _flaky_skill_list(hub: Any, first: str) -> list[str]:
     """Make the hub's FIRST skill list fail (``"error"``) or return nothing
     (``"empty"``), and every later one succeed with ``acme-style``: the
