@@ -402,6 +402,11 @@ def _nested_components(
     return components
 
 
+# Payment source is independent of both model and billing basis; an API
+# key and a credit-funded call can share all the other grouping dimensions.
+_AccountingKey = tuple[str | None, str | None, str, str | None, str | None, bool, str | None]
+
+
 def job_subtree_summary(
     job: Any, *, live: bool = True, problems: list[str] | None = None
 ) -> list[Usage]:
@@ -419,7 +424,7 @@ def job_subtree_summary(
     disagree on ``at_ms`` is priced at the wall clock (see the merge). The footer
     total has always been priced that way, and the row now agrees with it.
     """
-    grouped: dict[tuple[str | None, str | None, str, str | None, bool, str | None], Usage] = {}
+    grouped: dict[_AccountingKey, Usage] = {}
     for component in job_subtree_components(job, detach=False, live=live, problems=problems):
         if type(component) is not Usage:
             # A follower's rows carry frozen ``Usage`` subclasses; the merge
@@ -430,7 +435,7 @@ def job_subtree_summary(
 
 
 def _merge_accounting_component(
-    grouped: dict[tuple[str | None, str | None, str, str | None, bool, str | None], Usage],
+    grouped: dict[_AccountingKey, Usage],
     component: Usage,
 ) -> None:
     """Bound a subtree summary without erasing receipt-vs-estimate provenance."""
@@ -454,6 +459,7 @@ def _merge_accounting_component(
         component.model_id,
         mode,
         component.billing_basis,
+        component.funding,
         component.openai_long_context,
         component.openai_service_tier,
     )
@@ -996,9 +1002,7 @@ class AsyncJobManager:
         # Terminal rows hand their subtree into this bounded accumulator before
         # retention can remove them. The owning parent runner later copies this
         # snapshot onto its AsyncJob; polling never participates in durability.
-        self._settled_accounting: dict[
-            tuple[str | None, str | None, str, str | None, bool, str | None], Usage
-        ] = {}
+        self._settled_accounting: dict[_AccountingKey, Usage] = {}
         # The status band reads this ledger every second. Cache the bounded
         # aggregate and propagate invalidations through live manager edges so
         # unchanged reads never recurse through the subagent tree.
@@ -1175,7 +1179,7 @@ class AsyncJobManager:
         """
         if self._tasks:
             raise RuntimeError("accounting restore requires a fresh job manager")
-        grouped: dict[tuple[str | None, str | None, str, str | None, bool, str | None], Usage] = {}
+        grouped: dict[_AccountingKey, Usage] = {}
         for component in components:
             _merge_accounting_component(grouped, component)
         self._settled_accounting = grouped
@@ -1358,9 +1362,7 @@ class AsyncJobManager:
                     f"logical task {logical_id!r} is already running as job {prior.id}"
                 )
             inherited = [*prior.attempt_aliases, prior.id, *inherited]
-            grouped: dict[
-                tuple[str | None, str | None, str, str | None, bool, str | None], Usage
-            ] = {}
+            grouped: dict[_AccountingKey, Usage] = {}
             for component in [
                 *current.prior_attempt_usage,
                 *prior.prior_attempt_usage,

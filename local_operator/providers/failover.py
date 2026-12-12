@@ -4808,6 +4808,27 @@ def _wrapped_transport_error(
     )
 
 
+def _billed_funding(provider: str, kind: str | None, key: str | None) -> str | None:
+    """Refine a bill only from the serving route, never the advertised model."""
+    if provider in {"radient", "radient-pass", "radient-key"}:
+        # Radient meters the platform account, even when it routes upstream
+        # to a different provider or returns a tariff rather than a receipt.
+        return "usage_based"
+    if provider in {"bedrock", "amazon-bedrock", "aws-bedrock"}:
+        # The store wraps IAM profiles/role descriptors as api_key too.
+        from local_operator.providers.bedrock.connection import DescriptorError, parse
+
+        try:
+            return "api_key" if parse(key or "").uses_bearer else "usage_based"
+        except DescriptorError:
+            return None
+    if kind == "api_key":
+        return "api_key"
+    if kind == "oauth" and provider in {"google-vertex", "google-vertex-sa", "vertexai"}:
+        return "usage_based"
+    return None
+
+
 def _stamp_serving_spec(
     event: StreamEvent, spec: ModelSpec, *, access: Any = None, key: str | None = None
 ) -> StreamEvent:
@@ -4841,6 +4862,20 @@ def _stamp_serving_spec(
         basis, _ = inference_billing_labels(
             spec.provider, getattr(usage, "usd_cost", None), credential_kind=kind
         )
+        funding = None
+        provider = spec.provider.strip().lower()
+        if basis == "billed":
+            # A token by itself isn't evidence of a particular payment source.
+            funding = _billed_funding(
+                provider, kind if getattr(access, "kind", None) else None, key
+            )
+        elif (
+            basis == "subscription_api_equivalent"
+            and kind == "oauth"
+            and provider in {"anthropic", "openai", "openai-device"}
+            and getattr(usage, "funding", None) == "extra_credits"
+        ):
+            basis, funding = "billed", "extra_credits"
         # WHICH account served, as an opaque non-secret ref (``None`` for an
         # env/override credential, which has no stored row to attribute to). The
         # OAuth identity rides the access record; ``raw`` is the stored payload
@@ -4866,6 +4901,7 @@ def _stamp_serving_spec(
                 "provider": spec.provider,
                 "model_id": spec.model_id,
                 "billing_basis": basis,
+                "funding": funding,
                 "account_ref": ref,
             }
         )

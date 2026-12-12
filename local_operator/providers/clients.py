@@ -122,6 +122,7 @@ from local_operator.stt import audio as stt_audio
 
 if TYPE_CHECKING:
     from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.providers.codex_funding import CreditHistory
 
 
 #: "no payload supplied" — distinct from ``None``, which is the legitimate
@@ -4520,9 +4521,11 @@ class OpenAICompatClient:
         oauth_base_url: str | None = None,
         openrouter_provider_preferences: Mapping[str, Any] | None = None,
         provider: str | None = None,
+        codex_credits: CreditHistory | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._provider = provider
+        self._codex_credits: CreditHistory = codex_credits if codex_credits is not None else {}
         # The OpenRouter `provider` routing object, resolved by the CALLER from
         # settings (this class is deliberately settings-free) and stored as a
         # private copy: `_build_body` assigns it onto the request body
@@ -6635,6 +6638,17 @@ class OpenAICompatClient:
                     added_argument_snapshots[index] = arguments
             return events
 
+        credit = None
+        if (
+            codex
+            and oauth_access is not None
+            and self.codex_turn_state_scope(request, api_key, oauth_access) is not None
+        ):
+            from local_operator.providers.codex_funding import CodexFunding
+
+            credit = CodexFunding(
+                self._codex_credits, scope, oauth_access.org_id or "", request.model.model_id
+            )
         async with self._http.stream(
             "POST",
             url,
@@ -6649,6 +6663,8 @@ class OpenAICompatClient:
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)
+            if credit is not None:
+                credit.headers(response.headers)
             record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
             async for data in _iter_sse_lines(response):
                 if data == "[DONE]":
@@ -6660,6 +6676,8 @@ class OpenAICompatClient:
                 if not isinstance(payload, dict):
                     continue
                 self._observe_responses_event(payload)
+                if credit is not None and payload.get("type") == "codex.rate_limits":
+                    credit.event(payload)
                 provider_candidate = _served_provider_name(payload.get("provider"))
                 if provider_candidate:
                     served_provider = provider_candidate
@@ -6901,7 +6919,11 @@ class OpenAICompatClient:
                         usage._token_counts_reported = _reported_token_count(
                             raw, "input_tokens"
                         ) and _reported_token_count(raw, "output_tokens")
-                        yield StreamUsageEvent(usage=usage)
+                        # Codex can send rate_limits *after* the terminal. Hold
+                        # this receipt until its own stream succeeds, not a 429
+                        # or a truncated/failed attempt on the same account.
+                        if credit is None:
+                            yield StreamUsageEvent(usage=usage)
                     if event_type == "response.completed":
                         if refusal_parts:
                             # A completed response whose only output was a
@@ -6969,6 +6991,16 @@ class OpenAICompatClient:
                 "OpenAI Responses stream ended without a terminal event",
                 retryable=True,
             )
+        if credit is not None and usage is not None:
+            if (
+                terminal_stop in ("stop", "toolUse")
+                and 200 <= response.status_code < 300
+                and usage._token_counts_reported
+                and (usage.input_tokens > 0 or usage.output_tokens > 0)
+                and credit.draw(served_model or request.model.model_id)
+            ):
+                usage.funding = "extra_credits"
+            yield StreamUsageEvent(usage=usage)
         yield StreamEndEvent(
             stop_reason=terminal_stop,
             usage=usage,
@@ -8880,6 +8912,7 @@ class AnthropicClient:
         block_index_to_call: dict[int, tuple[str, str]] = {}
         oauth = self._is_oauth(oauth_access)
         overage_account = _overage_account(oauth_access) if oauth else ""
+        extra_credits = False
         # Thinking signatures are bound to the credential that produced them;
         # the scope is the opaque identity both the capture below and the
         # replay gate in ``_build_body`` compare.
@@ -8944,9 +8977,18 @@ class AnthropicClient:
                 # request's TTL must know. See ``anthropic_cache_ttl``.
                 from local_operator.providers.anthropic_cache_ttl import (
                     observe_unified_headers,
+                    unified_overage,
                 )
 
                 observe_unified_headers(overage_account, response.headers)
+                # TTL policy observes errors too; billing must only use this
+                # successful first-party response, never last account state.
+                extra_credits = (
+                    request.model.provider == "anthropic"
+                    and self._base_url == ANTHROPIC_API_URL
+                    and 200 <= response.status_code < 300
+                    and unified_overage(response.headers)
+                )
             if response.status_code >= 400:
                 await response.aread()
                 self._raise_for_status(response)
@@ -9153,6 +9195,8 @@ class AnthropicClient:
             # partially-streamed answer or produced nothing at all (D1).
             error = _refusal_error("stop_reason=refusal", "", streamed_text=streamed_text)
         usage._token_counts_reported = input_reported and output_reported
+        if extra_credits and terminal and (usage.input_tokens or usage.output_tokens):
+            usage.funding = "extra_credits"
         yield StreamUsageEvent(usage=usage)
         yield StreamEndEvent(
             stop_reason=mapped,
@@ -10547,6 +10591,7 @@ def client_for_spec(
     http_client: httpx.AsyncClient | None = None,
     openai_api: str = "responses",
     openrouter_api: str = "chat_completions",
+    codex_credits: CreditHistory | None = None,
     anthropic_cache_ttl_1h_min_context_tokens: int = 0,
     anthropic_subagent_cache_ttl_1h_min_context_tokens: int = 0,
     openrouter_provider_preferences: Mapping[str, Any] | None = None,
@@ -10680,6 +10725,7 @@ def client_for_spec(
             else (openrouter_api if spec.provider == "openrouter" else "chat_completions")
         ),
         openrouter_provider_preferences=routed_preferences,
+        codex_credits=codex_credits,
         provider=spec.provider,
         # Suppressed only when the spec names a base the registry did NOT
         # supply, which is a deliberate endpoint override (a gateway, a proxy)

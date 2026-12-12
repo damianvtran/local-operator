@@ -150,6 +150,8 @@ class SearchResponse(BaseModel):
     failures: list[str] = Field(default_factory=list)
     usage: SearchUsage | None = None
     cost: SearchCost | None = None
+    # Request-local billing evidence, not extra provider metadata for the model.
+    extra_usage: bool = Field(default=False, exclude=True)
     #: Handle to the page context this search captured, when the provider's
     #: payload can be replayed to read those pages without fetching them (see
     #: :mod:`local_operator.web_search.pages`). ``None`` for providers that only

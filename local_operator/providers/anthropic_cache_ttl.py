@@ -304,6 +304,14 @@ _overage_lock = threading.Lock()
 _overage_by_account: dict[str, bool] = {}
 
 
+def unified_overage(headers: Mapping[str, str]) -> bool:
+    """Whether THIS response indicates a draw, not merely enabled overage."""
+    return (
+        headers.get(UNIFIED_STATUS_HEADER) == "rejected"
+        and headers.get(UNIFIED_OVERAGE_STATUS_HEADER) in _OVERAGE_SERVING
+    )
+
+
 def observe_unified_headers(account: str, headers: Mapping[str, str]) -> None:
     """Record whether ``account`` is drawing on overage, from one response.
 
@@ -312,11 +320,9 @@ def observe_unified_headers(account: str, headers: Mapping[str, str]) -> None:
     """
     if not account:
         return
-    status = headers.get(UNIFIED_STATUS_HEADER)
-    if status is None:
+    if headers.get(UNIFIED_STATUS_HEADER) is None:
         return
-    overage = headers.get(UNIFIED_OVERAGE_STATUS_HEADER)
-    using = status == "rejected" and overage in _OVERAGE_SERVING
+    using = unified_overage(headers)
     with _overage_lock:
         _overage_by_account[account] = using
 

@@ -19999,7 +19999,12 @@ class Session:
             spend.accrue(None)
         else:
             dollars = usage.usd_cost if usage.usd_cost is not None else usage.estimated_usd_cost
-            spend.accrue(usd_to_micro(dollars), serving_identity(usage), basis=usage.billing_basis)
+            spend.accrue(
+                usd_to_micro(dollars),
+                serving_identity(usage),
+                basis=usage.billing_basis,
+                funding=usage.funding,
+            )
 
     def _restore_auxiliary_spend(self) -> list[AuxiliaryUsageReceipt]:
         from local_operator.research_evidence import RECEIPT_TYPE, fold_receipts
@@ -21618,6 +21623,7 @@ class Session:
         micro: int | None,
         identity: dict[str, str] | None = None,
         basis: str | None = None,
+        funding: str | None = None,
     ) -> int:
         """Accrue ONE provider call and schedule its durable record.
 
@@ -21629,7 +21635,7 @@ class Session:
         and a caller that omits it records the call with no basis — the wire
         reads that as ``not_tracked`` rather than guessing.
         """
-        index = self.spend.accrue(micro, identity, basis=basis)
+        index = self.spend.accrue(micro, identity, basis=basis, funding=funding)
         self._spend_live_calls += 1
         self.schedule_spend_persist()
         return index
@@ -22393,7 +22399,14 @@ class Session:
                 "model_id": str(row.get("model_id", "") or ""),
             }
             if known:
-                rebuilt.accrue(micro, identity)
+                # Only replay provenance actually recorded on this call.
+                basis = row.get("billing_basis")
+                rebuilt.accrue(
+                    micro,
+                    identity,
+                    basis=basis if isinstance(basis, str) else None,
+                    funding=row.get("funding"),
+                )
             elif has_reported_tokens(row):
                 rebuilt.accrue(None, identity)
         for receipt in self._restored_auxiliary_receipts:

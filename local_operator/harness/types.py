@@ -1383,7 +1383,7 @@ def _omit_unset_usage_stamp(data: dict[str, Any]) -> dict[str, Any]:
     invisibly, until the attach frame crosses its 1 MiB socket line limit again
     (review round 1, MINOR 2).
     """
-    for field in ("at_ms", "billing_basis", "openai_service_tier", "account_ref"):
+    for field in ("at_ms", "billing_basis", "funding", "openai_service_tier", "account_ref"):
         if data.get(field) is None:
             data.pop(field, None)
     if not data.get("openai_long_context"):
@@ -1455,6 +1455,10 @@ class Usage(BaseModel):
     # Durable per-call credential provenance: a provider can serve both plan and
     # API-key traffic, so consumers cannot reconstruct this from its id later.
     billing_basis: str | None = None
+    # A finer distinction *within* a billing basis, not another price or a
+    # credit balance. Never infer the funding of historical bills from today's
+    # credentials. Absent on legacy calls and when no finer source is known.
+    funding: str | None = None
     # Opaque, non-secret id of the ACCOUNT that served this call (see
     # ``providers.account_ref``). Same legacy/unknown-means-omitted rule as
     # ``billing_basis``; never an email, org name, or raw IdP id.

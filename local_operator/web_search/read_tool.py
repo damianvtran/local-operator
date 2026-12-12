@@ -67,7 +67,11 @@ from local_operator.harness.types import (
 from local_operator.paths import config_dir
 from local_operator.tools.builtin import validation_error_result
 from local_operator.tools.confinement import confinement_of
-from local_operator.web_search.cost import SEARCH_SPEND, estimate_search_cost
+from local_operator.web_search.cost import (
+    SEARCH_SPEND,
+    emit_search_spend,
+    estimate_search_cost,
+)
 from local_operator.web_search.models import SearchUsage, WebSearchSettings
 from local_operator.web_search.pages import PAGE_CONTEXTS, PageContext
 from local_operator.web_search.providers import (
@@ -317,14 +321,7 @@ async def execute_web_read(
         SEARCH_SPEND.record(session_id, response.provider, response.cost)
         # The same figure into the channel ledger every surface reads (see
         # ``web_search/tool.py``; ``SEARCH_SPEND`` is now a read model only).
-        from local_operator.session.channel_spend import emit_web_spend
-
-        emit_web_spend(
-            getattr(context, "record_channel_spend", None),
-            channel="search",
-            provider=response.provider,
-            usd=response.cost.usd if response.cost else None,
-        )
+        emit_search_spend(getattr(context, "record_channel_spend", None), response)
         PAGE_CONTEXTS.attach(session_id, response.page_context_id)
         page_context = PAGE_CONTEXTS.for_session(session_id)
 
@@ -450,6 +447,7 @@ async def execute_web_read(
         getattr(context, "record_channel_spend", None),
         channel="read",
         provider=READ_LEDGER_PROVIDER,
+        funding="api_key",
         usd=cost.usd if cost else None,
     )
 

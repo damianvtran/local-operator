@@ -125,6 +125,7 @@ if TYPE_CHECKING:
     from local_operator.model.discovery import DiscoveredModel
     from local_operator.providers.auth_store import AuthStore, OAuthAccess
     from local_operator.providers.clients import WireClient
+    from local_operator.providers.codex_funding import CreditHistory
     from local_operator.providers.usage import UsageReport
     from local_operator.providers.usage_cache import UsageCacheStore
 
@@ -4236,6 +4237,9 @@ class _SessionTransport:
 
     http: Any
     owners: int = 1
+    # A wire adapter is rebuilt per attempt. Keep consecutive Codex limit
+    # observations with the transport, never in global or persisted state.
+    codex_credits: CreditHistory = dataclasses.field(default_factory=dict, repr=False)
 
 
 class _ChildModelRequestCounter:
@@ -4882,6 +4886,7 @@ class SessionStreamFn:
             spec,
             http_client=self._http,
             openai_api=_openai_api_mode(self._settings),
+            codex_credits=self._transport.codex_credits,
             openrouter_api=_openrouter_api_mode(self._settings),
             anthropic_cache_ttl_1h_min_context_tokens=_anthropic_cache_ttl_1h_min_context_tokens(
                 self._settings

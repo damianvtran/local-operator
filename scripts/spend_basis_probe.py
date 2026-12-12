@@ -102,6 +102,7 @@ async def probe(root: Path) -> dict[str, Any]:
             790000,
             {"provider": usage.provider, "model_id": usage.model_id},
             basis=usage.billing_basis,
+            funding=usage.funding,
         )
     own = InferenceSnapshot(
         micro=spend.micro,
@@ -166,6 +167,7 @@ async def probe(root: Path) -> dict[str, Any]:
         "component_bases": [u.billing_basis for u in aggregate.cost_components],
         "own_by_basis": combine([], inference=own, tracked=True)["by_basis"],
         "by_basis": published["by_basis"],
+        "by_funding": published["by_funding"],
         "rows": published["rows"],
         "children": published["children"],
         "total_micro": published["total_micro"],
