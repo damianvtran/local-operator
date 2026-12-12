@@ -1656,7 +1656,6 @@ def persist_rescue(
                     raise SupervisionError(
                         "episode already has a pending rescue descriptor"
                     ) from None
-                os.unlink(temporary)
             else:
                 if load_pending_rescue(root) != previous:
                     raise SupervisionError("provisional rescue descriptor no longer owned")
