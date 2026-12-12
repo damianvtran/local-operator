@@ -17,9 +17,11 @@
   "cli.services_heavy.not_start_by": "{value} is not epoch seconds or an ISO-8601 time with an offset or Z",
   "cli.services_heavy.require_scope": "Refuse to run (exit status 69) unless the command can run inside a systemd user scope with its own memory and runtime limits; the same as {env_name}=require",
   "cli.services_heavy.uncontained": "uncontained: {reason}; this run gets no systemd memory or runtime limit, and the slot is held until its process group is empty",
+  "cli.services_heavy.uncontained_no_slot": "uncontained: {reason}; this run gets no systemd memory or runtime limit",
   "cli.services_heavy.scope_required": "refused: a contained run is required (--require-scope or {env_name}=require) but no systemd user scope is available ({reason}); command not started",
   "cli.services_heavy.runtime_max": "Longest the command may run, in whole seconds from {low} to {high} (default {default}, or the wrapped run_bounded.py --timeout plus its grace); past it systemd stops the run and the exit status is {code}",
   "cli.services_heavy.not_runtime_max": "{value} is not a whole number of seconds from {low} to {high}",
   "cli.services_heavy.runtime_exceeded": "stopped: the run exceeded its runtime limit of {limit}s (exit status {code}); raise it with --runtime-max SECONDS, or with --timeout on the run_bounded.py it wraps",
-  "cli.services_heavy.teardown_unproven": "teardown unproven: part of the run was still present {wait}s after SIGKILL; the slot is released anyway (exit status {code})"
+  "cli.services_heavy.teardown_unproven": "teardown unproven: part of the run was still present {wait}s after SIGKILL; the slot is released anyway (exit status {code})",
+  "cli.services_heavy.start_unconfirmed": "stopped: the systemd scope start could not be confirmed ({reason}); the command may have partly run, was stopped and was not run again; check for side effects before retrying"
 }

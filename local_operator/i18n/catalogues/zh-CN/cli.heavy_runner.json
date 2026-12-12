@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "已停止残留进程：命令退出{grace}秒后，它留下的进程仍在运行，因此已向这些进程发送SIGTERM（随后发送SIGKILL），并在其全部退出后释放了槽位",
+  "cli.heavy_runner.holder_subagent": "{who}（会话{owner}的子智能体）",
+  "cli.heavy_runner.holder_subagent_labelled": "{who}（子智能体“{label}”，属于会话{owner}）"
+}

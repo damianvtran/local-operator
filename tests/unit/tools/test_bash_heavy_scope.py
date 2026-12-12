@@ -65,16 +65,40 @@ _FAKE_SYSTEMD_RUN = textwrap.dedent("""\
         sys.exit(1)
     # What the real systemd-run does to the environment (measured on 252).
     os.environ["INVOCATION_ID"] = "fake-scope-invocation-id"
+    # After "--": python -I -S -c CODE FD UNIT command... (scope_argv).
     rest = args[args.index("--") + 1 :]
     if mode == "trampoline":
+        # The REAL trampoline. No scope can be made here, so it is told the
+        # fake's own cgroup as its unit: its own check (S5-2) passes and it
+        # execs, while the tool, which asked for a lop-heavy unit, sees an S
+        # line naming another cgroup (a launcher that bypassed the unit).
+        own = open("/proc/self/cgroup").read().splitlines()[-1].split(":", 2)[2]
+        rest[6] = own.rsplit("/", 1)[-1]
+        os.execv(rest[0], rest)
+    if mode == "wrong-cgroup":
+        # "Starts" it in another cgroup: an S line of its own, then the REAL
+        # trampoline with the real unit, which finds itself outside that unit,
+        # reports M and never execs the command.
+        os.write(int(rest[5]), b"S/user.slice/other.scope\\n")
         os.execv(rest[0], rest)
     unit = next(a.split("=", 1)[1] for a in args if a.startswith("--unit="))
     fd = int(rest[5])
     os.write(fd, ("S/fake.slice/" + unit + "\\n").encode())
     os.close(fd)
-    os.execvp(rest[6], rest[6:])
+    if mode == "start-then-fail":
+        # Starts the command (S written), then exits nonzero ITSELF: its exit
+        # code alone looks like systemd-run failing (release condition 1).
+        import subprocess
+        subprocess.run(rest[7:])
+        sys.exit(1)
+    os.execvp(rest[7], rest[7:])
     """)
 
+
+#: The fake's ``trampoline`` mode reads its own cgroup (see _FAKE_SYSTEMD_RUN).
+_needs_proc_cgroup = pytest.mark.skipif(
+    not Path("/proc/self/cgroup").is_file(), reason="the trampoline reads /proc/self/cgroup"
+)
 
 #: The host RAM the fake fixture reports: half of it (8192 MiB) is the cap.
 _HOST_MB = 16384
@@ -140,7 +164,9 @@ def fake(env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeSyst
     monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={tmp_path}/xdg/bus")
     monkeypatch.setenv("PATH", f"{fake.root}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(builtin, "_bash_scope_platform", lambda: True)
-    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: heavy_scope.Probe(True))
+    monkeypatch.setattr(
+        heavy_scope, "probe", lambda refresh=False: heavy_scope.Probe(True, systemd_version=252)
+    )
     monkeypatch.setattr(heavy_scope, "SCOPE_START_TIMEOUT_S", 2.0)
     # S-5: the launcher comes from fixed system dirs; the fake's dir is one here.
     monkeypatch.setattr(
@@ -331,14 +357,22 @@ def test_memory_master_switch_off_means_no_scope(fake: FakeSystemd) -> None:
     ("mode", "reason"),
     [("fail", "scope-start-failed"), ("hang", "scope-start-timeout")],
 )
-def test_a_scope_that_never_starts_runs_the_command_exactly_once(
-    fake: FakeSystemd, tmp_path: Path, mode: str, reason: str
+def test_a_scope_that_never_starts_refuses_and_runs_nothing(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, reason: str
 ) -> None:
+    """PR #5071 R1: the probe promised a scope, so a failed start is an UNEXPECTED
+    fallback that nothing could disclose before it ran: refuse, run nothing."""
     fake.mode(mode)
+    spawned = _spy_spawns(monkeypatch)
     counter = tmp_path / "ran.count"
     result = _run({"command": f"echo x >> {counter}; echo done" + HEAVY_TAIL, "memory_mb": 2048})
-    assert not result.is_error and "done" in _text(result), _text(result)
-    assert counter.read_text() == "x\n"
+    assert result.is_error, _text(result)
+    assert _text(result) == (
+        f"heavy scope could not be started ({reason}), so the command was NOT run; "
+        "nothing ran, and it can be retried."
+    )
+    assert not counter.exists()
+    assert len(spawned) == 1  # the launcher only: no uncontained spawn
     (call,) = fake.calls()
     unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
     if mode == "hang":
@@ -350,14 +384,10 @@ def test_a_scope_that_never_starts_runs_the_command_exactly_once(
         assert fake.resets == [unit] and fake.stops == []  # type: ignore[attr-defined]
     details = result.details or {}
     assert details["heavy_scope_uncontained_reason"] == reason
-    # S-4: after a successful probe the failed start is an anomaly: ONE line.
-    notes = [line for line in _text(result).splitlines() if line.startswith("note: the kernel")]
-    assert notes == [
-        f"note: the kernel memory limit was not applied to this call ({reason}); "
-        "it ran under the sampled memory guard only."
-    ]
+    assert details["heavy_scope_contained"] == heavy_scope.CONTAINED_NOT_STARTED
     (row,) = _releases()
-    assert row["contained"] == "uncontained" and row["uncontained_reason"] == reason
+    assert row["contained"] == heavy_scope.CONTAINED_NOT_STARTED
+    assert row["uncontained_reason"] == reason
 
 
 def test_a_probe_reason_is_recorded_and_the_call_runs(
@@ -437,6 +467,7 @@ def test_config_switch_never_touches_a_non_heavy_call(fake: FakeSystemd) -> None
 # -- the command's own environment and descriptors -----------------------------------
 
 
+@_needs_proc_cgroup
 @pytest.mark.parametrize("policy", ["inherit", "allowlist"])
 def test_command_environment_is_byte_identical_with_and_without_the_scope(
     fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str
@@ -492,6 +523,7 @@ def test_command_environment_is_byte_identical_with_and_without_the_scope(
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
+@_needs_proc_cgroup
 def test_the_report_pipe_never_reaches_the_shell_but_the_slot_fd_does(
     fake: FakeSystemd,
 ) -> None:
@@ -805,7 +837,10 @@ def test_an_abort_as_a_failed_start_falls_back_ends_the_call_unrun(
 def test_a_start_that_reports_only_after_the_timeout_is_never_run_twice(
     fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """m3: an S line found by the post-kill drain means the command DID start."""
+    """m3: an S line found by the post-kill drain means the command DID start.
+
+    Review round 7 S6-1: so it may have partly run, and the result must never
+    advise a blind "run it again" (R2's wording, as for an unconfirmed start)."""
     fake.mode("hang")
 
     def late(fd: int, timeout: float | None = None, on_timeout: Any = None) -> Any:
@@ -818,12 +853,61 @@ def test_a_start_that_reports_only_after_the_timeout_is_never_run_twice(
     spawned = _spy_spawns(monkeypatch)
     counter = tmp_path / "ran.count"
     result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
-    assert result.is_error and "start timed out" in _text(result), _text(result)
+    text = _text(result)
+    assert result.is_error and "start timed out" in text, text
+    assert "may have partially run" in text and "not run again" in text, text
+    assert "check for side effects before retrying" in text, text
+    assert "run it again" not in text.lower() and "Nothing else ran" not in text, text
     assert len(spawned) == 1  # the launcher only: no uncontained respawn
     assert not counter.exists()
     (call,) = fake.calls()
     unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
     assert fake.stops == [unit]  # type: ignore[attr-defined]
+
+
+def test_a_start_left_unconfirmed_after_the_timeout_is_never_run(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Release condition 1: no S line and no EOF after the kill is not proof of no start."""
+    fake.mode("hang")
+
+    def unconfirmed(fd: int, timeout: float | None = None, on_timeout: Any = None) -> Any:
+        time.sleep(0.5)  # the (hanging) launcher has logged its call by now
+        if on_timeout is not None:
+            on_timeout()
+        return heavy_scope.StartReport(None, None, True, unconfirmed=True)
+
+    monkeypatch.setattr(heavy_scope, "read_report", unconfirmed)
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert result.is_error, _text(result)
+    assert heavy_scope.SCOPE_START_UNCONFIRMED in _text(result), _text(result)
+    assert len(spawned) == 1  # the launcher only: no uncontained respawn
+    assert not counter.exists()
+    (call,) = fake.calls()
+    unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
+    assert fake.stops == [unit]  # type: ignore[attr-defined]
+    # Review round 7 MINOR-2: the row heavy run writes for the same state,
+    # never ``uncontained`` (that would claim it ran outside a scope).
+    details = result.details or {}
+    assert details["heavy_scope_contained"] == heavy_scope.CONTAINED_START_UNCONFIRMED
+    (row,) = _releases()
+    assert row["contained"] == heavy_scope.CONTAINED_START_UNCONFIRMED, row
+    assert row["uncontained_reason"] == heavy_scope.SCOPE_START_UNCONFIRMED, row
+    assert row["exit"] is None and row["exit_unknown"] == "start-unconfirmed", row
+
+
+def test_a_launcher_that_started_the_command_then_failed_never_reruns_it(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Release condition 1: the S line, not the launcher's exit code, says it started."""
+    fake.mode("start-then-fail")
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert counter.read_text() == "x\n"  # exactly once
+    assert len(spawned) == 1  # the launcher only: no uncontained respawn
 
 
 # -- a lifted ceiling is not "contained" (S-2) ----------------------------------------------
@@ -1345,3 +1429,187 @@ def test_real_scope_shell_that_writes_itself_into_a_sibling_is_never_contained(
     finally:
         heavy_scope.stop_own_unit(unit)
         holder.wait(timeout=10)
+
+
+# -- runner clean-up slice 1: a stopped heavy call leaves nothing behind -----------------
+
+
+def test_an_unknown_oom_count_stays_on_the_release_row_with_its_reason(fake: FakeSystemd) -> None:
+    # The fake watch's verdict has no oom count (the cgroup was collected
+    # before memory.events was read): fd7fe2e51 dropped the key from the row.
+    _run({"command": "echo ran" + HEAVY_TAIL})
+    (row,) = _releases()
+    assert "oom_kills" in row and row["oom_kills"] is None
+    assert row["oom_kills_unknown"] == heavy_scope.OOM_UNKNOWN_COLLECTED
+    # HEAVY_TAIL's `false` is the line's own exit status: 1, not a kill.
+    assert row["exit"] == 1 and "killed" not in row and "signal" not in row
+
+
+@_needs_real_scope
+def test_real_scope_timeout_kills_what_left_the_shells_group_before_releasing(
+    env: Path, tmp_path: Path
+) -> None:
+    """The bash tool's timeout/cancel killed only the shell's process group.
+
+    A `heavy run` payload (or any setsid'd child) in the same scope ran on, and
+    the slot was released under it at once. Now the whole scope is killed and
+    the slot is released only once it is empty; the row says the tool killed
+    it (``killed=timeout``) and which signal ended the shell.
+    """
+    pid_file = tmp_path / "escaped.pid"
+    command = f"setsid sleep 60 & echo $! > {pid_file}; wait" + HEAVY_TAIL
+    try:
+        result = _run({"command": command, "timeout": 2})
+        escaped = int(pid_file.read_text())
+        state = Path(f"/proc/{escaped}/stat")
+        alive = state.exists() and state.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        assert not alive, "the setsid'd payload outlived the call's timeout"
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), 9)
+            except OSError:
+                pass
+    assert _text(result).startswith("TIMEOUT after 2.0s")
+    (row,) = _releases()
+    assert row["killed"] == "timeout" and row["signal"] == "SIGKILL" and row["exit"] == 137
+    assert row["contained"] == "scope" and row.get("teardown_proven") is not False
+
+
+# -- PR #5071 review round 6: R1, R2, S5-2, S5-1 on the bash path -------------------------
+
+
+def test_a_wrong_cgroup_start_is_refused_and_never_runs(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S5-2 + R1: the trampoline outside its unit never execs; the call refuses."""
+    fake.mode("wrong-cgroup")
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert result.is_error and "was NOT run" in _text(result), _text(result)
+    assert heavy_scope.SCOPE_CGROUP_MISMATCH in _text(result)
+    assert not counter.exists()
+    assert len(spawned) == 1  # the launcher only
+    (call,) = fake.calls()
+    unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
+    assert fake.resets == [unit] and fake.stops == []  # type: ignore[attr-defined]
+    (row,) = _releases()
+    assert row["contained"] == heavy_scope.CONTAINED_NOT_STARTED
+    assert row["uncontained_reason"] == heavy_scope.SCOPE_CGROUP_MISMATCH
+
+
+def test_an_unconfirmed_start_says_check_side_effects_not_run_it_again(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """R2: no blanket "Run it again": it may have partly run; one attempt only."""
+    fake.mode("hang")
+
+    def unconfirmed(fd: int, timeout: float | None = None, on_timeout: Any = None) -> Any:
+        time.sleep(0.5)
+        if on_timeout is not None:
+            on_timeout()
+        return heavy_scope.StartReport(None, None, True, unconfirmed=True)
+
+    monkeypatch.setattr(heavy_scope, "read_report", unconfirmed)
+    spawned = _spy_spawns(monkeypatch)
+    result = _run({"command": "echo x" + HEAVY_TAIL, "memory_mb": 2048})
+    text = _text(result)
+    assert result.is_error, text
+    assert "could not be confirmed" in text and "may have partially run" in text
+    assert "check for side effects before retrying" in text
+    assert "Run it again" not in text and "run it again" not in text
+    assert len(spawned) == 1 and len(fake.calls()) == 1  # one attempt only
+
+
+def test_a_launcher_changed_since_the_probe_is_probed_again_before_the_launch(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S5-1: a long-lived runtime's cached 252 probe, then the binary is swapped for a
+    258 in place: the next heavy call re-probes and passes --expand-environment=no."""
+    launcher = str(fake.root / "systemd-run")
+    probes: list[bool] = []
+
+    def probe(refresh: bool = False) -> heavy_scope.Probe:
+        probes.append(refresh)
+        version = 258 if refresh else 252
+        return heavy_scope.Probe(
+            True,
+            systemd_version=version,
+            launcher=launcher,
+            launcher_id=heavy_scope.launcher_identity(launcher),
+        )
+
+    cached = probe()
+    probes.clear()
+    monkeypatch.setattr(
+        heavy_scope, "probe", lambda refresh=False: probe(True) if refresh else cached
+    )
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})
+    assert "ran" in _text(result), _text(result)
+    (first,) = fake.calls()
+    assert "--expand-environment=no" not in first["argv"] and probes == []
+    # Swapped in place: same path, new contents (ctime/mtime/size move).
+    before = os.stat(launcher)
+    with open(launcher, "a") as fh:
+        fh.write("# upgraded to 258\n")
+    os.utime(launcher, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})
+    assert "ran" in _text(result), _text(result)
+    second = fake.calls()[1]["argv"]
+    assert "--expand-environment=no" in second[: second.index("--")]
+    assert True in probes  # re-probed (refresh=True)
+
+
+def test_a_failed_re_probe_at_launch_refuses_once_the_plan_chose_a_scope(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S5-1 + R1: plan saw a scope; at the launch the re-probe fails: refuse, run nothing."""
+    answers = iter(
+        [
+            heavy_scope.Probe(True, systemd_version=252),  # the plan
+            heavy_scope.Probe(False, heavy_scope.VERSION_UNKNOWN),  # the launch
+        ]
+    )
+    monkeypatch.setattr(heavy_scope, "revalidate", lambda found: next(answers))
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert result.is_error and "was NOT run" in _text(result), _text(result)
+    assert heavy_scope.VERSION_UNKNOWN in _text(result)
+    assert not counter.exists() and spawned == [] and fake.calls() == []
+    (row,) = _releases()
+    assert row["contained"] == heavy_scope.CONTAINED_NOT_STARTED
+    # Review round 7 MINOR-1: why `exit` is null, as heavy run says it
+    # (heavy_cli.EXIT_NOT_STARTED), not the generic ``not-reported``.
+    assert row["exit"] is None and row["exit_unknown"] == "not-started", row
+
+
+def test_the_launch_uses_the_launcher_path_the_probe_recorded(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review round 7 S6-6: the (re)validated probe's recorded path is launched, not a
+    second system-dir lookup that could resolve to another file."""
+    probed = str(fake.root / "systemd-run")
+    found = heavy_scope.Probe(
+        True,
+        systemd_version=252,
+        launcher=probed,
+        launcher_id=heavy_scope.launcher_identity(probed),
+    )
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: found)
+    # Isolates the choice of path: a lookup now resolves elsewhere.
+    monkeypatch.setattr(heavy_scope, "revalidate", lambda probe: probe)
+    other = tmp_path / "other-sysbin"
+    other.mkdir()
+    other_log = tmp_path / "other.log"
+    impostor = other / "systemd-run"
+    impostor.write_text(f'#!/bin/sh\necho "$0" >> {other_log}\nexit 1\n')
+    impostor.chmod(0o755)
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(other), *heavy_scope.SYSTEM_BIN_DIRS))
+    assert heavy_scope.system_binary("systemd-run") == str(impostor)
+    spawned = _spy_spawns(monkeypatch)
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})
+    assert not result.is_error and "ran" in _text(result), _text(result)
+    assert [argv[0] for argv in spawned] == [probed]
+    assert len(fake.calls()) == 1 and not other_log.exists()

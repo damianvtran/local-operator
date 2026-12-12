@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "остановлены остаточные процессы: оставленные командой процессы продолжали работать через {grace} с после её завершения, поэтому им был отправлен SIGTERM (затем SIGKILL), а слот освобождён, как только они завершились",
+  "cli.heavy_runner.holder_subagent": "{who} (субагент сессии {owner})",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (субагент «{label}» сессии {owner})"
+}

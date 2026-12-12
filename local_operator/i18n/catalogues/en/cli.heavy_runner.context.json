@@ -1,0 +1,17 @@
+{
+  "cli.heavy_runner.leftovers_stopped": {
+    "role": "lop CLI stderr line",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Printed by `lop services heavy run` when the command exited but processes it started in the background kept running; the holder stopped them so the machine-wide heavy-job slot could be released. 'slot' is the same countable noun as in cli.services_heavy. SIGTERM/SIGKILL are signal names and stay untranslated; {grace} is a number of seconds and the trailing 's' is the unit."
+  },
+  "cli.heavy_runner.holder_subagent": {
+    "role": "lop CLI status fragment",
+    "tone": "terse, operator-facing",
+    "note": "Names who holds a heavy-job slot when a subagent took it: {who} is '<subagent session id>/<pid>' and {owner} the top-level session id that delegated it. Shown inside `lop services status`, `lop services heavy status` and the queue-full refusal."
+  },
+  "cli.heavy_runner.holder_subagent_labelled": {
+    "role": "lop CLI status fragment",
+    "tone": "terse, operator-facing",
+    "note": "As holder_subagent, plus {label}: the subagent's task label as its delegator wrote it (free text, keep it inside the quotes, never translate it)."
+  }
+}

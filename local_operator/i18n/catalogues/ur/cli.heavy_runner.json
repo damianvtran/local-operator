@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "باقی رہ جانے والے پروسیس روک دیے گئے: کمانڈ ختم ہونے کے {grace} سیکنڈ بعد بھی اس کے چھوڑے ہوئے پروسیس چل رہے تھے، اس لیے انہیں SIGTERM (پھر SIGKILL) بھیجا گیا اور ان کے ختم ہونے پر سلاٹ چھوڑ دیا گیا",
+  "cli.heavy_runner.holder_subagent": "{who} (سیشن {owner} کا ذیلی ایجنٹ)",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (ذیلی ایجنٹ “{label}”، سیشن {owner} کا)"
+}

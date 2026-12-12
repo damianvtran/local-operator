@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "cli.heavy_runner",
+  "history_sha256": "33baeb3e906400e2d5de12446fb2e1e23d94758fef3e7ffda6116e5376ec7dea",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "cli.heavy_runner",
+      "source_sha256": "ccb06f7a0b1482006f4e07cee564314e158684325c2ff3d6b8ada0e5935ca763",
+      "context_sha256": "d92ce41a123c56c1ed64d922ec996f22d9d7fdedc88b2020d7abef86e35e4381",
+      "target_sha256": "fb558b29d950b5dc572aebe9175305d50ca2079db763b3cd9e5b3737d2800a8f",
+      "translator": {
+        "agent": "pr5071-i18n translator subagent (LLM i18n translator, direct reasoning, no MT service), session 89f5f9618aa9; did not author the English source (commit 75eeb33e6)",
+        "session": "89f5f9618aa9",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #5071 (runner-cleanup, head 75eeb33e6): new en-only namespace cli.heavy_runner, all 3 keys translated (leftovers_stopped, holder_subagent, holder_subagent_labelled). hi must not ship cli.heavy_runner until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/hi.md. Placeholders preserved ({grace}; {who} {owner}; {who} {label} {owner}); SIGTERM/SIGKILL kept literal; {label} kept inside quotes, untranslated. The leading 'stopped leftovers:' is translated because its sidecar, unlike the sibling cli.services_heavy runtime_exceeded/teardown_unproven/uncontained notes, does not declare it a literal state word. Choices: स्लॉट and छोड़ दिया गया (release) as in cli.services_heavy teardown_unproven; प्रोसेस, कमांड as siblings; उप-एजेंट/सत्र per glossary; «{grace} सेकंड» as sibling «{wait} सेकंड»; “ ” around {label}; nukta kept (छोड़). holder_subagent_labelled is phrased «उप-एजेंट “{label}”, सत्र {owner} का» so the placeholders keep en's order who, label, owner. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.heavy_runner",
+      "source_sha256": "ccb06f7a0b1482006f4e07cee564314e158684325c2ff3d6b8ada0e5935ca763",
+      "context_sha256": "d92ce41a123c56c1ed64d922ec996f22d9d7fdedc88b2020d7abef86e35e4381",
+      "target_sha256": "fb558b29d950b5dc572aebe9175305d50ca2079db763b3cd9e5b3737d2800a8f",
+      "translator": {
+        "agent": "pr5071-i18n translator subagent (LLM i18n translator, direct reasoning, no MT service), session 89f5f9618aa9; did not author the English source (commit 75eeb33e6)",
+        "session": "89f5f9618aa9",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor (Local Operator session 1e170238c5ea); did not author the en source (75eeb33e6) or the translation (session 89f5f9618aa9) and wrote no locale value",
+        "session": "1e170238c5ea",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "finding_detail": "0 blocker, 0 major, 0 minor, 0 nit",
+        "independent_from_translator": true,
+        "translator_session": "89f5f9618aa9",
+        "scope": "full audit of all 3 keys (new namespace)"
+      },
+      "status": "passed",
+      "note": "Independent audit, PR #5071 @75eeb33e6, 3/3 keys: meaning, glossary, cli.services_heavy terms, placeholders+order, literals OK. Translated 'stopped leftovers:' lead accepted (sidecar silent; log has leftovers=stopped). Clean."
+    }
+  ]
+}

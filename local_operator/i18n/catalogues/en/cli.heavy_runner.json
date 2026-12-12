@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "stopped leftovers: processes the command left running were still there {grace}s after it exited, so they were sent SIGTERM (then SIGKILL) and the slot was released once they were gone",
+  "cli.heavy_runner.holder_subagent": "{who} (subagent of session {owner})",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (subagent “{label}” of session {owner})"
+}
