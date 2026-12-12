@@ -121,7 +121,7 @@ from local_operator.harness.intent import (
 # ledger sweeps with. Imported here so the dock applies the SAME window to rows
 # the comms graph resolves (which the manager's own sweep cannot reach — see
 # `_subagent_roster`), rather than re-deriving one that could drift from it.
-from local_operator.harness.jobs import roster_expired
+from local_operator.harness.jobs import humanize_subagent_label, roster_expired
 from local_operator.harness.message_types import (
     PEER_MESSAGE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
@@ -44511,6 +44511,10 @@ class OperatorApp(App[None]):
             # A relaunch keeps its predecessor's label (`comms.resume` passes
             # `record.label`), so the hint is the truth the roster will confirm.
             label = self._child_label_hints.get(job_id, "")
+        if label:
+            # Notices and the composer placeholder name the child the same
+            # natural way the roster does; a job-id fallback stays raw.
+            label = humanize_subagent_label(label) or label
         return strip_control_sequences(label or job_id)
 
     def _child_composer_text(self, msg: Any) -> str:

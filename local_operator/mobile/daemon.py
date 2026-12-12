@@ -89,6 +89,7 @@ from local_operator.harness.approval import (
     operator_nonce,
     request_proof,
 )
+from local_operator.harness.jobs import humanize_subagent_label
 from local_operator.i18n import catalogues
 from local_operator.i18n.frames import config_frame_payload
 from local_operator.i18n.keys import relay_login
@@ -3060,14 +3061,21 @@ def _durable_projection(
                 while cursor and cursor in record_by_id:
                     ancestor = record_by_id[cursor]
                     ancestor_ids.insert(0, cursor)
-                    ancestors.insert(0, str(ancestor.get("label") or cursor))
+                    # Persisted labels predate launch normalization; read
+                    # them the natural way (id fallback stays raw).
+                    _ancestor_label = str(ancestor.get("label") or "")
+                    ancestors.insert(
+                        0,
+                        humanize_subagent_label(_ancestor_label) or _ancestor_label or cursor,
+                    )
                     cursor = (
                         str(ancestor["parent_job_id"]) if ancestor.get("parent_job_id") else None
                     )
                 built_rows.append(
                     SubagentRow(
                         job_id=job_id,
-                        label=str(record.get("label") or job_id),
+                        label=humanize_subagent_label(str(record.get("label") or ""))
+                        or str(record.get("label") or job_id),
                         agent=str(record.get("agent_role") or job.get("agent_role") or "task"),
                         status=status,  # type: ignore[arg-type] -- normalized persisted literals
                         model_label=str(job.get("model_label") or ""),

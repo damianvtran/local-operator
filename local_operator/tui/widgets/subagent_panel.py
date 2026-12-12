@@ -40,7 +40,11 @@ from textual.containers import Container, VerticalScroll
 from textual.widgets import Static
 
 from local_operator.ansi import strip_control_sequences
-from local_operator.harness.jobs import FALLBACK_MARKER, humanize_subagent_label, is_model_fallback
+from local_operator.harness.jobs import (
+    FALLBACK_MARKER,
+    humanize_subagent_label,
+    is_model_fallback,
+)
 
 # i18n: the roster header below is user-facing panel copy; it lives in
 # tui.small with the other small shared TUI fragments.
@@ -927,8 +931,14 @@ def _read_row(
                 agent_role = strip_control_sequences(str(resolved)).strip()
         except Exception:  # noqa: BLE001 — a display lookup must not take the row down
             pass
+    # Humanize the stored label BEFORE the job-id fallback: a legacy slug
+    # reads as a name, while an empty label falls back to the raw id —
+    # humanizing the id itself would capitalize its first hex digit,
+    # disagreeing with the subagent page, which renders ids raw.
+    _raw_label = strip_control_sequences(str(getattr(job, "label", "") or ""))
+    row_label = humanize_subagent_label(_raw_label) or _raw_label or fallback_id
     return RowFacts(
-        label=strip_control_sequences(str(getattr(job, "label", "") or fallback_id)),
+        label=row_label,
         status=status,
         queued=queued,
         paused=paused,
@@ -1257,9 +1267,11 @@ def _lay_out(
     # lineage mark it must never be spent on a hidden state: the two marks
     # coexist (``name ⊞2 ⚠``) and both survive the floor.
     marks = _label_marks(facts)
-    # Render-boundary humanize: rows rebuilt from pre-normalization records
-    # may still carry a slug; idempotent on already-natural labels.
-    display_label = humanize_subagent_label(facts.label or "") or facts.label
+    # ``facts.label`` is already display-ready: ``row_facts`` humanizes
+    # the stored label BEFORE its job-id fallback, so re-humanizing here
+    # would capitalize a fallback hex id (``a3f9c2b1`` → ``A3f9c2b1``)
+    # that the subagent page renders raw.
+    display_label = facts.label
     if marks:
         label = truncate_cells(display_label, budget - cell_len(marks)) + marks
     else:
@@ -2648,9 +2660,10 @@ class SubagentPanel(Container):
         self._selected_job_id = selected_id
         # Stripped for the same reason a row's label is: this text is
         # model-authored and reaches a header that is painted as-is.
-        self._selected_label = strip_control_sequences(
-            str(getattr(selected_job, "label", "") or "")
-        )
+        # Humanized at the same boundary (a legacy slug in the header
+        # scope label would disagree with the humanized row below it).
+        _raw_selected = strip_control_sequences(str(getattr(selected_job, "label", "") or ""))
+        self._selected_label = humanize_subagent_label(_raw_selected) or _raw_selected
         # Set before the empty-roster return below, so a panel whose rows have
         # all left does not keep the counts of the roster that just went.
         self._children_counts = children_counts or {}

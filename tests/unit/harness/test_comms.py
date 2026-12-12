@@ -917,6 +917,67 @@ def test_resolve_slug_form_of_an_ambiguous_label_still_errors():
     assert "ambiguous" in (error or "")
 
 
+def test_resolve_exact_settled_slug_beats_a_live_natural_record():
+    """Tiered matching: an exact label match wins within its own set even
+    when a DIFFERENT live child carries the humanized-equivalent natural
+    label. (The pre-tier match pooled both, and single-live-wins then
+    silently returned the live child for the settled one's slug.)"""
+    comms, jobs, _child, _parent = wire()
+    jobs.add("job-2", status="completed")
+    comms.record_launch("job-2", "media-implementation")
+    jobs.add("job-3")
+    comms.record_launch("job-3", "Media implementation")
+
+    assert comms.resolve("media-implementation") == (["job-2"], None)
+    # The natural spelling still exact-matches the live record.
+    assert comms.resolve("Media implementation") == (["job-3"], None)
+
+
+def test_resolve_separator_variants_stay_distinct_under_their_own_spellings():
+    """Two settled records differing only by separator/case humanize to
+    the same string; under either exact spelling each must resolve to
+    its own record, not read as ambiguous."""
+    comms, jobs, _child, _parent = wire()
+    jobs.add("job-2", status="completed")
+    comms.record_launch("job-2", "media-implementation")
+    jobs.add("job-3", status="completed")
+    comms.record_launch("job-3", "Media implementation")
+
+    assert comms.resolve("media-implementation") == (["job-2"], None)
+    assert comms.resolve("Media implementation") == (["job-3"], None)
+
+
+def test_resolve_separators_only_target_matches_no_empty_label():
+    """A separators-only target humanizes to ""; the fallback tier is
+    skipped for an empty humanized target, so it cannot match records
+    labelled "" or "---" (which also humanize to "")."""
+    comms, jobs, _child, _parent = wire()
+    jobs.add("job-2")
+    comms.record_launch("job-2", "")
+    jobs.add("job-3")
+    comms.record_launch("job-3", "---")
+
+    ids, error = comms.resolve("___")
+
+    assert ids == []
+    assert "unknown subagent" in (error or "")
+
+
+def test_resolve_slug_still_reaches_a_natural_stored_label():
+    """Slug→natural addressing under the verbatim-spaced helper: the slug
+    target humanizes to the stored natural label, so tier 2 resolves it.
+    An authored spaced name keeps its hyphens and resolves by its exact
+    spelling."""
+    comms, jobs, _child, _parent = wire()
+    jobs.add("job-2")
+    comms.record_launch("job-2", "Media implementation")
+    jobs.add("job-3")
+    comms.record_launch("job-3", "Re-run follow-up checks")
+
+    assert comms.resolve("media-implementation") == (["job-2"], None)
+    assert comms.resolve("Re-run follow-up checks") == (["job-3"], None)
+
+
 def test_resolve_all_with_nothing_running_is_an_error_not_an_empty_success():
     comms, jobs, _child, _parent = wire()
     jobs.jobs["job-1"].status = "completed"

@@ -62,9 +62,13 @@ def _split_camel_humps(token: str) -> str:
     classes = [_cls(ch) for ch in token]
     out: list[str] = []
     for i, ch in enumerate(token):
-        if i and classes[i] == "U" and (
-            classes[i - 1] in ("l", "d")
-            or (classes[i - 1] == "U" and i + 1 < len(token) and classes[i + 1] == "l")
+        if (
+            i
+            and classes[i] == "U"
+            and (
+                classes[i - 1] in ("l", "d")
+                or (classes[i - 1] == "U" and i + 1 < len(token) and classes[i + 1] == "l")
+            )
         ):
             out.append(" ")
         out.append(ch)
@@ -84,30 +88,42 @@ def humanize_subagent_label(label: str) -> str:
     This is a safety net for machine-shaped slugs and legacy records,
     never a transcoder for authored names. A label containing spaces is
     an authored display name and passes through verbatim apart from
-    whitespace collapsing and ``[-_]+`` → space — no case change, no
-    camel-splitting — so names in any language or script survive
-    untouched (caseless scripts are unaffected by construction). Only a
-    single-token, slug-shaped label gets the mechanical treatment:
-    camel humps split (unicode-aware) and the first character
-    uppercased. No dictionary or acronym table, whose length and
-    brittleness would cost more than they teach: ``fix-ci-gate`` becomes
-    ``Fix ci gate``, which is accepted.
+    whitespace collapsing — hyphens, underscores, apostrophes, case and
+    camel humps alike survive, so names in any language or script are
+    untouched (``Re-run follow-up checks``, ``peut-être l'e-mail``).
+    Only a single-token, slug-shaped label gets the mechanical
+    treatment: separators become spaces, camel humps split
+    (unicode-aware) and the first character is uppercased when that
+    uppercasing is a single character (``ß``/``ﬀ`` expand, and leaving
+    those tokens unchanged keeps this transform idempotent). No
+    dictionary or acronym table, whose length and brittleness would
+    cost more than they teach: ``fix-ci-gate`` becomes ``Fix ci gate``,
+    which is accepted.
 
-    A separators-only label returns ``"`` — callers keep their existing
-    fallbacks rather than this function inventing a new display string.
-    The transform is idempotent: its outputs are either spaced (authored
-    path, verbatim) or a capitalized single word (re-running is a no-op).
+    A separators-only label returns the empty string — callers keep
+    their existing fallbacks rather than this function inventing a new
+    display string. The transform is idempotent: its outputs are
+    either spaced (authored path, verbatim) or a capitalized single
+    word (re-running is a no-op).
     """
     stripped = (label or "").strip()
     if not stripped:
         return ""
-    authored = any(ch.isspace() for ch in stripped)
+    if any(ch.isspace() for ch in stripped):
+        # Authored display name: whitespace collapse ONLY. Converting
+        # separators here mangled real names (``Fix __init__ import``
+        # lost its dunders, ``local-operator-ui`` its hyphens).
+        return " ".join(stripped.split())
     text = _SEPARATOR_RUN.sub(" ", stripped)
     text = " ".join(text.split())
-    if authored or not text:
-        return text
+    if not text:
+        return ""
     text = _split_camel_humps(text)
-    return text[0].upper() + text[1:] if text else ""
+    first_upper = text[0].upper()
+    # ``ß``.upper() is ``SS``: splicing that in would grow on every
+    # re-application (render sites re-apply this helper), so only
+    # single-char uppercasings count as capitalization.
+    return first_upper + text[1:] if len(first_upper) == 1 else text
 
 
 #: Terminal statuses that leave the USER with something still to do. They are

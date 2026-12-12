@@ -1355,12 +1355,25 @@ def test_a_folded_subtree_keeps_a_moment_only_while_every_call_agrees_on_it() ->
         ("mediaImplementation", "Media Implementation"),
         ("XMLParser", "XML Parser"),
         ("fix-ci-gate", "Fix ci gate"),
+        # Single tokens whose first-char upper() expands (ß→SS, ﬀ→FF) are
+        # left unchanged: splicing the expansion in broke idempotence
+        # (re-rendering ``SSeta`` split it again), and render sites
+        # re-apply this helper to every record.
+        ("ßeta", "ßeta"),
+        ("ﬀoo", "ﬀoo"),
         # Spaced labels are authored display names: verbatim apart from
-        # whitespace collapse and separator replacement — no case change,
-        # no camel-splitting, in any language.
+        # whitespace collapse — hyphens, underscores, apostrophes, case
+        # and camel humps all survive, in any language. (Separator
+        # conversion used to mangle these: "Re-run follow-up checks"
+        # lost its hyphens, "Fix __init__ import" its dunders.)
         ("Media implementation", "Media implementation"),
         ("Audit every merged MR", "Audit every merged MR"),
         ("audit auth flow", "audit auth flow"),
+        ("Re-run follow-up checks", "Re-run follow-up checks"),
+        ("Fix __init__ import", "Fix __init__ import"),
+        ("Review local-operator-ui PR", "Review local-operator-ui PR"),
+        ("MediaBaseline check", "MediaBaseline check"),
+        ("peut-être l'e-mail", "peut-être l'e-mail"),
         ("媒體檢查流程", "媒體檢查流程"),
         ("  spaced   out ", "spaced out"),
         ("---", ""),

@@ -42,6 +42,7 @@ from textual.widgets import Static
 # i18n: this screen's session-row clauses are user-facing copy, extracted so
 # a locale can carry them; `_t` is bound BELOW the whole import block so no
 # later import reads as not-at-top (E402, the earlier slice's CI failure).
+from local_operator.harness.jobs import humanize_subagent_label
 from local_operator.i18n.keys import tui_info as _ik
 from local_operator.i18n.keys import tui_small as _x
 from local_operator.i18n.keys import tui_welcome
@@ -1661,7 +1662,11 @@ def _agents_section(body: _Body, snapshot: InfoSnapshot | None, live: LiveState)
         # exists to report, so the role qualifier goes before it does.
         metas = tuple(join_info(" · ", bits[index:]) for index in range(len(bits)))
         budget = max(8, body.width - row.cell_len - cell_len(metas[0]) - 2)
-        shown = truncate_cells(node.label or node.job_id, budget)
+        # Runtime nodes are not pre-humanized at their source (follower
+        # nodes are); humanize at render — idempotent on both, and the
+        # job-id fallback stays raw.
+        shown_label = humanize_subagent_label(node.label or "") or node.label or node.job_id
+        shown = truncate_cells(shown_label, budget)
         row.append(shown, style=semantic_style("fg"))
         if body.width >= _NOTE_MIN:
             # The meta column is measured from the row as BUILT, so a nested

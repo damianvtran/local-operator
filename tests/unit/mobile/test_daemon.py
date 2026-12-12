@@ -1132,6 +1132,53 @@ def test_durable_fold_bounds_prompt_and_outcome_on_the_wire(tmp_path, monkeypatc
     assert len(row.result_text) <= SUBAGENT_OUTCOME_CHARS
 
 
+def test_durable_roster_renders_persisted_slug_labels_in_plain_words(tmp_path, monkeypatch) -> None:
+    """Persisted roster records predate launch normalization, so the
+    durable rebuild humanizes both the row label and its ancestors at
+    the render boundary (the live fold already did)."""
+    from local_operator.harness.types import Message
+    from local_operator.mobile.daemon import _durable_projection
+    from local_operator.session.session import SUBAGENT_ROSTER_CUSTOM_TYPE
+    from local_operator.session.transcript import Transcript
+
+    cfg = tmp_path / "config"
+    root_dir = cfg / "sessions" / "root-session"
+    root_dir.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    asyncio.run(Transcript(root_dir).append_message(Message.user("root", id="root-row")))
+    asyncio.run(
+        Transcript(root_dir).append_custom(
+            SUBAGENT_ROSTER_CUSTOM_TYPE,
+            {
+                "jobs": [
+                    {"id": "parent-job", "status": "completed", "label": "reference-upload"},
+                    {"id": "child-job", "status": "completed", "label": "media-implementation"},
+                ],
+                "records": [
+                    {
+                        "job_id": "parent-job",
+                        "label": "reference-upload",
+                        "outcome": "completed",
+                    },
+                    {
+                        "job_id": "child-job",
+                        "label": "media-implementation",
+                        "parent_job_id": "parent-job",
+                        "outcome": "completed",
+                    },
+                ],
+            },
+        )
+    )
+
+    projection = _durable_projection("root-session")
+    assert projection is not None
+    by_id = {row.job_id: row for row in projection.subagents}
+    assert by_id["child-job"].label == "Media implementation"
+    assert by_id["child-job"].ancestors == ["Reference upload"]
+    assert by_id["parent-job"].label == "Reference upload"
+
+
 def test_durable_fold_keeps_failed_child_error_text_generous(tmp_path, monkeypatch) -> None:
     """A FAILED child's ``error_text`` must survive to the phone in full.
 

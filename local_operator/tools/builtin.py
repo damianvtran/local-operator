@@ -37250,12 +37250,7 @@ class TaskItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    label: str = Field(
-        description=(
-            "Display name shown to the operator — plain words, "
-            "e.g. 'Media baseline check', not a slug."
-        )
-    )
+    label: str = Field(description=("Plain-words display name — not a slug."))
     prompt: str = Field(description="The full instructions this subagent runs.")
     # Free-form rather than a Literal: roles are user data, so the valid set is
     # whatever the operator's registry holds plus the packaged starters, and
@@ -37327,7 +37322,7 @@ class TaskParams(BaseModel):
 
     label: str | None = Field(
         default=None,
-        description="Single-task form: display name in plain words, not a slug.",
+        description="Single-task form: display name, not a slug.",
     )
     prompt: str | None = Field(
         default=None,
