@@ -717,6 +717,62 @@ async def test_a_journal_peek_reads_the_original_request_over_a_real_pair(
 
 
 @pytest.mark.asyncio
+async def test_a_journal_search_continues_older_with_its_cursor_over_a_real_pair(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#5064 review F3 over two real relays: with the owner's window cut to the
+    rows AFTER the original request, ``--query`` misses and returns a cursor;
+    the same query with ``--scan-before`` (forwarded because the owner
+    advertises ``session-peek-scan-before-v1``) scans the bytes before it and
+    finds the request. The CLI checks the span ends at the cursor."""
+    from local_operator.session import peek
+
+    created = await asyncio.to_thread(
+        _create_named_session_on_a_real_peer,
+        peer_pair,
+        monkeypatch,
+        name="cursor-peek",
+        prompt="original request: reconcile ledger-5064",
+    )
+    try:
+        root_a = created.server_a.root
+        (root_a / "config.yml").write_text(
+            "version: 0.0.0\nvalues:\n  hosting: test\n  model_name: mock\n", encoding="utf-8"
+        )
+        assert await _journals(created, "ledger-5064"), "the owner never journalled the turn"
+        path = created.server_b.root / "sessions" / created.session_id / "transcript.jsonl"
+        data = path.read_bytes()
+        after_request = data.index(b"\n", data.index(b"ledger-5064")) + 1
+        # The owner relay runs in this process: its window is everything newer
+        # than the request row (at least one byte, so the walk has a window).
+        monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", max(1, len(data) - after_request))
+        args = ("sessions", "--json", "--peer", "device-b", "--peek", created.session_id)
+        code, out, err = await asyncio.to_thread(
+            _run_cli, root_a, _home(tmp_path), *args, "--query=ledger-5064"
+        )
+        assert code == 0, (code, out, err)
+        first = json.loads(out)["window"]
+        assert first["match_count"] == 0 and first["has_older"] is True, first
+        cursor = first["next_scan_before"]
+        assert cursor and f"scan_before={cursor}" in first["miss"], first
+        code, out, err = await asyncio.to_thread(
+            _run_cli,
+            root_a,
+            _home(tmp_path),
+            *args,
+            "--query=ledger-5064",
+            f"--scan-before={cursor}",
+        )
+        assert code == 0, (code, out, err)
+        older = json.loads(out)["window"]
+        assert older["match_count"] == 1 and older["scan_end"] == first["scan_start"], older
+        assert any("ledger-5064" in step["body"] for step in older["steps"]), older
+        print(json.dumps({"first": first, "older": older})[:2000])
+    finally:
+        await asyncio.to_thread(created.stop)
+
+
+@pytest.mark.asyncio
 async def test_a_peek_names_the_model_the_owner_says_served_the_turn(
     peer_pair: Devices, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

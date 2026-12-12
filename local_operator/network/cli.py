@@ -770,6 +770,14 @@ def add_parser(
     net_sessions.add_argument(
         "--digest", action="store_true", default=None, help="with --peek: a <=10-line fold"
     )
+    # A bounded search's continuation (#5064 review F3): the cursor a previous
+    # ``--query`` returned as ``next_scan_before`` scans the next window back.
+    net_sessions.add_argument(
+        "--scan-before",
+        default=None,
+        metavar="CURSOR",
+        help="with --peek --query: continue that search older, from its next_scan_before",
+    )
     # REMAINDER, so the payload is what the user typed rather than what the
     # parser makes of it: with ``nargs="*"`` every word matching a declared
     # option was consumed as that option, wherever it appeared — `check the
@@ -8473,7 +8481,15 @@ def _pilot_busy_sentence(
 
 #: The ``--peek`` flags that only the owner's journal read can serve, in the
 #: tool's field names (``sessions`` op='peek').
-_PEEK_JOURNAL_FIELDS = ("head", "before_id", "around_id", "query", "regex", "digest")
+_PEEK_JOURNAL_FIELDS = (
+    "head",
+    "before_id",
+    "around_id",
+    "query",
+    "regex",
+    "digest",
+    "scan_before",
+)
 
 
 def _peek_journal_fields(args: argparse.Namespace) -> dict[str, Any]:
@@ -8510,6 +8526,7 @@ def _peek_journal_refusal(journal: dict[str, Any], steps: int | None) -> str:
         query=journal.get("query"),
         regex=bool(journal.get("regex")),
         digest=bool(journal.get("digest")),
+        scan_before=journal.get("scan_before"),
         given=frozenset(given),
     )
     refusal = peek_validation_error(request, given)
@@ -8561,6 +8578,22 @@ def _peek_journal_call(
         if not answer.get("reason"):
             return None, "that device cannot serve a journal peek"
         return None, peer_reason_words(str(answer.get("reason") or ""))
+    cursor = request.get("scan_before")
+    if isinstance(cursor, str) and cursor:
+        # A relay too old to know ``scan_before`` drops it before the owner
+        # sees it, and the owner answers the NEWEST window — the walk's first
+        # call again. A continued window always ends exactly at the cursor's
+        # offset, so any other span (or none) is that degradation; say so
+        # rather than hand back a repeat as "the next older bytes".
+        window = answer.get("window")
+        end = window.get("scan_end") if isinstance(window, dict) else None
+        if type(end) is not int or str(end) != cursor.partition(":")[0]:
+            raise MeshRefusal(
+                "peer_too_old",
+                "a relay or the owner on this route is too old to continue the "
+                "search with `scan_before` (it answered the newest window instead); "
+                "update it, or search without `scan_before`.",
+            )
     return answer, ""
 
 

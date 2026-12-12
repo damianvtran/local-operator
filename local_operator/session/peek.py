@@ -22,6 +22,7 @@ over-budget request refuses with the same sentence on either path.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -64,6 +65,8 @@ class PeekRequest(Protocol):
     def regex(self) -> bool | None: ...
     @property
     def digest(self) -> bool | None: ...
+    @property
+    def scan_before(self) -> str | None: ...
 
 
 #: The window selectors, mutually exclusive (see :func:`peek_validation_error`).
@@ -111,6 +114,20 @@ def peek_validation_error(params: PeekRequest, given: AbstractSet[str]) -> str |
     # matches, so it needs one wherever it appears.
     if params.regex and not query:
         return "`regex` needs `query`: it selects how the query matches."
+    # Checked ABOVE the digest branch for the same reason as `regex`: a cursor
+    # beside a digest or a window would otherwise be dropped on the floor.
+    scan_before = getattr(params, "scan_before", None)
+    if "scan_before" in given or scan_before is not None:
+        if not query:
+            return (
+                "`scan_before` continues a search further back: it needs `query` "
+                "(the same one that returned the cursor)."
+            )
+        if not isinstance(scan_before, str) or not _SCAN_CURSOR.fullmatch(scan_before):
+            return (
+                "`scan_before` takes the cursor a previous search returned "
+                "(its `next_scan_before`, e.g. `16777216:0a1b2c3d4e5f`), verbatim."
+            )
     if params.digest:
         if windows:
             spelled = ", ".join(f"`{field}`" for field in windows)
@@ -164,6 +181,120 @@ _PEEK_MAX_PAGES = 4
 _PEEK_SCAN_BYTES = 16 << 20
 
 
+#: A search continuation cursor, ``<offset>:<tag>`` (#5064 review F3). The
+#: offset is where the previous window began — always the START of a whole
+#: row — and the next call scans the budget that ENDS there. An offset alone
+#: is not safe: ``transcript.compact_file`` can replace the journal, after
+#: which the same number names other bytes. So the tag is 12 hex chars of
+#: SHA-256 over the head of the row at that offset (up to
+#: ``_SCAN_ANCHOR_BYTES``, cut at its newline). Rows serialize ``{"id":…``
+#: first (``TranscriptEntry.to_json``), so the head carries the entry id: a
+#: rewritten, shrunk or replaced file no longer has that row at that offset
+#: and the cursor is REFUSED, never silently re-sliced. Appends leave it
+#: valid (they only add bytes after it). The offset counts bytes of the
+#: plain transcript, which ``compression.transcript_for_read`` also yields
+#: for an archived session, so archiving between calls keeps the cursor.
+#: 18 digits bound the offset far above any journal and keep ``int()`` cheap.
+_SCAN_CURSOR = re.compile(r"([1-9][0-9]{0,17}):([0-9a-f]{12})")
+_SCAN_ANCHOR_BYTES = 64
+
+#: Chunk for the byte-boundary probes below: they look for ONE newline, so
+#: memory stays one chunk whatever the row size (a row can be tens of MB).
+_SCAN_PROBE_CHUNK = 1 << 20
+
+
+def _scan_anchor_tag(handle: Any, offset: int, end: int) -> str:
+    """The cursor tag: a short hash of the head of the row at ``offset``."""
+    handle.seek(offset)
+    head = handle.read(max(0, min(_SCAN_ANCHOR_BYTES, end - offset))).split(b"\n", 1)[0]
+    return hashlib.sha256(head).hexdigest()[:12]
+
+
+def _scan_cursor(handle: Any, offset: int, end: int) -> str:
+    """The ``next_scan_before`` a window starting at ``offset`` hands back."""
+    return f"{offset}:{_scan_anchor_tag(handle, offset, end)}"
+
+
+def _resolve_scan_cursor(handle: Any, cursor: str, file_size: int) -> int | str:
+    """The cursor's offset when it still names the same row; else a refusal.
+
+    Refused (never restarted silently): an offset at or past EOF, one that is
+    not a row start, or one whose row head no longer hashes to the tag — the
+    journal shrank, was compacted or replaced since the cursor was issued.
+    """
+    match = _SCAN_CURSOR.fullmatch(cursor)
+    if match is None:  # validation refuses first; kept so this never mis-slices
+        return "`scan_before` is not a cursor a search returned."
+    offset = int(match.group(1))
+    restart = "search again without `scan_before` to start from the newest rows."
+    if offset >= file_size:
+        return (
+            f"`scan_before={cursor}` points past the end of this transcript "
+            f"({file_size:,} bytes): it changed since that cursor was issued, or the "
+            f"cursor did not come from this session's search; {restart}"
+        )
+    handle.seek(offset - 1)
+    if handle.read(1) != b"\n" or _scan_anchor_tag(handle, offset, file_size) != match.group(2):
+        return (
+            f"`scan_before={cursor}` no longer names the row it was issued for: this "
+            f"transcript changed since (compacted, rewritten or replaced); {restart}"
+        )
+    return offset
+
+
+def _next_row_start(handle: Any, floor: int, end: int) -> int:
+    """The first offset ``>= floor`` that begins a row, or ``end`` if none does
+    before it. A row begins at 0 or right after a newline, so this looks for
+    the first newline at or after ``floor - 1``, one chunk at a time."""
+    if floor <= 0:
+        return 0
+    position = floor - 1
+    while position < end:
+        handle.seek(position)
+        chunk = handle.read(min(_SCAN_PROBE_CHUNK, end - position))
+        if not chunk:
+            break
+        index = chunk.find(b"\n")
+        if index >= 0:
+            return min(end, position + index + 1)
+        position += len(chunk)
+    return end
+
+
+def _row_start_before(handle: Any, end: int) -> int:
+    """Where the row that ENDS at ``end`` begins (its newline, when it has one,
+    is byte ``end - 1``): just past the previous newline, or 0."""
+    position = max(0, end - 1)
+    while position > 0:
+        start = max(0, position - _SCAN_PROBE_CHUNK)
+        handle.seek(start)
+        index = handle.read(position - start).rfind(b"\n")
+        if index >= 0:
+            return start + index + 1
+        position = start
+    return 0
+
+
+def _scan_window(handle: Any, end: int) -> tuple[int, int]:
+    """``(start, oversized)`` for one counted-search window ending at ``end``.
+
+    ``start`` is the first WHOLE row inside ``[end - _PEEK_SCAN_BYTES, end)``:
+    a row the budget's edge bisects is left to the next (older) call, which
+    ends exactly where this one starts — no row is skipped or seen twice.
+    #5064 review F2: when not even one whole row fits, the window was empty
+    ("newest 0 of N bytes") and the walk could never move. Then the one row
+    ending at ``end`` is taken whole (``oversized`` = its length, said so in
+    the note), so every call makes progress. Only that one row may exceed
+    the budget, and it is read once.
+    """
+    floor = max(0, end - _PEEK_SCAN_BYTES)
+    start = _next_row_start(handle, floor, end)
+    if start < end or end == 0:
+        return start, 0
+    start = _row_start_before(handle, end)
+    return start, end - start
+
+
 #: Rows a digest reads from the tail (design §8.3's "~40 entries").
 _PEEK_DIGEST_ROWS = 40
 
@@ -213,6 +344,10 @@ class _PeekWindow(NamedTuple):
     # sends neither) decodable as "span not reported".
     scan_start: int | None = None
     scan_end: int | None = None
+    # The cursor that continues the same query in the bytes before this
+    # window (``<offset>:<tag>``, see ``_SCAN_CURSOR``); ``None`` once the
+    # search reached the start, and from an older owner.
+    next_scan_before: str | None = None
 
 
 class _PeekDigest(NamedTuple):
@@ -483,7 +618,12 @@ def _peek_around(
 
 
 def _peek_search(
-    directory: Path, *, needle: str, pattern: RowMatcher | None, need: int
+    directory: Path,
+    *,
+    needle: str,
+    pattern: RowMatcher | None,
+    need: int,
+    scan_before: str | None = None,
 ) -> _PeekWindow | str:
     """Locate a needle walking backward from EOF, then window around the hit.
 
@@ -498,8 +638,14 @@ def _peek_search(
     window itself is the same anchored read ``around_id`` runs, so a hit and a
     cursor call render one shape.
 
+    ``scan_before`` (a cursor an earlier budget miss returned) starts the walk
+    at that row instead of EOF, so the same budget reaches further back; a
+    budget miss hands back the next one (``next_scan_before``) and sets
+    ``has_older`` — #5064 review: it used to say nothing older existed.
+
     ``str`` return: an anchor that vanished between the walk and the window
-    read (a compaction between the two reads, reported as the miss it is).
+    read (a compaction between the two reads, reported as the miss it is), or
+    a refused cursor.
     """
 
     from local_operator.harness.comms import is_peek_step_entry
@@ -516,12 +662,25 @@ def _peek_search(
     scanned = 0
     hit_id = ""
     budget_stop = False
+    next_cursor = None
     with path.open("rb") as handle:
         handle.seek(0, os.SEEK_END)
-        end_of_file = handle.tell()
+        file_size = end_of_file = handle.tell()
+        if scan_before is not None:
+            resolved = _resolve_scan_cursor(handle, scan_before, file_size)
+            if isinstance(resolved, str):
+                return resolved
+            end_of_file = resolved
+        # Bytes walked back from ``end_of_file``, blank rows included, so the
+        # oldest walked row's offset is exact: the lines are the split of
+        # ``[0, end)`` on newlines, so after walking them the oldest one
+        # starts at ``end - walked + 1``.
+        walked = 0
+        oldest_start = end_of_file
         for _chunk_start, lines in _iter_complete_lines_backward(handle, end_of_file):
             for raw in lines:
                 if not raw.strip():
+                    walked += len(raw) + 1
                     continue
                 # Depth is counted ROW by ROW — the bytes walked past, newline
                 # included — not per chunk read, because a chunk-granular
@@ -537,6 +696,8 @@ def _peek_search(
                     budget_stop = True
                     break
                 scanned += len(raw) + 1
+                walked += len(raw) + 1
+                oldest_start = end_of_file - walked + 1
                 text = raw.decode("utf-8", errors="replace")
                 # A REFUSED ROW CANNOT MATCH (QA round 1, Q1). The step filter is
                 # what keeps the account label out of a peek — and testing the raw
@@ -559,23 +720,40 @@ def _peek_search(
                     break
             if hit_id or budget_stop:
                 break
+        if budget_stop and oldest_start > 0:
+            next_cursor = _scan_cursor(handle, oldest_start, end_of_file)
     if not hit_id:
-        if end_of_file == 0:
+        if file_size == 0:
             return _PeekWindow(
                 steps=[],
                 scanned_bytes=0,
                 miss=f"no match for {needle!r}: this transcript is empty.",
             )
-        whole = not budget_stop
-        where = "this transcript" if whole else f"the last {scanned:,} bytes of this transcript"
+        continued = end_of_file < file_size
+        if not budget_stop:
+            where = (
+                f"the oldest {end_of_file:,} bytes of this transcript (back to its start)"
+                if continued
+                else "this transcript"
+            )
+        elif continued:
+            where = f"{scanned:,} more bytes of this transcript, before byte {end_of_file:,}"
+        else:
+            where = f"the last {scanned:,} bytes of this transcript"
+        route = (
+            f" Continue the search older with `scan_before={next_cursor}`." if next_cursor else ""
+        )
         return _PeekWindow(
             steps=[],
+            # A budget stop is no evidence about the rows before it.
+            has_older=next_cursor is not None,
             scanned_bytes=scanned,
             miss=(
                 f"no match for {needle!r} in {where} — the search is bounded on "
                 "purpose and never scans an operator-size journal silently; widen "
-                "it by starting from a known entry id with `peek around_id=<id>`."
+                "it by starting from a known entry id with `peek around_id=<id>`." + route
             ),
+            next_scan_before=next_cursor,
         )
     window = _peek_around(directory, anchor=hit_id, need=need, mark=hit_id)
     if isinstance(window, str):
@@ -678,8 +856,13 @@ def _peer_search_display_payload(payload: dict[str, Any]) -> tuple[dict[str, Any
 
 
 def _peer_peek_search(
-    directory: Path, *, needle: str, pattern: RowMatcher | None, need: int
-) -> _PeekWindow:
+    directory: Path,
+    *,
+    needle: str,
+    pattern: RowMatcher | None,
+    need: int,
+    scan_before: str | None = None,
+) -> _PeekWindow | str:
     """Count eligible steps on the owner and retain only the first hit's window.
 
     The local search still walks newest-first and stops at one hit. A peer asks
@@ -690,6 +873,13 @@ def _peer_peek_search(
     to EOF: "first match" and the count are within that span, which the note
     names together with the older bytes left unscanned. It streams (one chunk
     plus one row in memory), never loading the journal.
+
+    CONTINUATION (#5064 review F3). While older bytes remain, the window
+    carries ``next_scan_before``; the same query with it scans the budget that
+    ENDS where this window began, so a coordinator can walk a journal of any
+    size one bounded call at a time, with the same authority and the same
+    regex budget per call. ``str`` return: a refused cursor (past EOF, or the
+    journal changed under it — see ``_resolve_scan_cursor``).
     """
     from local_operator.harness.comms import (
         _clip,
@@ -720,22 +910,27 @@ def _peer_peek_search(
     older = newer = False
     eligible = 0
     oldest_id = ""
+    next_cursor = None
     with path.open("rb") as handle:
         file_size = handle.seek(0, os.SEEK_END)
         # Anchor the budget at EOF: a head-anchored window answered "0 matches"
-        # for text written minutes earlier into a journal over 16 MiB.
-        start = max(0, file_size - _PEEK_SCAN_BYTES)
-        lines = _iter_complete_lines_forward(handle, max(0, start - 1), end_of_file=file_size)
+        # for text written minutes earlier into a journal over 16 MiB. A
+        # continued call anchors it at the cursor instead.
+        end = file_size
+        if scan_before is not None:
+            resolved = _resolve_scan_cursor(handle, scan_before, file_size)
+            if isinstance(resolved, str):
+                return resolved
+            end = resolved
+        # The budget's edge may bisect a row: that row is never matched or
+        # counted here, and belongs whole to the next older call.
+        start, oversized = _scan_window(handle, end)
         if start:
-            # The budget's edge may bisect a row. Walking from the byte BEFORE
-            # it makes the first yielded line that row's tail: empty when the
-            # edge sits on a row boundary, otherwise a fragment that must never
-            # match or count. Either way it is dropped, and the span begins
-            # after its newline (or at EOF when no newline follows).
-            fragment = next(lines, None)
-            start = file_size if fragment is None else min(file_size, start + len(fragment))
-        scanned = file_size - start
-        complete = start == 0
+            next_cursor = _scan_cursor(handle, start, end)
+        lines = _iter_complete_lines_forward(handle, start, end_of_file=end)
+        scanned = end - start
+        # "Whole transcript" only when this ONE call saw every byte.
+        complete = start == 0 and end == file_size
         for raw in lines:
             try:
                 # Identity and searchable text come from raw stored JSON types,
@@ -830,13 +1025,21 @@ def _peer_peek_search(
     # This is model-facing tool-result metadata. Rows beyond the byte bound
     # or skipped for invalid shape could contain matches; neither is a miss.
     count_complete = complete and skipped == 0
-    scope = [
-        (
-            "whole transcript"
-            if complete
-            else f"newest {scanned:,} of {file_size:,} bytes; {start:,} older bytes not scanned"
+    older_left = f"{start:,} older bytes not scanned" if start else "reached the start"
+    if complete:
+        span = "whole transcript"
+    elif end == file_size:
+        span = f"newest {scanned:,} of {file_size:,} bytes; {older_left}"
+    else:
+        span = f"bytes {start:,}-{end:,} of {file_size:,} (continued); {older_left}"
+    scope = [span]
+    if oversized:
+        # F2: say that the budget was exceeded, and by what, rather than
+        # reporting an empty window.
+        scope.append(
+            f"one {oversized:,}-byte row exceeds the {_PEEK_SCAN_BYTES:,}-byte "
+            "window and was read whole"
         )
-    ]
     if skipped:
         scope.append(f"{skipped} unrenderable {'row' if skipped == 1 else 'rows'} skipped")
     if not count_complete:
@@ -844,13 +1047,21 @@ def _peer_peek_search(
     if depth_skips:
         scope.append(f"JSON decoding depth bound reached ({depth_skips} skipped)")
     note = f"match count: {count} ({'; '.join(scope)})"
+    continue_older = f"continue the search older with `scan_before={next_cursor}`"
     if not hit_id:
         older_route = ""
-        if not complete:
+        if next_cursor:
             # Name the routes to the unscanned rows: a miss here says nothing
-            # about them. Neither cursor rescans; each reads one window.
-            older_route = " Older steps: `head=N` reads from the start" + (
-                f"; `before_id={oldest_id}` pages back from the scanned span." if oldest_id else "."
+            # about them. The search cursor first (the same query, the next
+            # budget back); the window cursors read rows without searching.
+            older_route = (
+                f" The same query with `scan_before={next_cursor}` continues the search "
+                "older. Older steps: `head=N` reads from the start"
+                + (
+                    f"; `before_id={oldest_id}` pages back from the scanned span."
+                    if oldest_id
+                    else "."
+                )
             )
         return _PeekWindow(
             steps=[],
@@ -858,13 +1069,14 @@ def _peer_peek_search(
             # older rows exist. A miss inside the newest span is no evidence
             # about the ``start`` bytes before it (``scan_start`` counts them);
             # only a whole-transcript miss may report nothing older.
-            has_older=not complete,
+            has_older=start > 0,
             scanned_bytes=scanned,
             match_count=count,
             match_count_complete=count_complete,
             miss=f"no match for {needle!r}: {note}.{older_route}",
             scan_start=start,
-            scan_end=file_size,
+            scan_end=end,
+            next_scan_before=next_cursor,
         )
     # Assemble only already-validated previews. Passing raw entries to the
     # shared window renderer would reopen the unguarded row path after counting.
@@ -872,8 +1084,9 @@ def _peer_peek_search(
         steps=[replace(step, index=index) for index, (_, step) in enumerate(selected, 1)],
         # Unscanned older bytes are older rows; the walk always reaches EOF,
         # so whether rows follow the window is now known, not guessed.
-        has_older=older or not complete,
-        has_newer=newer,
+        has_older=older or start > 0,
+        # Rows after a continued window's end exist by construction.
+        has_newer=newer or end < file_size,
         before_cursor=selected[0][0],
         after_cursor=selected[-1][0],
         scanned_bytes=scanned,
@@ -881,9 +1094,13 @@ def _peer_peek_search(
         match_step=match_step,
         match_count=count,
         match_count_complete=count_complete,
-        note=f"{note}; first match, up to {before} before and {need - before - 1} after",
+        note=(
+            f"{note}; first match, up to {before} before and {need - before - 1} after"
+            + (f"; {continue_older}" if next_cursor else "")
+        ),
         scan_start=start,
-        scan_end=file_size,
+        scan_end=end,
+        next_scan_before=next_cursor,
     )
 
 
@@ -1212,7 +1429,16 @@ def _peek_read(
 
     query = str(params.query or "").strip()
     if query:
-        return _peek_search(directory, needle=query, pattern=pattern, need=need), "search"
+        return (
+            _peek_search(
+                directory,
+                needle=query,
+                pattern=pattern,
+                need=need,
+                scan_before=getattr(params, "scan_before", None),
+            ),
+            "search",
+        )
     if params.head is not None:
         return _peek_head(directory, need=need), "head"
     if params.before_id is not None:
@@ -1327,13 +1553,26 @@ class WirePeekRequest:
     query: str | None = None
     regex: bool = False
     digest: bool = False
+    scan_before: str | None = None
     given: frozenset[str] = frozenset()
 
 
 #: The request keys a ``net_session_peek`` frame may carry (beside
 #: ``session_id``/``req``/``op``). Anything else is ignored rather than refused
 #: so a newer viewer's optional field never breaks an older owner.
-WIRE_PEEK_FIELDS = ("steps", "head", "before_id", "around_id", "query", "regex", "digest")
+WIRE_PEEK_FIELDS = (
+    "steps",
+    "head",
+    "before_id",
+    "around_id",
+    "query",
+    "regex",
+    "digest",
+    # A search continuation cursor: an OLDER owner ignores it (and would answer
+    # the newest window again), so the viewer's relay only forwards it to an
+    # owner advertising ``wire.SESSION_PEEK_SCAN_BEFORE_V1``.
+    "scan_before",
+)
 
 
 def wire_request(params: PeekRequest, given: AbstractSet[str]) -> dict[str, Any]:
@@ -1361,7 +1600,7 @@ def request_from_wire(frame: Mapping[str, Any]) -> WirePeekRequest | str:
             if raw is not None and (isinstance(raw, bool) or not isinstance(raw, int)):
                 return f"`{name}` must be a whole number."
             values[name] = raw
-    for name in ("before_id", "around_id", "query"):
+    for name in ("before_id", "around_id", "query", "scan_before"):
         if name in given:
             raw = frame.get(name)
             if raw is not None and not isinstance(raw, str):
@@ -1552,7 +1791,13 @@ def serve_peek(
     query = str(params.query or "").strip()
     if query:
         window, mode = (
-            _peer_peek_search(directory, needle=query, pattern=pattern, need=need),
+            _peer_peek_search(
+                directory,
+                needle=query,
+                pattern=pattern,
+                need=need,
+                scan_before=params.scan_before,
+            ),
             "search",
         )
     else:
