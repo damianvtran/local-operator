@@ -840,8 +840,10 @@ async def test_music_reference_discovery_and_host_gate_on_the_wire(
         await session.prompt("Upload the recording again.")
         assert "music_upload_declined" in stream.requests[-1].messages[-1].text
         decline.assert_awaited_once()
-        assert decline.await_args.args[0] == MUSIC_UPLOAD_GATE
-        assert "$0.025003" in decline.await_args.args[1]
+        review = decline.await_args
+        assert review is not None
+        assert review.args[0] == MUSIC_UPLOAD_GATE
+        assert "$0.025003" in review.args[1]
         assert [c.args[0] for c in request.await_args_list] == [
             "models",
             "upload",

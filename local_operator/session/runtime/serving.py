@@ -1995,9 +1995,11 @@ class ServingSessionHandle(SessionHandle):
                 return False
             finally:
                 self._pending_futures.pop(request_id, None)
-                self._fold.pop_pending(request_id)
-                self._notify()
-                self._announce_settled()
+                # An Auto switch may already have withdrawn this card. Its
+                # delayed cleanup must not erase a surviving sibling's claim.
+                if self._fold.pop_pending(request_id):
+                    self._notify()
+                    self._announce_settled()
                 await self._clear_gate_item("approval", request_id)
                 self._active_gate_items.pop(request_id, None)
 
@@ -2476,7 +2478,7 @@ class ServingSessionHandle(SessionHandle):
         Two further limits, unchanged. ``--yolo`` (``_approval_pinned``)
         outranks the key entirely — an explicit flag on this run is narrower
         and newer than a default in a file — and parked prompts stay parked
-        except for the mode-bound music upload review (see `_settle_auto_upload`).
+        except for the mode-bound music upload review (see `_settle_auto_uploads`).
 
         The receipt goes out as a :class:`NoticeEvent` from THIS process, the
         one that owns the gate, so every attached viewer and the phone see
@@ -9087,11 +9089,13 @@ class ServingSessionHandle(SessionHandle):
         except Exception:  # noqa: BLE001 — a toast must never affect the gate
             logger.debug("detached notification failed", exc_info=True)
 
-    def _announce_settled(self) -> None:
-        """Clear the waiting-for-a-person state once the gate resolves."""
-        # Cleared FIRST and unconditionally: the question is no longer owed,
-        # so a later detach must not resurrect a toast for it (B2).
-        self._parked_announcement = None
+    def _announce_settled(self, remaining: PendingRequest | None = None) -> None:
+        """Retire the resolved gate's claim without sending another toast."""
+        # Update FIRST so a detach cannot replay the retired upload. The
+        # phone card's detail is empty for asks, including secret questions.
+        self._parked_announcement = (
+            (remaining.kind, remaining.title, remaining.detail) if remaining else None
+        )
         server = self._registrant
         setter = getattr(server, "set_record_pending", None)
         if not callable(setter):
@@ -9100,7 +9104,9 @@ class ServingSessionHandle(SessionHandle):
             # An open QUEUED ask still owes the operator an answer after the
             # gate settles: hand the claim back to it rather than clearing a
             # fact that is still true (``_sync_queued_ask_pending``).
-            if getattr(self, "_queued_asks_open", False):
+            if remaining is not None:
+                setter(remaining.kind)
+            elif getattr(self, "_queued_asks_open", False):
                 setter("ask", queued=True)
             else:
                 setter(None)
@@ -9608,11 +9614,13 @@ class ServingSessionHandle(SessionHandle):
                 # privacy gate belongs on the publication boundary where every
                 # other notification fact is decided.
                 payload["session_name"] = self._notifiable_session_name()
-            store.mutate(pending_gate=payload)
+            # One state update: a viewer folding deltas must never see Auto
+            # alongside the previous Ask-only card, even for a single frame.
+            self._publish_approval_mode(pending_gate=payload)
         except Exception:  # noqa: BLE001 — a card is never worth failing a gate
             logger.debug("could not publish the pending gate", exc_info=True)
 
-    def _publish_approval_mode(self) -> None:
+    def _publish_approval_mode(self, **changes: Any) -> None:
         """Mirror the live gate onto ``FrontendSessionState.approval_mode``.
 
         The desktop's ``/approvals`` picker and composer chip cannot read the
@@ -9627,9 +9635,12 @@ class ServingSessionHandle(SessionHandle):
         try:
             store = getattr(self._session, "_frontend_state_store", None)
             live = getattr(self, "_auto_approve", None)
-            if store is None or live is None:
+            if store is None:
                 return
-            store.mutate(approval_mode="auto" if live else "ask")
+            if live is not None:
+                changes["approval_mode"] = "auto" if live else "ask"
+            if changes:
+                store.mutate(**changes)
         except Exception:  # noqa: BLE001 — advisory mirror; the gate stands
             logger.debug("could not publish the approval mode", exc_info=True)
 
@@ -13637,8 +13648,8 @@ class ServingSessionHandle(SessionHandle):
 
     # -- internals ----------------------------------------------------------------
 
-    def _settle_auto_upload(self) -> None:
-        """Retire a now-Auto upload before projecting it to any viewer.
+    def _settle_auto_uploads(self) -> None:
+        """Retire all now-Auto uploads before projecting to any viewer.
 
         Only the gate owner can do this. Reserve the same request id that a
         reply or stop would consume; a settled denial must never turn into a
@@ -13650,26 +13661,33 @@ class ServingSessionHandle(SessionHandle):
             session_grant_covers,
         )
 
-        card = self._projection.pending
-        if not card or card.kind != "approval" or card.title != MUSIC_UPLOAD_GATE:
-            return
-        allowed = (
-            not self._gates_closed_for_exit
-            and not requires_person(
-                card.title, bridge_latched=card.bridge_latched or self._session_bridge_latched()
-            )
-            and session_grant_covers(self._approval_grant(), title=card.title)
+        # A parent and its children share this queue. A stop/answer can also
+        # have reserved an id whose gate hasn't reached its finally yet: drop
+        # that stale card with the batch, but never replace its decision.
+        cards = self._fold.pop_pending_matching(
+            lambda card: card.kind == "approval" and card.title == MUSIC_UPLOAD_GATE
         )
-        future = self._pending_futures.pop(card.request_id, None)
-        if future is not None and not future.done():
-            self._fold.pop_pending(card.request_id)
+        for card in cards:
+            future = self._pending_futures.pop(card.request_id, None)
+            if future is None or future.done():
+                continue
+            allowed = (
+                not self._gates_closed_for_exit
+                and not requires_person(
+                    card.title, bridge_latched=card.bridge_latched or self._session_bridge_latched()
+                )
+                and session_grant_covers(self._approval_grant(), title=card.title)
+            )
             self._loop.call_soon_threadsafe(_resolve_gate_future, future, allowed)
+        if cards:
+            # A legacy mirrored ask isn't a blocking wait, even when fronted.
+            remaining = self._projection.pending if self._projection.pending_count else None
+            self._announce_settled(remaining)
 
     def _notify(self) -> None:
-        if self._auto_approve and self._pending_futures:
-            self._settle_auto_upload()
+        if self._auto_approve and self._projection.pending_count:
+            self._settle_auto_uploads()
         self._publish_busy()
-        self._publish_approval_mode()
         # Published HERE rather than beside each push/pop: `_notify` already
         # follows every gate mutation, so one seam keeps the phone's fold and
         # the full TUI's `pending_gate` in step and a future gate cannot
