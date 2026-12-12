@@ -53,6 +53,9 @@ class FakeHandle:
         )
         self.calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
         self._event_handler = None
+        from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
+
+        self._event_projection = InlineUiEvents()
         self.event_pending: PendingRequest | None = None
         from local_operator.session.frontend_state import (
             FrontendModelSpec,
@@ -126,7 +129,7 @@ class FakeHandle:
                 outcome = "completed"
             self._frontend.mutate(streaming=False, last_turn_outcome=outcome)
         if self._event_handler is not None:
-            self._event_handler(event.model_dump(mode="json"))
+            self._event_handler(self._event_projection.dump(event))
 
     async def _record(self, name: str, *args: object, **kwargs: object) -> str:
         self.calls.append((name, args, kwargs))
@@ -5454,6 +5457,63 @@ async def test_a_cancel_is_admitted_pre_sync() -> None:
         handle.bind_gate.set()
         if writer is not None:
             writer.close()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_join_keeps_the_delta_between_capture_and_sync_write() -> None:
+    from local_operator.harness.types import (
+        Message,
+        MessageStartEvent,
+        MessageUpdateEvent,
+    )
+
+    handle = _BoundButUnsentHandle()
+    runtime = RuntimeServer(handle, kind="tui")
+    await runtime.start_in_process()
+    writer = None
+    try:
+        message = Message.assistant()
+        handle.emit_event(MessageStartEvent(message=message))
+        # A is folded before subscription, but its relay callback is late.
+        prior = MessageUpdateEvent(message=message, delta="A")
+        handle._frontend._fold_live_event(prior)
+        record = runtime._record
+        reader, writer = await asyncio.open_connection("127.0.0.1", record.control_port)
+        hello = {
+            "key": record.control_key,
+            "client": "attach",
+            "surface": "desktop",
+            "events": True,
+            "frontend_state": True,
+        }
+        writer.write(json.dumps(hello).encode() + b"\n")
+        await writer.drain()
+        assert await asyncio.to_thread(handle.bound.wait, 5)
+        assert handle._event_handler is not None
+        handle._event_handler(handle._event_projection.dump(prior))
+        handle.emit_event(MessageUpdateEvent(message=message, delta="B"))
+        handle.hold_gate.set()
+        assert json.loads(await reader.readline())["op"] in _WELCOME_OPS
+        seed = json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
+        assert seed["op"] == "frontend_sync"
+        handle.emit_event(MessageUpdateEvent(message=message, delta="C"))
+        assert (await _until(reader, "event"))["data"]["delta"] == "B"
+        assert (await _until(reader, "event"))["data"]["delta"] == "C"
+        update = seed["data"]["snapshot"]["live_events"][-1]
+        assert update["message"]["content"] == [{"type": "text", "text": "A"}]
+        assert update["delta"] == ""
+        writer.write(b'{"op":"frontend_sync","req":1}\n')
+        await writer.drain()
+        result = await _until(reader, "result", 1)
+        update = result["data"]["snapshot"]["live_events"][-1]
+        assert update["message"]["content"] == [{"type": "text", "text": "ABC"}]
+        assert update["delta"] == ""
+    finally:
+        handle.hold_gate.set()
+        if writer is not None:
+            writer.close()
+            await writer.wait_closed()
         runtime.close()
 
 

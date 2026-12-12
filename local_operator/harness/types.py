@@ -3436,6 +3436,10 @@ class AgentEvent(BaseModel, Generic[EventTypeT]):
 
     type: EventTypeT
 
+    # Owner-local only. Relay callbacks can lag the canonical fold across a
+    # desktop bind. This position never enters the journal or wire schema.
+    _live_ordinal: int = PrivateAttr(default=0)
+
 
 class AgentStartEvent(AgentEvent[Literal["agent_start"]]):
     type: Literal["agent_start"] = "agent_start"

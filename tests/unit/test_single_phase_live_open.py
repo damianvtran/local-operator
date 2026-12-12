@@ -17,7 +17,13 @@ import pytest
 from fastapi import FastAPI
 
 from local_operator import procstate
-from local_operator.harness.types import AgentStartEvent
+from local_operator.harness.types import (
+    AgentStartEvent,
+    Message,
+    MessageEndEvent,
+    MessageStartEvent,
+    MessageUpdateEvent,
+)
 from local_operator.mobile import attach_client
 from local_operator.mobile.types import SessionRecord
 from local_operator.server.routes import desktop_sessions as routes_mod
@@ -230,6 +236,157 @@ async def test_default_skip_local_history_replay_false_preserves_legacy_replay(
     assert load_calls == ["a-1"]
     assert [m.id for m in viewer.history()] == ["u-0", "a-0", "u-1", "a-1"]
     await viewer.dispose()
+
+
+@pytest.mark.asyncio
+async def test_warm_bridge_snapshot_owns_prefix_through_its_event_watermark(tmp_path: Path) -> None:
+    sid = "c01d9a000002"
+    _seed_journal(tmp_path, sid, turns=1)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None
+            remote._ready_for_events = False  # _dial freezes the raw event lane
+            remote._note_wire_answer()
+            message = Message.assistant()
+            prefix = Message.assistant("Go ", id=message.id)
+            sync = _make_sync(
+                sid,
+                streaming=True,
+                live_cursor="a-0",
+                live_events=[
+                    MessageStartEvent(message=message).model_dump(mode="json"),
+                    MessageUpdateEvent(message=prefix).model_dump(mode="json"),
+                ],
+            )
+            remote._install_frontend(sync.snapshot, publish=False)
+            await remote._load_frontend_history(sync)
+
+            def append(text: str) -> None:
+                update = MessageUpdateEvent(message=message, delta=text)
+                remote._on_wire_event(update.model_dump(mode="json"))
+
+            append("go ")  # buffered behind the owner's sync
+            remote._finish_sync()
+            append("go ")  # a real repeated token, not a replay
+            sub = bridge.subscribe(frontend_replace=True)
+            frame = await bridge.snapshot(open_frame=True, on_capture=lambda _: append("!"))
+            events = frame["payload"]["frontend"]["snapshot"]["live_events"]
+            assert [e["type"] for e in events] == ["message_start", "message_update"]
+            assert events[-1]["message"]["content"] == [{"type": "text", "text": "Go go go "}]
+            assert events[-1]["delta"] == ""
+            assert [
+                f["payload"]["delta"]
+                for f, _ in bridge.replay
+                if f["seq"] > frame["seq"] and f["type"] == "event"
+            ] == ["!"]
+            assert (
+                bridge.state()["snapshot"]["live_events"][-1]["message"]["content"][0]["text"]
+                == "Go go go !"
+            )
+            settled = Message.assistant("Go go go !", id=message.id)
+            remote._on_wire_event(MessageEndEvent(message=settled).model_dump(mode="json"))
+            assert not bridge.state()["snapshot"]["live_events"]
+
+            # New generation on a warm connection, without another sync.
+            message = Message.assistant()
+            remote._on_wire_event(MessageStartEvent(message=message).model_dump(mode="json"))
+            append("new")
+            append(" text")
+            live = bridge.state()["snapshot"]["live_events"]
+            assert live[-1]["message"]["content"][0]["text"] == "new text"
+            bridge.subscribers.pop(sub.id, None)
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_same_socket_refresh_does_not_reappend_text_covered_by_its_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "c01d9a000004"
+    _seed_journal(tmp_path, sid, turns=1)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None
+            message = Message.assistant()
+
+            def snapshot(text: str) -> FrontendSync:
+                return _make_sync(
+                    sid,
+                    streaming=True,
+                    live_events=[
+                        MessageStartEvent(message=message).model_dump(mode="json"),
+                        MessageUpdateEvent(
+                            message=Message.assistant(text, id=message.id)
+                        ).model_dump(mode="json"),
+                    ],
+                )
+
+            remote._install_frontend(snapshot("A").snapshot, publish=False)
+            remote._finish_sync()
+            before = bridge.sequence
+
+            async def refresh() -> dict[str, Any]:
+                # The existing event lane stays subscribed while the read-only
+                # RPC runs. Its first B is also in the newer RPC snapshot.
+                for _ in range(2):
+                    remote._on_wire_event(
+                        MessageUpdateEvent(message=message, delta="B").model_dump(mode="json")
+                    )
+                return snapshot("AB").model_dump(mode="json")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    remote, "_client", SimpleNamespace(connected=True, frontend_sync=refresh)
+                )
+                await remote._refresh_display_history()
+            live = bridge.state()["snapshot"]["live_events"]
+            assert live[-1]["message"]["content"][0]["text"] == "ABB"
+            assert [
+                f["payload"]["delta"]
+                for f, _ in bridge.replay
+                if f["seq"] > before
+                and f["type"] == "event"
+                and f["payload"]["type"] == "message_update"
+            ] == ["B", "B"]
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_delta_only_seed_cannot_prove_a_prefix_on_the_next_open(
+    tmp_path: Path,
+) -> None:
+    sid = "c01d9a000003"
+    _seed_journal(tmp_path, sid, turns=1)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None
+            message = Message.assistant()
+            sync = _make_sync(
+                sid,
+                streaming=True,
+                live_events=[
+                    MessageStartEvent(message=message).model_dump(mode="json"),
+                    MessageUpdateEvent(message=message, delta="tail").model_dump(mode="json"),
+                ],
+            )
+            remote._install_frontend(sync.snapshot, publish=False)
+            remote._finish_sync()
+            for text in ("go ", "go "):
+                update = MessageUpdateEvent(message=message, delta=text)
+                remote._on_wire_event(update.model_dump(mode="json"))
+            live = bridge.state()["snapshot"]["live_events"]
+            assert not live[-1]["message"]["content"]
+            assert live[-1]["delta"] == "go "
+    finally:
+        await pool.close()
 
 
 @pytest.mark.asyncio
