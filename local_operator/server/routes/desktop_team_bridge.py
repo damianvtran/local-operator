@@ -5683,9 +5683,15 @@ async def desktop_vault_status(
     return reply(result)
 
 
+_VaultOnboardingResponse = (
+    CRUDResponse[vault_onboarding.VaultOnboardingResult]
+    | CRUDResponse[vault_onboarding.VaultGuidedOnboardingResult]
+)
+
+
 @router.get(
     _VAULT_ONBOARDING_PATH,
-    response_model=CRUDResponse[vault_onboarding.VaultOnboardingResult],
+    response_model=_VaultOnboardingResponse,
     dependencies=[Depends(require_desktop)],
     # Inspect the raw multimap rather than allowing scalar query coercion to
     # discard a conflicting account or workspace before validation.
@@ -5704,6 +5710,13 @@ async def desktop_vault_status(
                 "required": False,
                 "schema": {"type": "string", "pattern": _VAULT_TENANT_UUID.pattern},
             },
+            {
+                "name": "view",
+                "in": "query",
+                "required": False,
+                "description": "Omit for v1 discovery; guided returns a display-only v2 snapshot.",
+                "schema": {"type": "string", "const": "guided"},
+            },
         ],
     },
     responses={
@@ -5714,6 +5727,10 @@ async def desktop_vault_status(
         404: {"description": "Workspace not found"},
         409: {"description": "Signed-in account changed"},
         422: {"description": "Invalid or ambiguous query"},
+        429: {
+            "description": "Guided discovery rate limited",
+            "headers": {"Retry-After": {"schema": {"type": "string"}}},
+        },
         502: {"description": "Could not verify Radient identity and memberships"},
     },
 )
@@ -5721,12 +5738,14 @@ async def desktop_vault_onboarding(
     request: Request,
     response: Response,
     config_manager: ConfigManager = Depends(get_config_manager),
-) -> CRUDResponse[vault_onboarding.VaultOnboardingResult]:
+) -> _VaultOnboardingResponse:
     """Read Vault discovery for the captured person and a verified Team; never start setup."""
     query = request.query_params
     accounts, tenants = query.getlist("expected_account_id"), query.getlist("tenant_id")
+    views = query.getlist("view")
     if (
-        set(query) - {"expected_account_id", "tenant_id"}
+        set(query) - {"expected_account_id", "tenant_id", "view"}
+        or (views and views != ["guided"])
         or len(accounts) != 1
         or not is_account_id(accounts[0])
         or len(tenants) > 1
@@ -5734,7 +5753,7 @@ async def desktop_vault_onboarding(
     ):
         vault_onboarding.refuse(422, "invalid_request", "Invalid Vault onboarding query")
     result = await vault_onboarding.read_onboarding(
-        config_manager.config_dir, accounts[0], tenants[0] if tenants else None
+        config_manager.config_dir, accounts[0], tenants[0] if tenants else None, guided=bool(views)
     )
     response.headers.update(vault_onboarding.NO_STORE)
     return reply(result)

@@ -30,6 +30,7 @@ from tests.unit.vault_agent.test_eligibility import _enroll_fixture_device
 from tests.unit.vault_agent.test_native_grants import _commit, _grant
 
 PATH = "/v1/desktop/vault/onboarding"
+GUIDED = "/vaults/status/guided-readiness"
 ACCOUNT = "fa000000-0000-4000-8000-000000000001"
 OTHER_ACCOUNT = "acc_someone_else"
 TENANT = TENANT_V2
@@ -76,6 +77,8 @@ class RadientWire:
         self.profile_status = 200
         self.status: dict[str, Any] = native_status(TENANT)
         self.status_error: int | Exception | None = None
+        self.guided: bytes | None = None
+        self.retry_after: str | None = None
         self.calls: list[tuple[str, str | None]] = []
 
     def request(self, session: requests.Session, method: str, url: str, **kwargs: Any):
@@ -89,6 +92,9 @@ class RadientWire:
         self.calls.append((path, tenant))
         response = requests.Response()
         response.url = url
+        assert kwargs.get("json") is None and kwargs.get("data") is None
+        if self.retry_after is not None:
+            response.headers["Retry-After"] = self.retry_after
         if path == "/me":
             assert tenant is None
             # A response cookie is not an allowed authentication input for status.
@@ -96,12 +102,15 @@ class RadientWire:
             response.status_code = self.profile_status
             response._content = json.dumps({"result": self.profile}).encode()
         else:
-            assert path == "/vaults/status" and tenant is not None
+            assert path == (GUIDED if self.guided is not None else "/vaults/status")
+            assert tenant is not None and kwargs["params"] == {"tenant_id": tenant}
             assert not session.cookies
             if isinstance(self.status_error, Exception):
                 raise self.status_error
             response.status_code = self.status_error or 200
-            response._content = json.dumps(self.status).encode()
+            response._content = (
+                self.guided if self.guided is not None else json.dumps(self.status).encode()
+            )
         return response
 
 
@@ -214,7 +223,14 @@ def test_documented_onboarding_contract_matches_the_generated_route() -> None:
     documented = json.loads(path.read_text(encoding="utf-8"))
     assert documented["paths"][PATH] == live["paths"][PATH]
     result = vault_onboarding.VaultOnboardingResult.__name__
-    for key in (f"CRUDResponse_{result}_", result, "VaultOnboardingWorkspace"):
+    guided_result = vault_onboarding.VaultGuidedOnboardingResult.__name__
+    for key in (
+        f"CRUDResponse_{result}_",
+        result,
+        "VaultOnboardingWorkspace",
+        f"CRUDResponse_{guided_result}_",
+        guided_result,
+    ):
         assert documented["components"]["schemas"][key] == live["components"]["schemas"][key]
 
 
@@ -575,3 +591,250 @@ async def test_signed_device_receipt_and_grant_views_do_not_prove_the_person(
     assert response.json()["result"]["state"] == "unavailable"
     assert wire.calls == [("/me", None), ("/vaults/status", TENANT)]
     assert files(tmp_path) == before
+
+
+def readiness(**fields: Any) -> bytes:
+    return json.dumps(
+        {
+            "version": 1,
+            "tenant_id": TENANT,
+            "guided_admissible": True,
+            "starts_enabled": True,
+            **fields,
+        }
+    ).encode()
+
+
+@pytest.fixture
+def guided(wire: RadientWire, signed_in: None, monkeypatch: pytest.MonkeyPatch) -> RadientWire:
+    wire.guided = readiness()
+    for name in ("gate", "refresh", "close"):
+        monkeypatch.setattr(vault, name, _do_not_use)
+    return wire
+
+
+async def read_guided(desktop: AsyncClient, tenant: str | None = None) -> Response:
+    params = {"expected_account_id": ACCOUNT, "view": "guided"}
+    if tenant is not None:
+        params["tenant_id"] = tenant
+    response = await desktop.get(PATH, params=params)
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "upstream-private" not in response.text and BEARER not in response.text
+    return response
+
+
+@pytest.mark.asyncio
+async def test_only_one_explicit_guided_view(desktop: AsyncClient, wire: RadientWire) -> None:
+    for view in ("", "Guided", "guided%20", "v1", "guided&view=guided", "guided&view=legacy"):
+        response = await desktop.get(f"{PATH}?expected_account_id={ACCOUNT}&view={view}")
+        assert response.status_code == 422 and response.headers["Cache-Control"] == "no-store"
+    assert (await read_guided(desktop)).status_code == 401  # No local person.
+    desktop.headers.pop("Authorization")
+    denied = await desktop.get(PATH, params={"expected_account_id": ACCOUNT, "view": "guided"})
+    assert denied.status_code in (401, 403) and not wire.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["paid", "trial", "internal"])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_guided_switch_is_display_only(
+    desktop: AsyncClient, guided: RadientWire, tmp_path: Path, source: str, enabled: bool
+) -> None:
+    guided.profile["memberships"] = [membership(TENANT, source=source)]
+    guided.guided = readiness(starts_enabled=enabled)
+    before = files(tmp_path)
+    response = await read_guided(desktop)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == {
+        "version": 2,
+        "account_id": ACCOUNT,
+        "workspaces": [{"tenant_id": TENANT, "name": "Engineering"}],
+        "tenant_id": TENANT,
+        "state": "guided_readiness",
+        "setup": "unavailable",
+        "guided_admissible": True,
+        "starts_enabled": enabled,
+    }
+    assert guided.calls == [("/me", None), (GUIDED, TENANT)]
+    assert files(tmp_path) == before and not vault.vault_dir(tmp_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_guided_rechecks_memberships_and_exact_team(
+    desktop: AsyncClient, guided: RadientWire
+) -> None:
+    team = "abcdefaa-2222-4333-8444-555555555555"
+    guided.profile["memberships"] = [membership(FOREIGN_TENANT, plan="canceled", source="trial")]
+    empty = (await read_guided(desktop)).json()["result"]
+    assert empty["state"] == "unavailable" and empty["workspaces"] == []
+    guided.profile["memberships"] += [membership(TENANT), membership(team.upper(), source="trial")]
+    picker = (await read_guided(desktop)).json()["result"]
+    assert picker["state"] == "select_workspace" and picker["tenant_id"] is None
+    assert [org["tenant_id"] for org in picker["workspaces"]] == [TENANT, team]
+    assert not picker["guided_admissible"] and not picker["starts_enabled"]
+    denied = await read_guided(desktop, FOREIGN_TENANT)
+    outsider = await read_guided(desktop, OTHER_TENANT)
+    assert denied.status_code == outsider.status_code == 404 and denied.json() == outsider.json()
+    guided.guided = readiness(tenant_id=team)
+    selected = (await read_guided(desktop, team)).json()["result"]
+    assert selected["tenant_id"] == team and selected["guided_admissible"]
+    assert guided.calls == [("/me", None)] * 5 + [(GUIDED, team)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("section,field", [("identity", "account_id"), ("account", "id")])
+async def test_guided_requires_both_person_ids(
+    desktop: AsyncClient, guided: RadientWire, section: str, field: str
+) -> None:
+    guided.profile[section][field] = OTHER_ACCOUNT
+    response = await read_guided(desktop)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "account_changed"
+    assert guided.calls == [("/me", None)] and OTHER_ACCOUNT not in response.text
+
+
+@pytest.mark.asyncio
+async def test_guided_rejects_duplicate_identity_before_readiness(
+    desktop: AsyncClient, guided: RadientWire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = guided.request
+
+    def duplicate_identity(session, method, url, **kwargs):
+        response = request(session, method, url, **kwargs)
+        response._content = response.content.replace(
+            b'"identity":', b'"identity":{"account_id":"upstream-private"},"identity":'
+        )
+        return response
+
+    monkeypatch.setattr(guided, "request", duplicate_identity)
+    response = await read_guided(desktop)
+    assert response.status_code == 502 and guided.calls == [("/me", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        201,
+        204,
+        302,
+        304,
+        403,
+        404,
+        503,
+        requests.Timeout("upstream-private"),
+        b"{",
+        b"[]",
+        b'{"starts_enabled":false,' + readiness()[1:],
+        b'{"tenant_id":"upstream-private",' + readiness()[1:],
+        json.dumps(native_status(TENANT)).encode(),
+        readiness(version=0),
+        readiness(version=True),
+        readiness(version=1.0),
+        readiness(tenant_id=OTHER_TENANT),
+        readiness(guided_admissible=1),
+        readiness(guided_admissible=False),
+        readiness(starts_enabled=1),
+        readiness(starts_enabled="true"),
+        readiness(starts_enabled=None),
+        readiness(unexpected="upstream-private"),
+        readiness().replace(b', "starts_enabled": true', b""),
+    ],
+)
+async def test_guided_never_reuses_previous_positive_or_falls_back(
+    desktop: AsyncClient, guided: RadientWire, tmp_path: Path, invalid: int | Exception | bytes
+) -> None:
+    before = files(tmp_path)
+    assert (await read_guided(desktop)).json()["result"]["starts_enabled"]
+    if isinstance(invalid, bytes):
+        guided.guided = invalid
+    else:
+        guided.status_error = invalid
+    response = await read_guided(desktop)
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["state"] == result["setup"] == "unavailable"
+    assert result["guided_admissible"] is result["starts_enabled"] is False
+    assert guided.calls == [("/me", None), (GUIDED, TENANT)] * 2 and files(tmp_path) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", [True, False])
+@pytest.mark.parametrize(
+    "code,retry",
+    [(401, None), (429, "17"), (429, "Sun, 06 Nov 1994 08:49:37 GMT"), (429, "upstream-private")],
+)
+async def test_guided_preserves_typed_refusals_only(
+    desktop: AsyncClient, guided: RadientWire, profile: bool, code: int, retry: str | None
+) -> None:
+    guided.retry_after = retry
+    if profile:
+        guided.profile_status = code
+        guided.profile["error"] = "upstream-private"
+    else:
+        guided.status_error = code
+        guided.guided = b'{"message":"upstream-private"}'
+    response = await read_guided(desktop)
+    assert response.status_code == code
+    expected = "rate_limited" if code == 429 else "signin_required"
+    assert response.json()["detail"]["code"] == expected
+    assert response.headers.get("Retry-After") == (None if retry == "upstream-private" else retry)
+    assert guided.calls == [("/me", None)] + ([] if profile else [(GUIDED, TENANT)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["stopped", "bad_stop", "occupied", "unknown"])
+async def test_guided_honors_local_holds_before_status(
+    desktop: AsyncClient, guided: RadientWire, tmp_path: Path, mode: str
+) -> None:
+    directory = vault.vault_dir(tmp_path)
+    if mode == "stopped":
+        vault.set_local_stop(tmp_path, True)
+    elif mode == "bad_stop":
+        vault._write_json(directory / vault.LOCAL_STOP_NAME, {"stopped": None})
+    elif mode == "occupied":
+        _enroll_fixture_device(tmp_path, "active")
+    else:
+        directory.write_text("not a directory", encoding="utf-8")
+    before = files(tmp_path)
+    result = (await read_guided(desktop)).json()["result"]
+    assert result["state"] == ("paused" if mode == "stopped" else "unavailable")
+    assert result["guided_admissible"] is result["starts_enabled"] is False
+    assert guided.calls == [("/me", None)] and files(tmp_path) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["logout", "switch", "pause", "device", "unreadable"])
+async def test_guided_discards_inflight_result_on_local_change(
+    desktop: AsyncClient,
+    guided: RadientWire,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    request = guided.request
+
+    def change_before_reply(session, method, url, **kwargs):
+        response = request(session, method, url, **kwargs)
+        if url.endswith(GUIDED):
+            if change in {"logout", "switch"}:
+                (tmp_path / "auth.db").rename(tmp_path / "previous.db")
+                if change == "switch":
+                    save_login(tmp_path, account_id=OTHER_ACCOUNT, access="synthetic-next-person")
+            elif change == "pause":
+                vault.set_local_stop(tmp_path, True)
+            elif change == "device":
+                vault._write_closed(tmp_path, endpoint_id="vep_synthetic")
+            else:
+                (tmp_path / "auth.db-wal").write_bytes(b"unknown")
+        return response
+
+    monkeypatch.setattr(guided, "request", change_before_reply)
+    response = await read_guided(desktop)
+    assert guided.calls == [("/me", None), (GUIDED, TENANT)]
+    if change in {"logout", "switch", "unreadable"}:
+        assert response.status_code == {"logout": 401, "switch": 409, "unreadable": 502}[change]
+        assert "result" not in response.json() and OTHER_ACCOUNT not in response.text
+    else:
+        result = response.json()["result"]
+        assert result["state"] == ("paused" if change == "pause" else "unavailable")
+        assert result["guided_admissible"] is result["starts_enabled"] is False
