@@ -531,6 +531,11 @@ def test_no_approval_from_examples_prose_conditions_or_conflicts(text):
         "No blockers. There are still two open blockers.",
         "No blockers. One MAJOR still remains.",
         "No blockers. One MAJOR is unresolved.",
+        "No blockers. One open MAJOR in the last review still needs fixing.",
+        "No blockers. One open MAJOR on the previous head is still unresolved.",
+        "No blockers. One MAJOR in the prior round remains open.",
+        "No blockers. I found one MAJOR (now resolved) and one MAJOR (still open).",
+        "No blockers. One open MAJOR (fixed-width layout still clips).",
         "No blockers.\nThere is still one MAJOR to fix.",
         "Verdict: APPROVED — TERMINAL (one MAJOR remains open)",
     ],
@@ -544,16 +549,25 @@ def test_current_count_vetoes_both_short_summary_and_signoff(text, closing):
     "evidence",
     [
         "There was one open MAJOR on the previous head.",
+        "One open MAJOR in the last review.",
+        "One open MAJOR on the previous head is now resolved.",
+        "One open MAJOR on the previous head, now resolved.",
         "One MAJOR was resolved.",
         "One open MAJOR has been resolved.",
+        "I found one MAJOR (now resolved).",
+        "I found one MAJOR (fixed in this revision).",
+        "I didn't find a blocker.",
+        "I didn’t find a blocker.",
         "We fixed one MAJOR.",
         "This is no longer a blocker.",
         "I did not find a blocker.",
         "A major update was released.",
     ],
 )
-def test_count_in_past_or_unrelated_prose_does_not_veto_summary(evidence):
-    assert _only_pass(_ROUND4_TOP + "No blockers. " + evidence).verdict_class == STATE_CLEAN
+@pytest.mark.parametrize("closing", ["", "\n\nAPPROVED — TERMINAL"])
+def test_count_in_past_or_unrelated_prose_does_not_veto_summary(evidence, closing):
+    item = _only_pass(_ROUND4_TOP + "No blockers. " + evidence + closing)
+    assert item.verdict_class == (STATE_TERMINAL if closing else STATE_CLEAN)
 
 
 @pytest.mark.parametrize(

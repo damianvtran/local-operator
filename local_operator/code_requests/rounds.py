@@ -226,20 +226,23 @@ _CONTINUATION = re.compile(rf"^(?:{_CONDITION})\b", re.IGNORECASE)
 _OPEN_STATUS = r"(?:open|outstanding|unresolved)"
 _CLOSED_STATUS = r"(?:fixed|resolved|closed|rejected|deferred)"
 _FINDING_COUNT = re.compile(
-    rf"\b(?:(?P<discount>was|were|had|{_CLOSED_STATUS}|no longer|not(?: find| see)?)"
+    rf"\b(?:(?P<discount>was|were|had|{_CLOSED_STATUS}|no longer|not(?: find| see)?|didn['’]t find)"
     r"\s+(?:still\s+)?)?"
     rf"(?:[1-9]\d*|one|two|an?)\s+(?:(?P<status>{_OPEN_STATUS})\s+)?"
-    r"(?:blockers?|majors?)\b(?:\s+(?:findings?|issues?)\b)?",
+    r"(?:blockers?|majors?)\b(?:\s+(?:findings?|issues?)\b)?"
+    r"(?P<history>\s+(?:on|in) (?:the )?(?:previous|prior|last) (?:head|round|review)\b,?)?",
     re.IGNORECASE,
 )
+_HISTORY_END = re.compile(r"\s*(?:[.!?;)]|$)")
 _OPEN_COUNT_TAIL = re.compile(
     r"\s*(?:[:.!;()]|$)|\s+(?:(?:is|are)\s+)?(?:still\s+)?"
     rf"(?:remains?|must|needs?|affecting|to fix|{_OPEN_STATUS})\b",
     re.IGNORECASE,
 )
 _CLOSED_COUNT_TAIL = re.compile(
-    rf"\s+(?:(?:(?:is|are|was|were|has been|have been)\s+)?(?:now\s+)?{_CLOSED_STATUS}|"
-    r"(?:on|in) (?:the )?(?:previous|prior|last) (?:head|round|review))\b",
+    rf"\s+(?:(?:is|are|was|were|has been|have been)\s+)?(?:now\s+)?{_CLOSED_STATUS}\b|"
+    # Require an attached disposition, not a description like '(fixed-width layout)'.
+    rf"\s*\(\s*(?:now\s+)?{_CLOSED_STATUS}(?:\s+in\s[^()]+|\s*)\)",
     re.IGNORECASE,
 )
 _OPEN_FINDING = re.compile(
@@ -765,6 +768,10 @@ def _contradicts_approval(text: str) -> bool:
         return True
     for count in _FINDING_COUNT.finditer(text):
         if count["discount"] or _CLOSED_COUNT_TAIL.match(text, count.end()):
+            continue
+        # A previous head dates the finding, not its resolution. Unless the
+        # thought ends there, read the predicate after it ("still needs fixing").
+        if count["history"] and _HISTORY_END.match(text, count.end()):
             continue
         if count["status"] or _OPEN_COUNT_TAIL.match(text, count.end()):
             return True
