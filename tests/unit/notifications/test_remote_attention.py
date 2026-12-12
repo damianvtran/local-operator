@@ -309,7 +309,10 @@ def test_a_non_origin_viewer_gets_no_fields(tmp_path: Path) -> None:
 def test_origin_reads_retained_reply_beneath_silent_work(tmp_path: Path) -> None:
     import uuid
 
-    from local_operator.session.attention import acknowledge_session_receipt
+    from local_operator.session.attention import (
+        SupersededCompletionToken,
+        acknowledge_session_receipt,
+    )
 
     owner = _owner(tmp_path)
     (owner / "sessions" / SID / "transcript.jsonl").write_text("", encoding="utf-8")
@@ -323,7 +326,12 @@ def test_origin_reads_retained_reply_beneath_silent_work(tmp_path: Path) -> None
     reply = PeerRow.from_json(rows[0], device_id=NODE).reply_attention
     assert reply and reply.token == TOK2 and reply.anchor == "answer"
     assert "attention" not in rows[0]  # not an announcement
-    read = acknowledge_session_receipt(owner, SID, TOK2)
+    before = store.state(f"session/{SID}")
+    with pytest.raises(SupersededCompletionToken):
+        acknowledge_session_receipt(owner, SID, TOK2)
+    assert store.state(f"session/{SID}") == before
+
+    read = acknowledge_session_receipt(owner, SID, TOK2, human=True)
     assert read["human_unread"] is None and read["unseen"]
     rows[0]["reply_attention"]["human_unread"]["sequence"] = True
     assert PeerRow.from_json(rows[0], device_id=NODE).reply_attention is None
