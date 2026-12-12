@@ -530,6 +530,85 @@ def test_matched_trial_is_labelled_on_both_resources(
 
 
 @pytest.mark.asyncio
+async def test_crash_before_ttl_then_same_root_retry_preserves_the_sweep_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from local_operator.evaluation.runner.episode import EpisodeRunner
+    from local_operator.evaluation.runner.rescue_sweep import sweep_rescue_root
+    from local_operator.evaluation.runner.secrets import StaticSecretResolver
+    from tests.unit.evaluation.runner import conftest as rig
+
+    inbox = tmp_path / "rescue"
+    config = rig.build_config(tmp_path, rescue_root=inbox / EPISODE)
+    path = config.rescue_root / "rescue.json"
+
+    def runner(adapter: rig.FakeAdapter) -> EpisodeRunner:
+        return EpisodeRunner(
+            rig.build_spec(EPISODE),
+            config,
+            selector=rig.selector(tmp_path),
+            model=rig.ScriptedModel(),
+            launch=lambda _: adapter,
+        )
+
+    # Stop at the exact crash boundary: both descriptor stages and the SDK
+    # send have succeeded, but no watchdog or parent cleanup will run.
+    refs = replace(cleanup.CleanupRefs.mint(EPISODE, paid=True), lease_ref=LEASE)
+    with monkeypatch.context() as prepare:
+        prepare.setattr(rig, "cleanup_plan", lambda ep: cleanup.build_cleanup_plan(ep, refs))
+        await runner(rig.FakeAdapter(tmp_path, EPISODE))._launch_and_prepare()
+    winner = path.read_bytes()
+    with _Stubs() as stubs:
+        _expect_describe_images(stubs)
+        _expect_run_instances(stubs)
+        assert _provider(stubs, monkeypatch)._run_instance(_plan()) == INSTANCE
+        retry = rig.FakeAdapter(tmp_path, EPISODE)
+        outcome = await runner(retry).run()
+        assert path.read_bytes() == winner
+        assert outcome.status == "failed_pre_bundle"
+        assert "prepare" not in retry.calls and retry.terminated
+
+        filters = _tag_filters() + [{"Name": "tag:lop:lease", "Values": [LEASE]}]
+        stubs.ec2_stub.add_response(
+            "describe_instances", _instance("running", Tags=_tags(_plan())), {"Filters": filters}
+        )
+        stubs.ec2_stub.add_response(
+            "terminate_instances",
+            {"TerminatingInstances": [{"InstanceId": INSTANCE}]},
+            {"InstanceIds": [INSTANCE]},
+        )
+        stubs.ec2_stub.add_response(
+            "describe_instances", _instance("terminated"), {"InstanceIds": [INSTANCE]}
+        )
+        stubs.sched_stub.add_client_error(
+            "delete_schedule", "ResourceNotFoundException", expected_params={"Name": LEASE}
+        )
+
+        async def rescue(descriptor: Any, **kwargs: Any) -> Any:
+            recovered = cleanup.CleanupRefs.from_descriptor_actions(descriptor.cleanup_plan.actions)
+            provider = AwsProvider.for_teardown(
+                CREDS, region=REGION, lease_ref=recovered.lease_ref, clients=stubs.clients
+            )
+            codes = (
+                await provider.terminate(recovered.instance_ref),
+                await provider.delete_schedule(recovered.lease_ref),
+            )
+            return SimpleNamespace(
+                complete=codes == ("instance-terminated", "schedule-absent"),
+                receipts=[SimpleNamespace(evidence_code=c) for c in codes],
+            )
+
+        [entry] = await sweep_rescue_root(inbox, StaticSecretResolver({}), rescue=rescue)
+        assert entry.complete and entry.codes == ("instance-terminated", "schedule-absent")
+        assert not path.exists()
+        stubs.ec2_stub.assert_no_pending_responses()
+        stubs.sched_stub.assert_no_pending_responses()
+
+
+@pytest.mark.asyncio
 async def test_uncertain_launch_stays_charged_and_duplicate_rescue_cannot_claim_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -128,11 +128,7 @@ from local_operator.evaluation.completion_verifier import (
     RUN_COMMAND_SLACK_S,
     verdict_disposition,
 )
-from local_operator.evaluation.lifecycle import (
-    CleanupAction,
-    CleanupPlan,
-    aggregate_cleanup,
-)
+from local_operator.evaluation.lifecycle import CleanupPlan, aggregate_cleanup
 from local_operator.evaluation.protocol import (
     ActionBatch,
     AskUserAction,
@@ -154,12 +150,12 @@ from local_operator.evaluation.runner.completion import (
     finish_claim,
 )
 from local_operator.evaluation.runner.episode import (
-    _PROVISIONAL_CLEANUP_ACTION,
     EpisodeConfig,
     EpisodeSpec,
     UndeclaredDisclosedInfra,
     _not_applied_failure,
     _observation_phase_failure,
+    _provisional_cleanup_plan,
     _rebindable_failure,
     _terminal_kind,
 )
@@ -4430,18 +4426,7 @@ async def run_session_episode(
         )
         _refuse_undeclared_disclosed_infra(spec, selector, requirements)
 
-        provisional = CleanupPlan(
-            episode_id=spec.episode_id,
-            actions=(
-                CleanupAction(
-                    action_id=_PROVISIONAL_CLEANUP_ACTION,
-                    kind="close_session",
-                    resource_ref=spec.episode_id,
-                    timeout_ms=int(config.cleanup_timeout * 1000),
-                    max_attempts=2,
-                ),
-            ),
-        )
+        provisional = _provisional_cleanup_plan(spec.episode_id, config.cleanup_timeout)
         descriptor = _persist_descriptor(
             config=config, spec=spec, selector=selector, handshake=handshake, plan=provisional
         )
@@ -4457,7 +4442,12 @@ async def run_session_episode(
         )
         plan = prepared.cleanup_plan
         descriptor = _persist_descriptor(
-            config=config, spec=spec, selector=selector, handshake=handshake, plan=plan
+            config=config,
+            spec=spec,
+            selector=selector,
+            handshake=handshake,
+            plan=plan,
+            previous=descriptor,
         )
         adapter_session.mark_rescue_persisted(descriptor.descriptor_id)
 
@@ -6190,6 +6180,7 @@ def _persist_descriptor(
     selector: Any,
     handshake: Handshake,
     plan: CleanupPlan,
+    previous: RescueDescriptor | None = None,
 ) -> RescueDescriptor:
     """Persist the rescue descriptor exactly as the runner does, twice."""
 
@@ -6203,7 +6194,7 @@ def _persist_descriptor(
         infra_values=spec.infra_values,
         artifact_root=str(config.artifact_root),
     )
-    persist_rescue(config.rescue_root, descriptor)
+    persist_rescue(config.rescue_root, descriptor, previous=previous)
     return descriptor
 
 
@@ -6238,13 +6229,13 @@ async def _settle_descriptor_after_cleanup(
         return await _attempt_rescue(
             descriptor=descriptor, config=config, secrets=secrets, rescue=rescue
         )
-    _discard_descriptor(config)
+    _discard_descriptor(config, descriptor)
     return None
 
 
-def _discard_descriptor(config: EpisodeConfig) -> None:
+def _discard_descriptor(config: EpisodeConfig, descriptor: RescueDescriptor) -> None:
     try:
-        discard_rescue(config.rescue_root)
+        discard_rescue(config.rescue_root, descriptor)
     except OSError:
         pass
 
@@ -6262,7 +6253,7 @@ async def _attempt_rescue(
         return False
     complete = bool(aggregate.complete)
     if complete:
-        _discard_descriptor(config)
+        _discard_descriptor(config, descriptor)
     return complete
 
 

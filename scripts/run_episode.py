@@ -163,6 +163,9 @@ UNKNOWN_HARNESS_VERSION = "0.0.0"
 # scoring and cleanup, so an episode that runs its full budget still gets torn
 # down deliberately rather than reclaimed underneath itself.
 _LEASE_SLACK_SECONDS = 900
+_FLEET_INFRA_NAMES = frozenset(
+    {"OSWORLD_RUN_ID", "OSWORLD_INSTANCE_HOURS", "OSWORLD_FLEET_LEDGER", "OSWORLD_GP3_TRIAL_MIBPS"}
+)
 _ACTION_SETTLE_POLICY_NAME = "OSWORLD_ACTION_SETTLE_POLICY"
 _DEFAULT_ACTION_SETTLE_POLICY = "throughput"
 # The paper settle, in seconds: exactly the apparatus pause the AWS provider
@@ -931,7 +934,11 @@ def build_parser(*, internal_test_support: bool = False) -> argparse.ArgumentPar
     parser.add_argument("--run-root", required=True, type=Path, help="durable; never /tmp")
     parser.add_argument("--benchmark-id", default="osworld-v2")
     parser.add_argument("--benchmark-release", default="osworld-v2-2026.08.08")
-    parser.add_argument("--episode-id", default=None, help="default: ep-<12 hex>")
+    parser.add_argument(
+        "--episode-id",
+        default=None,
+        help="required for fleet runs; otherwise defaults to ep-<12 hex>",
+    )
     parser.add_argument(
         "--secret",
         type=_parse_secret_ref_name,
@@ -1604,7 +1611,13 @@ def _validate_ref_inputs(args: argparse.Namespace) -> None:
         *getattr(args, "secret_env", ()),
     ):
         _parse_secret_ref_name(name)
-    _parse_infra_refs(getattr(args, "infra_ref", ()), args.infra_purpose)
+    refs = _parse_infra_refs(getattr(args, "infra_ref", ()), args.infra_purpose)
+    inline = _parse_infra(getattr(args, "infra", ()), args.infra_purpose)
+    # The fleet charges by episode. Neither the managed frontend nor the
+    # direct entry may silently mint a new spend identity on replay.
+    if any(item.name in _FLEET_INFRA_NAMES for item in (*refs, *inline)):
+        if not (getattr(args, "episode_id", None) or "").strip():
+            raise ValueError("fleet runs require an explicit stable --episode-id")
 
 
 def _managed_input_refusal(args: argparse.Namespace) -> str | None:
@@ -2155,6 +2168,18 @@ async def run(
             for ref in infra_refs:
                 if not values.get(ref.value):
                     raise ValueError(f"missing sealed infrastructure ref {ref.value}")
+                if args.engagement == "reply" and ref.name == "OSWORLD_RUN_ID":
+                    # Reply's canonical action batch carries the episode ID.
+                    # A public run ID supplied by ref is still a secret canary:
+                    # check the same encodings now, never exempt it after spend.
+                    canaries = RedactionSet.from_resolved_values((values[ref.value],))
+                    try:
+                        canaries.assert_clear(args.episode_id)
+                    except ValueError:
+                        raise ValueError(
+                            "--episode-id conflicts with the OSWORLD_RUN_ID ref; "
+                            "use an independent arm/task/repeat ID"
+                        ) from None
             infra_values = tuple(
                 ScopedInfraValue(name=ref.name, purpose=ref.purpose, value=values[ref.value])
                 for ref in infra_refs

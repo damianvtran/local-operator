@@ -223,6 +223,8 @@ def test_an_instance_type_override_is_disclosed_in_the_sealed_manifest(
             "3",
             "--max-usd",
             "0.01",
+            "--episode-id",
+            "arm-task-plain-1",
             *INFRA,
             "--infra",
             "AWS_INSTANCE_TYPE=m5.xlarge",

@@ -672,12 +672,19 @@ python src/lop_osworld_v2_adapter/fleet.py
 Give **every** worker the same three values and file, including both arms,
 restarts and retries. Use stable, globally unique episode IDs (arm/task/repeat,
 not worker PID). Native controllers must set `OSWORLD_EPISODE_ID` separately
-in each episode process before allocation. For the adapter, pass `--episode-id`
-and use `--infra` on the reply arm as below. Managed session owners **refuse**
-inline infra: use `--infra-ref NAME=STORE_REF` for every input, including run,
-ledger, hours and any trial value. Missing, inconsistent or duplicate admission
-fails closed. After read-only checks, a SQLite transaction
-charges the **full effective lease** before each single-instance request
+in each episode process before allocation. Both adapter arms **require** an
+explicit `--episode-id` for fleet inputs. Reuse it on retries; change the repeat
+number only for a new, separately budgeted episode. Reply accepts `--infra`
+as below. Managed session owners **refuse** inline infra: use
+`--infra-ref NAME=STORE_REF` for every input, including run, ledger, hours and
+any trial value. With `--infra-ref OSWORLD_RUN_ID=…`, keep the episode ID
+independent of the run ID: Reply rejects a redaction collision before allocation
+because the episode ID appears in action evidence. The run ID still goes into
+public tags and metadata; never use a secret as a run ID.
+
+Missing, inconsistent or duplicate admission fails closed. After read-only
+checks, a SQLite transaction charges the **full effective lease** before
+each single-instance request
 (native default 300 min). Budget for the sum across episodes, not peak workers.
 No refunds, including early teardown and ambiguous failures. Inspect
 `SELECT episode, replaces, seconds FROM leases` and reconcile tags, schedules and root
@@ -721,7 +728,7 @@ initialized fleet values above (non-secret) and a stable episode ID:
 ```sh
 python ~/local-operator/scripts/run_episode.py \
     --selector ~/worktrees/osworld/workspaces/0.1.1/selector.json \
-    --task-id task_001 --episode-id matched-A-task-001-1 \
+    --task-id task_001 --episode-id arm-task-001-1 \
     --infra "OSWORLD_RUN_ID=$OSWORLD_RUN_ID" \
     --infra "OSWORLD_INSTANCE_HOURS=$OSWORLD_INSTANCE_HOURS" \
     --infra "OSWORLD_FLEET_LEDGER=$OSWORLD_FLEET_LEDGER" \
@@ -778,7 +785,9 @@ the pinned upstream for any method that reaches `run_instances`/
 
 If the parent dies mid-episode, `<rescue root>/<episode-id>/rescue.json`
 names the episode's refs (for `run_episode.py` the rescue root is
-`<run-root>/rescue`). Sweep them all:
+`<run-root>/rescue`). A pending descriptor blocks another launch in that
+slot. Do not delete it or change the episode ID to bypass the refusal. After
+confirming no parent is still running in that root, sweep the inbox:
 
 ```sh
 python ~/local-operator/scripts/osworld_rescue_sweep.py --rescue-root <run-root>/rescue
