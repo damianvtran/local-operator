@@ -1,0 +1,107 @@
+"""Turn-level workflow attribution through real sessions, without a Guard transport."""
+
+import json
+from unittest.mock import patch
+
+import pytest
+
+from local_operator.agents import AgentRegistry
+from local_operator.config_watch import existing_watcher
+from local_operator.guard import work_runtime as work
+from local_operator.guard.v2_queue import FAMILY_TRACES, GuardV2Queue
+from local_operator.session.temporary import mark_guard_private
+from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+
+from .test_attachment_persistence import _store_sidecar
+from .test_launch_subagent import OneShotStream, _agent_fields, make_session
+
+
+@pytest.mark.asyncio
+async def test_workflow_follows_profile_switches_without_selecting_sessions(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    sessions = tmp_path / "sessions"
+    _store_sidecar(sessions, agent="missing-profile")
+    agents = AgentRegistry(tmp_path)
+    agents.create_agent(_agent_fields(name="coder-private", tags=["role"]))
+    session = make_session(sessions, OneShotStream(), agent_registry=agents)
+    try:
+        # An unselected session never gets a builder. Observe the class at the
+        # collector boundary without overriding the decision to exclude it.
+        with patch.object(work, "begin_active_trace", wraps=work.begin_active_trace) as begin:
+            assert session._unresolved_agent == "missing-profile" and not session.active_agent
+            await session.prompt("unresolved")
+            for name in ("coder", "reviewer", "architect", "designer", "scout", "coder-private"):
+                assert session.attach_agent_profile(name) == name
+                await session.prompt("work")
+            session.clear_agent_profile()
+            await session.prompt("cleared")
+        assert [c.kwargs["workflow_class"] for c in begin.call_args_list] == [
+            "general",
+            "coder",
+            "reviewer",
+            "architect",
+            "designer",
+            "scout",
+            "other",
+            "general",
+        ]
+        assert not GuardV2Queue(tmp_path).exists()
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_queued_workflow_uses_each_speaker_not_team_or_job_labels(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    teams = TeamRegistry(tmp_path)
+    team = teams.create_team(
+        TeamEditFields(name="test-team", manager="manager", members=[TeamMember(role="coder")])
+    )
+    # Supply a synthetic destination and stop before any upload. Exercise the
+    # real collector, model spans, privacy veto, settlement and SQLite queue.
+    dest = work.AutoWorkDestination(
+        "account", "install", "tenant", team.id, "", 1, frozenset({"trace_detail"})
+    )
+    monkeypatch.setattr(
+        work,
+        "resolve_auto_work_destination",
+        lambda root, sid, team_id: dest if team_id == team.id else None,
+    )
+    monkeypatch.setattr(work, "trigger_background_v2_flush", lambda *args, **kwargs: None)
+    sessions = tmp_path / "sessions"
+    agents = AgentRegistry(tmp_path)
+    agents.create_agent(_agent_fields(name="manager-private", tags=["role"]))
+    session = make_session(sessions, OneShotStream(), team_registry=teams, agent_registry=agents)
+    try:
+        session.attach_team(team)
+        await session.prompt("first")
+        child = session._launch_subagent(label="private-label", prompt="work", agent="coder")
+        # The test drives the next parent turn; don't race an automatic wake.
+        session.jobs.mark_consumed(child)
+        await session.jobs.settled_event(child).wait()
+        await session.prompt("next")
+        custom = teams.update_team(team.id, TeamEditFields(manager="manager-private"))
+        session.attach_team(custom)
+        await session.prompt("custom")
+        session.attach_team(None)
+        assert not session.active_agent
+        await session.prompt("detached")
+        session.attach_team(teams.create_team(TeamEditFields(name="unselected")))
+        await session.prompt("unselected")
+        session.attach_team(custom)
+        assert mark_guard_private(tmp_path, "sess", expected_session_dir=sessions / "sess")
+        await session.prompt("private")
+
+        rows = GuardV2Queue(tmp_path).pending_for_destination(
+            dest.account_id, dest.tenant_id, dest.install_id, FAMILY_TRACES
+        )
+        assert [r.body["workflow_class"] for r in rows] == ["manager", "coder", "manager", "other"]
+        assert all(r.body["outcome"] == "done" for r in rows)
+        queued = json.dumps([r.body for r in rows])
+        assert "private-label" not in queued and "manager-private" not in queued
+    finally:
+        await session.dispose()
+        work.discard_all_buffers(tmp_path)
+        # A real child starts a process watcher on this disposable config root.
+        if watcher := existing_watcher(tmp_path):
+            await watcher.stop()

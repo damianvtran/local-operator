@@ -28464,9 +28464,12 @@ class Session:
             _guard_rt.set_session_team(self._config_dir, self._session_id, _guard_team_id or None)
             _guard_ctx_token = _guard_rt._ACTIVE_SESSION.set((self._config_dir, self._session_id))
             _guard_team_token = _guard_rt._ACTIVE_TEAM.set(_guard_team_id or None)
+            # Snapshot this turn's speaker, not the team name or a job label. A
+            # child inherits team lineage, not the manager's profile; only the
+            # closed workflow class may reach the trace.
             _guard_rt.begin_active_trace(
                 workflow_class=_guard_rt._act.workflow_class_of(
-                    getattr(self, "_agent_role", None) or getattr(self, "_agent_name", None)
+                    self._agent_type if self._job_id is not None else self.active_agent
                 ),
                 team_id=_guard_team_id or None,
             )
