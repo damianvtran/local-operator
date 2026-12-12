@@ -588,21 +588,6 @@ def test_subagent_roster_running_first_then_settled() -> None:
     assert rows[1].result_text == "done"
 
 
-def test_a_legacy_kebab_subagent_label_renders_in_plain_words() -> None:
-    """Events persisted/wired before launch normalization carry the slug;
-    the phone projection humanizes at its render boundary (start, a
-    start-less end, and the node sync alike)."""
-    fold = make_fold()
-    fold.fold_event(SubagentStartEvent(job_id="j1", label="media-implementation"))
-    fold.fold_event(
-        SubagentEndEvent(job_id="j2", label="reference-upload-design", status="completed")
-    )
-
-    rows = {row.job_id: row for row in fold.projection.subagents}
-    assert rows["j1"].label == "Media implementation"
-    assert rows["j2"].label == "Reference upload design"
-
-
 def test_legacy_subagent_projection_rebuilds_new_detail_collections() -> None:
     """A rolling upgrade can pair an older registrant with the current daemon.
 
@@ -678,7 +663,7 @@ def test_subagent_details_seed_nested_descendants_for_recursive_navigation() -> 
     assert by_id["parent"].child_ids == ["child"]
     assert by_id["child"].child_ids == ["grandchild"]
     assert by_id["grandchild"].parent_job_id == "child"
-    assert by_id["grandchild"].ancestors == ["Parent", "Child"]
+    assert by_id["grandchild"].ancestors == ["parent", "child"]
     assert by_id["grandchild"].ancestor_ids == ["parent", "child"]
     assert by_id["grandchild"].activity == "reading"
 
@@ -4633,7 +4618,7 @@ def test_set_subagent_details_reads_ONE_pass_and_publishes_the_same_fields() -> 
 
     rows = {row.job_id: row for row in fold.projection.subagents}
     assert set(rows) == {"running", "settled"}
-    assert rows["running"].label == "Runner"
+    assert rows["running"].label == "runner"
     assert rows["running"].status == "running"
     assert rows["running"].activity == "reading"
     assert rows["running"].prompt == "go and read"
@@ -4641,7 +4626,7 @@ def test_set_subagent_details_reads_ONE_pass_and_publishes_the_same_fields() -> 
     assert rows["running"].model_label == "test/child"
     # The child's age comes off the pass's ``ChildInfo``, not the row's default.
     assert rows["running"].elapsed_s is not None
-    assert rows["settled"].label == "Settler"
+    assert rows["settled"].label == "settler"
     assert rows["settled"].status == "completed"
     assert rows["settled"].result_text == "review posted"
     assert rows["settled"].activity == ""

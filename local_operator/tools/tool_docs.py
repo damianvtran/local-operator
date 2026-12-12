@@ -1133,10 +1133,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "or model=provider/id for an exact per-run pin; never combine with effort. "
             "Exact picks require model_choice=model and validate catalogue/credentials "
             "before launch. Inherit is available in operator mode too. "
-            "Leave unused optional fields absent, especially effort.\n"
-            "- ``label``: plain-words display name (any language), e.g. "
-            "'Media baseline check' — not a slug; later addressing "
-            "resolves either form."
+            "Leave unused optional fields absent, especially effort."
         ),
     ),
     # -- item-7 notes (failure semantics + the system-prompt cuts) ----------

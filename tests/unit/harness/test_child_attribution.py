@@ -369,13 +369,11 @@ async def test_jobs_ops_list_renders_the_idle_clause(iso) -> None:
     result = await execute_jobs("c", {"op": "list"}, None, None, ctx_for(parent))
     text = body(result)
     assert "idle 5s" in text
-    # Launch normalization (#5163) renders the slug "hung-lane" as the
-    # natural label "Hung lane" on every surface; pin the rendered form.
-    assert "Hung lane" in text
+    assert "hung-lane" in text
     # D7: the clause sits with the columns, BEFORE the label, so a scanning eye
     # finds it in the same region as status/age rather than past a variable label.
-    row = next(line for line in text.splitlines() if "Hung lane" in line)
-    assert row.index("idle 5s") < row.index("Hung lane")
+    row = next(line for line in text.splitlines() if "hung-lane" in line)
+    assert row.index("idle 5s") < row.index("hung-lane")
     await asyncio.wait_for(parent.dispose(), timeout=30)
 
 
@@ -406,18 +404,17 @@ async def test_jobs_list_keeps_labels_aligned_when_a_clause_is_present(iso) -> N
     assert any("idle 5s" in line for line in lines), lines
     assert any("idle" not in line for line in lines), lines
     # Compare the LABEL starts themselves: "lane" sits at a different offset inside
-    # "Hung lane" and "Fresh lane", so searching for it would compare the wrong
-    # columns and hide exactly the shear this cell exists to catch. (Rendered
-    # labels are the launch-normalized natural forms, per #5163.)
+    # "hung-lane" and "fresh-lane", so searching for it would compare the wrong
+    # columns and hide exactly the shear this cell exists to catch.
     starts = {
         next(ln for ln in lines if label in ln).index(label)
-        for label in ("Hung lane", "Fresh lane")
+        for label in ("hung-lane", "fresh-lane")
     }
     assert len(starts) == 1, lines
     # D7 is still satisfied on the row that has one: the clause sits before the
     # label, by exactly the cell's own gap.
-    overdue_line = next(ln for ln in lines if "Hung lane" in ln)
-    assert overdue_line.index("Hung lane") - overdue_line.index("idle 5s") == len("idle 5s") + 2
+    overdue_line = next(ln for ln in lines if "hung-lane" in ln)
+    assert overdue_line.index("hung-lane") - overdue_line.index("idle 5s") == len("idle 5s") + 2
     await asyncio.wait_for(parent.dispose(), timeout=30)
 
 
@@ -1435,7 +1432,7 @@ async def test_real_pause_delivery_matches_roster_and_has_single_clause_separato
         job = job_of(parent, job_id)
         assert job.status == "cancelled" and job.death_cause == "child-paused"
         delivery = Session._job_result_message(job_id, "", job).details["text"]
-        assert delivery.startswith("background job 'Paused coder' paused — ")
+        assert delivery.startswith("background job 'paused-coder' paused — ")
         assert "cancelled" not in delivery and "killed" not in delivery
         assert ". —" not in delivery and "\n" not in delivery
         assert "last completed step: bash: Writing recoverable child work" in delivery

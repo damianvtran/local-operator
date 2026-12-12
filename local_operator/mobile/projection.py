@@ -52,7 +52,6 @@ from local_operator.harness.hub_receipts import (
 from local_operator.harness.jobs import (
     JOB_RESULT_MESSAGE_TYPE,
     JOB_RESULT_STATUSES,
-    humanize_subagent_label,
     model_fallback_badge,
 )
 from local_operator.harness.message_types import (
@@ -4098,13 +4097,8 @@ class ProjectionFold:
         elif isinstance(event, SteeringDeliveredEvent):
             p.queued_count = max(0, p.queued_count - event.count)
         elif isinstance(event, SubagentStartEvent):
-            # Humanized at this render boundary so a legacy kebab label
-            # persisted before launch normalization still reads as a name;
-            # idempotent on already-natural labels.
             self._subagents[event.job_id] = SubagentRow(
-                job_id=event.job_id,
-                label=humanize_subagent_label(event.label or "") or event.label,
-                status="running",
+                job_id=event.job_id, label=event.label, status="running"
             )
             self._subagent_started_at[event.job_id] = time.monotonic()
         elif isinstance(event, SubagentProgressEvent):
@@ -4117,10 +4111,7 @@ class ProjectionFold:
         elif isinstance(event, SubagentEndEvent):
             row = self._subagents.get(event.job_id)
             if row is None:
-                row = SubagentRow(
-                    job_id=event.job_id,
-                    label=humanize_subagent_label(event.label or "") or event.label,
-                )
+                row = SubagentRow(job_id=event.job_id, label=event.label)
                 self._subagents[event.job_id] = row
             row.status = event.status  # type: ignore[assignment] — Literal matches
             row.progress = ""
@@ -4926,13 +4917,10 @@ class ProjectionFold:
             lifecycle = roster.get(node.job_id)
             row = self._subagents.get(node.job_id)
             if row is None:
-                row = SubagentRow(
-                    job_id=node.job_id,
-                    label=humanize_subagent_label(node.label or "") or node.label,
-                )
+                row = SubagentRow(job_id=node.job_id, label=node.label)
                 self._subagents[node.job_id] = row
             else:
-                row.label = humanize_subagent_label(node.label or "") or node.label
+                row.label = node.label
             row.parent_job_id = node.parent_job_id
             row.session_id = node.session_id
             # Compacted preview only — see SUBAGENT_PROMPT_PREVIEW_CHARS. The
@@ -4951,10 +4939,7 @@ class ProjectionFold:
             row.effort = node.effort
             # Preserve #298's ancestor_ids feature on the O(children) path.
             lineage = ancestors(node.job_id)
-            row.ancestors = [
-                humanize_subagent_label(ancestor.label or "") or ancestor.label
-                for ancestor in lineage
-            ]
+            row.ancestors = [ancestor.label for ancestor in lineage]
             row.ancestor_ids = [ancestor.job_id for ancestor in lineage]
             row.child_ids = [child.job_id for child in children.get(node.job_id, [])]
             row.peer_ids = [

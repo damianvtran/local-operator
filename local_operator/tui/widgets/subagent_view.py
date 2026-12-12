@@ -79,11 +79,7 @@ from local_operator.harness.hub_receipts import (
     hub_receipt_marker,
     hub_receipt_stamped,
 )
-from local_operator.harness.jobs import (
-    CANCELLED_BEFORE_START,
-    TRAJECTORY_SEQ_KEY,
-    humanize_subagent_label,
-)
+from local_operator.harness.jobs import CANCELLED_BEFORE_START, TRAJECTORY_SEQ_KEY
 from local_operator.harness.message_types import HUB_MESSAGE_TYPE
 from local_operator.harness.rows import is_harness_chrome, is_harness_notice_row
 from local_operator.harness.types import FAULT_KEY, INTERRUPTED_FAULTS
@@ -2364,14 +2360,7 @@ class SubagentView(Vertical):
             # initial tail read itself, because ``on_mount`` — the other
             # place that read starts — has already run for this page.
             self._reset_history(transcript_directory)
-        # Humanized here so the breadcrumb, title and dock row name this
-        # child the same natural way; a job-id fallback is left untouched.
-        _raw_label = strip_control_sequences(label or "")
-        self._label = (
-            (humanize_subagent_label(_raw_label) or _raw_label)
-            if label
-            else strip_control_sequences(job_id)
-        )
+        self._label = strip_control_sequences(label or job_id)
         self._status = status
         self._queued = queued
         # A cut-off reads as ``interrupted`` on the job row (that is the only
@@ -4062,11 +4051,6 @@ class SubagentView(Vertical):
         if self._breadcrumb_key != breadcrumb_key:
             self._breadcrumb_key = breadcrumb_key
             breadcrumb = "Conversation"
-            # Ancestors arrive display-ready: authored labels were
-            # normalized at launch, and a follower's snapshot node
-            # merges its agent/id fallback into the label. Re-humanizing
-            # here would capitalize those manufactured fallbacks
-            # ("orchestrator" -> "Orchestrator"); render verbatim.
             if self._ancestors:
                 breadcrumb += " > " + " > ".join(self._ancestors)
             breadcrumb += " > " + self._label

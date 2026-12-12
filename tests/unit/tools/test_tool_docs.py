@@ -960,11 +960,7 @@ MEASURED_TOKENS: dict[str, int] = {
     "artifact_data": 836,
     # RE-MEASURED (PR #4837, concise delegation wording): 616 -> 602 (-14
     # tokens from tightening the ``task`` tool description).
-    # RE-MEASURED (#5163, natural subagent labels): 602 -> 632 (+30). The
-    # delta is the ``label`` plain-words guidance bullet in
-    # ``TOOL_NOTES["task"]`` (token-budget trim round: guidance kept,
-    # cost re-measured here rather than trimmed away); ``agent`` unmoved.
-    "task": 632,
+    "task": 602,
     # 485 -> 779 (#2521, team-member model tier / reasoning effort): the whole
     # delta is the new ``overrides`` parameter, and it is SCHEMA rather than
     # prose — the same arm renders the doc back at 485 when that property and its
@@ -1076,10 +1072,7 @@ MEASURED_TOKENS: dict[str, int] = {
 #: the same -14 description trim as the canonical arm; ``agent`` stays 1718.
 #: RE-MEASURED (lean wire schemas): ``agent`` 1718 -> 1535 (-183), terse
 #: parameter descriptions on ``AgentParams`` + ``_effort_pin_description``.
-#: RE-MEASURED (#5163, natural subagent labels): ``task`` 750 -> 780 (+30),
-#: the same ``label`` plain-words guidance bullet as the canonical arm;
-#: ``agent`` stays 1535.
-TIER_ARM_TOKENS: dict[str, int] = {"agent": 1535, "task": 780}
+TIER_ARM_TOKENS: dict[str, int] = {"agent": 1535, "task": 750}
 
 
 async def _noop_execute(*_args: Any, **_kwargs: Any) -> ToolResult:

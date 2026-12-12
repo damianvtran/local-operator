@@ -57,9 +57,6 @@ from pydantic_core import (
 
 from local_operator.harness.intent import ACTIVITY_RESPONDING, ACTIVITY_THINKING
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY as _TRAJECTORY_SEQ_KEY
-from local_operator.harness.jobs import (
-    humanize_subagent_label as _humanize_subagent_label,
-)
 from local_operator.harness.jobs import roster_expired as _roster_expired
 from local_operator.harness.subagent import TRAJECTORY_CAP as _TRAJECTORY_CAP
 from local_operator.harness.types import (
@@ -3571,19 +3568,12 @@ class JobState(BaseModel):
                 descendants.append(FrontendUsage.model_validate(component))
             elif isinstance(component, Usage):
                 descendants.append(FrontendUsage.model_validate(component.model_dump(mode="json")))
-        # Humanize the stored LABEL here, at the wire boundary: a legacy
-        # job restored from disk can still carry its pre-normalization
-        # slug, and the desktop renders this field verbatim. Only the
-        # label is humanized — the agent fallback is a role name and
-        # must not be capitalized into a display name.
-        _raw_label = str(getattr(job, "label", "") or "")
-        _shown_label = _humanize_subagent_label(_raw_label) or _raw_label
         value = cls(
             id=str(getattr(job, "id", "") or ""),
             type=str(getattr(job, "type", "") or ""),
             status=str(getattr(job, "status", "running") or "running"),
             queued=bool(getattr(job, "queued", False)),
-            label=_shown_label or str(getattr(job, "agent", "") or ""),
+            label=str(getattr(job, "label", "") or getattr(job, "agent", "") or ""),
             agent=str(getattr(job, "agent", "") or ""),
             intent=str(getattr(job, "intent", "") or ""),
             latest_details=details,
@@ -6836,7 +6826,7 @@ class SnapshotSubagentComms:
     def _node_for(job: JobState) -> Any:
         return SimpleNamespace(
             job_id=job.id,
-            label=_humanize_subagent_label(job.label or "") or job.agent or job.id,
+            label=job.label or job.agent or job.id,
             parent_job_id=job.parent_job_id,
             session_id=job.session_id,
             session_dir=_snapshot_session_dir(job),
@@ -7079,20 +7069,13 @@ def _derived_dir_belongs_to(directory: Path, label: str, agent_role: str) -> boo
         marked_agent = payload.get("agent")
         # Both sides must be non-empty and equal. A node missing its own
         # identity cannot be proven to own anything either, so it is refused
-        # by the same conjunction rather than by a separate branch. Labels
-        # compare humanized on BOTH sides: a marker stamped before launch
-        # normalization carries the kebab slug, while the node now carries
-        # the natural name — the same child, spelled two ways.
-        marked_human = (
-            _humanize_subagent_label(marked_label) if isinstance(marked_label, str) else ""
-        )
+        # by the same conjunction rather than by a separate branch.
         verdict = bool(
             label
             and agent_role
             and isinstance(marked_label, str)
             and isinstance(marked_agent, str)
-            and marked_human
-            and marked_human == _humanize_subagent_label(label)
+            and marked_label == label
             and marked_agent == agent_role
         )
     # Only a decided verdict about well-formed CONTENT reaches the memo.
@@ -10877,12 +10860,7 @@ class FrontendStateStore:
                 row = JobState(
                     id=node.job_id,
                     type="task",
-                    # Graph nodes rebuilt from the durable file can still
-                    # carry a pre-normalization slug; humanize at this
-                    # read boundary (identity comparisons elsewhere already
-                    # tolerate both spellings). Fall back to the raw value
-                    # only when it humanizes to nothing.
-                    label=_humanize_subagent_label(node.label or "") or node.label,
+                    label=node.label,
                     status=getattr(node, "status", "gone"),
                     restored=True,
                     prompt=getattr(node, "prompt", ""),

@@ -433,7 +433,7 @@ def test_a_row_says_when_the_child_it_names_has_a_level_under_it() -> None:
     compare two lists.
     """
     parent = Job("j1", "review-301-r2", progress="auditing merged MRs")
-    assert "Review 301 r2 ⊞3" in _plain(parent, 120, children=3)
+    assert "review-301-r2 ⊞3" in _plain(parent, 120, children=3)
     # A leaf, and a count nobody knows, both say nothing.
     assert "⊞" not in _plain(Job("j2", "docs sweep", progress="auditing merged MRs"), 120)
     assert "⊞" not in _plain(parent, 120)
@@ -464,7 +464,7 @@ def test_the_mark_is_reserved_before_the_name_so_it_cannot_be_cut_away() -> None
     assert rows[0].index("$") == rows[1].index("$"), rows
     narrow = _plain(Job("j1", "review-301-r2", progress="auditing merged MRs"), 30, children=3)
     assert "⊞3" in narrow, narrow  # the mark stays
-    assert "Review 301 r2" not in narrow, narrow  # it is the NAME that yielded
+    assert "review-301-r2" not in narrow, narrow  # it is the NAME that yielded
     assert cell_len(narrow) <= 30
 
 
@@ -506,7 +506,7 @@ def test_a_pinned_child_off_its_model_wears_the_fallback_marker_on_the_label() -
         model_label="deepseek/deepseek-flash",
     )
     text = _plain(off_pin, 120)
-    assert "Round1 designer ⚠" in text, text
+    assert "round1-designer ⚠" in text, text
     assert cell_len(text) <= 120
 
     # The ink itself: the glyph carries `warning`, the name keeps the label's
@@ -529,7 +529,7 @@ def test_a_pinned_child_off_its_model_wears_the_fallback_marker_on_the_label() -
         for span in row.spans
     }
     marker_ink = inks.get("⚠")
-    label_ink = inks.get("Round1 designer")
+    label_ink = inks.get("round1-designer")
     assert marker_ink is not None, [str(s.style) for s in row.spans]
     assert marker_ink.name == theme_mod.semantic_color("warning")
     assert label_ink is not None and label_ink.name == theme_mod.semantic_color("fg")

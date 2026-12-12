@@ -75,7 +75,6 @@ from typing import (
 # Moving a marker INTO this file is therefore never the fix -- see
 # ``harness/message_types.py``.
 from local_operator.harness.intent import DelegatedInput, delegated_input_from
-from local_operator.harness.jobs import humanize_subagent_label
 from local_operator.harness.message_types import (
     HUB_MESSAGE_TYPE,
     PEER_MESSAGE_MESSAGE_TYPE,
@@ -2090,32 +2089,11 @@ class SubagentComms:
             if allowed is not None and target not in allowed:
                 return [], f"not your subagent: {target!r}"
             return [target], None
-        # Tiered label matching. Tier 1 is exact: a record whose stored
-        # label IS the target wins outright, and the ambiguity/live-twin
-        # logic below applies within that exact set unchanged — two
-        # settled records spelled ``media-implementation`` and ``Media
-        # implementation`` stay distinct under their own spellings.
-        # Tier 2 is the humanized-equivalence fallback (a parent still
-        # addressing by the slug it originally chose, while the stored
-        # label is the natural name): it runs ONLY when tier 1 found
-        # nothing and the humanized target is non-empty, so a
-        # separators-only target (``___``) can never match records
-        # labelled ``""``/``"---"``, and a live natural-named child can
-        # never shadow an exact settled match. Within tier 2 the same
-        # live-twin/ambiguity rules apply.
-        human_target = humanize_subagent_label(target)
         matches = [
             job_id
             for job_id, record in self._records.items()
             if record.label == target and (allowed is None or job_id in allowed)
         ]
-        if not matches and human_target:
-            matches = [
-                job_id
-                for job_id, record in self._records.items()
-                if humanize_subagent_label(record.label or "") == human_target
-                and (allowed is None or job_id in allowed)
-            ]
         if len(matches) > 1:
             # A resumed child reuses its label, so the stopped record and its
             # continuation both match. Only one of them can be running, and a
@@ -2132,14 +2110,7 @@ class SubagentComms:
             return [], f"label {target!r} is ambiguous: {', '.join(matches)}"
         if len(matches) == 1:
             return matches, None
-        # Scope refusal mirrors the tiering above: an exact label outside
-        # the caller's subtree is ``not your subagent`` (never ``unknown``),
-        # and the humanized fallback respects scope the same way.
-        if allowed is not None and any(
-            r.label == target
-            or (human_target and humanize_subagent_label(r.label or "") == human_target)
-            for r in self._records.values()
-        ):
+        if allowed is not None and any(r.label == target for r in self._records.values()):
             return [], f"not your subagent: {target!r}"
         return [], f"unknown subagent {target!r}"
 

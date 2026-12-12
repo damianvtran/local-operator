@@ -297,12 +297,7 @@ async def test_children_that_settle_mid_turn_are_delivered_after_it(
         jobs = [job for job in parent.jobs.list() if job.type == "task"]
         assert len(jobs) == 2
         await _wait_until(lambda: len(provider.deliveries) == 2)
-        # The delivery rows carry the STORED labels: authored "a"/"b" were
-        # normalized to plain words at launch (wave-1 semantics, cf.
-        # test_launch_subagent's "background job 'Sub'" pin), so the row
-        # for child a reads 'A'. This test pins delivery timing, not the
-        # spelling, so the expectation follows the stored label.
-        assert sorted("'A'" in d for d in provider.deliveries) == [False, True]
+        assert sorted("'a'" in d for d in provider.deliveries) == [False, True]
         # 3. No child folded a per-token event into its own (unobserved) store,
         # while its boundaries still folded (spend/outcome depend on them).
         assert "message_update" not in folded

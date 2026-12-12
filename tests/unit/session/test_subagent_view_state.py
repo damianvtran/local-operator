@@ -266,66 +266,6 @@ def test_a_derived_path_is_refused_unless_the_directory_proves_ownership(
     assert SnapshotSubagentComms([wired]).session_dir_of("wired") == bare
 
 
-def test_a_legacy_kebab_marker_still_proves_ownership_for_a_natural_label(
-    tmp_path, monkeypatch
-) -> None:
-    """Bridge across the launch-normalization change: a marker stamped
-    before it carries the slug, the node now carries plain words — same
-    child, two spellings, ownership still proves. A genuinely different
-    label under either spelling still refuses."""
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
-    sessions = tmp_path / "sessions"
-    mine_dir = sessions / "abababababab"
-    mine_dir.mkdir(parents=True)
-    (mine_dir / "origin.json").write_text(
-        json.dumps({"origin": "subagent", "label": "media-implementation", "agent": "coder"}),
-        encoding="utf-8",
-    )
-    mine = JobState(
-        id="mine",
-        type="task",
-        session_id="abababababab",
-        label="Media implementation",
-        agent_role="coder",
-    )
-    comms = SnapshotSubagentComms([mine])
-    assert comms.session_dir_of("mine") == mine_dir
-    mine_node = comms.node("mine")
-    assert mine_node is not None
-    assert mine_node.label == "Media implementation"
-
-    other_dir = sessions / "cdcdcdcdcdcd"
-    other_dir.mkdir(parents=True)
-    (other_dir / "origin.json").write_text(
-        json.dumps({"origin": "subagent", "label": "media-implementation", "agent": "coder"}),
-        encoding="utf-8",
-    )
-    other = JobState(
-        id="other",
-        type="task",
-        session_id="cdcdcdcdcdcd",
-        label="Reference upload design",
-        agent_role="coder",
-    )
-    assert SnapshotSubagentComms([other]).session_dir_of("other") is None
-
-
-def test_a_legacy_kebab_job_label_renders_in_plain_words_on_the_node() -> None:
-    """A pre-normalization runtime still sends the slug on the wire; the
-    follower's node humanizes it at projection (id fallback untouched)."""
-    comms = SnapshotSubagentComms(
-        [
-            JobState(id="legacy", type="task", label="media-implementation"),
-            JobState(id="bare", type="task"),
-        ]
-    )
-    legacy_node = comms.node("legacy")
-    bare_node = comms.node("bare")
-    assert legacy_node is not None and bare_node is not None
-    assert legacy_node.label == "Media implementation"
-    assert bare_node.label == "bare"
-
-
 def test_a_missing_marker_is_not_memoised_as_a_verdict(tmp_path, monkeypatch) -> None:
     """The ownership verdict is cached, so a child that is still STARTING
     must not be pinned as unusable.
@@ -710,17 +650,6 @@ def test_a_never_resumed_child_carries_its_launch_row_without_a_comms_record(tmp
     assert job.launch_message_id == "subagent-launch:j1"
     node = SnapshotSubagentComms([job]).node("j1")
     assert node is not None and node.launch_message_id == "subagent-launch:j1"
-
-
-def test_from_job_humanizes_a_legacy_slug_label() -> None:
-    """Restored legacy jobs carry the pre-normalization slug on the job;
-    ``from_job`` is the wire boundary the desktop renders verbatim, so
-    the natural form is stamped here. The agent fallback (a role name)
-    is NOT humanized into a display name."""
-    job = JobState.from_job(SimpleNamespace(id="j1", type="task", label="media-implementation"))
-    assert job.label == "Media implementation"
-    roled = JobState.from_job(SimpleNamespace(id="j2", type="task", label="", agent="coder"))
-    assert roled.label == "coder"
 
 
 def test_an_older_owner_without_launch_fields_degrades_rather_than_crashing() -> None:

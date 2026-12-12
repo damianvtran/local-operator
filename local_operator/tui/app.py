@@ -44178,11 +44178,7 @@ class OperatorApp(App[None]):
         progress = details.get("progress") if isinstance(details, Mapping) else ""
         view.show(
             job_id=job_id,
-            # No job-id manufacture here: an empty label stays empty and
-            # the page falls back to the raw id itself (show()). Passing
-            # the id as if it were a label got it humanized into a
-            # capitalized pseudo-name the roster never shows.
-            label=str(getattr(job, "label", "") or getattr(node, "label", "")),
+            label=str(getattr(job, "label", "") or getattr(node, "label", "") or job_id),
             # A swept job reads as `gone`, not as `running`: the row it was
             # opened from has been evicted from the ledger, and claiming the
             # child is still working would be the one wrong answer.
@@ -44515,14 +44511,6 @@ class OperatorApp(App[None]):
             # A relaunch keeps its predecessor's label (`comms.resume` passes
             # `record.label`), so the hint is the truth the roster will confirm.
             label = self._child_label_hints.get(job_id, "")
-        # No humanizing here, deliberately: this value may already be a
-        # manufactured fallback merged upstream (a snapshot node's agent
-        # role or job id, or a relaunch hint copied from an earlier
-        # _composer_target_label result). Authored labels were
-        # normalized at launch (harness/subagent.py) and legacy slugs at
-        # the wire/node boundaries, so humanizing again here would
-        # capitalize role/id fallbacks ("reviewer" -> "Reviewer") that
-        # every other surface renders raw.
         return strip_control_sequences(label or job_id)
 
     def _child_composer_text(self, msg: Any) -> str:

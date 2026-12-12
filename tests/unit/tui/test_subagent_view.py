@@ -4027,7 +4027,7 @@ async def test_the_title_names_a_non_default_role_and_the_effort_tier() -> None:
         assert "hi" in wide
         # Role rides the breadcrumb (before the label); effort rides the status
         # group (after the state word), which is where the band puts it too.
-        assert wide.index("Scout") < wide.index("Budget Retry")
+        assert wide.index("Scout") < wide.index("BudgetRetry")
         assert wide.index("running") < wide.index(" hi")
 
 
