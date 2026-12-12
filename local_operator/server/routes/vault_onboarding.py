@@ -45,6 +45,21 @@ class VaultOnboardingResult(BaseModel):
     setup: Literal["available", "identity_binding_unavailable", "unsupported", "not_applicable"]
 
 
+class VaultGuidedOnboardingResult(BaseModel):
+    """Display-only snapshot. Neither flag authorizes setup, device trust or access."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: Literal[2]
+    account_id: str
+    workspaces: list[VaultOnboardingWorkspace]
+    tenant_id: str | None
+    state: Literal["select_workspace", "paused", "unavailable", "guided_readiness"]
+    setup: Literal["unavailable"]
+    guided_admissible: bool
+    starts_enabled: bool
+
+
 def refuse(status: int, code: str, message: str) -> NoReturn:
     raise HTTPException(status, {"code": code, "message": message}, headers=NO_STORE) from None
 
@@ -55,6 +70,17 @@ def _unknown_profile() -> NoReturn:
 
 def _signin_required() -> NoReturn:
     refuse(401, "signin_required", "Sign in to Radient to read Vault onboarding")
+
+
+def _account_changed() -> NoReturn:
+    refuse(409, "account_changed", "The signed-in Radient account changed")
+
+
+def _rate_limited(retry_after: str | None) -> NoReturn:
+    headers = NO_STORE.copy()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    raise HTTPException(429, {"code": "rate_limited"}, headers=headers) from None
 
 
 def _workspaces(memberships: Any) -> list[VaultOnboardingWorkspace]:
@@ -128,13 +154,22 @@ async def _local_bearer(config_dir: Path) -> str:
 
 
 def _read(
-    config_dir: Path, bearer: str, expected_account_id: str, tenant_id: str | None
-) -> VaultOnboardingResult:
+    config_dir: Path,
+    bearer: str,
+    expected_account_id: str,
+    tenant_id: str | None,
+    *,
+    guided: bool = False,
+) -> VaultOnboardingResult | VaultGuidedOnboardingResult:
     import requests
 
     from local_operator.clients._http import APIError
     from local_operator.env import DEFAULT_RADIENT_API_BASE_URL
-    from local_operator.vault_agent.client import VaultClient
+    from local_operator.vault_agent.client import (
+        VaultClient,
+        guided_retry_after,
+        unique_object,
+    )
 
     base = DEFAULT_RADIENT_API_BASE_URL
     headers = {"Authorization": f"Bearer {bearer}", "Cache-Control": "no-cache, no-store"}
@@ -145,11 +180,13 @@ def _read(
         profile = session.get(f"{base}/me", headers=headers, timeout=10.0, allow_redirects=False)
         if profile.status_code == 401:
             _signin_required()
+        if guided and profile.status_code == 429:
+            _rate_limited(guided_retry_after(profile.headers.get("Retry-After")))
         if profile.status_code != 200:
             _unknown_profile()
         # Bind identity AND effective memberships to this one /me snapshot;
         # cached account labels or a second credential selection can disagree.
-        body = profile.json()
+        body = profile.json(object_pairs_hook=unique_object) if guided else profile.json()
         result = body.get("result") if isinstance(body, dict) else None
         if not isinstance(result, dict):
             _unknown_profile()
@@ -159,38 +196,74 @@ def _read(
         if not is_account_id(identity_id) or not is_account_id(account_id):
             _unknown_profile()
         if identity_id != expected_account_id or account_id != expected_account_id:
-            refuse(409, "account_changed", "The signed-in Radient account changed")
+            _account_changed()
 
         workspaces = _workspaces(result.get("memberships"))
-        if tenant_id is None:
-            if len(workspaces) != 1:
-                return VaultOnboardingResult(
-                    version=1,
-                    account_id=expected_account_id,
-                    workspaces=workspaces,
-                    tenant_id=None,
-                    state="select_workspace" if workspaces else "unavailable",
-                    setup="not_applicable",
-                )
+        if guided:
+            # /me can supply uppercase UUIDs; the guided wire accepts only the
+            # canonical spelling. Keep legacy selection and receipt bytes intact.
+            for org in workspaces:
+                org.tenant_id = org.tenant_id.lower()
+            if tenant_id is not None:
+                tenant_id = tenant_id.lower()
+        if tenant_id is None and len(workspaces) == 1:
             tenant_id = workspaces[0].tenant_id
-        elif not any(org.tenant_id == tenant_id for org in workspaces):
+        elif tenant_id is not None and not any(org.tenant_id == tenant_id for org in workspaces):
             refuse(404, "not_found", "Workspace not found")
+
+        # /me is not a Console session bootstrap. Even an unexpected Set-Cookie
+        # must never supplement or replace the protected person bearer.
+        session.cookies.clear()
+        client = VaultClient(
+            base_url=base, bearer_headers=headers, secrets=[bearer], request=session.request
+        )
+        picker = tenant_id is None and bool(workspaces)
+        if guided:
+            # Ordinary status may write a freeze. Never probe it, even on an
+            # older server, an ambiguous workspace or a refused readiness read.
+            snapshot = VaultGuidedOnboardingResult(
+                version=2,
+                account_id=expected_account_id,
+                workspaces=workspaces,
+                tenant_id=tenant_id,
+                state="select_workspace" if picker else "unavailable",
+                setup="unavailable",
+                guided_admissible=False,
+                starts_enabled=False,
+            )
+            if tenant_id is None:
+                return snapshot
+            local = _local_device_state(config_dir)
+            if local != "absent":
+                return snapshot.model_copy(update={"state": local})
+            try:
+                starts = client.guided_readiness(tenant_id)
+            except APIError as exc:
+                if exc.status_code == 401:
+                    _signin_required()
+                if exc.status_code == 429:
+                    _rate_limited(exc.details.get("retry_after"))
+                return snapshot
+            return snapshot.model_copy(
+                update={
+                    "state": "guided_readiness",
+                    "guided_admissible": True,
+                    "starts_enabled": starts,
+                }
+            )
 
         receipt = VaultOnboardingResult(
             version=1,
             account_id=expected_account_id,
             workspaces=workspaces,
             tenant_id=tenant_id,
-            state="unavailable",
+            state="select_workspace" if picker else "unavailable",
             setup="not_applicable",
         )
-        # /me is not a Console session bootstrap. Even an unexpected Set-Cookie
-        # must never supplement or replace the protected person bearer.
-        session.cookies.clear()
+        if tenant_id is None:
+            return receipt
         try:
-            status = VaultClient(
-                base_url=base, bearer_headers=headers, secrets=[bearer], request=session.request
-            ).status(tenant_id)
+            status = client.status(tenant_id)
         except APIError as exc:
             if exc.status_code == 401:
                 _signin_required()
@@ -324,11 +397,25 @@ def _project_status(
 
 
 async def read_onboarding(
-    config_dir: Path, expected_account_id: str, tenant_id: str | None
-) -> VaultOnboardingResult:
+    config_dir: Path, expected_account_id: str, tenant_id: str | None, *, guided: bool = False
+) -> VaultOnboardingResult | VaultGuidedOnboardingResult:
     try:
         bearer = await _local_bearer(config_dir)
-        return await asyncio.to_thread(_read, config_dir, bearer, expected_account_id, tenant_id)
+        result = await asyncio.to_thread(
+            _read, config_dir, bearer, expected_account_id, tenant_id, guided=guided
+        )
+        if isinstance(result, VaultGuidedOnboardingResult):
+            # A logout, account switch or local pause while awaiting the wire
+            # invalidates that display snapshot. Never rotate or retry a login.
+            if await _local_bearer(config_dir) != bearer:
+                _account_changed()
+            if result.guided_admissible:
+                local = await asyncio.to_thread(_local_device_state, config_dir)
+                if local != "absent":
+                    return result.model_copy(
+                        update={"state": local, "guided_admissible": False, "starts_enabled": False}
+                    )
+        return result
     except HTTPException:
         raise
     except Exception:  # noqa: BLE001 - storage/wire faults never disclose private input
