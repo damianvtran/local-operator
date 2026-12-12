@@ -8292,38 +8292,66 @@ def _stored_peek_sentence(session_id: str, peer: str) -> str:
 def _resolve_act_target(
     target: str, peer: str, config_dir: Path
 ) -> tuple[Any | None, tuple[Any, ...]]:
-    """The session plane's ONE id-or-name read, shared by every verb with a target.
+    """Resolve an exact id first; interpret a session name only on the named peer.
 
-    TWO TIERS, in the order of the local resolver's own evidence:
+    An owner/id pair can use a create handout without a listing: it proves that
+    owner holds the id, not that nobody else does. Without that pair, only the
+    ordinary id resolver may establish uniqueness, preserving the wrong-peer
+    receipt for a genuinely unique id. A conversation name is never global.
 
-    * the exact ID first, through ``remote_row_for`` — cache-first, and ONE
-      catalogue read when the cache misses — so an id behaves exactly as it
-      always has: it resolves to the device that HOLDS it, and a ``--peer``
-      that disagrees is reported beside the real one rather than silently
-      obeyed (the Q1 correction);
-    * then, only when no id matched, the pure selector
-      (``peer_rows.select_peer_session``) over the rows THIS ``--peer``
-      reported — "reach the session called <name> on that device". A name is
-      answerable at all only because of this read: the peer's own ops take
-      session ids, and no wire op has ever taken a name.
-
-    Returns ``(row, ())`` resolved, ``(None, candidates)`` ambiguous, and
-    ``(None, ())`` for a miss — the third state the callers render through the
-    family's own unresolved taxonomy (``_pilot_unresolved``).
+    Returns ``(row, ())`` resolved, ``(None, candidates)`` for an ambiguous
+    conversation name, and ``(None, ())`` for a miss. Exact-id and peer-selector
+    ambiguity are typed refusals, not permission to try a different target.
     """
-    from local_operator.session.remote_open import remote_row_for
+    from local_operator.network.peers import resolve_peer
+    from local_operator.network.types import MeshRefusal
+    from local_operator.session import peer_rows as peer_rows_mod
+    from local_operator.session.remote_open import PeerSessionAmbiguous, remote_row_for
 
-    row = remote_row_for(target, config_dir)
+    # Resolve labels through local memberships, not the set of devices that
+    # happen to list this id. One device may have several memberships.
+    owners = {match.device_id for match in resolve_peer(peer, config_dir)}
+    if len(owners) > 1:
+        # i18n: ignore mirrors the relay's existing ambiguous_peer refusal
+        raise MeshRefusal(
+            "ambiguous_peer", f"{peer!r} matches {len(owners)} devices; use the device id"
+        )
+    owner_device = next(iter(owners), "")
+
+    def cached_owner_row() -> Any | None:
+        if not owner_device:
+            return None
+        return next(
+            (
+                row
+                for row in peer_rows_mod.peer_session_holders(target, config_dir)
+                if row.owner_device == owner_device
+            ),
+            None,
+        )
+
+    row = cached_owner_row()
     if row is not None:
         return row, ()
-    from local_operator.session import peer_rows as peer_rows_mod
+    try:
+        row = remote_row_for(target, config_dir)
+    except PeerSessionAmbiguous:
+        # The exact resolver may just have populated the cache with two
+        # holders. Use an actual cached row for the named owner, not a
+        # remembered veto or a different session from the name tier.
+        row = cached_owner_row()
+        if row is None:
+            raise
+    if row is not None:
+        return row, ()
+    if not owner_device:
+        return None, ()
 
-    rows = [
+    rows = (
         candidate
         for candidate in peer_rows_mod.peer_session_rows(config_dir)
-        if str(candidate.owner_device or "") == peer
-        or str(candidate.owner_device_name or "") == peer
-    ]
+        if candidate.owner_device == owner_device
+    )
     return peer_rows_mod.select_peer_session(target, rows)
 
 
@@ -8871,10 +8899,8 @@ async def _pilot_act(
         unreachable_peer_sentence,
     )
 
-    # WHO THE TARGET IS comes from ONE read with two tiers: the exact id
-    # (cache-first and dial-free for a local session, the property the TUI's
-    # guard and the shell's ``--resume`` rely on), then the id-or-name selector
-    # over this peer's rows.
+    # Resolve the target once. An exact owner/id handout need not ring the
+    # catalogue; a name is resolved only within that device's rows.
     row, candidates = await asyncio.to_thread(_resolve_act_target, session_id, peer, config_dir)
     if candidates:
         raise MeshRefusal(
@@ -8963,14 +8989,9 @@ async def _pilot_act(
         row = fresh
     live = bool(str(getattr(row, "live_state", "") or ""))
 
-    # THE DEVICE THE WORK HAPPENS ON, from the row and never from the string typed.
-    # ``--peer`` names where a conversation lives, but it is not what ROUTES this
-    # act — the session id is — so echoing it back as the receipt's answer made a
-    # wrong ``--peer`` invisible: `--peer no-such-device --send <id> hello` answered
-    # ``"peer": "no-such-device"`` with rc 0 while the turn ran on the real peer
-    # (QA round 1, Q1). The row this act has already read is the one place that
-    # answers it, so this costs no second fan-out — the same reason
-    # ``_pilot_peer_block``'s catalogue read stays on the failure paths.
+    # Report the resolved device, not the string typed. The globally unique-id
+    # fallback can still find a different holder, and a successful receipt must
+    # say where the act actually ran (QA round 1, Q1).
     #
     # The typed string is judged by the exact-match rule that failure path already
     # uses (device NAME or device ID, ``_pilot_peer_block``), and when it is neither
@@ -9054,6 +9075,9 @@ async def _pilot_act(
                 session_id,
                 config_dir=config_dir,
                 takeover=_never,
+                # Reopening by bare id here would lose the device the caller
+                # selected (and would re-read a seed-only handout).
+                row=row,
                 # A ONE-SHOT SHELL VIEWER CONSUMES NO ACTION RECEIPT, and saying so
                 # is what makes /goal, /agent and /team work from here: the owner
                 # completes a receipt only when the client did NOT declare it

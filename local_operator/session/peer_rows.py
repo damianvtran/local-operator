@@ -47,6 +47,8 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from dataclasses import replace
+from itertools import count
 from pathlib import Path
 from time import time as _wall_time
 from typing import Any, NamedTuple
@@ -69,18 +71,31 @@ _TTL_S = 20.0
 #: :func:`listing_age_s` rather than letting a read dial inline.
 LISTING_TTL_S = _TTL_S
 
-#: ``config root`` → ``(monotonic read time, rows, unanswered peers, wall-clock
-#: read start in ms)``. The wall-clock half exists for ONE reader,
-#: :func:`listing_read_at_ms`: the inbox forwarder compares it with its own
-#: rows' ``updated_at`` (QA round 2, Q3), which the monotonic clock cannot be
-#: compared with. Keyed by
-#: root so an isolated ``LOCAL_OPERATOR_CONFIG_DIR`` (every test and capture)
-#: cannot read a real install's answer, and module-level so the sidebar's poll
-#: thread and the app's own guard share ONE read rather than two. The unanswered
-#: peers ride in the same entry because they are one answer: the relay reports
-#: the device that did not reply WITH the rows the others did, and a second read
-#: for the second half would be the second staleness rule this module avoids.
-_CACHE: dict[str, tuple[float, tuple[SessionRow, ...], tuple[UnansweredPeer, ...], int]] = {}
+
+@dataclass(frozen=True)
+class ListingSnapshot:
+    """One answer shared by list polls and Open, including routing-only evidence."""
+
+    started: float
+    rows: tuple[SessionRow, ...]
+    unanswered: tuple[UnansweredPeer, ...]
+    # The inbox compares wall-clock read start to its rows' updated_at; the
+    # monotonic clock above is only for TTL.
+    read_at_ms: int
+    # Session id -> previously seen devices not settled by this read. No rows
+    # or old labels ride here: this can veto an ID-only selection, never grant it.
+    unconfirmed: Mapping[str, frozenset[str]] = dataclass_field(default_factory=dict)
+    read_order: int = 0
+    # Failed polls still start the TTL. A later create can add a row, but
+    # only a catalogue answer can back that row's bare-id uniqueness.
+    has_catalogue: bool = False
+
+
+# Keyed by config root; a poll and Open share one publication, never a second
+# discovery or a separate freshness rule for the routing evidence.
+_CACHE: dict[str, ListingSnapshot] = {}
+_READ_ORDER = count(1)
+_CACHE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -97,12 +112,11 @@ class TeamRestorePull:
 
 
 _TYPED_PULLS: dict[str, TeamRestorePull] = {}
-_TYPED_LOCK = threading.Lock()
 
 
 def take_team_restore_pull(root: Path, rows: object) -> TeamRestorePull | None:
     """Each genuine pull authorizes one attempt, even across local watchers."""
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         pull = _TYPED_PULLS.get(str(root))
         if pull is None or not pull.claims or pull.listing is not rows or pull.attempted:
             return None
@@ -114,7 +128,7 @@ def current_team_restore_pull(
     root: Path, pull: TeamRestorePull, *, session_id: str, holder: str
 ) -> bool:
     """A newer read or an independently observed conflict can veto, not grant."""
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         return _TYPED_PULLS.get(str(root)) is pull and not any(
             row.id == session_id and row.owner_device != holder for row in pull.listing
         )
@@ -135,19 +149,19 @@ class HeldTeamRestoreView(NamedTuple):
 def held_team_restore_view(root: Path, session_id: str, issuer: str) -> HeldTeamRestoreView:
     """Peek at exact VIEW evidence; no answer from the issuer is not a denial."""
     key = str(root)
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         cached, pull = _CACHE.get(key), _TYPED_PULLS.get(key)
         if cached is None:
             return HeldTeamRestoreView()
         if pull is not None and (session_id, issuer) in pull.refused_views:
             return HeldTeamRestoreView(denied=True)
-        fresh = time.monotonic() - cached[0] < _TTL_S
-        rows = [row for row in cached[1] if row.id == session_id]
-        if (fresh or cached[0] == float("-inf")) and any(
+        fresh = time.monotonic() - cached.started < _TTL_S
+        rows = [row for row in cached.rows if row.id == session_id]
+        if (fresh or cached.started == float("-inf")) and any(
             row.owner_device != issuer for row in rows
         ):
             return HeldTeamRestoreView(denied=True)
-        if pull is None or pull.listing is not cached[1]:
+        if pull is None or pull.listing is not cached.rows:
             return HeldTeamRestoreView()
         source = next(
             (
@@ -168,7 +182,7 @@ def held_team_restore_view(root: Path, session_id: str, issuer: str) -> HeldTeam
 
 def refuse_team_restore_view(view: TeamRestoreView) -> None:
     """An explicit refusal supersedes this held snapshot, not a later genuine poll."""
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         view.pull.refused_views.add((view.row.id, view.source.device_id))
 
 
@@ -184,7 +198,7 @@ def _wall_ms() -> int:
 
 def clear_cache() -> None:
     """Forget every cached read. For tests: a fixture's rows must not leak on."""
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         _CACHE.clear()
         _TYPED_PULLS.clear()
 
@@ -238,11 +252,23 @@ def read_listing(
     :func:`peer_session_rows` and :func:`unanswered_peers`, which are now this
     function's two projections.
     """
+    snapshot = read_listing_snapshot(root, now=now, ttl_s=ttl_s, catalog=catalog)
+    return snapshot.rows, snapshot.unanswered
+
+
+def read_listing_snapshot(
+    root: Path | None = None,
+    *,
+    now: float | None = None,
+    ttl_s: float = _TTL_S,
+    catalog: object | None = None,
+) -> ListingSnapshot:
+    """Read the listing and its routing vetoes as a single snapshot."""
     key = "" if root is None else str(root)
     moment = time.monotonic() if now is None else now
     cached = _CACHE.get(key)
-    if cached is not None and ttl_s > 0 and moment - cached[0] < ttl_s:
-        return cached[1], cached[2]
+    if cached is not None and ttl_s > 0 and moment - cached.started < ttl_s:
+        return cached
     return _read_all(root, catalog, moment, key)
 
 
@@ -259,11 +285,11 @@ def listing_age_s(root: Path | None = None, *, now: float | None = None) -> floa
     if cached is None:
         return None
     moment = time.monotonic() if now is None else now
-    return moment - cached[0]
+    return moment - cached.started
 
 
 def cached_listing(
-    root: Path | None = None,
+    root: Path | None = None, *, fresh_only: bool = False
 ) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...]] | None:
     """The cached ``(rows, unanswered)`` for ``root``, or ``None``; a PEEK, never a read.
 
@@ -272,11 +298,22 @@ def cached_listing(
     the entry is stamped with the read's START, so a read that takes the TTL
     lands already stale, and ringing the list for an unchanged answer made the
     open stream's rebuild start the next read, back to back.
+
+    ``fresh_only`` checks the timestamp of the exact snapshot returned. A
+    separate age check could certify stale rows with a concurrent poll's clock.
     """
+    cached = cached_listing_snapshot(root, fresh_only=fresh_only)
+    return (cached.rows, cached.unanswered) if cached is not None else None
+
+
+def cached_listing_snapshot(
+    root: Path | None = None, *, fresh_only: bool = False
+) -> ListingSnapshot | None:
+    """Peek at the exact snapshot Open may route from, without a second read."""
     cached = _CACHE.get("" if root is None else str(root))
-    if cached is None:
+    if cached is None or (fresh_only and time.monotonic() - cached.started >= LISTING_TTL_S):
         return None
-    return cached[1], cached[2]
+    return cached
 
 
 def listing_read_at_ms(root: Path | None, rows: object) -> int | None:
@@ -291,9 +328,9 @@ def listing_read_at_ms(root: Path | None, rows: object) -> int | None:
     :func:`seed_peer_row` reports 0, older than any row.
     """
     cached = _CACHE.get("" if root is None else str(root))
-    if cached is None or cached[1] is not rows:
+    if cached is None or cached.rows is not rows:
         return None
-    return cached[3]
+    return cached.read_at_ms
 
 
 def peer_session_rows(
@@ -305,17 +342,9 @@ def peer_session_rows(
 ) -> tuple[SessionRow, ...]:
     """Every session another device is holding, as rows for THIS device's list.
 
-    ONE ROW PER SESSION, and that is a property of the SESSION rather than of the
-    read (QA round 1, Q1): a session lives on ONE device, and a device that shares
-    two networks with this one is still one device holding it. The relay's fan-out
-    asks every shared network's member table, so a session on such a device is
-    reported once per shared network — two rows for one conversation, four for two
-    — and every reader of this function inherited it (the chat list de-duplicated
-    by accident because it keys rows by id, the search did not, and
-    ``peer_catalogue`` counted memberships instead of sessions). The de-duplication
-    belongs HERE rather than in each reader: this function is the published answer
-    to "what does the mesh hold", and a consumer should not have to know how many
-    networks two devices happen to share.
+    ONE ROW PER (DEVICE, SESSION). A device that shares two networks with this
+    one is still one holder, not two. Conversely, two devices can report the
+    same id; keeping both rows lets a routing caller refuse that ambiguity.
 
     Returns ``()`` — not ``None``, and without raising — for every reason there is
     nothing to show: no network on this device, no relay record, a relay that did
@@ -343,11 +372,8 @@ def unanswered_peers(
     functions read the same cache entry and a caller that asks for both cannot
     see a peer listed and missing at the same instant.
 
-    IT DOES NOT REQUIRE A PRIOR POLL, and that is deliberate:
-    ``peer_session_row`` is cache-only because it sits in front of every
-    ``/resume``, but a selector that answered "no peers are silent" because
-    nobody had polled yet would be the same silent-empty failure this function
-    exists to remove. A cold call reads, exactly as an empty cache makes
+    It does not require a prior poll: "nobody polled yet" is not evidence that
+    every peer answered. A cold call reads, exactly as an empty cache makes
     :func:`peer_session_rows` read.
 
     The result is a peer the relay NAMED as unanswered — nothing here guesses
@@ -358,43 +384,39 @@ def unanswered_peers(
 
 
 def peer_session_row(session_id: str, root: Path | None = None) -> SessionRow | None:
-    """The CACHED row for ``session_id``, or ``None``. Never reads, never dials.
+    """Cache-only existence probe: a row, not a resolution of its owner.
 
-    Deliberately cache-only: this answers "is this id a session on another
-    device", which the resume path asks BEFORE it decides whether to boot a
-    session, and a guard that dialled would put a peer's latency in front of
-    every ``/resume``. It does not even refresh the cache — that is the sidebar
-    poll's job (``peer_session_rows`` on its own cadence), and a miss here is
-    simply a miss: the local path is unchanged either way.
+    Callers that route an operation must inspect every holder, not use this
+    first match. The orphan guard only needs to know there is a cached row.
     """
     cached = _CACHE.get("" if root is None else str(root))
     if cached is None:
         return None
-    for row in cached[1]:
+    for row in cached.rows:
         if row.id == session_id:
             return row
     return None
 
 
 def peer_session_holders(session_id: str, root: Path | None = None) -> list[SessionRow]:
-    """EVERY cached remote row for ``session_id``, one per holding device.
-
-    Cache-only, like :func:`peer_session_row`, which answers "is it remote?"
-    with the FIRST match. A caller about to ACT on the answer — the ``send``
-    tool delivering to the holder without an explicit ``peer`` — needs to know
-    whether that first match is the only one: two devices reporting one id
-    (a stale row after a move, or a collision) is ambiguity it must refuse, not
-    a choice it may make. Rows without an owning device are not a holder
-    anyone could be routed to and are skipped.
-    """
+    """Every cached holder for ``session_id``. Never reads, never dials."""
     cached = _CACHE.get("" if root is None else str(root))
-    if cached is None:
-        return []
+    return session_holders(session_id, cached.rows) if cached is not None else []
+
+
+def session_holders(session_id: str, rows: Iterable[SessionRow]) -> list[SessionRow]:
+    """One remote row per device, from this one listing or cache snapshot.
+
+    Memberships can duplicate a device; two *device IDs* holding the same
+    session (even under the same name) are a conflict, not duplicates.
+    """
     holders: list[SessionRow] = []
     seen: set[str] = set()
-    for row in cached[1]:
-        device = str(row.owner_device or "")
-        if row.id != session_id or not row.is_remote or not device or device in seen:
+    for row in rows:
+        if row.id != session_id or not row.is_remote:
+            continue
+        device = row.owner_device
+        if not device or device in seen:
             continue
         seen.add(device)
         holders.append(row)
@@ -407,15 +429,15 @@ def seed_peer_row(root: Path | None, row: SessionRow) -> None:
     WHY THIS EXISTS (the operator-blocking defect, 2026-10-06). ``/new remote
     <peer>`` is answered by the peer's mint: the id in that reply names a
     conversation that exists. But every other local route resolves ids through
-    the cached listing (``peer_session_row`` above), and a listing read a moment
-    before the create cannot contain the id — so the message sent to the
+    the cached listing (``remote_open``), and a listing read a moment before
+    the create cannot contain the id — so the message sent to the
     just-created conversation was refused with "This conversation no longer
     exists, so your message wasn't sent", and the id resolved only when the
     next federated sidebar read landed. The create's own reply is authoritative
-    local knowledge, so the route that holds it merges the row in here: the very
-    next resolution finds it with zero wire cost (the miss path's live read —
-    ``remote_open.remote_row_for``'s ``ttl_s=0`` — remains the fallback for
-    every id no reply announced).
+    local knowledge, so the route that holds it merges the row in here. Lookups
+    find it without a dial when already owner-bound or backed by a fresh
+    listing. Without either, an ID-only open must discover whether another
+    device also holds that id.
 
     MERGE; A ONE-ROW ENTRY NEVER ANSWERS A LISTING. A cache entry is this
     module's ONE answer about the whole mesh, so it is only ever built from a
@@ -438,14 +460,14 @@ def seed_peer_row(root: Path | None, row: SessionRow) -> None:
     """
     key = "" if root is None else str(root)
     device = str(row.owner_device or "")
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         cached = _CACHE.get(key)
         if cached is None:
             # Wall time 0: a create is not a listing, so this entry may never
             # settle a forwarded row (``listing_read_at_ms``).
-            _CACHE[key] = (float("-inf"), (row,), (), 0)
+            _CACHE[key] = ListingSnapshot(float("-inf"), (row,), (), 0)
             return
-        moment, rows, unanswered, read_at_ms = cached
+        rows = cached.rows
         merged: list[SessionRow] = []
         replaced = False
         for existing in rows:
@@ -457,7 +479,7 @@ def seed_peer_row(root: Path | None, row: SessionRow) -> None:
         if not replaced:
             merged.append(row)
         listing = tuple(merged)
-        _CACHE[key] = (moment, listing, unanswered, read_at_ms)
+        _CACHE[key] = replace(cached, rows=listing)
         pull = _TYPED_PULLS.get(key)
         if pull is not None and pull.listing is rows:
             # Preserve the authenticated claims/attempt of the original read.
@@ -912,20 +934,41 @@ def _chosen_name(row: SessionRow) -> str:
     return "" if name == UNTITLED_CONVERSATION else name
 
 
+def _carry_unconfirmed(
+    previous: ListingSnapshot | None,
+    unanswered: tuple[UnansweredPeer, ...],
+    *,
+    has_reply: bool,
+) -> dict[str, frozenset[str]]:
+    """Keep positive observations a new catalogue did not settle."""
+    if previous is None or (has_reply and not unanswered):
+        return {}
+    # In a genuine reply only a currently visible but unanswered peer can
+    # leave its old observation unsettled. An absent row from an answering
+    # peer is absence *in this visible catalogue*, not proof of disk deletion.
+    # Without the relay's reply, even the current set of visible peers is unknown.
+    silent = {peer.device_id for peer in unanswered}
+    pending = {
+        sid: set(devices & silent if has_reply else devices)
+        for sid, devices in previous.unconfirmed.items()
+    }
+    for row in previous.rows:
+        if row.is_remote and row.owner_device and (not has_reply or row.owner_device in silent):
+            pending.setdefault(row.id, set()).add(row.owner_device)
+    return {sid: frozenset(devices) for sid, devices in pending.items() if devices}
+
+
 def _read_all(
     root: Path | None, catalog: object | None, moment: float, key: str
-) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...]]:
-    """One projection read, cached under ``key``, as ``(rows, unanswered)``.
-
-    The ONE read both public functions hand out. It is a function rather than
-    two because the two halves are one relay answer — a caller that asked for the
-    rows and then for the silent peers must not be able to see two different
-    fan-outs of a mesh that is moving underneath it.
-    """
-    # Taken BEFORE the read: the listing describes the owners no earlier than
-    # this, which is the conservative side for ``listing_read_at_ms``.
+) -> ListingSnapshot:
+    """Publish one relay answer and its routing observations together."""
+    # Sequence at the start, not the finish: two calls can share a clock tick.
+    with _CACHE_LOCK:
+        order = next(_READ_ORDER)
+    # The read start is conservative for ``listing_read_at_ms``.
     read_at_ms = _wall_ms()
-    rows, unanswered, answered = _read(root, catalog)
+    rows, unanswered, replied = _read(root, catalog)
+    answered = replied or frozenset()
     # Only _read's real relay reply can project a typed claim. Include all
     # holders from that same reply, not just those carrying the typed slot.
     typed_rows = (
@@ -944,24 +987,36 @@ def _read_all(
         and (typed := row.remote_team_restore) is not None
         and typed.source.device_id == row.owner_device
     )
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         cached = _CACHE.get(key)
-        if cached is None or moment >= cached[0]:
-            # A slow older read must not restore provenance after a newer one.
-            _CACHE[key] = (moment, rows, unanswered, read_at_ms)
-            previous = _TYPED_PULLS.get(key)
-            # Reachability failure cannot clear an explicit VIEW refusal. A
-            # later genuine answer from that issuer can supersede it as before.
-            refused = (
-                {pair for pair in previous.refused_views if pair[1] not in answered}
-                if previous is not None
-                else set()
-            )
-            if answered or refused:
-                _TYPED_PULLS[key] = TeamRestorePull(rows, claims, answered, refused_views=refused)
-            else:
-                _TYPED_PULLS.pop(key, None)
-    return rows, unanswered
+        if cached is not None and cached.read_order > order:
+            # The initiating Open must not route from a superseded reply either.
+            return cached
+        snapshot = ListingSnapshot(
+            moment,
+            rows,
+            unanswered,
+            read_at_ms,
+            _carry_unconfirmed(cached, unanswered, has_reply=replied is not None),
+            order,
+            # An injected catalogue can also provide rows/silence, without
+            # the real relay's visibility witness used to clear old vetoes.
+            has_catalogue=replied is not None or bool(rows or unanswered),
+        )
+        _CACHE[key] = snapshot
+        previous = _TYPED_PULLS.get(key)
+        # Reachability failure cannot clear an explicit VIEW refusal. A
+        # later genuine answer from that issuer can supersede it as before.
+        refused = (
+            {pair for pair in previous.refused_views if pair[1] not in answered}
+            if previous is not None
+            else set()
+        )
+        if answered or refused:
+            _TYPED_PULLS[key] = TeamRestorePull(rows, claims, answered, refused_views=refused)
+        else:
+            _TYPED_PULLS.pop(key, None)
+        return snapshot
 
 
 def _team_attached(peer_row: object) -> bool | None:
@@ -1157,11 +1212,11 @@ def peer_pid_rows(
 
 def _read(
     root: Path | None, catalog: object | None
-) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], frozenset[str]]:
-    """One projection read; only the local relay can attest a typed pull."""
+) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], frozenset[str] | None]:
+    """Rows, silence, and genuine replies (``None`` without a relay answer)."""
     opened = _open_catalog(root, catalog)
     if opened is None:
-        return (), (), frozenset()
+        return (), (), None
     from local_operator.network.projection import RelayPeerCatalog
 
     snapshot = (
@@ -1171,15 +1226,18 @@ def _read(
     )
     try:
         if snapshot is not None:
-            facts, raw = snapshot()
+            reply = snapshot()
+            if reply is None:
+                return (), (), None
+            facts, raw = reply
         else:
             facts = opened.peers()  # type: ignore[attr-defined]
             raw = opened.rows()  # type: ignore[attr-defined]
         peers = {peer.device_id: peer for peer in facts}
     except Exception:  # noqa: BLE001 - a refused or timed-out relay is no rows
-        return (), (), frozenset()
+        return (), (), None
     if not peers:
-        return (), (), frozenset()
+        return (), (), frozenset() if snapshot is not None else None
     # The membership names for the tooltip's device-AND-network clause, read
     # ONCE per listing (this whole read is TTL-cached above). Guarded on
     # ``root`` because a root-less call is a test's injected-catalogue call and
@@ -1294,7 +1352,7 @@ def _read(
         if not facts.reachable and device_id not in answered
     )
     replied = frozenset(device_id for device_id, facts in peers.items() if facts.reachable)
-    return tuple(rows), unanswered, replied if snapshot is not None else frozenset()
+    return tuple(rows), unanswered, replied if snapshot is not None else None
 
 
 def _network_names(root: Path) -> dict[tuple[str, str], str]:

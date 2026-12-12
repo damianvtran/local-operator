@@ -96,7 +96,9 @@ def _peer_row(session_id: str, *, device: str = NODE2, name: str = "node2", **fi
 
 def _seed_listing(root: Path | None, rows=(), unanswered=()) -> None:
     key = "" if root is None else str(root)
-    peer_rows._CACHE[key] = (time.monotonic(), tuple(rows), tuple(unanswered), 0)  # noqa: SLF001
+    peer_rows._CACHE[key] = peer_rows.ListingSnapshot(  # noqa: SLF001
+        time.monotonic(), tuple(rows), tuple(unanswered), 0
+    )
 
 
 def _rows(view):

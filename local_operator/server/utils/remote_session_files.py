@@ -20,12 +20,15 @@ import hashlib
 import os
 import secrets
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from fastapi import HTTPException
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.network.types import MeshRefusal
+
+if TYPE_CHECKING:
+    from local_operator.resume import SessionRow
 
 #: The download copy's block: RAM stays flat however large the file is.
 COPY_BLOCK = 1024 * 1024
@@ -38,7 +41,13 @@ _PASSIVE_TEXT = frozenset(
 )
 
 
-def _row_for(config_dir: Path, session_id: str) -> Any:
+def _row_for(config_dir: Path, session_id: str, *, owner_device: str = "") -> SessionRow:
+    if owner_device:
+        # Library PATH and digest opens inherit the same exact-owner authority
+        # and the same distinction between an absent owner row and silence.
+        from local_operator.server.utils.desktop_sessions import peer_row
+
+        return peer_row(config_dir, session_id, owner=owner_device)
     from local_operator.session.remote_open import remote_row_for
 
     row = remote_row_for(session_id, config_dir)
@@ -65,7 +74,17 @@ def _unreachable(device: str) -> HTTPException:
     )
 
 
-async def ask(config_dir: Path, session_id: str, **fields: Any) -> tuple[dict[str, Any], Any]:
+class _FileIndexRefusal(MeshRefusal):
+    """The refusal belongs to the row used for dispatch, not a second lookup."""
+
+    def __init__(self, refusal: MeshRefusal, row: SessionRow) -> None:
+        super().__init__(refusal.code, str(refusal))
+        self.row = row
+
+
+async def ask(
+    config_dir: Path, session_id: str, *, owner_device: str = "", **fields: Any
+) -> tuple[dict[str, Any], SessionRow]:
     """One ``peer_session_files`` phase for ``session_id``: ``(detail, catalogue row)``.
 
     Raises :class:`MeshRefusal` with the relay's code; ``KeyError`` when the id is no
@@ -74,16 +93,19 @@ async def ask(config_dir: Path, session_id: str, **fields: Any) -> tuple[dict[st
     from local_operator.network.file_index import INDEX_CLIENT_TIMEOUT_S
     from local_operator.server.utils import desktop_mesh
 
-    row = await asyncio.to_thread(_row_for, config_dir, session_id)
-    detail = await asyncio.to_thread(
-        desktop_mesh._call,  # noqa: SLF001 — the desktop's one relay seam
-        config_dir,
-        "peer_session_files",
-        timeout=INDEX_CLIENT_TIMEOUT_S,
-        peer=row.owner_device,
-        session_id=session_id,
-        **fields,
-    )
+    row = await asyncio.to_thread(_row_for, config_dir, session_id, owner_device=owner_device)
+    try:
+        detail = await asyncio.to_thread(
+            desktop_mesh._call,  # noqa: SLF001 — the desktop's one relay seam
+            config_dir,
+            "peer_session_files",
+            timeout=INDEX_CLIENT_TIMEOUT_S,
+            peer=row.owner_device,
+            session_id=session_id,
+            **fields,
+        )
+    except MeshRefusal as refusal:
+        raise _FileIndexRefusal(refusal, row) from refusal
     return detail, row
 
 
@@ -103,8 +125,8 @@ async def listing(
 
     try:
         detail, row = await ask(config_dir, session_id, phase="list", index=index, query=query)
-    except MeshRefusal as refusal:
-        row = await asyncio.to_thread(_row_for, config_dir, session_id)
+    except _FileIndexRefusal as refusal:
+        row = refusal.row
         device = device_of(row)["name"] or UNNAMED_DEVICE
         if refusal.code == "predates_file_index":
             return {
@@ -132,14 +154,18 @@ async def listing(
     return detail
 
 
-async def _resolve(config_dir: Path, session_id: str, file_id: str) -> tuple[Any, Any, Any]:
+async def _resolve(
+    config_dir: Path, session_id: str, file_id: str, *, owner_device: str = ""
+) -> tuple[Any, Any, Any]:
     """``(blob, row dict, catalogue row)`` for one readable remote row, fetched if needed."""
     from local_operator.server.utils.desktop_sessions import _fetch_peer, peer_blob
 
     try:
-        detail, row = await ask(config_dir, session_id, phase="row", file_id=file_id)
-    except MeshRefusal as refusal:
-        row = await asyncio.to_thread(_row_for, config_dir, session_id)
+        detail, row = await ask(
+            config_dir, session_id, owner_device=owner_device, phase="row", file_id=file_id
+        )
+    except _FileIndexRefusal as refusal:
+        row = refusal.row
         if refusal.code == "not_found":
             raise HTTPException(
                 404,
@@ -442,7 +468,11 @@ async def library_content(
     config_dir = Path(config_dir)
     occurrence = await asyncio.to_thread(library_service.remote_occurrence, config_dir, asset_id)
     asset = await asyncio.to_thread(library_service._catalog_asset, config_dir, asset_id)
-    if occurrence is None:
+    # A PATH row id has no meaning outside its indexed owner. Digest opens
+    # retain their existing local-cache/last-seen behavior.
+    if occurrence is None or (
+        not (owner := str(occurrence.get("origin_device") or "")) and not asset.digest
+    ):
         raise HTTPException(
             404, _wd.library_content_missing().envelope(code="library_content_missing")
         )
@@ -450,8 +480,6 @@ async def library_content(
     member_id = str(occurrence.get("child_id") or "") or session_id
     digest = asset.digest
     if digest:
-
-        owner = str(occurrence.get("origin_device") or "")
 
         async def resolve() -> tuple[Any, Any, Any]:
             # This device's copy first, the owner's row only on a miss: a cached
@@ -466,7 +494,10 @@ async def library_content(
 
         async def resolve() -> tuple[Any, Any, Any]:
             return await _resolve(
-                config_dir, session_id, str(occurrence.get("remote_file_id") or "")
+                config_dir,
+                session_id,
+                str(occurrence.get("remote_file_id") or ""),
+                owner_device=owner,
             )
 
     handle, _blob, _file_row, _row = await _opened(resolve, session_id)

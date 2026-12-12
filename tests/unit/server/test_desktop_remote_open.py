@@ -166,11 +166,12 @@ def _answer_rows(monkeypatch: pytest.MonkeyPatch, row: SessionRow | None) -> lis
     asked: list[str] = []
 
     def fake_resolution(
-        session_id: str, root: Any = None
+        session_id: str, root: Any = None, *, owner_device: str = ""
     ) -> tuple[SessionRow | None, tuple[Any, ...]]:
         asked.append(session_id)
-        resolved = row if row is not None and row.id == session_id else None
-        return resolved, ()
+        if row is not None and row.id == session_id and owner_device in ("", row.owner_device):
+            return row, ()
+        return None, ()
 
     monkeypatch.setattr(remote_open, "remote_row_and_silence", fake_resolution)
     return asked

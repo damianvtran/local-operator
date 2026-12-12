@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from local_operator.mobile.types import SessionProjection
     from local_operator.notification_claims import TeamRestoreSource
     from local_operator.resume import SessionRow
+    from local_operator.session.remote_open import PeerSessionAmbiguous
 
 
 @dataclass
@@ -26,9 +27,16 @@ class RemoteSessionError(Exception):
 
     code: str
     status: int = 503
+    ambiguity: PeerSessionAmbiguous | None = None
 
     def payload(self) -> dict[str, Any]:
-        return {"error": self.code, "code": self.code, "remote": True}
+        body = {"error": self.code, "code": self.code, "remote": True}
+        if self.ambiguity is not None:
+            return body | {
+                "message": str(self.ambiguity),
+                "candidates": self.ambiguity.candidate_payload(),
+            }
+        return body
 
 
 def public_error(error: Exception, *, command: bool = False) -> RemoteSessionError:
@@ -37,7 +45,12 @@ def public_error(error: Exception, *, command: bool = False) -> RemoteSessionErr
         return error
     from local_operator.network.projection import ProjectionRefusal, RemoteStreamRefusal
     from local_operator.network.types import MeshRefusal
+    from local_operator.session.remote_open import PeerSessionAmbiguous
 
+    if isinstance(error, PeerSessionAmbiguous):
+        # Only authenticated catalogue collisions disclose candidate labels.
+        # A string code sent by a peer is not proof of two holders.
+        return RemoteSessionError(error.code, 409, ambiguity=error)
     if isinstance(error, (MeshRefusal, ProjectionRefusal, RemoteStreamRefusal)):
         code = getattr(error, "code", "")
         if code in ("unsupported", "unknown_op"):
@@ -62,8 +75,9 @@ def public_error(error: Exception, *, command: bool = False) -> RemoteSessionErr
 def resolve_owner(root: Path, session_id: str) -> SessionRow | None:
     """Resolve once, retaining the session/owner binding for the operation.
 
-    A partial mesh read is not evidence of local ownership. In particular callers
-    must not fall back to creating a local runtime after an unreachable peer.
+    A partial mesh read is not evidence of local ownership. A known collision
+    propagates as a typed refusal before a caller can acquire a viewer or
+    fall back to a local runtime.
     """
     from local_operator.session.remote_open import remote_row_and_silence
 
