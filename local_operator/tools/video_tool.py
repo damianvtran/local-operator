@@ -43,11 +43,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
-from typing import Any, Callable, Literal, cast
+from typing import Any, Callable, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from local_operator.harness.media_jobs import live_observer, register_media_job
 from local_operator.harness.types import (
     AbortSignal,
     AgentTool,
@@ -102,18 +103,14 @@ _STATUS_DESCRIPTION = (
     "register its result once. Docs: `guide://video-generation`."
 )
 
-#: Cold-follow estimates for Radient, per second, by requested resolution —
-#: CONSERVATIVE CEILINGS, not quotes: the hub's model is picked at call time
-#: and the approval copy is written socket-free, so the figure must not
-#: understate what a veo-class row can bill (the post-promo rates the memos
-#: record: veo3.1 no-audio is the top row today at 0.20/s 720p and 0.40/s 4k;
-#: every other current row is at or below its resolution tier). D8 posture:
-#: laballed as an estimate, never as the charge.
+#: Approval is socket-free. Cover the audio-on Veo default ($0.40/s HD,
+#: $0.60/s 4K) as well as Wan Prime, not just the cheapest no-audio listing.
+#: The live provider receipt remains the only authoritative amount.
 _RADIENT_UNIT_CEILINGS: dict[str, float] = {
     "480p": 0.07,
-    "720p": 0.20,
-    "1080p": 0.28,
-    "4k": 0.40,
+    "720p": 0.40,
+    "1080p": 0.40,
+    "4k": 0.60,
 }
 
 #: Refused source forms, one sentence each so the model gets the reason (not
@@ -167,6 +164,9 @@ class GenerateVideoParams(BaseModel):
     audio: bool | None = Field(
         default=None,
         description="Request a soundtrack where the model supports one; omit for the default.",
+    )
+    audio_setting: Literal["auto", "origin"] | None = Field(
+        default=None, description="Wan 2.7 video edit only: auto or preserve original; omit audio."
     )
     seed: int | None = Field(default=None, description="Deterministic seed where supported.")
     source_image_path: str | None = Field(
@@ -266,6 +266,7 @@ def _record_params(params: GenerateVideoParams) -> dict[str, Any]:
         ("resolution", params.resolution),
         ("aspect_ratio", params.aspect_ratio),
         ("audio", params.audio),
+        ("audio_setting", params.audio_setting),
         ("seed", params.seed),
     ):
         if value is not None:
@@ -274,7 +275,11 @@ def _record_params(params: GenerateVideoParams) -> dict[str, Any]:
 
 
 def _estimate_usd(
-    route: str | None, mode: str, duration_s: int | None, resolution: str | None
+    route: str | None,
+    mode: str,
+    duration_s: int | None,
+    resolution: str | None,
+    model: str | None = None,
 ) -> float | None:
     """Pre-spend estimate for the approval copy and the submit receipt.
 
@@ -285,7 +290,8 @@ def _estimate_usd(
     default duration is unknown here, and inventing one would make the figure
     wrong in a way only the bill would reveal.
     """
-    if duration_s is None or route is None:
+    if duration_s is None or route is None or model:
+        # The family estimate is for the default route, not an arbitrary pin.
         return None
     if route == str(VideoRoute.FAL):
         family = family_for_model(FAL_DEFAULT_MODELS.get(mode, ""))
@@ -363,7 +369,9 @@ def _describe_generate_video_approval(args: dict[str, Any], cwd: str) -> str:
         if route
         else "the configured provider"
     )
-    estimated = _estimate_usd(route, mode, duration, resolution) if route else None
+    estimated = (
+        _estimate_usd(route, mode, duration, resolution, args.get("model")) if route else None
+    )
     spend = "a paid provider call on your account"
     if estimated is not None:
         at = f" at {resolution}" if resolution is not None else ""
@@ -426,6 +434,7 @@ async def execute_generate_video(
         resolution=params.resolution,
         aspect_ratio=params.aspect_ratio,
         audio=params.audio,
+        audio_setting=params.audio_setting,
         seed=params.seed,
         model=params.model,
         filename=params.filename,
@@ -434,26 +443,13 @@ async def execute_generate_video(
         wake_scheduler=scheduler,
         append_output=getattr(jobs, "append_output", None),
     )
-    # ``register`` is deliberately outside ``JobManagerProtocol`` (its
-    # docstring: spawning must not ride the tool-facing surface), so the cast
-    # is the same sanctioned spelling bash's background path uses — the object
-    # beneath every production context is the real ``AsyncJobManager``.
-    try:
-        job_id = cast(Any, jobs).register(type="video", label=label, run=runner)
-    except RuntimeError as exc:
-        return _error(tool_call_id, "generate_video", f"could not start the video job: {exc}")
-    wake = VideoWakeHandle(scheduler, job_id)
-    # Arm the check-wake BEFORE the submit record: a crash between the two
-    # still leaves a wake that asks about this job, and the ensure path is
-    # idempotent, so the belt is never doubled.
-    await wake.ensure()
-    record_written = False
-    if journal is not None:
-        try:
+
+    async def stamp(job: str, state: str) -> None:
+        if journal is not None:
             await journal(
                 build_record(
-                    job_id=job_id,
-                    state="registered",
+                    job_id=job,
+                    state=state,
                     mode=mode,
                     provider=str(first_route),
                     route_label=route_label,
@@ -462,10 +458,24 @@ async def execute_generate_video(
                     sources=source_rows or None,
                 )
             )
-            record_written = True
-        except Exception:  # noqa: BLE001 — the generation is already running
-            logger.warning("video submit record write failed", exc_info=True)
-    estimated = _estimate_usd(str(first_route), mode, params.duration_s, params.resolution)
+
+    async def prepare(job: str) -> None:
+        await VideoWakeHandle(scheduler, job).ensure()
+        await stamp(job, "registered")
+
+    async def not_sent(job: str) -> None:
+        try:
+            await stamp(job, "cancelled")
+        finally:
+            await VideoWakeHandle(scheduler, job).cancel()
+
+    try:
+        job_id = await register_media_job(jobs, "video", label, runner, prepare, cancelled=not_sent)
+    except (RuntimeError, OSError) as exc:
+        return _error(tool_call_id, "generate_video", f"could not start the video job: {exc}")
+    estimated = _estimate_usd(
+        str(first_route), mode, params.duration_s, params.resolution, params.model
+    )
     duration_text = (
         f"{params.duration_s} s" if params.duration_s is not None else "the default duration"
     )
@@ -487,7 +497,7 @@ async def execute_generate_video(
         "cost_basis": "estimate" if estimated is not None else None,
         "cancel_support": str(VIDEO_RUNG_SPECS[first_route].cancel_support),
         "cancel_hint": f"jobs op='cancel', job_id='{job_id}'",
-        "record": record_written,
+        "record": journal is not None,
     }
     return _text(tool_call_id, "generate_video", text, details=details)
 
@@ -627,6 +637,10 @@ async def execute_video_status(
     jobs = context.jobs if context is not None else None
     job_id = params.job_id
     if job_id is not None and job_id not in records:
+        job_id = next(
+            (key for key, record in records.items() if record.get("watcher") == job_id), job_id
+        )
+    if job_id is not None and job_id not in records:
         return _text(
             tool_call_id,
             "video_status",
@@ -714,6 +728,11 @@ async def _spawn_watcher(
     """
     from local_operator.paths import config_dir
 
+    # A concurrent cold read may have returned and attached an observer
+    # during our initial poll, even if its transcript stamp has not landed.
+    existing = live_observer(jobs, "video", job_id)
+    if existing:
+        return existing
     scheduler = getattr(context, "wake_scheduler", None)
     raw_params = record.get("params")
     params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
@@ -731,12 +750,14 @@ async def _spawn_watcher(
         duration_s=duration if isinstance(duration, int) else None,
         route_label=VIDEO_RUNG_LABELS.get(provider, provider or "provider"),
     )
+
+    async def stamp(watcher_id: str) -> None:
+        await _journal_watcher_stamp(context, job_id, record, watcher_id)
+
     try:
-        watcher_id = jobs.register(type="video", label=label, run=watcher)
+        return await register_media_job(jobs, "video", label, watcher, stamp, original=job_id)
     except RuntimeError:
         return None
-    await _journal_watcher_stamp(context, job_id, record, watcher_id)
-    return watcher_id
 
 
 async def _journal_watcher_stamp(
@@ -784,6 +805,33 @@ async def _cold_follow(
     from local_operator.artifacts.rung import CancelHandle
     from local_operator.paths import config_dir
 
+    # Observation identity (V1): a live watcher already watching this record
+    # owns the polls — a second registration would settle a SECOND completion
+    # row for the same generation. The watcher's id is journaled on the record
+    # by ``_spawn_watcher``; a terminal/absent row here means the watcher is
+    # gone (crash, cancel, settle), so falling through to a fresh spawn is the
+    # honest read.
+    known_watcher = record.get("watcher") if isinstance(record.get("watcher"), str) else None
+    if jobs is not None:
+        known_watcher = live_observer(jobs, "video", job_id) or known_watcher
+    if known_watcher and jobs is not None:
+        watcher = jobs.get(known_watcher)
+        if watcher is not None and watcher.status in ("running", "queued"):
+            return _text(
+                tool_call_id,
+                "video_status",
+                f"Video job {job_id} is still running on "
+                f"{VIDEO_RUNG_LABELS.get(str(record.get('provider')), 'its provider')}; "
+                f"observation is already resumed as job {known_watcher} — the completion "
+                f"will be delivered. To cancel the provider generation, cancel that "
+                f"job: `jobs op='cancel', job_id='{known_watcher}'`.",
+                details={
+                    "job_id": job_id,
+                    "state": "running",
+                    "provider": record.get("provider"),
+                    "watcher_job_id": known_watcher,
+                },
+            )
     handle = CancelHandle()
     try:
         outcome = await poll_video_once(record=record, handle=handle, config_dir=config_dir())
@@ -826,31 +874,6 @@ async def _cold_follow(
             f"Video job {job_id} {'was cancelled' if state == 'cancelled' else 'failed'}: {note}.",
             details={"job_id": job_id, "state": state, "error": note},
         )
-    # Observation identity (V1): a live watcher already watching this record
-    # owns the polls — a second registration would settle a SECOND completion
-    # row for the same generation. The watcher's id is journaled on the record
-    # by ``_spawn_watcher``; a terminal/absent row here means the watcher is
-    # gone (crash, cancel, settle), so falling through to a fresh spawn is the
-    # honest read.
-    known_watcher = record.get("watcher") if isinstance(record.get("watcher"), str) else None
-    if known_watcher and jobs is not None:
-        watcher = jobs.get(known_watcher)
-        if watcher is not None and watcher.status in ("running", "queued"):
-            return _text(
-                tool_call_id,
-                "video_status",
-                f"Video job {job_id} is still running on "
-                f"{VIDEO_RUNG_LABELS.get(str(record.get('provider')), 'its provider')}; "
-                f"observation is already resumed as job {known_watcher} — the completion "
-                f"will be delivered. To cancel the provider generation, cancel that "
-                f"job: `jobs op='cancel', job_id='{known_watcher}'`.",
-                details={
-                    "job_id": job_id,
-                    "state": "running",
-                    "provider": record.get("provider"),
-                    "watcher_job_id": known_watcher,
-                },
-            )
     # Still running: a watcher job keeps the runtime resident and hands the
     # completion to the ordinary settle/delivery path.
     watcher_id = await _spawn_watcher(context, jobs, job_id, record) if jobs is not None else None

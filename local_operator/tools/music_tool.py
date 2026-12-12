@@ -7,11 +7,12 @@ Radient server; a local persisted login is only a socket-free availability probe
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 from pydantic import ValidationError
 
 from local_operator.audiogen.availability import radient_available
+from local_operator.harness.media_jobs import live_observer, register_media_job
 from local_operator.harness.types import (
     AgentTool,
     InvalidToolArgumentsError,
@@ -41,6 +42,51 @@ def _available(context: ToolContext) -> bool:
         and context.journal_music_job is not None
         and radient_available(config_dir())
     )
+
+
+def build_upload_music_reference_tool(context: ToolContext) -> AgentTool | None:
+    from local_operator.music.reference import ReferenceParams
+    from local_operator.tools.confinement import confinement_of
+
+    if not _available(context) or not context.journal_music_reference or confinement_of(context):
+        return None
+    return AgentTool(
+        name="upload_music_reference",
+        label=render_resolved(mk.label()),
+        description=(
+            "Paid 10–30 s local audio reference, status or revoke. Read guide://music-generation."
+        ),
+        parameters=ReferenceParams.model_json_schema(),
+        # The exact measured upload has its own mandatory person-only gate,
+        # not an additional generic write prompt about an unmeasured file.
+        approval_tier="write",
+        call_approval_tier=lambda args: "write" if args.get("action") == "revoke" else "read",
+        concurrency="exclusive",
+        execute=execute_upload_music_reference,
+    )
+
+
+@_guard("upload_music_reference")
+async def execute_upload_music_reference(
+    tool_call_id: str,
+    args: dict[str, Any],
+    signal: Any = None,
+    on_update: Any = None,
+    context: ToolContext | None = None,
+) -> ToolResult:
+    from local_operator.music.reference import ReferenceParams, execute_reference
+
+    if context is None:
+        return _error(tool_call_id, "upload_music_reference", "music_context_required")
+    try:
+        params = ReferenceParams.model_validate(args)
+    except ValidationError as exc:
+        raise InvalidToolArgumentsError(str(exc)) from exc
+    client = MusicClient()
+    try:
+        return await execute_reference(tool_call_id, params, context, client, signal)
+    finally:
+        await client.close()
 
 
 def build_generate_music_tool(context: ToolContext) -> AgentTool | None:
@@ -102,8 +148,10 @@ async def _start(
         params = GenerateMusicParams.model_validate(args)
     except ValidationError as exc:
         raise InvalidToolArgumentsError(str(exc)) from exc
-    if modify and not any(section.kind == "keep" for section in (params.sections or [])):
-        raise InvalidToolArgumentsError("modify_music requires at least one owned keep section")
+    sections = params.sections or []
+    has_keep = any(section.kind == "keep" for section in sections)
+    if modify != has_keep:
+        raise InvalidToolArgumentsError("use modify_music for keeps and generate_music otherwise")
     if context is None or context.jobs is None or context.journal_music_job is None:
         return _error(
             call_id, name, render_resolved(mk.failed(error="music_background_context_unavailable"))
@@ -118,7 +166,20 @@ async def _start(
     model = next(
         (row for row in capabilities.get("models", []) if row.get("id") == params.model), {}
     )
-    if not model.get("enabled") or model.get("operations", {}).get("compose") is not True:
+    operations = model.get("operations") or {}
+    # Older servers can otherwise accept a generate chunk while silently
+    # dropping its source/strength or neighboring-section instruction.
+    conditioned = any(
+        s.kind == "generate"
+        and (s.source or s.context_adherence)
+        or (s.source and s.source.reference_id)
+        for s in sections
+    )
+    if (
+        model.get("enabled") is not True
+        or operations.get("compose") is not True
+        or (conditioned and operations.get("conditioning") is not True)
+    ):
         return _error(
             call_id,
             name,
@@ -127,28 +188,28 @@ async def _start(
         )
     record: dict[str, Any] = {
         "state": "registered",
+        "submit_started": False,
         "params": params.body(),
         "key": f"music:{context.session_id}:{call_id}",
         "artifacts": [],
     }
 
-    def pending_cancel() -> None:
-        disposed = context.session_disposed
-        if disposed is not None and disposed():
-            return
-        record["state"] = "failed"
-        record["error"] = "cancelled_before_submit"
-        if context.spawn_background:
-            context.spawn_background(journal(context, record))
+    async def prepare(job: str) -> None:
+        record["job"] = job
+        await journal(context, record)
 
-    job_id = cast(Any, context.jobs).register(
-        type="music",
-        label=render_resolved(mk.label()),
-        run=runner(context, record),
-        on_cancel=pending_cancel,
+    async def pending_cancel(job: str) -> None:
+        record.update(job=job, state="failed", error="cancelled_before_submit")
+        await journal(context, record)
+
+    job_id = await register_media_job(
+        context.jobs,
+        "music",
+        render_resolved(mk.label()),
+        runner(context, record),
+        prepare,
+        cancelled=pending_cancel,
     )
-    record["job"] = job_id
-    await journal(context, record)
     return _text(
         call_id,
         name,
@@ -216,13 +277,18 @@ async def execute_music_status(
             "music_status",
             render_resolved(mk.failed(error="music_background_context_unavailable")),
         )
-    record = read_records(context.session_dir).get(params.job_id or "")
+    records = read_records(context.session_dir)
+    record = records.get(params.job_id or "") or next(
+        (r for r in records.values() if r.get("watcher") == params.job_id), None
+    )
     if record is None:
         return _error(
             tool_call_id, "music_status", render_resolved(mk.failed(error="music_job_not_found"))
         )
     if params.action == "cancel" and record.get("state") not in TERMINAL:
-        watcher = record.get("watcher", record["job"])
+        watcher = live_observer(context.jobs, "music", record["job"]) or record.get(
+            "watcher", record["job"]
+        )
         job = context.jobs.get(watcher)
         if job is not None and job.status == "running":
             await context.jobs.cancel(watcher)
@@ -241,10 +307,9 @@ async def execute_music_status(
         watcher = register_observer(context, record)
         if watcher:
             record["watcher"] = watcher
-            await journal(context, record)
     return _text(
         tool_call_id,
         "music_status",
         job_text(record),
-        details=record,
+        details={k: v for k, v in record.items() if k != "key"},
     )

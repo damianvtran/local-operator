@@ -30200,6 +30200,7 @@ class Session:
             # ``video_job_v1`` records (see ``journal_video_job``).
             journal_video_job=self.journal_video_job,
             journal_music_job=self.journal_music_job,
+            journal_music_reference=self.journal_music_reference,
             session_disposed=lambda: self._disposed,
             # The audio lane's late-settlement pair: a cancelled-but-running
             # job may finish minutes after the tool returned, so the settle
@@ -32567,6 +32568,10 @@ class Session:
         except OSError:
             logger.warning("could not journal credential binding change", exc_info=True)
 
+    async def journal_music_reference(self, record: dict[str, Any]) -> None:
+        """Keep only the identity for read-only recovery, never the recording."""
+        await self._transcript.append_custom("music_reference_v1", record, preserve_mtime=True)
+
     async def journal_music_job(self, record: dict[str, Any]) -> None:
         """Persist music recovery identity without making bookkeeping fresh work."""
         await self._transcript.append_custom("music_job_v1", record, preserve_mtime=True)
@@ -33482,6 +33487,11 @@ class Session:
             receipt = latest.get(receipt_key) if isinstance(latest, dict) else None
             if isinstance(receipt, dict):
                 details.update(receipt)
+            # Failed observers may have no receipt. Preserve the original
+            # generation identity as well as the observer's wait/peek ID.
+            progress = latest.get(job.type) if isinstance(latest, dict) else None
+            if isinstance(progress, dict) and progress.get("job"):
+                details.setdefault("job", progress["job"])
             details["media_result"] = True
         # The handset's notice preview is capped and the label can itself look
         # like a verdict. Carry the real outcome separately, never treating the

@@ -3068,6 +3068,8 @@ class ToolContext(BaseModel):
     # Music journals before paid submit so an interrupted HTTP response can be
     # replayed under the SAME idempotency key, never another purchase.
     journal_music_job: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    # A separate namespace: upload recovery may only GET, never replay its POST.
+    journal_music_reference: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     # A lifecycle predicate, not a turn snapshot: teardown stops observation
     # without authorizing upstream cancellation or discarding purchased audio.
     session_disposed: Callable[[], bool] | None = Field(default=None, exclude=True)

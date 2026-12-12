@@ -297,7 +297,7 @@ def finish_video_result(
     submit path (a walk ``JobOutcome``) and the watcher path (a single-rung
     ``RungResult``) end here.
     """
-    digests, failed, artifacts = _register_video_assets(assets, prompt, filename)
+    digests, _, artifacts = _register_video_assets(assets, prompt, filename)
     duration = next((asset.duration_s for asset in assets if asset.duration_s is not None), None)
     content_type = next((asset.content_type for asset in assets if asset.content_type), None)
     receipt: dict[str, Any] = {
@@ -315,7 +315,11 @@ def finish_video_result(
         "billing_basis": billing_basis,
     }
     parts = [
-        f"Video ready — job {record_job_id}",
+        (
+            f"Video ready — job {record_job_id}"
+            if digests
+            else f"Video save failed — job {record_job_id}"
+        ),
         f"model {model or 'unknown'}",
         _duration_text(duration),
         _price_text(cost_usd, cost_source, billing_basis),
@@ -323,9 +327,11 @@ def finish_video_result(
     if digests:
         parts.append(f"attached: digest {', '.join(digests)}")
     else:
+        # Source URLs may be signed. The durable reference lets video_status
+        # recover the file without exposing a grant or buying another video.
         parts.append(
-            "the result could not be registered in the session's attachment store"
-            + (f" (source: {', '.join(failed)})" if failed else "")
+            "the result could not be registered in the session's attachment store; "
+            "retry video_status"
         )
     return receipt, " · ".join(parts)
 
@@ -420,6 +426,7 @@ async def _journal_best_effort(
 def _progress_adapter(
     report_progress: Callable[[str | Mapping[str, Any]], None],
     append_output: Callable[[str], None] | None,
+    original: str,
 ) -> ProgressFn:
     """``emit(text, details)`` → the job's structured details + the peek tail.
 
@@ -430,7 +437,7 @@ def _progress_adapter(
     """
 
     def emit(text: str, details: dict[str, Any]) -> None:
-        report_progress({"progress": text, "video": dict(details)})
+        report_progress({"progress": text, "video": {**details, "job": original}})
         if append_output is not None:
             append_output(text + "\n")
 
@@ -453,6 +460,7 @@ def make_video_job_runner(
     resolution: str | None = None,
     aspect_ratio: str | None = None,
     audio: bool | None = None,
+    audio_setting: str | None = None,
     seed: int | None = None,
     model: str | None = None,
     filename: str | None = None,
@@ -485,6 +493,7 @@ def make_video_job_runner(
         ("resolution", resolution),
         ("aspect_ratio", aspect_ratio),
         ("audio", audio),
+        ("audio_setting", audio_setting),
         ("seed", seed),
     ):
         if value is not None:
@@ -509,7 +518,9 @@ def make_video_job_runner(
         emit = _progress_adapter(
             report_progress,
             _mirror_output if append_output is not None else None,
+            job_id,
         )
+        report_progress({"video": {"job": job_id, "stage": "queued"}})
         wake = VideoWakeHandle(wake_scheduler, job_id)
         handle = CancelHandle()
         # The refs captured the moment the rung accepts: the handle is CLEARED
@@ -518,22 +529,32 @@ def make_video_job_runner(
         accepted_ref: dict[str, Any] = {}
 
         async def on_accept(accepted: CancelHandle) -> None:
-            if not accepted_ref:
-                accepted_ref.update(_provider_ref_from_handle(accepted))
-            await _journal_best_effort(
-                journal,
-                build_record(
-                    job_id=job_id,
-                    state="running",
-                    provider=accepted.provider,
-                    route_label=VIDEO_RUNG_LABELS.get(str(accepted.provider), None),
-                    model=accepted.model,
-                    mode=mode,
-                    params=params,
-                    sources=source_rows or None,
-                    provider_ref=_provider_ref_from_handle(accepted) or None,
-                ),
+            accepted_ref.clear()
+            accepted_ref.update(_provider_ref_from_handle(accepted))
+            # Never let teardown interrupt the only write carrying this paid
+            # job's provider ID. Drain before propagating cancellation so a
+            # delayed running row cannot overwrite the cancellation receipt.
+            writing = asyncio.create_task(
+                _journal_best_effort(
+                    journal,
+                    build_record(
+                        job_id=job_id,
+                        state="running",
+                        provider=accepted.provider,
+                        route_label=VIDEO_RUNG_LABELS.get(str(accepted.provider), None),
+                        model=accepted.model,
+                        mode=mode,
+                        params=params,
+                        sources=source_rows or None,
+                        provider_ref=_provider_ref_from_handle(accepted) or None,
+                    ),
+                )
             )
+            try:
+                await asyncio.shield(writing)
+            except asyncio.CancelledError:
+                await writing
+                raise
 
         try:
             result = await run_video_cascade(
@@ -545,6 +566,7 @@ def make_video_job_runner(
                 resolution=resolution,
                 aspect_ratio=aspect_ratio,
                 audio=audio,
+                audio_setting=audio_setting,
                 seed=seed,
                 model=model,
                 config_dir=config_dir,
@@ -554,6 +576,8 @@ def make_video_job_runner(
                 on_accept=on_accept,
             )
         except VideoGenerationCancelled:
+            if getattr(signal, "reason", None) == "disposed" and accepted_ref:
+                raise asyncio.CancelledError from None
             # The signal-observed spelling of the operator's stop: bounded
             # provider cancel, the honest record, and then the manager's own
             # cancelled carrier — the row settles ``cancelled`` with no
@@ -563,14 +587,23 @@ def make_video_job_runner(
             )
             raise asyncio.CancelledError from None
         except asyncio.CancelledError:
-            # The task-cancellation spelling (Esc/steer/dispose). The cleanup
+            if getattr(signal, "reason", None) == "disposed" and accepted_ref:
+                # Accepted work belongs to the durable job, not this observer.
+                # Its running record and check-wake must outlive the session.
+                raise
+            # The task-cancellation spelling (Esc/steer). The cleanup
             # is bounded and shielded; the original cancellation is re-raised
             # untouched so the manager's accounting sees it.
             await _settle_cancelled(
                 handle, journal, wake, job_id, mode, params, source_rows, accepted_ref
             )
             raise
-        except Exception as exc:  # noqa: BLE001 — every failure settles the record
+        except Exception as exc:
+            report_progress({"video": {"job": job_id, "stage": "failed"}})
+            if accepted_ref:
+                # A failed observer does not own the provider's terminal state.
+                # Keep the running snapshot and wake for a GET-only follow.
+                raise
             await _journal_best_effort(
                 journal,
                 build_record(
@@ -588,6 +621,7 @@ def make_video_job_runner(
             await wake.cancel()
             raise
 
+        report_progress({"video": {"job": job_id, "stage": "saving"}})
         receipt, text = finish_video_result(
             record_job_id=job_id,
             route=str(result.route),
@@ -599,7 +633,15 @@ def make_video_job_runner(
             prompt=prompt,
             filename=filename,
         )
-        report_progress({"video_receipt": receipt})
+        report_progress(
+            {
+                "video_receipt": receipt,
+                "video": {
+                    "job": receipt["job"],
+                    "stage": "completed" if receipt["digest"] else "failed",
+                },
+            }
+        )
         await _journal_best_effort(
             journal,
             build_record(
@@ -616,6 +658,10 @@ def make_video_job_runner(
             ),
         )
         await wake.cancel()
+        # Preserve the provider completion for one-shot refetch while reporting
+        # a failed local job if no playable file could be saved.
+        if not receipt["digest"]:
+            raise RuntimeError(text)
         return text
 
     return run
@@ -704,7 +750,9 @@ def make_video_watcher_runner(
         emit = _progress_adapter(
             report_progress,
             _mirror_output if append_output is not None else None,
+            record_job_id,
         )
+        report_progress({"video": {"job": record_job_id, "stage": "in_progress"}})
         handle = CancelHandle()
         pause = make_pause(signal, VideoGenerationCancelled)
         try:
@@ -716,16 +764,24 @@ def make_video_watcher_runner(
                 emit=emit,
             )
         except VideoGenerationCancelled:
+            if getattr(signal, "reason", None) == "disposed":
+                raise asyncio.CancelledError from None
             await _settle_cancelled(
                 handle, journal, wake, record_job_id, mode, params, source_rows, record_ref
             )
             raise asyncio.CancelledError from None
         except asyncio.CancelledError:
+            if getattr(signal, "reason", None) == "disposed":
+                raise
             await _settle_cancelled(
                 handle, journal, wake, record_job_id, mode, params, source_rows, record_ref
             )
             raise
         except APIError as exc:
+            report_progress({"video": {"job": record_job_id, "stage": "failed"}})
+            if exc.code not in {"not_found", "cancelled", "video_failed"}:
+                # Auth, transport and download faults are not terminal observations.
+                raise
             note = str(exc)[:_OUTCOME_NOTE_MAX_CHARS]
             state = "failed"
             if exc.code == "not_found":
@@ -741,6 +797,7 @@ def make_video_watcher_runner(
                 journal,
                 build_record(
                     job_id=record_job_id,
+                    watcher=job_id,
                     state=state,
                     provider=handle.provider or str(record.get("provider") or "") or None,
                     model=handle.model or str(record.get("model") or "") or None,
@@ -753,24 +810,11 @@ def make_video_watcher_runner(
             )
             await wake.cancel()
             raise
-        except Exception as exc:  # noqa: BLE001 — every failure settles the record
-            await _journal_best_effort(
-                journal,
-                build_record(
-                    job_id=record_job_id,
-                    state="failed",
-                    provider=handle.provider or str(record.get("provider") or "") or None,
-                    model=handle.model or str(record.get("model") or "") or None,
-                    mode=mode,
-                    params=params,
-                    sources=list(source_rows) or None,
-                    provider_ref=_record_ref(handle, record_ref),
-                    outcome_note=str(exc)[:_OUTCOME_NOTE_MAX_CHARS] or None,
-                ),
-            )
-            await wake.cancel()
+        except Exception:
+            report_progress({"video": {"job": record_job_id, "stage": "failed"}})
             raise
 
+        report_progress({"video": {"job": record_job_id, "stage": "saving"}})
         receipt, text = finish_video_result(
             record_job_id=record_job_id,
             route=str(record.get("provider") or ""),
@@ -782,11 +826,20 @@ def make_video_watcher_runner(
             prompt=request_prompt,
             filename=request_filename,
         )
-        report_progress({"video_receipt": receipt})
+        report_progress(
+            {
+                "video_receipt": receipt,
+                "video": {
+                    "job": receipt["job"],
+                    "stage": "completed" if receipt["digest"] else "failed",
+                },
+            }
+        )
         await _journal_best_effort(
             journal,
             build_record(
                 job_id=record_job_id,
+                watcher=job_id,
                 state="completed",
                 provider=str(record.get("provider") or "") or None,
                 route_label=VIDEO_RUNG_LABELS.get(str(record.get("provider") or ""), None),
@@ -799,6 +852,10 @@ def make_video_watcher_runner(
             ),
         )
         await wake.cancel()
+        # Preserve the provider completion for one-shot refetch while reporting
+        # a failed local job if no playable file could be saved.
+        if not receipt["digest"]:
+            raise RuntimeError(text)
         return text
 
     return run

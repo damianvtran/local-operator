@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "wire.music_upload",
+  "date": "2026-12-12",
+  "instance": "278fc31a19b6-fr",
+  "auditor": "i18n-auditor",
+  "session": "278fc31a19b6",
+  "model": "openai/gpt-6.3-astra",
+  "fallback": "None observed",
+  "independent_from_translator": true,
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "ffb9513ab8b8",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-12",
+    "fallback": "None reported in delegation"
+  },
+  "provenance": "Independent consolidated i18n audit. Locale suffix scopes the receipt, not a new reviewer. Translator identity per manager delegation.",
+  "base_revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+  "scope": "Both upload keys: personal rights affirmation, Radient route, ElevenLabs storage and copyright review, full upload fee, half on copyright rejection, separate generation fee, no send or charge without approval.",
+  "keys": [
+    "wire.music_upload.consent",
+    "wire.music_upload.not_sent"
+  ],
+  "paths": {
+    "source": "local_operator/i18n/catalogues/en/wire.music_upload.json",
+    "context": "local_operator/i18n/catalogues/en/wire.music_upload.context.json",
+    "target": "local_operator/i18n/catalogues/fr/wire.music_upload.json"
+  },
+  "source_sha256": "693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d",
+  "context_sha256": "3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238",
+  "target_sha256": "674780ed07ffe34bb3b8c9ab9591780eaa2c87b84a111674a882c5a161573039",
+  "style_reference": {
+    "repository": "local-operator",
+    "revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+    "sha256": {
+      "i18n/glossary.md": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "i18n/style-guides/fr.md": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7"
+    }
+  },
+  "status": "passed",
+  "findings": [],
+  "notes": {
+    "review": "Vous, approbation and frais d’envoi; narrow spaces at guillemets and punctuation. La moitié applies to the upload alone.",
+    "execution": "Generated keys → messages.render_record and envelope, synthetic 9.5 seconds and $0.34/$0.17 (not tariff evidence), 64-hex digest and version. Checked raw arguments, unknown-locale English fallback, missing half, unknown key, display-only Urdu isolates and Rich folding at 40/80 cells with and without ~35% pseudo expansion.",
+    "limitations": "No width cap in the sidecar. No app layout, font shaping, provider, billing or approval execution claim."
+  },
+  "artifacts": [
+    {
+      "path": "i18n/audits/evidence/fr/wire.music_upload/278fc31a19b6-fr/render.json",
+      "sha256": "9b6f948aecb625750648d651af3699380f54d49c164319714cb3590329b43f47",
+      "kind": "Synthetic formatter results; not a screenshot or a provider transaction"
+    }
+  ]
+}

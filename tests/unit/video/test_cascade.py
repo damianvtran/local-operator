@@ -158,3 +158,27 @@ async def test_cancellation_stops_without_failover(monkeypatch: pytest.MonkeyPat
     with pytest.raises(JobCancelled):
         await video_cascade.run_video_cascade(prompt="p", mode="t2v")
     assert calls == ["radient"], "a stop is a stop — no rung after it may run"
+
+
+@pytest.mark.asyncio
+async def test_accepted_then_lost_poll_does_not_submit_to_another_provider(monkeypatch):
+    calls = []
+
+    async def resolution(*args, **kwargs):
+        return _resolution(radient=True, fal=True)
+
+    async def route(which, **kwargs):
+        calls.append(str(which))
+        handle = kwargs["handle"]
+        handle.request_id = "paid"
+        handle.provider = str(which)
+        if kwargs.get("on_accept"):
+            await kwargs["on_accept"](handle)
+        handle.clear()
+        raise RuntimeError("result unavailable")
+
+    monkeypatch.setattr(video_cascade, "resolve_video_route", resolution)
+    monkeypatch.setattr(video_cascade, "_run_route", route)
+    with pytest.raises(video_cascade.VideoGenerationUnavailable):
+        await video_cascade.run_video_cascade(prompt="p", mode="t2v")
+    assert calls == ["radient"]

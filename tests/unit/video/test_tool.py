@@ -62,8 +62,8 @@ class _FakeScheduler:
     def __init__(self) -> None:
         self.schedules: list[Any] = []
 
-    async def update(self, rows: list[Any]) -> None:
-        self.schedules = rows
+    async def update(self, schedules: list[Any]) -> None:
+        self.schedules = schedules
 
 
 def _resolution(*, radient: bool = True, fal: bool = True) -> video_cascade.VideoRouteResolution:
@@ -211,7 +211,8 @@ async def test_execute_generate_video_submits_and_reports(
     assert details["provider"] == "radient"
     assert details["cancel_hint"] == "jobs op='cancel', job_id='job-1'"
     assert details["cancel_support"] == "queued_only"
-    assert details["estimated_cost_usd"] == pytest.approx(1.6)
+    # An unpinned compatible live default can be audio-on Veo, $0.40/s.
+    assert details["estimated_cost_usd"] == pytest.approx(3.2)
     assert jobs.registered and jobs.registered[0]["type"] == "video"
     assert "8s" in jobs.registered[0]["label"] and "Radient" in jobs.registered[0]["label"]
     # The registered record went to the transcript door; the wake was armed.
@@ -264,7 +265,7 @@ def test_approval_describer_names_duration_and_estimate(
     )
     assert "Generate an 8s video" in text
     assert "Radient" in text
-    assert "$1.60 at 720p" in text
+    assert "$3.20 at 720p" in text
     assert "paid provider call" in text
     # A v2v request is described as one (and priced from the FAL table).
     monkeypatch.setattr(video_tool, "_preferred_video_route", lambda mode: "fal")
@@ -565,3 +566,67 @@ async def test_write_settle_carries_the_provider_ref_forward(tmp_path: Path) -> 
     assert journal and journal[0]["provider_ref"] == {"request_id": "r"}
     assert journal[0]["state"] == "failed"
     assert journal[0]["outcome_note"] == "boom"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["dispose", "prestart", "journal_failure"])
+async def test_real_manager_orders_start_and_preserves_accepted_video(monkeypatch, action):
+    import asyncio
+
+    from local_operator.harness.jobs import AsyncJobManager
+    from local_operator.video import jobs as video_jobs
+
+    manager, scheduler = AsyncJobManager(), _FakeScheduler()
+    entered, rows, cancelled = asyncio.Event(), [], []
+
+    async def resolve(*args):
+        return _resolution()
+
+    async def journal(record):
+        if record["state"] == "registered" and action != "prestart":
+            await asyncio.sleep(0)
+            if action == "journal_failure":
+                raise OSError("out of space")
+        rows.append(record)
+
+    async def cascade(**kwargs):
+        handle = kwargs["handle"]
+        handle.provider, handle.request_id = "radient", "paid-id"
+        await kwargs["on_accept"](handle)
+        kwargs["emit"]("working", {"stage": "in_progress"})
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def cancel(handle):
+        cancelled.append(handle.request_id)
+        return "cancelled"
+
+    monkeypatch.setattr(video_tool, "resolve_video_route", resolve)
+    monkeypatch.setattr(video_jobs, "run_video_cascade", cascade)
+    monkeypatch.setattr(video_jobs, "best_effort_cancel", cancel)
+    ctx = ToolContext(jobs=manager, journal_video_job=journal, wake_scheduler=scheduler)
+    try:
+        result = await video_tool.execute_generate_video(
+            "c", {"prompt": "paper kite"}, None, None, ctx
+        )
+        if action == "journal_failure":
+            assert result.is_error and not entered.is_set() and not scheduler.schedules
+            return
+        assert result.details is not None
+        job_id = result.details["job_id"]
+        if action == "prestart":
+            await manager.cancel(job_id)
+            assert (
+                rows[-1]["state"] == "cancelled"
+                and not scheduler.schedules
+                and not entered.is_set()
+            )
+        else:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            await manager.dispose()
+            assert not cancelled and scheduler.schedules
+            assert [r["state"] for r in rows] == ["registered", "running"]
+            job = manager.get(job_id)
+            assert job and job.latest_details and job.latest_details["video"]["job"] == job_id
+    finally:
+        await manager.dispose()

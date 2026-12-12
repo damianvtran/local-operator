@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -349,41 +350,102 @@ async def _download_video_rows(
 # ---------------------------------------------------------------------------
 
 
-def _pick_radient_video_model(payload: Mapping[str, Any], requested: str | None) -> str:
-    """The video model id to run, read off the live list; never a pinned default.
+def _pick_radient_video_model(
+    payload: Mapping[str, Any],
+    requested: str | None,
+    *,
+    mode: str = "t2v",
+    duration_s: int | None = None,
+    resolution: str | None = None,
+    aspect_ratio: str | None = None,
+    audio: bool | None = None,
+    audio_setting: str | None = None,
+    seed: int | None = None,
+) -> str:
+    """Rank only representable live rows. Listing order is not a default.
 
-    Same contract as the image lane's picker, with the kind filter turned to
-    ``video``: a requested id wins verbatim (a bad id fails forward), else the
-    first video row the hub marks ``default: true``, else the first video row.
-    A list with no usable video row raises ``invalid_response`` so the rung
-    fails forward with a readable reason instead of submitting a nonsense id —
-    the pre-video hub (rows exist but only for images) lands exactly here.
+    Discovery gives an interval even for discrete wire enums (Veo's 4/6/8).
+    Validate both the advertised limits and the actual adapter before ranking.
+    A pinned model narrows the set; it never authorizes a substitute.
     """
-    if requested:
-        return requested
     rows = payload.get("models")
     if not isinstance(rows, list):
-        nested = payload.get("data")
-        rows = nested if isinstance(nested, list) else []
-    candidates: list[tuple[bool, str]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("type") or "").strip().lower() != "video":
+        rows = payload.get("data")
+    candidates: list[tuple[int, str]] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or str(row.get("type")).lower() != "video":
             continue
         model_id = row.get("id") or row.get("model") or row.get("name")
-        if not isinstance(model_id, str) or not model_id:
+        if not isinstance(model_id, str) or not model_id or (requested and requested != model_id):
             continue
-        candidates.append((bool(row.get("default")), model_id))
-    for is_default, model_id in candidates:
-        if is_default:
-            return model_id
+        if (
+            row.get("enabled", True) is not True
+            or row.get("available", True) is not True
+            or row.get("disabled")
+            or row.get("disabled_reason")
+            or row.get("quotable", True) is not True
+            or (row.get("legacy") and not requested)
+        ):
+            continue
+        modes = row.get("modes")
+        if modes is not None and (not isinstance(modes, list) or mode not in modes):
+            continue
+        price = row.get("unit_price_usd")
+        if (
+            row.get("unit") != "second"
+            or not isinstance(price, (int, float))
+            or isinstance(price, bool)
+            or not math.isfinite(price)
+            or price <= 0
+        ):
+            continue
+        if audio is not None and row.get("audio", True) is not True:
+            continue
+        limits = row.get("durations") or {}
+        if not isinstance(limits, dict):
+            continue
+        seconds = duration_s if duration_s is not None else limits.get("default_s")
+        if seconds is not None:
+            low, high = limits.get("min_s", 0), limits.get("max_s", math.inf)
+            if (
+                not all(type(x) in (int, float) for x in (seconds, low, high))
+                or seconds <= 0
+                or not low <= seconds <= high
+            ):
+                continue
+        try:
+            body = _family_params_or_skip(
+                model_id,
+                mode=mode,
+                prompt="",
+                duration_s=duration_s,
+                resolution=resolution,
+                aspect_ratio=aspect_ratio,
+                audio=audio,
+                audio_setting=audio_setting,
+                seed=seed,
+            )
+        except RungSkipped:
+            continue
+        resolutions = row.get("resolutions")
+        if (
+            resolution
+            and resolutions is not None
+            and (not isinstance(resolutions, list) or body.get("resolution") not in resolutions)
+        ):
+            continue
+        rank = (
+            0
+            if row.get("default") is True
+            else 1 if model_id == FAL_DEFAULT_MODELS.get(mode) else 2
+        )
+        candidates.append((rank, model_id))
     if candidates:
-        return candidates[0][1]
-    raise APIError(
-        "Radient returned no usable video model in its media list.",
-        status_code=None,
-        code="invalid_response",
+        return min(candidates, key=lambda item: item[0])[1]
+    raise RungSkipped(
+        f"No priced Radient video model supports {mode} with these controls"
+        + (f" (requested {requested})" if requested else ""),
+        reason_class="unsupported",
     )
 
 
@@ -396,6 +458,7 @@ def _family_params_or_skip(
     resolution: str | None,
     aspect_ratio: str | None,
     audio: bool | None,
+    audio_setting: str | None = None,
     seed: int | None,
 ) -> dict[str, Any]:
     """The family's wire params, or a ``RungSkipped`` carrying the refusal.
@@ -405,6 +468,13 @@ def _family_params_or_skip(
     is a SKIP that fails forward, never a silent substitution.
     """
     family = family_for_model(model_id)
+    # Some families publish one endpoint per mode. Never send text-only
+    # input to a sibling endpoint just because its family supports that mode.
+    suffix_mode = {"text-to-video": "t2v", "image-to-video": "i2v", "edit-video": "v2v"}.get(
+        model_id.rsplit("/", 1)[-1]
+    )
+    if mode not in family.modes or (suffix_mode and mode != suffix_mode):
+        raise RungSkipped(f"{model_id} does not serve {mode}", reason_class="unsupported")
     try:
         return map_family_params(
             family,
@@ -413,10 +483,27 @@ def _family_params_or_skip(
             resolution=resolution,
             aspect_ratio=aspect_ratio,
             audio=audio,
+            audio_setting=audio_setting,
             seed=seed,
         )
     except VideoParamRejected as exc:
         raise RungSkipped(str(exc), reason_class="unsupported") from exc
+
+
+class VideoSubmitUnknown(RuntimeError):
+    """After an ambiguous POST, trying another provider could buy two videos."""
+
+
+async def _submit_video(http: httpx.AsyncClient, url: str, **kwargs: Any) -> dict[str, Any]:
+    try:
+        payload = await _request_json(http, "POST", url, **kwargs)
+    except APIError as exc:
+        if exc.status_code and 400 <= exc.status_code < 500 and exc.status_code != 408:
+            raise  # definitive refusal before admission: normal fail-forward
+        raise VideoSubmitUnknown("Video submission outcome unknown; do not resubmit.") from exc
+    if not isinstance(payload.get("request_id"), str) or not payload["request_id"]:
+        raise VideoSubmitUnknown("No video request ID returned; do not resubmit.")
+    return payload
 
 
 async def run_radient_video(
@@ -431,6 +518,7 @@ async def run_radient_video(
     resolution: str | None,
     aspect_ratio: str | None,
     audio: bool | None,
+    audio_setting: str | None = None,
     seed: int | None,
     model: str | None,
     handle: CancelHandle,
@@ -467,7 +555,17 @@ async def run_radient_video(
             secrets=(credential,),
             headers=_bearer_headers(credential),
         )
-        model_id = _pick_radient_video_model(models_payload, model)
+        model_id = _pick_radient_video_model(
+            models_payload,
+            model,
+            mode=mode,
+            duration_s=duration_s,
+            resolution=resolution,
+            aspect_ratio=aspect_ratio,
+            audio=audio,
+            audio_setting=audio_setting,
+            seed=seed,
+        )
         body = _family_params_or_skip(
             model_id,
             mode=mode,
@@ -476,6 +574,7 @@ async def run_radient_video(
             resolution=resolution,
             aspect_ratio=aspect_ratio,
             audio=audio,
+            audio_setting=audio_setting,
             seed=seed,
         )
 
@@ -496,9 +595,8 @@ async def run_radient_video(
                 reason_class="insufficient_balance",
             )
 
-        generate = await _request_json(
+        generate = await _submit_video(
             http,
-            "POST",
             f"{base}{RADIENT_MEDIA_GENERATE_PATH}",
             label="Radient",
             timeout_s=HTTP_TIMEOUT_SUBMIT_S,
@@ -506,13 +604,7 @@ async def run_radient_video(
             headers=_bearer_headers(credential),
             json={"model": model_id, **body},
         )
-        request_id = generate.get("request_id")
-        if not isinstance(request_id, str) or not request_id:
-            raise APIError(
-                "Radient accepted the request but returned no request_id.",
-                status_code=None,
-                code="invalid_response",
-            )
+        request_id = generate["request_id"]
         handle.provider = str(VideoRoute.RADIENT)
         handle.request_id = request_id
         handle.model = model_id
@@ -661,6 +753,7 @@ async def run_fal_video(
     resolution: str | None,
     aspect_ratio: str | None,
     audio: bool | None,
+    audio_setting: str | None = None,
     seed: int | None,
     model: str | None,
     handle: CancelHandle,
@@ -716,15 +809,15 @@ async def run_fal_video(
         resolution=resolution,
         aspect_ratio=aspect_ratio,
         audio=audio,
+        audio_setting=audio_setting,
         seed=seed,
     )
     if source_field is not None and source_url is not None:
         body[source_field] = source_url
     headers = {"Authorization": f"Key {key}", "Content-Type": "application/json"}
     async with _client_scope(client) as http:
-        submit = await _request_json(
+        submit = await _submit_video(
             http,
-            "POST",
             f"{base}/{model_path}",
             label="FAL",
             timeout_s=HTTP_TIMEOUT_SUBMIT_S,
@@ -732,13 +825,7 @@ async def run_fal_video(
             headers=headers,
             json={"sync_mode": False, **body},
         )
-        request_id = submit.get("request_id")
-        if not isinstance(request_id, str) or not request_id:
-            raise APIError(
-                "FAL accepted the request but returned no request_id.",
-                status_code=None,
-                code="invalid_response",
-            )
+        request_id = submit["request_id"]
         fallback_status, fallback_response, fallback_cancel = _fal_fallback_urls(
             base, model_path, request_id
         )
@@ -1165,7 +1252,7 @@ async def resume_video_observation(
             raise APIError(
                 outcome.detail or "The provider reported the generation as FAILED.",
                 status_code=None,
-                code="upstream",
+                code="video_failed",
             )
         if outcome.state == "gone":
             raise APIError(

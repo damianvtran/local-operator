@@ -1180,6 +1180,8 @@ export type MessageParams = {
   "wire.music.progress": { "completed": string; "total": string };
   "wire.music.ready": { "job": string };
   "wire.music.started": { "job": string };
+  "wire.music_upload.consent": { "source": string; "duration": string; "amount": string; "half": string; "digest": string; "version": string };
+  "wire.music_upload.not_sent": undefined;
   "wire.notification_sound.cli.add.help": undefined;
   "wire.notification_sound.cli.add.keep_loudness.help": undefined;
   "wire.notification_sound.cli.add.name.help": undefined;

@@ -29,6 +29,7 @@ gate the image lane's ``RADIENT_EDIT_SKIP_MESSAGE`` documents.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -277,6 +278,7 @@ async def _run_route(
     resolution: str | None,
     aspect_ratio: str | None,
     audio: bool | None,
+    audio_setting: str | None = None,
     seed: int | None,
     model: str | None,
     handle: video_rungs.CancelHandle,
@@ -299,6 +301,7 @@ async def _run_route(
             resolution=resolution,
             aspect_ratio=aspect_ratio,
             audio=audio,
+            audio_setting=audio_setting,
             seed=seed,
             model=model,
             handle=handle,
@@ -317,6 +320,7 @@ async def _run_route(
         resolution=resolution,
         aspect_ratio=aspect_ratio,
         audio=audio,
+        audio_setting=audio_setting,
         seed=seed,
         model=model,
         handle=handle,
@@ -384,6 +388,7 @@ async def run_video_cascade(
     resolution: str | None = None,
     aspect_ratio: str | None = None,
     audio: bool | None = None,
+    audio_setting: str | None = None,
     seed: int | None = None,
     model: str | None = None,
     config_dir: Path | None = None,
@@ -426,29 +431,55 @@ async def run_video_cascade(
     handle = handle if handle is not None else video_rungs.CancelHandle()
     pause = artifacts_walk.make_pause(signal, VideoGenerationCancelled)
 
-    def _dispatch(route_str: str) -> Awaitable[video_rungs.RungResult]:
-        """One rung, through the module-global ``_run_route`` AT CALL TIME."""
-        return _run_route(
-            VideoRoute(route_str),
-            mode=mode,
-            prompt=prompt,
-            config_dir=config_dir,
-            radient_base=radient_base,
-            store=store,
-            source_kind=source_kind,
-            source_url=source_url,
-            duration_s=duration_s,
-            resolution=resolution,
-            aspect_ratio=aspect_ratio,
-            audio=audio,
-            seed=seed,
-            model=model,
-            handle=handle,
-            emit=emit,
-            pause=pause,
-            on_accept=on_accept,
-            client=client,
-        )
+    # The provider handle is cleared *before* download. Keep admission as a
+    # separate monotonic fact: a failed download or a poll timeout is never
+    # permission to spend on the next rung.
+    accepted = False
+    timed_out = False
+
+    async def admitted(current: video_rungs.CancelHandle) -> None:
+        nonlocal accepted
+        accepted = True
+        if on_accept is not None:
+            await on_accept(current)
+
+    async def _dispatch(route_str: str) -> video_rungs.RungResult:
+        nonlocal timed_out
+        if accepted or timed_out:
+            raise video_rungs.VideoSubmitUnknown("Video observation interrupted; do not resubmit.")
+        try:
+            return await _run_route(
+                VideoRoute(route_str),
+                mode=mode,
+                prompt=prompt,
+                config_dir=config_dir,
+                radient_base=radient_base,
+                store=store,
+                source_kind=source_kind,
+                source_url=source_url,
+                duration_s=duration_s,
+                resolution=resolution,
+                aspect_ratio=aspect_ratio,
+                audio=audio,
+                audio_setting=audio_setting,
+                seed=seed,
+                model=model,
+                handle=handle,
+                emit=emit,
+                pause=pause,
+                on_accept=admitted,
+                client=client,
+            )
+        except VideoGenerationCancelled:
+            raise
+        except asyncio.CancelledError:
+            # wait_for converts the cancelled rung to a timeout outside here.
+            timed_out = True
+            raise
+        except Exception as exc:
+            if accepted:
+                raise video_rungs.VideoSubmitUnknown(str(exc)) from exc
+            raise
 
     def _on_exhausted(message: str, attempts: tuple[JobAttempt, ...]) -> VideoGenerationUnavailable:
         return VideoGenerationUnavailable(message, resolution=route_resolution, attempts=attempts)
@@ -474,6 +505,7 @@ async def run_video_cascade(
             overall_timeout_s=VIDEO_GENERATION_TIMEOUT_S,
             on_exhausted=_on_exhausted,
             pre_attempts=pre_attempts,
+            terminal_exceptions=(video_rungs.VideoSubmitUnknown,),
         )
     finally:
         if owned:

@@ -312,6 +312,10 @@ VAULT_SHARE_GATE = "vault share"
 #: confirmation (or fail closed headless) before outbound egress.
 PLUGIN_SEND_CONFIRM_GATE = "plugin outbound send confirmation"
 
+#: The exact audio bytes and measured fee require a fresh human decision;
+#: session-wide approval is not consent to send a recording to another service.
+MUSIC_UPLOAD_GATE = "music reference upload"
+
 #: Gates no auto mode may answer. A frozenset so a new member is one line.
 _PERSON_ONLY_GATES: frozenset[str] = frozenset(
     {
@@ -320,6 +324,7 @@ _PERSON_ONLY_GATES: frozenset[str] = frozenset(
         GUARD_CONSENT_GATE,
         VAULT_SHARE_GATE,
         PLUGIN_SEND_CONFIRM_GATE,
+        MUSIC_UPLOAD_GATE,
     }
 )
 
@@ -1883,6 +1888,7 @@ __all__ = [
     "CARD_APPROVAL_REFUSED_NOTICE",
     "OPERATOR_AUTHORITY_REQUIRED_NOTICE",
     "OPERATOR_FD_FLAG",
+    "MUSIC_UPLOAD_GATE",
     "PLUGIN_SEND_CONFIRM_GATE",
     "REARM_KEPT_BY_AUTO_NOTICE",
     "SUPERVISOR_FD_FLAG",

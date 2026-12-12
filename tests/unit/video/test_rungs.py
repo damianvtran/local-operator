@@ -99,7 +99,7 @@ async def test_fal_submit_poll_download_happy_path(monkeypatch: pytest.MonkeyPat
             body = json.loads(request.content.decode())
             assert body["sync_mode"] is False
             assert body["prompt"] == "p"
-            assert body["duration"] == 5
+            assert body["duration"] == "5"
             assert body["video_url"] == "https://example.com/src.mp4"
             return httpx.Response(
                 200,
@@ -165,3 +165,83 @@ async def test_fal_submit_poll_download_happy_path(monkeypatch: pytest.MonkeyPat
     assert result.assets[0].content_type == "video/mp4"
     assert result.assets[0].duration_s == 5.0
     assert result.assets[0].data.startswith(b"\x00\x00\x00\x18ftyp")
+
+
+@pytest.mark.asyncio
+async def test_live_catalogue_without_default_picks_compatible_wan_or_refuses_pin():
+    veo = dict(
+        type="video",
+        id="fal-ai/veo3.1",
+        modes=["t2v"],
+        default=False,
+        unit_price_usd=0.20,
+        unit="second",
+        durations=dict(min_s=4, max_s=8, default_s=8),
+    )
+    wan = dict(
+        veo,
+        id="alibaba/wan-3.0/text-to-video",
+        unit_price_usd=0.05,
+        durations=dict(min_s=2, max_s=30, default_s=5),
+    )
+    other = dict(wan, id="alibaba/wan-3.0-prime/text-to-video")
+    models = [
+        veo,
+        dict(wan, id="wrong-mode", modes=["i2v"], default=True),
+        dict(wan, id="disabled", enabled=False, default=True),
+        dict(wan, id="unpriced", unit_price_usd=None, default=True),
+        dict(wan, id="too-short", durations={"max_s": 4}, default=True),
+        other,
+        wan,
+    ]
+    posts = []
+
+    def respond(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"models": models})
+        if request.method == "POST":
+            posts.append(json.loads(request.content))
+            return httpx.Response(200, json={"request_id": "accepted"})
+        if request.url.path.endswith("/status"):
+            return httpx.Response(
+                200, json={"status": "COMPLETED", "settled": True, "cost_usd": 0.5}
+            )
+        if request.url.path.endswith("/result"):
+            return httpx.Response(
+                200, json={"output": {"video": {"url": "https://cdn.example/out.mp4"}}}
+            )
+        if request.url.host == "cdn.example":
+            return httpx.Response(200, content=b"video", headers={"Content-Type": "video/mp4"})
+        return httpx.Response(200, json={})
+
+    async def pause(*args):
+        pass
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+
+        async def run(model=None):
+            return await video_rungs.run_radient_video(
+                prompt="a kite",
+                base_url="https://music.invalid/v1",
+                credential="synthetic",
+                mode="t2v",
+                source_kind=None,
+                source_url=None,
+                duration_s=5,
+                resolution=None,
+                aspect_ratio=None,
+                audio=None,
+                seed=None,
+                model=model,
+                handle=video_rungs.CancelHandle(),
+                emit=None,
+                pause=pause,
+                client=client,
+            )
+
+        assert (await run()).model == wan["id"]
+        other["default"] = True
+        assert (await run()).model == other["id"]
+        with pytest.raises(video_rungs.RungSkipped):
+            await run(veo["id"])
+    assert [p["model"] for p in posts] == [wan["id"], other["id"]]

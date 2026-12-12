@@ -1,0 +1,4 @@
+{
+  "wire.music_upload.consent": "要通过Radient将“{source}”（{duration}秒）上传到ElevenLabs吗？ElevenLabs会存储音频并进行版权检查。上传费用为{amount}。如果ElevenLabs因版权问题拒绝这段录音，你仍需支付一半的上传费用（{half}）。生成音乐需另付费。\n\n批准上传即表示你确认自己有权提交这段录音。\nSHA-256：{digest}\n费率版本：{version}",
+  "wire.music_upload.not_sent": "此次上传需要你批准。未发送任何音频，也未收取上传费用。"
+}

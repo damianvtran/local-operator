@@ -31,6 +31,9 @@ class MusicClient:
         self.config_dir = config_dir
         self.http = client or httpx.AsyncClient(follow_redirects=False)
         self._owns_http = client is None
+        # Cancellation while resolving a credential has not started a paid
+        # request; treating it as ambiguous would create one on recovery.
+        self.generation_dispatched = False
 
     async def close(self) -> None:
         if self._owns_http:
@@ -43,6 +46,9 @@ class MusicClient:
         body: dict[str, Any] | None = None,
         request_id: str | None = None,
         key: str | None = None,
+        reference_id: str | None = None,
+        clip: bytes | None = None,
+        consent: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         credential = await resolve_radient_credential(self.config_dir, self.base_url)
         token = credential.get_secret_value()
@@ -51,16 +57,30 @@ class MusicClient:
         headers = {"Authorization": f"Bearer {token}"}
         if key:
             headers["Idempotency-Key"] = key
-        method = "POST" if action in {"generate", "cancel"} else "GET"
+        method = "POST" if action in {"generate", "cancel", "upload"} else "GET"
+        if action == "upload":
+            if not (key and clip and consent):
+                raise ValueError("music_upload_missing_consent")
+            headers.update(consent)
+            headers["Content-Type"] = "audio/wav"
+        if action == "revoke":
+            method, action = "DELETE", "reference"
+        params = {"request_id": request_id} if request_id else None
+        if reference_id:
+            params = {"reference_id": reference_id}
+        if action == "generate":
+            self.generation_dispatched = True
         response = await self.http.request(
             method,
             f"{self.base_url}/tools/music/{action}",
             headers=headers,
             json=body if method == "POST" else None,
-            params={"request_id": request_id} if request_id else None,
+            content=clip,
+            params=params,
+            follow_redirects=False,
             timeout=60.0,
         )
-        if response.status_code >= 400:
+        if not response.is_success:
             raise api_error_from_httpx_response(
                 response, fallback_message="music_request_failed", secrets=(token,)
             )

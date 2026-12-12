@@ -458,3 +458,108 @@ async def test_watcher_settles_provider_gone_with_the_one_sentence(
     assert [record["state"] for record in journal] == ["failed"]
     assert journal[0]["outcome_note"] == video_jobs.PROVIDER_GONE_NOTE
     assert "(HTTP 404)" in journal[0]["outcome_note"]
+
+
+@pytest.mark.asyncio
+async def test_observer_correlates_unsaved_video_and_never_claims_ready(monkeypatch):
+    rows, updates = [], []
+
+    async def journal(record):
+        rows.append(record)
+
+    async def resume(**kwargs):
+        kwargs["emit"]("observing", {"stage": "in_progress"})
+        return _outcome()
+
+    monkeypatch.setattr(video_jobs, "resume_video_observation", resume)
+    monkeypatch.setattr(video_jobs, "_register_video_assets", lambda *a: ([], ["private"], []))
+    runner = video_jobs.make_video_watcher_runner(
+        record={
+            "job": "original",
+            "state": "running",
+            "provider": "fal",
+            "model": "m",
+            "mode": "t2v",
+            "provider_ref": {"request_id": "r"},
+        },
+        config_dir=None,
+        journal=journal,
+        wake=_fake_wake("original"),
+    )
+    with pytest.raises(RuntimeError, match="could not be registered") as exc:
+        await runner("observer", AbortSignal(), updates.append)
+    assert "ready" not in str(exc.value) and "private" not in str(exc.value)
+    assert updates[-1]["video_receipt"]["job"] == "original"
+    assert all(update["video"]["job"] == "original" for update in updates)
+    assert updates[-1]["video"]["stage"] == "failed"
+    assert rows[-1]["job"] == "original" and rows[-1]["watcher"] == "observer"
+
+
+@pytest.mark.asyncio
+async def test_latest_accepted_ref_survives_cleared_handle_and_lost_observation(monkeypatch):
+    rows = []
+
+    async def journal(record):
+        rows.append(record)
+
+    async def generate(**kwargs):
+        handle = kwargs["handle"]
+        for provider, request in [("radient", "former"), ("fal", "current")]:
+            handle.provider, handle.request_id, handle.model = provider, request, "m"
+            await kwargs["on_accept"](handle)
+            handle.clear()
+        raise TimeoutError("result unavailable")
+
+    monkeypatch.setattr(video_jobs, "run_video_cascade", generate)
+    runner = video_jobs.make_video_job_runner(prompt="p", mode="t2v", journal=journal)
+    with pytest.raises(TimeoutError):
+        await runner("original", AbortSignal(), lambda _: None)
+    assert rows[-1]["provider_ref"]["request_id"] == "current"
+    assert rows[-1]["state"] == "running" and rows[-1]["provider"] == "fal"
+
+
+def test_failed_observer_delivery_identifies_original_even_without_receipt():
+    from local_operator.session.session import Session
+
+    job = SimpleNamespace(
+        type="video",
+        status="failed",
+        label="video",
+        latest_details={"video": {"job": "original", "stage": "failed"}},
+    )
+    message = Session._job_result_message("observer", "download failed", job)
+    assert message.details is not None
+    assert message.details["job"] == "original"
+    assert message.details["job_id"] == "observer" and message.details["job_status"] == "failed"
+    assert message.details["media_result"] is True
+
+
+@pytest.mark.asyncio
+async def test_dispose_during_accept_does_not_drop_paid_reference(monkeypatch):
+    import asyncio
+
+    from local_operator.harness.jobs import AsyncJobManager
+
+    writing, finish = asyncio.Event(), asyncio.Event()
+    manager, stored = AsyncJobManager(), []
+
+    async def journal(row):
+        writing.set()
+        await finish.wait()
+        stored.append(row)
+
+    async def generate(**kw):
+        handle = kw["handle"]
+        handle.provider, handle.request_id = "radient", "accepted"
+        await kw["on_accept"](handle)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(video_jobs, "run_video_cascade", generate)
+    run = video_jobs.make_video_job_runner(prompt="p", mode="t2v", journal=journal)
+    manager.register(type="video", label="v", run=run)
+    await asyncio.wait_for(writing.wait(), timeout=2)
+    closing = asyncio.create_task(manager.dispose())
+    await asyncio.sleep(0)
+    finish.set()
+    await closing
+    assert len(stored) == 1 and stored[0]["provider_ref"]["request_id"] == "accepted"
