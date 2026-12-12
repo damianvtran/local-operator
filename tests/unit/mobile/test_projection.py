@@ -5521,3 +5521,321 @@ def test_bridge_peer_cycle_child_row_carries_the_same_facts() -> None:
     assert child.details["bridge_copy"] == live.details["bridge_copy"]
     assert child.details["bridge_copy"]["outcome"] == "not posted to a conversation"
     _no_bridge_ids(child.details["bridge_copy"])
+
+
+def test_ephemeral_nested_eval_subcalls_live_visibility_and_retirement_match_replay() -> None:
+    """Desktop #2347 parity: live nested ``eval`` sub-calls stay visible while
+    the outer ``eval`` runs, retire automatically when the outer ``eval``
+    settles, and leave zero live-vs-replay drift against
+    ``fold_messages_to_entries``."""
+    outer_id = "call_eval_1"
+    nested_a = f"{outer_id}:{'a' * 32}"
+    nested_b = f"{outer_id}:{'b' * 32}"
+
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    user_msg = Message.user("Run analysis")
+    fold.fold_event(MessageStartEvent(message=user_msg))
+    fold.fold_event(MessageEndEvent(message=user_msg))
+
+    outer_call = ToolCall(id=outer_id, name="eval", arguments={"code": "tool('read', path='a.py')"})
+    asst_call_msg = Message.assistant(tool_calls=[outer_call])
+    fold.fold_event(MessageStartEvent(message=asst_call_msg))
+    fold.fold_event(MessageEndEvent(message=asst_call_msg))
+
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id=outer_id, tool_name="eval", args=outer_call.arguments)
+    )
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id=nested_a, tool_name="read", args={"path": "a.py"})
+    )
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id=nested_a,
+            tool_name="read",
+            result=ToolResult(
+                tool_call_id=nested_a, tool_name="read", content=[TextContent(text="ok")]
+            ),
+        )
+    )
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id=nested_b, tool_name="bash", args={"command": "ls"})
+    )
+    # While outer eval is running, both nested sub-calls are visible in live projection.
+    live_tool_ids = [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"]
+    assert live_tool_ids == [outer_id, nested_a, nested_b]
+
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id=nested_b,
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id=nested_b, tool_name="bash", content=[TextContent(text="a.py")]
+            ),
+        )
+    )
+    outer_result = ToolResult(
+        tool_call_id=outer_id, tool_name="eval", content=[TextContent(text="done")]
+    )
+    fold.fold_event(
+        ToolExecutionEndEvent(tool_call_id=outer_id, tool_name="eval", result=outer_result)
+    )
+    answer_msg = Message.assistant("Analysis complete.")
+    fold.fold_event(MessageStartEvent(message=answer_msg))
+    fold.fold_event(MessageEndEvent(message=answer_msg))
+    fold.fold_event(AgentEndEvent(generation=1))
+
+    # Once outer eval settles, ephemeral nested rows are retired cleanly.
+    settled_live_tools = [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"]
+    assert settled_live_tools == [outer_id]
+
+    # Durable replay through fold_messages_to_entries matches the exact tool rows.
+    history: list[AgentMessage] = [
+        user_msg,
+        asst_call_msg,
+        Message.tool_result(outer_result),
+        answer_msg,
+    ]
+    replayed = fold_messages_to_entries(history)
+    replayed_tools = [r.tool_call_id for r in replayed if r.kind == "tool"]
+    assert settled_live_tools == replayed_tools
+
+
+def test_ephemeral_nested_eval_subcalls_retire_on_abort_and_preserve_peer_cycle_detection() -> None:
+    """Aborted turns retire orphaned nested eval rows and mark the abandoned
+    outer tool interrupted, while peer-cycle live step_live_result and certified
+    child restoration remain intact."""
+    outer_id = "call_eval_abort"
+    nested_id = f"{outer_id}:{'0123456789abcdef' * 2}"
+
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id=outer_id, tool_name="eval", args={}))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id=nested_id, tool_name="read", args={}))
+    assert [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"] == [
+        outer_id,
+        nested_id,
+    ]
+
+    # Cut-off turn ends without ToolExecutionEndEvent for either call.
+    fold.fold_event(AgentEndEvent(generation=1, aborted=True))
+    tools_after_abort = [r for r in fold.projection.transcript if r.kind == "tool"]
+    assert [r.tool_call_id for r in tools_after_abort] == [outer_id]
+    assert tools_after_abort[0].tool_state == "interrupted"
+
+    # Peer-cycle detection with a wrapped nested send + quiet eval root still
+    # steps live results and restores the certified child row cleanly.
+    from local_operator.harness.types import QUIET_TURN_KEY, PeerMessageDeliveredEvent
+    from tests.unit.session.test_peer_cycle_display_archive import make_cycle
+
+    _, history, record = make_cycle(wrapped_send=True)
+    peer_proj = SessionProjection(session_id=record["session_id"], pid=1)
+    peer_fold = ProjectionFold(peer_proj)
+    peer_fold.set_peer_cycle_source(
+        {"records": [record]}, transcript=None, owner_epoch="owner-epoch"
+    )
+    peer_fold.fold_history(history)
+    # Certified peer_cycle child row restored on fold_history survives a subsequent AgentEndEvent.
+    certified_before = [
+        r.tool_call_id for r in peer_proj.transcript if r.kind == "tool" and r.tool_name == "send"
+    ]
+    assert len(certified_before) == 1
+    peer_fold.fold_event(AgentEndEvent(generation=1))
+    certified_after = [
+        r.tool_call_id for r in peer_proj.transcript if r.kind == "tool" and r.tool_name == "send"
+    ]
+    assert certified_after == certified_before
+
+    # Direct live peer-cycle still closes through step_live_result even when
+    # preceded by an ephemeral nested eval call in an unrelated turn.
+    live_proj = SessionProjection(session_id="sess-live-peer", pid=1)
+    live_fold = ProjectionFold(live_proj)
+    live_fold.set_peer_cycle_source(None, transcript=None, owner_epoch="owner-epoch")
+    live_fold.fold_event(AgentStartEvent(generation=1))
+    live_fold.fold_event(
+        PeerMessageDeliveredEvent(message_id="pm-1", body="hello", sender={"pid": 42})
+    )
+    send_call = ToolCall(id="call_send_1", name="send", arguments={"message": "ack"})
+    quiet_call = ToolCall(id="call_quiet_1", name="no_reply", arguments={})
+    live_fold.fold_event(MessageEndEvent(message=Message.assistant(tool_calls=[send_call])))
+    live_fold.fold_event(
+        ToolExecutionStartEvent(
+            tool_call_id="call_send_1", tool_name="send", args={"message": "ack"}
+        )
+    )
+    live_fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="call_send_1",
+            tool_name="send",
+            result=ToolResult(
+                tool_call_id="call_send_1",
+                tool_name="send",
+                content=[TextContent(text="sent")],
+                details={},
+            ),
+        )
+    )
+    live_fold.fold_event(MessageEndEvent(message=Message.assistant(tool_calls=[quiet_call])))
+    live_fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id="call_quiet_1", tool_name="no_reply", args={})
+    )
+    live_fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="call_quiet_1",
+            tool_name="no_reply",
+            result=ToolResult(
+                tool_call_id="call_quiet_1",
+                tool_name="no_reply",
+                content=[],
+                details={QUIET_TURN_KEY: True},
+            ),
+        )
+    )
+    assert any("peer_cycle" in row.details for row in live_proj.transcript)
+
+
+def test_user_action_waiting_notice_scoped_to_running_tool_and_retired_cleanly() -> None:
+    """Desktop #2318 parity: ``attention='user_action'`` notices project only
+    while their linked tool call is running, replace prior notices for the same
+    call, and retire on tool end, drop, turn end, and history rebuild."""
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+
+    # Stale/unlinked user_action notices before the tool starts are dropped.
+    fold.fold_event(
+        NoticeEvent(text="Too early", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    fold.fold_event(NoticeEvent(text="No call id", kind="info", attention="user_action"))
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # Queued (not yet running) tool also refuses a waiting notice.
+    fold.fold_event(
+        ToolCallComposeEvent(
+            tool_call_id="c1", tool_name="bash", argument_bytes=8, dictation_complete=True
+        )
+    )
+    fold.fold_event(
+        NoticeEvent(text="Still queued", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # Running tool admits the waiting notice with typed details.
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c1", tool_name="bash", args={}))
+    fold.fold_event(
+        NoticeEvent(
+            text="Sign in in your browser (step 1).",
+            kind="info",
+            attention="user_action",
+            tool_call_id="c1",
+        )
+    )
+    notices = [r for r in fold.projection.transcript if r.kind == "notice"]
+    assert len(notices) == 1
+    assert notices[0].text == "Sign in in your browser (step 1)."
+    assert notices[0].details == {
+        "severity": "info",
+        "attention": "user_action",
+        "tool_call_id": "c1",
+    }
+
+    # A second waiting notice for the same running tool replaces the first.
+    fold.fold_event(
+        NoticeEvent(
+            text="Confirm access in your browser (step 2).",
+            kind="info",
+            attention="user_action",
+            tool_call_id="c1",
+        )
+    )
+    notices = [r for r in fold.projection.transcript if r.kind == "notice"]
+    assert [n.text for n in notices] == ["Confirm access in your browser (step 2)."]
+
+    # ToolExecutionEndEvent retires the linked notice immediately.
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="c1",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="c1", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+        )
+    )
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # Late notice after the tool settled is dropped.
+    fold.fold_event(
+        NoticeEvent(text="Late notice", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # _drop_tool_row (e.g. ask-gate divert or nested eval retirement) retires it too.
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c2", tool_name="bash", args={}))
+    fold.fold_event(
+        NoticeEvent(text="Wait on c2", kind="info", attention="user_action", tool_call_id="c2")
+    )
+    assert len([r for r in fold.projection.transcript if r.kind == "notice"]) == 1
+    fold._drop_tool_row("c2")
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # AgentEndEvent retires any remaining waiting notice on an aborted turn.
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c3", tool_name="bash", args={}))
+    fold.fold_event(
+        NoticeEvent(text="Wait on c3", kind="info", attention="user_action", tool_call_id="c3")
+    )
+    assert len([r for r in fold.projection.transcript if r.kind == "notice"]) == 1
+    fold.fold_event(AgentEndEvent(generation=1, aborted=True))
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+
+def test_agent_end_retires_abandoned_live_tool_rows_and_accepts_late_end() -> None:
+    """Desktop #2337 parity: ``AgentEndEvent`` settles abandoned composing,
+    queued, and running tool rows to ``interrupted`` (matching replay) while
+    leaving settled rows untouched and still accepting a late real end."""
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="done_c", tool_name="bash", args={}))
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="done_c",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="done_c", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+        )
+    )
+    fold.fold_event(
+        ToolCallComposeEvent(tool_call_id="comp_c", tool_name="read", argument_bytes=10)
+    )
+    fold.fold_event(
+        ToolCallComposeEvent(
+            tool_call_id="queue_c", tool_name="write", argument_bytes=12, dictation_complete=True
+        )
+    )
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id="run_c", tool_name="bash", args={"command": "echo hi"})
+    )
+    fold.fold_event(AgentEndEvent(generation=1, aborted=True))
+
+    states = {r.tool_call_id: r.tool_state for r in fold.projection.transcript if r.kind == "tool"}
+    assert states == {
+        "done_c": "done",
+        "comp_c": "interrupted",
+        "queue_c": "interrupted",
+        "run_c": "interrupted",
+    }
+
+    # A late real ToolExecutionEndEvent still settles with its true outcome and stashed args.
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="run_c",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="run_c", tool_name="bash", content=[TextContent(text="hi")]
+            ),
+            duration_s=1.2,
+        )
+    )
+    run_row = next(r for r in fold.projection.transcript if r.tool_call_id == "run_c")
+    assert run_row.tool_state == "done"
+    assert run_row.elapsed_s == 1.2
+    assert run_row.details.get("args") == {"command": "echo hi"}

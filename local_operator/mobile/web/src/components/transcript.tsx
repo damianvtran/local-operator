@@ -42,7 +42,11 @@ import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
 import type { TranscriptEntry } from "../types";
 import {
 	bridgeReceiptSenderOf,
+	certifiedPeerCycleMemberIds,
 	cleanReceiptSender,
+	isEphemeralNestedEvalTool,
+	isTransientLiveEntry,
+	outerEvalCallId,
 	peerPrimaryNameOf,
 	peerSenderNameOf,
 	positivePidLabel,
@@ -1042,7 +1046,17 @@ export function Transcript({
 	const retained = useRef<{ scrollKey: string; rows: TranscriptEntry[] } | null>(null);
 	const heldLive = useMemo(() => {
 		const prior = retained.current?.scrollKey === scrollKey ? retained.current.rows : [];
-		const next = new Map(prior.map((entry) => [rowKey(entry), entry]));
+		const certifiedPeerIds = certifiedPeerCycleMemberIds([...prior, ...entries]);
+		const next = new Map<string, TranscriptEntry>();
+		// Never resurrect transient live-only rows (`attention="user_action"`
+		// notices or ephemeral nested `eval` sub-calls) once the daemon retires
+		// them from `entries`; ordinary aged-off durable rows stay retained in
+		// chronological order.
+		for (const entry of prior) {
+			if (!isTransientLiveEntry(entry, certifiedPeerIds)) {
+				next.set(rowKey(entry), entry);
+			}
+		}
 		for (const entry of entries) next.set(rowKey(entry), entry);
 		return [...next.values()].slice(-2000);
 	}, [entries, scrollKey]);
@@ -1223,11 +1237,49 @@ export function Transcript({
 	const merged = useMemo(() => {
 		/* One ordered list upserted by live/replay-stable row identity. Keep
 		   rows that slide out of the wire frame and all explicit history pages;
-		   trimming either creates a hole or pins the cursor to the same page. */
+		   trimming either creates a hole or pins the cursor to the same page.
+		   Guard against older daemons that never retired settled ephemeral
+		   nested `eval` sub-calls: drop any settled nested row once its outer
+		   `eval` call has settled (preserving certified `peer_cycle` children). */
+		const certifiedPeerIds = certifiedPeerCycleMemberIds([
+			...older,
+			...heldLive,
+			...entries,
+		]);
+		const settledToolIds = new Set<string>();
+		for (const list of [older, heldLive, entries]) {
+			for (const entry of list) {
+				if (
+					entry.kind === "tool" &&
+					entry.tool_call_id &&
+					entry.tool_state !== "running" &&
+					entry.tool_state !== "composing" &&
+					entry.tool_state !== "queued"
+				) {
+					settledToolIds.add(entry.tool_call_id);
+				}
+			}
+		}
+		const isSettledEphemeralNested = (entry: TranscriptEntry): boolean => {
+			if (!isEphemeralNestedEvalTool(entry, certifiedPeerIds)) return false;
+			if (
+				entry.tool_state === "running" ||
+				entry.tool_state === "composing" ||
+				entry.tool_state === "queued"
+			) {
+				return false;
+			}
+			const outer = outerEvalCallId(entry.tool_call_id);
+			return outer !== null && settledToolIds.has(outer);
+		};
 		const heldMap = new Map<string, TranscriptEntry>();
 		for (const entry of older) heldMap.set(rowKey(entry), entry);
-		for (const entry of heldLive) heldMap.set(rowKey(entry), entry);
-		for (const entry of pinnedOpener ? entries.slice(1) : entries) heldMap.set(rowKey(entry), entry);
+		for (const entry of heldLive) {
+			if (!isSettledEphemeralNested(entry)) heldMap.set(rowKey(entry), entry);
+		}
+		for (const entry of pinnedOpener ? entries.slice(1) : entries) {
+			if (!isSettledEphemeralNested(entry)) heldMap.set(rowKey(entry), entry);
+		}
 		if (detachedOpener) heldMap.delete(rowKey(detachedOpener));
 		return [...heldMap.values()];
 	}, [older, heldLive, pinnedOpener, entries, detachedOpener]);

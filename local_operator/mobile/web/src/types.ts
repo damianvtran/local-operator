@@ -102,6 +102,10 @@ export interface TranscriptEntryDetails {
 	   to read, and tinting those would spend the loudest ink in the palette
 	   on routine chrome. */
 	severity?: "info" | "warning" | "error";
+	/** Nonterminal handoff notice requiring operator action while a tool runs. */
+	attention?: "user_action";
+	/** Linked running tool call id for a transient `attention: "user_action"` notice. */
+	tool_call_id?: string;
 	/* A wake delivery, which the TUI gives its own affordance. Carried so
 	   the phone can tell a wake receipt from an arbitrary notice rather
 	   than flattening both into the same grey line. */
