@@ -306,6 +306,29 @@ def test_a_non_origin_viewer_gets_no_fields(tmp_path: Path) -> None:
     assert "attention" not in rows[0] and "notices" not in rows[0]
 
 
+def test_origin_reads_retained_reply_beneath_silent_work(tmp_path: Path) -> None:
+    import uuid
+
+    from local_operator.session.attention import acknowledge_session_receipt
+
+    owner = _owner(tmp_path)
+    (owner / "sessions" / SID / "transcript.jsonl").write_text("", encoding="utf-8")
+    store = AttentionStore(owner / "attention.db")
+    store.publish(f"session/{SID}", TOK2, "answer", "complete", human_at_ms=123)
+    store.publish(f"session/{SID}", str(uuid.uuid4()), "wake", "complete", notify=False)
+    rows = [_catalog_row()]
+    ra.stamp_rows_for_viewer(owner, rows, "d_some_other_member")
+    assert "reply_attention" not in rows[0]
+    ra.stamp_rows_for_viewer(owner, rows, HEAD)
+    reply = PeerRow.from_json(rows[0], device_id=NODE).reply_attention
+    assert reply and reply.token == TOK2 and reply.anchor == "answer"
+    assert "attention" not in rows[0]  # not an announcement
+    read = acknowledge_session_receipt(owner, SID, TOK2)
+    assert read["human_unread"] is None and read["unseen"]
+    rows[0]["reply_attention"]["human_unread"]["sequence"] = True
+    assert PeerRow.from_json(rows[0], device_id=NODE).reply_attention is None
+
+
 def test_the_receipt_clears_the_completion_claim(tmp_path: Path) -> None:
     """``net_session_receipt`` runs ``acknowledge_session_receipt`` on the owner."""
     owner = _owner(tmp_path)

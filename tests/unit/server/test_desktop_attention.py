@@ -688,6 +688,62 @@ async def _session_with_completion(pool, tmp_path, anchor: str) -> tuple[str, st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_retained_reply_is_a_read_target_but_not_a_sweep(tmp_path, monkeypatch, bulk):
+    async with _bulk_client(tmp_path, monkeypatch) as (client, pool):
+        sid = await pool.create(str(tmp_path))
+        conversation = f"session/{sid}"
+        store = AttentionStore(tmp_path / "attention.db")
+        old, reply = str(uuid.uuid4()), str(uuid.uuid4())
+        store.publish(conversation, old, "previous", "complete", human_at_ms=100)
+        state = store.publish(conversation, reply, "answer", "complete", human_at_ms=200)
+        ambient = _publish(tmp_path, sid, "automation")
+        cold = {row["id"]: row["attention"] for row in (await pool.list(50)).rows}[sid]
+        assert (
+            cold["human_unread"]
+            == state["human_unread"]
+            == {
+                "sequence": 2,
+                "completion_token": reply,
+                "anchor_id": "answer",
+                "kind": "complete",
+                "at_ms": 200,
+            }
+        )
+        assert cold["completion_token"] == ambient
+        route = f"/v1/desktop/sessions/{sid}/seen"
+        if bulk:
+            response = await client.post(
+                "/v1/desktop/attention/seen",
+                json={
+                    "items": [
+                        {"session_id": sid, "completion_token": old},
+                        {"session_id": sid, "completion_token": reply},
+                    ]
+                },
+            )
+            assert response.status_code == 200
+            assert response.json()["result"]["superseded"] == [sid]
+            [read] = response.json()["result"]["read"]
+        else:
+            stale = await client.post(route, json={"completion_token": old})
+            assert stale.status_code == 409
+            response = await client.post(route, json={"completion_token": reply})
+            assert response.status_code == 200
+            read = response.json()["result"]
+        assert read["revision"] == [3, 2] and read["unseen"]
+        assert read["human_unread"] is None
+        restarted = AttentionStore(tmp_path / "attention.db")
+        assert restarted.state(conversation)["human_unread"] is None
+        newer = restarted.publish(
+            conversation, str(uuid.uuid4()), "failure", "error", human_at_ms=300
+        )
+        assert newer["human_unread"]["kind"] == "error"
+        assert (await client.post(route, json={"completion_token": reply})).status_code == 409
+        assert restarted.state(conversation) == newer
+
+
+@pytest.mark.asyncio
 async def test_the_bulk_route_reports_a_verdict_per_item(tmp_path, monkeypatch):
     """One call, three buckets, and every item answered -- including the misses.
 

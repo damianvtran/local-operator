@@ -5039,6 +5039,9 @@ class Session:
         #: ineligible. Reset at the pipeline head beside ``_run_triggers``, written by
         #: ``_note_run_input``, frozen onto ``_last_run_provenance`` by ``_emit``.
         self._run_typed_user: bool = False
+        # Unlike the supplement's typed-user bit this excludes a delegating
+        # agent. Unlike the notification origin it never carries across runs.
+        self._run_direct_input: bool = False
         #: The owner's own typed words in THIS run (see ``_note_run_input``):
         #: the only input that can authorize an account profile save without a
         #: card (``_authorize_account_profile_write``). Reset at the pipeline head.
@@ -23071,6 +23074,7 @@ class Session:
                         # ``unknown`` origin and no open ask.
                         origin=str(saved.get("origin") or ""),
                         needs_user=bool(saved.get("needs_user", False)),
+                        human_at_ms=saved.get("human_at_ms", 0),
                     ),
                     timeout=ATTENTION_PUBLISH_OFFLOAD_CEILING_S,
                 )
@@ -23527,6 +23531,7 @@ class Session:
                 answered_id = (getattr(message, "details", None) or {}).get("ask_id")
                 if isinstance(answered_id, str) and answered_id:
                     self._run_answered_ask_ids.add(answered_id)
+                self._run_direct_input = True
                 self._run_typed_user = True
                 self._run_last_trigger = TRIGGER_TYPED
                 self._run_user_text = ask_answer_text(
@@ -23551,6 +23556,7 @@ class Session:
                 # carries. Everything else this branch records is unchanged.
                 delegated = self._delegated_input_of(message)
                 if delegated is None:
+                    self._run_direct_input = True
                     self._advance_input_epoch()
                 else:
                     self._adopt_delegated_person_stamp(delegated)
@@ -25085,6 +25091,23 @@ class Session:
             anchor = (
                 messages[-1].id if kind == "complete" and messages else provisional_anchor(token)
             )
+            # Stamp only a visible answer (or failure) to a consumed human
+            # input. An ask-only marker is not a second unread reply; the ask
+            # and explicit notify items have their own revision/read lifetimes.
+            human_at_ms = (
+                int(time.time() * 1000)
+                if self._run_direct_input
+                and (
+                    kind == "error"
+                    or (
+                        kind == "complete"
+                        and messages
+                        and not delegated
+                        and not self._run_ended_quiet(outcome)
+                    )
+                )
+                else 0
+            )
             # The journal precedes publication: runtime death between these writes
             # is repaired idempotently on resume, without fabricating a new token.
             await self._transcript.append_custom(
@@ -25105,6 +25128,7 @@ class Session:
                     # conversation's last driver (``_reconstruct_input_driver``).
                     "origin": origin,
                     "needs_user": needs_user,
+                    "human_at_ms": human_at_ms,
                 },
             )
             try:
@@ -25129,6 +25153,7 @@ class Session:
                             notify=notify,
                             origin=origin,
                             needs_user=needs_user,
+                            human_at_ms=human_at_ms,
                         ),
                         timeout=ATTENTION_PUBLISH_OFFLOAD_CEILING_S,
                     )
@@ -26606,6 +26631,7 @@ class Session:
         self._run_catchup_unidentified = False
         self._run_aida_checkin = False
         self._run_typed_user = False
+        self._run_direct_input = False
         self._run_owner_texts = []
         self._run_owner_text_bindings = []
         self._run_owner_entry_ids = []

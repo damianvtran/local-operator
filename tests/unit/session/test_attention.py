@@ -1789,6 +1789,10 @@ def test_the_upgrade_gate_is_false_for_a_current_database_and_true_for_each_gap(
         gap = tmp_path / f"gap-{name}.db"
         settled(gap)
         with closing(sqlite3.connect(gap)) as conn, conn:
+            if name == "human_at_ms":
+                # Model the pre-field schema: SQLite won't drop a column
+                # referenced by a partial index that shipped alongside it.
+                conn.execute("DROP INDEX completion_human")
             conn.execute(f"ALTER TABLE completions DROP COLUMN {name}")
         with closing(sqlite3.connect(gap)) as conn:
             assert AttentionStore._additive_migrations_pending(conn) is True, name

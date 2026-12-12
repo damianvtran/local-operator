@@ -76,6 +76,7 @@ from local_operator.notification_claims import (
     TEAM_NOT_ATTACHED_STORAGE_PREFIX,
     NoticeClaim,
     RemoteTeamRestore,
+    ReplyClaim,
     is_team_not_attached_key,
     is_team_restore_session_id,
     team_not_attached_block,
@@ -419,6 +420,7 @@ class PeerRow:
     #: The origin-only completion/notice facts (``notifications/remote_attention``),
     #: parsed by :func:`_attention_block`/:func:`_notices_block`. ``None`` is no claim.
     attention: tuple[str, str] | None = None
+    reply_attention: ReplyClaim | None = None
     notices: tuple[NoticeClaim, ...] | None = None
     #: ``attention_unknown: true`` — the owner's completion read failed, so a
     #: missing ``attention`` says nothing (R2-m2). Only a real ``True`` counts.
@@ -581,6 +583,7 @@ class PeerRow:
             # A STALE row's runtime is gone, so its live notice claim is too; the
             # completion is a stored fact and rides either way.
             attention=_attention_block(data.get("attention")),
+            reply_attention=ReplyClaim.parse(data.get("reply_attention")),
             notices=None if stale else _notices_block(data.get("notices")),
             attention_unknown=data.get("attention_unknown") is True,
             asks_unknown=data.get("asks_unknown") is True,

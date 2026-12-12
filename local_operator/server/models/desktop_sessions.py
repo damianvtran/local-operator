@@ -1813,6 +1813,16 @@ class DeletedSession(BaseModel):
     deleted: bool
 
 
+class HumanUnread(BaseModel):
+    """The latest still-unread direct outcome, even beneath newer ambient work."""
+
+    sequence: int
+    completion_token: str
+    anchor_id: str
+    kind: Literal["complete", "error"]
+    at_ms: int
+
+
 class AttentionState(BaseModel):
     """The shared read watermark, mirrored by the UI's `CompletionAttention`.
 
@@ -1837,6 +1847,7 @@ class AttentionState(BaseModel):
     #: reads this field; it is a diagnostic ordering hint, and any future
     #: consumer must treat an equal pair as "possibly changed", never as stale.
     revision: list[int]
+    human_unread: HumanUnread | None = None
     #: Absent on the cold list path; only a live runtime can answer it.
     supported: bool | None = None
 

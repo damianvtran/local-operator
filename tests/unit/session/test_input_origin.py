@@ -143,8 +143,14 @@ async def test_a_wake_run_inherits_the_last_driver(tmp_path: Path) -> None:
     session.subscribe(events.append)
     try:
         await session.prompt("from the phone", input_surface="mobile")
+        before = (await session.refresh_attention())["human_unread"]
         await _wake(session, stream, "w1")
         assert [end.origin for end in _ends(events)] == ["mobile", "mobile"]
+        after = await session.refresh_attention()
+        assert before and after["human_unread"] == before
+        assert after["completion_token"] != before["completion_token"]
+        read = await session.acknowledge_attention(before["completion_token"])
+        assert read["human_unread"] is None and read["unseen"]
     finally:
         await session.dispose()
 

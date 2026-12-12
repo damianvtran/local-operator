@@ -378,6 +378,18 @@ def test_session_counts_match_the_app_walk_and_ignore_page_filters(client, tmp_p
     assert "session_counts" not in client.get(URL, headers=AUTH).json()["result"]
 
 
+def test_agent_unread_clock_is_not_the_global_badge_or_a_park(tmp_path: Path) -> None:
+    store = NotificationStore(tmp_path)
+    direct = store.notify(SID, title="Callout", key="build", priority="low", now=100)
+    for key in ("gate:approval:1", "team-bridge-held", "remote-notice:d:s:remote-ask:a"):
+        store.notify(SID, title=key, key=key, now=200)
+    store.notify(OTHER, title="Remote", key="remote-notice:d:s:build", now=300)
+    answer = inbox.list_page(tmp_path, state="all", include_session_counts=True)
+    assert answer["agent_unread_at_ms"] == {SID: 100, OTHER: 300}
+    store.apply("read", ids=[(direct.item_id, 1)])
+    assert store.session_facts()[1] == {OTHER: 300}
+
+
 def test_session_counts_are_taken_at_the_responses_high_water(tmp_path: Path) -> None:
     store = NotificationStore(tmp_path)
     store.notify(SID, title="before")
