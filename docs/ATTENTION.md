@@ -42,20 +42,19 @@ disposed, and the dispose rung sets that flag before the turn's `finally`
 publishes.
 Copied fork journals cannot reuse another conversation's token.
 
-A receipt names the completion the caller actually OBSERVED, and is accepted
-only while it can be observed as that conversation's read state: the supplied
-token must be the conversation's CURRENT completion, or the conversation must
-already be read. A superseded token — a real completion of this conversation
-that a newer one has replaced — is refused with 409 (`superseded_completion_token`,
-carried as `detail.code` on the desktop plane and as `code` in the mobile
-body) instead of being answered with a success that moves a watermark no
-surface can see. The caller's remedy is in its own hands: re-read the attention
-state and acknowledge the token it now names. Delayed or duplicate
-acknowledgement of A therefore cannot acknowledge newer B — while B is unread it
-is refused rather than recorded, and once B has been read it converges to the
-same read state. **A 2xx from `/seen` means the conversation is read** (`unseen`
-false); no client may treat a resolved call as proof of a read, which is how a
-no-op acknowledgement used to strand a completion checkmark forever.
+By default a receipt names the **current completion**. As before, success
+means the conversation is read. A stale token while the conversation is
+unseen is refused with 409 (`superseded_completion_token`, `detail.code` on
+Desktop and `code` on mobile); bulk calls report `superseded` for that item.
+
+Desktop alone may explicitly target the latest retained direct reply with
+`human: true` on a single `/seen` body (also forwarded to the owner) or on
+an individual bulk item. Send it only when the rendered `human_unread` token
+A differs from the current completion B. That advances the same watermark
+**only through A**: a 2xx can return `human_unread: null`, `unseen: true` and
+B's token. Another direct reply C supersedes A even with this opt-in.
+Mobile, TUI and older Desktop callers keep the current-completion rule.
+
 Runtime epoch, transcript mtime, heartbeat time and stream sequence are not
 completion clocks. The SQLite engine serializes writers across processes. All
 schema objects initialize in one transaction; readers of a positively identified
@@ -123,7 +122,21 @@ contains:
 - `cause`, `reason` — the machine token and the operator-facing sentence for a
   non-`complete` outcome, both `""` when there is nothing to say (every
   completion, and every row written before this vocabulary existed)
-- `unseen`
+- `unseen` (all completions, not a sidebar eligibility flag)
+- `human_unread`: `{sequence, completion_token, anchor_id, kind, at_ms}` or
+  explicit `null` (older servers omit it). A visible reply or failure after
+  actual human input counts, not inherited origin, notification eligibility,
+  internal messages, agent-shell exec submissions (including resumes), an
+  unconsumed prompt or an injected continuation. Its original token, anchor
+  and clock survive later ambient work and replay. If a direct write defers,
+  the next ambient journal snapshot carries the owed marker and publishes it
+  first. This uses the existing latest-marker index, not a transcript scan.
+  Old records without evidence do not acquire a direct-input stamp. The
+  origin-only peer catalogue carries the read target, not ambient anchors.
+  Open asks, approvals and unread `notify` revisions are separate: reading
+  this token neither resolves a decision nor reads an inbox item. The existing
+  notification list's session counts include a sibling `agent_unread_at_ms`
+  map, independent of the priority-filtered badge totals.
 - `revision: [completion_sequence, acknowledged_sequence]`
 
 The canonical frontend and mobile projection carry additive `attention` state.
@@ -278,7 +291,8 @@ deliberately relaxed, and the relaxation is narrow enough to state:
 enumerates, token-bound; no automatic path may acknowledge anything.** The
 surface sends the completions it actually rendered — one `(conversation,
 token)` pair each — and the store compares every pair against that
-conversation's CURRENT completion inside one write transaction. A completion
+conversation's CURRENT completion (or the explicitly selected Desktop reply
+target above) inside one write transaction. A completion
 published after the render is not in the batch, so it stays unread, and the
 caller learns which items did not clear (`superseded`, `unknown`) rather than a
 success that moved a watermark no surface can see. Clearing is therefore not a

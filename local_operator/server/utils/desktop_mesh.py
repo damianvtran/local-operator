@@ -641,6 +641,30 @@ def remote_session_rows(
                 **_team_attached_claim(row),
             },
         }
+        # A peer catalogue exposes only the current human read target. The
+        # origin still sends the exact observed token back to its owner.
+        reply = getattr(row, "remote_reply", None)
+        if reply is not None:
+            current = reply.sequence and reply.sequence == reply.published
+            emitted["attention"] = {
+                "conversation_id": f"session/{session_id}",
+                "revision": [reply.published, reply.acknowledged],
+                "unseen": reply.published > reply.acknowledged,
+                "completion_token": reply.token if current else None,
+                "anchor_id": reply.anchor if current else None,
+                "kind": reply.kind if current else None,
+                "human_unread": (
+                    {
+                        "sequence": reply.sequence,
+                        "completion_token": reply.token,
+                        "anchor_id": reply.anchor,
+                        "kind": reply.kind,
+                        "at_ms": reply.at_ms,
+                    }
+                    if reply.sequence
+                    else None
+                ),
+            }
         if last_user_at > 0:
             emitted["last_user_at"] = last_user_at
         rows.append(emitted)
@@ -865,6 +889,7 @@ def receipt_on_owner(
     *,
     token: str,
     peer: str,
+    human: bool = False,
 ) -> dict[str, Any]:
     """Clear a read receipt on ``peer``, where the conversation (and its mark) lives.
 
@@ -883,7 +908,7 @@ def receipt_on_owner(
     """
     from local_operator.network import mobility
 
-    return mobility.receipt(session_id, token=token, peer=peer, root=root)
+    return mobility.receipt(session_id, token=token, peer=peer, root=root, human=human)
 
 
 def invite(root: Path | None, network: str, *, role: str, device: str = "") -> dict[str, Any]:

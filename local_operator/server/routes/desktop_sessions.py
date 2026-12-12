@@ -752,6 +752,7 @@ class Seen(Input):
     # A durable completion UUID is the only admission: timestamps or a caller's
     # runtime epoch could accidentally acknowledge a later, unseen outcome.
     completion_token: RequestID
+    human: StrictBool = False
 
 
 class Notified(Input):
@@ -1924,7 +1925,9 @@ async def _remote_lifecycle(
     )
 
 
-async def _remote_receipt(request: Request, session_id: str, token: str) -> dict[str, Any] | None:
+async def _remote_receipt(
+    request: Request, session_id: str, token: str, *, human: bool = False
+) -> dict[str, Any] | None:
     """Clear a read receipt on the OWNER when the row is a peer's, else ``None``.
 
     ``None`` means "this device's session", and the caller keeps its existing cold
@@ -1955,7 +1958,7 @@ async def _remote_receipt(request: Request, session_id: str, token: str) -> dict
         return None
     device_id, device_name = owner
     result = await asyncio.to_thread(
-        receipt_on_owner, host_root, session_id, token=token, peer=device_id
+        receipt_on_owner, host_root, session_id, token=token, peer=device_id, human=human
     )
     if result.get("ok"):
         state = result.get("state")
@@ -6803,14 +6806,20 @@ async def seen(session_id: str, body: Seen, request: Request):
         # A PEER'S ROW IS CLEARED ON THE OWNER — the operator-reported defect this
         # branch exists for (see ``_remote_receipt``) — and the local cold path
         # below stays byte-identical for local ids.
-        forwarded = await _remote_receipt(request, session_id, body.completion_token)
+        forwarded = await _remote_receipt(
+            request, session_id, body.completion_token, human=body.human
+        )
         if forwarded is not None:
             _bump_list_epoch(host(request))
             return reply(forwarded)
-        return reply(await host(request).acknowledge_attention(session_id, body.completion_token))
+        return reply(
+            await host(request).acknowledge_attention(
+                session_id, body.completion_token, human=body.human
+            )
+        )
 
 
-class SeenItem(Input):
+class SeenItem(Seen):
     """One completion the caller RENDERED, named by session id and token.
 
     Both halves are identity, not content: the id selects a session (the
@@ -6822,7 +6831,6 @@ class SeenItem(Input):
     """
 
     session_id: Annotated[str, Field(pattern=BULK_RECEIPT_SESSION_ID_PATTERN)]
-    completion_token: RequestID
 
 
 class SeenMany(Input):
@@ -6868,7 +6876,7 @@ async def seen_many(body: SeenMany, request: Request):
     # are false about it (see ``receipts_refusal``).
     async with errors(request, receipts_refusal):
         result = await host(request).acknowledge_attention_many(
-            [(item.session_id, item.completion_token) for item in body.items]
+            [(item.session_id, item.completion_token, item.human) for item in body.items]
         )
         return CRUDResponse(status=200, message="Completion receipts marked read.", result=result)
 

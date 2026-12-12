@@ -1269,6 +1269,7 @@ def _read(
                 # catalogue double or an older parse has neither attribute, which
                 # is no claim.
                 remote_attention=getattr(peer_row, "attention", None),
+                remote_reply=getattr(peer_row, "reply_attention", None),
                 remote_notices=_attested_notices(peer_row, facts.device_id, bound_nodes),
                 remote_team_restore=(
                     getattr(peer_row, "team_restore", None) if snapshot is not None else None

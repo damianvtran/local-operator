@@ -1496,7 +1496,9 @@ def test_a_superseded_receipt_token_crosses_with_its_own_code(
     _owned_session(server_a)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(server_b.root))
 
-    first = _publish_completion(server_a, SESSION, "anchor-1")
+    first = str(uuid.uuid4())
+    store = AttentionStore(server_a.root / "attention.db")
+    store.publish(f"session/{SESSION}", first, "anchor-1", "complete", human_at_ms=100)
     second = _publish_completion(server_a, SESSION, "anchor-2")
 
     stale = mobility.receipt(
@@ -1505,10 +1507,15 @@ def test_a_superseded_receipt_token_crosses_with_its_own_code(
     assert stale["ok"] is False, stale
     assert stale["code"] == "superseded_completion_token", stale
     assert "current token" in str(stale["message"]), stale
-    # The refusal marked nothing read.
-    assert (
-        AttentionStore(server_a.root / "attention.db").state(f"session/{SESSION}")["unseen"] is True
+    # The refusal marked nothing read. The owner must get the explicit
+    # per-target opt-in through both relay hops, not infer it from the token.
+    assert store.state(f"session/{SESSION}")["revision"] == [2, 0]
+    reply = mobility.receipt(
+        SESSION, token=first, peer=server_a.identity.device_id, root=server_b.root, human=True
     )
+    assert reply["ok"] is True
+    after = store.state(f"session/{SESSION}")
+    assert after["revision"] == [2, 1] and after["unseen"] and after["human_unread"] is None
 
     caught_up = mobility.receipt(
         SESSION, token=second, peer=server_a.identity.device_id, root=server_b.root

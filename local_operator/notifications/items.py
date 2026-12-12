@@ -917,7 +917,9 @@ def list_page(
         "high_water": high_water,
     }
     if include_session_counts:
-        answer["session_counts"] = store.session_counts(through_seq=high_water)
+        answer["session_counts"], answer["agent_unread_at_ms"] = store.session_facts(
+            through_seq=high_water
+        )
     # ``waiting`` rides the FIRST page only (no cursor): asks are not paged, so
     # a second page repeating them would double-render the pinned group. Not
     # under ``state=dismissed`` (an open ask cannot be dismissed through the

@@ -1229,13 +1229,94 @@ async def test_a_ladder_that_never_gets_the_store_gives_up_bounded_and_says_so_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recover", ["next_turn", "flush", "restart", "silent"])
+async def test_deferred_reply_precedes_a_later_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recover: str
+) -> None:
+    from local_operator.harness.types import StreamEndEvent, StreamToolCallDelta
+    from local_operator.harness.wake import DueWake, WakeSchedule
+    from local_operator.paths import config_dir
+    from local_operator.session.transcript import Transcript
+    from tests.unit.session.test_input_origin import _stream
+    from tests.unit.session.test_session import make_session, wait_for
+
+    _shrink_the_budget(monkeypatch)
+    _shrink_the_ladder(monkeypatch, 30.0, 30.0)
+    monkeypatch.setattr(session_module, "WAKE_OPERATOR_QUIET_S", 0)
+    stream = _stream(2)
+    if recover == "silent":
+        stream.turns[1] = [
+            StreamToolCallDelta(index=0, id="q1", name="no_reply", argument_delta="{}"),
+            StreamEndEvent(stop_reason="toolUse"),
+        ]
+    session = make_session(tmp_path, stream)
+    path = config_dir() / "attention.db"
+    store = AttentionStore(path)
+    identity = attention.conversation_identity(session.transcript.directory)
+    store.publish("session/other", str(uuid.uuid4()), "seed", "complete")
+    holder = _HeldWriteLock(path)
+    try:
+        await session.prompt("direct")
+        first = session.transcript.latest_custom(ATTENTION_CUSTOM_TYPE)
+        assert first and first["human_at_ms"] > 0 and session._attention_republish_due
+        if recover == "next_turn":
+            holder.release()
+        schedule = WakeSchedule(id="w1", message="check", next_due_at=0, created_at=0)
+        await session._deliver_wake(
+            DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
+        )
+        await wait_for(lambda: len(stream.requests) == 2 and not session._turn_lock.locked())
+        last = session.transcript.latest_custom(ATTENTION_CUSTOM_TYPE)
+        assert last and last["token"] != first["token"] and not last.get("human_at_ms")
+        if recover == "silent":
+            assert last["eligible"] is False and session._attention_republish_due
+            holder.release()
+            await session._flush_pending_attention_republish()
+            state = store.state(identity)
+            assert state["completion_token"] == first["token"]
+            assert state["human_unread"]["completion_token"] == first["token"]
+            read = store.acknowledge(identity, first["token"])
+            attention.bootstrap_transcript(Transcript(tmp_path / "sess"), store)
+            assert store.state(identity) == read
+            assert _completion_rows(path, identity) == 1
+            return
+        if recover == "restart":
+            # Even disposal's one guarded attempt cannot reach the store.
+            await session.dispose()
+        if recover != "next_turn":
+            holder.release()
+        if recover == "flush":
+            await session._flush_pending_attention_republish()
+        elif recover == "restart":
+            attention.bootstrap_transcript(Transcript(tmp_path / "sess"), store)
+        state = store.state(identity)
+        assert state["completion_token"] == last["token"]
+        assert state["human_unread"]["completion_token"] == first["token"]
+        assert state["human_unread"]["at_ms"] == first["human_at_ms"]
+        assert state["human_unread"]["sequence"] < state["revision"][0]
+        read = store.acknowledge(identity, first["token"], human=True)
+        assert read["unseen"] and read["human_unread"] is None
+        # An identical replay should not even dirty sqlite_sequence. Observe
+        # other connections' commits, not a presumed gap-free row numbering.
+        with closing(sqlite3.connect(path)) as observer:
+            revision = observer.execute("PRAGMA data_version").fetchone()
+            attention.bootstrap_transcript(Transcript(tmp_path / "sess"), store)
+            assert observer.execute("PRAGMA data_version").fetchone() == revision
+        assert store.state(identity) == read
+        assert _completion_rows(path, identity) == 2
+    finally:
+        holder.close()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_newer_outcome_cancels_a_pending_republish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A ladder must never revive a completion a later turn has replaced.
 
-    The outcome is cleared at the top of ``_publish_attention_outcome``, before the
-    newest journal append, so a rung that wakes after a newer turn published finds
+    An unstamped failure is superseded at the newest journal append, so a
+    rung that wakes after a newer turn published finds
     a clear latch and stops. Driving the rung DIRECTLY is the point: it is the same
     call the ladder makes, so the assertion is about what a rung does with a
     superseded deferral rather than about a timer happening not to fire.

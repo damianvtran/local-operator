@@ -32,7 +32,11 @@ from local_operator.atomic_files import atomic_write_text
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
 # every listing reader below: a compressed transcript is still a transcript, and
 # a plain-name probe or open would report it as absent or empty.
-from local_operator.notification_claims import NoticeClaim, RemoteTeamRestore
+from local_operator.notification_claims import (
+    NoticeClaim,
+    RemoteTeamRestore,
+    ReplyClaim,
+)
 from local_operator.procstate import is_zombie, pid_liveness, process_sample
 from local_operator.session import compression
 
@@ -3281,6 +3285,7 @@ class SessionRow(NamedTuple):
     #: issuing-hop evidence, this is the row's binding state. Appended last and
     #: defaulted, the file's rule.
     team_attached: bool | None = None
+    remote_reply: ReplyClaim | None = None
 
     @property
     def is_remote(self) -> bool:

@@ -1627,6 +1627,49 @@ def test_a_recorded_stop_marker_keeps_an_interruption(tmp_path: Path) -> None:
     assert store.state(f"session/{session_id}")["kind"] == "interrupted"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_first", [False, True])
+async def test_authoritative_failure_repairs_same_kind_once(
+    tmp_path: Path, read_first: bool
+) -> None:
+    from local_operator.providers.failover import ProviderError
+    from local_operator.session.attention import bootstrap_transcript
+    from tests.unit.session.test_session import make_session
+
+    store = AttentionStore()
+    identity = conversation_identity(tmp_path / "sess")
+    provisional = {}
+
+    async def fail(request, signal):
+        # Bootstrap after attention_started, before the provider's verdict.
+        bootstrap_transcript(Transcript(tmp_path / "sess"), store)
+        provisional.update(store.state(identity))
+        if read_first:
+            store.acknowledge(identity, provisional["completion_token"])
+        raise ProviderError(400, "real failure")
+        yield  # pragma: no cover - async generator protocol
+
+    session = make_session(tmp_path, fail)
+    try:
+        await session.prompt("please check")
+        state = store.state(identity)
+        assert provisional["kind"] == state["kind"] == "error"
+        assert provisional["human_unread"] is None
+        assert provisional["completion_token"] == state["completion_token"]
+        assert state["revision"] == [1, int(read_first)] and state["unseen"] is not read_first
+        assert "real failure" in state["reason"]
+        if read_first:
+            assert state["human_unread"] is None
+        else:
+            assert state["human_unread"]["at_ms"] > 0
+        bootstrap_transcript(Transcript(tmp_path / "sess"), store)
+        assert store.state(identity) == state
+        assert store.revision()[2] == 1
+        assert store.superseded_since(0) == [{"sequence": 1, "conversation": identity}]
+    finally:
+        await session.dispose()
+
+
 def test_a_provisional_error_is_still_superseded_by_the_real_completion(
     tmp_path: Path,
 ) -> None:
@@ -1789,6 +1832,10 @@ def test_the_upgrade_gate_is_false_for_a_current_database_and_true_for_each_gap(
         gap = tmp_path / f"gap-{name}.db"
         settled(gap)
         with closing(sqlite3.connect(gap)) as conn, conn:
+            if name == "human_at_ms":
+                # Model the pre-field schema: SQLite won't drop a column
+                # referenced by a partial index that shipped alongside it.
+                conn.execute("DROP INDEX completion_human")
             conn.execute(f"ALTER TABLE completions DROP COLUMN {name}")
         with closing(sqlite3.connect(gap)) as conn:
             assert AttentionStore._additive_migrations_pending(conn) is True, name
