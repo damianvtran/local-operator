@@ -57,7 +57,7 @@ import hashlib
 import math
 import re
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Final, Protocol
@@ -301,6 +301,8 @@ _SEGMENT_SECRET_PREFIXES: Final = (
 _HEADER_SECRET_PREFIXES: Final = ("bearer ", "basic ")
 _SECRET_PREFIXES: Final = _SEGMENT_SECRET_PREFIXES + _HEADER_SECRET_PREFIXES
 _SECRET_SEGMENT_SPLIT_RE: Final = re.compile(r"[\s/+:,=]+")
+# agent-server's ``looksLikeOpaqueSecretOrToken`` splits on exactly these three delimiters.
+_GO_LABEL_SEGMENT_SPLIT_RE: Final = re.compile(r"[ /:]+")
 _VERTEX_OBSERVABILITY_ID_RE: Final = re.compile(
     r"(?:(?:google(?:-vertex)?/)?models/|google(?:-vertex)?/|"
     r"publishers/(?:google|anthropic)/models/)?"
@@ -333,6 +335,13 @@ _PATH_ROOT_SEGMENTS: Final = frozenset(
 MAX_RECORDS_PER_FAMILY: Final = 500
 
 FAMILY_DECISIONS: Final = "decisions"
+#: The live consent scopes under which a decision may carry ``team_label``. They mirror what
+#: agent-server requires before it will look a label up or store one on a security event
+#: (``adminShareAtIngest = scopes["admin_share"] && scopes["trace_detail"]``,
+#: ``guard_ingest_service.go``). A ``decisions``-only grant, with or without ``reports``,
+#: consents to outcomes and rule types, not to which team the member works in, so the name must
+#: not leave the computer: the server's registry check runs only AFTER Radient has received it.
+TEAM_ATTRIBUTION_SCOPES: Final = frozenset({"admin_share", "trace_detail"})
 FAMILY_TASK_TIME: Final = "task_time"
 FAMILY_REVIEW_CYCLES: Final = "review_cycles"
 FAMILY_POSTURE: Final = "posture"
@@ -494,6 +503,12 @@ def _looks_like_secret_token(s: str) -> bool:
     if any(lower.startswith(prefix) for prefix in _HEADER_SECRET_PREFIXES) or any(
         f" {prefix}" in lower for prefix in _HEADER_SECRET_PREFIXES
     ):
+        return True
+    # agent-server also refuses a space/slash/colon-delimited segment that is exactly ``bearer``
+    # (no trailing space for the prefix test above to see, e.g. a team named "Bearer"). Mirror
+    # it exactly: a label this screen passes but the server rejects 400s the whole decisions
+    # batch, which then retries forever while the capability stays advertised.
+    if "bearer" in _GO_LABEL_SEGMENT_SPLIT_RE.split(lower):
         return True
     # Check issuer-prefixed tokens across EVERY segment split on common delimiters
     # (M-2/S-4: catches e.g. "openai/sk-..." or "team rad_..." as well as bare values).
@@ -1302,6 +1317,12 @@ def validate_record(family: str, record: Mapping[str, Any]) -> bool:
     return False
 
 
+def team_attribution_consented(live_scopes: Iterable[str]) -> bool:
+    """True only when the live grant covers every scope in ``TEAM_ATTRIBUTION_SCOPES``."""
+
+    return TEAM_ATTRIBUTION_SCOPES <= set(live_scopes)
+
+
 def legacy_event(family: str, record: Mapping[str, Any]) -> dict[str, Any]:
     if family == FAMILY_DECISIONS:
         return {k: v for k, v in record.items() if k not in _DECISION_OPTIONAL_KEYS}
@@ -1319,8 +1340,15 @@ def build_payload(
     namespace_epoch: int | None = None,
     nonce: str | None = None,
     observability_enrichment: bool = False,
+    team_attribution: bool = False,
 ) -> dict[str, Any]:
-    """The signed v2 work-only payload. Refuses posture, unknown families, and bad values."""
+    """The signed v2 work-only payload. Refuses posture, unknown families, and bad values.
+
+    ``team_attribution`` is the caller's statement that the member's live consent covers
+    ``TEAM_ATTRIBUTION_SCOPES`` right now (see ``team_attribution_consented``). It defaults to
+    ``False`` so a caller that never looked at consent cannot send a team name, and it is read
+    at signing time so rows queued under an earlier, wider grant are stripped after a revoke.
+    """
 
     payload: dict[str, Any] = {
         "schema": BATCH_SCHEMA,
@@ -1349,10 +1377,36 @@ def build_payload(
             entry = dict(record)
             if family == FAMILY_DECISIONS:
                 if observability_enrichment is True:
-                    # A selected local team is not evidence its display name is in
-                    # the tenant's Hub. Do not send it without a verified name match.
+                    # ``team_label`` is the one decision attribute that is a NAME the member or a
+                    # local team author chose, so unlike ``harness``/``model_id`` it also needs
+                    # consent beyond ``decisions``: the caller passes ``team_attribution`` only
+                    # when the live grant covers ``TEAM_ATTRIBUTION_SCOPES`` (admin_share +
+                    # trace_detail, the same pair agent-server requires before it stores a label),
+                    # and the value on the queued row was bound to the destination's own team
+                    # (``work_runtime._serialize_buffer_records``), never the session's active one.
+                    # Capability negotiation alone is not consent: a decisions-only member sends
+                    # no label even to a server that advertises ``observability_enrichment_v1``.
+                    #
+                    # This used to be popped unconditionally on the theory that a selected local
+                    # team's name is not proof it is in the tenant's Hub. The client cannot prove
+                    # that and the server does: agent-server's ``ResolveTeamName`` exact-matches
+                    # the label (normalised) against the tenant's org ``hub_teams`` registry and
+                    # stores the registry's canonical name, or ``""`` for an unregistered /
+                    # local-only / mistyped name or any lookup failure (fail closed). Dropping it
+                    # left every guardrail event without a TEAM in the Console feed.
+                    #
+                    # ``WorkScopeStore.is_team_eligible`` does not promise the label equals a Hub
+                    # display name (a local-source selection carries the local team's own name), so
+                    # the label is still re-sanitised here to the closed wire grammar the server's
+                    # ``ValidTeamLabel`` enforces. A value outside it is dropped rather than sent: a
+                    # grammar failure is a 400 for the whole batch, not just this key.
                     entry.pop("team_label", None)
                     entry.pop("model_id", None)
+                    if (
+                        team_attribution is True
+                        and (team := _sanitize_team_label(record.get("team_label"))) is not None
+                    ):
+                        entry["team_label"] = team
                     if (model := canonical_observability_model(record.get("model_id"))) is not None:
                         entry["model_id"] = model
                 else:
