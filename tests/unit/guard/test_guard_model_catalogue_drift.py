@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import pytest
 
+from local_operator.guard import activity as act
+from local_operator.guard import decisions as gd
 from local_operator.guard import ingest
 from local_operator.model import defaults, registry
 
@@ -117,6 +119,114 @@ def test_gateway_namespaced_spellings_resolve_to_the_catalogue_id(raw: str, cano
 def test_privacy_rule_did_not_loosen(raw: object) -> None:
     assert ingest.canonical_observability_model(raw) is None
     assert "model_id" not in ingest._enriched_trace({"model_id": raw})
+
+
+def _uploaded_trace_model(raw: object) -> str | None:
+    """The ``model_id`` a session's trace would carry on the wire, via the real producer path.
+
+    Two stages, both real: ``sanitize_trace_enrichment`` is what the recorder runs on a
+    session's model before it is stored (a closed GRAMMAR: it drops URLs, paths and
+    zero-width junk), and ``build_trace_payload`` is what builds the upload (it applies the
+    CATALOGUE gate, ``canonical_observability_model``). Testing only the gate would let a
+    regression in either stage hide behind the other.
+    """
+
+    record: dict[str, object] = {
+        "trace_id": "a" * 32,
+        "day": "2026-12-12",
+        "workflow_class": act.WORKFLOW_GENERAL,
+        "outcome": act.TERMINAL_DONE,
+        "spans": [{"span_id": "b" * 32, "kind": "model_call", "offset_ms": 0, "duration_ms": 420}],
+    }
+    record.update(ingest.sanitize_trace_enrichment({"model_id": raw}))
+    payload = ingest.build_trace_payload(
+        tenant="ten_catalogue_drift",
+        install_id="inst_1",
+        collection_rev=1,
+        revocation_gen=0,
+        ts=1_764_900_000,
+        nonce="0" * 32,
+        traces=[record],
+        observability_enrichment=True,
+    )
+    return payload["traces"][0].get("model_id")
+
+
+def _uploaded_decision_model(raw: object) -> str | None:
+    """The same, for a ``guard_decision_v1`` row: the other upload site that applies the gate."""
+
+    record: dict[str, object] = {
+        "record_id": "1" * 32,
+        "schema": gd.DECISION_SCHEMA,
+        "day": "2026-12-12",
+        "outcome": gd.OUTCOME_BLOCK,
+        "rule_class": gd.RULE_CLASS_DANGEROUS_DELETE,
+        "tool_class": "shell",
+    }
+    record.update(ingest.sanitize_decision_metadata({"model_id": raw}))
+    payload = ingest.build_payload(
+        tenant="ten_catalogue_drift",
+        install_id="inst_1",
+        collection_rev=1,
+        revocation_gen=0,
+        families={ingest.FAMILY_DECISIONS: [record]},
+        ts=1_764_900_000,
+        nonce="0" * 32,
+        observability_enrichment=True,
+    )
+    return payload[ingest.FAMILY_DECISIONS][0].get("model_id")
+
+
+@pytest.mark.parametrize("raw", ["gpt-6.3-astra", "openai/gpt-6.3-astra"])
+def test_gpt_6_3_astra_reaches_the_upload_under_its_vendor_id(raw: str) -> None:
+    """``openai/unknown`` was 37% of sessions because this id never left the machine.
+
+    The uploaded spelling is the vendor's own id for BOTH inputs: the dashboard's label
+    catalogue is keyed by it, never by the aggregator's ``openai/`` namespaced form.
+    """
+
+    assert ingest.canonical_observability_model(raw) == "gpt-6.3-astra"
+    assert _uploaded_trace_model(raw) == "gpt-6.3-astra"
+    assert _uploaded_decision_model(raw) == "gpt-6.3-astra"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # Sibling ids that merely LOOK like the one we named: no catalogue entry, so
+        # naming gpt-6.3-astra must not open the gpt-6.3 family or the astra family.
+        "openai/gpt-6.3-sol",
+        "gpt-6.3",
+        "openai/gpt-6.3",
+        "gpt-6.4-astra",
+        # Suffixed variants are a different (or private) deployment, not the public id.
+        "gpt-6.3-astra-private",
+        "openai/gpt-6.3-astra-mini",
+        # OpenRouter really lists ``openai/gpt-6.3-astra:batch`` (fetched 2026-12-12); it is a
+        # routing variant the catalogue does not name, so it is withheld, not rewritten.
+        "gpt-6.3-astra:batch",
+        "openai/gpt-6.3-astra:batch",
+        # The id under a vendor namespace that does not own it, or under no known vendor.
+        "anthropic/gpt-6.3-astra",
+        "acme/gpt-6.3-astra",
+        "OpenAI/gpt-6.3-astra",
+        "GPT-6.3-ASTRA",
+        # Fine-tune and path-shaped spellings of the same base model.
+        "ft:gpt-6.3-astra:acme::x1",
+        "a/b/gpt-6.3-astra",
+        "openai/gpt-6.3-astra/extra",
+        # An invisible character makes it a different string that renders identically.
+        "gpt-6.3-astra\u200b",
+        "openai/gpt-6.3-astra\u200b",
+        "gpt\u200b-6.3-astra",
+    ],
+)
+def test_gpt_6_3_astra_neighbours_stay_withheld(raw: str) -> None:
+    # The catalogue gate alone, so a grammar-stage drop cannot mask a gate regression...
+    assert ingest.canonical_observability_model(raw) is None
+    # ...and the whole producer path, so a gate-stage drop cannot mask a grammar one.
+    assert _uploaded_trace_model(raw) is None
+    assert _uploaded_decision_model(raw) is None
 
 
 #: Product-known ids Guard deliberately does NOT upload, each with the reason.
