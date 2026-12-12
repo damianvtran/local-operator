@@ -9971,6 +9971,15 @@ class Session:
         """
         previous_choice = self._chosen_effort
         previous = self._model
+        if effort_choice is not EFFORT_CHOICE_UNSET:
+            from local_operator.model.configure import at_subscription_effort_default
+
+            self._chosen_effort = _normalise_effort_choice(effort_choice)
+            # A deliberate High travels even when the dial didn't move. Auto
+            # restores the subscription seed's scope as well as its level.
+            model_only = self._chosen_effort is None and at_subscription_effort_default(model)
+            if model_only != model.reasoning_effort_model_only:
+                model = model.model_copy(update={"reasoning_effort_model_only": model_only})
         self._model = model
         if (previous.provider, previous.model_id, previous.reasoning_effort) != (
             model.provider,
@@ -9988,8 +9997,6 @@ class Session:
             # resurrects reminders that expired while serving another model.
             self._dispatched_reminder_wire.clear()
             self._todo_render_origins.clear()
-        if effort_choice is not EFFORT_CHOICE_UNSET:
-            self._chosen_effort = _normalise_effort_choice(effort_choice)
         if previous.supports_images and not model.supports_images:
             # A genuine move onto a text-only model (same-model knob changes
             # copy the spec and cannot flip the capability): explain the

@@ -49524,6 +49524,22 @@ class OperatorApp(App[None]):
         spec = _model_spec(self._session)
         return tuple(getattr(spec, "reasoning_efforts", ()) or ())
 
+    def _reassert_effort(self, spec: Any, wanted: str) -> None:
+        """An unchanged rung normally isn't a new switch-following preference.
+
+        Two decisions can leave it unchanged: replacing a different choice
+        clamped to this rung, or explicitly adopting a subscription-only seed
+        so it will travel if the credential or serving model changes.
+        """
+        from local_operator.harness.types import ModelSpec
+        from local_operator.model.configure import at_subscription_effort_default
+
+        held = getattr(self._session, "chosen_effort", None)
+        if held != wanted and (
+            held or (isinstance(spec, ModelSpec) and at_subscription_effort_default(spec))
+        ):
+            self._apply_effort(wanted)
+
     def _apply_effort(self, level: str | None, *, remember: bool = True) -> bool:
         """Put ``level`` on the session's spec and repaint the band.
 
@@ -50150,16 +50166,7 @@ class OperatorApp(App[None]):
             # out in full, so the shorter form still points at the state it means.
             # Kept word for word in `_effort_slash_result`, or a phone and a
             # terminal answer one command two ways.
-            # Typing the level the band already shows is a NO-OP unless a
-            # DIFFERENT level is held: a narrow route can clamp a real choice
-            # (say `max`) onto the level on the band, and the user typing that
-            # level is how they replace it. With nothing held, arming the
-            # switch-following preference here would leak it across an
-            # unrelated later `/model` — exactly the B2 leak this branch's
-            # neighbour pins (see `_pending_effort_override`).
-            held = getattr(session, "chosen_effort", None)
-            if held and held != wanted:
-                self._apply_effort(wanted)
+            self._reassert_effort(spec, wanted)
             self._system_notice(
                 f"reasoning effort: already {wanted} — /effort auto restores the default"
             )
@@ -62612,12 +62619,7 @@ class OperatorApp(App[None]):
         if wanted == current:
             # Word for word the sibling site above, including its cell budget: the
             # two surfaces exist so one command gets one answer whatever renders it.
-            # Same conditional as the sibling: only a DIFFERENT held choice is
-            # replaced; with nothing held this is a true no-op and must not arm
-            # a switch-following preference (review round 1, M3 / B2).
-            held = getattr(session, "chosen_effort", None)
-            if held and held != wanted:
-                self._apply_effort(wanted)
+            self._reassert_effort(spec, wanted)
             return SlashResult(
                 kind="notice",
                 text=f"reasoning effort: already {wanted} — /effort auto restores the default",

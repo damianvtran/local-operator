@@ -3726,18 +3726,9 @@ def configure_model(
         # disk-cached catalogue: one HTTP call a day, and never a blocked start.
         model_info = resolve_model_info(canonical, model_name, base=config_dir)
 
-    spec = build_model_spec(canonical, model_name, model_info)
-    if (
-        config_dir is not None
-        and not spec.auth_route_default
-        and canonical == "openai"
-        and spec.model_id == OAUTH_SUGGESTED_MODELS["openai"].id
-    ):
-        # An explicit Astra pick must stay pinned even if the credential changes.
-        spec = _openai_subscription_effort(
-            spec,
-            oauth=local_route_suggestion(canonical, config_dir) == OAUTH_SUGGESTED_MODELS["openai"],
-        )
+    spec = with_local_subscription_effort(
+        build_model_spec(canonical, model_name, model_info), config_dir
+    )
     if definition.local_setup:
         from local_operator.providers.local import local_model_info
 
@@ -3926,9 +3917,32 @@ def _openai_use_max_context_window(settings: Mapping[str, Any] | None) -> bool:
     return OPENAI_USE_MAX_CONTEXT_WINDOW
 
 
+def _openai_subscription_model(spec: ModelSpec) -> bool:
+    return spec.provider == "openai" and spec.model_id == OAUTH_SUGGESTED_MODELS["openai"].id
+
+
+def at_subscription_effort_default(spec: ModelSpec) -> bool:
+    """A dial at this level can be either a portable choice or a route-only seed."""
+    return (
+        _openai_subscription_model(spec)
+        and spec.reasoning_default_effort is not None
+        and spec.reasoning_effort == spec.reasoning_default_effort
+    )
+
+
+def with_local_subscription_effort(spec: ModelSpec, config_dir: Path | None) -> ModelSpec:
+    """Let startup and drafts share local route evidence without unpinning a literal ID."""
+    if config_dir is None or spec.auth_route_default or not _openai_subscription_model(spec):
+        return spec
+    return _openai_subscription_effort(
+        spec,
+        oauth=local_route_suggestion(spec.provider, config_dir) == OAUTH_SUGGESTED_MODELS["openai"],
+    )
+
+
 def _openai_subscription_effort(spec: ModelSpec, *, oauth: bool) -> ModelSpec:
     """High belongs to this Codex recommendation, not GPT-6 or the API key."""
-    if spec.provider != "openai" or spec.model_id != OAUTH_SUGGESTED_MODELS["openai"].id:
+    if not _openai_subscription_model(spec):
         return spec
     seed = "high" if oauth and "high" in spec.reasoning_efforts else None
     if seed == spec.reasoning_default_effort:
@@ -3969,6 +3983,9 @@ def auth_route_spec(spec: ModelSpec, access: OAuthAccess | None) -> ModelSpec:
     return resolved.model_copy(
         update={
             "reasoning_effort_model_only": resolved.reasoning_effort_model_only and effort is None,
+            # Carry this attempt's dial, not the original request: a refused
+            # priority tier may already have been downgraded for the retry.
+            "fast_mode": spec.fast_mode and resolved.supports_fast_mode,
             "temperature": spec.temperature,
             "top_p": spec.top_p,
             "reasoning_effort": effort if effort is not None else resolved.reasoning_effort,
