@@ -891,6 +891,32 @@ def test_resolve_refuses_an_ambiguous_label():
     assert "ambiguous" in (error or "")
 
 
+def test_resolve_accepts_the_slug_form_of_a_natural_label():
+    """Labels are normalized at launch, but a parent that remembers the slug
+    it chose must still reach the child — by either spelling."""
+    comms, jobs, _child, _parent = wire()
+    jobs.add("job-2")
+    comms.record_launch("job-2", "Media implementation")
+
+    assert comms.resolve("media-implementation") == (["job-2"], None)
+    assert comms.resolve("Media implementation") == (["job-2"], None)
+
+
+def test_resolve_slug_form_of_an_ambiguous_label_still_errors():
+    """Tolerance must not smuggle in a silent pick: two children with the
+    same natural label are ambiguous under the slug spelling too."""
+    comms, jobs, _child, _parent = wire()
+    jobs.add("job-2")
+    comms.record_launch("job-2", "Media implementation")
+    jobs.add("job-3")
+    comms.record_launch("job-3", "Media implementation")
+
+    ids, error = comms.resolve("media-implementation")
+
+    assert ids == []
+    assert "ambiguous" in (error or "")
+
+
 def test_resolve_all_with_nothing_running_is_an_error_not_an_empty_success():
     comms, jobs, _child, _parent = wire()
     jobs.jobs["job-1"].status = "completed"

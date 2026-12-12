@@ -129,7 +129,7 @@ async def test_launch_subagent_runs_child_and_emits_lifecycle(tmp_path, monkeypa
     job = parent.jobs.get(job_id)
     assert job is not None
     assert job.type == "task"
-    assert job.label == "sub"
+    assert job.label == "Sub"
 
     # The parent row links to the child's separately owned ledger only while
     # live; settlement replaces the edge with detached accounting.
@@ -144,7 +144,7 @@ async def test_launch_subagent_runs_child_and_emits_lifecycle(tmp_path, monkeypa
     assert len(starts) == 1
     assert len(ends) == 1
     assert starts[0].job_id == job_id
-    assert starts[0].label == "sub"
+    assert starts[0].label == "Sub"
     assert ends[0].job_id == job_id
     assert ends[0].status == "completed"
     assert "child did the work" in (ends[0].result_text or "")
@@ -189,8 +189,38 @@ async def test_launch_subagent_runs_child_and_emits_lifecycle(tmp_path, monkeypa
     # the result instead of polling `jobs`; the shared provider sees a second
     # request carrying that job-result custom message.
     await wait_for(lambda: len(stream.requests) >= 2)
-    assert any("background job 'sub' completed" in m.text for m in stream.requests[1].messages)
+    assert any("background job 'Sub' completed" in m.text for m in stream.requests[1].messages)
 
+    await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_kebab_label_is_stored_and_stamped_in_plain_words(tmp_path, monkeypatch):
+    """Normalization at the launch choke point: the stored job, the start
+    event and the durable origin marker all carry the natural name (the
+    runner stamps the marker from the same ``label`` variable
+    ``run_subagent`` registers), while the parent can still address the
+    child by the slug it originally chose."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    parent = make_session(tmp_path, OneShotStream())
+    events: list[AgentEvent] = []
+    parent.subscribe(events.append)
+
+    job_id = parent._launch_subagent(label="media-implementation", prompt="go do a thing")
+    job = parent.jobs.get(job_id)
+    assert job is not None
+    assert job.label == "Media implementation"
+
+    await wait_for(lambda: any(e.type == "subagent_end" for e in events))
+    starts = [e for e in events if isinstance(e, SubagentStartEvent)]
+    assert starts and starts[0].label == "Media implementation"
+
+    node = parent.subagent_comms.node(job_id)
+    assert node is not None and node.session_dir is not None
+    marker = json.loads((node.session_dir / "origin.json").read_text(encoding="utf-8"))
+    assert marker["label"] == "Media implementation"
+
+    assert parent.subagent_comms.resolve("media-implementation") == ([job_id], None)
     await parent.dispose()
 
 

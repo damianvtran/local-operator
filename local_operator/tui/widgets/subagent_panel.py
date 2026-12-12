@@ -40,7 +40,7 @@ from textual.containers import Container, VerticalScroll
 from textual.widgets import Static
 
 from local_operator.ansi import strip_control_sequences
-from local_operator.harness.jobs import FALLBACK_MARKER, is_model_fallback
+from local_operator.harness.jobs import FALLBACK_MARKER, humanize_subagent_label, is_model_fallback
 
 # i18n: the roster header below is user-facing panel copy; it lives in
 # tui.small with the other small shared TUI fragments.
@@ -1257,10 +1257,13 @@ def _lay_out(
     # lineage mark it must never be spent on a hidden state: the two marks
     # coexist (``name ⊞2 ⚠``) and both survive the floor.
     marks = _label_marks(facts)
+    # Render-boundary humanize: rows rebuilt from pre-normalization records
+    # may still carry a slug; idempotent on already-natural labels.
+    display_label = humanize_subagent_label(facts.label or "") or facts.label
     if marks:
-        label = truncate_cells(facts.label, budget - cell_len(marks)) + marks
+        label = truncate_cells(display_label, budget - cell_len(marks)) + marks
     else:
-        label = truncate_cells(facts.label, budget)
+        label = truncate_cells(display_label, budget)
     head = (
         _CHROME_CELLS
         + max(cell_len(label), column)

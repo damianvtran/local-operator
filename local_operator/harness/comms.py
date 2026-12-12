@@ -81,6 +81,7 @@ from local_operator.harness.message_types import (
     SESSION_BINDING_NOTICE_MESSAGE_TYPE,
     SESSION_CREDENTIAL_REDACTION_MESSAGE_TYPE,
 )
+from local_operator.harness.jobs import humanize_subagent_label
 from local_operator.harness.types import (
     AgentEvent,
     AsideResult,
@@ -2089,10 +2090,20 @@ class SubagentComms:
             if allowed is not None and target not in allowed:
                 return [], f"not your subagent: {target!r}"
             return [target], None
+        # Tolerant addressing: labels are normalized at launch (see
+        # ``run_subagent``), so a parent may still address a child by the
+        # slug it originally chose. Comparing humanized forms on both
+        # sides keeps that working without storing an alias; ambiguity
+        # behaviour below is unchanged.
+        human_target = humanize_subagent_label(target)
         matches = [
             job_id
             for job_id, record in self._records.items()
-            if record.label == target and (allowed is None or job_id in allowed)
+            if (
+                record.label == target
+                or humanize_subagent_label(record.label or "") == human_target
+            )
+            and (allowed is None or job_id in allowed)
         ]
         if len(matches) > 1:
             # A resumed child reuses its label, so the stopped record and its
@@ -2110,7 +2121,10 @@ class SubagentComms:
             return [], f"label {target!r} is ambiguous: {', '.join(matches)}"
         if len(matches) == 1:
             return matches, None
-        if allowed is not None and any(r.label == target for r in self._records.values()):
+        if allowed is not None and any(
+            r.label == target or humanize_subagent_label(r.label or "") == human_target
+            for r in self._records.values()
+        ):
             return [], f"not your subagent: {target!r}"
         return [], f"unknown subagent {target!r}"
 

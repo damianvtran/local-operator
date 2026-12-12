@@ -2929,3 +2929,21 @@ def test_no_two_app_bindings_share_a_key() -> None:
         else:
             seen.setdefault(key, action)
     assert not clashes, f"duplicate app bindings: {clashes}"
+
+
+def test_compose_row_renders_a_legacy_kebab_label_in_plain_words() -> None:
+    """A row rebuilt from a pre-normalization record still carries the slug
+    in its facts; the paint humanizes it (idempotently for natural labels)."""
+    job = _Job("j1", "media-implementation")
+    row = compose_row(
+        facts=row_facts(job, fallback_id="j1", current=False),
+        stats=JobStats(),
+        spinner_glyph="⣾",
+        width=100,
+        rung=0,
+        column=40,
+        clock=6,
+        role_column=0,
+    )
+    assert "Media implementation" in row.plain
+    assert "media-implementation" not in row.plain

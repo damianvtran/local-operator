@@ -152,7 +152,11 @@ from local_operator.harness.intent import (
     delegated_input_from,
     tool_activity,
 )
-from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY, effort_fallback_clause
+from local_operator.harness.jobs import (
+    TRAJECTORY_SEQ_KEY,
+    effort_fallback_clause,
+    humanize_subagent_label,
+)
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
@@ -2510,6 +2514,11 @@ def run_subagent(
     call sees text and attachment as ONE user row and no steer can interrupt
     its first step (docs/SUBAGENT_COMPOSER.md §7). Empty for every other launch.
     """
+    # First act, deliberately: every downstream consumer — job registration,
+    # the runner closure (which stamps the origin marker and emits events
+    # from this same variable) and analytics — then sees the natural name,
+    # while ``comms.resolve`` tolerantly accepts the caller's original slug.
+    label = humanize_subagent_label(label)
     if target is None and profile_override is not None:
         # The harness verifier has a code-defined name and surface, not a
         # named team slot. It neither borrows nor adds to the recorded roster.

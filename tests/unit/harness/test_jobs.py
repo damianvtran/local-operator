@@ -15,6 +15,7 @@ from local_operator.harness.jobs import (
     AsyncJob,
     AsyncJobManager,
     JobStatus,
+    humanize_subagent_label,
     retention_expired,
     roster_expired,
 )
@@ -1341,3 +1342,33 @@ def test_a_folded_subtree_keeps_a_moment_only_while_every_call_agrees_on_it() ->
     _merge_accounting_component(grouped, _component(peak_ms))
     _merge_accounting_component(grouped, _component(None))
     assert next(iter(grouped.values())).at_ms is None
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        # Single-token slugs: separators/camel humps become spaces and the
+        # first character is uppercased.
+        ("media-implementation", "Media implementation"),
+        ("reference-upload-design", "Reference upload design"),
+        ("media_baseline", "Media baseline"),
+        ("mediaImplementation", "Media Implementation"),
+        ("XMLParser", "XML Parser"),
+        ("fix-ci-gate", "Fix ci gate"),
+        # Spaced labels are authored display names: verbatim apart from
+        # whitespace collapse and separator replacement — no case change,
+        # no camel-splitting, in any language.
+        ("Media implementation", "Media implementation"),
+        ("Audit every merged MR", "Audit every merged MR"),
+        ("audit auth flow", "audit auth flow"),
+        ("媒體檢查流程", "媒體檢查流程"),
+        ("  spaced   out ", "spaced out"),
+        ("---", ""),
+    ],
+)
+def test_humanize_subagent_label_renders_plain_words(raw: str, expected: str) -> None:
+    """A slug reads as an id on every surface that renders the job label
+    verbatim; the mechanical normalization must also be idempotent, because
+    render boundaries re-apply it to records launched after normalization."""
+    assert humanize_subagent_label(raw) == expected
+    assert humanize_subagent_label(expected) == expected

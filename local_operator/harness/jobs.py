@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -36,6 +37,77 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_RUNNING_JOBS = 15
 DEFAULT_RETENTION_MS = 5 * 60_000
+
+_SEPARATOR_RUN = re.compile(r"[-_]+")
+
+
+def _split_camel_humps(token: str) -> str:
+    """Insert a space at each lower/digit→upper and acronym→Upper hump.
+
+    Unicode-aware by construction (``str.islower``/``isupper``/``isdigit``
+    class transitions, never an ASCII-only pattern), so ``XMLParser`` →
+    ``XML Parser`` in any script while caseless letters simply never
+    trigger a split.
+    """
+
+    def _cls(ch: str) -> str:
+        if ch.isupper():
+            return "U"
+        if ch.islower():
+            return "l"
+        if ch.isdigit():
+            return "d"
+        return "o"
+
+    classes = [_cls(ch) for ch in token]
+    out: list[str] = []
+    for i, ch in enumerate(token):
+        if i and classes[i] == "U" and (
+            classes[i - 1] in ("l", "d")
+            or (classes[i - 1] == "U" and i + 1 < len(token) and classes[i + 1] == "l")
+        ):
+            out.append(" ")
+        out.append(ch)
+    return "".join(out)
+
+
+def humanize_subagent_label(label: str) -> str:
+    """Render a machine-shaped subagent label as plain words.
+
+    Every surface (roster, band, phone, resume addressing) renders the job
+    label verbatim, so a slug like ``media-implementation`` reads as an id,
+    not a name. Normalizing once at launch makes the stored job, the
+    runner's origin marker and every event carry the natural form, and the
+    tolerant resolve in ``harness.comms`` keeps a parent that still
+    addresses the child by its original slug working.
+
+    This is a safety net for machine-shaped slugs and legacy records,
+    never a transcoder for authored names. A label containing spaces is
+    an authored display name and passes through verbatim apart from
+    whitespace collapsing and ``[-_]+`` → space — no case change, no
+    camel-splitting — so names in any language or script survive
+    untouched (caseless scripts are unaffected by construction). Only a
+    single-token, slug-shaped label gets the mechanical treatment:
+    camel humps split (unicode-aware) and the first character
+    uppercased. No dictionary or acronym table, whose length and
+    brittleness would cost more than they teach: ``fix-ci-gate`` becomes
+    ``Fix ci gate``, which is accepted.
+
+    A separators-only label returns ``"`` — callers keep their existing
+    fallbacks rather than this function inventing a new display string.
+    The transform is idempotent: its outputs are either spaced (authored
+    path, verbatim) or a capitalized single word (re-running is a no-op).
+    """
+    stripped = (label or "").strip()
+    if not stripped:
+        return ""
+    authored = any(ch.isspace() for ch in stripped)
+    text = _SEPARATOR_RUN.sub(" ", stripped)
+    text = " ".join(text.split())
+    if authored or not text:
+        return text
+    text = _split_camel_humps(text)
+    return text[0].upper() + text[1:] if text else ""
 
 
 #: Terminal statuses that leave the USER with something still to do. They are
