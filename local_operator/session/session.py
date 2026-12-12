@@ -111,6 +111,7 @@ from local_operator.harness.guard_area import source_is_exempt
 from local_operator.harness.intent import DelegatedInput, InputEpoch
 from local_operator.harness.jobs import (
     JOB_RESULT_MESSAGE_TYPE,
+    JOB_RESULT_STATUSES,
     AsyncJob,
     AsyncJobManager,
     effort_fallback_clause,
@@ -33389,7 +33390,8 @@ class Session:
         turn rather than already answered.
         """
         label = getattr(job, "label", job_id)
-        status = getattr(job, "status", "completed")
+        settled_status = getattr(job, "status", _UNSET)
+        status = "completed" if settled_status is _UNSET else settled_status
         # Pause uses cancellation as its transport, not as its user-visible
         # outcome. Match the comms roster's deliberate, resumable halt.
         if status == "cancelled" and getattr(job, "death_cause", "") == "child-paused":
@@ -33472,7 +33474,7 @@ class Session:
             # facts a surface (or the model) needs to find the attachment
             # without re-polling. The runner writes them through the structured
             # progress channel (``latest_details``), so the delivery path stays
-            # generic — task/bash rows keep their exact two-key shape.
+            # generic. Mark even receipt-less failures as standalone media results.
             latest = getattr(job, "latest_details", None)
             receipt_key = (
                 "music_receipt" if getattr(job, "type", "") == "music" else "video_receipt"
@@ -33480,6 +33482,13 @@ class Session:
             receipt = latest.get(receipt_key) if isinstance(latest, dict) else None
             if isinstance(receipt, dict):
                 details.update(receipt)
+            details["media_result"] = True
+        # The handset's notice preview is capped and the label can itself look
+        # like a verdict. Carry the real outcome separately, never treating the
+        # legacy display default (when no job object survived) as authoritative.
+        if isinstance(settled_status, str) and status in JOB_RESULT_STATUSES:
+            details["job_status"] = status
+            details["label"] = label
         return CustomMessage(
             custom_type=JOB_RESULT_MESSAGE_TYPE,
             attribution="user",
