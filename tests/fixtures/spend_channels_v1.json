@@ -10,6 +10,12 @@
     "not_tracked_micro": 1400000,
     "not_tracked_calls": 1
   },
+  "by_funding": {
+    "billed": 73000,
+    "estimated": 10000,
+    "subscription": 53000,
+    "not_tracked": 1400000
+  },
   "rows": [
     {
       "channel": "inference",
@@ -211,5 +217,9 @@
         "marker": "not tracked"
       }
     }
+  },
+  "tools": {
+    "amount_micro": 136000,
+    "knowledge": "partial"
   }
 }

@@ -131,6 +131,9 @@ class SearchCost(BaseModel):
     usd: float | None = None
     basis: str = ""
     priced_from_usage: bool = False
+    # Numeric usage can price a local estimate too. Only an actual server
+    # amount carries its normalized basis, separate from the display label.
+    server_basis: str | None = Field(default=None, exclude=True)
 
 
 class SearchResponse(BaseModel):
@@ -150,6 +153,8 @@ class SearchResponse(BaseModel):
     failures: list[str] = Field(default_factory=list)
     usage: SearchUsage | None = None
     cost: SearchCost | None = None
+    # Request-local billing evidence, not extra provider metadata for the model.
+    extra_usage: bool = Field(default=False, exclude=True)
     #: Handle to the page context this search captured, when the provider's
     #: payload can be replayed to read those pages without fetching them (see
     #: :mod:`local_operator.web_search.pages`). ``None`` for providers that only

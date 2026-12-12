@@ -239,17 +239,33 @@ def cost_summary(
 def cost_summary_by_basis(
     components: Any, *, model_label: str = "", recorded_only: bool = False
 ) -> tuple[float | None, bool, dict[str, int]]:
+    """Preserve the existing three-part API for basis-only readers."""
+    total, unknown, bases, _ = cost_summary_by_funding(
+        components, model_label=model_label, recorded_only=recorded_only
+    )
+    return total, unknown, bases
+
+
+def cost_summary_by_funding(
+    components: Any, *, model_label: str = "", recorded_only: bool = False
+) -> tuple[float | None, bool, dict[str, int], dict[str, int]]:
     """Price each component once for both the child total and payment split.
 
     Legacy/foreign bases stay unknown, not inferred from today's login. Round
     after accumulating USD per basis so tiny calls do not each gain a micro.
     The final micro residual belongs to the unknown bucket, never to cash.
     """
-    from local_operator.session.channel_spend import BASIS_NOT_TRACKED, BASIS_VALUES
+    from local_operator.session.channel_spend import (
+        BASIS_BILLED,
+        BASIS_NOT_TRACKED,
+        BASIS_VALUES,
+        BILLED_SOURCES,
+    )
 
     total: float | None = None
     unknown = False
     amounts = {basis: 0.0 for basis in BASIS_VALUES}
+    sources: dict[str, float] = {}
     for component in components:
         provider = getattr(component, "provider", None)
         model_id = getattr(component, "model_id", None)
@@ -261,6 +277,9 @@ def cost_summary_by_basis(
         total = (total or 0.0) + cost
         basis = getattr(component, "billing_basis", None)
         amounts[basis if basis in BASIS_VALUES else BASIS_NOT_TRACKED] += cost
+        source = getattr(component, "funding", None)
+        if basis == BASIS_BILLED and source in BILLED_SOURCES:
+            sources[source] = sources.get(source, 0.0) + cost
     micros = {basis: round(value * 1_000_000) for basis, value in amounts.items()}
     micros[BASIS_NOT_TRACKED] += round((total or 0.0) * 1_000_000) - sum(micros.values())
     # A rounding correction must not publish negative unknown spend. Take the
@@ -269,7 +288,18 @@ def cost_summary_by_basis(
         largest = max(micros, key=lambda basis: micros[basis])
         micros[largest] += micros[BASIS_NOT_TRACKED]
         micros[BASIS_NOT_TRACKED] = 0
-    return total, unknown, micros
+    # Allocate rounded cumulative differences within billed, so even two
+    # half-micro sources reconcile to one micro. Legacy bills keep the rest.
+    funding: dict[str, int] = {}
+    cumulative = 0.0
+    allocated = 0
+    for name in BILLED_SOURCES:
+        cumulative += sources.get(name, 0.0)
+        end = min(micros[BASIS_BILLED], round(cumulative * 1_000_000))
+        if end > allocated:
+            funding[name] = end - allocated
+            allocated = end
+    return total, unknown, micros, funding
 
 
 def job_cost(job: Any, *, default_model_label: str | None = None) -> float | None:

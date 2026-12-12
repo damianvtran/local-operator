@@ -157,6 +157,11 @@ def _busy_spend_channels(row_count: int = 40) -> FrontendSpendChannels:
                 "not_tracked_micro": channel_micro["inference"],
                 "not_tracked_calls": 1,
             },
+            "by_funding": {
+                "api_key": channel_micro["search"],
+                "not_tracked": channel_micro["inference"],
+            },
+            "tools": {"amount_micro": channel_micro["search"], "knowledge": "partial"},
             "rows": rows,
             "children": {"total_micro": 0, "knowledge": "exact"},
             # The breakdown reconciles to the same ``total_micro`` the rows
@@ -717,6 +722,7 @@ _BOUNDED_COLLECTION_FIELDS = {
     "child_costs": "one float per job; O(1) bytes each",
     # At most four fixed basis keys, independent of conversation or child count.
     "subagent_basis_micro": "one micro-USD integer per fixed payment basis",
+    "subagent_funding_micro": "at most three billed refinements, independent of child count",
     "queued_steering": "drains every turn",
     # Was "explicitly bounded by _fold_live_event", which stopped being true the
     # moment a `tool_execution_end` began RETAINING its row instead of erasing
@@ -1406,6 +1412,7 @@ def _all_year_base_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str
         "jobs": base_jobs,
         "usage_components": base_usage_components,
         "child_costs": {f"job{index}": 1.25 for index in range(2_000)},
+        "subagent_funding_micro": {"api_key": 700000, "usage_based": 80000, "extra_credits": 10000},
         "subagent_basis_micro": {
             "billed": 790000,
             "subscription_api_equivalent": 11620000,

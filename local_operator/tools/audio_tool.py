@@ -614,6 +614,11 @@ def _record_audio_channel(
                 unit=default_unit if unit is None else unit,
                 amount_micro=usd_to_micro(amount_usd),
                 billing_basis=basis,
+                funding={
+                    "radient": "usage_based",
+                    "elevenlabs": "api_key",
+                    "openai": "api_key",
+                }.get(route),
                 cost_source=source,
                 price_version=price_version,
                 status=status,

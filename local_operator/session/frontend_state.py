@@ -79,7 +79,7 @@ from local_operator.harness.types import (
 from local_operator.mcp.grants import GRANT_SUBCOMMANDS as _GRANT_SUBCOMMANDS
 from local_operator.model.costs import (
     carry_floor,
-    cost_summary_by_basis,
+    cost_summary_by_funding,
     job_subtree_cost,
     turn_cost,
 )
@@ -724,8 +724,8 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
         _usage_field,
     )
 
-    folded: dict[tuple[str, str, str, str | None, bool, str | None], Any] = {}
-    order: list[tuple[str, str, str, str | None, bool, str | None]] = []
+    folded: dict[tuple[str, str, str, str | None, str | None, bool, str | None], Any] = {}
+    order: list[tuple[str, str, str, str | None, str | None, bool, str | None]] = []
     passthrough: list[Any] = []
     for raw_component in components:
         provider = str(getattr(raw_component, "provider", "") or "")
@@ -790,6 +790,7 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
             model_id,
             mode,
             getattr(component, "billing_basis", None),
+            getattr(component, "funding", None),
             component.openai_long_context,
             component.openai_service_tier,
         )
@@ -1597,6 +1598,13 @@ class FrontendSpendVocabulary(BaseModel):
     bases: dict[str, FrontendSpendBasisMeta] = Field(default_factory=dict)
 
 
+class FrontendToolSpend(BaseModel):
+    """Tree-wide non-inference subtotal, already included in total_micro."""
+
+    amount_micro: int | None
+    knowledge: CostKnowledge
+
+
 class FrontendSpendChannels(BaseModel):
     """The session's published per-channel spend (``spend_channels``).
 
@@ -1631,6 +1639,9 @@ class FrontendSpendChannels(BaseModel):
     #: it and a reader treats absence as 0 (UI round-2 request: the backend
     #: publishes the amount so no UI ever re-sums inference rows for it).
     by_basis: dict[str, int] = Field(default_factory=dict)
+    # A sparse money-only partition; absent on frames from older writers.
+    by_funding: dict[str, int] | None = None
+    tools: FrontendToolSpend | None = None
     rows: list[FrontendSpendChannelRow] = Field(default_factory=list)
     children: FrontendSpendChildren = Field(default_factory=FrontendSpendChildren)
     #: ADDITIVE sections (design §4/§5): the two reconcilable partitions of
@@ -1649,7 +1660,7 @@ class FrontendSpendChannels(BaseModel):
     #: reader keep the exact key set they always had.
     pending: dict[str, Any] | None = None
 
-    #: ONE wrap serializer for the three optional keys: pydantic allows one
+    #: ONE wrap serializer for the optional keys: pydantic allows one
     #: ``model_serializer`` per model, and the merge-time rule these keys
     #: share is the same — an unset key is POPPED, never emitted as null.
     @model_serializer(mode="wrap")
@@ -1657,7 +1668,7 @@ class FrontendSpendChannels(BaseModel):
         self, handler: SerializerFunctionWrapHandler
     ) -> dict[str, Any]:
         payload = handler(self)
-        for key in ("breakdown", "vocabulary", "pending"):
+        for key in ("breakdown", "vocabulary", "pending", "by_funding", "tools"):
             if payload.get(key) is None:
                 payload.pop(key, None)
         return payload
@@ -4310,6 +4321,7 @@ class FrontendSessionState(BaseModel):
     # knowledge distinguishes legacy checkpoints from an explicitly empty ledger.
     # Same ledger walk as subagent_cost; retain across parent-only refreshes.
     subagent_basis_micro: dict[str, int] | None = None
+    subagent_funding_micro: dict[str, int] | None = None
     subagent_cost: float | None = None
     subagent_cost_knowledge: CostKnowledge | None = None
     cost_knowledge: CostKnowledge = CostKnowledge.UNKNOWN
@@ -4488,6 +4500,8 @@ class FrontendSessionState(BaseModel):
         payload = handler(mutable)
         if mutable.subagent_basis_micro is None:
             payload.pop("subagent_basis_micro", None)
+        if mutable.subagent_funding_micro is None:
+            payload.pop("subagent_funding_micro", None)
         # N2: the ask fields are present on the frame ONLY while the feature is
         # live in this process. Popped here rather than left to the writer,
         # because every consumer of this state — the install snapshot, every
@@ -9107,6 +9121,7 @@ class FrontendStateStore:
             "subagent_cost": state.subagent_cost,
             "subagent_cost_knowledge": state.subagent_cost_knowledge,
             "subagent_basis_micro": state.subagent_basis_micro,
+            "subagent_funding_micro": state.subagent_funding_micro,
         }
         payload = _spend_channels_payload(
             session, ledger, state.child_costs, getattr(session, "spend", None)
@@ -9606,11 +9621,14 @@ class FrontendStateStore:
         # session facade (a reduced host may not have them at all), so pyright
         # sees ``object`` where the runtime contract is the call signature
         # below. The ``callable`` guard IS the runtime contract.
+        funding = getattr(usage, "funding", None)
         accrue = getattr(session, "accrue_spend", None)
         if callable(accrue):
-            index = int(cast("AccrueSpendFn", accrue)(micro, identity, basis=basis))
+            index = int(
+                cast("AccrueSpendFn", accrue)(micro, identity, basis=basis, funding=funding)
+            )
         else:
-            index = spend.accrue(micro, identity, basis=basis)
+            index = spend.accrue(micro, identity, basis=basis, funding=funding)
         schedule = getattr(session, "schedule_spend_price", None)
         if callable(schedule) and not usage_prices_known(usage):
             # A provider receipt is already the exact bill; nothing to converge.
@@ -9795,6 +9813,7 @@ class FrontendStateStore:
                 "subagent_cost": state.subagent_cost,
                 "subagent_cost_knowledge": state.subagent_cost_knowledge,
                 "subagent_basis_micro": state.subagent_basis_micro,
+                "subagent_funding_micro": state.subagent_funding_micro,
             }
         if child_costs is None:
             child_costs = state.child_costs
@@ -9825,6 +9844,7 @@ class FrontendStateStore:
                     "subagent_cost": state.subagent_cost,
                     "subagent_cost_knowledge": state.subagent_cost_knowledge,
                     "subagent_basis_micro": state.subagent_basis_micro,
+                    "subagent_funding_micro": state.subagent_funding_micro,
                 }
             ),
             state.child_costs,
@@ -11153,10 +11173,11 @@ def _ledger_cost(session: Any) -> dict[str, Any]:
     if not callable(accounting):
         return {}
     components = accounting()
-    cost, unknown, bases = cost_summary_by_basis(components)
+    cost, unknown, bases, funding = cost_summary_by_funding(components)
     return {
         "subagent_cost": cost,
         "subagent_basis_micro": bases,
+        "subagent_funding_micro": funding or None,
         # An empty ledger has no missing bills; an unknown-only nonempty ledger
         # does. PARTIAL keeps that distinction when parent spend is known.
         "subagent_cost_knowledge": (CostKnowledge.PARTIAL if unknown else CostKnowledge.EXACT),
@@ -11193,6 +11214,7 @@ def _children_snapshot(
             total_micro=_usd_to_micro(cost),
             knowledge=str(knowledge),
             by_basis=ledger.get("subagent_basis_micro"),
+            funding=ledger.get("subagent_funding_micro"),
         )
     elif child_costs:
         snapshot = ChildrenSnapshot(
@@ -11205,6 +11227,7 @@ def _children_snapshot(
         return ChildrenSnapshot(
             total_micro=snapshot.total_micro,
             by_basis=snapshot.by_basis,
+            funding=snapshot.funding,
             knowledge="partial",
             reason="subagent spend from earlier processes is not re-readable here",
         )
@@ -11642,6 +11665,11 @@ def _aggregate_usage(usages: list[Usage]) -> Usage:
             components[0].billing_basis
             if components
             and all(c.billing_basis == components[0].billing_basis for c in components)
+            else None
+        ),
+        funding=(
+            components[0].funding
+            if components and all(c.funding == components[0].funding for c in components)
             else None
         ),
         account_ref=(
