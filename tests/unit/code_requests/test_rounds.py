@@ -371,8 +371,12 @@ def test_the_past_window_verdict_rescue_fails_closed(label, early, late, expecte
     [
         ("**NOT clean.** 1 BLOCKER (F1), 4 MAJOR (F2–F5).", STATE_FINDINGS_OPEN),
         (
-            "**`clean` — no BLOCKER, no MAJOR — round 3 is TERMINAL** on `46b12d2ff`.",
+            "**`clean` — no BLOCKER, no MAJOR — round 4 is TERMINAL** on `46b12d2ff`.",
             STATE_TERMINAL,
+        ),
+        (
+            "**`clean` — no BLOCKER, no MAJOR — round 3 is TERMINAL** on `46b12d2ff`.",
+            STATE_CLEAN,
         ),
     ],
 )
@@ -381,6 +385,268 @@ def test_a_two_hash_verdict_heading_is_read(following, expected):
     lines = _ROUND4_TOP.splitlines() + [f"- note {index}" for index in range(34)]
     body = "\n".join(lines + ["", "## Verdict", "", following, ""])
     assert _only_pass(body).verdict_class == expected
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "**Verdict: no BLOCKER/MAJOR. The spurious warning is gone.**",
+        "**No blocking or major findings.** The base repro explains why Retry worked.",
+    ],
+)
+def test_no_findings_is_clean_and_the_reviewers_own_signoff_makes_it_terminal(summary):
+    """Both #2358 reviews open clean and close terminal, not fresh on a newer head."""
+    body = (
+        "### Agent review — round 1\nReviewer: r\nScope: f9bc4c8..2883ace\n\n"
+        + summary
+        + "\n\n"
+        + "| Three pages → terminal first response | PASS |\n" * 50
+    )
+    clean = _only_pass(body)
+    assert clean.verdict_class == STATE_CLEAN
+    assert "The " not in clean.verdict
+    report = parse([Comment(id="1", body=body + "\nAPPROVED — TERMINAL\n")])
+    (lane,) = report.states("05cfd7c")
+    assert lane.state == STATE_TERMINAL
+    assert lane.verdict == "APPROVED — TERMINAL"
+    assert (lane.reviewer, lane.reviewed_head, lane.freshness) == ("r", "2883ace", FRESHNESS_STALE)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("No BLOCKER or MAJOR. The change is scoped.", STATE_CLEAN),
+        ("**No blocking findings.** Checked the terminal cursor.", STATE_CLEAN),
+        ("Approved. Example: APPROVED — TERMINAL.", STATE_CLEAN),
+        ("No blocking findings.\n\n- **MAJOR-1** — verified fixed.", STATE_CLEAN),
+        ("Verdict: No blockers, no majors.", STATE_CLEAN),
+        ("#### Findings\n\nNo blocker / major findings.", STATE_CLEAN),
+        ("**Approved.** " + "Evidence. " * 2000, STATE_CLEAN),
+        ("Approved, no blockers or majors. Verified independently.", STATE_CLEAN),
+        ("**Approved, terminal.** No blocker or major.", STATE_TERMINAL),
+        ("**Clean, terminal.** No blocker or major.", STATE_TERMINAL),
+        ("**APPROVED** – **terminal**!", STATE_TERMINAL),
+        ("No blocking findings.\n\nTERMINAL.", STATE_TERMINAL),
+        ("Verdict: no BLOCKER/MAJOR. Round 4 is terminal.", STATE_TERMINAL),
+        ("Verdict: no BLOCKER/MAJOR. Round 1 is terminal.", STATE_CLEAN),
+        ("No blocking findings. Round 1 is terminal.", STATE_CLEAN),
+        ("No blocking findings. Example: Round 4 is terminal.", STATE_CLEAN),
+        ("Verdict: clean with follow-ups.", STATE_CLEAN),
+        ("Verdict: APPROVED with nits.\n\nAPPROVED — TERMINAL", STATE_TERMINAL),
+        ("No blocking findings. Changes requested last time are resolved.", STATE_CLEAN),
+        ("#### Previous round 1\nVerdict: FAIL\n#### Current round\nVerdict: clean", STATE_CLEAN),
+        (
+            "Evidence.\n" * 45
+            + "## Verdict\nNo BLOCKER, no MAJOR and no QA FAIL.\n\nVerdict: APPROVED — TERMINAL",
+            STATE_TERMINAL,
+        ),
+        ("Evidence here.\n\n__Approved - TERMINAL.__", STATE_TERMINAL),
+        ("## Verdict\nNo BLOCKER/MAJOR.\n\nApproved: terminal.", STATE_TERMINAL),
+        ("**Changes requested.** " + "Evidence. " * 2000, STATE_FINDINGS_OPEN),
+        ("**CHANGES REQUESTED — R1, R2**", STATE_FINDINGS_OPEN),
+        ("Verdict: CHANGES REQUESTED — R1", STATE_FINDINGS_OPEN),
+        ("- **Verdict:** `REQUEST_CHANGES`", STATE_FINDINGS_OPEN),
+        ("`REQUEST_CHANGES`", STATE_FINDINGS_OPEN),
+    ],
+    ids=lambda text: text[:50],
+)
+def test_structured_review_signals(text, expected):
+    item = _only_pass(_ROUND4_TOP + text)
+    assert item.verdict_class == expected
+    assert "Evidence" not in item.verdict
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "> **Verdict: clean**\n> APPROVED — TERMINAL",
+        "## Verdict\n\n> APPROVED — TERMINAL",
+        "```md\n## Verdict\nApproved, terminal.\n```",
+        "~~~~\n```\nVerdict: Approved, terminal.\n```\n~~~~",
+        "    APPROVED — TERMINAL",
+        "`APPROVED — TERMINAL`",
+        "Example:\n\nAPPROVED — TERMINAL",
+        "Here is sample output:\nAPPROVED — TERMINAL",
+        "#### Previous round\n**APPROVED — TERMINAL**",
+        "#### Previous round 1\n\nAPPROVED — TERMINAL",
+        "### Example output\n\nSummary:\nAPPROVED — TERMINAL",
+        "### Sample verdict\nReviewer: other\nScope: ccccccc..ddddddd\nVerdict: clean",
+        "Prior review:\n\n#### Verdict\n\nAPPROVED — TERMINAL",
+        "#### Previous round 1\nNotes about the last pass.\n\nAPPROVED — TERMINAL",
+        "#### Previous round 1:\n### Agent review — round 1\nReviewer: prior\nVerdict: clean",
+        "The previous review said:\n\n**Approved, terminal.**",
+        "If all checks pass\nAPPROVED — TERMINAL",
+        "The previous review said APPROVED — TERMINAL.",
+        "| Sign-off | APPROVED — TERMINAL |",
+        "## Verdict\n| APPROVED — TERMINAL |",
+        "Failed to reproduce the issue locally.",
+        "Changes requested last time are resolved.",
+        "The text below is not a review.\nAPPROVED — TERMINAL\nMore text.",
+        "**Terminal cursor handling is correct.**",
+        "**Clean up the documentation.**",
+        "Verdict: passable",
+        "Verdict: APPROVED — TERMINAL?",
+        "**Approved — terminal if CI passes.**",
+        "**Approved — terminal, pending changes.**",
+        "No blocking findings.\n\nAPPROVED — TERMINAL if CI passes.",
+        "No blocking findings.\n\n**MAJOR R1 — not fixed.**\n\nAPPROVED — TERMINAL",
+        "Verdict: clean — NOT terminal",
+        "Verdict: clean with changes required.",
+        "Verdict: APPROVED with nits if CI passes.\n\nAPPROVED — TERMINAL",
+        "APPROVED — TERMINAL\nonly if R1 is fixed.",
+        "Verdict: clean.\nPending verification.",
+        "## Verdict\nAPPROVED — TERMINAL\nunless the check fails.",
+        "No blocking findings.\nApproved if CI passes.",
+        "No blocking findings.\nApproved if CI passes.\n\nAPPROVED — TERMINAL",
+        "No blocking findings.\nThere is one open MAJOR.",
+        "Verdict: approved.\nThere is one open MAJOR affecting login.",
+        "No blockers.\nOne MAJOR must be fixed.",
+        "Verdict: APPROVED — TERMINAL\nOne MAJOR is still open.",
+        "Verdict: APPROVED — TERMINAL\nOne MAJOR finding remains.",
+        "No blockers.\nThere are two MAJOR findings outstanding.",
+        "No blocking findings if R1 is fixed.\n\nAPPROVED — TERMINAL",
+        "No blockers. A MAJOR remains.",
+        "No blocking findings.\n\nBlocking issue: still broken.",
+        "No blocking findings if R1 is fixed.",
+        "No blockers, but one MAJOR remains.",
+        "No blockers, but one MAJOR remains.\n\nAPPROVED — TERMINAL",
+        "**No blocking findings.** One MAJOR remains.",
+        "No blocking findings.\n\n- **R1 (MAJOR)** still open.\n\nAPPROVED — TERMINAL",
+        "Verdict: no BLOCKER/MAJOR.\n\nFindings:\nMAJOR: broken.\n\nAPPROVED — TERMINAL",
+        "Verdict: inconclusive\n\nAPPROVED — TERMINAL",
+        "**No blocking findings.**\n\nVerdict: under discussion",
+    ],
+)
+def test_no_approval_from_examples_prose_conditions_or_conflicts(text):
+    assert _only_pass(_ROUND4_TOP + text).verdict_class == STATE_UNSTATED
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "No blockers. There is still one open MAJOR affecting login.",
+        "No blockers. I found one MAJOR.",
+        "No blockers. I resolved one MAJOR but found one MAJOR affecting login.",
+        "No blockers. Still 1 MAJOR open.",
+        "No blockers. There are still two open blockers.",
+        "No blockers. One MAJOR still remains.",
+        "No blockers. One MAJOR is unresolved.",
+        "No blockers. One open MAJOR in the last review still needs fixing.",
+        "No blockers. One open MAJOR on the previous head is still unresolved.",
+        "No blockers. One MAJOR in the prior round remains open.",
+        "No blockers. I found one MAJOR (now resolved) and one MAJOR (still open).",
+        "No blockers. One open MAJOR (fixed-width layout still clips).",
+        "No blockers.\nThere is still one MAJOR to fix.",
+        "Verdict: APPROVED — TERMINAL (one MAJOR remains open)",
+    ],
+)
+@pytest.mark.parametrize("closing", ["", "\n\nAPPROVED — TERMINAL"])
+def test_current_count_vetoes_both_short_summary_and_signoff(text, closing):
+    assert _only_pass(_ROUND4_TOP + text + closing).verdict_class == STATE_UNSTATED
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "There was one open MAJOR on the previous head.",
+        "One open MAJOR in the last review.",
+        "One open MAJOR on the previous head is now resolved.",
+        "One open MAJOR on the previous head, now resolved.",
+        "One MAJOR was resolved.",
+        "One open MAJOR has been resolved.",
+        "I found one MAJOR (now resolved).",
+        "I found one MAJOR (fixed in this revision).",
+        "I didn't find a blocker.",
+        "I didn’t find a blocker.",
+        "We fixed one MAJOR.",
+        "This is no longer a blocker.",
+        "I did not find a blocker.",
+        "A major update was released.",
+    ],
+)
+@pytest.mark.parametrize("closing", ["", "\n\nAPPROVED — TERMINAL"])
+def test_count_in_past_or_unrelated_prose_does_not_veto_summary(evidence, closing):
+    item = _only_pass(_ROUND4_TOP + "No blockers. " + evidence + closing)
+    assert item.verdict_class == (STATE_TERMINAL if closing else STATE_CLEAN)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Verdict: NOT clean\n\nAPPROVED — TERMINAL",
+        "No blockers.\n\n**FAIL**\n\nAPPROVED — TERMINAL",
+        "**Not terminal yet.**\n\nAPPROVED — TERMINAL",
+        "**No blocking findings.**\nChanges requested to fix R1.",
+        "## Verdict\n\nChanges requested.\n\nAPPROVED — TERMINAL",
+        "**No blocking findings.**\n\nChanges requested.\n\nAPPROVED — TERMINAL",
+        "**Approved.**\n" + "Evidence.\n" * 50 + "Verdict: REQUEST_CHANGES",
+        "No blocking findings.\nChanges required before merging.",
+        "No blocking findings.\nFAIL — R1",
+        "**Changes required before merge.**\n\nAPPROVED — TERMINAL",
+        "Verdict: No blocking findings.\nVerdict: REQUEST_CHANGES",
+        "Verdict: No blocking findings.\n" + "Evidence.\n" * 45 + "Verdict: REQUEST_CHANGES",
+        "Verdict: clean.\n## Verdict\nChanges requested.",
+        "## Verdict\nChanges required.\n\nVerdict: clean.",
+    ],
+)
+def test_an_open_verdict_overrides_inferred_approval(text):
+    assert _only_pass(_ROUND4_TOP + text).verdict_class == STATE_FINDINGS_OPEN
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "No blocking findings. However, changes requested.",
+        "No blocking findings.\n\nI still request changes.",
+        "APPROVED — TERMINAL.\n\nActually, do not merge.",
+    ],
+)
+def test_a_current_objection_vetoes_signoff(text):
+    assert _only_pass(_ROUND4_TOP + text).verdict_class in (STATE_FINDINGS_OPEN, STATE_UNSTATED)
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "- PASS: 24\n- FAIL: 0\n- BLOCKED: 0",
+        "FAIL — base\nPASS — head",
+        "- **MAJOR-1** fixed in 1234567",
+        "- **R1 (MAJOR)** resolved on this head.",
+        "Changes requested last time are resolved.",
+        "There was one open MAJOR on the previous head.",
+        "One MAJOR was resolved.",
+        "Blocking issue: none",
+        "Blocking issue: fixed",
+        "A major update was released.",
+        "#### Previous round 1\nVerdict: Changes required before merge.",
+    ],
+)
+def test_evidence_does_not_reverse_a_verdict(evidence):
+    item = _only_pass(_ROUND4_TOP + "Verdict: APPROVED — TERMINAL\n\n" + evidence)
+    assert item.verdict_class == STATE_TERMINAL
+
+
+@pytest.mark.parametrize("label", ["`{}`", "• {}", "**{}**"])
+def test_the_first_formatted_metadata_decides_freshness(label):
+    body = (
+        "### Agent review — round 2\n> Scope: bbbbbbb..ccccccc\n"
+        "```\nReviewer: sample\nScope: bbbbbbb..ccccccc\n```\n"
+        f"{label.format('Reviewer')}: reviewer\n{label.format('Scope')}: aaaaaaa..bbbbbbb\n"
+        "Verdict: clean\nFor comparison:\nScope: bbbbbbb..ccccccc"
+    )
+    (lane,) = parse([Comment(id="1", body=body)]).states("ccccccc")
+    assert (lane.reviewer, lane.reviewed_head, lane.freshness) == (
+        "reviewer",
+        "bbbbbbb",
+        FRESHNESS_STALE,
+    )
+
+
+def test_a_signoff_cannot_close_a_remediation():
+    item = _only_pass("### Agent review remediation — round 1\nF1 fixed.\n\nAPPROVED — TERMINAL")
+    assert item.kind == "remediation"
+    assert item.verdict_class == STATE_UNSTATED
+    assert item.verdict == ""
 
 
 def test_a_two_hash_verdict_heading_without_a_verdict_stays_unstated():

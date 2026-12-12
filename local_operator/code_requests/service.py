@@ -82,6 +82,10 @@ MAX_REFS_PER_PASS = 24
 #: the size bound has truncated (cross-round finding X1).
 _COMMENT_PIECES = frozenset({"comments", "reviews", "notes"})
 
+#: Bump when the review grammar changes. Version the full-body parse, NOT the
+#: cache row: an offline reader must keep the last good result until refresh.
+_PARSE_VERSION = 2
+
 #: The state words whose lane's "awaiting review" default applies (the parser's
 #: ``is_open`` argument): a merged/closed request is not awaiting anything.
 _OPEN_STATES = frozenset({"open", "draft"})
@@ -1433,11 +1437,26 @@ def _rejected_message(token: Token) -> str:
     return _REJECTED
 
 
+def _current_parses(prior: Mapping[str, Any] | None) -> set[str]:
+    """Only a full fetch can upgrade a piece; partial refreshes leave others alone."""
+    convention = (prior or {}).get("convention")
+    if not isinstance(convention, Mapping):
+        return set()
+    versions, parsed = convention.get("versions"), convention.get("pieces")
+    if not isinstance(versions, Mapping) or not isinstance(parsed, Mapping):
+        return set()
+    return {
+        name
+        for name in _COMMENT_PIECES
+        if versions.get(name) == _PARSE_VERSION and isinstance(parsed.get(name), list)
+    }
+
+
 def _validators_of(prior: Mapping[str, Any] | None) -> dict[str, dict[str, str]]:
     """The stored conditional-request validators, minus any that would force a
     parse of a size-bounded copy.
 
-    A comment piece may answer 304 only while a fetch-time parse is stored for
+    A comment piece may answer 304 only while a current fetch-time parse is stored for
     it (``convention.pieces``): ``_build_entry`` replays that parse for a 304'd
     piece. An entry with the piece's comments but no stored parse for it (written
     before the parse was stored) would otherwise answer 304 and be re-parsed from
@@ -1448,16 +1467,11 @@ def _validators_of(prior: Mapping[str, Any] | None) -> dict[str, dict[str, str]]
     raw = (prior or {}).get("validators")
     if not isinstance(raw, Mapping):
         return {}
-    convention = (prior or {}).get("convention")
-    parsed = convention.get("pieces") if isinstance(convention, Mapping) else None
+    current = _current_parses(prior)
     return {
         str(piece): {str(k): str(v) for k, v in value.items()}
         for piece, value in raw.items()
-        if isinstance(value, Mapping)
-        and (
-            piece not in _COMMENT_PIECES
-            or (isinstance(parsed, Mapping) and isinstance(parsed.get(piece), list))
-        )
+        if isinstance(value, Mapping) and (piece not in _COMMENT_PIECES or piece in current)
     }
 
 
@@ -1568,6 +1582,7 @@ def _build_entry(
         and isinstance(stored_convention.get("pieces"), Mapping)
         else None
     )
+    current = _current_parses(prior)
     piece_groups: dict[str, list[Any]] = {}
     piece_ignored: dict[str, list[str]] = {}
     stored_ignored = (
@@ -1578,6 +1593,7 @@ def _build_entry(
     )
     for name in sorted(_COMMENT_PIECES):
         if name in outcome.pieces:
+            current.add(name)
             piece_report = rounds.parse(adapter.comments({name: pieces.get(name)}))
             piece_groups[name] = piece_report.passes
             piece_ignored[name] = list(piece_report.ignored)
@@ -1626,6 +1642,7 @@ def _build_entry(
         # rebuilds; see the docstring and the block above. Small: passes carry
         # verdict text, not bodies.
         "convention": {
+            "versions": {name: _PARSE_VERSION for name in sorted(current)},
             "pieces": {
                 name: [item.to_payload() for item in group] for name, group in piece_groups.items()
             },
