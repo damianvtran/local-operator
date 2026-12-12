@@ -11,6 +11,7 @@ from local_operator.guard import work_runtime as work
 from local_operator.guard.v2_queue import FAMILY_TRACES, GuardV2Queue
 from local_operator.session.temporary import mark_guard_private
 from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+from local_operator.tools.builtin import execute_task
 
 from .test_attachment_persistence import _store_sidecar
 from .test_launch_subagent import OneShotStream, _agent_fields, make_session
@@ -54,31 +55,71 @@ async def test_workflow_follows_profile_switches_without_selecting_sessions(tmp_
 async def test_queued_workflow_uses_each_speaker_not_team_or_job_labels(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     teams = TeamRegistry(tmp_path)
+    agents = AgentRegistry(tmp_path)
+    agents.create_agent(_agent_fields(name="manager-private", tags=["role", "delegate:yes"]))
+    pod = teams.create_team(TeamEditFields(name="pod", manager="manager"))
+    custom_pod = teams.create_team(TeamEditFields(name="custom-pod", manager="manager-private"))
     team = teams.create_team(
-        TeamEditFields(name="test-team", manager="manager", members=[TeamMember(role="coder")])
+        TeamEditFields(
+            name="test-team",
+            manager="manager",
+            members=[
+                TeamMember(role="coder"),
+                TeamMember(role="unprofiled"),
+                TeamMember(role="manager-private"),
+                TeamMember(role=pod.name, kind="team"),
+                TeamMember(role=custom_pod.name, kind="team"),
+            ],
+        )
     )
     # Supply a synthetic destination and stop before any upload. Exercise the
     # real collector, model spans, privacy veto, settlement and SQLite queue.
-    dest = work.AutoWorkDestination(
-        "account", "install", "tenant", team.id, "", 1, frozenset({"trace_detail"})
-    )
+    destinations = {
+        selected.id: work.AutoWorkDestination(
+            "account", "install", "tenant", selected.id, "", 1, frozenset({"trace_detail"})
+        )
+        for selected in (team, pod, custom_pod)
+    }
     monkeypatch.setattr(
-        work,
-        "resolve_auto_work_destination",
-        lambda root, sid, team_id: dest if team_id == team.id else None,
+        work, "resolve_auto_work_destination", lambda root, sid, team_id: destinations.get(team_id)
     )
     monkeypatch.setattr(work, "trigger_background_v2_flush", lambda *args, **kwargs: None)
+    stream = OneShotStream()
+    active = []
+
+    def observe_turn(request, signal):
+        trace = work.current_active_trace()
+        active.append(trace.workflow_class if trace else None)
+        return stream(request, signal)
+
     sessions = tmp_path / "sessions"
-    agents = AgentRegistry(tmp_path)
-    agents.create_agent(_agent_fields(name="manager-private", tags=["role"]))
-    session = make_session(sessions, OneShotStream(), team_registry=teams, agent_registry=agents)
+    session = make_session(sessions, observe_turn, team_registry=teams, agent_registry=agents)
     try:
         session.attach_team(team)
         await session.prompt("first")
-        child = session._launch_subagent(label="private-label", prompt="work", agent="coder")
-        # The test drives the next parent turn; don't race an automatic wake.
-        session.jobs.mark_consumed(child)
-        await session.jobs.settled_event(child).wait()
+        # Exercise the tool's omitted-agent default and both team selectors. Job
+        # identities still carry the canonical launch key, not the speaking role.
+        cases = [
+            ("coder", "coder", "coder"),
+            (None, "task", "general"),
+            ("unprofiled", "unprofiled", "other"),
+            ("manager-private", "manager-private", "other"),
+            ("team:pod", "team:pod", "manager"),
+            ("pod", "team:pod", "manager"),
+            ("custom-pod", "team:custom-pod", "other"),
+        ]
+        for selector, launch_key, _ in cases:
+            args = {"label": "private-label", "prompt": "work"}
+            if selector is not None:
+                args["agent"] = selector
+            result = await execute_task("test", args, None, None, session._build_tool_context())
+            assert not result.is_error and result.details
+            child = result.details["job_id"]
+            # The test drives the next parent turn; don't race an automatic wake.
+            session.jobs.mark_consumed(child)
+            await session.jobs.settled_event(child).wait()
+            job = session.jobs.get(child)
+            assert job is not None and job.agent_role == launch_key
         await session.prompt("next")
         custom = teams.update_team(team.id, TeamEditFields(manager="manager-private"))
         session.attach_team(custom)
@@ -92,13 +133,18 @@ async def test_queued_workflow_uses_each_speaker_not_team_or_job_labels(tmp_path
         assert mark_guard_private(tmp_path, "sess", expected_session_dir=sessions / "sess")
         await session.prompt("private")
 
+        dest = destinations[team.id]
         rows = GuardV2Queue(tmp_path).pending_for_destination(
             dest.account_id, dest.tenant_id, dest.install_id, FAMILY_TRACES
         )
-        assert [r.body["workflow_class"] for r in rows] == ["manager", "coder", "manager", "other"]
+        expected = ["manager", *(workflow for _, _, workflow in cases), "manager", "other"]
+        assert active == [*expected, None, None, None]  # detached, unselected, private
+        assert [r.body["workflow_class"] for r in rows] == expected
         assert all(r.body["outcome"] == "done" for r in rows)
         queued = json.dumps([r.body for r in rows])
         assert "private-label" not in queued and "manager-private" not in queued
+        assert "unprofiled" not in queued
+        assert "team:pod" not in queued and "team:custom-pod" not in queued
     finally:
         await session.dispose()
         work.discard_all_buffers(tmp_path)
