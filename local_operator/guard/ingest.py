@@ -651,12 +651,26 @@ def _valid_decision_optional_field(key: str, value: Any) -> bool:
 #: An id that only an aggregator lists is NOT eligible: ``deepseek-v4.1-flash``
 #: and ``kimi-k2`` have no first-party entry, so they stay out.
 #:
+#: ``gpt-6.3-astra`` (OpenAI, created 2026-12-11) was added the day after launch
+#: because the client drops any id it cannot name before upload, so the server
+#: never sees it. Measured on prod 2026-12-12 (10:05Z): ``openai/unknown`` was 73
+#: of 198 Guard sessions (37%) and $224 of $349 estimated cost, attributed to this
+#: id because it is the newest public OpenAI id and absent from this catalogue.
+#: The server catalogue already names it (agent-server #697); this entry is the
+#: half that lets the id leave the machine. Sources re-checked 2026-12-12:
+#: OpenAI's own model page (``developers.openai.com/api/docs/models/
+#: gpt-6.3-astra``, "Model IDs: gpt-6.3-astra"), models.dev's ``openai`` key
+#: (release 2026-12-11) and OpenRouter's ``/api/v1/models``
+#: (``openai/gpt-6.3-astra``). Only this id: the other public ``gpt-6*`` ids
+#: absent here are absent from the server catalogue too, so they have to land on
+#: both sides together in a separate change.
+#:
 #: ``tests/unit/guard/test_guard_model_catalogue_drift.py`` fails when a row here
 #: is also in ``static_models`` (the registry caught up, delete it) and when a
 #: product-known id is neither accepted nor listed with a reason.
 _GUARD_PUBLIC_MODEL_SUPPLEMENT: Final[Mapping[str, frozenset[str]]] = {
     "anthropic": frozenset({"claude-fable-5-1", "claude-fable-5-2"}),
-    "openai": frozenset({"gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra"}),
+    "openai": frozenset({"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra"}),
     "google": frozenset({"gemini-4-carbon", "gemini-4-hydrogen"}),
     "google-vertex": frozenset({"gemini-4-carbon", "gemini-4-hydrogen"}),
 }
