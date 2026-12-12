@@ -40,7 +40,6 @@ from textual.widgets import Static
 
 from local_operator.harness.jobs import (
     FALLBACK_MARKER,
-    humanize_subagent_label,
     is_model_fallback,
     model_fallback_badge,
 )
@@ -1691,11 +1690,12 @@ class StatusLine:
         # The SUBAGENT's name wins while its page is up, matching the band
         # beneath it: everything on screen is the child's, and a title naming
         # the parent would be the one contradicting label in the frame.
-        label = (
-            (humanize_subagent_label(self._subagent.label or "") or self._subagent.label)
-            if self._subagent is not None
-            else self._conversation_name
-        )
+        # The band label is display-ready as constructed (the app hands
+        # over job.label verbatim; wire jobs were already stamped at
+        # JobState.from_job, whose fallback is the raw agent role).
+        # Re-humanizing here would capitalize a merged role/id fallback
+        # into a pseudo-name, so every band segment renders it verbatim.
+        label = self._subagent.label if self._subagent is not None else self._conversation_name
         # No name in that slot falls back to the working directory. That used to
         # be every session for its first minute or two, when the only name came
         # from a detached model call made off the first substantive prompt. It
@@ -2390,7 +2390,7 @@ class StatusLine:
             tail.append(f"{ICON_AGENTS} ", style=dim)
             tail.append(
                 truncate_cells(
-                    humanize_subagent_label(self._subagent.label or "") or self._subagent.label,
+                    self._subagent.label,
                     max(1, width - cell_len(tail.plain) - cell_len(suffix)),
                 ),
                 style=Style(color=theme_mod.semantic_color("label")),
@@ -2587,9 +2587,7 @@ class StatusLine:
 
         right_items: list[tuple[str | None, int, int]] = []
         if self._subagent is not None and self._subagent.label:
-            shown_label = (
-                humanize_subagent_label(self._subagent.label or "") or self._subagent.label
-            )
+            shown_label = self._subagent.label
             w = cell_len(f"{ICON_AGENTS} {truncate_cells(shown_label, 24)}")
             right_items.append((None, w, w))
         else:
@@ -3141,7 +3139,7 @@ class StatusLine:
                 (
                     ICON_AGENTS,
                     truncate_cells(
-                        humanize_subagent_label(self._subagent.label or "") or self._subagent.label,
+                        self._subagent.label,
                         24,
                     ),
                     Style(color=theme_mod.semantic_color("label")),

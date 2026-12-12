@@ -499,9 +499,14 @@ def test_the_store_publishes_rows_and_child_costs_that_sum_to_the_ledger() -> No
     with _priced():
         store.refresh_jobs(session)
     state = store.state
+    # Keyed by the DISPLAY label JobState.from_job stamps at the wire
+    # boundary: the authored slug "grc-incumbents" renders in plain
+    # words there. Identity keying is job.id (child_costs above and
+    # _subagent_costs in the harvest test keep the slug id), so only
+    # this display-key expectation moves.
     by_label = {job.label: job for job in state.jobs}
-    assert by_label["grc-incumbents"].direct_cost == pytest.approx(0.02 + 5 * _SCOUT)
-    assert by_label["grc-incumbents"].direct_cost_knowledge == CostKnowledge.EXACT
+    assert by_label["Grc incumbents"].direct_cost == pytest.approx(0.02 + 5 * _SCOUT)
+    assert by_label["Grc incumbents"].direct_cost_knowledge == CostKnowledge.EXACT
     assert sum(job.direct_cost or 0.0 for job in state.jobs) == pytest.approx(
         state.subagent_cost or 0.0
     )

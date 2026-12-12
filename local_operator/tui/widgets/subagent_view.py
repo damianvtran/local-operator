@@ -4062,10 +4062,13 @@ class SubagentView(Vertical):
         if self._breadcrumb_key != breadcrumb_key:
             self._breadcrumb_key = breadcrumb_key
             breadcrumb = "Conversation"
+            # Ancestors arrive display-ready: authored labels were
+            # normalized at launch, and a follower's snapshot node
+            # merges its agent/id fallback into the label. Re-humanizing
+            # here would capitalize those manufactured fallbacks
+            # ("orchestrator" -> "Orchestrator"); render verbatim.
             if self._ancestors:
-                breadcrumb += " > " + " > ".join(
-                    humanize_subagent_label(a or "") or a for a in self._ancestors
-                )
+                breadcrumb += " > " + " > ".join(self._ancestors)
             breadcrumb += " > " + self._label
             self._breadcrumb.update(
                 Text(breadcrumb, style=Style(color=theme_mod.semantic_color("dim"))),

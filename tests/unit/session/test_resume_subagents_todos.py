@@ -200,7 +200,12 @@ async def test_a_completed_subagent_is_restored_and_resumable(tmp_path, monkeypa
     rows = [j for j in resumed.jobs.list() if j.type == "task"]
     assert len(rows) == 1
     assert rows[0].id == job_id
-    assert rows[0].label == "explore"
+    # "explore" is the AUTHORED launch label (not a fallback), and launch
+    # normalization stamps it in plain words — the same wave-1 semantics
+    # test_launch_subagent pins for "sub" -> "Sub". The restored row
+    # carries that stored natural label; addressing by the original
+    # slug still resolves (comms tier 2).
+    assert rows[0].label == "Explore"
     assert rows[0].status == "completed"
     assert rows[0].restored is True
 

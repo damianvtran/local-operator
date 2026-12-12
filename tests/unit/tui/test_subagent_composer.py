@@ -219,6 +219,25 @@ async def test_opening_a_child_page_retargets_the_composer_and_isolates_drafts()
 
 
 @pytest.mark.asyncio
+async def test_an_empty_label_child_renders_the_raw_job_id_everywhere() -> None:
+    """Regression (merge-gate round 2): a child with no authored label has
+    only manufactured fallbacks to show. The composer placeholder/notices
+    and the page title must render the raw job id — never a humanized
+    pseudo-name (``Sub 1``) — matching the roster's raw-id fallback and
+    the breadcrumb's verbatim ancestors."""
+    session = _session()
+    session.jobs.get("sub-1").label = ""
+    session._subagent_comms.node("sub-1").label = ""
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(120, 36)) as pilot:
+        editor = await _boot(pilot, app)
+        view = await _open(pilot, app)
+        assert app._composer_target_label() == "sub-1"
+        assert editor.placeholder == "Message sub-1…"
+        assert view._label == "sub-1"
+
+
+@pytest.mark.asyncio
 async def test_the_band_marks_the_addressed_childs_model_and_effort() -> None:
     session = _session()
     app = OperatorApp(_async_factory(session))

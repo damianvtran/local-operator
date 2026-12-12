@@ -369,9 +369,12 @@ async def test_terminal_child_retries_only_after_dispose(tmp_path, monkeypatch, 
                 parent._cleanup_verdict_errors(),
             )
             assert record["state"] == "cleanup_pending"
+            # The refusal names the STORED label: authored "sub" was
+            # normalized to "Sub" at launch (wave-1 semantics pinned by
+            # test_launch_subagent_runs_child_and_emits_lifecycle).
             assert parent.subagent_comms.resume(job_id, "continue") == (
                 None,
-                "subagent sub is still running; cancel or pause it first",
+                "subagent Sub is still running; cancel or pause it first",
             )
             with pytest.raises(SessionLeaseHeldError):
                 acquire_session_lease(resource.directory)
@@ -2712,7 +2715,10 @@ async def test_the_launch_prompt_is_recorded_on_the_job(tmp_path, monkeypatch):
     job = parent.jobs.get(job_id)
     assert job is not None
     assert job.prompt == instruction
-    assert job.label == "review", "the summary must stay a separate field"
+    # Stored label is the launch-normalized authored label ("review" ->
+    # "Review", wave-1 semantics); the point stands: it is not derived
+    # from the prompt summary.
+    assert job.label == "Review", "the summary must stay a separate field"
     # Verbatim, not summarised or truncated: the point is the exact instruction.
     assert job.prompt is not None and len(job.prompt) == len(instruction)
 
