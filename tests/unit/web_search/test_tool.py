@@ -508,7 +508,12 @@ async def test_a_radient_search_is_recorded_as_billed_with_its_usage_record(
             auth_mode="radient-credits",
             sources=[SearchSource(title="a", url="https://example.com/a")],
             request_id="6b05ad92-usage",
-            cost=SearchCost(usd=0.01, basis="billed by Radient (tavily)", priced_from_usage=True),
+            cost=SearchCost(
+                usd=0.01,
+                basis="billed by Radient (tavily)",
+                priced_from_usage=True,
+                server_basis=BASIS_BILLED,
+            ),
         )
     )
     result = await tool.execute_web_search("s1", {"query": "q"}, context=context)

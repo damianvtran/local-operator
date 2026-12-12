@@ -18,7 +18,11 @@ from local_operator.harness.types import (
 )
 from local_operator.providers.auth_store import OAuthAccess
 from local_operator.providers.clients import client_for_spec
-from local_operator.providers.failover import _stamp_serving_spec, stream_with_failover
+from local_operator.providers.failover import (
+    ProviderError,
+    _stamp_serving_spec,
+    stream_with_failover,
+)
 from local_operator.session.channel_spend import (
     ChildrenSnapshot,
     InferenceSnapshot,
@@ -42,7 +46,7 @@ def _sse(*events):
     return "".join(f"data: {json.dumps(event)}\n\n" for event in events)
 
 
-async def _call(http, provider, model, *, account="one", kind="oauth", history=None):
+def _stream(http, provider, model, *, account="one", kind="oauth", history=None):
     class Auth(FakeAuth):
         async def get_oauth_access(self, *args, **kwargs):
             return OAuthAccess("synthetic", 1, kind=kind, org_id=account, account_id=account)
@@ -50,15 +54,16 @@ async def _call(http, provider, model, *, account="one", kind="oauth", history=N
     async def client(spec):
         return client_for_spec(spec, http_client=http, codex_credits=history)
 
-    events = [
-        e
-        async for e in stream_with_failover(
-            _request(provider, model),
-            Auth({provider: ["synthetic"]}),
-            {"retry": {"enabled": False}},
-            client,
-        )
-    ]
+    return stream_with_failover(
+        _request(provider, model),
+        Auth({provider: ["synthetic"]}),
+        {"retry": {"enabled": False}},
+        client,
+    )
+
+
+async def _call(http, provider, model, **kwargs):
+    events = [e async for e in _stream(http, provider, model, **kwargs)]
     (usage,) = (e.usage for e in events if isinstance(e, StreamUsageEvent))
     (end,) = (e for e in events if isinstance(e, StreamEndEvent))
     assert end.usage == usage
@@ -123,6 +128,49 @@ async def test_anthropic_current_success_only_through_snapshot(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason,output,redirect,expected",
+    [
+        ("max_tokens", 150, False, "extra_credits"),
+        ("refusal", 150, False, None),
+        ("end_turn", None, False, None),
+        ("end_turn", 150, True, None),
+    ],
+)
+async def test_anthropic_overage_requires_direct_metered_success(
+    reason, output, redirect, expected
+):
+    def serve(request):
+        if redirect and request.url.host == "api.anthropic.com":
+            return httpx.Response(307, headers={"location": "https://other.invalid/messages"})
+        events = [{"type": "message_start", "message": {"usage": {"input_tokens": 1200}}}]
+        if output is not None:
+            events.append(
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": reason},
+                    "usage": {"output_tokens": output},
+                }
+            )
+        return httpx.Response(
+            200,
+            headers={
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-overage-status": "allowed",
+            },
+            text=_sse(*events, {"type": "message_stop"}),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(serve), follow_redirects=True
+    ) as http:
+        usage = await _call(http, "anthropic", "claude-sonnet-4-5")
+    assert (usage.input_tokens, usage.output_tokens) == (1200, output or 0)
+    assert usage.funding == expected
+    assert usage.billing_basis == ("billed" if expected else "subscription_api_equivalent")
+
+
+@pytest.mark.asyncio
 async def test_codex_needs_an_earlier_exhausted_matching_window_and_a_success():
     reset = int(time.time()) + 3600
     headers = {
@@ -170,6 +218,115 @@ async def test_codex_needs_an_earlier_exhausted_matching_window_and_a_success():
         ]
     assert [i for i, u in enumerate(calls) if u.funding == "extra_credits"] == [3, 4]
     assert [i for i, u in enumerate(calls) if u.billing_basis == "billed"] == [3, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["length", "redirect", "conflict", "expired_ms", "missing_output"])
+async def test_codex_window_requires_direct_metered_success(case):
+    now = int(time.time())
+    reset = now + 3600
+    trailer = {
+        "type": "codex.rate_limits",
+        "metered_limit_name": "codex",
+        "credits": {"has_credits": True, "unlimited": False, "balance": "1"},
+    }
+
+    def serve(request):
+        if middle and case == "redirect" and request.url.host == "chatgpt.com":
+            return httpx.Response(307, headers={"location": "https://other.invalid/responses"})
+        length = middle and case == "length"
+        # A future reset expressed in either unit is still the same window.
+        current_reset = reset * 1000 if length else reset
+        if case == "expired_ms":
+            current_reset = (now - 60) * 1000
+        limits = {"primary": {"used_percent": 100, "reset_at": current_reset}}
+        name = "codex_spark" if middle and case == "conflict" else "codex"
+        usage = {"input_tokens": 50}
+        if not (middle and case == "missing_output"):
+            usage["output_tokens"] = 10
+        terminal = {
+            "type": "response.incomplete" if length else "response.completed",
+            "response": {
+                "usage": usage,
+                "incomplete_details": {"reason": "max_output_tokens"} if length else None,
+            },
+        }
+        return httpx.Response(
+            200, text=_sse(terminal, dict(trailer, limit_id=name, rate_limits=limits))
+        )
+
+    history = {}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(serve), follow_redirects=True
+    ) as http:
+        calls = []
+        for middle in (False, True, False):
+            calls.append(await _call(http, "openai", "gpt-5.4", history=history))
+    # A length terminal can both spend against a prior window and establish
+    # the next one. A failed evidence check must do neither.
+    expected = "extra_credits" if case == "length" else None
+    assert [u.funding for u in calls] == [None, expected, expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["disconnect", "late_error", "unsupported_reason"])
+async def test_codex_failed_tail_keeps_one_unattributed_receipt(failure):
+    headers = {
+        "x-codex-primary-used-percent": "100",
+        "x-codex-primary-reset-at": str(int(time.time()) + 3600),
+        "x-codex-credits-has-credits": "true",
+        "x-codex-credits-unlimited": "false",
+        "x-codex-credits-balance": "1",
+    }
+    usage = {
+        "input_tokens": 1200,
+        "output_tokens": 150,
+        "input_tokens_details": {"cached_tokens": 0},
+    }
+    done = {"type": "response.completed", "response": {"usage": usage, "service_tier": "default"}}
+
+    class Dropped(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse(done).encode()
+            raise httpx.ReadError("mock disconnect")
+
+    def serve(request):
+        if not failing:
+            return httpx.Response(200, headers=headers, text=_sse(done))
+        if failure == "disconnect":
+            return httpx.Response(200, headers=headers, stream=Dropped())
+        if failure == "late_error":
+            body = _sse(done, {"type": "error", "code": "server_error", "message": "mock"})
+        else:
+            body = _sse(
+                {
+                    "type": "response.incomplete",
+                    "response": {
+                        **done["response"],
+                        "incomplete_details": {"reason": "server_error"},
+                    },
+                }
+            )
+        return httpx.Response(200, headers=headers, text=body)
+
+    history = {}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http:
+        failing = False
+        control = await _call(http, "openai", "gpt-6-astra", history=history)
+        assert control.estimated_usd_cost and control.estimated_usd_cost > 0
+        failing = True
+        events = []
+        with pytest.raises(ProviderError):
+            async for event in _stream(http, "openai", "gpt-6-astra", history=history):
+                events.append(event)
+        (receipt,) = (e.usage for e in events if isinstance(e, StreamUsageEvent))
+        assert (receipt.input_tokens, receipt.output_tokens) == (1200, 150)
+        assert receipt.estimated_usd_cost == control.estimated_usd_cost
+        assert receipt.billing_basis == "subscription_api_equivalent" and receipt.funding is None
+        assert not any(isinstance(e, StreamEndEvent) for e in events)
+        failing = False
+        following = await _call(http, "openai", "gpt-6-astra", history=history)
+        assert following.funding is None
 
 
 @pytest.mark.parametrize(
@@ -276,7 +433,12 @@ async def test_served_search_leg_through_tool_and_channel_replay(monkeypatch):
                 provider=provider,
                 auth_mode=mode,
                 answer="synthetic",
-                cost=SearchCost(usd=usd, basis="Tavily", priced_from_usage=provider == "radient"),
+                cost=SearchCost(
+                    usd=usd,
+                    basis="Tavily",
+                    priced_from_usage=provider == "radient",
+                    server_basis="billed" if provider == "radient" else None,
+                ),
             )
         )
 

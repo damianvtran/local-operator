@@ -4808,6 +4808,11 @@ def _wrapped_transport_error(
     )
 
 
+def is_successful_terminal(stop_reason: str, error: str | None) -> bool:
+    """A capped answer is a successful call; a refusal is not, even with usage."""
+    return stop_reason in ("stop", "length", "toolUse") and not error
+
+
 def _billed_funding(provider: str, kind: str | None, key: str | None) -> str | None:
     """Refine a bill only from the serving route, never the advertised model."""
     if provider in {"radient", "radient-pass", "radient-key"}:
@@ -5897,9 +5902,7 @@ async def _stream_with_failover_events(
                         else:
                             buffered.append(receipt)
                     if isinstance(event, StreamEndEvent):
-                        successful_terminal = (
-                            event.stop_reason in ("stop", "length", "toolUse") and not event.error
-                        )
+                        successful_terminal = is_successful_terminal(event.stop_reason, event.error)
                         failed_terminal = failed_terminal or not successful_terminal
                         if not successful_terminal and event.stop_reason != "aborted":
                             error_terminal = True

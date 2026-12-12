@@ -158,10 +158,18 @@ async def search(
             raise RuntimeError(f"{LABEL} web_search refused: {refused}") from error
         raise
     usage = anthropic_wire.messages_usage(payload)
+    # A redirected request can still return usable links, but its headers
+    # cannot attest to a draw from the Claude account.
+    extra_usage = (
+        subscription
+        and not response.history
+        and response.url == MESSAGES_URL
+        and unified_overage(response.headers)
+    )
     return SearchResponse(
         provider="anthropic",
         auth_mode=mode,
-        extra_usage=subscription and unified_overage(response.headers),
+        extra_usage=extra_usage,
         sources=sources,
         answer=answer,
         request_id=str(response.headers.get("request-id") or "").strip() or None,
@@ -172,7 +180,9 @@ async def search(
             hosting="anthropic",
             model=HOST_MODEL,
             cache="apart",
-            basis_note=SUBSCRIPTION_NOTE if subscription else "",
+            basis_note=(
+                SUBSCRIPTION_NOTE if extra_usage else "API equivalent" if subscription else ""
+            ),
         ),
     )
 

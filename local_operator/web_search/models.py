@@ -131,6 +131,9 @@ class SearchCost(BaseModel):
     usd: float | None = None
     basis: str = ""
     priced_from_usage: bool = False
+    # Numeric usage can price a local estimate too. Only an actual server
+    # amount carries its normalized basis, separate from the display label.
+    server_basis: str | None = Field(default=None, exclude=True)
 
 
 class SearchResponse(BaseModel):

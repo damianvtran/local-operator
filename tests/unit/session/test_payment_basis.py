@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from local_operator.harness.jobs import _merge_accounting_component
+from local_operator.harness.jobs import _AccountingKey, _merge_accounting_component
 from local_operator.harness.types import ModelSpec, StreamUsageEvent, Usage
 from local_operator.model.costs import cost_summary_by_basis
 from local_operator.providers.auth_store import OAuthAccess
@@ -94,9 +94,7 @@ def test_stamp_serialization_and_validation():
 
 
 def test_mixed_child_components_reconcile():
-    grouped: dict[
-        tuple[str | None, str | None, str, str | None, str | None, bool, str | None], Usage
-    ] = {}
+    grouped: dict[_AccountingKey, Usage] = {}
     for basis, cost in [("subscription_api_equivalent", 11.62), ("billed", 0.79)]:
         _merge_accounting_component(
             grouped,

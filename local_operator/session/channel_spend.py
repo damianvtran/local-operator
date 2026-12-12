@@ -1877,7 +1877,7 @@ def web_search_record(
     provider: str,
     usd: float | None,
     funding: str | None = None,
-    server_billed: bool = False,
+    server_basis: str | None = None,
     usage_record_id: str = "",
 ) -> ChannelSpendRecord:
     """One search/read record from the search ledger's own estimate (design §4.1).
@@ -1888,31 +1888,16 @@ def web_search_record(
     change. ``usd is None`` (an unpriced search) stays ``amount=None``, never
     0: an unpriced operation is not a free one.
 
-    ``server_billed`` is the one exception to "estimated": a search whose
-    SERVER sent the charge (a Radient search's ``cost`` object) is a bill, not
-    a client-table guess, so it is recorded ``billed``/``server_reported`` with
-    no client ``price_version`` and with the server's ``usage_record_id``, which
-    is the only handle that ties the row to Radient's own usage ledger (PR
-    #4553 review round 1, R1-1). The image/audio tools record their Radient
-    bills the same way (``image_billing_provenance``/``audio_billing_provenance``).
+    ``server_basis`` distinguishes a server amount (including an unsettled
+    quote) from the local tariff. Preserve the server's ledger handle either
+    way, but only a settled bill proves the platform charged that amount.
     """
-    if provider == "radient":
+    reported = server_basis is not None
+    basis = (normalise_basis(server_basis) or BASIS_NOT_TRACKED) if reported else BASIS_ESTIMATED
+    if reported and basis != BASIS_BILLED:
+        funding = None
+    elif provider == "radient":
         funding = "usage_based"
-    if server_billed:
-        return ChannelSpendRecord(
-            record_id=new_record_id(channel),
-            ts_ms=now_ms(),
-            channel=channel,
-            provider=provider,
-            units=1,
-            unit="searches" if channel == "search" else "reads",
-            amount_micro=usd_to_micro(usd),
-            billing_basis=BASIS_BILLED,
-            funding=funding,
-            cost_source=COST_SOURCE_SERVER,
-            status=STATUS_OK,
-            usage_record_id=usage_record_id,
-        )
     return ChannelSpendRecord(
         record_id=new_record_id(channel),
         ts_ms=now_ms(),
@@ -1921,9 +1906,10 @@ def web_search_record(
         units=1,
         unit="searches" if channel == "search" else "reads",
         amount_micro=usd_to_micro(usd),
-        billing_basis=BASIS_ESTIMATED,
-        cost_source=COST_SOURCE_CATALOGUE,
-        price_version=SEARCH_PRICE_VERSION,
+        billing_basis=basis,
+        cost_source=COST_SOURCE_SERVER if reported else COST_SOURCE_CATALOGUE,
+        price_version="" if reported else SEARCH_PRICE_VERSION,
+        usage_record_id=usage_record_id if reported else "",
         funding=funding,
         status=STATUS_OK,
     )
@@ -1936,7 +1922,7 @@ def emit_web_spend(
     provider: str,
     usd: float | None,
     funding: str | None = None,
-    server_billed: bool = False,
+    server_basis: str | None = None,
     usage_record_id: str = "",
 ) -> None:
     """Build and hand over ONE search/read record, best-effort.
@@ -1944,7 +1930,7 @@ def emit_web_spend(
     Called by the two web tools with the callback off their ``ToolContext``;
     ``None`` is the documented "this host does not track channels" value and
     skips QUIETLY. Never raises: a lost spend row must not fail a search.
-    ``server_billed``/``usage_record_id`` pass through to ``web_search_record``.
+    ``server_basis``/``usage_record_id`` pass through to ``web_search_record``.
     """
     if not callable(callback):
         return
@@ -1955,7 +1941,7 @@ def emit_web_spend(
                 provider=provider,
                 usd=usd,
                 funding=funding,
-                server_billed=server_billed,
+                server_basis=server_basis,
                 usage_record_id=usage_record_id,
             )
         )

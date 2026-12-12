@@ -40,6 +40,15 @@ def _number(value: Any) -> float | None:
     return n if math.isfinite(n) else None
 
 
+def _reset_ms(value: Any) -> int | None:
+    # Same epoch convention as usage._openai_window: otherwise a past
+    # millisecond reset looks like a seconds deadline thousands of years away.
+    reset = _number(value)
+    if reset is None or not reset.is_integer():
+        return None
+    return int(reset) if reset > 1_000_000_000_000 else int(reset) * 1000
+
+
 class CodexFunding:
     def __init__(self, history: CreditHistory, scope: str, workspace: str, model: str) -> None:
         self.history = history
@@ -68,14 +77,12 @@ class CodexFunding:
     def event(self, payload: Mapping[str, Any]) -> None:
         # codex-rs/codex-api/src/rate_limits.rs: absent limit name means
         # default Codex. Never apply its credits to a special model cap.
-        limit = (
-            payload.get("metered_limit_name")
-            or payload.get("limit_name")
-            or payload.get("limit_id")
-        )
-        if limit is not None and str(limit).strip().lower() != "codex":
-            self.eligible = False
-            return
+        # A default name must not hide a conflicting special-pool ID.
+        for key in ("metered_limit_name", "limit_name", "limit_id"):
+            value = payload.get(key)
+            if value is not None and str(value).strip().lower() != "codex":
+                self.eligible = False
+                return
         limits = payload.get("rate_limits")
         if isinstance(limits, Mapping):
             for name in ("primary", "secondary"):
@@ -95,12 +102,11 @@ class CodexFunding:
         if not self.eligible or "spark" in served_model.lower() or not self.available:
             return False
         exhausted = frozenset(
-            (name, int(reset))
+            (name, reset_ms)
             for name, (used, raw_reset) in self.windows.items()
             if _number(used) == 100
-            and (reset := _number(raw_reset)) is not None
-            and reset.is_integer()
-            and reset > now
+            and (reset_ms := _reset_ms(raw_reset)) is not None
+            and reset_ms > now * 1000
         )
         if not exhausted:
             return False

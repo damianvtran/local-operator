@@ -108,6 +108,7 @@ from local_operator.providers.failover import (
     ProviderError,
     extract_radient_promo_code,
     is_radient_provider,
+    is_successful_terminal,
 )
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
 from local_operator.providers.replay import (
@@ -122,7 +123,7 @@ from local_operator.stt import audio as stt_audio
 
 if TYPE_CHECKING:
     from local_operator.providers.auth_store import OAuthAccess
-    from local_operator.providers.codex_funding import CreditHistory
+    from local_operator.providers.codex_funding import CodexFunding, CreditHistory
 
 
 #: "no payload supplied" — distinct from ``None``, which is the legitimate
@@ -414,6 +415,15 @@ def _reported_token_count(raw: Mapping[str, Any], key: str) -> bool:
     """A missing or malformed counter is not an explicitly reported zero."""
     value = raw.get(key)
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _metered_success(usage: Usage, stop_reason: str, error: str | None) -> bool:
+    """Keep partial counters as usage, but never treat them as proof of a draw."""
+    return (
+        is_successful_terminal(stop_reason, error)
+        and usage._token_counts_reported is True
+        and (usage.input_tokens > 0 or usage.output_tokens > 0)
+    )
 
 
 def _parse_reasoning_tokens(details: Any) -> tuple[int, bool]:
@@ -6491,8 +6501,56 @@ class OpenAICompatClient:
         codex: bool,
     ) -> AsyncIterator[StreamEvent]:
         """Normalize public OpenAI and private ChatGPT Responses SSE."""
-        url = CODEX_RESPONSES_URL if codex else f"{self._base_url}/responses"
         scope = credential_scope(api_key, oauth_access)
+        credit = None
+        if (
+            codex
+            and oauth_access is not None
+            and self.codex_turn_state_scope(request, api_key, oauth_access) is not None
+        ):
+            from local_operator.providers.codex_funding import CodexFunding
+
+            credit = CodexFunding(
+                self._codex_credits, scope, oauth_access.org_id or "", request.model.model_id
+            )
+
+        # Codex can send rate_limits AFTER the terminal. Defer publication, not
+        # collection: a failed tail still owes the ledger the original receipt,
+        # but cannot draw credits or establish a baseline for the next attempt.
+        pending = None
+        try:
+            async for event in self._response_events(
+                request, api_key, oauth_access, codex=codex, scope=scope, credit=credit
+            ):
+                if credit is not None and isinstance(event, StreamUsageEvent):
+                    pending = event
+                    continue
+                if pending is not None and isinstance(event, StreamEndEvent):
+                    if (
+                        credit is not None
+                        and _metered_success(pending.usage, event.stop_reason, event.error)
+                        and credit.draw(event.served_model or request.model.model_id)
+                    ):
+                        pending.usage.funding = "extra_credits"
+                    receipt, pending = pending, None
+                    yield receipt
+                yield event
+        except Exception:
+            if pending is not None:
+                yield pending
+            raise
+
+    async def _response_events(
+        self,
+        request: ChatRequest,
+        api_key: str | None,
+        oauth_access: "OAuthAccess | None",
+        *,
+        codex: bool,
+        scope: str,
+        credit: CodexFunding | None,
+    ) -> AsyncIterator[StreamEvent]:
+        url = CODEX_RESPONSES_URL if codex else f"{self._base_url}/responses"
         body = (
             self._build_codex_responses_body(request, scope=scope)
             if codex
@@ -6638,17 +6696,6 @@ class OpenAICompatClient:
                     added_argument_snapshots[index] = arguments
             return events
 
-        credit = None
-        if (
-            codex
-            and oauth_access is not None
-            and self.codex_turn_state_scope(request, api_key, oauth_access) is not None
-        ):
-            from local_operator.providers.codex_funding import CodexFunding
-
-            credit = CodexFunding(
-                self._codex_credits, scope, oauth_access.org_id or "", request.model.model_id
-            )
         async with self._http.stream(
             "POST",
             url,
@@ -6663,8 +6710,17 @@ class OpenAICompatClient:
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)
+            # Reject both headers and SSE evidence from a redirected response.
+            # The attempt already consumed the previous sample at dispatch.
             if credit is not None:
-                credit.headers(response.headers)
+                if (
+                    response.is_success
+                    and not response.history
+                    and response.url == CODEX_RESPONSES_URL
+                ):
+                    credit.headers(response.headers)
+                else:
+                    credit = None
             record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
             async for data in _iter_sse_lines(response):
                 if data == "[DONE]":
@@ -6919,11 +6975,7 @@ class OpenAICompatClient:
                         usage._token_counts_reported = _reported_token_count(
                             raw, "input_tokens"
                         ) and _reported_token_count(raw, "output_tokens")
-                        # Codex can send rate_limits *after* the terminal. Hold
-                        # this receipt until its own stream succeeds, not a 429
-                        # or a truncated/failed attempt on the same account.
-                        if credit is None:
-                            yield StreamUsageEvent(usage=usage)
+                        yield StreamUsageEvent(usage=usage)
                     if event_type == "response.completed":
                         if refusal_parts:
                             # A completed response whose only output was a
@@ -6991,16 +7043,6 @@ class OpenAICompatClient:
                 "OpenAI Responses stream ended without a terminal event",
                 retryable=True,
             )
-        if credit is not None and usage is not None:
-            if (
-                terminal_stop in ("stop", "toolUse")
-                and 200 <= response.status_code < 300
-                and usage._token_counts_reported
-                and (usage.input_tokens > 0 or usage.output_tokens > 0)
-                and credit.draw(served_model or request.model.model_id)
-            ):
-                usage.funding = "extra_credits"
-            yield StreamUsageEvent(usage=usage)
         yield StreamEndEvent(
             stop_reason=terminal_stop,
             usage=usage,
@@ -8986,7 +9028,9 @@ class AnthropicClient:
                 extra_credits = (
                     request.model.provider == "anthropic"
                     and self._base_url == ANTHROPIC_API_URL
-                    and 200 <= response.status_code < 300
+                    and response.is_success
+                    and not response.history
+                    and response.url == f"{ANTHROPIC_API_URL}/v1/messages"
                     and unified_overage(response.headers)
                 )
             if response.status_code >= 400:
@@ -9195,7 +9239,7 @@ class AnthropicClient:
             # partially-streamed answer or produced nothing at all (D1).
             error = _refusal_error("stop_reason=refusal", "", streamed_text=streamed_text)
         usage._token_counts_reported = input_reported and output_reported
-        if extra_credits and terminal and (usage.input_tokens or usage.output_tokens):
+        if extra_credits and terminal and _metered_success(usage, mapped, error):
             usage.funding = "extra_credits"
         yield StreamUsageEvent(usage=usage)
         yield StreamEndEvent(

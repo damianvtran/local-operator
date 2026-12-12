@@ -210,17 +210,15 @@ def emit_search_spend(callback: Any, response: SearchResponse) -> None:
         funding = "usage_based"
     elif response.extra_usage:
         funding = "extra_credits"
-    server_billed = bool(
-        funding == "usage_based" and response.cost and response.cost.priced_from_usage
-    )
+    server_basis = response.cost.server_basis if response.cost else None
     emit_web_spend(
         callback,
         channel="search",
         provider=response.provider,
         funding=funding,
         usd=response.cost.usd if response.cost else None,
-        server_billed=server_billed,
-        usage_record_id=(response.request_id or "") if server_billed else "",
+        server_basis=server_basis,
+        usage_record_id=(response.request_id or "") if server_basis is not None else "",
     )
 
 
