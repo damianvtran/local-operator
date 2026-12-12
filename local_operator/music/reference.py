@@ -1,4 +1,4 @@
-"""One human decision buys one immutable clip. Recovery has no access to its bytes."""
+"""One host decision buys one immutable clip. Recovery has no access to its bytes."""
 
 from __future__ import annotations
 
@@ -271,6 +271,8 @@ async def execute_reference(
                 f"upload_music_reference(action='status', upload_id='{local}').",
             )
     elif buying:
+        # Use the host's base gate, not a declared-tool allowlist or the
+        # absence of a dispatch gate. Even --yolo installs a real Auto gate.
         if not context.person_approval or not context.session_id or not call:
             return not_sent("approval_unavailable")
         try:
@@ -321,6 +323,8 @@ async def execute_reference(
             # The translated quotes delimit the source only. Keep the actual
             # destination separate and inside the same read-required decision.
             description += f"\n→ {_display_label(client.base_url)}"
+            if stopped():
+                return not_sent("stopped")
             if not await ask_approval(
                 context.person_approval,
                 MUSIC_UPLOAD_GATE,

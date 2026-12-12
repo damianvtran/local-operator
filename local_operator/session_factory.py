@@ -1075,6 +1075,7 @@ def _make_request_approval(
             # card must reach a person (``never_auto_approved``), so it takes
             # the interactive path — a y/N on a tty, a typed refusal without.
             from local_operator.harness.approval import (
+                MUSIC_UPLOAD_GATE,
                 ask_approval,
                 never_auto_approved,
             )
@@ -1096,6 +1097,10 @@ def _make_request_approval(
                 or (implicit_local_scope is not None and sensitive_reference)
                 or never_auto_approved(tool_name)
             ):
+                # A restricted implicit Auto grant cannot fall back to an
+                # interactive upload question, even with a tty attached.
+                if tool_name == MUSIC_UPLOAD_GATE:
+                    return False
                 return await ask_approval(
                     _make_request_approval(False),
                     tool_name,
@@ -1133,7 +1138,7 @@ def _make_request_approval(
             from local_operator.harness.approval import MUSIC_UPLOAD_GATE
 
             if tool_name == MUSIC_UPLOAD_GATE:
-                # Never recommend the auto shortcut for a person-only purchase.
+                # An unattended Ask run cannot review the measured clip.
                 from local_operator.i18n.keys import wire_music_upload
                 from local_operator.i18n.messages import render_resolved
 
@@ -1183,7 +1188,7 @@ def _make_request_approval(
         )
 
         if tool_name in (COMMUNITY_POST_GATE, VAULT_SHARE_GATE, MUSIC_UPLOAD_GATE):
-            # A community post or Vault share card is approved for its EXACT
+            # A post, Vault share or Ask-mode upload is reviewed for its EXACT
             # fields, so the one-line prompt below cannot carry it:
             # ``sanitize_prompt_line`` flattens and cuts at 500 characters with
             # no marker, and a ``y`` would then approve fields the person never

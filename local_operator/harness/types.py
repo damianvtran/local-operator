@@ -2853,9 +2853,9 @@ class ToolContext(BaseModel):
     # rather than directly, which is what picks the one this host wrote.
     request_approval: ApprovalGate | None = None
     #: The session's BASE approval gate, present even under ``--yolo`` (where
-    #: ``request_approval`` is ``None`` because yolo skips the tool gate). Only
-    #: for a person-only card a tool raises itself
-    #: (``harness.approval.never_auto_approved``: the community post): every
+    #: ``request_approval`` is ``None`` because yolo skips the tool gate).
+    #: Used by tools that decide after preflight (music upload follows host
+    #: mode) and by person-only cards (e.g. the community post): every
     #: base gate routes those to a person or refuses (the TUI card, desktop
     #: serving, the yolo/tty gate, SDK ``auto()``), so handing it over lets the
     #: owner at the keyboard answer instead of the run refusing outright.

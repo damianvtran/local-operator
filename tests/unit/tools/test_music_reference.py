@@ -1,4 +1,4 @@
-"""A real registry, person gate, WAV decoder, HTTP stack, transcript and spend sink."""
+"""A real registry, host gate, WAV decoder, HTTP stack, transcript and spend sink."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from local_operator.harness.approval import never_auto_approved
+from local_operator.harness.approval import MUSIC_UPLOAD_GATE, never_auto_approved
 from local_operator.harness.jobs import AsyncJobManager
 from local_operator.harness.types import AbortSignal, TextContent, ToolContext
 from local_operator.music.client import MusicClient
@@ -73,7 +73,7 @@ async def test_upload_never_repeats_or_silently_egresses(tmp_path, monkeypatch, 
     prompts, posts, status, ledger, journal = [], [], [], [], []
 
     async def approve(tool_name, description):
-        assert never_auto_approved(tool_name)
+        assert tool_name == MUSIC_UPLOAD_GATE and not never_auto_approved(tool_name)
         prompts.append(description)
         path.write_bytes(clip(12000, 3))  # replacing the file cannot change the purchase
         return mode != "decline"
@@ -286,26 +286,49 @@ def test_attachment_window_uses_measured_pcm_and_refuses_overlong_source():
 
 
 @pytest.mark.asyncio
-async def test_auto_mode_never_accepts_or_truncates_the_measured_clip(monkeypatch, capsys):
+async def test_auto_skips_review_and_ask_never_truncates_the_clip(monkeypatch, capsys):
     import sys
 
-    from local_operator.harness.approval import (
-        MUSIC_UPLOAD_GATE,
-        ApprovalUnavailableError,
-    )
+    from local_operator.harness.approval import ApprovalUnavailableError
     from local_operator.harness.bridge_egress import requires_person
     from local_operator.session_factory import _make_request_approval
 
-    gate = _make_request_approval(True)
+    auto = _make_request_approval(True)
+    gate = _make_request_approval(False)
     card = "A" * 600 + "\nSHA-256: immutable\nPrice version: measured"
-    assert requires_person(MUSIC_UPLOAD_GATE, bridge_latched=False)
+    assert not requires_person(MUSIC_UPLOAD_GATE, bridge_latched=False)
+    assert requires_person(MUSIC_UPLOAD_GATE, bridge_latched=True)
     monkeypatch.setattr(sys, "stdin", None)
+    assert await auto(MUSIC_UPLOAD_GATE, card)
+    assert capsys.readouterr() == ("", "")
     with pytest.raises(ApprovalUnavailableError):
         await gate(MUSIC_UPLOAD_GATE, card)
     assert "--yolo" not in capsys.readouterr().err
     monkeypatch.setattr(sys, "stdin", type("TTY", (), {"isatty": lambda self: True})())
     choices = iter(["y", "n"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(choices))
+    assert await auto(MUSIC_UPLOAD_GATE, card)
     assert await gate(MUSIC_UPLOAD_GATE, card)
     assert not await gate(MUSIC_UPLOAD_GATE, card)
     assert capsys.readouterr().out.count(card) == 2
+
+
+@pytest.mark.asyncio
+async def test_restricted_implicit_auto_never_falls_back_to_an_upload_prompt(
+    tmp_path, monkeypatch, capsys
+):
+    from local_operator import session_factory
+
+    eligible, foreground = True, False
+    monkeypatch.setattr(session_factory, "may_inherit_local_auto", lambda *_: eligible)
+    gate = session_factory._make_request_approval(
+        True,
+        implicit_local_scope=(tmp_path, "synthetic"),
+        has_local_foreground_input=lambda: foreground,
+    )
+    assert not await gate(MUSIC_UPLOAD_GATE, "background")
+    foreground = True
+    assert await gate(MUSIC_UPLOAD_GATE, "requested foreground clip")
+    eligible = False
+    assert not await gate(MUSIC_UPLOAD_GATE, "revoked")
+    assert capsys.readouterr() == ("", "")

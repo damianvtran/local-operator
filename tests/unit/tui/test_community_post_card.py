@@ -49,6 +49,7 @@ async def test_paid_upload_all_affirmative_routes_require_the_whole_consent() ->
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(60, 20)) as pilot:
         await _boot(pilot, app)
+        app._set_approve_all(False)
         gate = _gate(session)
         terms = "Upload “" + "long/path/" * 80 + "”?\nFee and rights\nSHA-256: immutable"
         pending = asyncio.ensure_future(gate(MUSIC_UPLOAD_GATE, terms, bridge_latched=True))
@@ -90,10 +91,49 @@ async def test_clipped_upload_can_always_be_denied_immediately() -> None:
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
         await _boot(pilot, app)
+        app._set_approve_all(False)
         pending = asyncio.ensure_future(_gate(session)(MUSIC_UPLOAD_GATE, LONG))
         await _wait_prompt(pilot, app)
         await pilot.press("n")
         assert await asyncio.wait_for(pending, 3) is False
+
+
+@pytest.mark.asyncio
+async def test_upload_follows_live_auto_without_mounting_or_notifying(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    session = GatedSession()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _boot(pilot, app)
+        gate = _gate(session)
+        pending_notice = Mock()
+        monkeypatch.setattr(app, "_notify_mobile_approval_pending", pending_notice)
+        # A fresh implicit default without a foreground witness cannot send,
+        # and cannot substitute a fallback card. An explicit grant can send.
+        app._set_approve_all(True, scope="global", implicit=True)
+        assert not await asyncio.wait_for(gate(MUSIC_UPLOAD_GATE, LONG), 3)
+        app._set_approve_all(True)
+        assert await asyncio.wait_for(gate(MUSIC_UPLOAD_GATE, LONG), 3)
+        pending_notice.assert_not_called()
+        assert not app.query(ApprovalPrompt)
+
+        app._set_approve_all(False)
+        pending = asyncio.ensure_future(gate(MUSIC_UPLOAD_GATE, LONG))
+        await _wait_prompt(pilot, app)
+        card = app.query_one(ApprovalPrompt)
+        assert card.answer_keys() == {"y", "n"}
+        await pilot.press("y")
+        assert isinstance(app.screen, CommunityPostScreen) and not pending.done()
+        app._set_approve_all(True)
+        assert await asyncio.wait_for(pending, 3)
+        await _settle(pilot)
+        assert not isinstance(app.screen, CommunityPostScreen)
+        assert not app.query(ApprovalPrompt) and card.answer is None
+        pending_notice.assert_called_once_with(card)
+        app._deny_queued_approvals()
+        assert not await gate(MUSIC_UPLOAD_GATE, LONG)
+        pending_notice.assert_called_once()
 
 
 @pytest.mark.asyncio

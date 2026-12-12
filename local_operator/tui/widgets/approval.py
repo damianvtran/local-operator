@@ -78,6 +78,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.harness.types import AskQuestion
+    from local_operator.tui.widgets.community_post_view import CommunityPostScreen
 
 #: The slice's catalogued copy, resolved at each render point. This module holds
 #: no copy CONSTANT, so it registers no locale refresher (text.py: only
@@ -1029,7 +1030,8 @@ def approval_question(
     from local_operator.harness.approval import MUSIC_UPLOAD_GATE, never_auto_approved
     from local_operator.harness.types import AskOption, AskQuestion
 
-    profile_save = never_auto_approved(tool_name)
+    # Music follows Auto, but a review raised in Ask is still one-shot.
+    profile_save = never_auto_approved(tool_name) or tool_name == MUSIC_UPLOAD_GATE
     # Preserve the profile diff's rows; ordinary tool descriptions keep their
     # established single-paragraph formatting.
     detail = (
@@ -1307,7 +1309,7 @@ class ApprovalPrompt(AskPickerScreen):
         )
 
         #: Drives the profile-diff question LAYOUT only (``_question_lines``).
-        self._profile_save = never_auto_approved(tool_name)
+        self._profile_save = never_auto_approved(tool_name) or tool_name == MUSIC_UPLOAD_GATE
 
         #: A chief of staff's community post (R1-5, RFC T6: never approve text
         #: you have not read in full). When the card cuts the post, ``y``
@@ -1315,6 +1317,7 @@ class ApprovalPrompt(AskPickerScreen):
         #: until the reader has scrolled it to the end once.
         self._community_post = tool_name == COMMUNITY_POST_GATE
         self._music_upload = tool_name == MUSIC_UPLOAD_GATE
+        self._upload_review: CommunityPostScreen | None = None
         self._post_read = False
         #: Drives the answer and setting refusals and the chrome (S-59): a
         #: profile save, or any card the host raised in a Team-Bridge-latched
@@ -2296,9 +2299,21 @@ class ApprovalPrompt(AskPickerScreen):
         self._invalidate_description_wraps()
         self._repaint()
 
+    def finish_upload_in_auto(self, allowed: bool) -> None:
+        """Withdraw the Ask card without faking a key or opening a clipped review."""
+        if self._music_upload and not self.answered:
+            self._future.set_result(allowed)
+            self.settle(None)
+
+    def dismiss_upload_review(self) -> None:
+        """A withdrawn gate (including an attached owner's) owns its modal too."""
+        review = self._upload_review
+        if review is not None and review.is_mounted and self.app.screen is review:
+            review.dismiss(False)
+
     @property
     def answered(self) -> bool:
-        return self._answer is not None
+        return self._answer is not None or (self._music_upload and self._future.done())
 
     @property
     def answer(self) -> str | None:
@@ -2313,7 +2328,7 @@ class ApprovalPrompt(AskPickerScreen):
         ``set_result`` on a settled future raises. Losing that race must not
         take the app down.
         """
-        if self._answer is not None:
+        if self.answered:
             return
         # Host resolution may bypass the keyboard and row handlers.
         if approved and self._music_upload and self._post_unread():
@@ -2459,13 +2474,19 @@ class ApprovalPrompt(AskPickerScreen):
         text = self.question.question
 
         def closed(read: bool | None) -> None:
+            self._upload_review = None
+            if self.answered:
+                return
             if read and self.question.question == text:
                 self._post_read = True
             if self.is_mounted:
                 self._repaint()
                 self.focus()
 
-        self.app.push_screen(CommunityPostScreen(text, scroll_all=self._music_upload), closed)
+        review = CommunityPostScreen(text, scroll_all=self._music_upload)
+        if self._music_upload:
+            self._upload_review = review
+        self.app.push_screen(review, closed)
 
     def _answered(self, answers: dict[str, list[str]] | None) -> None:
         """Bridge the picker's label answer onto the gate's boolean.

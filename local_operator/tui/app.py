@@ -102,6 +102,7 @@ from local_operator.harness.approval import (
     AUTO_MODE_EFFECT,
     LOOSENING_KEPT_BY_ASK_NOTICE,
     LOOSENING_REFUSED_NOTICE,
+    MUSIC_UPLOAD_GATE,
     REARM_KEPT_BY_AUTO_NOTICE,
     loosening_is_authorised,
 )
@@ -28999,12 +29000,22 @@ class OperatorApp(App[None]):
         # the CARD (fail-closed), so a card whose raiser passed no flag is
         # still person-only.
         latched = bool(bridge_latched) or self._source_bridge_latched(source)
-        if session_grant_covers(
-            self._draft_grant(source, local_foreground=_local_foreground),
-            title=tool_name,
-            sensitive_reference=sensitive_reference,
-        ):
-            return True
+
+        def inline_decision() -> bool | None:
+            if session_grant_covers(
+                self._draft_grant(source, local_foreground=_local_foreground),
+                title=tool_name,
+                sensitive_reference=sensitive_reference,
+            ):
+                return True
+            # Auto without foreground authority is not Ask. Do not substitute
+            # a card (or a mobile notification) for a missing grant.
+            if tool_name == MUSIC_UPLOAD_GATE and _draft_auto_applies(source):
+                return False
+            return None
+
+        if (decision := inline_decision()) is not None:
+            return decision
         # ADOPT THE CARD THE REVEAL ALREADY MOUNTED FOR THIS GATE, if there is
         # one. It is not a competing prompt — it IS this gate's card, built by
         # the same constructor with the same binding and the same question
@@ -29045,12 +29056,8 @@ class OperatorApp(App[None]):
             # The queued asker's waking re-check: the same grant rule as the
             # front of this method, so an approve-all set while it waited
             # answers it exactly as it would answer a fresh call.
-            if session_grant_covers(
-                self._draft_grant(source, local_foreground=_local_foreground),
-                title=tool_name,
-                sensitive_reference=sensitive_reference,
-            ):
-                return True
+            if (decision := inline_decision()) is not None:
+                return decision
         # The prompt is a transcript block, and the subagent page hides the
         # transcript — mounted behind it the question was invisible while
         # still taking focus, so the page's own ↑↓ stopped working and the
@@ -29131,6 +29138,8 @@ class OperatorApp(App[None]):
             # after every answered approval.
             if self._approval is prompt:
                 self._approval = None
+            if tool_name == MUSIC_UPLOAD_GATE:
+                prompt.dismiss_upload_review()
             self._unmount_prompt(prompt)
             self._refresh_tool_fold()
             if self._is_current(source):
@@ -29155,9 +29164,9 @@ class OperatorApp(App[None]):
             # `#transcript`), and a receipt is a nice-to-have on that path while
             # the future underneath it is not: raising here would propagate out
             # of the approval gate and fail the tool call itself.
-            if self._is_current(source) and prompt.answered:
+            if self._is_current(source) and prompt.answer is not None:
                 try:
-                    block = ApprovalBlock.receipt(tool_name, description, prompt.answer or "n")
+                    block = ApprovalBlock.receipt(tool_name, description, prompt.answer)
                     self._append_block(block)
                     # RETAINED AFTER IT SETTLES, WITH THE GATE IT SPEAKS FOR. An
                     # approval receipt is appended on the KEYPRESS, and whether
@@ -32369,6 +32378,27 @@ class OperatorApp(App[None]):
                 approve_all
                 and scope == "global"
                 and (self._approvals_default_implicit if implicit is None else implicit)
+            )
+        # Only the local owner can settle a parked upload. An attached band
+        # mirrors the runtime; it is not permission to reply to its gate.
+        card = self._approval
+        source = self._interaction
+        if (
+            _draft_auto_applies(source)
+            and isinstance(card, ApprovalPrompt)
+            and card.tool_name == MUSIC_UPLOAD_GATE
+            and card.source_binding
+            == (source.token, self._sidebar_gate_identity(source), source.gate_view_generation)
+        ):
+            card.finish_upload_in_auto(
+                not self._source_approvals_are_denied(source, source.turn.epoch)
+                and not requires_person(
+                    MUSIC_UPLOAD_GATE,
+                    bridge_latched=card.bridge_latched or self._source_bridge_latched(source),
+                )
+                and session_grant_covers(
+                    self._draft_grant(source, local_foreground=None), title=MUSIC_UPLOAD_GATE
+                )
             )
         if self._status is not None:
             # The band reports the mode, which IS the effect: since #3928 the

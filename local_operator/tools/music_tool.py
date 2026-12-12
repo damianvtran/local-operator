@@ -57,8 +57,8 @@ def build_upload_music_reference_tool(context: ToolContext) -> AgentTool | None:
             "Paid 10–30 s local audio reference, status or revoke. Read guide://music-generation."
         ),
         parameters=ReferenceParams.model_json_schema(),
-        # The exact measured upload has its own mandatory person-only gate,
-        # not an additional generic write prompt about an unmeasured file.
+        # The host decides once, on measured bytes: exact review in Ask,
+        # inline in Auto. Don't gate an unmeasured file or a status lookup.
         approval_tier="write",
         call_approval_tier=lambda args: "write" if args.get("action") == "revoke" else "read",
         concurrency="exclusive",

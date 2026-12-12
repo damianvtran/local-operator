@@ -30084,9 +30084,9 @@ class Session:
             has_ui=self._has_ui,
             resolve_internal_url=self._skill_resolver,
             request_approval=self._tool_approval_gate(),
-            # The BASE gate, kept under --yolo, for person-only cards a tool
-            # raises itself (a community post): yolo skips the tool gate, not
-            # the person (the profile save's route, ``_request_approval``).
+            # The host still decides tool-raised gates under --yolo: inline
+            # for a measured music upload, person-only for a community post.
+            # A declared inventory is not a separate grant for either.
             person_approval=self._request_approval,
             # The host's consent seam for tool-issued ACCOUNT writes. Held on
             # the session because this context is rebuilt every turn; ``None``

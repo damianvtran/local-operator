@@ -108,16 +108,20 @@ allows 30 lyric lines of 200 characters each and 50 entries per `styles` or
 
 ## Paid local reference upload
 
-Only for a recording the user has rights to submit, with `upload_reference`
-enabled and the live tariff available. `upload_music_reference` accepts one
-local `path` or audio `attachment` digest. Select an optional millisecond
+Upload only when the user explicitly requests use of a particular rights-cleared
+recording, with `upload_reference` enabled and the live tariff available.
+`upload_music_reference` accepts one local `path` or audio `attachment`
+digest. Select an optional millisecond
 `range` on a longer recording, e.g. `{"path":"demo.wav","range":{"start_ms":15000,"end_ms":35000}}`.
 The selected 10–30 s become mono 24 kHz PCM16 WAV; all later ranges on this
-clip start at zero. The tool asks the person once about the exact clip, digest,
-price and rights before sending bytes through Radient to ElevenLabs, which stores
-and screens the recording. A copyright rejection still costs half. Generation
-is a separate charge. Never bypass a declined or unavailable gate. Without an
-upload, use descriptive inspiration and say no audio reference was submitted.
+clip start at zero. Radient sends the clip to ElevenLabs, which stores and
+screens it. Disclose the upload fee ($0.0025/s, half on copyright rejection)
+and the separate generation charge; report the actual billed amount or uncertainty.
+In Ask, the tool shows one review of the measured clip, digest, destination,
+price and rights. In Auto (including `--yolo`), the requested upload proceeds
+without a dialog. Do not ask separately for confirmation in either mode. Never
+bypass a denial or unavailable gate. Without a rights-cleared upload request,
+use descriptive inspiration and say no audio reference was submitted.
 
 Use only `ready` references. Pending, interrupted or unknown is **not free**:
 never re-upload to check. Use `upload_music_reference(action="status", upload_id=...)`

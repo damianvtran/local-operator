@@ -741,13 +741,13 @@ async def test_a_late_installed_ask_is_described_in_the_prompt_not_just_advertis
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signed_in,excluded", [(True, False), (False, False), (True, True)])
-async def test_music_reference_discovery_and_person_gate_on_the_wire(
+async def test_music_reference_discovery_and_host_gate_on_the_wire(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool, excluded: bool
 ) -> None:
     """The warm factory cannot build the upload tool; only the live merge can.
 
-    An unattended session can discover status, but discovery is not consent
-    to send a clip. Exercise the actual read and upload through the turn loop.
+    No gate isn't Auto. Exercise discovery, then a real SDK policy change at
+    the base gate, through the same turn loop that dispatches paid uploads.
     """
     from unittest.mock import AsyncMock
 
@@ -755,6 +755,7 @@ async def test_music_reference_discovery_and_person_gate_on_the_wire(
 
     # Synthetic calls must not start the process-wide analytics writer.
     monkeypatch.setattr("local_operator.analytics.record_tool_call", lambda *_: None)
+    monkeypatch.setattr("local_operator.analytics.enqueue_channel_record", lambda *_: None)
     monkeypatch.setattr(music_tool, "radient_available", lambda *_: signed_in)
     request = AsyncMock()
     monkeypatch.setattr(music_tool.MusicClient, "request", request)
@@ -801,6 +802,52 @@ async def test_music_reference_discovery_and_person_gate_on_the_wire(
         result = stream.requests[-1].messages[-1]
         assert result.role == "tool" and "music_upload_approval_unavailable" in result.text
         request.assert_not_called()
+
+        from local_operator import sdk
+        from local_operator.harness.approval import MUSIC_UPLOAD_GATE
+        from tests.unit.tools.test_music_reference import PRICING, REF, VERSION, clip
+
+        path = tmp_path / "owned.wav"
+        path.write_bytes(clip(10001))
+        model = dict(
+            enabled=True,
+            id="radient/music",
+            operations={"upload_reference": True},
+            upload_pricing=PRICING,
+        )
+        receipt = dict(
+            reference_id=REF,
+            status="ready",
+            duration_ms=10001,
+            settled=True,
+            revoked=False,
+            cost=dict(v=1, basis="billed", amount_usd=0.025003, price_version=VERSION),
+        )
+        request.side_effect = [{"models": [model]}, receipt, receipt, {"models": [model]}]
+        sdk._install_approval_policy(session, sdk.ApprovalPolicy.auto())
+        stream.calls.append((name, {"path": str(path)}))
+        await session.prompt("Upload this original recording of mine as the reference.")
+        bought = stream.requests[-1].messages[-1].text
+        assert REF in bought and "$0.025003 billed" in bought
+
+        decline = AsyncMock(return_value=False)
+        sdk._install_approval_policy(session, sdk.ApprovalPolicy.callback(decline))
+        stream.calls.append((name, {"action": "status", "reference_id": REF}))
+        await session.prompt("Check its status.")
+        assert REF in stream.requests[-1].messages[-1].text
+        decline.assert_not_called()
+        stream.calls.append((name, {"path": str(path)}))
+        await session.prompt("Upload the recording again.")
+        assert "music_upload_declined" in stream.requests[-1].messages[-1].text
+        decline.assert_awaited_once()
+        assert decline.await_args.args[0] == MUSIC_UPLOAD_GATE
+        assert "$0.025003" in decline.await_args.args[1]
+        assert [c.args[0] for c in request.await_args_list] == [
+            "models",
+            "upload",
+            "reference",
+            "models",
+        ]
     finally:
         await session.dispose()
 

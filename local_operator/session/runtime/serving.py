@@ -63,6 +63,7 @@ from local_operator.harness.approval import (
 from local_operator.harness.approval import (
     LOOSENING_REFUSED_NOTICE as _LOOSENING_REFUSED_NOTICE,
 )
+from local_operator.harness.approval import MUSIC_UPLOAD_GATE
 from local_operator.harness.approval import (
     REARM_KEPT_BY_AUTO_NOTICE as _REARM_KEPT_BY_AUTO_NOTICE,
 )
@@ -1928,10 +1929,17 @@ class ServingSessionHandle(SessionHandle):
                 session_grant_covers,
             )
 
+            upload = tool_name == MUSIC_UPLOAD_GATE
+            if upload and self._gates_closed_for_exit:
+                return False
             if session_grant_covers(
                 self._approval_grant(), title=tool_name, sensitive_reference=sensitive_reference
             ):
                 return True
+            if upload and self._auto_approve:
+                # The implicit grant didn't cover this turn. No substitute
+                # card, inbox item or notification on any attached surface.
+                return False
             latched = bool(bridge_latched) or self._session_bridge_latched()
             if self._gates_closed_for_exit:
                 # Leaving on a signal: nobody will be asked before the exit, and
@@ -2467,11 +2475,8 @@ class ServingSessionHandle(SessionHandle):
 
         Two further limits, unchanged. ``--yolo`` (``_approval_pinned``)
         outranks the key entirely — an explicit flag on this run is narrower
-        and newer than a default in a file — and a prompt already PARKED
-        (``_pending_futures``) is left alone: the gate reads ``_auto_approve``
-        when a decision is made, so a card on screen keeps waiting for the
-        human, never auto-answered on a loosening and never auto-denied on a
-        tightening.
+        and newer than a default in a file — and parked prompts stay parked
+        except for the mode-bound music upload review (see `_settle_auto_upload`).
 
         The receipt goes out as a :class:`NoticeEvent` from THIS process, the
         one that owns the gate, so every attached viewer and the phone see
@@ -13632,7 +13637,37 @@ class ServingSessionHandle(SessionHandle):
 
     # -- internals ----------------------------------------------------------------
 
+    def _settle_auto_upload(self) -> None:
+        """Retire a now-Auto upload before projecting it to any viewer.
+
+        Only the gate owner can do this. Reserve the same request id that a
+        reply or stop would consume; a settled denial must never turn into a
+        send. A bridge-latched *pending* card still requires a person, so
+        withdraw it without sending, rather than leave an Auto question up.
+        """
+        from local_operator.harness.bridge_egress import (
+            requires_person,
+            session_grant_covers,
+        )
+
+        card = self._projection.pending
+        if not card or card.kind != "approval" or card.title != MUSIC_UPLOAD_GATE:
+            return
+        allowed = (
+            not self._gates_closed_for_exit
+            and not requires_person(
+                card.title, bridge_latched=card.bridge_latched or self._session_bridge_latched()
+            )
+            and session_grant_covers(self._approval_grant(), title=card.title)
+        )
+        future = self._pending_futures.pop(card.request_id, None)
+        if future is not None and not future.done():
+            self._fold.pop_pending(card.request_id)
+            self._loop.call_soon_threadsafe(_resolve_gate_future, future, allowed)
+
     def _notify(self) -> None:
+        if self._auto_approve and self._pending_futures:
+            self._settle_auto_upload()
         self._publish_busy()
         self._publish_approval_mode()
         # Published HERE rather than beside each push/pop: `_notify` already

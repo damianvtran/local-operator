@@ -312,8 +312,8 @@ VAULT_SHARE_GATE = "vault share"
 #: confirmation (or fail closed headless) before outbound egress.
 PLUGIN_SEND_CONFIRM_GATE = "plugin outbound send confirmation"
 
-#: The exact audio bytes and measured fee require a fresh human decision;
-#: session-wide approval is not consent to send a recording to another service.
+#: Ask reviews the exact bytes and measured fee once, in the tool, not at
+#: dispatch. Unlike a person-only gate this follows the live conversation mode.
 MUSIC_UPLOAD_GATE = "music reference upload"
 
 #: Gates no auto mode may answer. A frozenset so a new member is one line.
@@ -324,7 +324,6 @@ _PERSON_ONLY_GATES: frozenset[str] = frozenset(
         GUARD_CONSENT_GATE,
         VAULT_SHARE_GATE,
         PLUGIN_SEND_CONFIRM_GATE,
-        MUSIC_UPLOAD_GATE,
     }
 )
 

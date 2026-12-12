@@ -390,6 +390,39 @@ def _handle(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("latched", [False, True])
+async def test_music_upload_live_mode_owns_the_only_review(tmp_path, monkeypatch, latched):
+    from unittest.mock import Mock
+
+    from local_operator.harness.approval import MUSIC_UPLOAD_GATE
+    from local_operator.session.frontend_state import SlashResult
+    from tests.unit.session.test_session import wait_for
+
+    handle, session, _, _ = _handle(tmp_path, auto_approve=True)
+    announce = Mock()
+    monkeypatch.setattr(handle, "_announce_pending", announce)
+    gate = handle._approval_gate
+    assert await gate(MUSIC_UPLOAD_GATE, "clip")
+    announce.assert_not_called()
+    assert not handle._pending_futures and not handle._fold.projection.pending
+
+    handle._approvals_slash(session, "ask", SlashResult)
+    pending = asyncio.create_task(gate(MUSIC_UPLOAD_GATE, "exact clip", bridge_latched=latched))
+    await wait_for(lambda: handle._fold.projection.pending is not None)
+    card = handle._fold.projection.pending
+    assert card.title == MUSIC_UPLOAD_GATE and "exact clip" in card.detail
+    handle._approvals_slash(session, "auto", SlashResult, bridge_ack=True)
+    assert not handle._fold.projection.pending
+    assert await asyncio.wait_for(pending, 3) is (not latched)
+    announce.assert_called_once_with("approval", MUSIC_UPLOAD_GATE, "exact clip")
+    assert not handle._pending_futures
+    assert await gate(MUSIC_UPLOAD_GATE, "next")
+    handle.refuse_gates_for_exit()
+    assert not await gate(MUSIC_UPLOAD_GATE, "stopped")
+    announce.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_a_disk_write_cannot_loosen_the_gate_at_the_next_decision(tmp_path) -> None:
     """THE #1282 RULE, runtime half (the issue's reproduction, pinned).
 
