@@ -1035,6 +1035,15 @@ class AsyncJobManager:
             return None  # scoping: mismatch is not-found
         return job
 
+    def cancellation_reason(self, job_id: str) -> str | None:
+        """Let pre-start cleanup distinguish explicit stop from local disposal.
+
+        Once entered, a runner already gets this signal directly. Do not expose
+        the mutable signal itself to registration callbacks.
+        """
+        signal = self._signals.get(job_id)
+        return signal.reason if signal is not None else None
+
     def lookup_snapshot(self) -> Mapping[str, AsyncJob]:
         """Copy the non-sweeping lookup table, including attempt aliases.
 

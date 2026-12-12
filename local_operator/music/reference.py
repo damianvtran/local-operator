@@ -22,7 +22,7 @@ from local_operator.harness.bridge_egress import context_is_latched
 from local_operator.harness.types import ToolContext, ToolResult
 from local_operator.i18n.keys import wire_music_upload as messages
 from local_operator.i18n.messages import render_resolved
-from local_operator.music.client import MusicClient
+from local_operator.music.client import MusicClient, UploadStopped
 from local_operator.music.digest import money
 from local_operator.music.jobs import _spend
 from local_operator.music.models import MusicRange
@@ -72,6 +72,21 @@ class ReferenceParams(BaseModel):
         return self
 
 
+class _InvalidClip(ValueError):
+    """Only our own measured reasons are safe to relay, never a decoder exception."""
+
+
+def _display_label(value: str) -> str:
+    # Keep real names legible, but don't let a path close the quotes, forge a
+    # range/destination, inject a new row, or reorder the surrounding terms.
+    def escape(char: str) -> str:
+        if not char.isprintable() or char in '\\[]{}<>"“”„«»‹›「」『』→':
+            return f"\\u{ord(char):04x}" if ord(char) <= 0xFFFF else f"\\U{ord(char):08x}"
+        return char
+
+    return "\u2068" + "".join(map(escape, value)) + "\u2069"
+
+
 def _clip(params: ReferenceParams, context: ToolContext) -> tuple[str, bytes, int]:
     import miniaudio
 
@@ -89,7 +104,8 @@ def _clip(params: ReferenceParams, context: ToolContext) -> tuple[str, bytes, in
             raise ValueError("unresolved audio path")
         label = str(path)
     if not path.is_file():
-        raise ValueError("regular local audio file required")
+        raise _InvalidClip("regular local audio file required")
+    label = _display_label(label)
     start = params.range.start_ms if params.range else 0
     length = params.range.end_ms - start if params.range else 30000
     if params.range:
@@ -107,20 +123,28 @@ def _clip(params: ReferenceParams, context: ToolContext) -> tuple[str, bytes, in
             seek_frame=start * 24,
         )
     ) as stream:
-        samples = next(stream)
-    if len(samples) > 30000 * 24 or (params.range and len(samples) != frames):
-        raise ValueError("invalid audio range")
+        samples = next(stream, None)
+    if not samples:
+        raise _InvalidClip("no audio at the selected start")
     ms = len(samples) // 24
+    if params.range and len(samples) != frames:
+        raise _InvalidClip(f"range ends after the recording ({start + ms} ms)")
+    if len(samples) > 30000 * 24:
+        raise _InvalidClip("recording exceeds 30 s")
     if ms < 10000:
-        raise ValueError("audio shorter than 10 s")
+        raise _InvalidClip(f"recording is only {ms} ms")
     if sys.byteorder != "little":
         samples.byteswap()
     out = io.BytesIO()
     with wave.open(out, "wb") as wav:
         wav.setparams((1, 2, 24000, 0, "NONE", ""))
         wav.writeframes(samples[: ms * 24].tobytes())
-    # Escape untrusted path controls before interpolation into a human decision.
-    return json.dumps(label, ensure_ascii=True)[1:-1], out.getvalue(), ms
+    return label, out.getvalue(), ms
+
+
+def _source_id(source: str, destination: str) -> str:
+    # Bind path/attachment, window and endpoint without journaling a private path.
+    return hashlib.sha256(json.dumps([source, destination]).encode()).hexdigest()
 
 
 def _lookup(directory: str, upload_id: str | None, reference_id: str | None) -> dict[str, Any]:
@@ -205,9 +229,20 @@ async def execute_reference(
     call: str, params: ReferenceParams, context: ToolContext, client: MusicClient, signal: Any
 ) -> ToolResult:
     write = context.journal_music_reference
-    denied = _error(call, TOOL, render_resolved(messages.not_sent()))
+
+    def not_sent(reason: str) -> ToolResult:
+        # Model-facing preflight result: a bad range is not a refusal by a person.
+        return _error(call, TOOL, f"music_upload_{reason}. No audio was sent or charged for.")
+
+    def stopped() -> bool:
+        return bool(
+            (signal and signal.aborted) or (context.session_disposed and context.session_disposed())
+        )
+
     if not write or not context.session_dir or confinement_of(context) is not None:
-        return denied
+        if params.action != "upload":
+            return _error(call, TOOL, "music_reference_status_unavailable")
+        return not_sent("unavailable_in_this_context")
     buying = params.action == "upload"
     identity = hashlib.sha256(json.dumps([context.session_id, call]).encode()).hexdigest()
     local = "upload_" + identity[:32] if buying else params.upload_id
@@ -215,9 +250,29 @@ async def execute_reference(
         _lookup, context.session_dir, local, params.reference_id
     )
     clip: bytes | None = None
-    if buying and not row:
+    if buying and row:
+        # Wire call IDs can recur across turns. Verify the current clip against
+        # the immutable purchase without ever treating a mismatch as a new buy.
+        try:
+            source, replay, ms = await asyncio.to_thread(_clip, params, context)
+            matches = (
+                hashlib.sha256(replay).hexdigest() == row.get("sha256")
+                and ms == row.get("duration_ms")
+                and _source_id(source, client.base_url) == row.get("source_id")
+            )
+        except Exception:
+            matches = False
+        if not matches:
+            return _error(
+                call,
+                TOOL,
+                f"music_upload_replay_mismatch: cannot verify this clip against the prior "
+                f"approved upload {local}. No new upload or fee. Check that purchase with "
+                f"upload_music_reference(action='status', upload_id='{local}').",
+            )
+    elif buying:
         if not context.person_approval or not context.session_id or not call:
-            return denied
+            return not_sent("approval_unavailable")
         try:
             destination = urlsplit(client.base_url)
             if (
@@ -226,12 +281,12 @@ async def execute_reference(
                 or destination.fragment
                 or not destination.hostname
             ):
-                return denied
+                return not_sent("invalid_destination")
             if destination.scheme != "https" and not (
                 destination.scheme == "http"
                 and destination.hostname in {"localhost", "127.0.0.1", "::1"}
             ):
-                return denied
+                return not_sent("invalid_destination")
             capabilities = await client.request("models")
             model = next(m for m in capabilities["models"] if m["id"] == "radient/music")
             if not (
@@ -239,13 +294,23 @@ async def execute_reference(
                 and model["operations"].get("upload_reference") is True
                 and model.get("upload_pricing") == TARIFF
             ):
-                return _error(call, TOOL, "music_upload_unavailable_or_tariff_changed")
+                return not_sent("unavailable_or_tariff_changed")
+        except Exception:
+            return not_sent("capabilities_unavailable")
+        try:
             source, clip, ms = await asyncio.to_thread(_clip, params, context)
+        except _InvalidClip as exc:
+            return not_sent(f"invalid_clip: {exc}; choose 10–30 s within the recording")
+        except Exception:
+            return not_sent(
+                "clip_unavailable: supply readable local audio, 10–30 s within the recording"
+            )
+        try:
             digest = hashlib.sha256(clip).hexdigest()
             full = (5 * ms + 1) // 2
             description = render_resolved(
                 messages.consent(
-                    source=f"{source} → {client.base_url}",
+                    source=source,
                     duration=f"{ms / 1000:.3f}",
                     amount=money(full / 1e6),
                     half=money(((full + 1) // 2) / 1e6),
@@ -253,14 +318,21 @@ async def execute_reference(
                     version=VERSION,
                 )
             )
+            # The translated quotes delimit the source only. Keep the actual
+            # destination separate and inside the same read-required decision.
+            description += f"\n→ {_display_label(client.base_url)}"
             if not await ask_approval(
                 context.person_approval,
                 MUSIC_UPLOAD_GATE,
                 description,
                 bridge_latched=context_is_latched(context),
             ):
-                return denied
+                return not_sent("declined")
+        except Exception:
+            return not_sent("approval_unavailable")
+        try:
             row.update(
+                source_id=_source_id(source, client.base_url),
                 upload_id=local,
                 key="music-upload:" + identity,
                 duration_ms=ms,
@@ -271,9 +343,9 @@ async def execute_reference(
             # A failed durable write MUST prevent the only paid request.
             await write(dict(row))
         except Exception:
-            return denied
-        if (signal and signal.aborted) or (context.session_disposed and context.session_disposed()):
-            return denied
+            return not_sent("journal_unavailable")
+        if stopped():
+            return not_sent("stopped")
     elif not row:
         return _error(call, TOOL, "music_upload_not_found")
     public = {key: row[key] for key in ("upload_id", "reference_id", "duration_ms") if key in row}
@@ -283,6 +355,7 @@ async def execute_reference(
                 "upload",
                 key=row["key"],
                 clip=clip,
+                upload_stopped=stopped,
                 consent={
                     "X-Music-SHA256": row["sha256"],
                     "X-Music-Duration-Ms": str(row["duration_ms"]),
@@ -299,6 +372,8 @@ async def execute_reference(
         receipt = _receipt(payload, row)
         if params.action == "revoke" and not receipt["revoked"]:
             raise ValueError("revocation not confirmed")
+    except UploadStopped:
+        return not_sent("stopped")
     except Exception as exc:
         # Only known admission responses are refusals. Never infer copyright
         # rejection or zero spend from 422, transport errors or vendor text.
@@ -311,11 +386,14 @@ async def execute_reference(
                 call, TOOL, f"music_upload_refused (HTTP {exc.status_code})", details=public
             )
         # Neither a lost response nor a failed lookup is evidence of zero cost.
+        identifier = next((k for k in ("upload_id", "reference_id") if k in public), None)
+        lookup = f", {identifier}='{public[identifier]}'" if identifier else ""
         return _error(
             call,
             TOOL,
-            f"Music reference {public}: outcome and cost unknown. "
-            "Use upload_music_reference(action='status'); do not upload again.",
+            "Music reference outcome and cost unknown. "
+            f"Use upload_music_reference(action='status'{lookup}); "
+            "do not upload again.",
             details=public,
         )
     public.update(receipt)

@@ -569,6 +569,83 @@ async def test_write_settle_carries_the_provider_ref_forward(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["stop", "dispose", "lost", "unauthorized"])
+async def test_cold_observer_stop_or_retry_retains_identity(monkeypatch, tmp_path, action):
+    from local_operator.clients._http import APIError
+    from local_operator.harness.jobs import AsyncJobManager
+    from local_operator.session.transcript import Transcript
+    from local_operator.video import jobs as video_jobs
+    from local_operator.video.rungs import VideoPollOutcome
+
+    manager, scheduler = AsyncJobManager(), _FakeScheduler()
+    t = Transcript(tmp_path / "cold")
+    cancelled = []
+    polls = []
+
+    async def journal(record):
+        await t.append_custom(video_records.VIDEO_JOB_CUSTOM_TYPE, record)
+
+    async def poll(*, handle, **kwargs):
+        polls.append("GET")
+        handle.provider, handle.request_id = "radient", "paid"
+        if len(polls) == 1:
+            return VideoPollOutcome(state="running")
+        if len(polls) == 2:
+            raise APIError("auth expired", status_code=401)
+        return VideoPollOutcome(state="failed", detail="terminal")
+
+    async def resume(**kwargs):
+        if action == "lost":
+            raise OSError("lost")
+        raise APIError("auth expired", status_code=401)
+
+    async def cancel(handle):
+        cancelled.append(handle.request_id)
+        return "cancelled"
+
+    await journal(
+        video_records.build_record(
+            job_id="orig", state="running", provider="radient", provider_ref={"request_id": "paid"}
+        )
+    )
+    monkeypatch.setattr(video_tool, "poll_video_once", poll)
+    monkeypatch.setattr(video_jobs, "resume_video_observation", resume)
+    monkeypatch.setattr(video_jobs, "best_effort_cancel", cancel)
+    ctx = ToolContext(
+        jobs=manager,
+        session_dir=str(t.directory),
+        journal_video_job=journal,
+        wake_scheduler=scheduler,
+    )
+
+    async def status(job):
+        receipt = await video_tool.execute_video_status("c", {"job_id": job}, None, None, ctx)
+        assert receipt.details is not None
+        return receipt.details
+
+    try:
+        watcher = (await status("orig"))["watcher_job_id"]
+        if action == "stop":
+            assert await manager.cancel(watcher)
+            assert cancelled == ["paid"] and not scheduler.schedules
+            assert (await status(watcher))["state"] == "cancelled"
+        elif action == "dispose":
+            await manager.dispose()
+            assert not cancelled and len(scheduler.schedules) == 1
+        else:
+            await manager.settled_event(watcher).wait()
+            assert not cancelled and len(scheduler.schedules) == 1
+            scheduler.schedules.clear()  # one-shot wake fired
+            assert (await status(watcher))["state"] == "running"
+            assert len(scheduler.schedules) == 1
+            assert (await status(watcher))["state"] == "failed"
+            assert not scheduler.schedules
+            assert (await status(watcher))["state"] == "failed" and len(polls) == 3
+    finally:
+        await manager.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["dispose", "prestart", "journal_failure"])
 async def test_real_manager_orders_start_and_preserves_accepted_video(monkeypatch, action):
     import asyncio

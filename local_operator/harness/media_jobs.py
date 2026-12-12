@@ -42,11 +42,16 @@ async def register_media_job(
     """
     ready = asyncio.Event()
     stopped = False
+    explicit = False
 
     async def stop() -> None:
-        nonlocal stopped
+        nonlocal stopped, explicit
         stopped = True
-        if ready.is_set() and cancelled:
+        reason = getattr(jobs, "cancellation_reason", None)
+        explicit = reason is not None and reason(job_id) == "cancelled"
+        # An observer already has a provider owner. Only an explicit stop can
+        # cancel it; disposal or a failed local registration must leave it alone.
+        if ready.is_set() and cancelled and (not original or explicit):
             await cancelled(job_id)
 
     async def gated(job: str, signal: AbortSignal, report: ProgressFn) -> str | None:
@@ -64,11 +69,11 @@ async def register_media_job(
         await prepare(job_id)
     except BaseException:
         await jobs.cancel(job_id)
-        if cancelled:
+        if cancelled and not original:
             await cancelled(job_id)
         raise
     if stopped:
-        if cancelled:
+        if cancelled and (not original or explicit):
             await cancelled(job_id)
         raise RuntimeError("media_cancelled_before_submit")
     ready.set()

@@ -296,7 +296,8 @@ async def execute_music_status(
             from local_operator.music.jobs import cancel_record
 
             await cancel_record(context, record)
-            register_observer(context, record)
+            if record.get("tracks"):
+                await register_observer(context, record)
         return _text(
             tool_call_id,
             "music_status",
@@ -304,7 +305,7 @@ async def execute_music_status(
             details={"job_id": record["job"], "stage": "cancel_requested"},
         )
     if record.get("state") not in TERMINAL:
-        watcher = register_observer(context, record)
+        watcher = await register_observer(context, record)
         if watcher:
             record["watcher"] = watcher
     return _text(

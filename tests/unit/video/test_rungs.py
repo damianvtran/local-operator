@@ -240,8 +240,12 @@ async def test_live_catalogue_without_default_picks_compatible_wan_or_refuses_pi
             )
 
         assert (await run()).model == wan["id"]
-        other["default"] = True
+        other.update(default=True, quote_status="refused")
+        assert (await run()).model == wan["id"]
+        with pytest.raises(video_rungs.RungSkipped):
+            await run(other["id"])
+        other.pop("quote_status")
         assert (await run()).model == other["id"]
         with pytest.raises(video_rungs.RungSkipped):
             await run(veo["id"])
-    assert [p["model"] for p in posts] == [wan["id"], other["id"]]
+    assert [p["model"] for p in posts] == [wan["id"], wan["id"], other["id"]]

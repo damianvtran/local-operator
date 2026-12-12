@@ -20,7 +20,7 @@ from local_operator.clients.radient_cost import (
     channel_record_from_cost,
     cost_from_payload,
 )
-from local_operator.harness.media_jobs import live_observer
+from local_operator.harness.media_jobs import live_observer, register_media_job
 from local_operator.i18n.keys import wire_music as mk
 from local_operator.i18n.messages import render_resolved
 from local_operator.music.client import MusicClient
@@ -169,7 +169,14 @@ def runner(context: Any, initial: dict[str, Any], *, client_factory: Any = Music
                 except APIError as exc:
                     # A definitive admission refusal is NOT a lost response.
                     # Replaying a 402 after a top-up would buy an unwanted song.
-                    if exc.status_code and 400 <= exc.status_code < 500 and exc.status_code != 408:
+                    # A refusal on replay says nothing about the first POST:
+                    # the account may need to sign back in to see paid audio.
+                    if (
+                        not attempted
+                        and exc.status_code
+                        and 400 <= exc.status_code < 500
+                        and exc.status_code != 408
+                    ):
                         record["state"] = "failed"
                     raise
                 tracks = payload.get("tracks")
@@ -320,7 +327,7 @@ def runner(context: Any, initial: dict[str, Any], *, client_factory: Any = Music
                 await cancel_record(context, record, client=client)
                 # AsyncJobManager cancels the local task, not the upstream
                 # synthesis. A new typed observer retains the paid outcome.
-                register_observer(context, record)
+                await register_observer(context, record)
             else:
                 record["state"] = "interrupted"
                 await journal(context, record)
@@ -380,13 +387,15 @@ async def cancel_record(
             await client.close()
 
 
-def register_observer(context: Any, record: dict[str, Any]) -> str | None:
+async def register_observer(context: Any, record: dict[str, Any]) -> str | None:
     jobs = context.jobs
     if jobs is None or record.get("state") in TERMINAL:
         return None
-    if record.get("submit_started") is False and not record.get("tracks"):
-        # The initial stamp is not authorization to begin a purchase on a
-        # later boot. The live runner owns it until dispatch is journaled.
+    if not record.get("tracks") and (
+        record.get("submit_started") is False or record.get("replay_stopped")
+    ):
+        # Neither a pre-dispatch stamp nor an explicitly stopped replay is
+        # permission to buy on a later boot. Retain the unresolved key.
         return None
     watcher = record.get("watcher", record["job"])
     current = jobs.get(watcher)
@@ -395,11 +404,36 @@ def register_observer(context: Any, record: dict[str, Any]) -> str | None:
     live = live_observer(jobs, "music", record["job"])
     if live:
         return live
-    observer = jobs.register(
-        type="music", label=render_resolved(mk.label()), run=runner(context, record)
+    # Legacy rows predate the dispatch bit. Recovery of one is a replay, not
+    # proof that the original request never reached the paid boundary.
+    record.setdefault("submit_started", True)
+
+    async def stamp(watcher_id: str) -> None:
+        record["watcher"] = watcher_id
+        await journal(context, record)
+
+    async def stop(_watcher_id: str) -> None:
+        if context.session_disposed and context.session_disposed():
+            return
+        # A stop of an unentered replay cannot issue a new generation POST.
+        # This differs from a live submit interrupted in flight: its existing
+        # same-key recovery still needs to learn which tracks to cancel.
+        if not record.get("tracks"):
+            record["replay_stopped"] = True
+        await cancel_record(context, record)
+        # A running provider can still deliver after cancel. Follow known IDs.
+        if record.get("tracks"):
+            await register_observer(context, record)
+
+    return await register_media_job(
+        jobs,
+        "music",
+        render_resolved(mk.label()),
+        runner(context, record),
+        stamp,
+        original=record["job"],
+        cancelled=stop,
     )
-    jobs.get(observer).latest_details = {"music": {"job": record["job"], "stage": "queued"}}
-    return observer
 
 
 async def recover(context: Any) -> None:
@@ -407,8 +441,7 @@ async def recover(context: Any) -> None:
         records = read_records(context.session_dir)
         for record in records.values():
             if record.get("state") not in TERMINAL:
-                # The runner is the sole writer after registration. A second
-                # caller-side append could regress an already settled snapshot.
-                register_observer(context, record)
+                # Registration publishes the alias before the runner can settle.
+                await register_observer(context, record)
     except Exception:  # noqa: BLE001 — recovery failure cannot prevent session open
         logger.warning("music recovery could not resume pending observations", exc_info=True)

@@ -384,6 +384,7 @@ def _pick_radient_video_model(
             or row.get("disabled")
             or row.get("disabled_reason")
             or row.get("quotable", True) is not True
+            or row.get("quote_status") == "refused"
             or (row.get("legacy") and not requested)
         ):
             continue
@@ -488,6 +489,10 @@ def _family_params_or_skip(
         )
     except VideoParamRejected as exc:
         raise RungSkipped(str(exc), reason_class="unsupported") from exc
+
+
+class VideoProviderTerminal(APIError):
+    """A provider state, distinct from an HTTP error while observing it."""
 
 
 class VideoSubmitUnknown(RuntimeError):
@@ -639,7 +644,9 @@ async def run_radient_video(
             elapsed = int(time.monotonic() - started)
             failure = _radient_failure(status_payload, status=status)
             if failure is not None:
-                raise failure
+                raise VideoProviderTerminal(
+                    str(failure), status_code=None, code=failure.code
+                ) from failure
             if status == "COMPLETED":
                 settled_cost = _as_float(status_payload.get("cost_usd"))
                 if status_payload.get("settled") is True and settled_cost is not None:
@@ -654,7 +661,7 @@ async def run_radient_video(
                     usage_record_id = settled_usage
                 break
             if status == "CANCELLED":
-                raise APIError(
+                raise VideoProviderTerminal(
                     "Radient reported the generation as CANCELLED.",
                     status_code=None,
                     code="cancelled",
@@ -699,7 +706,9 @@ async def run_radient_video(
         handle.clear()
         failure = _radient_failure(result_payload)
         if failure is not None:
-            raise failure
+            raise VideoProviderTerminal(
+                str(failure), status_code=None, code=failure.code
+            ) from failure
         assets = await _download_video_rows(
             http,
             _video_asset_rows(result_payload),
@@ -862,14 +871,14 @@ async def run_fal_video(
             if status == "COMPLETED":
                 break
             if status == "CANCELLED":
-                raise APIError(
+                raise VideoProviderTerminal(
                     "FAL reported the generation as CANCELLED.",
                     status_code=None,
                     code="cancelled",
                 )
             if status in ("FAILED", "ERROR"):
                 message = status_payload.get("error")
-                raise APIError(
+                raise VideoProviderTerminal(
                     (
                         message
                         if isinstance(message, str) and message

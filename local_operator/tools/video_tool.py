@@ -48,6 +48,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from local_operator.artifacts.rung import CancelHandle
 from local_operator.harness.media_jobs import live_observer, register_media_job
 from local_operator.harness.types import (
     AbortSignal,
@@ -69,6 +70,7 @@ from local_operator.video.cascade import (
 )
 from local_operator.video.jobs import (
     VideoWakeHandle,
+    cancel_video_watcher,
     finish_video_result,
     make_video_job_runner,
     make_video_watcher_runner,
@@ -716,7 +718,11 @@ def _answer_live(tool_call_id: str, job_id: str, record: dict[str, Any], live: A
 
 
 async def _spawn_watcher(
-    context: ToolContext | None, jobs: Any, job_id: str, record: dict[str, Any]
+    context: ToolContext | None,
+    jobs: Any,
+    job_id: str,
+    record: dict[str, Any],
+    handle: CancelHandle,
 ) -> str | None:
     """Register the cold-follow watcher; ``None`` when capacity refuses.
 
@@ -738,11 +744,14 @@ async def _spawn_watcher(
     params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
     duration = params.get("duration_s")
     provider = str(record.get("provider") or "")
+    wake = VideoWakeHandle(scheduler, job_id)
+    journal = getattr(context, "journal_video_job", None)
     watcher = make_video_watcher_runner(
         record=record,
+        initial_handle=handle,
         config_dir=config_dir(),
-        journal=getattr(context, "journal_video_job", None),
-        wake=VideoWakeHandle(scheduler, job_id),
+        journal=journal,
+        wake=wake,
         append_output=getattr(jobs, "append_output", None),
     )
     label = video_job_label(
@@ -752,10 +761,19 @@ async def _spawn_watcher(
     )
 
     async def stamp(watcher_id: str) -> None:
+        # Keep a follow-up even if teardown lands before the first runner tick.
+        await wake.ensure()
         await _journal_watcher_stamp(context, job_id, record, watcher_id)
 
+    async def stop(watcher_id: str) -> None:
+        if context and context.session_disposed and context.session_disposed():
+            return
+        await cancel_video_watcher(watcher_id, record, handle, journal, wake)
+
     try:
-        return await register_media_job(jobs, "video", label, watcher, stamp, original=job_id)
+        return await register_media_job(
+            jobs, "video", label, watcher, stamp, original=job_id, cancelled=stop
+        )
     except RuntimeError:
         return None
 
@@ -802,7 +820,6 @@ async def _cold_follow(
     jobs: Any,
 ) -> ToolResult:
     """One bounded poll of a pending record's provider job; then answer or watch."""
-    from local_operator.artifacts.rung import CancelHandle
     from local_operator.paths import config_dir
 
     # Observation identity (V1): a live watcher already watching this record
@@ -833,14 +850,17 @@ async def _cold_follow(
                 },
             )
     handle = CancelHandle()
+    wake = VideoWakeHandle(getattr(context, "wake_scheduler", None), job_id)
     try:
         outcome = await poll_video_once(record=record, handle=handle, config_dir=config_dir())
     except Exception as exc:  # noqa: BLE001 — an answer, never a raise
+        if jobs is None or not live_observer(jobs, "video", job_id):
+            await wake.ensure()
         return _text(
             tool_call_id,
             "video_status",
             f"Video job {job_id} is pending but the provider could not be reached "
-            f"({exc.__class__.__name__}: {exc}); the check-wake remains armed.",
+            f"({exc.__class__.__name__}); check again with video_status.",
             details={"job_id": job_id, "state": "running", "provider": record.get("provider")},
         )
     if outcome.state == "completed" and outcome.result is not None:
@@ -857,7 +877,7 @@ async def _cold_follow(
             filename=request_filename,
         )
         await _write_settle(context, job_id, record, state="completed", result=receipt)
-        await VideoWakeHandle(getattr(context, "wake_scheduler", None), job_id).cancel()
+        await wake.cancel()
         return _text(tool_call_id, "video_status", text, details=receipt)
     if outcome.state in ("cancelled", "failed", "gone"):
         note = {
@@ -867,7 +887,7 @@ async def _cold_follow(
         }[outcome.state]
         state = "cancelled" if outcome.state == "cancelled" else "failed"
         await _write_settle(context, job_id, record, state=state, outcome_note=note)
-        await VideoWakeHandle(getattr(context, "wake_scheduler", None), job_id).cancel()
+        await wake.cancel()
         return _text(
             tool_call_id,
             "video_status",
@@ -876,10 +896,10 @@ async def _cold_follow(
         )
     # Still running: a watcher job keeps the runtime resident and hands the
     # completion to the ordinary settle/delivery path.
-    watcher_id = await _spawn_watcher(context, jobs, job_id, record) if jobs is not None else None
-    wake = VideoWakeHandle(getattr(context, "wake_scheduler", None), job_id)
+    watcher_id = (
+        await _spawn_watcher(context, jobs, job_id, record, handle) if jobs is not None else None
+    )
     if watcher_id is not None:
-        await wake.cancel()
         text = (
             f"Video job {job_id} is still running on "
             f"{VIDEO_RUNG_LABELS.get(str(record.get('provider')), 'its provider')}; "
@@ -937,6 +957,7 @@ async def _write_settle(
                 params=params,
                 sources=sources,
                 provider_ref=provider_ref,
+                watcher=record.get("watcher"),
                 result=result,
                 outcome_note=outcome_note,
             )
@@ -960,7 +981,6 @@ async def _answer_terminal(
     raw_result = record.get("result")
     result: Mapping[str, Any] = raw_result if isinstance(raw_result, Mapping) else {}
     if state == "completed" and not result.get("digest"):
-        from local_operator.artifacts.rung import CancelHandle
         from local_operator.paths import config_dir
 
         handle = CancelHandle()

@@ -13,7 +13,7 @@ from pydantic import SecretStr
 
 from local_operator.harness.approval import never_auto_approved
 from local_operator.harness.jobs import AsyncJobManager
-from local_operator.harness.types import ToolContext
+from local_operator.harness.types import AbortSignal, TextContent, ToolContext
 from local_operator.music.client import MusicClient
 from local_operator.session.transcript import Transcript
 from local_operator.tools import music_tool
@@ -48,6 +48,11 @@ def clip(ms, value=1):
         "headless",
         "price",
         "short",
+        "range",
+        "decode",
+        "capabilities",
+        "stop",
+        "dispose",
         "copyright",
         "ready",
         "journal",
@@ -60,7 +65,9 @@ def clip(ms, value=1):
 async def test_upload_never_repeats_or_silently_egresses(tmp_path, monkeypatch, mode):
     path = tmp_path / "owned.wav"
     wav = clip(10001)
-    path.write_bytes(clip(9999) if mode == "short" else wav)
+    path.write_bytes(clip(9999) if mode == "short" else b"broken" if mode == "decode" else wav)
+    signal = AbortSignal()
+    disposed = False
     digest = hashlib.sha256(wav).hexdigest()
     transcript = Transcript(tmp_path / "sessions" / "test-session")
     prompts, posts, status, ledger, journal = [], [], [], [], []
@@ -78,10 +85,17 @@ async def test_upload_never_repeats_or_silently_egresses(tmp_path, monkeypatch, 
         await transcript.append_custom("music_reference_v1", record)
 
     async def credential(*_):
+        nonlocal disposed
+        if journal and mode == "stop":
+            signal.abort()
+        if journal and mode == "dispose":
+            disposed = True
         return SecretStr("synthetic")
 
     def respond(req):
         if req.url.path.endswith("/models"):
+            if mode == "capabilities":
+                return httpx.Response(503, json={"error": "PRIVATE"})
             price = dict(PRICING)
             if mode == "price":
                 price["unit_price_usd"] *= 2
@@ -147,6 +161,7 @@ async def test_upload_never_repeats_or_silently_egresses(tmp_path, monkeypatch, 
     ctx = ToolContext(
         session_dir=str(transcript.directory),
         session_id="test-session",
+        session_disposed=lambda: disposed,
         jobs=AsyncJobManager(),
         journal_music_job=append,
         journal_music_reference=append,
@@ -162,16 +177,36 @@ async def test_upload_never_repeats_or_silently_egresses(tmp_path, monkeypatch, 
         tools = create_tools(ctx, enabled=["upload_music_reference"])
         assert [t.name for t in tools] == ["upload_music_reference"]
         execute = tools[0].execute
-        first = await execute("call", {"path": str(path)}, None, None, ctx)
-        if mode in {"decline", "headless", "price", "short", "journal"}:
+        args: dict[str, object] = {"path": str(path)}
+        if mode == "range":
+            args["range"] = dict(start_ms=1, end_ms=11000)
+        first = await execute("call", args, signal, None, ctx)
+        preflight = {
+            "decline": "declined",
+            "headless": "approval_unavailable",
+            "price": "tariff_changed",
+            "short": "9999 ms",
+            "range": "range ends after",
+            "decode": "clip_unavailable",
+            "capabilities": "capabilities_unavailable",
+            "journal": "journal_unavailable",
+            "stop": "stopped",
+            "dispose": "stopped",
+        }
+        if mode in preflight:
             assert first.is_error and not posts and not ledger
-            assert len(prompts) == int(mode in {"decline", "journal"})
+            assert preflight[mode] in str(first) and "No audio was sent or charged" in str(first)
+            assert "PRIVATE" not in str(first)
+            if mode in {"short", "range", "decode"}:
+                assert "10–30 s" in str(first)
+            assert len(prompts) == int(mode in {"decline", "journal", "stop", "dispose"})
             return
         assert len(prompts) == len(posts) == 1
         assert all(
             t in prompts[0]
             for t in [
                 "owned.wav",
+                "\n→ \u2068https://music.invalid/v1\u2069",
                 "ElevenLabs",
                 "Radient",
                 digest,
@@ -193,6 +228,9 @@ async def test_upload_never_repeats_or_silently_egresses(tmp_path, monkeypatch, 
             return
         if mode in {"lost", "bad_receipt", "pending"}:
             assert "unknown" in str(first) and not ledger
+            if mode != "pending":
+                assert first.details and isinstance(first.content[0], TextContent)
+                assert f"upload_id='{first.details['upload_id']}'" in first.content[0].text
         elif mode == "copyright":
             assert "copyright_rejected" in str(first) and "$0.012502" in str(first)
         else:
@@ -203,7 +241,15 @@ async def test_upload_never_repeats_or_silently_egresses(tmp_path, monkeypatch, 
             assert status[0].headers["Idempotency-Key"] == headers["Idempotency-Key"]
         else:
             assert status[0].url.params["reference_id"] == REF
-        await execute("call", {"path": str(path)}, None, None, ctx)
+        # Same call ID, equal duration, different PCM. Do not even GET A's
+        # receipt for B. Only the exact approved request is a status replay.
+        path.write_bytes(clip(10001, 7))
+        mismatch = await execute("call", {"path": str(path)}, None, None, ctx)
+        assert mismatch.is_error and "replay_mismatch" in str(mismatch) and len(status) == 1
+        path.write_bytes(wav)
+        replay = await execute("call", {"path": str(path)}, None, None, ctx)
+        assert not replay.is_error and REF in str(replay)
+        assert len(status) == 2 and status[-1].method == "GET"
         if mode == "ready":
             result = await execute(
                 "del", {"action": "revoke", "reference_id": REF}, None, None, ctx
@@ -212,6 +258,16 @@ async def test_upload_never_repeats_or_silently_egresses(tmp_path, monkeypatch, 
         assert len(prompts) == len(posts) == 1
         assert {row.record_id for row in ledger} == {f"audio:{REF}"}
         assert "PRIVATE" not in str(journal) and "owned.wav" not in str(journal)
+
+
+def test_consent_label_preserves_names_but_not_control_or_range_spoofs():
+    from local_operator.music.reference import _display_label
+
+    name = "我的 הקלטה شعر – test"
+    label = _display_label(name + "\n\u202e\u2069\u2028\u200b[1–2 ms]→”")
+    assert label.startswith("\u2068" + name) and label.endswith("\u2069")
+    assert all(c not in label[1:-1] for c in "\n\u202e\u2069\u2028\u200b[]→”")
+    assert r"\u202e" in label and r"\u005b" in label
 
 
 def test_attachment_window_uses_measured_pcm_and_refuses_overlong_source():

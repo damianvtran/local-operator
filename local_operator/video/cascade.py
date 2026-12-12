@@ -470,7 +470,7 @@ async def run_video_cascade(
                 on_accept=admitted,
                 client=client,
             )
-        except VideoGenerationCancelled:
+        except (VideoGenerationCancelled, video_rungs.VideoProviderTerminal):
             raise
         except asyncio.CancelledError:
             # wait_for converts the cancelled rung to a timeout outside here.
@@ -505,7 +505,7 @@ async def run_video_cascade(
             overall_timeout_s=VIDEO_GENERATION_TIMEOUT_S,
             on_exhausted=_on_exhausted,
             pre_attempts=pre_attempts,
-            terminal_exceptions=(video_rungs.VideoSubmitUnknown,),
+            terminal_exceptions=(video_rungs.VideoSubmitUnknown, video_rungs.VideoProviderTerminal),
         )
     finally:
         if owned:

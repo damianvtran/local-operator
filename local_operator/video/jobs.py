@@ -59,7 +59,11 @@ from local_operator.video.cascade import (
     run_video_cascade,
 )
 from local_operator.video.records import build_record, check_wake_id, check_wake_request
-from local_operator.video.rungs import PROVIDER_GONE_NOTE, resume_video_observation
+from local_operator.video.rungs import (
+    PROVIDER_GONE_NOTE,
+    VideoProviderTerminal,
+    resume_video_observation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -599,16 +603,21 @@ def make_video_job_runner(
             )
             raise
         except Exception as exc:
-            report_progress({"video": {"job": job_id, "stage": "failed"}})
-            if accepted_ref:
-                # A failed observer does not own the provider's terminal state.
-                # Keep the running snapshot and wake for a GET-only follow.
+            # The shared walk chains the exact rung exception when it stops.
+            # A state in a provider response is authoritative; a failed GET
+            # with a similarly named HTTP error is not.
+            cause = exc if isinstance(exc, VideoProviderTerminal) else exc.__cause__
+            terminal = isinstance(cause, VideoProviderTerminal)
+            state = "cancelled" if terminal and cause.code == "cancelled" else "failed"
+            report_progress({"video": {"job": job_id, "stage": state}})
+            if accepted_ref and not terminal:
+                await wake.ensure()
                 raise
             await _journal_best_effort(
                 journal,
                 build_record(
                     job_id=job_id,
-                    state="failed",
+                    state=state,
                     provider=handle.provider,
                     model=handle.model,
                     mode=mode,
@@ -676,6 +685,8 @@ async def _settle_cancelled(
     params: Mapping[str, Any],
     source_rows: Sequence[Mapping[str, Any]],
     fallback_ref: Mapping[str, Any] | None = None,
+    *,
+    watcher: str | None = None,
 ) -> None:
     """The cancel settle shared by both cancellation spellings (never raises)."""
     receipt_token = await best_effort_cancel(handle)
@@ -691,6 +702,7 @@ async def _settle_cancelled(
         journal,
         build_record(
             job_id=record_job_id,
+            watcher=watcher,
             state="cancelled",
             provider=handle.provider,
             model=handle.model,
@@ -706,9 +718,31 @@ async def _settle_cancelled(
     await wake.cancel()
 
 
+async def cancel_video_watcher(
+    watcher: str,
+    record: Mapping[str, Any],
+    handle: CancelHandle,
+    journal: Callable[[dict[str, Any]], Awaitable[None]] | None,
+    wake: VideoWakeHandle,
+) -> None:
+    """The cold poll already resolved a handle, even before the watcher runs."""
+    await _settle_cancelled(
+        handle,
+        journal,
+        wake,
+        str(record["job"]),
+        str(record.get("mode") or ""),
+        record.get("params") or {},
+        record.get("sources") or [],
+        record.get("provider_ref"),
+        watcher=watcher,
+    )
+
+
 def make_video_watcher_runner(
     *,
     record: Mapping[str, Any],
+    initial_handle: CancelHandle | None = None,
     config_dir: Path | None = None,
     journal: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     wake: VideoWakeHandle,
@@ -753,9 +787,12 @@ def make_video_watcher_runner(
             record_job_id,
         )
         report_progress({"video": {"job": record_job_id, "stage": "in_progress"}})
-        handle = CancelHandle()
+        handle = initial_handle or CancelHandle()
         pause = make_pause(signal, VideoGenerationCancelled)
         try:
+            # Only the runner owns this hand-off. A status caller returning
+            # late must not disarm the replacement wake after a failed poll.
+            await wake.cancel()
             result = await resume_video_observation(
                 record=record,
                 handle=handle,
@@ -763,24 +800,17 @@ def make_video_watcher_runner(
                 pause=pause,
                 emit=emit,
             )
-        except VideoGenerationCancelled:
+        except (VideoGenerationCancelled, asyncio.CancelledError):
             if getattr(signal, "reason", None) == "disposed":
-                raise asyncio.CancelledError from None
-            await _settle_cancelled(
-                handle, journal, wake, record_job_id, mode, params, source_rows, record_ref
-            )
+                await wake.ensure()
+            else:
+                await cancel_video_watcher(job_id, record, handle, journal, wake)
             raise asyncio.CancelledError from None
-        except asyncio.CancelledError:
-            if getattr(signal, "reason", None) == "disposed":
-                raise
-            await _settle_cancelled(
-                handle, journal, wake, record_job_id, mode, params, source_rows, record_ref
-            )
-            raise
         except APIError as exc:
             report_progress({"video": {"job": record_job_id, "stage": "failed"}})
             if exc.code not in {"not_found", "cancelled", "video_failed"}:
                 # Auth, transport and download faults are not terminal observations.
+                await wake.ensure()
                 raise
             note = str(exc)[:_OUTCOME_NOTE_MAX_CHARS]
             state = "failed"
@@ -812,6 +842,7 @@ def make_video_watcher_runner(
             raise
         except Exception:
             report_progress({"video": {"job": record_job_id, "stage": "failed"}})
+            await wake.ensure()
             raise
 
         report_progress({"video": {"job": record_job_id, "stage": "saving"}})

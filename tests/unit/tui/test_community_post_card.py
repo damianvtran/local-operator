@@ -16,7 +16,8 @@ from pathlib import Path
 import pytest
 
 from local_operator.community.agent_ops import post_card
-from local_operator.harness.approval import COMMUNITY_POST_GATE
+from local_operator.harness.approval import COMMUNITY_POST_GATE, MUSIC_UPLOAD_GATE
+from local_operator.harness.bridge_egress import bridge_card_notice
 from local_operator.paths import CONFIG_DIR_ENV
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.approval import ApprovalPrompt
@@ -40,6 +41,59 @@ def _card_text(text: str) -> str:
 async def _settle(pilot, rounds: int = 4) -> None:
     for _ in range(rounds):
         await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_paid_upload_all_affirmative_routes_require_the_whole_consent() -> None:
+    session = GatedSession()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _boot(pilot, app)
+        gate = _gate(session)
+        terms = "Upload “" + "long/path/" * 80 + "”?\nFee and rights\nSHA-256: immutable"
+        pending = asyncio.ensure_future(gate(MUSIC_UPLOAD_GATE, terms, bridge_latched=True))
+        await _wait_prompt(pilot, app)
+        card = app.query(ApprovalPrompt).first()
+        lines = "\n".join(card.render_lines_for_test())
+        assert "expand" in lines and "Deny" in lines and "SHA-256" not in lines
+        assert card.question.question == f"{bridge_card_notice(session)}\n{terms}"
+        for route in ("enter", "click", "y", "composer", "host"):
+            if route == "click":
+                await pilot.click(card._body, offset=(2, card._line_rows.index(0)))
+            elif route == "composer":
+                card.answer_from_key("y")
+            elif route == "host":
+                card.resolve(True)
+            else:
+                await pilot.press(route)
+            await _settle(pilot)
+            viewer = app.screen
+            assert isinstance(viewer, CommunityPostScreen) and not viewer.read_to_end
+            assert not viewer._header and "\n".join(viewer._body_lines) == card.question.question
+            await pilot.press("y", "enter")
+            assert not pending.done()
+            if route == "host":
+                await pilot.press("end")
+                await _settle(pilot)
+                assert viewer.read_to_end
+            await pilot.press("escape")
+            await _settle(pilot)
+            assert not pending.done()
+        assert "Allow" in "\n".join(card.render_lines_for_test())
+        await pilot.press("enter")
+        assert await asyncio.wait_for(pending, 3) is True
+
+
+@pytest.mark.asyncio
+async def test_clipped_upload_can_always_be_denied_immediately() -> None:
+    session = GatedSession()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _boot(pilot, app)
+        pending = asyncio.ensure_future(_gate(session)(MUSIC_UPLOAD_GATE, LONG))
+        await _wait_prompt(pilot, app)
+        await pilot.press("n")
+        assert await asyncio.wait_for(pending, 3) is False
 
 
 @pytest.mark.asyncio

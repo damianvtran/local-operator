@@ -226,6 +226,109 @@ async def test_definitive_refusal_is_terminal_only_unknown_submit_replays(refuse
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [401, 402])
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_replay_refusal_preserves_ambiguous_purchase(monkeypatch, tmp_path, refusal, legacy):
+    from local_operator.clients._http import APIError
+    from local_operator.session.transcript import Transcript
+
+    transcript = Transcript(tmp_path / "replay")
+    manager = AsyncJobManager()
+    keys = []
+
+    async def journal(row):
+        await transcript.append_custom(music_jobs.CUSTOM_TYPE, row)
+
+    async def request(self, action, **kwargs):
+        assert action == "generate"
+        keys.append(kwargs["key"])
+        if len(keys) == 1:
+            raise APIError("cannot observe yet", status_code=refusal)
+        return {"tracks": [dict(id="paid", status="FAILED", settled=True)]}
+
+    monkeypatch.setattr(music_jobs.MusicClient, "request", request)
+    record: dict[str, object] = dict(job="j", key="stable", state="interrupted", params={})
+    if not legacy:
+        record["submit_started"] = True
+    await journal(record)
+    context = ToolContext(
+        jobs=manager, session_dir=str(transcript.directory), journal_music_job=journal
+    )
+    try:
+        for _ in range(2):
+            await music_jobs.recover(context)
+            watcher = music_jobs.read_records(transcript.directory)["j"]["watcher"]
+            await manager.settled_event(watcher).wait()
+            row = music_jobs.read_records(transcript.directory)["j"]
+            if len(keys) == 1:
+                assert row["state"] == "interrupted" and row["submit_started"]
+        assert keys == ["stable", "stable"]
+        assert music_jobs.read_records(transcript.directory)["j"]["tracks"][0]["id"] == "paid"
+    finally:
+        await manager.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["original", "alias", "manager", "dispose", "unknown"])
+async def test_stop_before_resumed_runner_enters(monkeypatch, tmp_path, stop):
+    from local_operator.session.transcript import Transcript
+
+    transcript = Transcript(tmp_path / "resumed")
+    manager = AsyncJobManager()
+    calls = []
+
+    async def journal(row):
+        await transcript.append_custom(music_jobs.CUSTOM_TYPE, row)
+
+    async def request(self, action, **kwargs):
+        calls.append((action, kwargs))
+        if action == "status":
+            await asyncio.Event().wait()
+        assert action == "cancel"
+        return {"requested": True}
+
+    monkeypatch.setattr(music_jobs.MusicClient, "request", request)
+    ctx = ToolContext(
+        jobs=manager, session_dir=str(transcript.directory), journal_music_job=journal
+    )
+    tracks = [] if stop == "unknown" else [{"id": "paid"}]
+    await journal(dict(job="original", state="interrupted", tracks=tracks, params={}, key="stable"))
+    try:
+        result = await music_tool.execute_music_status(
+            "view", {"job_id": "original"}, None, None, ctx
+        )
+        assert result.details is not None
+        alias = result.details["watcher"]
+        assert music_jobs.read_records(transcript.directory)["original"]["watcher"] == alias
+        if stop == "dispose":
+            await manager.dispose()
+            assert not calls
+            return
+        if stop == "manager":
+            assert await manager.cancel(alias)
+        else:
+            result = await music_tool.execute_music_status(
+                "stop",
+                {"job_id": alias if stop == "alias" else "original", "action": "cancel"},
+                None,
+                None,
+                ctx,
+            )
+            assert not result.is_error
+        row = music_jobs.read_records(transcript.directory)["original"]
+        if stop == "unknown":
+            assert row["cancellation_requested"] and row["key"] == "stable"
+            await music_jobs.recover(ctx)
+            assert not calls and not any(j.status == "running" for j in manager.list())
+            return
+        assert calls == [("cancel", {"body": {"request_id": "paid"}})]
+        assert row["cancellation_requested"] and row["watcher"] != alias
+        assert [j.id for j in manager.list() if j.status == "running"] == [row["watcher"]]
+    finally:
+        await manager.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["prestart", "journal", "teardown", "unsupported"])
 async def test_detached_registration_cannot_race_cancel_or_refusal(monkeypatch, mode):
     manager = AsyncJobManager()
