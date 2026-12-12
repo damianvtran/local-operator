@@ -181,6 +181,7 @@ from local_operator.session.runtime.types import (
     PEER_JOURNAL_SOURCE_FLAG,
     PROTOCOL_VERSION,
 )
+from local_operator.session.unreadable_rows import warn_unreadable_row
 
 logger = logging.getLogger(__name__)
 
@@ -11168,7 +11169,6 @@ class RelayServer:
         did not rank, and it never dials.
         """
         from local_operator.session.catalog import session_directory_name
-        from local_operator.session.placement import read_stamp
 
         rows: list[dict[str, Any]] = []
         try:
@@ -11183,44 +11183,59 @@ class RelayServer:
         for entry in entries:
             if entry.name in seen or not session_directory_name(entry.name):
                 continue
-            stamp = read_stamp(self.root, entry.name)
-            if stamp is None or stamp.placement.mode == "local":
+            # ONE ENTRY COSTS ONLY ITSELF, the rule ``_stored_rows`` applies:
+            # this walk reads each candidate's ``mesh.json`` (and its row's
+            # sidecars) outside that guard, and one raising read here used to
+            # fail the WHOLE ``local_session_rows`` answer.
+            try:
+                row = self._mesh_hosted_row(entry.name)
+            except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+                warn_unreadable_row(logger, "relay mesh listing", entry.name)
+                continue
+            if row is None:
                 continue
             seen.add(entry.name)
-            rows.append(
-                {
-                    "session_id": entry.name,
-                    "conversation_name": self._stored_name(entry.name),
-                    "cwd": "",
-                    "model_label": "",
-                    "busy": False,
-                    "pending": None,
-                    "detached": True,
-                    # The stamp's own creation time, because there is no
-                    # transcript to date the row from: the activity clock this
-                    # listing normally ranks on is exactly what this session has
-                    # not written yet.
-                    "started": float(stamp.created_at or 0.0),
-                    # No turn yet and no runtime behind the row, so there is
-                    # nothing this clock would order — the same rule and
-                    # spelling as the two halves above (``None`` = no claim).
-                    "last_user_at": None,
-                    "pid": 0,
-                    "kind": "daemon",
-                    "capabilities": [],
-                    "state": "stored",
-                    "age_s": 0.0,
-                    "placement": stamp.placement.to_json(),
-                    "origin": dict(stamp.origin) if stamp.origin else None,
-                    "archived": None,
-                    "binding": self._row_binding(entry.name),
-                    **self._row_avatar(entry.name),
-                    # A mesh-created session is the commonest cold boot (the
-                    # first ``--send`` engages it), so this half asks too.
-                    **self._boot_row_state(entry.name),
-                }
-            )
+            rows.append(row)
         return rows
+
+    def _mesh_hosted_row(self, session_id: str) -> dict[str, Any] | None:
+        """One :meth:`_mesh_hosted_rows` row, or ``None`` for a local/unstamped session."""
+        from local_operator.session.placement import read_stamp
+
+        stamp = read_stamp(self.root, session_id)
+        if stamp is None or stamp.placement.mode == "local":
+            return None
+        return {
+            "session_id": session_id,
+            "conversation_name": self._stored_name(session_id),
+            "cwd": "",
+            "model_label": "",
+            "busy": False,
+            "pending": None,
+            "detached": True,
+            # The stamp's own creation time, because there is no
+            # transcript to date the row from: the activity clock this
+            # listing normally ranks on is exactly what this session has
+            # not written yet.
+            "started": float(stamp.created_at or 0.0),
+            # No turn yet and no runtime behind the row, so there is
+            # nothing this clock would order — the same rule and
+            # spelling as the two halves above (``None`` = no claim).
+            "last_user_at": None,
+            "pid": 0,
+            "kind": "daemon",
+            "capabilities": [],
+            "state": "stored",
+            "age_s": 0.0,
+            "placement": stamp.placement.to_json(),
+            "origin": dict(stamp.origin) if stamp.origin else None,
+            "archived": None,
+            "binding": self._row_binding(session_id),
+            **self._row_avatar(session_id),
+            # A mesh-created session is the commonest cold boot (the
+            # first ``--send`` engages it), so this half asks too.
+            **self._boot_row_state(session_id),
+        }
 
     def _stored_name(self, session_id: str) -> str:
         """A name for a session the catalogue has not ranked, or ``''``.
@@ -11264,7 +11279,6 @@ class RelayServer:
         live sessions a viewer can still reach.
         """
         from local_operator.session.catalog import CATALOG_SCAN_LIMIT, load_catalog
-        from local_operator.session.placement import local_placement, read_stamp
 
         rows: list[dict[str, Any]] = []
         try:
@@ -11277,64 +11291,73 @@ class RelayServer:
             session_id = str(getattr(entry.row, "id", "") or "")
             if not session_id:
                 continue
-            stamp = read_stamp(self.root, session_id)
-            rows.append(
-                {
-                    "session_id": session_id,
-                    "conversation_name": str(getattr(entry.row, "name", "") or ""),
-                    "cwd": "",
-                    "model_label": "",
-                    "busy": False,
-                    # NO NEEDS CLAIM (correction, 2026-10-07). ``pending``
-                    # answers "what is a person being waited on" in the live
-                    # half's own vocabulary (``types.NEEDS_APPROVAL``/
-                    # ``NEEDS_ASK``, ``SessionRecord.pending``), and a stored
-                    # session has no runtime and therefore no gate. An earlier
-                    # cut synthesised ``"ask"`` here from the owner's
-                    # ``unseen`` flag; the defect that removed it is that NO
-                    # surface could ever clear the claim: this row carries no
-                    # completion token, so no receipt can name the completion,
-                    # while every sidebar paints the row as "needs you" for as
-                    # long as the completion stays unread (measured: 20 dead
-                    # probe sessions on one peer = 20 permanent answer-needed
-                    # marks in every sidebar). The owner's unread fact stays
-                    # where it can be seen and cleared — its attention store,
-                    # read by that device's own surfaces and by any viewer that
-                    # opens the conversation (the receipt hop routes the clear
-                    # to the owner). ``peer_rows.park_edges`` already refused to
-                    # announce these as parks ("a turn that finished on the peer
-                    # hours ago ... needs nobody"); the field now agrees.
-                    # Rows from a producer that predates the correction are
-                    # dropped at the row level, not the value level
-                    # (``types.row_needs_claim``), so a mixed-version fleet
-                    # paints this row the same way.
-                    "pending": None,
-                    "detached": True,
-                    "started": float(getattr(entry.row, "mtime", 0.0) or 0.0),
-                    # Cold on disk, so never filed under Running remotely: no
-                    # scan is bought for it either — same rule and spelling as
-                    # the live half (``local_session_rows``), ``None`` = no
-                    # claim.
-                    "last_user_at": None,
-                    "pid": 0,
-                    "kind": "daemon",
-                    "capabilities": [],
-                    "state": "stored",
-                    "age_s": 0.0,
-                    "placement": (
-                        stamp.placement.to_json()
-                        if stamp is not None
-                        else local_placement().to_json()
-                    ),
-                    "origin": (dict(stamp.origin) if stamp is not None and stamp.origin else None),
-                    "archived": None,
-                    "binding": self._row_binding(session_id),
-                    **self._row_avatar(session_id),
-                    # Additive, and only while a runtime is being built.
-                    **self._boot_row_state(session_id),
-                }
-            )
+            # ONE BAD ROW COSTS ONLY ITSELF: a stored session whose own reads
+            # raise (its placement stamp, binding, avatar or boot probe) is left
+            # out and named in the log, never allowed to fail the whole listing
+            # (one crafted sidecar once took this answer to zero rows).
+            try:
+                rows.append(self._stored_row(entry, session_id))
+            except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+                warn_unreadable_row(logger, "relay listing", session_id)
         return rows
+
+    def _stored_row(self, entry: Any, session_id: str) -> dict[str, Any]:
+        """One :meth:`_stored_rows` row from its catalogue entry: the per-row reads."""
+        from local_operator.session.placement import local_placement, read_stamp
+
+        stamp = read_stamp(self.root, session_id)
+        return {
+            "session_id": session_id,
+            "conversation_name": str(getattr(entry.row, "name", "") or ""),
+            "cwd": "",
+            "model_label": "",
+            "busy": False,
+            # NO NEEDS CLAIM (correction, 2026-10-07). ``pending``
+            # answers "what is a person being waited on" in the live
+            # half's own vocabulary (``types.NEEDS_APPROVAL``/
+            # ``NEEDS_ASK``, ``SessionRecord.pending``), and a stored
+            # session has no runtime and therefore no gate. An earlier
+            # cut synthesised ``"ask"`` here from the owner's
+            # ``unseen`` flag; the defect that removed it is that NO
+            # surface could ever clear the claim: this row carries no
+            # completion token, so no receipt can name the completion,
+            # while every sidebar paints the row as "needs you" for as
+            # long as the completion stays unread (measured: 20 dead
+            # probe sessions on one peer = 20 permanent answer-needed
+            # marks in every sidebar). The owner's unread fact stays
+            # where it can be seen and cleared — its attention store,
+            # read by that device's own surfaces and by any viewer that
+            # opens the conversation (the receipt hop routes the clear
+            # to the owner). ``peer_rows.park_edges`` already refused to
+            # announce these as parks ("a turn that finished on the peer
+            # hours ago ... needs nobody"); the field now agrees.
+            # Rows from a producer that predates the correction are
+            # dropped at the row level, not the value level
+            # (``types.row_needs_claim``), so a mixed-version fleet
+            # paints this row the same way.
+            "pending": None,
+            "detached": True,
+            "started": float(getattr(entry.row, "mtime", 0.0) or 0.0),
+            # Cold on disk, so never filed under Running remotely: no
+            # scan is bought for it either — same rule and spelling as
+            # the live half (``local_session_rows``), ``None`` = no
+            # claim.
+            "last_user_at": None,
+            "pid": 0,
+            "kind": "daemon",
+            "capabilities": [],
+            "state": "stored",
+            "age_s": 0.0,
+            "placement": (
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
+            ),
+            "origin": (dict(stamp.origin) if stamp is not None and stamp.origin else None),
+            "archived": None,
+            "binding": self._row_binding(session_id),
+            **self._row_avatar(session_id),
+            # Additive, and only while a runtime is being built.
+            **self._boot_row_state(session_id),
+        }
 
     def _boot_row_state(self, session_id: str) -> dict[str, Any]:
         """``boot_state``/``boot_age_s`` for a cold row whose runtime is being built, else ``{}``.

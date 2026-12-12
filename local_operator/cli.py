@@ -9201,6 +9201,7 @@ def sessions_command(args: argparse.Namespace) -> int:
     # of the CLI's published contract, so ``session_rows`` pins it explicitly
     # rather than deriving it from the dataclass — which would also have leaked
     # ``is_self``, a field this command never had.
+    from local_operator.i18n.keys import cli_sessions_list as _sessions_list
     from local_operator.info.collect import (
         FAILED_OUTCOME_KINDS,
         PAUSED_OUTCOME_KINDS,
@@ -9264,12 +9265,27 @@ def sessions_command(args: argparse.Namespace) -> int:
             print(message, file=sys.stderr)
         return 1
 
+    skipped: list[str] = []
     rows = session_rows(
         config_dir(),
         include_stored=args.all or bool(selected_kinds),
         stored_limit=args.limit,
         stored_kinds=selected_kinds or None,
+        skipped=skipped,
     )
+    # A STORED ROW THAT COULD NOT BE READ IS NAMED, never dropped in silence:
+    # one crafted sidecar once emptied this listing outright. On STDERR so the
+    # ``--json`` document and the table on stdout keep their exact shape.
+    # OPERATOR-FACING, so keyed and rendered in the configured language; the
+    # ids stay literal. (The ``sessions`` TOOL keeps the English
+    # ``collect.skipped_sessions_note``: its text is model-facing.)
+    if skipped:
+        print(
+            render_resolved(
+                _sessions_list.skipped_unreadable(count=len(skipped), ids=", ".join(skipped))
+            ),
+            file=sys.stderr,
+        )
 
     # THE FEDERATED LISTING (§9.1/§9.3). Both flags default off, so nothing below
     # runs and the local listing is byte-identical to what it was before the mesh

@@ -1,0 +1,3 @@
+{
+  "cli.sessions_list.skipped_unreadable": "{count, plural, one {se omitió # sesión ilegible: {ids}} many {se omitieron # de sesiones ilegibles: {ids}} other {se omitieron # sesiones ilegibles: {ids}}}"
+}

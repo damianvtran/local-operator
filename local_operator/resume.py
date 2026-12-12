@@ -29,6 +29,15 @@ from typing import Any, NamedTuple
 
 from local_operator.atomic_files import atomic_write_text
 
+# The shared tolerant JSON parse lives in a stdlib-only leaf module so the
+# session-store readers that ``resume`` itself imports (``session.archived``,
+# ``session.temporary``, ``session.placement``) can use it without an import
+# cycle; re-exported here, where the listing readers and their tests name it.
+from local_operator.json_tolerant import (  # noqa: F401
+    JSON_UNREADABLE,
+    load_json_tolerant,
+)
+
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
 # every listing reader below: a compressed transcript is still a transcript, and
 # a plain-name probe or open would report it as absent or empty.
@@ -709,10 +718,9 @@ def _session_origin_read(session_dir: Path) -> tuple[str, bool]:
         raw = (session_dir / ORIGIN_NAME).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "", False
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return "", True
+    # A parse failure (deep nesting included) is a fact about the CONTENT, so
+    # it is ``readable=True`` and memoisable, exactly like a malformed marker.
+    payload = load_json_tolerant(raw)
     if not isinstance(payload, dict):
         return "", True
     origin = payload.get("origin")
@@ -767,10 +775,10 @@ def _read_title_sidecar(session_dir: Path) -> SessionTitle | None:
         raw = (session_dir / TITLE_SIDECAR_NAME).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return None
+    # Tolerant of deep nesting too (``load_json_tolerant``): this read is what
+    # ``session_name`` makes per row, so one crafted sidecar raising here used
+    # to empty the whole listing that called it.
+    payload = load_json_tolerant(raw)
     if not isinstance(payload, dict):
         return None
     text = payload.get("text")
@@ -951,15 +959,10 @@ def _load_session_attachment_file(path: Path) -> SessionAttachment | None:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    try:
-        payload = json.loads(raw)
-    except (ValueError, RecursionError):
-        # ``RecursionError`` is a ``RuntimeError``, not a ``ValueError``: a
-        # crafted file of deeply nested ``[`` overflows ``json``'s recursive
-        # decoder. Unusable like any invalid document, so ``None``; raising
-        # would take down every per-row listing that reads this (the local
-        # ``sessions`` list and the owner relay's ``_row_binding``).
-        return None
+    # Deep nesting is unusable like any invalid document, so ``None``; raising
+    # would take down every per-row listing that reads this (the local
+    # ``sessions`` list and the owner relay's ``_row_binding``).
+    payload = load_json_tolerant(raw)
     if not isinstance(payload, dict):
         return None
 
@@ -1016,10 +1019,12 @@ def read_session_attachment_evidence(session_dir: Path) -> SessionAttachment | N
         raise SessionAttachmentUnreadable from error
     try:
         payload = json.loads(raw)
-    except (ValueError, RecursionError) as error:
-        # Deep nesting overflows the decoder (see the tolerant loader above):
+    except JSON_UNREADABLE as error:
+        # Deep nesting overflows the decoder (see ``JSON_UNREADABLE``):
         # unreadable is not evidence, raised as the one typed refusal callers
-        # handle rather than a bare ``RecursionError`` they do not.
+        # handle rather than a bare ``RecursionError`` they do not. Kept inline
+        # rather than ``load_json_tolerant`` because this reader is STRICT: it
+        # must raise, with the decoder's error chained as the cause.
         raise SessionAttachmentUnreadable from error
     if (
         not isinstance(payload, dict)
@@ -1133,12 +1138,13 @@ _TEAM_STATE_CACHE: StatFileCache[TeamState] = StatFileCache(maxsize=8192)
 
 def _load_team_state_file(path: Path) -> TeamState | None:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError, RecursionError):
-        # ``RecursionError`` (a crafted, deeply nested document) is no claim
-        # like any invalid record: one bad file must cost its own row's verdict,
-        # never the whole ``sessions`` listing or the relay's row listing.
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
+    # A crafted, deeply nested document is no claim like any invalid record:
+    # one bad file must cost its own row's verdict, never the whole
+    # ``sessions`` listing or the relay's row listing.
+    payload = load_json_tolerant(raw)
     if not isinstance(payload, dict):
         return None
     team = payload.get("team")
@@ -1407,10 +1413,9 @@ def read_goal_record(session_dir: Path) -> dict[str, Any] | None:
         raw = (session_dir / GOAL_SIDECAR_NAME).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return None
+    # Deep nesting included: an unreadable record costs the record, never the
+    # resume (see ``load_json_tolerant``).
+    payload = load_json_tolerant(raw)
     if not isinstance(payload, dict):
         return None
     return payload
@@ -1615,10 +1620,10 @@ def _titles_in_lines(lines: Iterable[str]) -> list[tuple[str, bool]]:
             # fraction of a transcript, and the substring check skips
             # the decode for every message and tool line.
             continue
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
+        # Tolerant of deep nesting: the substring check above does not stop a
+        # crafted line that also names the title type, and this runs from
+        # ``session_name``'s fallback on a listing.
+        entry = load_json_tolerant(line)
         if not isinstance(entry, dict):
             continue
         payload = entry.get("payload")
@@ -2135,10 +2140,9 @@ def _load_origin_cache_file(path: Path) -> tuple[dict[str, Any], float | None] |
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    try:
-        loaded = json.loads(raw)
-    except ValueError:
-        return None
+    # One crafted cache file must cost the cache (rebuilt from the markers),
+    # not every listing that consults it.
+    loaded = load_json_tolerant(raw)
     if not isinstance(loaded, dict) or loaded.get("version") != ORIGIN_CACHE_VERSION:
         return None
     entries = loaded.get("entries")
@@ -2487,6 +2491,34 @@ def _scanned_entries(scan: Iterable[os.DirEntry[str]]) -> Iterator[os.DirEntry[s
         yield entry
 
 
+# THE SCAN'S PER-ENTRY READS HAVE NO ROW GUARD ABOVE THEM. They run inside the
+# store-wide walk, so an exception from ONE entry's marker reaches every
+# listing's store-wide catch and empties the whole store (a nested
+# ``temporary.json`` did exactly that). Each read is tolerant on its own; these
+# wrappers are the backstop for the one that is not, and each degrades in the
+# direction the reader's own contract already takes for an unreadable file:
+# origin "" (the user's own, not cached) and "not temporary" (retained).
+
+
+def _scan_origin_read(path: str) -> tuple[str, bool]:
+    """:func:`_session_origin_read` for the scan; never raises past one entry."""
+    try:
+        return _session_origin_read(Path(path))
+    except Exception:  # noqa: BLE001 — one entry costs itself, never the store
+        logger.debug("session scan: unreadable origin marker in %s", path, exc_info=True)
+        # ``readable=False`` so the verdict is not memoised in the origin cache.
+        return "", False
+
+
+def _scan_temporary_mark(path: str) -> bool:
+    """:func:`_temporary_mark_present` for the scan; never raises past one entry."""
+    try:
+        return _temporary_mark_present(path)
+    except Exception:  # noqa: BLE001 — one entry costs itself, never the store
+        logger.debug("session scan: unreadable temporary mark in %s", path, exc_info=True)
+        return False
+
+
 def _temporary_mark_present(path: str) -> bool:
     """``session.temporary.is_marked_path``, imported lazily (stdlib-only module)."""
     from local_operator.session.temporary import is_marked_path
@@ -2816,7 +2848,7 @@ def _scan_sessions_with_unlisted(
                     # reads as the user's own session rather than vanishing from
                     # the picker. Treating "file exists" as "subagent" would
                     # invert that fail-safe and hide real work.
-                    origin, readable = _session_origin_read(Path(entry.path))
+                    origin, readable = _scan_origin_read(entry.path)
                     # Only a verdict PARSED off a marker that was actually read
                     # is memoised. A read failure yields the same "" as a
                     # corrupt payload — safe for the listing, which shows the
@@ -2882,7 +2914,7 @@ def _scan_sessions_with_unlisted(
             # A TEMPORARY CHAT IS NOT OFFERED either, unless asked for: one
             # failed ``stat`` per user row in the common case, and the mark is
             # parsed only when the file exists (``temporary.is_marked_path``).
-            is_temporary = _temporary_mark_present(entry.path)
+            is_temporary = _scan_temporary_mark(entry.path)
             if is_temporary and not include_temporary:
                 continue
             activity = session_activity_path(entry.path)
@@ -4622,12 +4654,10 @@ def _opening_message(session_dir: Path) -> str:
         line = line.strip()
         if not line:
             continue
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            # A partial final line is normal for a session that is still
-            # running: the writer appends, we may read mid-write.
-            continue
+        # A partial final line is normal for a session that is still running
+        # (the writer appends, we may read mid-write); a deeply nested one is
+        # skipped the same way rather than failing the listing's name read.
+        entry = load_json_tolerant(line)
         if not isinstance(entry, dict) or entry.get("type") != "message":
             continue
         payload = entry.get("payload")
@@ -5016,12 +5046,10 @@ def _entries_from_window(window: bytes, truncated: bool) -> list[dict[str, Any]]
         line = line.strip()
         if not line:
             continue
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            # Normal for a live session: the writer appends and we may read
-            # mid-write, so the final line can be half-written.
-            continue
+        # Normal for a live session: the writer appends and we may read
+        # mid-write, so the final line can be half-written. A deeply nested
+        # line is unreadable the same way (``load_json_tolerant``).
+        entry = load_json_tolerant(line)
         if isinstance(entry, dict):
             entries.append(entry)
     return entries
@@ -5064,6 +5092,7 @@ def recent_session_rows(
     strict: bool = False,
     include_archived: bool = False,
     include_temporary: bool = False,
+    skipped: list[str] | None = None,
 ) -> list[SessionRow]:
     """:class:`SessionRow` per resumable session, newest first.
 
@@ -5124,6 +5153,16 @@ def recent_session_rows(
     toggle is revealing. A caller that only lists (the CLI's recovery listing,
     the phone's history, the search) leaves it off and so cannot offer an
     archived conversation at all.
+
+    ``skipped`` makes ONE BAD ROW COST ONLY ITSELF. Given a list, a session
+    whose per-row reads (name, fork mark, opener) raise is left out of the
+    answer and its id appended there, so the caller can REPORT what it could
+    not show; the store-wide scan is outside that guard and still fails the
+    whole call. Opt-in, because without it every existing caller keeps its
+    current contract (an exception reaches it); ``sessions`` listing callers
+    (``info.collect``) pass one, since a single crafted sidecar used to empty
+    their entire stored half. Every reader underneath is meant to be tolerant
+    already; this is the backstop for the one that is not.
     """
     rows: list[SessionRow] = []
     seen_ids: set[str] = set()
@@ -5134,31 +5173,25 @@ def recent_session_rows(
         include_archived=include_archived,
         include_temporary=include_temporary,
     ):
+        # Added before the row is built: a skipped row is still IN the store,
+        # so its memos must not be pruned as if it were gone.
         seen_ids.add(session_id)
         session_dir = config_dir / "sessions" / session_id
-        rows.append(
-            SessionRow(
-                session_id,
-                mtime,
-                session_name(session_dir),
-                # Gated on the origin the scan ALREADY parsed. Non-forks — every
-                # ordinary conversation — short-circuit here without touching
-                # the disk again.
-                forked=origin == ORIGIN_FORK and wears_inherited_title(session_dir),
-                # Taken from the scan's own read rather than re-derived here; see
-                # ``_recent_sessions_with_origin``. With the flag off this is
-                # ``False`` for every row by construction, and it is still
-                # stamped rather than left to the field's default so a caller
-                # never has to ask which mode produced the list.
-                archived=archived,
-                # Gated on the origin the scan already parsed, exactly as the
-                # fork mark above is: only a workstream row pays the read.
-                opened_by=(
-                    workstream_opened_by(session_dir) if origin == ORIGIN_AGENT_WORKSTREAM else None
-                ),
-                temporary=temporary,
+        try:
+            row = _session_row(session_id, mtime, origin, archived, temporary, session_dir)
+        except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+            if skipped is None:
+                raise
+            # DEBUG, not WARNING: the id goes to the caller's ``skipped`` list,
+            # which REPORTS it (``lop sessions`` prints a keyed note). A WARNING
+            # here also reached the operator's terminal under the CLI's log
+            # handler, as an English line plus a full traceback per bad row.
+            logger.debug(
+                "session listing: skipped unreadable session %s", session_id, exc_info=True
             )
-        )
+            skipped.append(session_id)
+            continue
+        rows.append(row)
     if limit is None:
         # A full scan is the one call that sees the store as it is, so it is
         # the call that prunes the title/opener memos to it (see
@@ -5166,6 +5199,38 @@ def recent_session_rows(
         # THAT would evict entries the next call needs.
         _prune_session_scan_memos(config_dir / "sessions", seen_ids)
     return rows
+
+
+def _session_row(
+    session_id: str,
+    mtime: float,
+    origin: str,
+    archived: bool,
+    temporary: bool,
+    session_dir: Path,
+) -> SessionRow:
+    """One :func:`recent_session_rows` row: the per-row reads, split out so they can be guarded."""
+    return SessionRow(
+        session_id,
+        mtime,
+        session_name(session_dir),
+        # Gated on the origin the scan ALREADY parsed. Non-forks — every
+        # ordinary conversation — short-circuit here without touching
+        # the disk again.
+        forked=origin == ORIGIN_FORK and wears_inherited_title(session_dir),
+        # Taken from the scan's own read rather than re-derived here; see
+        # ``_recent_sessions_with_origin``. With the flag off this is
+        # ``False`` for every row by construction, and it is still
+        # stamped rather than left to the field's default so a caller
+        # never has to ask which mode produced the list.
+        archived=archived,
+        # Gated on the origin the scan already parsed, exactly as the
+        # fork mark above is: only a workstream row pays the read.
+        opened_by=(
+            workstream_opened_by(session_dir) if origin == ORIGIN_AGENT_WORKSTREAM else None
+        ),
+        temporary=temporary,
+    )
 
 
 def wears_inherited_title(session_dir: Path) -> bool:
@@ -5249,9 +5314,9 @@ def workstream_opened_by(session_dir: Path) -> dict[str, str | None] | None:
     """
     try:
         raw = (session_dir / ORIGIN_NAME).read_text(encoding="utf-8", errors="replace")
-        payload = json.loads(raw)
-    except (OSError, ValueError):
+    except OSError:
         return None
+    payload = load_json_tolerant(raw)
     if not isinstance(payload, dict) or payload.get("origin") != ORIGIN_AGENT_WORKSTREAM:
         return None
     detail = payload.get("opened_by")
@@ -5275,9 +5340,9 @@ def _fork_instant(session_dir: Path) -> float | None:
     """
     try:
         raw = (session_dir / ORIGIN_NAME).read_text(encoding="utf-8", errors="replace")
-        payload = json.loads(raw)
-    except (OSError, ValueError):
+    except OSError:
         return None
+    payload = load_json_tolerant(raw)
     if not isinstance(payload, dict) or payload.get("origin") != ORIGIN_FORK:
         return None
     forked_at = payload.get("forked_at")

@@ -319,6 +319,12 @@ class SessionsInfo:
     #: LOWER BOUND whenever :attr:`subagents_unreported` is non-zero, and the
     #: renderer must say so rather than presenting it as a total.
     fleet_trajectories: int = 0
+    #: Ids of STORED sessions left out of :attr:`lines` because reading that
+    #: one row raised. A bad row costs only itself, and it is NAMED rather than
+    #: silently dropped so a listing can say what it could not show: before
+    #: this, one crafted sidecar emptied the whole stored half and the listing
+    #: read "no sessions to list".
+    skipped_stored: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

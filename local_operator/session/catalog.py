@@ -23,6 +23,7 @@ from typing import Any
 
 from local_operator.i18n.duration_message import format_duration as _format_duration
 from local_operator.i18n.messages import Msg
+from local_operator.json_tolerant import JSON_UNREADABLE
 from local_operator.resume import UNTITLED_CONVERSATION, SessionRow
 from local_operator.session import temporary
 from local_operator.session.archived import archived_ids
@@ -32,6 +33,7 @@ from local_operator.session.creation import (
     session_category,
     session_created_at,
 )
+from local_operator.session.unreadable_rows import warn_unreadable_row
 
 logger = logging.getLogger(__name__)
 
@@ -2025,6 +2027,47 @@ def session_activity_mtime(session_dir: Path) -> float | None:
         return None
 
 
+def _hydrated_row(
+    directory: Path,
+    session_id: str,
+    mtime: float,
+    origin: str,
+    archived: bool,
+    is_temporary: bool,
+    session_dir: Path,
+) -> SessionRow:
+    """One cold :func:`cached_session_rows` row: its per-row reads, split out to be guarded."""
+    from local_operator.resume import (
+        ORIGIN_AGENT_WORKSTREAM,
+        ORIGIN_FORK,
+        session_name,
+        wears_inherited_title,
+        workstream_opened_by,
+    )
+
+    return SessionRow(
+        session_id,
+        mtime,
+        session_name(session_dir),
+        forked=origin == ORIGIN_FORK and wears_inherited_title(session_dir),
+        # Through the memo ``load_catalog`` has just filled, so hydrating
+        # a page row does not read its birth a second time on a cold call.
+        created_at=_memoized_birth(directory / "sessions", session_id),
+        archived=archived,
+        # Gated on the origin the scan already parsed, like the fork
+        # probe above. The `_replace` on the cache-hit path carries the
+        # field through untouched, which is the right answer rather
+        # than a lucky one: the marker is written once, at creation,
+        # and the cache key is the transcript's stat — the same
+        # immutability argument `_ROW_CACHE` and the marker both rest
+        # on.
+        opened_by=(
+            workstream_opened_by(session_dir) if origin == ORIGIN_AGENT_WORKSTREAM else None
+        ),
+        temporary=is_temporary,
+    )
+
+
 def cached_session_rows(
     directory: Path,
     limit: int = CATALOG_SCAN_LIMIT,
@@ -2047,14 +2090,7 @@ def cached_session_rows(
     from the current answer are dropped, keeping the cache bounded by the live
     store rather than by every session ever listed.
     """
-    from local_operator.resume import (
-        ORIGIN_AGENT_WORKSTREAM,
-        ORIGIN_FORK,
-        _recent_sessions_with_origin,
-        session_name,
-        wears_inherited_title,
-        workstream_opened_by,
-    )
+    from local_operator.resume import _recent_sessions_with_origin
 
     rows: list[SessionRow] = []
     fresh: dict[Path, tuple[tuple[float, int], SessionRow]] = {}
@@ -2108,27 +2144,23 @@ def cached_session_rows(
             # ``temporary`` likewise: the mark changes without the transcript.
             row = cached[1]._replace(mtime=mtime, archived=archived, temporary=is_temporary)
         else:
-            row = SessionRow(
-                session_id,
-                mtime,
-                session_name(session_dir),
-                forked=origin == ORIGIN_FORK and wears_inherited_title(session_dir),
-                # Through the memo ``load_catalog`` has just filled, so hydrating
-                # a page row does not read its birth a second time on a cold call.
-                created_at=_memoized_birth(directory / "sessions", session_id),
-                archived=archived,
-                # Gated on the origin the scan already parsed, like the fork
-                # probe above. The `_replace` on the cache-hit path carries the
-                # field through untouched, which is the right answer rather
-                # than a lucky one: the marker is written once, at creation,
-                # and the cache key is the transcript's stat — the same
-                # immutability argument `_ROW_CACHE` and the marker both rest
-                # on.
-                opened_by=(
-                    workstream_opened_by(session_dir) if origin == ORIGIN_AGENT_WORKSTREAM else None
-                ),
-                temporary=is_temporary,
-            )
+            try:
+                row = _hydrated_row(
+                    directory, session_id, mtime, origin, archived, is_temporary, session_dir
+                )
+            except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+                # ONE BAD ROW MUST NOT EMPTY THE LISTING. Every per-row reader is
+                # meant to be tolerant, and one that was not (``json`` raising
+                # ``RecursionError`` on a crafted, deeply nested ``title.json``)
+                # made ``load_catalog`` raise for the WHOLE store: the relay then
+                # served zero stored rows. The row is NOT hydrated here and is
+                # named in the log (once per id and exception type: it re-raises
+                # on every poll, see ``unreadable_rows``); ``_hydrate`` then keeps
+                # the scan's own entry for it, so it still LISTS, unnamed, rather
+                # than disappearing. Nothing is cached for it, so a repaired file
+                # is named on the next poll. The store-wide scan stays strict.
+                warn_unreadable_row(logger, "session catalog", session_id)
+                continue
         rows.append(row)
         if key is not None:
             fresh[cache_key] = (key, row)
@@ -2153,7 +2185,7 @@ def _subagent_marker(session_dir: Path) -> tuple[str, str]:
     """
     try:
         payload = json.loads((session_dir / "origin.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, *JSON_UNREADABLE):
         return ("", "")
     if not isinstance(payload, dict):
         return ("", "")

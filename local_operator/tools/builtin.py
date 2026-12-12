@@ -20611,9 +20611,17 @@ def _sessions_candidates_text(target: _SessionsTarget) -> str:
 
 
 async def _session_row_for_id(
-    session_id: str, *, include_stored: bool, stored_limit: int | None = None
+    session_id: str,
+    *,
+    include_stored: bool,
+    stored_limit: int | None = None,
+    skipped: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """One row out of the published listing, or ``None``.
+
+    ``skipped`` receives the stored ids the listing could not read (see
+    ``collect.session_rows``), so ``info`` can say a missing row was
+    UNREADABLE rather than claim it ranked past the window.
 
     ``info`` reuses ``session_rows`` rather than deriving a second row shape —
     the same reason the extraction exists at all (``info/collect.py``'s own
@@ -20623,7 +20631,11 @@ async def _session_row_for_id(
     from local_operator.info.collect import session_rows
 
     rows = await asyncio.to_thread(
-        session_rows, config_dir(), include_stored=include_stored, stored_limit=stored_limit
+        session_rows,
+        config_dir(),
+        include_stored=include_stored,
+        stored_limit=stored_limit,
+        skipped=skipped,
     )
     for row in rows:
         if row.get("session_id") == session_id:
@@ -21272,6 +21284,8 @@ async def _sessions_list(
     scope = "remote" if peer else params.scope
 
     local_rows: list[dict[str, Any]] = []
+    # Stored rows ``session_rows`` could not read; named in the result below.
+    skipped: list[str] = []
     if scope in ("all", "local"):
         stored_limit = params.limit if params.include_stored else None
         # ``config_dir()`` EXPLICITLY, not ``None``: the stored half of the listing
@@ -21283,6 +21297,7 @@ async def _sessions_list(
             config_dir(),
             include_stored=params.include_stored,
             stored_limit=stored_limit,
+            skipped=skipped,
         )
 
     remote_rows: list[dict[str, Any]] = []
@@ -21348,6 +21363,15 @@ async def _sessions_list(
     if next_pages:
         details["next_cursors"] = next_pages
     notes = page_notes + notes
+    if skipped:
+        # ONE BAD ROW COSTS ONLY ITSELF, and says so: a stored session whose own
+        # reads raised is left out of ``rows`` and NAMED here, in the text and
+        # in ``details`` (ids under ``skipped``), rather than the whole local
+        # half vanishing into "no sessions to list" as it once did.
+        from local_operator.info.collect import skipped_sessions_note
+
+        notes = notes + [skipped_sessions_note(skipped)]
+        details["skipped"] = list(skipped)
     if notes:
         details["notes"] = notes
     # The sidecar reads happen OFF the loop, the same pattern ``list query=``
@@ -21429,8 +21453,15 @@ async def _sessions_list_query(
     from local_operator.session import session_search
     from local_operator.session.runtime import registry
 
+    # Sessions the search could not read (one raising row): named in the
+    # result below instead of failing the whole query, as ``list`` does.
+    skipped: list[str] = []
     matches = await asyncio.to_thread(
-        session_search.search_store, config_dir(), params.query or "", limit=params.limit
+        session_search.search_store,
+        config_dir(),
+        params.query or "",
+        limit=params.limit,
+        skipped=skipped,
     )
     scanned = await asyncio.to_thread(registry.scan)
     live = {rec.session_id: (rec, state) for rec, state in scanned if state in ("live", "wedged")}
@@ -21536,6 +21567,12 @@ async def _sessions_list_query(
     }
     if team_attachment:
         details["team_attachment"] = team_attachment
+    if skipped:
+        # Same English, model-facing note and ``details`` key as ``list``.
+        from local_operator.info.collect import skipped_sessions_note
+
+        notes = notes + [skipped_sessions_note(skipped)]
+        details["skipped"] = list(skipped)
     if notes:
         details["notes"] = notes
     if not lines:
@@ -21625,6 +21662,7 @@ def _sessions_disk_only_body(
     extras: Mapping[str, Any],
     context: ToolContext | None = None,
     is_own: bool = False,
+    unreadable: bool = False,
 ) -> str:
     """The ``info`` text when no listing row describes the session.
 
@@ -21650,7 +21688,11 @@ def _sessions_disk_only_body(
     name = identifier_text(context, facts.name or "(unnamed)")
     directory = str(extras.get("session_dir") or "")
     resumable = True
-    if extras.get("sidebar_visibility") == "hidden":
+    if unreadable:
+        # The listing READ this row and could not build it (``skipped`` from
+        # ``session_rows``); "past the window" would be false for it.
+        why = "skipped by the listing because one of its files could not be read"
+    elif extras.get("sidebar_visibility") == "hidden":
         why = "hidden from every listing scan by its origin marker"
     else:
         from local_operator.session.archived import archived_ids
@@ -21972,10 +22014,12 @@ async def _sessions_info(
     # path returned above, so a peer's row — which can share an id, ids are
     # minted per device — never claims to be us.
     is_own = bool(context and context.session_id and target.session_id == context.session_id)
+    skipped: list[str] = []
     row = await _session_row_for_id(
         target.session_id,
         include_stored=stored,
         stored_limit=_SESSIONS_STORED_LOOKUP_LIMIT,
+        skipped=skipped,
     )
     # Identifier fields: the info body prints the session's title and id as
     # names the caller quotes back; marks are applied inside the body.
@@ -22002,7 +22046,12 @@ async def _sessions_info(
                     **extras,
                 }
                 text = await asyncio.to_thread(
-                    _sessions_disk_only_body, facts, extras, context, is_own
+                    _sessions_disk_only_body,
+                    facts,
+                    extras,
+                    context,
+                    is_own,
+                    target.session_id in skipped,
                 )
                 text, spill = spill_truncate(text, "sessions", context)
                 if spill:
@@ -23403,11 +23452,20 @@ def _sessions_disk_facts(session_id: str) -> _SessionsDiskFacts:
     except OSError:
         return facts
     origin = session_origin(directory)
+    # The NAME read is the per-row read a listing guards (``recent_session_rows``
+    # ``skipped=``): a session whose name cannot be read must still be
+    # describable, so ``info`` answers with no name (and, when the listing
+    # skipped it, the "could not be read" wording) instead of raising.
+    try:
+        name = session_name(directory)
+    except Exception:  # noqa: BLE001 — an unreadable name is no name, not a failed info
+        logger.debug("sessions info: unreadable name for %s", session_id, exc_info=True)
+        name = ""
     return _SessionsDiskFacts(
         origin or None,
         "listed" if is_user_session(directory) else "hidden",
         workstream_opened_by(directory),
-        session_name(directory),
+        name,
     )
 
 
