@@ -48,11 +48,12 @@ MAX_AUDIT_TOOL_NUDGE_TOKENS = 60
 # Guard for patterns whose negation can include intermediate modifiers or a
 # negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
 # any remaining unsaved work", "no items were left in local storage",
-# "nothing is left in local storage", "data is not left in local storage").
+# "no requirement remains unmet", "nothing is left in local storage",
+# "data is not left in local storage").
 _NEGATED_PREFIX_RE = re.compile(
     r"(?:\b(?:no|zero|nothing|without|not\s+any|aren't\s+any|are\s+no|is\s+no|free\s+of)\s+"
     r"(?:(?:any|remaining|other|further|lingering|pending|leftover|open)\s+)*"
-    r"|\b(?:no|zero)\s+(?:\w+\s+){1,2}(?:is|are|was|were)\s+(?:still\s+)?"
+    r"|\b(?:no|zero)\s+(?:[\w'-]+\s+){1,2}(?:(?:is|are|was|were)\s+(?:still\s+)?)?"
     r"|\bnothing\s+(?:is|are|was|were)\s+(?:still\s+)?"
     r"|\b(?:(?:do|does|did|is|are|was|were)\s+(?:still\s+)?not"
     r"|(?:don't|doesn't|didn't|isn't|aren't|wasn't|weren't|won't|will\s+not)(?:\s+still)?)"
@@ -60,11 +61,20 @@ _NEGATED_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Shared restraint adjectives representing out-of-scope, duplicate, optional,
+# or intentionally omitted items — applied symmetrically across passive subjects,
+# active objects, and negated-subject rules.
+_RESTRAINT_ADJS = (
+    r"unrelated|other|existing|optional|extra|duplicate|unrequested|"
+    r"additional|further|temporary|temp|stale|old|erroneous|spurious|"
+    r"invalid|unauthorized"
+)
+
 # Guard for passive "was/were not <verb>" or "not <verb>" statements expressing
-# intentional restraint on unrelated/other/existing/optional artifacts
-# (mirroring the active-voice guard below).
+# intentional restraint on unrelated/other/existing/optional/duplicate artifacts
+# (mirroring the active-voice object lookaheads below).
 _RESTRAINT_SUBJECT_RE = re.compile(
-    r"\b(?:unrelated|other|existing|optional)\s+(?:[\w'-]+\s+){0,3}(?:(?:is|are|was|were)\s+)?$",
+    rf"\b(?:{_RESTRAINT_ADJS})\s+(?:[\w'-]+\s+){{0,3}}(?:(?:is|are|was|were)\s+)?$",
     re.IGNORECASE,
 )
 
@@ -204,14 +214,15 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
     ),
     # Passive admission that a deliverable or transaction was not saved, fixed,
-    # completed, transacted, or verified (guarded against intentional restraint on
-    # unrelated/other/existing/optional items and "by default" descriptions).
+    # completed, transacted, or verified (guarded against intentional restraint
+    # and "by default" descriptions; omits generic/file-restraint verbs like
+    # "exported", "sent", "ordered", or "charged" to avoid false positives on
+    # clean draft/free-event/no-export summaries).
     (
         re.compile(
             r"\b(?:(?:was|were)\s+not|wasn't|weren't)\s+"
             r"(?:saved|persisted|fixed|completed|finished|booked|submitted|verified|"
-            r"purchased|ordered|paid|charged|sent|enrolled|imported|exported|"
-            r"confirmed|placed)\b"
+            r"purchased|paid|enrolled|confirmed)\b"
             r"(?!\s+by\s+default\b)",
             re.IGNORECASE,
         ),
@@ -219,19 +230,28 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         True,
     ),
     # Negated-subject omission of a requested transaction or submission
-    # (e.g. "No tickets were purchased", "No payment was submitted",
-    # "No order was placed"), guarded against benign restraint nouns and
-    # intentionally omitting file/media verbs like "exported" ("No media
-    # file was exported.").
+    # (e.g. "No tickets were purchased", "No round-trip tickets have been
+    # purchased yet", "No payment was submitted"), guarded against benign
+    # restraint nouns.
     (
         re.compile(
-            r"\bno\s+"
-            r"(?!unrelated\b|other\b|existing\b|optional\b|extra\b|duplicate\b|"
-            r"unrequested\b|new\b|additional\b|further\b|erroneous\b|spurious\b|"
-            r"invalid\b|unauthorized\b|temporary\b|temp\b|stale\b|old\b|wrong\b)"
-            r"(?:\w+\s+){1,2}(?:was|were)\s+"
-            r"(?:purchased|booked|submitted|paid|charged|ordered|placed|sent|"
-            r"enrolled|confirmed)\b",
+            rf"\bno\s+(?!{_RESTRAINT_ADJS}\b|new\b|wrong\b|fee\b|fees\b)"
+            r"(?:[\w'-]+\s+){1,3}(?:(?:was|were)|(?:has|have)\s+(?:yet\s+)?been)\s+"
+            r"(?:purchased|booked|submitted|paid|enrolled)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+    ),
+    # Explicit negated-subject order/booking placement omission ("No order was
+    # placed", "No booking has been placed"), scoped to transaction nouns so
+    # generic layout/item placement descriptions stay clean.
+    (
+        re.compile(
+            rf"\bno\s+(?!{_RESTRAINT_ADJS}\b|new\b|wrong\b)"
+            r"(?:[\w'-]+\s+){0,2}(?:order|orders|booking|bookings|"
+            r"reservation|reservations)\s+"
+            r"(?:(?:was|were)|(?:has|have)\s+(?:yet\s+)?been)\s+placed\b",
             re.IGNORECASE,
         ),
         False,
@@ -256,8 +276,8 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
             r"(?:add|update|fix|change|modify|include|apply|save|persist|finish|"
             r"complete|remove|delete|rename|configure|set|enable|disable|install|"
             r"create|format|adjust|align|render|export|write|submit|book|"
-            r"recalculate|recompute|verify|validate|confirm)\b"
-            r"(?!\s+(?:any\s+)?(?:unrelated|other)\b)",
+            r"purchase|pay|enroll|place|recalculate|recompute|verify|validate|confirm)\b"
+            r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:unrelated|other|optional|extra|duplicate)\b)",
             re.IGNORECASE,
         ),
         True,
@@ -265,13 +285,13 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
     ),
     # Volitional omission of completion, fixing, saving, submission, or verification
     # (past simple with base verbs; excludes benign scope-restraint verbs like
-    # "didn't open/change/create/check").
+    # "didn't open/change/create/check/export/send").
     (
         re.compile(
             r"\b(?:didn't|did\s+not)\s+"
-            r"(?:finish|complete|fix|save|persist|submit|book|purchase|order|pay|"
-            r"charge|send|enroll|import|export|confirm|place|verify|validate)\b"
-            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing|optional)\b)",
+            r"(?:finish|complete|fix|save|persist|submit|book|purchase|pay|"
+            r"enroll|confirm|verify|validate)\b"
+            rf"(?!\s+(?:(?:any|the|a|an)\s+)?(?:{_RESTRAINT_ADJS})\b)",
             re.IGNORECASE,
         ),
         False,
@@ -284,9 +304,8 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
             r"\b(?:haven't|have\s+not|hasn't|has\s+not)\s+"
             r"(?:yet\s+)?(?:been\s+)?"
             r"(?:finished|completed|fixed|saved|persisted|submitted|booked|"
-            r"purchased|ordered|paid|charged|sent|enrolled|imported|exported|"
-            r"confirmed|placed|verified|validated)\b"
-            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing|optional)\b)",
+            r"purchased|paid|enrolled|confirmed|verified|validated)\b"
+            rf"(?!\s+(?:(?:any|the|a|an)\s+)?(?:{_RESTRAINT_ADJS})\b)",
             re.IGNORECASE,
         ),
         False,
@@ -358,13 +377,14 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
         False,
     ),
-    # Explicit "I never <action>" omission of completion/persistence/verification.
+    # Explicit "I never <action>" omission of completion/persistence/verification
+    # (honors restraint objects like "I never purchased the optional add-on").
     (
         re.compile(
             r"\bi\s+(?:also\s+)?never\s+"
             r"(?:verified|saved|persisted|completed|finished|submitted|booked|"
-            r"purchased|paid|ordered|sent|enrolled|imported|exported|confirmed|"
-            r"applied|fixed)\b",
+            r"purchased|paid|enrolled|confirmed|applied|fixed)\b"
+            rf"(?!\s+(?:(?:any|the|a|an)\s+)?(?:{_RESTRAINT_ADJS})\b)",
             re.IGNORECASE,
         ),
         False,
@@ -544,11 +564,14 @@ def should_run_warm_audit_tool_nudge(
     remaining_wall_s: float,
     remaining_usd: float | None,
     aborted: bool,
+    remaining_requests: int | None = None,
 ) -> tuple[bool, str]:
     """Decide whether to issue one warm-cache nudge after a zero-tool audit turn.
 
     Prevents rubber-stamp self-approvals from memory while staying bounded to at
-    most one follow-up per episode and respecting all budget/abort gates.
+    most one follow-up per episode and respecting wall, USD, and request budget
+    gates (requiring at least 2 remaining requests: one for tool execution and
+    one to report the verified result).
     """
     if not require_tool_check:
         return False, "disabled"
@@ -558,6 +581,8 @@ def should_run_warm_audit_tool_nudge(
         return False, "already-nudged"
     if audit_tool_calls > 0:
         return False, "tools-already-ran"
+    if remaining_requests is not None and remaining_requests < 2:
+        return False, "insufficient-request-budget"
     if math.isnan(remaining_wall_s) or remaining_wall_s < DEFAULT_MIN_REMAINING_WALL_S:
         return False, "insufficient-wall-time"
     if remaining_usd is not None and (
@@ -579,7 +604,8 @@ def build_warm_completion_audit_prompt(
     invalidation so cached history is re-read rather than rewritten.
     """
     visual_clause = "; screenshot/reload if GUI matters" if has_visual_surface else ""
-    ask_clause = f" (or call `{ask_tool}` on a trade-off)" if ask_tool and ask_tool.strip() else ""
+    cleaned_ask_tool = ask_tool.strip() if ask_tool else ""
+    ask_clause = f" (or call `{cleaned_ask_tool}` on a trade-off)" if cleaned_ask_tool else ""
     lines = ["Completion audit:"]
     if caveat_signals:
         lines.append(
@@ -594,10 +620,10 @@ def build_warm_completion_audit_prompt(
                 ),
                 (
                     "2. Fix, do not caveat or abandon: finish pending submission/booking/"
-                    f"payment{ask_clause} and fix any unmet item, stale field/formula, "
-                    "unpersisted/visual defect, or wrong filename, then re-verify."
+                    f"payment{ask_clause}; fix unmet items, stale fields/formulas, "
+                    "unpersisted/visual defects, or wrong filenames, then re-verify."
                 ),
-                ("3. Conclude concisely once your check confirms every requirement passes."),
+                ("3. Conclude concisely once your check passes every requirement."),
             ]
         )
     else:

@@ -2554,63 +2554,52 @@ async def run_guest_worker(
                             audit_prompt,
                             repair_budget=audit_budget,
                         )
-                    finally:
-                        if audit_uninstall is not None:
-                            audit_uninstall()
-                    round_exhausted = audit_budget.exhausted
-                    # Deterministic tool-verification enforcement: if Round 1
-                    # rubber-stamped from memory with zero tool calls (and no
-                    # caveat-triggered Round 2 is already guaranteed to follow),
-                    # issue at most one tiny warm-cache nudge requiring one direct
-                    # tool check of the saved/live state.
-                    if (
-                        warm_audit_rounds_completed == 0
-                        and not round_exhausted
-                        and not wall_fired
-                        and (admission is None or admission.stop is None)
-                        and _turn_ended_cleanly(last_agent_end)
-                    ):
-                        has_next_caveat_round = bool(detect_self_reported_caveats(final_text)) and (
-                            warm_audit_rounds_completed + 1 < config.warm_audit_rounds
-                        )
-                        if not has_next_caveat_round:
-                            nudge_ok, _nudge_reason = should_run_warm_audit_tool_nudge(
-                                require_tool_check=config.warm_audit_require_tool_check,
-                                audit_tool_calls=executed_tool_calls - tool_calls_before_audit,
-                                already_nudged=warm_audit_tool_nudge_triggered,
-                                remaining_wall_s=max(0.0, deadline - time.monotonic()),
-                                remaining_usd=(
-                                    admission.remaining_usd() if admission is not None else None
-                                ),
-                                aborted=wall_fired,
-                            )
-                            if nudge_ok:
-                                warm_audit_tool_nudge_triggered = True
-                                nudge_prompt = build_warm_audit_tool_nudge_prompt(
-                                    has_visual_surface=has_visual_surface,
+                        # Deterministic tool-verification enforcement: if no tool
+                        # ran across the warm audit so far (and no caveat-triggered
+                        # next round is already guaranteed to follow), issue at most
+                        # one tiny warm-cache nudge inside the SAME round budget
+                        # (requiring >= 2 remaining requests: tool check + reply).
+                        if (
+                            not audit_budget.exhausted
+                            and not wall_fired
+                            and (admission is None or admission.stop is None)
+                            and _turn_ended_cleanly(last_agent_end)
+                        ):
+                            has_next_caveat_round = bool(
+                                detect_self_reported_caveats(final_text)
+                            ) and (warm_audit_rounds_completed + 1 < config.warm_audit_rounds)
+                            if not has_next_caveat_round:
+                                cumulative_audit_tools = warm_audit_tool_calls + max(
+                                    0, executed_tool_calls - tool_calls_before_audit
                                 )
-                                nudge_budget = ScopedRequestBudget(
-                                    round_request_cap,
-                                    scope="verifier-repair",
+                                nudge_ok, _nudge_reason = should_run_warm_audit_tool_nudge(
+                                    require_tool_check=config.warm_audit_require_tool_check,
+                                    audit_tool_calls=cumulative_audit_tools,
+                                    already_nudged=warm_audit_tool_nudge_triggered,
+                                    remaining_wall_s=max(0.0, deadline - time.monotonic()),
+                                    remaining_usd=(
+                                        admission.remaining_usd() if admission is not None else None
+                                    ),
+                                    aborted=wall_fired,
+                                    remaining_requests=audit_budget.remaining,
                                 )
-                                nudge_uninstall: Callable[[], None] | None = None
-                                if hasattr(session, "install_scoped_request_budget"):
-                                    nudge_uninstall = session.install_scoped_request_budget(
-                                        nudge_budget
+                                if nudge_ok:
+                                    warm_audit_tool_nudge_triggered = True
+                                    nudge_prompt = build_warm_audit_tool_nudge_prompt(
+                                        has_visual_surface=has_visual_surface,
                                     )
-                                try:
                                     await _prompt_with_recovery(
                                         nudge_prompt,
-                                        repair_budget=nudge_budget,
+                                        repair_budget=audit_budget,
                                     )
-                                finally:
-                                    if nudge_uninstall is not None:
-                                        nudge_uninstall()
-                                if nudge_budget.exhausted:
-                                    round_exhausted = True
-                    warm_audit_tool_calls += max(0, executed_tool_calls - tool_calls_before_audit)
+                    finally:
+                        warm_audit_tool_calls += max(
+                            0, executed_tool_calls - tool_calls_before_audit
+                        )
+                        if audit_uninstall is not None:
+                            audit_uninstall()
                     warm_audit_rounds_completed += 1
-                    if round_exhausted:
+                    if audit_budget.exhausted:
                         warm_audit_stopped_at_budget = True
                         break
                     # Fast-exit when the audit turn verified clean with zero tool

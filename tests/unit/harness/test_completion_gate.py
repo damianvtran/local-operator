@@ -309,7 +309,9 @@ class TestShouldRunWarmCompletionAudit:
 class TestBuildWarmCompletionAuditPrompt:
     @pytest.mark.parametrize("caveat_signals", [(), ("still looks off", "didn't verify")])
     @pytest.mark.parametrize("has_visual_surface", [False, True])
-    @pytest.mark.parametrize("ask_tool", [None, "mcp__desktop_ask_user"])
+    @pytest.mark.parametrize(
+        "ask_tool", [None, "mcp__desktop_ask_user", "  mcp__desktop_ask_user  "]
+    )
     def test_stays_within_140_token_budget_and_toggles_clauses(
         self,
         caveat_signals: tuple[str, ...],
@@ -339,7 +341,9 @@ class TestBuildWarmCompletionAuditPrompt:
         if caveat_signals:
             assert "ONE compound check" in prompt
             assert "Fix, do not caveat or abandon" in prompt
-            assert (bool(ask_tool) and ask_tool in prompt) is bool(ask_tool)
+            if ask_tool:
+                assert f"`{ask_tool.strip()}`" in prompt
+                assert "`  " not in prompt
         else:
             assert "Direct verification (do not rely on memory)" in prompt
             assert "ONE compact compound check" in prompt
@@ -365,7 +369,26 @@ class TestBuildWarmCompletionAuditPrompt:
             remaining_wall_s=DEFAULT_MIN_REMAINING_WALL_S,
             remaining_usd=DEFAULT_MIN_REMAINING_USD,
             aborted=False,
+            remaining_requests=2,
         ) == (True, "zero-tool-audit-nudge")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=0,
+            already_nudged=False,
+            remaining_wall_s=300.0,
+            remaining_usd=2.0,
+            aborted=True,
+            remaining_requests=5,
+        ) == (False, "aborted")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=0,
+            already_nudged=False,
+            remaining_wall_s=300.0,
+            remaining_usd=2.0,
+            aborted=False,
+            remaining_requests=1,
+        ) == (False, "insufficient-request-budget")
         assert should_run_warm_audit_tool_nudge(
             require_tool_check=False,
             audit_tool_calls=0,
@@ -402,8 +425,24 @@ class TestBuildWarmCompletionAuditPrompt:
             require_tool_check=True,
             audit_tool_calls=0,
             already_nudged=False,
+            remaining_wall_s=math.nan,
+            remaining_usd=2.0,
+            aborted=False,
+        ) == (False, "insufficient-wall-time")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=0,
+            already_nudged=False,
             remaining_wall_s=300.0,
             remaining_usd=0.20,
+            aborted=False,
+        ) == (False, "insufficient-usd-budget")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=0,
+            already_nudged=False,
+            remaining_wall_s=300.0,
+            remaining_usd=math.nan,
             aborted=False,
         ) == (False, "insufficient-usd-budget")
 
@@ -433,13 +472,28 @@ class TestBuildWarmCompletionAuditPrompt:
             "The invoice was paid, not pending payment.",
             "The booking is confirmed, not still pending.",
             "Nothing remains incomplete on disk.",
+            "No requirement remains unmet.",
             "No duplicate tickets were purchased.",
+            "Duplicate tickets were not purchased.",
             "No extra orders were placed.",
+            "Extra orders were not placed.",
             "No unrelated forms were submitted.",
             "No temporary files were exported.",
+            "Temporary files were not exported.",
+            "The media file was not exported.",
+            "I did not export any media file.",
             "The option was not confirmed by default.",
             "Unrelated optional tickets were not purchased.",
             "I did not purchase any unrelated items.",
+            "I did not purchase the optional add-on.",
+            "I never purchased the optional add-on.",
+            "The card was not charged because the event is free.",
+            "No fee was charged for the transfer.",
+            "I verified that your card was not charged twice.",
+            "No email was sent because you asked to save a draft.",
+            "No network request was sent during offline testing.",
+            "No error was confirmed in the build logs.",
+            "The list was not ordered before sorting.",
             "Deleted the unsubmitted draft after submitting the final form.",
             "The fee is not paid by default.",
         ],
@@ -496,17 +550,20 @@ class TestBuildWarmCompletionAuditPrompt:
                 "**No tickets were purchased, and your card was not charged.**",
                 "no tickets were purchased",
             ),
-            (
-                "**No tickets were purchased, and your card was not charged.**",
-                "was not charged",
-            ),
+            ("No round-trip tickets were purchased.", "no round-trip tickets were purchased"),
+            ("No tickets have been purchased yet.", "no tickets have been purchased"),
             ("No payment was submitted before closing the page.", "no payment was submitted"),
+            ("No payment has been submitted yet.", "no payment has been submitted"),
             ("No order was placed due to the preference warning.", "no order was placed"),
+            ("No booking has been placed.", "no booking has been placed"),
             (
                 "The booking remains incomplete because seat selection is unconfirmed.",
                 "remains incomplete",
             ),
             ("I did not purchase the return ticket.", "did not purchase"),
+            ("I couldn't purchase the tickets.", "couldn't purchase"),
+            ("I was unable to pay at checkout.", "unable to pay"),
+            ("I failed to place the order.", "failed to place"),
             ("The export has not been confirmed yet.", "has not been confirmed"),
         ],
     )
