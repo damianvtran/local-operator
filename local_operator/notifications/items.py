@@ -54,7 +54,10 @@ LIST_LIMIT_DEFAULT = 50
 
 
 def open_asks(
-    config_dir: Path | str, *, lapsed_visible_ms: int | None = None
+    config_dir: Path | str,
+    *,
+    lapsed_visible_ms: int | None = None,
+    unreadable: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Every OPEN ask across sessions, newest first, from the derived index.
 
@@ -67,6 +70,8 @@ def open_asks(
     kwargs: dict[str, Any] = {}
     if lapsed_visible_ms is not None:
         kwargs["lapsed_visible_ms"] = lapsed_visible_ms
+    if unreadable is not None:
+        kwargs["unreadable"] = unreadable
     rows = ask_store.index_asks(config_dir, include_orphans=True, **kwargs)
     return [
         row

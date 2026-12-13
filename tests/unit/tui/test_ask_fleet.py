@@ -759,6 +759,31 @@ async def test_live_answers_supersede_the_last_sidebar_poll_only_for_this_sessio
         assert sidebar._asking == {"other": 1}
 
 
+async def test_failed_index_entry_preserves_only_its_own_sidebar_mark(enabled, isolated_index):
+    session = _RecordingSession()
+    app = _app(session)
+    async with app.run_test(size=(130, 30)) as pilot:
+        await await_booted(app, pilot)
+        sid = str(session.session_id)
+
+        async def poll():
+            facts, _ = await asyncio.to_thread(app._sidebar_attention, isolated_index)
+            assert facts is not None
+            app._adopt_sidebar_attention(facts)
+            return app._session_sidebar._asking
+
+        for owner in (sid, "other", "settled"):
+            _seed(isolated_index, owner, [_row("a")])
+        assert await poll() == {sid: 1, "other": 1, "settled": 1}
+        for owner in (sid, "other"):
+            store.entry_path(isolated_index, owner).write_bytes(b"{bad json")
+        _seed(isolated_index, "settled", [])
+        app._sync_ask_surface([], open_count=0)
+        assert await poll() == {"other": 1}
+        _seed(isolated_index, "other", [_row("a", expires_at=1)])
+        assert await poll() == {}
+
+
 async def test_a_peer_snapshot_cannot_override_its_local_namesake_in_the_fleet(enabled):
     session = _RecordingSession()
     session.runtime_locality = "another-machine"

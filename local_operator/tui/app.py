@@ -29916,8 +29916,8 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — the picker may already be gone
             logger.debug("could not set the picker ask total", exc_info=True)
 
-    @staticmethod
     def _sidebar_attention(
+        self,
         root: Any,
     ) -> tuple[tuple[dict[str, int], dict[str, int], dict[str, int]] | None, dict[str, int] | None]:
         """One ask index read for heading membership, row clocks and badge."""
@@ -29925,13 +29925,26 @@ class OperatorApp(App[None]):
         from local_operator.notifications import items as inbox
 
         try:
-            asks = inbox.open_asks(root)
+            unreadable: set[str] = set()
+            asks = inbox.open_asks(root, unreadable=unreadable)
             counts = inbox.counts(root, asks=asks)
         except Exception:  # noqa: BLE001 — a missing store is not a cleared badge
             logger.debug("could not load sidebar inbox", exc_info=True)
             return None, None
         try:
-            return inbox.session_attention(root, asks if policy.enabled() else ()), counts
+            enabled = policy.enabled()
+            marks, opened, notified = inbox.session_attention(root, asks if enabled else ())
+            if enabled and unreadable:
+                # Each poll replaces these maps. Preserve only the unreadable
+                # sessions; a healthy neighbour may have settled or expired.
+                # _paint_sidebar_asks still overlays the latest live count.
+                prior, clocks = self._ask_marks, self._session_sidebar._ask_times
+                for sid in unreadable:
+                    if sid in prior:
+                        marks[sid] = prior[sid]
+                        if sid in clocks:
+                            opened[sid] = clocks[sid]
+            return (marks, opened, notified), counts
         except Exception:  # noqa: BLE001 — keep the independent badge
             logger.debug("could not load sidebar notification clocks", exc_info=True)
             return None, counts

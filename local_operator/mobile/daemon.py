@@ -629,6 +629,13 @@ def _query_flag(request: Request, name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _StatusAsks:
+    # Only the last successful index reading since THIS full projection. A
+    # replacement frame (even a zero) must retire the old fallback atomically.
+    latest: tuple[int, int] | None = None
+
+
 class SessionEntry:
     """One phone-visible session: its latest projection plus the dial state.
 
@@ -639,7 +646,7 @@ class SessionEntry:
     def __init__(self, record: SessionRecord) -> None:
         self.record = record
         self._projection: SessionProjection | None = None
-        self.status_only = False
+        self.status_asks: _StatusAsks | None = None
         # Runtime frames carry row deltas, not replacement snapshots. Keep
         # them beside the projection: a row and its sidecar can arrive in either
         # order, and neither changes the installed-client transcript shape.
@@ -684,7 +691,7 @@ class SessionEntry:
         # Either full-frame source restores authoritative counts, including 0.
         # Lightweight status updates mutate the existing projection in place.
         self._projection = projection
-        self.status_only = False
+        self.status_asks = None
 
     def live_inline_ui(self) -> dict[str, LiveInlineUiEnvelope]:
         from local_operator.mobile.projection import project_live_inline_ui
@@ -2117,7 +2124,7 @@ class SessionTable:
                     **({"ask_opened_at_ms": opened} if opened else {}),
                     # Cache-only provenance, removed by _list_frame. Tie it to
                     # THIS row, not a later poll or a namesake generation.
-                    **({"_status_only": True} if entry and entry.status_only else {}),
+                    **({"_status_only": entry.status_asks} if entry and entry.status_asks else {}),
                 }
             )
         # THE SHARED RANK, straight from ``_rank_row`` — not a key re-derived
@@ -3384,7 +3391,7 @@ def _lapsed_window(config_dir: Path) -> int:
 
 
 def _notifications_block(
-    sessions: list[dict[str, Any]] | None = None, status_only: frozenset[str] = frozenset()
+    sessions: list[dict[str, Any]] | None = None, status_only: dict[str, _StatusAsks] | None = None
 ) -> dict[str, Any] | None:
     """The list payload's ``notifications`` block: the inbox badge, one read.
 
@@ -3408,7 +3415,8 @@ def _notifications_block(
 
     try:
         root = config_dir()
-        asks = inbox.open_asks(root)
+        unreadable: set[str] = set()
+        asks = inbox.open_asks(root, unreadable=unreadable)
         block = dict(inbox.counts(root, asks=asks))
         if sessions is not None:
             # Enrich the frame's copies, not the cached list or badge aggregate.
@@ -3421,12 +3429,15 @@ def _notifications_block(
                     sid = row["session_id"]
                     if sid in notified:
                         row["agent_unread_at_ms"] = notified[sid]
-                    if sid in status_only and "asks_open" in row:
+                    if sid in unreadable:
+                        continue
+                    if status_only and sid in status_only and "asks_open" in row:
                         # The unwatched projection's tally and clock are frozen
                         # at its last full frame. The same index read that feeds
                         # the badge knows about arrivals, answers and deadlines.
                         row["asks_open"] = counts.get(sid, 0)
                         row.pop("ask_opened_at_ms", None)
+                        status_only[sid].latest = (row["asks_open"], opened.get(sid, 0))
                     elif sid in counts and row.get("asks_open") is None:
                         # A cold conversation can still own a durable ask. Live
                         # counts (including zero) are authoritative when present.
@@ -3442,7 +3453,7 @@ def _notifications_block(
 
 
 def _notifications_frame(
-    sessions: list[dict[str, Any]] | None = None, status_only: frozenset[str] = frozenset()
+    sessions: list[dict[str, Any]] | None = None, status_only: dict[str, _StatusAsks] | None = None
 ) -> dict[str, dict[str, Any]]:
     """The frame's inbox key, present only when the store could be read."""
     block = _notifications_block(sessions, status_only)
@@ -3607,7 +3618,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
         bool(p.pending),
         p.pending.kind if p.pending else "",
         p.pending_count,
-        entry.status_only,
+        entry.status_asks is not None,
         p.asks_open,
         _open_ask_time(p),
         bool(p.asks),
@@ -3840,7 +3851,8 @@ def _apply_status_meta(entry: Any, meta: Any) -> bool:
     if not isinstance(meta, dict) or entry.projection is None:
         return False
     entry.last_frame_at = time.monotonic()
-    entry.status_only = True
+    if getattr(entry, "status_asks", None) is None:
+        entry.status_asks = _StatusAsks()
     proj = entry.projection
     proj.heartbeat_stale = False
     if "streaming" in meta:
@@ -8629,9 +8641,18 @@ def build_app(daemon: MobileDaemon):
         # this request's answer, not the table's state.
         sessions = [dict(row) for row in await daemon.table.summaries()]
         # Strip the internal marker before peer merging or any fallible enrichment.
-        status_only = frozenset(
-            row["session_id"] for row in sessions if row.pop("_status_only", False)
-        )
+        status_only = {}
+        for row in sessions:
+            state = row.pop("_status_only", None)
+            if state is not None:
+                status_only[row["session_id"]] = state
+                # A failed read must not clear a new question or resurrect an
+                # old one by reverting to the unwatched, frozen projection.
+                if state.latest is not None:
+                    row["asks_open"], opened = state.latest
+                    row.pop("ask_opened_at_ms", None)
+                    if opened:
+                        row["ask_opened_at_ms"] = opened
         # TEMPORARY CHATS only for a client that asked (``include_temporary``,
         # gated on ``features.temporary_chats``): both transports take the flag,
         # for the reason ``include_peers`` does — the home screen reads the SSE
