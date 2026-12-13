@@ -49,6 +49,7 @@ from local_operator.guardrails.classify import (
     HOLD_CHANGES,
     HOLD_IGNORED_UNREADABLE,
     HOLD_IGNORED_UNVERIFIED,
+    HOLD_TRACKED_DELETIONS,
     REMNANT_REASON,
     Risk,
     Verdict,
@@ -741,8 +742,8 @@ def _vanished_delete_text() -> str:
     )
 
 
-#: The general cleanup-hold guidance: right for uncommitted, tracked-deletion,
-#: protected and unverifiable-identity holds, where there is work to save.
+#: General cleanup guidance for mixed changes, protected paths and unverifiable
+#: identities. Unstaged-deletion-only holds have their own plain-Git guidance.
 _HOLD_GENERAL = (
     "Preserve unknown files outside the checkout; commit or stash edits, push commits "
     "that need to survive, and verify the exact path and Git registration. "
@@ -774,6 +775,17 @@ _HOLD_UNREADABLE = (
     "be read), so it cannot show this removal loses nothing; verify the exact path and "
     "Git registration. "
 )
+_HOLD_TRACKED_DELETIONS_TEXT = (
+    "Do not ask for approval or re-issue the plain removal: consent cannot make Git "
+    "remove a dirty checkout. Do not add force to the refused call or reroute it. "
+    "Only after verifying the exact Git registration, ownership, idleness and preservation "
+    "of HEAD and all payload, use read-only `preview_tool_call` to assess a separate "
+    "literal `git -C <primary-repo> worktree remove --force -- <absolute-path>` recovery plan. "
+    "A preview is not authority to execute or to lift this refusal. "
+    "These are preservation steps, not permission to re-issue or reroute this removal. "
+    "Stop if evidence is unresolved, there are staged or mixed changes, or the checkout "
+    "is foreign, active or has an open PR/MR."
+)
 _HOLD_TAIL = (
     "These are preservation steps, not permission to re-issue or reroute this removal. "
     "The standing two refusal exceptions still apply. "
@@ -793,7 +805,24 @@ def cleanup_hold_text(verdict: Verdict) -> str:
     """
     held = [t for t in verdict.targets if t.cleanup_hold] or verdict.targets
     conditions = [set(t.hold_conditions) for t in held]
-    general = not conditions or any(not c or HOLD_CHANGES in c for c in conditions)
+    refusal = (
+        f"BLOCKED by guardrail {DANGEROUS_DELETE_RULE}: worktree cleanup could not be verified. "
+        f"Nothing was run. Targets: {_targets_text(verdict)}. "
+    )
+    if (
+        verdict.risk is Risk.HIGH
+        and any(t.cleanup_hold for t in held)
+        and all(
+            t.risk is Risk.LOW
+            or (t.cleanup_hold and t.hold_conditions == (HOLD_TRACKED_DELETIONS,))
+            for t in verdict.targets
+        )
+        and set(verdict.reasons).issubset(t.reason for t in held)
+    ):
+        return refusal + _HOLD_TRACKED_DELETIONS_TEXT
+    general = not conditions or any(
+        not c or c & {HOLD_CHANGES, HOLD_TRACKED_DELETIONS} for c in conditions
+    )
     ignored = any(HOLD_IGNORED_UNVERIFIED in c for c in conditions)
     unreadable = any(HOLD_IGNORED_UNREADABLE in c for c in conditions)
     guidance = ""
@@ -805,11 +834,7 @@ def cleanup_hold_text(verdict: Verdict) -> str:
         guidance += _HOLD_GENERAL
     elif ignored and not unreadable:
         guidance += _HOLD_IGNORED_ONLY
-    return (
-        f"BLOCKED by guardrail {DANGEROUS_DELETE_RULE}: worktree cleanup could not be verified. "
-        f"Nothing was run. Targets: {_targets_text(verdict)}. "
-        f"{guidance}{_HOLD_TAIL}"
-    )
+    return refusal + guidance + _HOLD_TAIL
 
 
 def credential_refusal_text(command: str) -> str:

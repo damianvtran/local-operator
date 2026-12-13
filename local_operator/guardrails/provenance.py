@@ -2486,6 +2486,7 @@ def worktree_state(
     hidden_blocks: bool = False,
     interrupted_cleanup: bool = False,
     ignored_payload_verified: bool = False,
+    delegated_deletions: bool = False,
 ) -> str:
     """The removal-relevant state of a worktree path.
 
@@ -2500,6 +2501,8 @@ def worktree_state(
     ``interrupted_cleanup`` is the stricter payload inventory for an exact
     removal with separate commit-preservation proof. It accepts deletions of
     tracked files and independently verified disposable links, not ignored file data.
+    ``delegated_deletions`` narrows that route to absent, unstaged deletions
+    and a verified shared dependency link. No family cwd exemption applies.
 
     ``own``: the caller proved (creation ledger) that this session or its
     subagent created the tree. Then IGNORED entries never make it dirty —
@@ -2558,7 +2561,7 @@ def worktree_state(
             return "not-linked"
     except OSError:
         return "unknown"
-    if interrupted_cleanup:
+    if interrupted_cleanup or delegated_deletions:
         top = _git(["rev-parse", "--show-toplevel"], real)
         if not top or top.rstrip("\n") != real:
             return "unknown"
@@ -2576,15 +2579,69 @@ def worktree_state(
         with open(os.path.join(git_dir, "gitdir"), encoding="utf-8") as fh:
             back = fh.read().strip()
     except (OSError, UnicodeError):
-        return "unknown" if interrupted_cleanup else "not-linked"
+        return "unknown" if interrupted_cleanup or delegated_deletions else "not-linked"
     # Relative when ``worktree.useRelativePaths`` is set (git >= 2.48):
     # relative to the registration directory itself.
     back = os.path.join(git_dir, back)
     if os.path.realpath(os.path.dirname(back)) != real:
         # Registered for another path (a moved or copied tree): not this one.
         return "not-linked"
-    stale_initializing = False
     lock = os.path.join(git_dir, "locked")
+    if delegated_deletions:
+        state = _interrupted_cleanup_state(real, facts, delegated_deletions=True)
+        if state != "deletions-only":
+            return state  # no new clearance; keep the old clean policy
+        # A paused detached Git operation may have a clean index but valuable
+        # per-worktree state. The filesystem markers below are not a complete
+        # proof for other ref backends (e.g. reftable). Require an affirmative
+        # answer from Git, not an unset config key or an echoed unknown option.
+        ref_format = _git_proc(["rev-parse", "--show-ref-format"], real)
+        if (
+            ref_format is None
+            or ref_format.returncode != 0
+            or ref_format.stdout != "files\n"
+            or ref_format.stderr
+        ):
+            return "unknown"
+        for name in (
+            "locked",
+            "index.lock",
+            "HEAD.lock",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+            "CHERRY_PICK_HEAD",
+            "MERGE_HEAD",
+            "REVERT_HEAD",
+            "REBASE_HEAD",
+            "AUTO_MERGE",
+            "MERGE_AUTOSTASH",
+            "BISECT_START",
+            "BISECT_LOG",
+        ):
+            try:
+                os.lstat(os.path.join(git_dir, name))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return "unknown"
+            return (
+                "locked" if name == "locked" or name.endswith(".lock") else "Git operation pending"
+            )
+        # Git itself checks these refs for a paused cherry-pick/revert. Use
+        # its exact lookup, not rev-parse --verify, which conflates a missing
+        # ref with a failed resolution. Only the documented absent code passes.
+        for ref in ("CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            lookup = _git_proc(["show-ref", "--exists", ref], real)
+            if lookup is None or lookup.returncode not in (0, 2):
+                return "unknown"
+            if lookup.returncode == 0:
+                return "Git operation pending"
+        # Every cwd holder counts; refresh even on a prior miss.
+        return (
+            "busy" if _live_cwd_inside(real, hidden_blocks=True, fresh=True) is not False else state
+        )
+    stale_initializing = False
     try:
         with open(lock, encoding="utf-8") as fh:
             reason = fh.read().strip()
@@ -2649,6 +2706,7 @@ def worktree_state(
     lines = ignored.splitlines()
     if facts is not None and any(ln.startswith(("D  ", " D ")) for ln in lines):
         facts["tracked_deletions"] = True
+        facts["unstaged_deletions_only"] = all(ln.startswith((" D ", "!! ")) for ln in lines)
     if any(ln and not ln.startswith("!! ") for ln in lines):
         return "dirty"  # a tracked change or an untracked (``??``) entry
     if facts is not None:
@@ -3333,8 +3391,11 @@ _CLEANUP_STATUS_ARGS = (
 )
 
 
-def _strict_cleanup_status(real: str) -> str | None:
-    return _git_quiet([*_CLEANUP_STATUS_ARGS, "--ignored=matching"], real)
+def _strict_cleanup_status(real: str, *, fresh: bool = False) -> str | None:
+    # The delegated force proof cannot rely on cached untracked information
+    # or a repository setting that hides an executable-bit edit.
+    direct = ["-c", "core.untrackedCache=false", "-c", "core.fileMode=true"] if fresh else []
+    return _git_quiet([*direct, *_CLEANUP_STATUS_ARGS, "--ignored=matching"], real)
 
 
 def _cleanup_status_path(row: str) -> str | None:
@@ -3415,7 +3476,10 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
     status = _git_quiet(_CLEANUP_STATUS_ARGS, real, timeout=_WORKTREE_STATUS_TIMEOUT_S)
     if status is None:
         return "Git cleanliness could not be verified"
-    if any(row.startswith(("D  ", " D ")) for row in status.split("\0")):
+    rows = [row for row in status.split("\0") if row]
+    if any(row.startswith(("D  ", " D ")) for row in rows):
+        if all(row.startswith(" D ") for row in rows):
+            return "unstaged tracked deletions only"
         return "tracked deletions remain"
     if status:
         return "dirty"
@@ -3637,8 +3701,19 @@ def plain_cleanup_ignored_preserved(real: str) -> bool | None:
     return inventory.unverified_ignored == 0
 
 
+def _delegated_ignored_witness(real: str, entry: str) -> bool:
+    """Only unlink a verified dependency link; its referent is retained."""
+    # File names, cache tags and cache layouts do not identify every file's
+    # contents. The legacy creator waiver does not transfer to a child.
+    return _shared_dependencies_link(real, entry)
+
+
 def _interrupted_cleanup_state(
-    real: str, facts: dict[str, bool] | None, *, own_regenerable: bool = False
+    real: str,
+    facts: dict[str, bool] | None,
+    *,
+    own_regenerable: bool = False,
+    delegated_deletions: bool = False,
 ) -> str:
     """The payload state for the exact-removal (``--force``) route.
 
@@ -3656,32 +3731,51 @@ def _interrupted_cleanup_state(
     index = _git_quiet(["ls-files", "-v", "--stage", "-z"], real)
     if index is None:
         return "unknown"
-    status = _strict_cleanup_status(real)
+    status = (
+        _strict_cleanup_status(real, fresh=True)
+        if delegated_deletions
+        else _strict_cleanup_status(real)
+    )
     if status is None:
         return "unknown"
     deleted = False
     rows = status.split("\0")
+    if delegated_deletions and not any(row.startswith((" D ", "D  ")) for row in rows):
+        return "not-deletions"
     if facts is not None:
         facts["ignored"] = any(row.startswith("!! ") for row in rows)
     if any(
         not row.startswith("H ") or row.startswith("H 160000 ") for row in index.split("\0") if row
     ):
         return "dirty"
+    allowed = (" D ", "!! ") if delegated_deletions else (" D ", "D  ", "!! ")
     for row in rows:
         if not row:
             continue
-        if row[:3] not in (" D ", "D  ", "!! "):
+        if row[:3] not in allowed:
             return "dirty"
         entry = _cleanup_status_path(row)
         if entry is None:
             return "unknown"
         physical = os.path.join(real, entry)
         if row[:3] != "!! ":
-            # A staged deletion may leave a replacement ignored at the same path.
-            if os.path.lexists(physical):
-                return "dirty"
+            if delegated_deletions:
+                try:
+                    os.lstat(physical)
+                except FileNotFoundError:
+                    pass  # Unlike lexists(), only actual absence counts.
+                except OSError:
+                    return "unknown"
+                else:
+                    return "dirty"
+            elif os.path.lexists(physical):
+                return "dirty"  # a staged deletion may have an ignored replacement
             deleted = True
             continue
+        if delegated_deletions:
+            if _delegated_ignored_witness(real, entry):
+                continue
+            return "dirty"
         # A name or package manifest cannot account for the bytes under an
         # ignored directory. The only supported witness is a shared dependency
         # link: Git removes the reproducible link entry, not its referent.
@@ -3703,7 +3797,10 @@ def _interrupted_cleanup_state(
         if own_regenerable and _own_tree_sheds(physical):
             continue
         return "dirty"
-    if _nested_repository(real, worktrees=True, linked_root=True) is not None:
+    if (
+        _nested_repository(real, worktrees=True, linked_root=True, bare_repos=delegated_deletions)
+        is not None
+    ):
         return "dirty"
     return "deletions-only" if deleted else "clean"
 

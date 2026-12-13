@@ -116,6 +116,8 @@ HOLD_IGNORED_UNVERIFIED = "ignored-unverified"
 HOLD_IGNORED_UNREADABLE = "ignored-unreadable"
 #: Tracked or untracked changes sit beside the ignored payload.
 HOLD_CHANGES = "changes"
+#: Plain Git refuses a checkout with tracked deletions, regardless of consent.
+HOLD_TRACKED_DELETIONS = "tracked-deletions"
 
 
 @dataclass
@@ -2696,6 +2698,7 @@ def _rank(
     *,
     foreign: ForeignCreations | None = None,
     exact_cleanup: bool = False,
+    single_literal_cleanup: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> RankedTarget:
     """Rank one target. Opens the per-ranking remnant-proof scope
@@ -2709,6 +2712,7 @@ def _rank(
             globstar,
             foreign=foreign,
             exact_cleanup=exact_cleanup,
+            single_literal_cleanup=single_literal_cleanup,
             env=env if env is not None else os.environ,
         )
     finally:
@@ -2728,6 +2732,7 @@ def _rank_target(
     # row ranked LOW. A keyword-only parameter makes that mix-up a TypeError.
     foreign: ForeignCreations | None = None,
     exact_cleanup: bool = False,
+    single_literal_cleanup: bool = False,
     env: Mapping[str, str] = os.environ,
 ) -> RankedTarget:
     if target.landings:
@@ -2845,7 +2850,9 @@ def _rank_target(
     forced_cleanup = exact_cleanup and target.worktree_remove and target.forced
     barred_cleanup = forced_cleanup and _finished_route_barred(path, prot)
     if forced_cleanup and not barred_cleanup:
-        strict = _exact_linked_cleanup(target, path, prot, session_id, foreign)
+        strict = _exact_linked_cleanup(
+            target, path, prot, session_id, foreign, allow_delegated=single_literal_cleanup
+        )
         if strict is not None:
             return strict
     plain_activity: WorktreeActivity | None = None
@@ -2939,12 +2946,8 @@ def _rank_target(
             # ownership/status policy. A checkout with tracked deletions needs
             # a separate verified recovery decision; plain Git cannot remove it.
             if plain_payload and plain_payload.get("tracked_deletions"):
-                return RankedTarget(
-                    target,
-                    Risk.HIGH,
-                    "linked worktree state: tracked deletions remain; only preview can verify "
-                    "a planned literal --force removal",
-                    cleanup_hold=True,
+                return _plain_tracked_deletions_hold(
+                    target, unstaged_only=plain_payload.get("unstaged_deletions_only", False)
                 )
             if plain_payload is not None:
                 # Own trees (this session, its descendants, or an ancestor that
@@ -3928,6 +3931,33 @@ def _plain_ignored_hold(
     )
 
 
+def _plain_tracked_deletions_hold(target: Target, *, unstaged_only: bool) -> RankedTarget:
+    return RankedTarget(
+        target,
+        Risk.HIGH,
+        "linked worktree state: tracked deletions remain; plain Git refuses a dirty checkout",
+        cleanup_hold=True,
+        hold_conditions=(HOLD_TRACKED_DELETIONS,) if unstaged_only else (HOLD_CHANGES,),
+    )
+
+
+def _cleanup_git_env_known(env: Mapping[str, str]) -> bool:
+    # The probes don't inherit Git routing/config overrides. Their results
+    # cannot vouch for an invocation that can use another repo, index or config.
+    return not any(
+        key.startswith("GIT_")
+        and key
+        not in {
+            "GIT_TERMINAL_PROMPT",
+            "GIT_ASKPASS",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_PAGER",
+            "GIT_EDITOR",
+        }
+        for key in env
+    )
+
+
 def _exact_plain_cleanup(
     target: Target, path: str, prot: _Protected, session_id: str, env: Mapping[str, str]
 ) -> RankedTarget | WorktreeActivity | None:
@@ -3942,21 +3972,7 @@ def _exact_plain_cleanup(
         # subdirectory or another linked checkout keeps the legacy policy.
         or target.worktree_cwd != root
         or _finished_route_barred(path, prot)
-        # The probes deliberately don't inherit Git routing/config overrides.
-        # Never authorize by their results when the real invocation can use
-        # a different repository, index or config.
-        or any(
-            key.startswith("GIT_")
-            and key
-            not in {
-                "GIT_TERMINAL_PROMPT",
-                "GIT_ASKPASS",
-                "GIT_OPTIONAL_LOCKS",
-                "GIT_PAGER",
-                "GIT_EDITOR",
-            }
-            for key in env
-        )
+        or not _cleanup_git_env_known(env)
     ):
         return None
     from functools import cache
@@ -3982,13 +3998,9 @@ def _exact_plain_cleanup(
         # A durable ref alone does not establish that a PR is closed. Keep
         # legacy merge-proof ranking without repeating the same forge lookup.
         return activity
-    if state == "tracked deletions remain":
-        return RankedTarget(
-            target,
-            Risk.HIGH,
-            "linked worktree state: tracked deletions remain; only preview can verify "
-            "a planned literal --force removal",
-            cleanup_hold=True,
+    if state in ("tracked deletions remain", "unstaged tracked deletions only"):
+        return _plain_tracked_deletions_hold(
+            target, unstaged_only=state == "unstaged tracked deletions only"
         )
     ownership = owned() or _owned_by_session(target, path, prot, session_id, kin=True)
     if ownership is None and activity is not None:
@@ -4047,16 +4059,40 @@ def _exact_plain_cleanup(
 
 
 def _exact_linked_cleanup(
-    target: Target, path: str, prot: _Protected, session_id: str, foreign: ForeignCreations | None
+    target: Target,
+    path: str,
+    prot: _Protected,
+    session_id: str,
+    foreign: ForeignCreations | None,
+    *,
+    allow_delegated: bool = False,
 ) -> RankedTarget | None:
     from local_operator.guardrails import provenance as prov
 
     own = _owned_by_session(target, path, prot, session_id)
     if own is not None and own[2] == "kin":
         own = None
-    # Don't replace the separate, narrowly located detached-scratch policy.
+    delegated = None
     if own is not None and _scratch_location(path) and prov.own_detached_scratch(path):
-        return None
+        # Preserve the creator/ended-descendant scratch policy. A child cannot
+        # treat the delegator's edits as its own scratch; only an exact creation
+        # row for this checkout can enter the stricter deletions-only proof.
+        container = os.path.dirname(path)
+        if (
+            not allow_delegated
+            or target.force_count != 1
+            or own[2] != "ancestor"
+            or os.path.basename(container) != ".worktrees"
+            or target.worktree_cwd != os.path.dirname(container)
+        ):
+            return None
+        delegated = prov.owned_record(path, session_id)
+        if delegated is None or (delegated.path, delegated.kind, delegated.relation) != (
+            path,
+            "worktree",
+            "ancestor",
+        ):
+            return None
     identity = prov.cleanup_identity(path)
     payload: dict[str, bool] = {}
 
@@ -4067,10 +4103,13 @@ def _exact_linked_cleanup(
             session_id=session_id,
             hidden_blocks=True,
             interrupted_cleanup=True,
+            delegated_deletions=delegated is not None,
             facts=facts,
         )
 
     state = read_state(payload)
+    if delegated is not None and state == "not-deletions":
+        return None  # leave clean or ordinary dirty work to its existing policy
     # Leave the prior consent/ranking paths for foreign work that is outside
     # this narrow recovery route, but never fall back with unknown ignored data.
     if own is None and state in ("clean", "dirty", "locked", "busy") and not payload.get("ignored"):
@@ -4091,6 +4130,8 @@ def _exact_linked_cleanup(
         return hold(prov.state_phrase(path, state, session_id, hidden_blocks=True))
     if state == "locked":
         return hold("locked; have the holder finish and unlock it")
+    if state == "Git operation pending":
+        return hold("a Git operation is pending; preserve or finish it before cleanup")
     if state not in ("clean", "deletions-only", "dirty"):
         return hold("could not verify the checkout; inspect the exact path and Git registration")
 
@@ -4109,16 +4150,22 @@ def _exact_linked_cleanup(
     if activity.owners_running:
         return hold(f"another session still holds it; {activity.facts()}")
     if state == "dirty":
-        if merged := _merged_force_payload(target, path, session_id, foreign, activity, identity):
+        if delegated is None and (
+            merged := _merged_force_payload(target, path, session_id, foreign, activity, identity)
+        ):
             return merged
         return hold(
             "preservation check failed; stash or commit changes and preserve unverified "
             "files separately, including ignored output"
         )
-    if identity is None:
+    if identity is None or (delegated is not None and identity.ref is not None):
         return hold("checkout, Git registration, branch, HEAD or origin could not be verified")
+    if delegated is not None and state != "deletions-only":
+        return hold("only absent unstaged tracked deletions qualify for delegated recovery")
     try:
         creators = prov.worktree_creators(path)
+        if delegated is not None and creators != {delegated.creator}:
+            return hold("exact worktree creator could not be verified")
         if prov._running_owners(path, session_id, strict=True):
             return hold("another session still holds it; wait for that session to finish")
     except (OSError, ValueError, sqlite3.Error):
@@ -4173,8 +4220,10 @@ def _exact_linked_cleanup(
             fresh.close()
     except (OSError, ValueError, sqlite3.Error):
         return hold("ownership could not be verified")
-    if _owned_by_session(target, path, prot, session_id) != own or (
-        prov.cleanup_identity(path) != identity
+    if (
+        _owned_by_session(target, path, prot, session_id) != own
+        or (delegated is not None and prov.owned_record(path, session_id) != delegated)
+        or prov.cleanup_identity(path) != identity
     ):
         return hold(changed)
     return RankedTarget(target, Risk.LOW, f"{reason}; verified removal payload ({state})")
@@ -4519,6 +4568,7 @@ def classify_targets(
     blind: Sequence[str] = (),
     globstar: bool = False,
     exact_cleanup: frozenset[str] = frozenset(),
+    single_literal_cleanup: bool = False,
     python_removals: Sequence[str] = (),
 ) -> Verdict:
     from local_operator.guardrails.removals import capture_targets
@@ -4652,6 +4702,7 @@ def classify_targets(
                 # Per target (0.113.3 field case): one path's ineligibility
                 # must not take the exact route away from the others.
                 exact_cleanup=t.path in exact_cleanup,
+                single_literal_cleanup=single_literal_cleanup,
                 env=env,
             )
             for t in targets
@@ -4737,12 +4788,24 @@ def classify_bash(
     # The process chdir()s to ``cwd`` as given, so a ``..`` in it lands
     # physically (``abspath`` would collapse it lexically, hence the plain
     # join); unpinnable means the cwd is unknown (relative words HIGH).
+    physical_cwd = (
+        physical_path(os.path.join(os.getcwd(), os.path.expanduser(cwd))) if cwd else None
+    )
     resolution = resolve_command(
         command,
-        cwd=physical_path(os.path.join(os.getcwd(), os.path.expanduser(cwd))) if cwd else None,
+        cwd=physical_cwd,
         env=env,
         home=home,
         scratchpad=scratchpad,
+    )
+    # ``or``: a test that stubs the helper with ``lambda *_: False`` means none.
+    exact_cleanup = _literal_worktree_remove(command, resolution.targets, cwd) or frozenset()
+    # The new delegation rule takes just one direct literal invocation. Do
+    # not inherit the other exact routes' loop and multi-command allowance.
+    literal = (
+        _literal_remove_path(command.strip(" \t\n"), cwd=cwd)
+        if exact_cleanup and len(resolution.targets) == 1 and _cleanup_git_env_known(env)
+        else None
     )
     verdict = classify_targets(
         resolution.targets,
@@ -4755,8 +4818,12 @@ def classify_bash(
         blind=resolution.blind,
         globstar=resolution.globstar,
         python_removals=resolution.python_removals,
-        # ``or``: a test that stubs the helper with ``lambda *_: False`` means none.
-        exact_cleanup=_literal_worktree_remove(command, resolution.targets, cwd) or frozenset(),
+        exact_cleanup=exact_cleanup,
+        single_literal_cleanup=(
+            literal is not None
+            and literal in exact_cleanup
+            and not (physical_cwd and _under(physical_cwd, literal))
+        ),
     )
     if not resolution.vanished_delete_operands:
         return verdict
