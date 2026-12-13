@@ -651,7 +651,8 @@ class SessionSidebar(Widget, can_focus=True):
         self.current_id = ""
         self._requested_id = ""
         self._requested_at = 0.0
-        self.cursor_id = ""
+        self._cursor_id = ""
+        self._pin_chord_id = ""
         self.error = ""
         self._catalog_loading = True
         self._offset = 0
@@ -799,6 +800,16 @@ class SessionSidebar(Widget, can_focus=True):
         #: that row).
         self._reveal_deferred: bool = False
         self.display = False
+
+    @property
+    def cursor_id(self) -> str:
+        return self._cursor_id
+
+    @cursor_id.setter
+    def cursor_id(self, session_id: str) -> None:
+        # Navigation (including an app-level switch) ends a repeated pin chord.
+        self._pin_chord_id = ""
+        self._cursor_id = session_id
 
     @property
     def requested_id(self) -> str:
@@ -1405,6 +1416,8 @@ class SessionSidebar(Widget, can_focus=True):
         # instead left the affordance and description dark until the user
         # jiggled the mouse.
         self._set_hover(self._hover_y)
+        if self._pin_chord_id and not any(e.id == self._pin_chord_id for e in ordered):
+            self._pin_chord_id = ""
         # The footer chip re-resolves the same way: the ladder under a resting
         # pointer can move the chip's cells (the count, the paging facts, the
         # focus just changed). No repaint is forced here — the span moving is
@@ -1488,7 +1501,21 @@ class SessionSidebar(Widget, can_focus=True):
         self.current_id = session_id
         self._reveal_current()
 
-    def set_pins(self, ids: Sequence[str]) -> None:
+    def pin_chord_target(self) -> str:
+        """Keep a repeated chord on the same session, not the same screen cell.
+
+        Record intent BEFORE the worker starts. A move, click or focus change
+        while it writes must be able to cancel the repeat, not be overwritten
+        when the result arrives. Clicks never consult this target.
+        """
+        if not self._pin_chord_id:
+            self._pin_chord_id = self.hovered_id or (self.cursor_id if self.has_focus else "")
+        return self._pin_chord_id
+
+    def reset_pin_chord(self) -> None:
+        self._pin_chord_id = ""
+
+    def set_pins(self, ids: Sequence[str], *, toggled_id: str = "") -> None:
         """Replace the pinned-id set. Display-only; see `_display_rows`.
 
         Refreshes only on an actual change: this runs on every catalog poll,
@@ -1498,9 +1525,13 @@ class SessionSidebar(Widget, can_focus=True):
         pins = tuple(ids)
         if pins == self._pins:
             return
+        # Only our own chord can carry its target across the reorder. Re-hit-test
+        # hover and tooltip normally, even then: a click needs the NEW row.
+        repeat = self._pin_chord_id if toggled_id == self._pin_chord_id else ""
         self._pins = pins
         if self._ranked_entries:
             self.set_entries(self._ranked_entries)
+        self._pin_chord_id = repeat
         self.refresh()
 
     def set_subagent_total(self, total: int) -> None:
@@ -1512,11 +1543,7 @@ class SessionSidebar(Widget, can_focus=True):
 
     @property
     def hovered_id(self) -> str:
-        """The row under the pointer, or "".
-
-        Public because the app's pin chord resolves its target from hover
-        first, and must not reach into `_hover_id`.
-        """
+        """The row physically under the pointer, independent of repeated chords."""
         return self._hover_id
 
     def show_error(self, message: str) -> None:
@@ -1526,6 +1553,8 @@ class SessionSidebar(Widget, can_focus=True):
         self.refresh()
 
     def set_open(self, opened: bool) -> None:
+        if not opened:
+            self._pin_chord_id = ""
         if not opened and (self._pressed_id is not None or self._pressed_chip):
             # A gesture interrupted by the close is cancelled, not left primed:
             # the pin cell is protected by its row id being cleared here, but
@@ -1803,6 +1832,8 @@ class SessionSidebar(Widget, can_focus=True):
         self._offset = max(min(self._offset, index), index - self.page_size + 1)
         while self._offset < index and index >= self._offset + self.page_size:
             self._offset += 1
+        if self._hover_y is not None:
+            self._set_hover(self._hover_y)
         self._sync_animation()
         self.refresh()
 
@@ -1900,6 +1931,7 @@ class SessionSidebar(Widget, can_focus=True):
         for _ in range(abs(delta)):
             if not self._page_once(-1 if delta < 0 else 1):
                 break
+        self._set_hover(self._hover_y)
         self._sync_animation()
         self.refresh()
 
@@ -2173,6 +2205,7 @@ class SessionSidebar(Widget, can_focus=True):
         return start <= column < end
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._pin_chord_id = ""
         entry = self._entry_at(event.y)
         if entry is not None and event.button == 1:
             self._pressed_id = entry.id
@@ -2492,6 +2525,7 @@ class SessionSidebar(Widget, can_focus=True):
         # resting description survive the poll.
         changed = hover_id != self._hover_id
         if changed:
+            self._pin_chord_id = ""
             self._hover_since = time.monotonic() if hover_id else None
         if changed or self.tooltip != description:
             self._hover_id = hover_id
@@ -2537,6 +2571,8 @@ class SessionSidebar(Widget, can_focus=True):
                 self.refresh(Region(0, y, width, 1))
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
+        if (event.x, event.y) != (self._hover_x, self._hover_y):
+            self._pin_chord_id = ""
         # The row being LEFT, captured before `_set_hover` overwrites it.
         left = self._hover_y
         self._hover_x = event.x
@@ -2623,6 +2659,7 @@ class SessionSidebar(Widget, can_focus=True):
         tooltip.update(self.tooltip)
 
     def on_leave(self, event: events.Leave) -> None:
+        self._pin_chord_id = ""
         # The pointer left the list: drop both the affordance and the
         # description rather than leaving a row lit under an absent cursor.
         if self._hover_id or self._hover_y is not None or self._chip_hover:
@@ -2645,10 +2682,12 @@ class SessionSidebar(Widget, can_focus=True):
     def _scroll(self, direction: int) -> None:
         # Wheel moves the viewport, never the keyboard target. Match the live
         # app sensitivity rather than invent a second scrolling speed.
+        self._pin_chord_id = ""
         step = max(1, int(self.app.scroll_sensitivity_y))
         self._offset = max(
             0, min(max(0, len(self.entries) - self.page_size), self._offset + direction * step)
         )
+        self._set_hover(self._hover_y)
         self._sync_animation()
         self.refresh()
 

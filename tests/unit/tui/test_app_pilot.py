@@ -14894,6 +14894,76 @@ async def test_f10_unpins_a_pinned_row(tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retarget", ["move", "focus", "navigate", "remove", "leave"])
+async def test_f10_repeats_until_the_user_retargets_or_the_row_leaves(
+    tmp_path, monkeypatch, retarget
+) -> None:
+    """Pinning reorders the rows, not the intent of a repeated chord."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    ids = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta")
+    _seed_session_dirs(tmp_path, ids)
+    from local_operator.tui.sidebar_pins import read_pins
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        sidebar = await _open_quiesced_sidebar(pilot, app, _pin_entries(ids))
+        sidebar.focus()
+        await pilot.pause()
+
+        def row_y(name: str) -> int:
+            return next(
+                i
+                for i, line in enumerate(sidebar.render().plain.splitlines())
+                if f"Session {name}" in line
+            )
+
+        async def toggle(key: str = "f10") -> None:
+            await pilot.press(key)
+            await app.workers.wait_for_complete(w for w in app.workers if w.group == "sidebar-pin")
+
+        y = row_y("zeta")
+        await pilot.hover("#session-sidebar", offset=(8, y))
+        assert sidebar.hovered_id == "zeta"
+        await toggle()
+        assert read_pins(tmp_path) == ["zeta"]
+        assert row_y("zeta") < row_y("alpha")
+        # The pointer and tooltip still describe what is physically here.
+        under = sidebar._entry_at(y)
+        assert under is not None and under.id != "zeta"
+        assert sidebar.hovered_id == under.id
+        assert under.row.name in str(sidebar.tooltip)
+        assert sidebar.has_focus and sidebar.cursor_id == "alpha"
+
+        if retarget == "move":
+            # An unchanged poll is not a retarget. Both chords share the toggle.
+            sidebar.set_entries(_pin_entries(ids))
+            await toggle("ctrl+k")
+            assert read_pins(tmp_path) == []
+            await toggle()
+            assert read_pins(tmp_path) == ["zeta"]
+            # Moving even within the replacement row now aims at THAT session.
+            await pilot.hover("#session-sidebar", offset=(9, y))
+        elif retarget == "focus":
+            app.query_one(Editor).focus()
+            await pilot.pause()
+            assert not sidebar.has_focus
+        elif retarget == "navigate":
+            await pilot.press("end")
+            assert sidebar.cursor_id != "alpha"
+        elif retarget == "remove":
+            sidebar.set_entries(_pin_entries(ids[:-1]))
+        else:
+            await pilot.hover(Editor)
+            assert not sidebar.hovered_id
+
+        expected = sidebar.hovered_id or sidebar.cursor_id
+        assert expected and expected != "zeta"
+        await toggle()
+        assert set(read_pins(tmp_path)) == {"zeta", expected}
+
+
+@pytest.mark.asyncio
 async def test_clicking_the_pin_cell_toggles_the_pin_and_never_opens_the_row(
     tmp_path, monkeypatch
 ) -> None:

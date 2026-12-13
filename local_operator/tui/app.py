@@ -12292,8 +12292,10 @@ class OperatorApp(App[None]):
     def action_toggle_pin(self) -> None:
         """Pin or unpin the row under the pointer, else the sidebar's cursor.
 
-        Hover WINS over the cursor: hover exists only while the pointer is
-        physically resting on a row, which is an unambiguous statement of
+        On the first press hover WINS over the cursor. A repeated chord stays
+        on that session across its own reorder (see `pin_chord_target`).
+        Hover exists only while the pointer is physically resting on a row,
+        which is an unambiguous statement of
         which session is meant. The cursor persists invisibly when the sidebar
         is unfocused, so honouring it under a pointer that is elsewhere would
         pin a row the user is not looking at.
@@ -12309,7 +12311,7 @@ class OperatorApp(App[None]):
             # here if nothing focused claimed it, and the composer's draft and
             # caret are untouched.
             return
-        target = sidebar.hovered_id or (sidebar.cursor_id if sidebar.has_focus else "")
+        target = sidebar.pin_chord_target()
         if not target:
             return
         self._toggle_pin(target)
@@ -12345,7 +12347,7 @@ class OperatorApp(App[None]):
                 # not do I/O.
                 await asyncio.to_thread(toggle_pin, root, target)
                 pins = await asyncio.to_thread(read_pins, root)
-                sidebar.set_pins(pins)
+                sidebar.set_pins(pins, toggled_id=target)
             except Exception as error:  # noqa: BLE001 — reported, not swallowed
                 # A refused write used to vanish into a debug log, which read
                 # as a missed click once pinning became a pointer action: the
@@ -27316,6 +27318,7 @@ class OperatorApp(App[None]):
         and something lost it, and only the pair covers "the composer went dark
         because the usage panel lit up".
         """
+        self._session_sidebar.reset_pin_chord()
         if (
             not self._swapping_session
             and bool(self.screen_stack)
@@ -27333,6 +27336,7 @@ class OperatorApp(App[None]):
         self._sync_composer_focus()
 
     def on_descendant_blur(self, event: DescendantBlur) -> None:
+        self._session_sidebar.reset_pin_chord()
         self._sync_composer_focus()
 
     def route_key_to_live_prompt(self, event) -> bool:  # type: ignore[no-untyped-def]
