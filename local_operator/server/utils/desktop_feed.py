@@ -3110,7 +3110,13 @@ class DesktopFeed:
         if cached is None:
             cached = self._is_user_session(session_id)
             self._user_cache[session_id] = cached
-        return cached
+        # Only origin is immutable. A nested fork has the ordinary fork
+        # origin (including in a primed origin cache), but is not a standalone
+        # feed member until its marker moves. Recheck candidates, not every
+        # directory on every catalogue probe, so promotion takes effect live.
+        from local_operator.session.side_conversations import is_side
+
+        return cached and not is_side(self.sessions_dir / session_id)
 
     def _row_for(self, session_id: str) -> SessionRow | None:
         """The row the LIST builds for one session, from this feed's own caches.

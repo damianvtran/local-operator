@@ -4645,6 +4645,14 @@ class DesktopSessionBridge:
             or not state.get("notify", True)
         ):
             return
+        # Keep child attention/approval frames on its own stream, but don't
+        # offer a banner that opens a canvas-only fork as a sidebar session.
+        from local_operator.session.side_conversations import is_side
+
+        if self.remote_row is None and await asyncio.to_thread(
+            is_side, self.root / "sessions" / self.session_id
+        ):
+            return
         # OFF THE LOOP, like every neighbouring store read in this method's poll
         # loop: the journal walk is 57-745 ms on this operator's largest
         # sessions (`session_uses_test_hosting`'s docstring carries the

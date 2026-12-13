@@ -480,7 +480,27 @@ def fork_session(
     # Truncating to whole seconds would make a title the parent wrote earlier in
     # the same second look like it was written after the fork, and the branch
     # would silently wear its parent's name.
-    mark_session_origin(fork_dir, ORIGIN_FORK, parent=parent_id, forked_at=time.time())
+    if side is None:
+        mark_session_origin(fork_dir, ORIGIN_FORK, parent=parent_id, forked_at=time.time())
+    else:
+        # Origin is best effort for ordinary forks, but the side history
+        # uses it as the ready witness. Never acknowledge an orphan.
+        from local_operator.session.side_conversations import inherited_rows
+
+        try:
+            boundary = inherited_rows(fork_dir)
+            mark_session_origin(
+                fork_dir,
+                ORIGIN_FORK,
+                parent=parent_id,
+                forked_at=time.time(),
+                first_child_seq=boundary,
+            )
+            if first_child_seq(fork_dir) != boundary:
+                raise ForkError("could not persist side conversation origin")
+        except BaseException:
+            _discard_failed_fork(fork_dir)
+            raise
     return new_id
 
 
@@ -967,6 +987,13 @@ def _origin_payload(session_dir: Path) -> dict[str, object] | None:
     if not isinstance(payload, dict) or payload.get("origin") != ORIGIN_FORK:
         return None
     return payload
+
+
+def first_child_seq(session_dir: Path) -> int | None:
+    """The side fork's origin is also the ready witness used by its history."""
+    payload = _origin_payload(session_dir)
+    seq = payload.get("first_child_seq") if payload is not None else None
+    return seq if type(seq) is int and seq >= 0 else None
 
 
 def fork_parent(session_dir: Path) -> str:

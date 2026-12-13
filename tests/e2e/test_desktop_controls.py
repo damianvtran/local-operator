@@ -209,6 +209,14 @@ async def test_side_conversation_lifecycle(headless_tui_env: Path, workspace: Pa
 
             assert (await client.get(base + "/unknown/side-conversations")).status_code == 401
             client.headers["Authorization"] = "Bearer " + token
+            # The configuration editor has a deliberately small tool surface.
+            # A snapshot must never reopen its transcript as a normal agent.
+            config_id = (await post(base, purpose="agents-config"))["session_id"]
+            await own(config_id, ScriptedStream([]))
+            config_path = base + "/" + config_id + "/side-conversations"
+            refused = await client.post(config_path, json={"request_id": request_id()})
+            assert refused.status_code == 409, refused.text
+            assert await branches(base + "/" + config_id) == []
             sid = (await post(base, cwd=str(workspace)))["session_id"]
             parent = base + "/" + sid
             stream = ControlledStream([text_turn("Parent answer")])
@@ -232,7 +240,10 @@ async def test_side_conversation_lifecycle(headless_tui_env: Path, workspace: Pa
             assert child_id != sibling_id and session.is_streaming
             child_path = base + "/" + child_id
             directory = root / "sessions" / child_id
-            assert "Parent answer" in (directory / "transcript.jsonl").read_text()
+            journal = (directory / "transcript.jsonl").read_bytes()
+            assert b"Parent answer" in journal
+            assert result["first_child_seq"] == journal.count(b"\n") > 0
+            assert (await branches(parent))[0]["first_child_seq"] == result["first_child_seq"]
             assert read_override(directory)[0] == "ask"
             child = await own(
                 child_id,
@@ -256,7 +267,9 @@ async def test_side_conversation_lifecycle(headless_tui_env: Path, workspace: Pa
             denied = await execute_task(
                 "denied",
                 {"label": "probe", "prompt": "blocked"},
-                context=child._build_tool_context(),
+                None,
+                None,
+                child._build_tool_context(),
             )
             assert denied.is_error and not child.jobs.list()
             for text in ("Side question", "Follow-up"):
@@ -284,9 +297,7 @@ async def test_side_conversation_lifecycle(headless_tui_env: Path, workspace: Pa
             assert [row["session_id"] for row in await branches(parent)] == [sibling_id]
             assert "Follow-up answer" in (await client.get(child_path + "/history")).text
             assert read_override(directory)[0] == "ask"
-            print(
-                "Live side snapshots, child tool, follow-up and nested promotion verified"
-            )
+            print("Live side snapshots, child tool, follow-up and nested promotion verified")
     finally:
         server.should_exit = True
         await asyncio.wait_for(serving, 30)
