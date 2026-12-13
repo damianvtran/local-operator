@@ -354,3 +354,300 @@ def test_actual_read_write_edit_routes(store):
 def test_no_cross_owner_addressing(url):
     with pytest.raises((MemoryError, ValueError)):
         parse_url(url)
+
+
+def test_search_honors_limit_above_ten(store):
+    """Parameterizing the SQL pool fixes the old hardcoded ``LIMIT 10`` ceiling."""
+    for i in range(16):
+        store.put(
+            "session",
+            {
+                "title": f"Zephyr checkpoint {i}",
+                "body": f"Zephyr milestone note {i}",
+                "tags": ["zephyr", f"item{i}"],
+            },
+        )
+    hits_15 = store.search("Zephyr", scope="session", tokens=3200, limit=15)
+    hits_20 = store.search("Zephyr", scope="session", tokens=3200, limit=20)
+    assert len(hits_15) == 15
+    assert len(hits_20) == 16
+
+
+def test_search_composite_reranker_authority_recency_and_capped_recall(store):
+    """Composite reranker combines BM25, authority, recency, scope, and capped recall."""
+    import time
+
+    now = time.time()
+    # 1. Authority: active > candidate on identical text, and pinned+verified > plain.
+    cand = store.put(
+        "session",
+        {
+            "title": "Quasar policy",
+            "body": "Quasar canary policy applies everywhere.",
+            "status": "candidate",
+            "created_at": now - 60,
+        },
+    )
+    plain = store.put(
+        "session",
+        {
+            "title": "Quasar policy",
+            "body": "Quasar canary policy applies everywhere.",
+            "status": "active",
+            "source": {"author": "user"},
+            "created_at": now - 60,
+        },
+    )
+    pinned_verified = store.put(
+        "session",
+        {
+            "title": "Quasar policy",
+            "body": "Quasar canary policy applies everywhere.",
+            "status": "active",
+            "pinned": True,
+            "verified_at": now - 60,
+            "source": {"author": "agent"},
+            "created_at": now - 60,
+        },
+    )
+    # Before any read, searching must not materialize ``recall_stats``.
+    order = [item["id"] for item in store.search("Quasar policy", scope="session", limit=10)]
+    assert order == [pinned_verified["id"], plain["id"], cand["id"]]
+    with store.connection() as db:
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_stats'"
+        ).fetchone()
+
+    # 2. Recency: fresher fact outranks an otherwise identical older fact.
+    old = store.put(
+        "session",
+        {
+            "title": "Nebula routing",
+            "body": "Nebula routing defaults to regional queue.",
+            "created_at": now - 90 * 86400,
+        },
+    )
+    fresh = store.put(
+        "session",
+        {
+            "title": "Nebula routing",
+            "body": "Nebula routing defaults to regional queue.",
+            "source": {"author": "agent"},
+            "created_at": now - 60,
+        },
+    )
+    assert [i["id"] for i in store.search("Nebula routing", scope="session", limit=5)] == [
+        fresh["id"],
+        old["id"],
+    ]
+
+    # 3. Anti-runaway recall boost: high recall_stats.n (+15% cap) cannot drown out
+    # a much stronger lexical BM25 match, but lifts ties among equal matches.
+    # Add neutral filler rows so FTS5 IDF differentiates strong vs weak matches.
+    for n in range(12):
+        store.put(
+            "session",
+            {
+                "title": f"Unrelated filler {n}",
+                "body": f"Distinct background text number {n}.",
+            },
+        )
+    weak_popular = store.put(
+        "session",
+        {
+            "title": "General note",
+            "body": "Long unrelated narrative paragraph covering kitchen supplies, travel "
+            "itineraries, gardening notes, and one passing mention of Solenoid.",
+            "created_at": now - 60,
+        },
+    )
+    strong_exact = store.put(
+        "session",
+        {
+            "title": "Solenoid calibration",
+            "body": "Solenoid calibration offset is 4.2ms.",
+            "tags": ["solenoid", "calibration"],
+            "created_at": now - 60,
+        },
+    )
+    store.begin_recall_turn("t1")
+    store.note_recall([weak_popular["id"]])
+    with store.connection() as db:
+        db.execute(
+            "UPDATE recall_stats SET n=700, last_at=? WHERE entity=?",
+            (now, weak_popular["id"]),
+        )
+        db.commit()
+    hits = [i["id"] for i in store.search("Solenoid calibration", scope="session", limit=5)]
+    assert hits[0] == strong_exact["id"]
+
+    # On equal matches, recall_stats lifts the recalled fact above an unrecalled twin.
+    twin_a = store.put(
+        "global",
+        {
+            "title": "Helios endpoint",
+            "body": "Helios endpoint uses port 9443.",
+            "source": {"author": "user"},
+            "created_at": now - 60,
+        },
+    )
+    twin_b = store.put(
+        "global",
+        {
+            "title": "Helios endpoint",
+            "body": "Helios endpoint uses port 9443.",
+            "source": {"author": "agent"},
+            "created_at": now - 60,
+        },
+    )
+    store.begin_recall_turn("t2")
+    store.note_recall([twin_a["id"]])
+    with store.connection() as db:
+        db.execute("UPDATE recall_stats SET n=20, last_at=? WHERE entity=?", (now, twin_a["id"]))
+        db.commit()
+    assert store.search("Helios endpoint", scope="global", limit=2)[0]["id"] == twin_a["id"]
+    assert twin_b["id"] in [i["id"] for i in store.search("Helios endpoint", scope="global")]
+
+    # 4. Unscoped search applies a small session boost over an identical global fact.
+    g_fact = store.put(
+        "global",
+        {
+            "title": "Aurora cadence",
+            "body": "Aurora cadence runs every Tuesday morning.",
+            "created_at": now - 60,
+        },
+    )
+    s_fact = store.put(
+        "session",
+        {
+            "title": "Aurora cadence",
+            "body": "Aurora cadence runs every Tuesday morning.",
+            "created_at": now - 60,
+        },
+    )
+    unscoped = [i["id"] for i in store.search("Aurora cadence", scope=None, limit=5)]
+    assert unscoped[:2] == [s_fact["id"], g_fact["id"]]
+
+    # 5. Corrupted negative ``recall_stats.n`` must clamp to 0 instead of raising ValueError.
+    with store.connection() as db:
+        db.execute("UPDATE recall_stats SET n=-5 WHERE entity=?", (twin_a["id"],))
+        db.commit()
+    assert store.search("Helios endpoint", scope="global", limit=2)
+
+
+def test_suggestion_preview_strips_preambles_preserves_topics_and_enriches_short_titles(store):
+    """``_suggestion_preview`` makes suggestions readable without mutating stored titles."""
+    from local_operator.compaction.tokens import count_text_tokens
+    from local_operator.memory import (
+        SUGGESTION_TOKENS,
+        _suggestion_preview,
+        suggest_line,
+        suggestion_block,
+    )
+
+    # 1. Verbose attribution/date/meta preambles strip to substantive post-colon body.
+    cases = [
+        (
+            "Operator decision (2026-11-15, Damian, answer to ask a-856f): No need for Touch ID",
+            "Operator decision (2026-11-15, Damian, answer to ask a-856f): No need for "
+            "Secure-Enclave re-key of the operator app; keep existing Keychain flow.",
+            "No need for Secure-Enclave re-key",
+        ),
+        (
+            "Operator standing directive (2026-10-12): Verify live",
+            "Operator standing directive (2026-10-12): Always run live smoke checks before ship.",
+            "Always run live smoke checks before ship.",
+        ),
+        (
+            "Damian (2026-11-23, ask a-073d): Staging port",
+            "Damian (2026-11-23, ask a-073d): Switch staging port to 8443 for TLS testing.",
+            "Switch staging port to 8443 for TLS testing.",
+        ),
+        (
+            "Standing permission (Damian, 2026-11-13): Auto-merge C0",
+            "Standing permission (Damian, 2026-11-13): "
+            "Auto-merge C0 doc typo fixes after green CI.",
+            "Auto-merge C0 doc typo fixes after green CI.",
+        ),
+        (
+            "2026-10-24: Migrated region",
+            "2026-10-24: Migrated staging cluster to ca-central-1.",
+            "Migrated staging cluster to ca-central-1.",
+        ),
+        (
+            "Lesson (incident review): Lockfiles",
+            "Lesson (incident review): Never copy node_modules across worktrees.",
+            "Never copy node_modules across worktrees.",
+        ),
+    ]
+    for title, body, expected_prefix in cases:
+        preview = _suggestion_preview(title, body)
+        assert preview.startswith(expected_prefix), (title, preview)
+        assert len(preview) <= 96
+
+    # 2. Genuine topic prefixes and ``<Topic> (<qualifier>):`` / ``User preference on ...:``
+    # titles MUST stay untouched.
+    untouched = [
+        "Minerva QA: Staging uses ca-central-1 and deploys run Tuesdays",
+        "Radient stack: Go API backed by Postgres and Redis",
+        "Minerva (prod-2): API runs in ca-central-1",
+        "Postgres (staging): port 5432 on internal subnet",
+        "Radient (staging): Go API backed by Postgres",
+        "Passport (Canadian): renew before March 2027",
+        "Docker (macOS): use Colima instead of Docker Desktop",
+        "User preference on coffee: dark roast beans only",
+        "User note about Elara: lives in Dunedin, New Zealand",
+    ]
+    for topic in untouched:
+        assert _suggestion_preview(topic, topic) == topic, topic
+
+    # 3. Short distinct labels (<32 chars) append a body snippet (stripping any verbose
+    # preamble from the body first); redundant prefixes do not double-prefix.
+    enriched = _suggestion_preview(
+        "Personal memory boundaries",
+        "Global memory is only for durable personal facts, never task progress.",
+    )
+    assert enriched.startswith("Personal memory boundaries — Global memory")
+    assert len(enriched) <= 100
+    enriched_clean_body = _suggestion_preview(
+        "Keychain policy",
+        "Operator decision (2026-11-15, Damian): Keep Keychain signing without Touch ID.",
+    )
+    assert enriched_clean_body == "Keychain policy — Keep Keychain signing without Touch ID."
+    assert (
+        _suggestion_preview("Mercury deployment", "Mercury deployment proof docs/proof.md")
+        == "Mercury deployment"
+    )
+    # Case 3 fallback normalizes Unicode line separators before ``ensure_ascii=False``.
+    norm_fallback = _suggestion_preview(
+        "Long descriptive topic title\u2028spanning two lines\u2029here",
+        "Long descriptive topic title spanning two lines here",
+    )
+    assert "\u2028" not in norm_fallback and "\u2029" not in norm_fallback
+
+    # 4. End-to-end ``search(suggest=True)`` populates ``preview`` and respects 180 tokens,
+    # while ``suggest_line`` stays backwards-compatible when ``preview`` is absent.
+    store.put(
+        "global",
+        {
+            "title": "Operator directive (2026-11-15, Damian): Keychain policy",
+            "body": "Operator directive (2026-11-15, Damian): Keep Keychain flow for "
+            "Kestrel desktop without Secure-Enclave re-key.",
+            "tags": ["kestrel", "keychain", "policy"],
+        },
+    )
+    items = store.search("Kestrel keychain policy", tokens=SUGGESTION_TOKENS, limit=3, suggest=True)
+    assert len(items) == 1
+    assert items[0]["preview"].startswith("Keep Keychain flow for Kestrel desktop")
+    rendered = suggestion_block(suggest_line(items[0]))
+    assert "Keep Keychain flow for Kestrel desktop" in rendered
+    assert "Operator directive" not in rendered
+    assert count_text_tokens(rendered) <= SUGGESTION_TOKENS
+
+    legacy_item = {
+        "id": "abc",
+        "scope": "global",
+        "title": "Plain title",
+        "status": "active",
+    }
+    assert '"Plain title"' in suggest_line(legacy_item)
