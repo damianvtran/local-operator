@@ -596,6 +596,55 @@ def test_system_md_never_lets_authorization_reach_a_destructive_step_by_implicat
     assert "Fix it and report it when the fix is reversible; ask first when it is not" in text
 
 
+def test_system_md_domain_expert_autonomy_rides_ask_arm_only() -> None:
+    """Domain-expert autonomy, passive-click brake, and zero-legwork-offload
+    guidance live inside ``{{#if has_ask}}`` so top-level ask-holding sessions
+    get them while child subagents (which never hold ``ask``) pay 0 extra wire
+    tokens."""
+    top = " ".join(render_template("system.md", {"has_ask": True, "no_ask": False}).split())
+    for phrase in (
+        "You are the domain expert",
+        "consult specialist subagents",
+        "clearly right and reversible, decide and act",
+        "never ask for a passive click",
+        "Never offload legwork",
+        "naming apps/service accounts/owners",
+        "launch interactive auth yourself and hand off only an unavoidable browser/2FA click",
+    ):
+        assert phrase in top
+
+    child = " ".join(render_template("system.md", {"has_ask": False, "no_ask": True}).split())
+    for phrase in (
+        "You are the domain expert",
+        "passive click",
+        "Never offload legwork",
+        "launch interactive auth yourself",
+    ):
+        assert phrase not in child
+
+
+def test_team_manager_preamble_carries_domain_expert_autonomy_and_zero_offload() -> None:
+    """Custom team managers skip ``manager.md``, so ``Team.manager_preamble``
+    must carry specialist-consultation, zero passive-click, and zero legwork
+    guidance directly."""
+    from datetime import datetime, timezone
+
+    from local_operator.teams import Team
+
+    team = Team(
+        id="12345678-1234-1234-1234-123456789099",
+        name="autonomy-check",
+        manager="custom-lead",
+        created_date=datetime.now(timezone.utc),
+    )
+    preamble = team.manager_preamble()
+    assert "domain experts" in preamble
+    assert "`architect`" in preamble and "`designer`" in preamble and "`scout`" in preamble
+    assert "passive-click confirmations" in preamble
+    assert "naming apps/service accounts/owners" in preamble
+    assert "legwork/manual QA" in preamble
+
+
 def test_compaction_summary_renders_optional_sections() -> None:
     full = render_template(
         "compaction_summary.md",

@@ -2193,21 +2193,22 @@ class AskQuestion(BaseModel):
 
     id: str = Field(
         min_length=1,
-        description="Short stable key for this question; the answer is reported under it.",
+        description="Stable key for this question.",
     )
-    question: str = Field(min_length=1, description="The question, as one sentence.")
+    question: str = Field(
+        min_length=1,
+        description="One-sentence plain-language question (no jargon).",
+    )
     options: list[AskOption] = Field(
         default_factory=list,
-        description="Answers to pick from. Required unless secret is true.",
+        description="Choices (min 2; empty if secret).",
     )
-    multi: bool = Field(
-        default=False, description="True lets the user pick several options instead of one."
-    )
+    multi: bool = Field(default=False, description="Allow multiple selections.")
     recommended: int | list[int] | None = Field(
         default=None,
         description=(
-            "0-based index you recommend (multi-select: a list, best first); "
-            "moved to top, badged, not ticked."
+            "Recommended 0-based index (list if multi); hoisted/badged. "
+            "If clearly right & reversible, act — don't ask."
         ),
     )
     # Derived, never authored: see the comment above the class.
@@ -2215,16 +2216,12 @@ class AskQuestion(BaseModel):
     secret: bool = Field(
         default=False,
         description=(
-            "Request a credential instead of a choice. The answer is stored in "
-            "session memory under this question's id and only the key name is returned."
+            "Masked credential input (check `secret` store first; stored under `id`, value hidden)."
         ),
     )
     persist: bool = Field(
         default=False,
-        description=(
-            "With secret=true, ALSO save the answer to the operator's encrypted "
-            "long-term store so it outlives this session (leave it off for a one-off)."
-        ),
+        description="With secret=true, also save to encrypted long-term store.",
     )
 
     # A SUGGESTED terminal command for the user (e.g. `glab auth login`), so a
@@ -2242,8 +2239,7 @@ class AskQuestion(BaseModel):
         default=None,
         max_length=ASK_COMMAND_MAX_CHARS,
         description=(
-            "Optional one-line shell command for the user to run; the app offers "
-            "it in a terminal. Include cd if the directory matters."
+            "One-line command ONLY when you cannot run/launch it yourself. " "Include cd if needed."
         ),
     )
     # WHICH DEVICE the command is for. The desktop's terminal is a node-pty on
@@ -2260,8 +2256,8 @@ class AskQuestion(BaseModel):
     command_target: Literal["agent", "user"] | None = Field(
         default=None,
         description=(
-            "Where it must run: 'agent' (default: your machine) or 'user' (their "
-            "own computer). One-click run is offered only on the right device."
+            "Target: 'agent' (default) or 'user' (their box); "
+            "one-click run only on right device."
         ),
     )
 
