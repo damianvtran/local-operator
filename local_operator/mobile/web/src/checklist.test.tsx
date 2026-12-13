@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 import {act, cleanup, fireEvent, render, screen, waitFor} from "@testing-library/react";
 import {afterEach, expect, it, vi} from "vitest";
-import {checklistMarkers, createChecklist, type ChecklistState} from "./checklist";
+import {ChecklistContext, checklistMarkers, createChecklist, type ChecklistState} from "./checklist";
 import {Transcript} from "./components/transcript";
+import {AssistantContent} from "./components/inline-ui";
 import type {TranscriptEntry} from "./types";
 
 const text = "# Packing list\n- [ ] Tea\n- [x] Coffee\n- [X] Coffee\n  - [ ] **Cup** [link](https://example.test)\n- bullet\n\n```md\n- [ ] Code\n```\n- [ ] 🍵";
@@ -83,4 +84,67 @@ it("restores the confirmed choice on a failed press and leaves an older relay re
 	await act(async () => {await vi.advanceTimersByTimeAsync(4500);});
 	expect(absent).toHaveBeenCalledOnce();
 	expect((screen.getByRole("checkbox", {name:"Tea"}) as HTMLInputElement).disabled).toBe(true);
+});
+
+// Physical indices and FNV stamps from the owner's CommonMark projection.
+it.each([
+	{"text": "- ```md\n  - [x] ExampleInItem\n  ```\n- [ ] RealItem", "labels": ["RealItem"], "source": "a35b6a98"},
+	{"text": "- normal\n\n      - [x] indented_example\n\n- [ ] Actual", "labels": ["Actual"], "source": "6bd8bde1"},
+	{"text": "- [ ] Parent\n  continuation\n    - [ ] Nested", "labels": ["Parent", "Nested"], "source": "367eb71c"},
+	{"text": "    - [ ] Example\n\n- [ ] Work", "labels": ["Work"], "source": "6ab4e564"},
+])('only binds actual list items for $source', async ({text, labels, source}) => {
+	const send = vi.fn();
+	vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+		if (init.body) send(JSON.parse(String(init.body)));
+		return Response.json({revision:0,items:{}});
+	}));
+	render(<Transcript pid="aaaaaaaaaaa1" entries={[{...entry("answer"), text}]} />);
+	const boxes = screen.getAllByRole("checkbox") as HTMLInputElement[];
+	expect(boxes.map(b => b.closest("label")?.textContent?.trim())).toEqual(labels);
+	await waitFor(() => expect(boxes[0].disabled).toBe(false));
+	fireEvent.click(boxes.at(-1)!);
+	expect(send).toHaveBeenCalledWith({message_id:"answer", index:1, source, checked:true, expected_revision:0});
+});
+
+it("reports one unavailable first read, then keeps the last good state and allows writes through poll errors", async () => {
+	vi.useFakeTimers();
+	let reads = 0;
+	const send = vi.fn();
+	vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+		if (init.body) send(JSON.parse(String(init.body)));
+		else if (++reads !== 2) return Response.json({}, {status:503});
+		return Response.json({revision:2,items:{first:{0:{checked:true,revision:2,source:"1a9c9c70"}}}});
+	}));
+	render(<Transcript pid="aaaaaaaaaaa1" entries={[entry("first"),entry("second")]} />);
+	const box = screen.getAllByRole("checkbox", {name:"Tea"})[0] as HTMLInputElement;
+	await act(async () => vi.advanceTimersByTimeAsync(0));
+	expect(box.disabled).toBe(true);
+	expect(screen.getAllByRole("status")).toHaveLength(1);
+	await act(async () => vi.advanceTimersByTimeAsync(4500));
+	expect(reads).toBe(4);
+	expect(screen.queryByRole("alert")).toBeNull();
+	expect(screen.queryByRole("status")).toBeNull();
+	expect(box.disabled).toBe(false);
+	expect(box.checked).toBe(true);
+	await act(async () => {fireEvent.click(box);});
+	expect(send).toHaveBeenCalledWith(expect.objectContaining({checked:false, expected_revision:2}));
+});
+
+it("keeps the whole-answer stamp and candidate index after an inline widget", async () => {
+	const send = vi.fn();
+	const store = createChecklist(async change => {
+		if (change) send(change);
+		return {revision:0,items:{}};
+	});
+	render(<ChecklistContext.Provider value={store}>
+		<AssistantContent text="fallback" messageId="answer" overlay={[
+			{kind:"markdown",text:"    - [ ] Example\n"},
+			{kind:"ui",value:{type:"table",title:"Grid",columns:["A"],rows:[[1]]}},
+			{kind:"markdown",text:"\n- [ ] Work"},
+		]} />
+	</ChecklistContext.Provider>);
+	const box = screen.getByRole("checkbox") as HTMLInputElement;
+	await waitFor(() => expect(box.disabled).toBe(false));
+	await act(async () => {fireEvent.click(box);});
+	expect(send).toHaveBeenCalledWith(expect.objectContaining({source:"6ab4e564",index:1}));
 });

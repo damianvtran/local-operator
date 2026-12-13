@@ -1885,7 +1885,10 @@ def project_settled_rows(
             if role == "tool":
                 continue  # already rendered beside the call that asked for it
             text = getattr(message, "text", "") or ""
-            text = text.strip() if isinstance(text, str) else ""
+            if not isinstance(text, str):
+                text = ""
+            elif role != "assistant":
+                text = text.strip()
             if role == "user":
                 # A hub steer persists as a user-role row whose text is the
                 # model envelope. The producer marks it with the typed facts in
@@ -2114,11 +2117,8 @@ def project_settled_rows(
             # inherit the open-on-settle flag.
             bang_pending = self._replay_bang_pending
             self._replay_bang_pending = False
-            # Through the shared helper even though this loop already
-            # stripped: the DECISION about what an assistant row shows is the
-            # thing both surfaces must read from one place. Leaving it as a
-            # bare truthiness test here is what let the phone's own bare test
-            # drift — the helper is only load-bearing if both hosts call it.
+            # Project the untrimmed source before normalizing row padding:
+            # leading columns can distinguish example code from a live task.
             if getattr(message, "_inline_ui_source_version", None) == 1:
                 text = terminal_inline_ui(text, streaming=False)
             elif overlay := getattr(message, "_inline_ui_overlay", None):
@@ -2146,7 +2146,8 @@ def project_settled_rows(
                 has_tool_calls=bool(tool_calls),
             )
             hidden = hide_narration and narration
-            if assistant_row_text(text) and not hidden:
+            text = assistant_row_text(text)
+            if text and not hidden:
                 block = AssistantBlock()
                 block.completion_anchor_id = str(getattr(message, "id", ""))
                 # Before `update_text`: this block authors its rows through the

@@ -1,4 +1,4 @@
-import { createContext, useContext, useSyncExternalStore } from "react";
+import { createContext, useCallback, useId, useContext, useSyncExternalStore } from "react";
 
 export type ChecklistMarker = {
 	message_id: string;
@@ -25,30 +25,64 @@ export type ChecklistState = {
 // lines across the whole answer, including examples. Only return actionable
 // lines to the list renderer; the owner independently checks CommonMark.
 const newline = /\r\n?|\n/;
-const indentation = /^(?: {4}|\t)/;
 const trimPadding = /^[ \t]+|[ \t]+$/g;
 const marker = /^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+\[([ xX])\](?:[ \t]+|$)/;
-const fence = /^[ \t]*(`{3,}|~{3,})(.*)$/;
-const list = /^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+/;
+const indent = /^[ \t]*/;
+const fence = /^(`{3,}|~{3,})(.*)$/;
+const list = /^([-*+]|[0-9]{1,9}[.)])([ \t]+|$)/;
+function columns(padding: string, column = 0) {
+	for (const ch of padding) column += ch === "\t" ? 4 - (column % 4) : 1;
+	return column;
+}
+
+// The phone's lightweight Markdown renderer flattens lists. Track their
+// content columns, not just the preceding line: continuations and blank
+// lines retain the parent, and code is indented four columns *within* it.
+function listContext() {
+	const parents: number[] = [];
+	let open = "";
+	return (raw: string) => {
+		const padding = indent.exec(raw)?.[0] ?? "";
+		const column = columns(padding);
+		const body = raw.slice(padding.length);
+		if (!body) return false;
+		while (column < (parents.at(-1) ?? 0)) {
+			parents.pop();
+			open = ""; // A fence cannot outlive its list item.
+		}
+		if (column - (parents.at(-1) ?? 0) >= 4) return false;
+		if (open) {
+			const delimiter = fence.exec(body);
+			if (delimiter?.[1]?.startsWith(open) && !delimiter[2]?.trim()) open = "";
+			return false;
+		}
+		const prefix = list.exec(body);
+		if (prefix) {
+			const after = column + (prefix[1]?.length ?? 0);
+			const width = columns(prefix[2] ?? "", after) - after;
+			// More than four spaces after a bullet start indented code.
+			parents.push(after + (width > 0 && width <= 4 ? width : 1));
+			if (width > 4) return false;
+		}
+		const delimiter = fence.exec(body.slice(prefix?.[0].length ?? 0));
+		if (delimiter && !(delimiter[1]?.startsWith("`") && delimiter[2]?.includes("`"))) {
+			open = delimiter[1] ?? "";
+		}
+		return !!prefix;
+	};
+}
+
 export function checklistMarkers(message_id: string, text: string) {
 	const tasks = new Map<number, ChecklistMarker>();
 	if (!text.includes("[")) return tasks;
 	let stamp = 2166136261;
 	let index = 0;
-	let open = "";
-	let inList = false;
+	const inList = listContext();
 	for (const [line, raw] of text.split(newline).entries()) {
-		const delimiter = fence.exec(raw);
-		if (delimiter) {
-			const run = delimiter[1] ?? "";
-			if (!open) open = run;
-			else if (run.startsWith(open) && !delimiter[2]?.trim()) open = "";
-		}
-		const indented = indentation.test(raw);
-		if (!indented && raw.trim()) inList = !open && list.test(raw);
+		const eligible = inList(raw);
 		const match = marker.exec(raw);
 		if (!match) continue;
-		if (!open && (!indented || inList)) {
+		if (eligible) {
 			tasks.set(line, {
 				message_id,
 				index,
@@ -82,6 +116,7 @@ export function createChecklist(
 	let reading = false;
 	let status: "loading" | "ready" | "failed" | "unsupported" = "loading";
 	const listeners = new Set<() => void>();
+	const mounted = new Set<string>();
 	const pending = new Map<string, boolean>();
 	const failed = new Set<string>();
 	const key = (m: ChecklistMarker) => `${m.message_id}:${m.index}:${m.source}`;
@@ -110,13 +145,20 @@ export function createChecklist(
 			if (code === 404 || code === 405 || code === 409) {
 				status = "unsupported";
 				clearInterval(timer);
-			} else status = "failed";
+			} else if (status === "loading") {
+				status = "failed";
+			} else {
+				// Background read failures must not revoke a good snapshot or
+				// masquerade as write failures. The next poll still retries.
+				return;
+			}
 			notify();
 		} finally {
 			reading = false;
 		}
 	}
-	function subscribe(listener: () => void) {
+	function subscribe(listener: () => void, id?: string) {
+		if (id) mounted.add(id);
 		listeners.add(listener);
 		if (listeners.size === 1 && status !== "unsupported") {
 			void refresh();
@@ -124,6 +166,7 @@ export function createChecklist(
 		}
 		return () => {
 			listeners.delete(listener);
+			if (id && mounted.delete(id) && status === "failed") notify();
 			if (!listeners.size) clearInterval(timer);
 		};
 	}
@@ -164,7 +207,9 @@ export function createChecklist(
 		subscribe,
 		toggle,
 		checked,
-		status: () => status,
+		// Only the first mounted item reports an unavailable initial read.
+		// It need not be occurrence zero (code, quotes or a virtualized page).
+		status: (id?: string) => status === "failed" && id && mounted.values().next().value !== id ? "loading" : status,
 		failed: (m: ChecklistMarker) => failed.has(key(m)),
 	};
 }
@@ -176,8 +221,10 @@ const noop = () => () => {};
 export function useChecklistItem(task: ChecklistMarker) {
 	const store = useContext(ChecklistContext);
 	const snapshot = () => store?.checked(task) ?? task.initial;
-	const readStatus = () => store?.status() ?? "unsupported";
-	const status = useSyncExternalStore(store?.subscribe ?? noop, readStatus, readStatus);
+	const id = useId();
+	const subscribe = useCallback((listener: () => void) => store?.subscribe(listener, id) ?? noop(), [store, id]);
+	const readStatus = () => store?.status(id) ?? "unsupported";
+	const status = useSyncExternalStore(subscribe, readStatus, readStatus);
 	const error = () => store?.failed(task) ?? false;
 	const checked = useSyncExternalStore(
 		store?.subscribe ?? noop,
@@ -187,7 +234,8 @@ export function useChecklistItem(task: ChecklistMarker) {
 	const failed = useSyncExternalStore(store?.subscribe ?? noop, error, error);
 	return {
 		checked,
-		failed: failed || (status === "failed" && task.index === 0),
+		failed,
+		retrying: status === "failed",
 		toggle: store && status === "ready" ? () => void store.toggle(task) : undefined,
 	};
 }

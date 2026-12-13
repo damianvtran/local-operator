@@ -51381,7 +51381,7 @@ class OperatorApp(App[None]):
         if not self._focus_is_claimed():
             tasks = self._transcript_view().checklists
             if tasks:
-                tasks.move()
+                tasks.focus_task()
 
     def action_transcript_home(self) -> None:
         """``ctrl+home`` — take the transcript to its oldest row (UX1, U2).

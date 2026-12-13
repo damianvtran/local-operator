@@ -31,8 +31,13 @@ TEXT = """# Packing list
 ```"""
 
 
+SESSION_ID = "a123456789bc"
+
+
 class Session(FakeSession):
-    session_id = "a123456789bc"
+    @property
+    def session_id(self) -> str:
+        return SESSION_ID
 
 
 def frame(block: AssistantBlock) -> list[str]:
@@ -43,7 +48,7 @@ def frame(block: AssistantBlock) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_click_then_keyboard_and_resume_keep_original_source() -> None:
-    directory = config_dir() / "sessions" / Session.session_id
+    directory = config_dir() / "sessions" / SESSION_ID
     message = Message.assistant(TEXT, id="answer")
     transcript = Transcript(directory)
     await transcript.append_message(message)
@@ -95,6 +100,26 @@ async def test_click_then_keyboard_and_resume_keep_original_source() -> None:
         assert revision.checked == {}
         assert original.text() == revision.text() == TEXT
         assert original.checklist is not None
+
+        def highlighted(block: AssistantBlock) -> list[int]:
+            rows = frame(block)
+            active = []
+            for task in block.tasks.values():
+                y = block.task_row(task.index)
+                x = next(i for i, c in enumerate(rows[y]) if c in "○✓")
+                if block.get_style_at(x, y).reverse:
+                    active.append(task.index)
+            return active
+
+        await pilot.press("alt+l")
+        assert (highlighted(original), highlighted(revision)) == ([], [0])
+        await pilot.press("up")
+        assert (highlighted(original), highlighted(revision)) == ([3], [])
+        await pilot.press("up")
+        assert highlighted(original) == [2]
+        await pilot.press("tab")
+        assert app.query_one(Editor).has_focus
+        assert (highlighted(original), highlighted(revision)) == ([], [])
         task = next(iter(original.tasks.values()))
         checklist.update(
             directory,
@@ -106,3 +131,34 @@ async def test_click_then_keyboard_and_resume_keep_original_source() -> None:
         await pilot.pause()
         assert original.checked == {1: False}
         assert original.text() == TEXT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text, indices",
+    [
+        ("    - [ ] Example\n\n- [ ] Work", [1]),
+        ("  - [ ] Parent\n    continuation\n      - [ ] Work", [0, 1]),
+        ("<reply-to>Old plan\n- [ ] Tea\n</reply-to>\n\n- [ ] Work", [0, 1]),
+    ],
+)
+async def test_checklist_identity_on_live_and_replayed_examples(
+    text: str, indices: list[int]
+) -> None:
+    for replay in (False, True):
+        session = Session()
+        if replay:
+            session._history = [Message.assistant(text, id="example")]
+        app = OperatorApp(_async_factory(session))
+        async with app.run_test(size=(100, 36)) as pilot:
+            await await_booted(app, pilot)
+            if not replay:
+                app.post_message(AssistantMessageStart())
+                app.post_message(AssistantDelta(text))
+                app.post_message(AssistantMessageEnd(text, "example", stop_reason="stop"))
+                await pilot.pause()
+            block = app.query_one(AssistantBlock)
+            assert block.text() == text
+            assert block.tasks == checklist.markers(text)
+            assert [task.index for task in block.tasks.values()] == indices
+            assert "○ Work" in frame(block)[block.task_row(1)]

@@ -33,11 +33,12 @@ class _TaskItem(ListItem):
     index: int
     checked: bool
     focused: bool
+    hovered: bool
 
     @classmethod
     def create(cls, markdown: Markdown, token: Token) -> _TaskItem:
         item = cls()
-        item.index, item.checked, item.focused = token.meta["task"]
+        item.index, item.checked, item.focused, item.hovered = token.meta["task"]
         return item
 
     def render_number(
@@ -48,8 +49,11 @@ class _TaskItem(ListItem):
     def render_bullet(self, console: Console, options: ConsoleOptions) -> RenderResult:
         meta = {"task": self.index}
         box = Style(
-            color=semantic_color("accent" if self.checked or self.focused else "muted"),
+            color=semantic_color(
+                "accent" if self.checked or self.focused or self.hovered else "muted"
+            ),
             reverse=self.focused,
+            underline=self.hovered and not self.focused,
             bold=True,
             meta=meta,
         )
@@ -59,13 +63,15 @@ class _TaskItem(ListItem):
             meta=meta,
         )
         lane = options.update(width=max(1, options.max_width - 4))
-        for i, child in enumerate(self.elements):
+        for i, child in enumerate(self.elements.__iter__()):
             # Only the first paragraph belongs to this hit target. A nested
             # list has its own style and action, and links keep theirs too.
             own = i == 0 and isinstance(child, Paragraph)
             for j, row in enumerate(console.render_lines(child, lane, style=self.style, pad=False)):
                 if own and j == 0:
-                    yield Segment("  ✓ " if self.checked else "  ○ ", box)
+                    yield Segment("  ")
+                    yield Segment("✓" if self.checked else "○", box)
+                    yield Segment(" ")
                 else:
                     yield Segment("    ")
                 for segment in row:
@@ -82,7 +88,11 @@ class TaskMarkdown(Markdown):
     elements = {**Markdown.elements, "task_open": _TaskItem}
 
     def decorate(
-        self, tasks: dict[int, checklist.Marker], checked: dict[int, bool], focused: int | None
+        self,
+        tasks: dict[int, checklist.Marker],
+        checked: dict[int, bool],
+        focused: int | None,
+        hovered: int | None,
     ) -> None:
         for i, token in enumerate(self.parsed):
             if token.type != "list_item_open" or not token.map:
@@ -102,6 +112,7 @@ class TaskMarkdown(Markdown):
                 task.index,
                 checked.get(task.index, task.initial),
                 focused == task.index,
+                hovered == task.index,
             )
 
 
@@ -196,7 +207,7 @@ class ChecklistSession:
                 if self.active():
                     block.notify(_t(tui_transcript.checklist_failed()), severity="error")
 
-    def move(self, block: AssistantBlock | None = None, delta: int = 1) -> None:
+    def focus_task(self, block: AssistantBlock | None = None, delta: int = 1) -> None:
         # The query gives visual order, not insertion order (older pages are
         # prepended). Do not walk through a collapsed group or a child page.
         from local_operator.tui.widgets.assistant import AssistantBlock
@@ -215,8 +226,10 @@ class ChecklistSession:
             row = rows[-1]
             index = next(iter(row.tasks.values())).index
         row.task_cursor = index
-        row.focus(scroll_visible=False)
-        row.repaint_tasks()
+        if row.has_focus:
+            row.repaint_tasks()
+        else:
+            row.focus(scroll_visible=False)
         self.view.scroll_to_region(
             Region(0, row.virtual_region.y + row.task_row(index), 1, 1), animate=False
         )

@@ -88,6 +88,16 @@ def test_simultaneous_changes_survive_restart_and_retries(directory):
     assert b"Coffee" not in (directory / "checklist.json").read_bytes()
 
 
+def test_checklist_travels_in_the_session_copy_set(tmp_path: Path) -> None:
+    from local_operator.network import sync
+
+    session_id = "a123456789bc"
+    directory = sync.session_dir(tmp_path, session_id)
+    directory.mkdir(parents=True)
+    (directory / checklist._FILE).write_text(checklist.State().model_dump_json())
+    assert sync.copy_set(tmp_path, session_id) == [checklist._FILE]
+
+
 def test_rejects_foreign_stale_and_example_changes(directory):
     for message in ("missing", "question"):
         with pytest.raises(KeyError):

@@ -1109,7 +1109,10 @@ class AssistantBlock(TranscriptBlock):
         if self.tasks:
             markdown = task_ui.TaskMarkdown(autolink_bare_urls(decorated))
             markdown.decorate(
-                self.tasks, self.checked, self.task_cursor if self.has_focus else self._task_hover
+                self.tasks,
+                self.checked,
+                self.task_cursor if self.has_focus else None,
+                self._task_hover,
             )
             return markdown
         return _markdown(decorated)
@@ -1253,10 +1256,10 @@ class AssistantBlock(TranscriptBlock):
             self._task_hover = None
             self.repaint_tasks()
 
-    def on_focus(self) -> None:
-        self.repaint_tasks()
-
-    def on_blur(self) -> None:
+    def watch_has_focus(self, has_focus: bool) -> None:
+        # Textual calls on_focus/on_blur before updating the reactive flag.
+        # Paint from the committed value, including when focus leaves the row.
+        super().watch_has_focus(has_focus)
         self.repaint_tasks()
 
     def on_key(self, event: events.Key) -> None:
@@ -1265,7 +1268,7 @@ class AssistantBlock(TranscriptBlock):
         if event.key in ("space", "enter"):
             self.run_worker(self.checklist.toggle(self, self.task_cursor))
         elif event.key in ("up", "down"):
-            self.checklist.move(self, -1 if event.key == "up" else 1)
+            self.checklist.focus_task(self, -1 if event.key == "up" else 1)
         elif event.is_printable:
             # focus() is deferred; testing has_focus here drops the first
             # character of a draft typed while navigating the checklist.

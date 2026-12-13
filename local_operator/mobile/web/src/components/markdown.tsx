@@ -705,7 +705,7 @@ function parseMarkdown(text: string, previous: ParsedMarkdown | null): Block[] {
 type ChecklistProps = { tasks?: ReadonlyMap<number, ChecklistMarker>; start?: number };
 
 function TaskItem({ task, children }: { task: ChecklistMarker; children: ReactNode }) {
-	const { checked, toggle, failed } = useChecklistItem(task);
+	const { checked, toggle, failed, retrying } = useChecklistItem(task);
 	return <>
 		<label className="group flex min-h-12 cursor-pointer items-start gap-2.5 py-3 ps-4" onClickCapture={event => {
 			const selection = window.getSelection();
@@ -718,7 +718,8 @@ function TaskItem({ task, children }: { task: ChecklistMarker; children: ReactNo
 			</span>
 			<span className={cn("min-w-0 flex-1 select-text motion-safe:transition-colors", checked && "text-ink-muted line-through decoration-ink-dim decoration-1")}>{children}</span>
 		</label>
-		{failed && <span role="alert" className="text-meta text-danger">{messageRuntime.t("relay.transcript.checklist_failed")}</span>}
+		{retrying && <span role="status" className="block ps-[2.875rem] text-meta text-ink-muted">{messageRuntime.t("relay.health.reconnecting")}</span>}
+		{failed && <span role="alert" className="block ps-[2.875rem] text-meta text-danger">{messageRuntime.t("relay.transcript.checklist_failed")}</span>}
 	</>;
 }
 
