@@ -260,7 +260,9 @@ class HarnessImportService:
                     # A standalone listing needs the caveat on each window. Lift
                     # it only here, after selection: an archive-level warning at
                     # scan time would signal an incomplete discovery inventory.
-                    session.warnings.remove(warning.message)
+                    session.warnings = [
+                        message for message in session.warnings if message != warning.message
+                    ]
                     caveat = ImportWarning(warning.source, "", warning.code, warning.message)
                 else:
                     warnings.append(warning)
