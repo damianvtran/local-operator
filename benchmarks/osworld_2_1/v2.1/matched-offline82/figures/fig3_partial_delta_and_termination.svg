@@ -2268,7 +2268,7 @@ z
    </g>
    <g id="text_23">
     <!-- t025† -->
-    <g style="fill: #334155" transform="translate(384.555465 79.237164) scale(0.073 -0.073)">
+    <g style="fill: #334155" transform="translate(369.367074 79.237164) scale(0.073 -0.073)">
      <defs>
       <path id="DejaVuSans-Bold-15" d="M 1844 884 
 L 3897 884 
@@ -6287,7 +6287,7 @@ L 416.541891 382.958437
 L 416.541891 377.358437 
 L 400.541891 377.358437 
 z
-" style="fill: #cbd5e1"/>
+" style="fill: #cbd5e1; stroke: #64748b; stroke-width: 0.7; stroke-linejoin: miter"/>
    </g>
    <g id="text_75">
     <!-- Tied (Δ = 0) -->

@@ -38,6 +38,7 @@ import argparse
 import hashlib
 import json
 import math
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -111,17 +112,17 @@ PILOT_M20_REF = {
 GEN1_K2_REF = {
     "sonnet55": {
         "n": 164,
-        "ratio": 0.902181,
-        "ci_lo": 0.762987,
-        "ci_hi": 1.038353,
-        "wilcoxon_p": 0.004538,
-        "perm_p": 0.155037,
+        "ratio": 0.902180,
+        "ci_lo": 0.763031,
+        "ci_hi": 1.037583,
+        "wilcoxon_p": 0.004533,
+        "perm_p": 0.154997,
     },
     "sol62": {
         "n": 164,
-        "ratio": 0.928141,
-        "ci_lo": 0.774576,
-        "ci_hi": 1.099114,
+        "ratio": 0.928140,
+        "ci_lo": 0.774567,
+        "ci_hi": 1.099344,
         "wilcoxon_p": 0.0000224,
         "perm_p": 0.403152,
     },
@@ -437,7 +438,9 @@ def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
 
         expected_cohort = "exposed_dev_20" if tid in set(exposed_20) else "unexposed_62"
         assert ep["cohort"] == expected_cohort, (key, ep["cohort"], expected_cohort)
+        assert len(ep["pair_order"]) == 2, (key, ep["pair_order"])
         assert ep["pair_order"][0] == ("lop" if ep["lop_first"] else PEER_HARNESS[fam])
+        assert ep["pair_order"][1] == (PEER_HARNESS[fam] if ep["lop_first"] else "lop")
         prev_lf = wave_lop_first[(fam, blk)].get(tid)
         if prev_lf is not None:
             assert prev_lf == ep["lop_first"], f"Mismatched pair order inside {fam} B{blk} {tid}"
@@ -463,6 +466,12 @@ def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             ep["wire_served_models"],
         )
         assert ep["ok_requests"] > 0 and ep["priced_requests"] >= ep["ok_requests"], key
+        assert ep["requests"] == ep["ok_requests"] + ep["failed_requests"], (
+            key,
+            ep["requests"],
+            ep["ok_requests"],
+            ep["failed_requests"],
+        )
         assert (
             ep["fresh_input_tokens"]
             + ep["cached_input_tokens"]
@@ -1086,7 +1095,7 @@ def compute_summary(
             "block_2_bonferroni_2model_alpha": OBF_BLOCK2_BONF,
             "block_3_final_nominal_alpha": OBF_BLOCK3_ALPHA,
             "block_3_final_bonferroni_2model_alpha": OBF_BLOCK3_BONF,
-            "exact_trivariate_nominal_alpha": 0.049364,
+            "exact_trivariate_nominal_alpha": 0.049366,
             "exact_trivariate_bonf_per_model_alpha": 0.024811,
             "exact_two_model_union_bound": 0.049622,
             "bonferroni_comparison_rule": (
@@ -1554,7 +1563,7 @@ def render_figures(
             c_teal,
         ),
         (
-            "Cross-Model · Unexp-62 (372p)†",
+            "Cross-Model · Unexposed-62 (372p)†",
             summary["cross_model_secondary"]["pooled_unexposed62_itt"],
             c_teal,
         ),
@@ -1626,7 +1635,7 @@ def render_figures(
                     c_pos if sig_w else c_neu,
                     "bold" if sig_w else "normal",
                 ),
-                ("|", "#94a3b8", "normal"),
+                ("|", "#475569", "normal"),
                 (
                     f"P={fmt_p(pp_val)} ({sig_stars(pp_val)})",
                     c_pos if sig_p else c_neu,
@@ -1664,13 +1673,15 @@ def render_figures(
     )
     fig.text(
         0.5,
-        0.014,
+        0.012,
         "Error bars: 95% task-cluster bootstrap CIs (10k draws, seed=20261213). "
-        "Row colors (C–D): blue=Sonnet, orange=Sol, purple=Exposed-20, teal=Cross-Model.\n"
-        "Unadjusted two-sided stars: * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05 "
-        "(OBF K=3 final α₃ = 0.0445 / 0.0229 Bonf ×2). †Secondary cross-model pooling.",
+        "disc = discordant pairs (lop-only vs peer-only); "
+        "cPerm = cluster-paired permutation; cWilc = cluster-paired Wilcoxon.\n"
+        "Row colors (C–D): blue=Sonnet, orange=Sol, purple=Exposed-20, teal=Cross-Model. "
+        "Unadjusted two-sided stars: * p < 0.05, ** < 0.01, *** < 0.001, ns ≥ 0.05 "
+        "(OBF K=3 α₃=0.0445 / 0.0229 Bonf ×2). †Secondary pooling.",
         ha="center",
-        fontsize=8.0,
+        fontsize=7.8,
         color="#475569",
         linespacing=1.35,
     )
@@ -1764,14 +1775,14 @@ def render_figures(
         if fam == "sonnet55":
             annots = [
                 (1, "067", "t067 B1 (-$4.41)", (0, -42), "center", "top"),
-                (1, "079", "t079 B1 (-$1.58)", (-14, 14), "right", "bottom"),
-                (2, "047", "t047 B2 (1.0 vs 0.0)", (14, 22), "left", "bottom"),
+                (1, "079", "t079 B1 (-$1.58)", (-12, 20), "right", "bottom"),
+                (2, "047", "t047 B2 (1.0 vs 0.0)", (14, 10), "left", "bottom"),
                 (2, "081", "t081 B2", (10, 6), "left", "bottom"),
             ]
         else:
             annots = [
-                (3, "108", "t108 B3 (-$4.41,\nCodex >272k tier)", (6, -68), "center", "top"),
-                (2, "108", "t108 B2 (-$2.76)", (-4, -38), "center", "top"),
+                (3, "108", "t108 B3 (-$4.41,\nCodex >272k tier)", (-4, -52), "right", "top"),
+                (2, "108", "t108 B2 (-$2.76)", (-18, 62), "center", "bottom"),
                 (2, "048", "t048 B2 (0.83 vs\n0.67 wall timeout)", (-12, 12), "right", "bottom"),
             ]
         for blk_t, tid_t, txt, ofs, ha_mode, va_mode in annots:
@@ -1832,9 +1843,10 @@ def render_figures(
             f" | Tasks cheaper: {st_all['cost']['cheaper_tasks']}/82 "
             f"({st_all['cost']['cheaper_tasks_pct']:.1f}%)\n"
             f"Pooled R = {r_all:.3f}× [{_fmt_opt(f_lo)}, {_fmt_opt(f_hi)}]"
-            f" | cPerm p = {fmt_p(pp_val)} ({sig_stars(pp_val)}) Bonf×2={fmt_p(bonf_p)}\n"
+            f" | cPerm p = {fmt_p(pp_val)} ({sig_stars(pp_val)})"
+            f" | Bonf ×2 = {fmt_p(bonf_p)} ({sig_stars(bonf_p)})\n"
             f"Per-task cWilc p = {fmt_p(pw)} ({sig_stars(pw)})"
-            f" | Bonf×2 = {fmt_p(bonf_w)} ({sig_stars(bonf_w)})\n"
+            f" | Bonf ×2 = {fmt_p(bonf_w)} ({sig_stars(bonf_w)})\n"
             f"Unexposed-62 (186p): R = {st_unx['cost']['ratio_of_sums']:.3f}×"
             f" ({st_unx['cost']['pct_change']:+.1f}%) | "
             f"cPerm p = {fmt_p(unx_pp)} ({sig_stars(unx_pp)})"
@@ -1867,7 +1879,7 @@ def render_figures(
         0.5,
         0.902,
         "100% provider-reported OpenRouter billing across all 50,781 priced API calls "
-        "(0 proxy HTTP 400s, 0 spend-cap refusals, max residual 5.55e-17)",
+        "(0 proxy HTTP 400s, 0 spend-cap refusals, max per-request residual 5.55e-17)",
         ha="center",
         fontsize=8.6,
         color="#475569",
@@ -1876,7 +1888,7 @@ def render_figures(
         0.5,
         0.012,
         "Points below y = x indicate lower local-operator spend (green). Axes span $0.05–$10.00 "
-        "so all 246/246 pairs per model render with zero clipping.\n"
+        "(zero clipping). cPerm = cluster-paired permutation; cWilc = cluster-paired Wilcoxon.\n"
         "All 4 primary cost endpoints clear OBF K=3 final α₃ = 0.0445 and "
         "Bonferroni ×2 (raw p < 0.0229). "
         "Stars: * p < 0.05, ** p < 0.01, *** p < 0.001.",
@@ -1964,12 +1976,14 @@ def render_figures(
                     linewidth=0.65,
                     zorder=4,
                 )
+                x_ofs = 4 if idx_x < 4 else (-4 if idx_x >= 78 else 0)
+                ha_eval = "left" if idx_x < 4 else ("right" if idx_x >= 78 else "center")
                 ax.annotate(
                     f"t{tid}†",
                     xy=(idx_x, dv),
-                    xytext=(4 if idx_x < 4 else 0, -15 if dv <= 0 else 9),
+                    xytext=(x_ofs, -15 if dv <= 0 else 9),
                     textcoords="offset points",
-                    ha="left" if idx_x < 4 else "center",
+                    ha=ha_eval,
                     fontsize=7.3,
                     color="#334155",
                     fontweight="bold",
@@ -2059,17 +2073,27 @@ def render_figures(
     top_handles = [
         Patch(facecolor=c_pos, label="lop higher partial"),
         Patch(facecolor=c_neg, label="peer higher partial"),
-        Patch(facecolor="#cbd5e1", label="Tied (Δ = 0)"),
+        Patch(facecolor="#cbd5e1", edgecolor="#64748b", linewidth=0.7, label="Tied (Δ = 0)"),
         Patch(facecolor=c_slate, label="Contains upstream eval exception (t025† / t040†)"),
     ]
+    n_tot_eps = len(pairs) * 2
     n_eval_exc = len(summary["global_audit"]["unscored_evaluator_exceptions"])
-    n_wall_tot = sum(
-        1 for p in pairs for side in ("lop", "peer") if p[side]["status"] == "wall_timeout"
+    n_completed = sum(
+        1 for p in pairs for side in ("lop", "peer") if p[side]["status"] == "completed"
     )
+    n_wall_lop = sum(1 for p in pairs if p["lop"]["status"] == "wall_timeout")
+    n_wall_peer = sum(1 for p in pairs if p["peer"]["status"] == "wall_timeout")
+    n_wall_tot = n_wall_lop + n_wall_peer
     bot_handles = [
-        Patch(facecolor=c_teal, label="Completed (966/984)"),
-        Patch(facecolor="#b45309", label=f"Wall timeout 3600s ({n_wall_tot}/984; 0 lop, 7 peer)"),
-        Patch(facecolor=c_slate, label=f"Upstream eval exception† ({n_eval_exc}/984)"),
+        Patch(facecolor=c_teal, label=f"Completed ({n_completed}/{n_tot_eps})"),
+        Patch(
+            facecolor="#b45309",
+            label=(
+                f"Wall timeout 3600s ({n_wall_tot}/{n_tot_eps}; "
+                f"{n_wall_lop} lop, {n_wall_peer} peer)"
+            ),
+        ),
+        Patch(facecolor=c_slate, label=f"Upstream eval exception† ({n_eval_exc}/{n_tot_eps})"),
     ]
     fig.legend(
         handles=top_handles,
@@ -2111,8 +2135,8 @@ def render_figures(
     # =========================================================================
     # FIG 4: Wire Cost Decomposition + Pooled Ratio Forest + Wall Time + Requests
     # =========================================================================
-    fig, axes = plt.subplots(2, 2, figsize=(14.2, 9.4), gridspec_kw={"height_ratios": [1.18, 0.92]})
-    fig.subplots_adjust(hspace=0.42, wspace=0.44, top=0.88, bottom=0.105)
+    fig, axes = plt.subplots(2, 2, figsize=(14.4, 9.5), gridspec_kw={"height_ratios": [1.18, 0.92]})
+    fig.subplots_adjust(hspace=0.42, wspace=0.48, top=0.88, bottom=0.115)
 
     ax = axes[0, 0]
     arm_labels = [
@@ -2164,7 +2188,7 @@ def render_figures(
         ax.text(
             xp[i],
             bottoms[i] + 4.5,
-            f"${d['total_usd']:.2f}\n({100 * d['cache_read_share']:.1f}% CR)",
+            f"${d['total_usd']:.2f}\n({100 * d['cache_read_share']:.1f}% cached)",
             ha="center",
             va="bottom",
             fontsize=8.0,
@@ -2186,7 +2210,7 @@ def render_figures(
         ("Sonnet · All-82 ITT (246p)", summary["families"]["sonnet55"]["pooled_all82_itt"], c_lop),
         ("Sonnet · All-scored (241p)", summary["families"]["sonnet55"]["pooled_all_scored"], c_lop),
         (
-            "Sonnet · Unexp-62 (186p)",
+            "Sonnet · Unexposed-62 (186p)",
             summary["families"]["sonnet55"]["pooled_unexposed62_itt"],
             c_unx,
         ),
@@ -2197,9 +2221,13 @@ def render_figures(
         ),
         ("Sol · All-82 ITT (246p)", summary["families"]["sol62"]["pooled_all82_itt"], c_comp),
         ("Sol · All-scored (243p)", summary["families"]["sol62"]["pooled_all_scored"], c_comp),
-        ("Sol · Strict-par (242p)", summary["families"]["sol62"]["pooled_strict_parity"], c_comp),
         (
-            "Sol · Unexp-62 (186p)",
+            "Sol · Strict parity (242p)",
+            summary["families"]["sol62"]["pooled_strict_parity"],
+            c_comp,
+        ),
+        (
+            "Sol · Unexposed-62 (186p)",
             summary["families"]["sol62"]["pooled_unexposed62_itt"],
             "#c2410c",
         ),
@@ -2210,7 +2238,7 @@ def render_figures(
             c_teal,
         ),
         (
-            "Cross-Model · Unexp-62 (372p)†",
+            "Cross-Model · Unexposed-62 (372p)†",
             summary["cross_model_secondary"]["pooled_unexposed62_itt"],
             c_teal,
         ),
@@ -2301,43 +2329,52 @@ def render_figures(
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.set_title("C. Total Episode Wall-Clock Time (246 episodes/arm)", pad=8)
+    ax.legend(
+        handles=[
+            Patch(facecolor=c_lop, edgecolor="#1e293b", linewidth=0.65, label="local-operator"),
+            Patch(facecolor=c_comp, edgecolor="#1e293b", linewidth=0.65, label="Peer CLI"),
+        ],
+        loc="upper right",
+        fontsize=7.6,
+        ncol=2,
+    )
 
-    # Bottom-right: Accepted API requests (annotated with wipes & >272k long-context calls)
+    # Bottom-right: Accepted API requests (annotated with HTTP 400s, wipes & >272k calls)
     ax = axes[1, 1]
     reqs = [d["ok_requests"] for d in arm_dicts]
-    xp_d = np.array([0.0, 1.08, 2.38, 3.46])
+    xp_d = np.array([0.0, 1.12, 2.46, 3.58])
     ax.bar(
         xp_d,
         reqs,
-        width=0.66,
+        width=0.64,
         color=[c_lop, c_comp, c_lop, c_comp],
         edgecolor="#1e293b",
         linewidth=0.65,
     )
     for i, d in enumerate(arm_dicts):
         lc = d["long_context_requests"]
-        extra = (
-            f"{d['true_prefix_wipes']} wipe · {lc} >272k"
-            if lc
-            else f"0 err · {d['true_prefix_wipes']} wipes"
-        )
+        wipes = d["true_prefix_wipes"]
+        wipe_lbl = "wipe" if wipes == 1 else "wipes"
+        extra = f"{wipes} {wipe_lbl}\n{lc} >272k calls" if lc else f"{wipes} {wipe_lbl}"
         ax.text(
             xp_d[i],
-            d["ok_requests"] + 320,
+            d["ok_requests"] + 300,
             f"{d['ok_requests']:,}\n({d['ok_requests'] / 246:.1f}/ep)\n{extra}",
             ha="center",
             va="bottom",
-            fontsize=7.3,
+            fontsize=7.4,
             fontweight="bold",
         )
+    tot_h400 = sum(d["http_400_requests"] for d in arm_dicts)
     ax.set_xticks(xp_d)
-    ax.set_xticklabels(arm_labels, fontsize=8.5)
+    ax.set_xticklabels(arm_labels, fontsize=8.4)
+    ax.set_xlim(-0.62, 4.30)
     ax.set_ylabel("Accepted HTTP 200 API Requests (ok=True)")
-    ax.set_ylim(0, 17_800)
+    ax.set_ylim(0, 18_800)
     ax.grid(axis="y", alpha=0.8)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.set_title("D. Accepted API Requests, Prefix Wipes & >272k Calls", pad=8)
+    ax.set_title(f"D. Accepted Requests, Wipes & >272k ({tot_h400} HTTP 400s)", pad=8)
 
     fig.suptitle(
         "Billing Decomposition, Pooled Cost Ratio Bounds, Wall Time & Request Volume (Gen 7, K=3)",
@@ -2347,15 +2384,17 @@ def render_figures(
     )
     fig.text(
         0.5,
-        0.014,
+        0.012,
         "Agent wire spend ($819.32) excludes AWS EC2 compute "
         "(~$99.6 est. upper bound at $0.384/h m5.2xlarge) and direct "
-        "claude-sonnet-4.6 judge/sim calls.\n"
+        "claude-sonnet-4.6 judge/sim calls. Panel B colors: blue=Sonnet, orange=Sol, "
+        "purple=Exposed-20, teal=Cross-Model.\n"
         "*Standard OpenRouter rates; Codex CLI triggered Sol's >272k long-context tier "
-        "(2× in / 1.5× out) 61 times (+$2.00; 0 times on lop). "
+        "(2× in / 1.5× out) 61 times (+$2.00; 0 on lop). "
+        "W = cluster-paired Wilcoxon (cWilc); P = cluster-paired permutation (cPerm). "
         "Stars: * <.05, ** <.01, *** <.001, ns ≥.05. †Secondary pooling.",
         ha="center",
-        fontsize=7.8,
+        fontsize=7.6,
         color="#475569",
         linespacing=1.35,
     )
@@ -2659,8 +2698,9 @@ def render_figures(
         "Panel A shows separate pre-registered studies (zero data pooled; "
         "closed Gen 2–5 Look-1 futility stops & Gen 6/8 dev20 gates documented in README).\n"
         "Panel B: all 6 independent 82-task blocks of Gen 7 stay below 1.0× "
-        "and achieve W = cWilc p < 0.05; "
-        "Δp = block mean partial Δ (* p < 0.05). Unadjusted two-sided stars.",
+        "and achieve W = cluster-paired Wilcoxon (cWilc) p < 0.05; "
+        "P = cluster-paired permutation (cPerm); "
+        "Δp = block mean partial Δ (* cPerm p < 0.05). Unadjusted two-sided stars.",
         ha="center",
         fontsize=7.8,
         color="#475569",
@@ -2707,6 +2747,9 @@ def main() -> int:
     n_priced = summary["global_audit"]["total_priced_requests"]
 
     if args.verify_only:
+        if not args.out_json.is_file():
+            print(f"ERROR: summary file not found: {args.out_json}", file=sys.stderr)
+            return 2
         existing = json.loads(args.out_json.read_text(encoding="utf-8"))
         rendered = json.loads(json.dumps(summary, sort_keys=True, allow_nan=False))
         assert existing == rendered, "summary.json diverges from replayed episodes.jsonl"

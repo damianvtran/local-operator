@@ -8311,7 +8311,7 @@
     "block_3_final_nominal_alpha": 0.04452,
     "bonferroni_comparison_rule": "Compare raw p against 0.02292, OR multiplied p_bonf=min(1, 2*p_raw) against 0.04584 (strictly conservative vs nominal 0.05).",
     "exact_trivariate_bonf_per_model_alpha": 0.024811,
-    "exact_trivariate_nominal_alpha": 0.049364,
+    "exact_trivariate_nominal_alpha": 0.049366,
     "exact_two_model_union_bound": 0.049622
   },
   "schema_version": "osworld21_matched82_summary.v2",
