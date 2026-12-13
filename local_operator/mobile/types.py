@@ -211,7 +211,7 @@ class ContinuationCommand:
             raise ValueError("session_id must be a non-empty string")
         text = data.get("text")
         if not isinstance(text, str) or (
-            not text.strip() and not _has_image_data(data.get("images"))
+            not text.strip() and not _has_prompt_images(data.get("images"))
         ):
             raise ValueError("text must be a non-empty string")
         images = data.get("images", [])
@@ -232,6 +232,31 @@ class ContinuationCommand:
             delivery=_delivery(data),
             inline_ui=data.get("inline_ui") is True,
         )
+
+
+def has_image_refs(images: Any) -> bool:
+    """Only the authenticated local control socket carries digest references."""
+    return isinstance(images, list) and any(
+        isinstance(item, dict)
+        and item.get("digest")
+        and not (item.get("data_b64") or item.get("data"))
+        for item in images
+    )
+
+
+def _has_prompt_images(images: Any) -> bool:
+    if _has_image_data(images):
+        return True
+    if not has_image_refs(images):
+        return False
+    from local_operator.session.attachments import AttachmentStore
+
+    return any(
+        isinstance(item, dict)
+        and isinstance(digest := item.get("digest"), str)
+        and AttachmentStore._is_valid_digest(digest)
+        for item in images
+    )
 
 
 def _has_image_data(images: Any) -> bool:
@@ -260,10 +285,14 @@ CHILD_OPS: tuple[str, ...] = (
     "child_status",
 )
 
+#: Same image count as continuation-command.ts. The binary route replaces
+#: the old wire encoding, not the number of photos in a composer message.
+COMPOSER_MAX_IMAGES = 8
+
 #: Attachment ceilings for ``child_input`` (§3.3). Shape-level: the byte bound
 #: is the 900 kB frame fit, these only stop a client from naming more parts
 #: than a composer can show.
-CHILD_INPUT_MAX_IMAGES = 8
+CHILD_INPUT_MAX_IMAGES = COMPOSER_MAX_IMAGES
 CHILD_INPUT_MAX_FILES = 8
 CHILD_INPUT_MAX_AUDIO = 1
 
@@ -418,7 +447,7 @@ def validate_control_frame(frame: dict[str, Any]) -> None:
     if op in ("prompt", "steer"):
         text = frame.get("text")
         if not isinstance(text, str) or (
-            not text.strip() and not _has_image_data(frame.get("images"))
+            not text.strip() and not _has_prompt_images(frame.get("images"))
         ):
             raise ValueError("text must be a non-empty string")
         images = frame.get("images", [])

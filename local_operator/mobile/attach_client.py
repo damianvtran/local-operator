@@ -73,6 +73,7 @@ from local_operator.mobile.types import (
     SessionProjection,
     SessionRecord,
     _projection_from_json,
+    has_image_refs,
 )
 from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
@@ -2339,6 +2340,15 @@ class AttachClient:
         # A local-operator ask answer's opt-in (see ``authority_proof``): a
         # private keyword, popped so it never reaches the wire.
         operator_ask = bool(fields.pop("_operator_ask", False))
+        if (
+            op in ("prompt", "steer")
+            and has_image_refs(fields.get("images"))
+            and self._origin == "mobile"
+            and not self._image_refs_supported
+        ):
+            # A cold mobile wake may have discovered an old serving process.
+            # Sending refs to it risks an acknowledged caption without photos.
+            raise ValueError("image_refs_unsupported")
         fields = self._strip_unsupported_annotation(fields)
         if (
             op not in ("prompt", "steer")

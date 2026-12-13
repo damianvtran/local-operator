@@ -129,6 +129,7 @@ from local_operator.mobile.types import (
     SessionProjection,
     SessionRecord,
     SubagentRow,
+    has_image_refs,
 )
 from local_operator.network.types import MeshRefusal
 from local_operator.session.creation import session_created_at
@@ -152,6 +153,7 @@ from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_UNSUPPORTED,
     BUSY_DELIVERY_CAPABILITY,
     BUSY_DELIVERY_UNSUPPORTED,
+    IMAGE_REFS_CAPABILITY,
 )
 from local_operator.session.store_failures import store_failure
 from local_operator.tui.sidebar_pins import PINS_FILE, read_pins, set_pin
@@ -6916,6 +6918,12 @@ class MobileDaemon:
         frame: dict[str, Any] = {"op": op, "req": req, **fields}
         if (
             op in ("prompt", "steer")
+            and has_image_refs(frame.get("images"))
+            and IMAGE_REFS_CAPABILITY not in entry.record.capabilities
+        ):
+            raise ValueError("image_refs_unsupported")
+        if (
+            op in ("prompt", "steer")
             and (delivery := frame.get("delivery"))
             and delivery not in ("steer", "")
             and BUSY_DELIVERY_CAPABILITY not in entry.record.capabilities
@@ -8035,6 +8043,7 @@ def build_app(daemon: MobileDaemon):
                 await _cleanup_stream(getattr(self.body_iterator, "aclose", None))
                 await _cleanup_stream(self._release)
 
+    from local_operator.mobile import image_uploads
     from local_operator.mobile.remote_sessions import RemoteSessionError, RemoteViews
     from local_operator.mobile.remote_sessions import (
         admit_command as admit_remote_command,
@@ -8052,6 +8061,8 @@ def build_app(daemon: MobileDaemon):
     )
     from local_operator.paths import config_dir as _relay_config_dir
 
+    # Hold retry receipts for the same interval as a cold mobile wake.
+    uploads = image_uploads.ImageUploads(PROMPT_WAKE_DEADLINE_S)
     relay_root = _relay_config_dir()
     remote_views = RemoteViews()
 
@@ -8402,6 +8413,8 @@ def build_app(daemon: MobileDaemon):
         return response
 
     async def logout(request: Request) -> Response:
+        if authed(request) and cross_origin_mutation(request) is None:
+            await uploads.logout(request, daemon.password or "")
         response = RedirectResponse("/login", status_code=303)
         response.delete_cookie(COOKIE_NAME)
         # Drafts and uncertain command bodies are private authenticated state.
@@ -8562,6 +8575,7 @@ def build_app(daemon: MobileDaemon):
                 # contract, not this app's routing table (see the i18n note
                 # above), and the two must not be conflated.
                 "session_tags": {"available": True},
+                "image_uploads": dict(image_uploads.CAPABILITY),
                 # Rollout requires the complete remote baseline. Partial backend
                 # builds explicitly declare their operations; old phones ignore
                 # this object, new ones do not mistake local support for mesh.
@@ -11091,17 +11105,47 @@ def build_app(daemon: MobileDaemon):
             headers["Content-Disposition"] = "attachment"
         return Response(content=data, media_type=mime, headers=headers)
 
-    async def api_command(request: Request) -> Response:
-        """The one mutation endpoint: {op, ...} → control frame. Keeping
-        mutations on one route mirrors the registrant's dispatch and keeps
-        the auth gate in one place."""
+    async def api_image_chunk(request: Request) -> Response:
         denied = gate(request)
         if denied is not None:
             return denied
         session_id = str(request.path_params["session_id"])
+        if (
+            _entry_for_session(daemon, session_id) is None
+            and await asyncio.to_thread(_durable_user_session_dir, session_id) is None
+        ):
+            return JSONResponse({"error": "session not connected"}, status_code=409)
+        if request.headers.get("content-type", "").lower() != "application/octet-stream":
+            return JSONResponse({"error": "invalid_image_chunk"}, status_code=415)
         try:
-            body = await request.json()
-        except ValueError:
+            await uploads.chunk(request, daemon.password or "")
+        except OverflowError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=413)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return JSONResponse({"ok": True})
+
+    async def api_image_command(request: Request) -> Response:
+        # An old relay must refuse this route, never accept a bare caption.
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        return await _command(request, binary=True)
+
+    async def api_command(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        return await _command(request, binary=False)
+
+    async def _command(request: Request, *, binary: bool) -> Response:
+        """Shared mutation endpoint: {op, ...} → control frame."""
+        session_id = str(request.path_params["session_id"])
+        try:
+            body = await image_uploads.command_body(request) if binary else await request.json()
+        except OverflowError:
+            return JSONResponse({"error": "image_command_too_large"}, status_code=413)
+        except (ValueError, RecursionError):
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
         if not isinstance(body, dict):
             return JSONResponse({"error": "request body must be an object"}, status_code=400)
@@ -11114,11 +11158,24 @@ def build_app(daemon: MobileDaemon):
         # sends one learns nothing about the field's shape — and so the
         # endpoint's error surface is unchanged for every ordinary request.
         body.pop("operator_cap", None)
+        # Neither HTTP dialect is a general-purpose attachment lookup. Only
+        # successful, scoped uploads below can introduce runtime image refs.
+        if has_image_refs(body.get("images")) or (not binary and "image_uploads" in body):
+            return JSONResponse({"error": "invalid_image_uploads"}, status_code=422)
+        if binary:
+            if (
+                body.get("op") not in ("prompt", "steer")
+                or body.pop("session_id", session_id) != session_id
+                or not body.keys() <= image_uploads.COMMAND_FIELDS
+            ):
+                return JSONResponse({"error": "invalid_image_command"}, status_code=422)
         # Remote commands go to the resolved owner before any local continuation
         # admission. In particular an unresolved mesh id can NEVER enter spawn.
         try:
             owner_row = await remote_row(session_id)
             if owner_row is not None:
+                if binary:
+                    return JSONResponse({"error": "remote_unsupported"}, status_code=409)
                 remote_op = body.pop("op", None)
                 # Mesh has not negotiated the phone's widget egress contract.
                 body.pop("inline_ui", None)
@@ -11144,6 +11201,11 @@ def build_app(daemon: MobileDaemon):
                 return JSONResponse(answer)
         except (RemoteSessionError, MeshRefusal) as exc:
             return remote_failure(exc, command=True)
+        return await _local_command(session_id, body, request if binary else None)
+
+    async def _local_command(
+        session_id: str, body: dict[str, Any], upload: Request | None
+    ) -> Response:
         # ...AND THE SIGNATURE FIELDS ARE ADMITTED (stage D, revision 2 §2.4,
         # §4.2). This is the NARROWING the earlier revision's comment marked as
         # its own reversal point, and the direction is the whole design: the
@@ -11231,7 +11293,8 @@ def build_app(daemon: MobileDaemon):
                 and await asyncio.to_thread(_durable_user_session_dir, session_id) is None
             ):
                 raise KeyError(session_id)
-            validate_control_frame({"op": op, "session_id": session_id, **body})
+            if upload is None:
+                validate_control_frame({"op": op, "session_id": session_id, **body})
             if op not in (
                 "child_status",
                 "interrupt",
@@ -11254,6 +11317,15 @@ def build_app(daemon: MobileDaemon):
                         },
                         status_code=409,
                     )
+            if upload is not None:
+                if op == "steer" and entry is None:
+                    raise KeyError(session_id)
+                body["images"] = await uploads.resolve(
+                    upload,
+                    daemon.password or "",
+                    {"op": op, "expand_skills": expand_skills, **body},
+                )
+                body.pop("image_uploads")
             if op in CHILD_OPS:
                 # THE OPERATOR→SUBAGENT FAMILY rides this route as its OWN ops
                 # (docs/SUBAGENT_COMPOSER.md §3.7), never as a ``job_id`` on
@@ -11555,18 +11627,18 @@ def build_app(daemon: MobileDaemon):
             # every client that exists today; `code` is additive and carries the
             # category alone, which is the same rule the module boundary states for
             # frames: an enumerated token, never prose this side composed.
-            body: dict[str, Any] = {"error": str(exc)}
+            error_body: dict[str, Any] = {"error": str(exc)}
             code = getattr(exc, "code", "")
             if isinstance(code, str) and code:
-                body["code"] = code
+                error_body["code"] = code
             # The child-op family's one extra fact (§3.3): a settled child's
             # refusal says whether a ``resume: true`` resend would land.
             if code in ("child_not_live",) and hasattr(exc, "resumable"):
-                body["resumable"] = bool(getattr(exc, "resumable", False))
+                error_body["resumable"] = bool(getattr(exc, "resumable", False))
             status = 404 if code in ("unknown_job", "foreign_job") else 422
             if code == "child_not_live":
                 status = 409
-            return JSONResponse(body, status_code=status)
+            return JSONResponse(error_body, status_code=status)
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         if op == "slash_result" and reply.get("op") == "result":
@@ -14537,6 +14609,8 @@ def build_app(daemon: MobileDaemon):
             api_session_supplement_file,
         ),
         Route("/api/sessions/{session_id:str}/command", api_command, methods=["POST"]),
+        Route("/api/sessions/{session_id:str}/image-chunk", api_image_chunk, methods=["POST"]),
+        Route("/api/sessions/{session_id:str}/image-command", api_image_command, methods=["POST"]),
         Route(
             "/api/sessions/{session_id:str}/operator/challenge",
             api_operator_challenge,
