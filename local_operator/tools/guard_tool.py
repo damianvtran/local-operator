@@ -1083,7 +1083,8 @@ def _fmt_usd(value: Any) -> str:
         val = float(value)
         if not math.isfinite(val):
             return "n/a"
-        return f"${val:.2f}"
+        # A positive microdollar estimate must not round down to apparent free usage.
+        return "<$0.01" if 0 < val < 0.01 else f"${val:.2f}"
     return "n/a"
 
 
@@ -1161,7 +1162,7 @@ def _fmt_cost_with_split(row: Mapping[str, Any]) -> str:
     """Format estimated USD cost plus optional API vs subscription-equivalent breakdown."""
 
     est = _finite_number(row.get("estimated_usd_cost"))
-    if est is None:
+    if est is None or est < 0:
         return "n/a"
     base = _fmt_usd(est)
     if not any(
@@ -1185,6 +1186,95 @@ def _fmt_cost_with_split(row: Mapping[str, Any]) -> str:
     if round(unattr_val, 6) > 0.0:
         split_parts.append(f"estimated_or_unclassified={_fmt_usd(unattr_val)}")
     return f"{base} ({', '.join(split_parts)})"
+
+
+def _session_count(value: Any) -> int | None:
+    # Match Console's safe integers. In particular, missing, bool and fractional
+    # values cannot attest to zero unpriced sessions, even after rounding.
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def _row_count(value: Any) -> str:
+    # Keep the existing omitted-row zero convention, not for coverage attestations.
+    if value is None:
+        return "0"
+    count = _session_count(value)
+    return str(count) if count is not None else "n/a"
+
+
+def _unpriced_count(row: Mapping[str, Any], total_key: str) -> int | None:
+    total = _session_count(row.get(total_key))
+    local = _session_count(row.get("local_sessions", 0))
+    count = _session_count(row.get("unpriced_sessions"))
+    if total is None or local is None or count is None or count > total - local:
+        return None
+    if count == total - local and (_finite_number(row.get("estimated_usd_cost")) or 0) > 0:
+        return None  # No session left to contribute the reported amount.
+    return count
+
+
+class _UsagePrices:
+    """Price coverage applies to scanned sessions, independently of scan completeness."""
+
+    def __init__(self, data: Mapping[str, Any]) -> None:
+        summary = data.get("summary")
+        self.summary: Mapping[str, Any] = summary if isinstance(summary, Mapping) else {}
+        days = data.get("timeseries")
+        self.reported = "unpriced_sessions" in self.summary or (
+            isinstance(days, list)
+            and any(isinstance(day, Mapping) and "unpriced_sessions" in day for day in days)
+        )
+        self.unpriced = _unpriced_count(self.summary, "total_sessions")
+        # Personal reads have no days. When usage does supply them, a mixed
+        # schema or inconsistent sum cannot vouch for the aggregate either.
+        if self.unpriced is not None and "timeseries" in data:
+            if not isinstance(days, list):
+                self.unpriced = None
+                return
+            daily = 0
+            for day in days:
+                count = _unpriced_count(day, "sessions") if isinstance(day, Mapping) else None
+                if count is None:
+                    self.unpriced = None
+                    return
+                daily += count
+            if daily != self.unpriced:
+                self.unpriced = None
+
+    def summary_parts(self) -> list[str]:
+        if not self.reported and "estimated_usd_cost" not in self.summary:
+            return []
+        est = _finite_number(self.summary.get("estimated_usd_cost"))
+        cost = _fmt_cost_with_split(self.summary)
+        if self.unpriced is None:
+            reason = "invalid counts" if self.reported else "not reported"
+            coverage = f"price_coverage=unknown ({reason})"
+            if self.reported or est == 0:
+                cost = "unknown"
+        else:
+            coverage = f"unpriced_sessions={self.unpriced}/{self.summary['total_sessions']} scanned"
+            if self.unpriced:
+                coverage += " (non-local tokens; zero or missing estimate), price_coverage=partial"
+                if est is None or est <= 0:
+                    cost = "unknown"
+        return [f"est_cost={cost}", coverage]
+
+    def group_cost(self, row: Mapping[str, Any]) -> str:
+        if self.reported and self.unpriced is None:
+            return "unknown"
+        if _finite_number(row.get("estimated_usd_cost")) == 0 and self.unpriced != 0:
+            # Model and harness rows have no coverage counts. Only a group
+            # larger than all potentially priced/local/tokenless sessions is
+            # certain to include a gap; never assign a count to a specific row.
+            sessions = _session_count(row.get("sessions"))
+            if (
+                self.unpriced is None
+                or sessions is None
+                or sessions > self.summary["total_sessions"] - self.unpriced
+            ):
+                return "unknown"
+            return "$0.00 (reported; row coverage unknown)"
+        return _fmt_cost_with_split(row)
 
 
 def _fmt_breakdown_pairs(raw: Any, *, max_items: int = 8) -> str:
@@ -1432,12 +1522,12 @@ def _format_advisory_handoff(item: Mapping[str, Any], *, compact: bool = False) 
     return ""
 
 
-def _format_coverage(data: Mapping[str, Any]) -> list[str]:
+def _format_coverage(data: Mapping[str, Any], *, label: str = "Coverage") -> list[str]:
     bits = _quoted_fields(data, "coverage_status")
     for key in ("events_truncated", "traces_truncated", "partial"):
         if isinstance(value := data.get(key), bool):
             bits.append(f"{key}={json.dumps(value)}")
-    return ["Coverage: " + ", ".join(bits)] if bits else []
+    return [label + ": " + ", ".join(bits)] if bits else []
 
 
 def _format_advisory_header(
@@ -2149,7 +2239,8 @@ def _format_insight_view(
 
 def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
     lines = [f"Personal Guard insights for {_org_label(org_name)}:"]
-    lines.extend(_format_coverage(data))
+    lines.extend(_format_coverage(data, label="Scan coverage"))
+    prices = _UsagePrices(data)
     window_from = _safe_text(data.get("from") or "", cap=32)
     window_to = _safe_text(data.get("to") or "", cap=32)
     latest = _safe_text(data.get("latest_client_version") or "", cap=32)
@@ -2166,11 +2257,10 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
         parts: list[str] = []
         for key in ("sessions", "total_sessions", "turns", "input_tokens", "output_tokens"):
             if key in summary:
-                parts.append(f"{key}={summary[key]}")
+                parts.append(f"{key}={_diagnostic_count(summary[key])}")
         if "cache_hit_rate" in summary:
             parts.append(f"cache_hit_rate={_fmt_ratio_pct(summary['cache_hit_rate'])}")
-        if "estimated_usd_cost" in summary:
-            parts.append(f"est_cost={_fmt_cost_with_split(summary)}")
+        parts.extend(prices.summary_parts())
         if "median_duration_ms" in summary:
             parts.append(f"p50={_fmt_ms(summary['median_duration_ms'])}")
         if "p95_duration_ms" in summary:
@@ -2193,9 +2283,9 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             model = _safe_text(row.get("model_id") or row.get("model") or "unknown", cap=96)
             label = f"{prov}/{model}" if prov and not model.startswith(f"{prov}/") else model
             lines.append(
-                f"- {label}: sessions={row.get('sessions', 0)}, "
+                f"- {label}: sessions={_row_count(row.get('sessions'))}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
-                f"est_cost={_fmt_cost_with_split(row)}"
+                f"est_cost={prices.group_cost(row)}"
             )
         breakdowns.append(_InsightRows("Models:", lines, len(by_model)))
 
@@ -2213,12 +2303,12 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
                 else "n/a"
             )
             harness_line = (
-                f"- {harness}: sessions={row.get('sessions', 0)}, versions=[{ver_str}], "
+                f"- {harness}: sessions={_row_count(row.get('sessions'))}, versions=[{ver_str}], "
                 f"p50={_fmt_ms(row.get('median_duration_ms'))}, "
                 f"p95={_fmt_ms(row.get('p95_duration_ms'))}"
             )
             if row.get("estimated_usd_cost") is not None:
-                harness_line += f", est_cost={_fmt_cost_with_split(row)}"
+                harness_line += f", est_cost={prices.group_cost(row)}"
             lines.append(harness_line)
         breakdowns.append(_InsightRows("Harnesses:", lines, len(by_harness)))
 
@@ -2366,6 +2456,8 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
 
 def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
     lines = [f"Guard usage & adoption for {_org_label(org_name)}:"]
+    lines.extend(_format_coverage(data, label="Scan coverage"))
+    prices = _UsagePrices(data)
     window_from = _safe_text(data.get("from") or "", cap=32)
     window_to = _safe_text(data.get("to") or "", cap=32)
     if window_from or window_to:
@@ -2373,8 +2465,12 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
 
     summary = data.get("summary")
     if isinstance(summary, Mapping):
-        parts: list[str] = []
+        # Coverage comes late in the wire DTO. Keep it alongside the amount
+        # even when the generic summary display is already full.
+        parts = prices.summary_parts()
         skip_summary_keys = {
+            "estimated_usd_cost",
+            "unpriced_sessions",
             "billed_usd_cost",
             "subscription_usd_cost",
             "unattributed_usd_cost",
@@ -2386,8 +2482,8 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
                 continue
             if k == "cache_hit_rate":
                 parts.append(f"{k}={_fmt_ratio_pct(v)}")
-            elif k == "estimated_usd_cost":
-                parts.append(f"est_cost={_fmt_cost_with_split(summary)}")
+            elif k in ("sessions", "active_members") or k.endswith("_sessions"):
+                parts.append(f"{_safe_text(k, cap=48)}={_diagnostic_count(v)}")
             else:
                 parts.append(f"{_safe_text(k, cap=48)}={_safe_text(v, cap=48)}")
         if parts:
@@ -2406,12 +2502,12 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
             harness = _safe_text(row.get("harness") or "unknown", cap=32)
             top_model = _safe_text(row.get("top_model") or "n/a", cap=96)
             lines.append(
-                f"- {harness}: sessions={row.get('sessions', 0)}, "
-                f"members={row.get('members', 0)}, "
+                f"- {harness}: sessions={_row_count(row.get('sessions'))}, "
+                f"members={_row_count(row.get('members'))}, "
                 f"adoption={_fmt_pct_value(row.get('adoption_pct'))}, "
                 f"top_model={top_model}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
-                f"est_cost={_fmt_cost_with_split(row)}, "
+                f"est_cost={prices.group_cost(row)}, "
                 f"p50={_fmt_ms(row.get('median_duration_ms'))}"
             )
 
@@ -2435,11 +2531,11 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
             else:
                 adoption_str = _compute_member_adoption_pct(row.get("members"), active_members)
             model_line = (
-                f"- {label}: sessions={_safe_count(row.get('sessions'))}, "
-                f"members={_safe_count(row.get('members'))}, "
+                f"- {label}: sessions={_row_count(row.get('sessions'))}, "
+                f"members={_row_count(row.get('members'))}, "
                 f"adoption={adoption_str}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
-                f"est_cost={_fmt_cost_with_split(row)}"
+                f"est_cost={prices.group_cost(row)}"
             )
             if row.get("median_duration_ms") is not None:
                 p50 = _fmt_ms(row.get("median_duration_ms"))
@@ -2455,7 +2551,7 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
                 continue
             name = _quoted_member_label(row.get("display_name"), row.get("email"))
             lines.append(
-                f"- {name}: sessions={row.get('sessions', 0)}, "
+                f"- {name}: sessions={_row_count(row.get('sessions'))}, "
                 f"top_harness={_safe_text(row.get('top_harness') or 'n/a', cap=32)}, "
                 f"client_version={_safe_text(row.get('client_version') or 'n/a', cap=32)}, "
                 f"last_active={_safe_text(row.get('last_active_at') or 'n/a', cap=32)}"
@@ -2936,11 +3032,13 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
                 cache_hit = _fmt_ratio_pct(cache_hit_val)
                 if cache_hit != "n/a":
                     parts.append(f"cache_hit={cache_hit}")
-            est_cost_val = tr.get("estimated_usd_cost")
-            if est_cost_val is not None:
-                est_cost = _fmt_cost_with_split(tr)
-                if est_cost != "n/a":
-                    parts.append(f"est_cost={est_cost}")
+            # Trace detail omits zero estimates and has no coverage count.
+            # Do not infer a price from aggregate counts or a funding mode.
+            est = _finite_number(tr.get("estimated_usd_cost"))
+            if (est is None or est <= 0) and tr.get("billing_mode") != "local":
+                parts.append("est_cost=unknown")
+            elif est is not None and est >= 0:
+                parts.append(f"est_cost={_fmt_cost_with_split(tr)}")
             raw_billing = _safe_text(tr.get("billing_mode") or "", cap=24)
             if raw_billing:
                 billing_disp = (
