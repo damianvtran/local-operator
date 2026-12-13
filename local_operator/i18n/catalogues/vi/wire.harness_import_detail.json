@@ -16,5 +16,8 @@
   "wire.harness_import_detail.chatgpt_archive_oversized": "{file} vượt giới hạn {limit, number} byte mỗi tệp.",
   "wire.harness_import_detail.chatgpt_record_oversized": "Một cuộc trò chuyện trong {file} vượt giới hạn {limit, number} byte mỗi bản ghi.",
   "wire.harness_import_detail.chatgpt_invalid_records": "Đã bỏ qua {count, plural, other {# cuộc trò chuyện không hợp lệ}} trong {file}.",
-  "wire.harness_import_detail.chatgpt_archive_changed": "{file} đã thay đổi. Tạo lại bản xem trước."
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} đã thay đổi. Tạo lại bản xem trước.",
+  "wire.harness_import_detail.grokbot_snapshot": "Ảnh chụp Grok Bot này có thể thiếu các tin nhắn cũ hơn. Tệp đính kèm và các thành phần điều khiển tương tác không được khôi phục.",
+  "wire.harness_import_detail.grokbot_incomplete": "Ảnh chụp này bị thiếu đoạn hoặc có tin nhắn còn dang dở. Đây không phải là toàn bộ cuộc trò chuyện.",
+  "wire.harness_import_detail.grokbot_counts": "Tin nhắn để phát lại: {replay, number}. Mục chỉ lưu trong lịch sử: {history, number}. Mục bị lược bớt chi tiết: {omitted, number}."
 }

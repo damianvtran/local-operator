@@ -83,5 +83,20 @@ def codex_missing(*, path: str) -> Msg:
     return Msg("wire.harness_import_detail.codex_missing", {"path": path})
 
 
+def grokbot_counts(*, replay: int | float, history: int | float, omitted: int | float) -> Msg:
+    return Msg(
+        "wire.harness_import_detail.grokbot_counts",
+        {"replay": replay, "history": history, "omitted": omitted},
+    )
+
+
+def grokbot_incomplete() -> Msg:
+    return Msg("wire.harness_import_detail.grokbot_incomplete", {})
+
+
+def grokbot_snapshot() -> Msg:
+    return Msg("wire.harness_import_detail.grokbot_snapshot", {})
+
+
 def omp_missing() -> Msg:
     return Msg("wire.harness_import_detail.omp_missing", {})

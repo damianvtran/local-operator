@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.harness_import_detail",
-  "history_sha256": "f1553693060a23c39c4d24e04939b8bf28c1b8a18e2fa7a686fb43384ecfbb4a",
+  "history_sha256": "90d31083ef55b2ec8b462a5300ad6b8767512973565e9e63e76b8fb862a5c7eb",
   "entries": [
     {
       "locale": "ur",
@@ -105,6 +105,37 @@
       },
       "status": "passed",
       "note": "Round 2 copy: 4 corrected values; 11/15 PR keys and all 3 inherited keys byte-identical to round 1. UTF-8, ICU and render checks passed; no terminal shaping claim."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "7219d0875783e1e94022c008dca07ff7c5bafccc03645391fa2af0233cd01d75",
+      "context_sha256": "f342c9ea1802043723de878c97bc723d44aa6e7c8b4efd3683d854e65f4705f1",
+      "target_sha256": "90e4ae76f3ace9a2b64dc35426f8553dd9207f9c394abd24f7a39b6a204c1163",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "3e65be95cc74",
+        "provenance": "Served model and session supplied by the delegating manager."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "c0c80eefa225",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "scope": "3 new secondary diagnostic keys; 18 inherited values verified unchanged",
+        "audited_keys": [
+          "grokbot_snapshot",
+          "grokbot_incomplete",
+          "grokbot_counts"
+        ]
+      },
+      "status": "passed",
+      "note": "3 Grok Bot diagnostics; 18 inherited values unchanged. Possible vs detected gaps, replay vs history-only, overlapping omissions. ICU, preview/result, fallback, pseudo and wrapping passed. اسنیپ شاٹ; Latin digits, Urdu stops, balanced paint isolates; no shaping claim."
     }
   ]
 }

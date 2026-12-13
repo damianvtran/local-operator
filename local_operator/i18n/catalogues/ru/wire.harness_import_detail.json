@@ -16,5 +16,8 @@
   "wire.harness_import_detail.chatgpt_archive_oversized": "Размер {file} превышает лимит в {limit, number} байт на файл.",
   "wire.harness_import_detail.chatgpt_record_oversized": "Диалог в {file} превышает лимит в {limit, number} байт на запись.",
   "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {Пропущен # некорректный диалог} few {Пропущено # некорректных диалога} many {Пропущено # некорректных диалогов} other {Пропущено # некорректного диалога}} в {file}.",
-  "wire.harness_import_detail.chatgpt_archive_changed": "{file} изменился. Повторите предварительный просмотр."
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} изменился. Повторите предварительный просмотр.",
+  "wire.harness_import_detail.grokbot_snapshot": "В этом снимке Grok Bot может не быть более ранних сообщений. Вложения и интерактивные элементы управления не восстанавливаются.",
+  "wire.harness_import_detail.grokbot_incomplete": "В этом снимке есть пропуски или незаконченные сообщения. Это не весь диалог.",
+  "wire.harness_import_detail.grokbot_counts": "Сообщений для воспроизведения: {replay, number}. Записей только в истории: {history, number}. Записей с пропущенными подробностями: {omitted, number}."
 }

@@ -88,5 +88,20 @@
     "role": "Secondary ChatGPT import diagnostic in Details, not an approval or prompt",
     "tone": "Terse and factual; sentence copy",
     "note": "{file} is the archive shard basename, not a directory or path. Keep it verbatim as a technical LTR token; bidi isolation is applied by the renderer, not in the catalogue. The shard changed after preview. Run preview again; this diagnostic does not request import approval."
+  },
+  "wire.harness_import_detail.grokbot_snapshot": {
+    "role": "Secondary Grok Bot import diagnostic in review and result details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "Keep Grok Bot verbatim. Older messages may be absent from the read-only desktop snapshot, not necessarily lost. Attachments and interactive controls are never restored. No ICU arguments."
+  },
+  "wire.harness_import_detail.grokbot_incomplete": {
+    "role": "Secondary Grok Bot import diagnostic in review and result details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "Unlike the general snapshot warning, this reports detected gaps or unfinished messages. The snapshot does not contain the complete conversation. No ICU arguments."
+  },
+  "wire.harness_import_detail.grokbot_counts": {
+    "role": "Secondary Grok Bot import diagnostic in review and result details, not an approval or prompt",
+    "tone": "Terse and factual; sentence copy",
+    "note": "{replay} counts messages for native chat replay. {history} counts entries retained only as inert history, not replayed as chat. {omitted} counts entries with omitted details; it can overlap either count and is not a third category to add to the total. All three are numbers."
   }
 }

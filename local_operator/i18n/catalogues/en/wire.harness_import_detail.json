@@ -16,5 +16,8 @@
   "wire.harness_import_detail.chatgpt_archive_oversized": "{file} exceeds the {limit, number}-byte file limit.",
   "wire.harness_import_detail.chatgpt_record_oversized": "A conversation in {file} exceeds the {limit, number}-byte record limit.",
   "wire.harness_import_detail.chatgpt_invalid_records": "Skipped {count, plural, one {# invalid conversation} other {# invalid conversations}} in {file}.",
-  "wire.harness_import_detail.chatgpt_archive_changed": "{file} changed. Preview it again."
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} changed. Preview it again.",
+  "wire.harness_import_detail.grokbot_snapshot": "This Grok Bot snapshot may not include older messages. Attachments and interactive controls are not restored.",
+  "wire.harness_import_detail.grokbot_incomplete": "This snapshot has gaps or unfinished messages. It is not a complete conversation.",
+  "wire.harness_import_detail.grokbot_counts": "Messages for replay: {replay, number}. History-only entries: {history, number}. Entries with omitted details: {omitted, number}."
 }

@@ -16,5 +16,8 @@
   "wire.harness_import_detail.chatgpt_archive_oversized": "{file} supera el límite de {limit, number} bytes por archivo.",
   "wire.harness_import_detail.chatgpt_record_oversized": "Una conversación de {file} supera el límite de {limit, number} bytes por registro.",
   "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {Se omitió # conversación no válida} many {Se omitieron # de conversaciones no válidas} other {Se omitieron # conversaciones no válidas}} en {file}.",
-  "wire.harness_import_detail.chatgpt_archive_changed": "{file} cambió. Vuelve a generar la vista previa."
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} cambió. Vuelve a generar la vista previa.",
+  "wire.harness_import_detail.grokbot_snapshot": "Puede que falten mensajes anteriores en esta instantánea de Grok Bot. No se restauran los archivos adjuntos ni los controles interactivos.",
+  "wire.harness_import_detail.grokbot_incomplete": "En esta instantánea faltan fragmentos o hay mensajes sin terminar. La conversación está incompleta.",
+  "wire.harness_import_detail.grokbot_counts": "Mensajes para reproducir: {replay, number}. Entradas que solo se conservan en el historial: {history, number}. Entradas con detalles omitidos: {omitted, number}."
 }

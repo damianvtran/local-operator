@@ -16,5 +16,8 @@
   "wire.harness_import_detail.chatgpt_archive_oversized": "{file} का आकार प्रति फ़ाइल {limit, number} बाइट की सीमा से ज़्यादा है।",
   "wire.harness_import_detail.chatgpt_record_oversized": "{file} में एक बातचीत का आकार प्रति रिकॉर्ड {limit, number} बाइट की सीमा से ज़्यादा है।",
   "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {# अमान्य बातचीत} other {# अमान्य बातचीतों}} को {file} पढ़ते समय छोड़ दिया गया।",
-  "wire.harness_import_detail.chatgpt_archive_changed": "{file} बदल गई है। फिर से पूर्वावलोकन करें।"
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} बदल गई है। फिर से पूर्वावलोकन करें।",
+  "wire.harness_import_detail.grokbot_snapshot": "हो सकता है कि Grok Bot के इस स्नैपशॉट में कुछ पुराने संदेश न हों। संलग्न फ़ाइलें और इंटरैक्टिव कंट्रोल बहाल नहीं किए जाते।",
+  "wire.harness_import_detail.grokbot_incomplete": "इस स्नैपशॉट में कुछ हिस्से गायब हैं या कुछ संदेश अधूरे हैं। इसमें पूरी बातचीत नहीं है।",
+  "wire.harness_import_detail.grokbot_counts": "रीप्ले के लिए संदेश: {replay, number}। सिर्फ़ इतिहास में रखी गई प्रविष्टियाँ: {history, number}। ऐसी प्रविष्टियाँ जिनमें कुछ विवरण छोड़ दिए गए हैं: {omitted, number}।"
 }

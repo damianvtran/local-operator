@@ -16,5 +16,8 @@
   "wire.harness_import_detail.chatgpt_archive_oversized": "{file} dépasse la limite de {limit, number} octets par fichier.",
   "wire.harness_import_detail.chatgpt_record_oversized": "Une conversation dans {file} dépasse la limite de {limit, number} octets par enregistrement.",
   "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {# conversation invalide ignorée} many {# de conversations invalides ignorées} other {# conversations invalides ignorées}} dans {file}.",
-  "wire.harness_import_detail.chatgpt_archive_changed": "{file} a changé. Relancer l’aperçu."
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} a changé. Relancer l’aperçu.",
+  "wire.harness_import_detail.grokbot_snapshot": "Certains messages plus anciens peuvent manquer dans cet instantané de Grok Bot. Les pièces jointes et les commandes interactives ne sont pas restaurées.",
+  "wire.harness_import_detail.grokbot_incomplete": "Cet instantané présente des lacunes ou contient des messages inachevés. La conversation est incomplète.",
+  "wire.harness_import_detail.grokbot_counts": "Messages à rejouer : {replay, number}. Entrées conservées uniquement dans l’historique : {history, number}. Entrées dont certains détails sont omis : {omitted, number}."
 }

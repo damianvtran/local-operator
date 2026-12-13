@@ -16,5 +16,8 @@
   "wire.harness_import_detail.chatgpt_archive_oversized": "{file} کا سائز فی فائل {limit, number} بائٹ کی حد سے زیادہ ہے۔",
   "wire.harness_import_detail.chatgpt_record_oversized": "{file} میں ایک گفتگو کا سائز فی ریکارڈ {limit, number} بائٹ کی حد سے زیادہ ہے۔",
   "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {# نامعتبر گفتگو} other {# نامعتبر گفتگوؤں}} کو {file} میں نظر انداز کیا گیا۔",
-  "wire.harness_import_detail.chatgpt_archive_changed": "فائل {file} بدل گئی ہے۔ پیش منظر دوبارہ بنائیں۔"
+  "wire.harness_import_detail.chatgpt_archive_changed": "فائل {file} بدل گئی ہے۔ پیش منظر دوبارہ بنائیں۔",
+  "wire.harness_import_detail.grokbot_snapshot": "ممکن ہے Grok Bot کے اس اسنیپ شاٹ میں کچھ پرانے پیغامات شامل نہ ہوں۔ منسلک فائلیں اور انٹرایکٹو کنٹرولز بحال نہیں ہوتے۔",
+  "wire.harness_import_detail.grokbot_incomplete": "اس اسنیپ شاٹ میں کچھ حصے غائب ہیں یا کچھ پیغامات ادھورے ہیں۔ اس میں پوری گفتگو نہیں ہے۔",
+  "wire.harness_import_detail.grokbot_counts": "ری پلے کے لیے پیغامات: {replay, number}۔ صرف ہسٹری میں محفوظ اندراجات: {history, number}۔ ایسے اندراجات جن میں کچھ تفصیلات چھوڑ دی گئی ہیں: {omitted, number}۔"
 }

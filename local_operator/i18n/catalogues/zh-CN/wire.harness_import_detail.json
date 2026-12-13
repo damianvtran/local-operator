@@ -16,5 +16,8 @@
   "wire.harness_import_detail.chatgpt_archive_oversized": "{file}超出单个文件{limit, number}字节的上限。",
   "wire.harness_import_detail.chatgpt_record_oversized": "{file}中的一个会话超出单条记录{limit, number}字节的上限。",
   "wire.harness_import_detail.chatgpt_invalid_records": "已跳过{count, plural, other {#个无效会话}}（文件：{file}）。",
-  "wire.harness_import_detail.chatgpt_archive_changed": "{file}已更改。请重新预览。"
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file}已更改。请重新预览。",
+  "wire.harness_import_detail.grokbot_snapshot": "这份Grok Bot快照可能不包含较早的消息。附件和交互式控件不会恢复。",
+  "wire.harness_import_detail.grokbot_incomplete": "这份快照缺少部分内容，或有消息尚未写完。会话记录不完整。",
+  "wire.harness_import_detail.grokbot_counts": "用于重放的消息：{replay, number}条。仅保留在历史记录中的条目：{history, number}项。省略了部分详情的条目：{omitted, number}项。"
 }
