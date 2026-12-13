@@ -40437,7 +40437,7 @@ class AskParams(BaseModel):
     questions: list[AskQuestion] | None = Field(
         default=None,
         min_length=1,
-        description="The questions to ask, put to the user one screen at a time.",
+        description="Questions to ask.",
     )
 
     # `relay` (#2520): re-raise another session's pending ask in THIS session's
@@ -40445,10 +40445,7 @@ class AskParams(BaseModel):
     # the ref must name the ask AND the session that owns it.
     relay: str | None = Field(
         default=None,
-        description=(
-            "Relay another session's pending ask instead of asking your own: "
-            "'<session_id>/<ask_id>'. One answer settles both."
-        ),
+        description="Relay pending ask '<session_id>/<ask_id>' (one answer settles both).",
     )
 
     # The `timeout` field ships with the queued-ask engine (design
@@ -40466,9 +40463,8 @@ class AskParams(BaseModel):
     timeout: int | str | None = Field(
         default=None,
         description=(
-            "How long to wait for an answer: seconds (int) or a duration string "
-            'like "30m"/"2h". Default 3600 (1 h); min 120 (2 min); max 86400 '
-            "(24 h). Out-of-range values are rejected, never clamped."
+            'Seconds or "30m"/"2h". Default 3600 (1 h); min 120 (2 min); '
+            "max 86400 (24 h); out-of-range rejected."
         ),
     )
 
@@ -40480,9 +40476,7 @@ class AskParams(BaseModel):
     # and only until that ask settles — never "any open ask holds any tab".
     browser_handoff: bool = Field(
         default=False,
-        description=(
-            "True for user action in your exact open tab. Check for the hold in the receipt."
-        ),
+        description="True when user must act in your already-open tab; verify hold in receipt.",
     )
 
     @model_validator(mode="after")
@@ -40706,9 +40700,9 @@ def _ask_report(
 #: them here cost ~1.8k chars on every call of every ask-holding session (wave 2,
 #: 2026-11-19); what stays is what system.md does not say.
 _ASK_DESCRIPTION_RESTRAINT = (
-    "Ask the user to decide, never for FYI: a last resort under the system "
-    'prompt\'s "Deciding and asking" rules. Asking notifies: never also `notify` '
-    "it or reply with it; mechanics: `read tool://ask`. "
+    "Ask the user to decide, never for FYI or passive clicks: a last resort under "
+    'the system prompt\'s "Deciding and asking" rules. Asking notifies: never '
+    "also `notify` or repeat it; `read tool://ask`. "
 )
 
 #: The tail for a host whose ``ask`` BLOCKS — the KILL-SWITCH arm.
@@ -40751,14 +40745,11 @@ _ASK_DESCRIPTION_INLINE = (
 #: nowhere else. Likewise ``relay``'s ref shape and "one answer settles both"
 #: are its field description verbatim (wave 2, 2026-11-19).
 _ASK_DESCRIPTION_QUEUED = (
-    "Ask everything you need in ONE call. It returns at once with a RECEIPT; the "
-    "ANSWER ARRIVES LATER, as its own turn. A RECEIPT IS NOT CONSENT: do not run "
-    "anything the ask was meant to authorise until the answer arrives — continue "
-    "other work, or end the turn without repeating the ask. `timeout`: 5-10 minutes "
-    "when someone should answer now. At most 8 asks can be open at once; "
-    "duplicates are refused. "
-    "Settle one with `ask_withdraw` the moment it stops mattering. "
-    "Credentials: secret=true on that question (see `read tool://ask`)."
+    "Returns a RECEIPT; the ANSWER ARRIVES LATER. A RECEIPT IS NOT CONSENT: do "
+    "not act on it until answered — continue other work, or end the turn without "
+    "repeating the ask. `timeout`: 5-10 minutes if urgent. At most 8 asks can be "
+    "open at once; duplicates refused. Settle via `ask_withdraw` once "
+    "moot/answered. Credentials: `secret=true`."
 )
 
 

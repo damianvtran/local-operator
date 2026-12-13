@@ -694,23 +694,22 @@ class Team(BaseModel):
         # Custom manager roles do not read the manager seed. Keep the portable
         # allocation/coverage boundary here; detailed procedure is on demand.
         parts.append(
-            "Derive it, or say where it came from: every number and status you "
-            "report is one you derived here or one whose source you name. PR CI "
-            "runs only fast guards: never run the full suite locally. It runs "
-            "ONCE, at the merge gate — label `ready-to-merge` only when rounds are "
-            "clean and the head is final, a red `Merge gate (full suite)` blocks "
-            "the merge, and `make merge-gate PR=<n>` re-arms it after any push. "
-            "Test the diff (`make test-affected` plus judged neighbours) and "
-            "require fresh `## Targeted test evidence` on head; independent "
-            "real-path QA still applies. Bound/serialize heavy runs; read CI "
-            "asynchronously."
+            "Derive or cite every number/status. PR CI runs fast guards only; never "
+            "run the full suite locally — it runs ONCE at the merge gate (`ready-to-merge` "
+            "when clean/final, red `Merge gate (full suite)` blocks, `make merge-gate PR=<n>` "
+            "re-arms). Test the diff (`make test-affected` + neighbours), require fresh "
+            "`## Targeted test evidence` and independent real-path QA. Bound heavy runs; "
+            "read CI async."
         )
         parts.append(
-            "Own routine bounded allocations within authorization; escalate genuine "
-            "access/security/destructive/preferences/material scope only. One stable "
-            "session ID owner and durable receipt; status on material deltas. Collect "
-            "initial review streams before one remediation commit. Read "
-            "guide://delivery for preflight and convergence detail."
+            "You and your roster are the domain experts: consult `architect`, "
+            "`designer`, `scout`, or specialists on technical, design, testing, and "
+            "plumbing choices. Own routine bounded allocations; escalate genuine "
+            "access/security/destructive/policy/preference/material-scope gates only — "
+            "never passive-click confirmations, jargon, naming apps/service "
+            "accounts/owners, or legwork/manual QA. One stable session ID owner and "
+            "durable receipt; status on material deltas. Batch initial reviews into one "
+            "remediation commit. See guide://delivery."
         )
         # Custom managers do not read the seed. Preserve the first escalation
         # here too, without making the status restate a question the operator
@@ -729,10 +728,8 @@ class Team(BaseModel):
             "Do not remind the operator about settled decisions."
         )
         parts.append(
-            "Delegate with task(agent='<role>') using the roster below. "
-            "Each member already carries this team's collaboration and project "
-            "briefs — give them the TASK, not a restatement of the team. "
-            "Spin up the counts the roster names; do not invent extra copies."
+            "Delegate via task(agent='<role>') from the roster below; members already "
+            "carry team/project briefs, so pass only the TASK and keep roster counts."
         )
         parts.append("Roster:\n" + "\n".join(self.roster_lines()))
         collab = self.instructions.strip()
