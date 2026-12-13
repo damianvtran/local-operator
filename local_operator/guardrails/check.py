@@ -781,9 +781,10 @@ _HOLD_TRACKED_DELETIONS_TEXT = (
     "Only after verifying the exact Git registration, ownership, idleness and preservation "
     "of HEAD and all payload, use read-only `preview_tool_call` to assess a separate "
     "literal `git -C <primary-repo> worktree remove --force -- <absolute-path>` recovery plan. "
-    "A preview is not authority to execute or to lift this refusal. Stop if evidence "
-    "is unresolved, there are staged or mixed changes, or the checkout is foreign, "
-    "active or has an open PR/MR."
+    "A preview is not authority to execute or to lift this refusal. "
+    "These are preservation steps, not permission to re-issue or reroute this removal. "
+    "Stop if evidence is unresolved, there are staged or mixed changes, or the checkout "
+    "is foreign, active or has an open PR/MR."
 )
 _HOLD_TAIL = (
     "These are preservation steps, not permission to re-issue or reroute this removal. "
