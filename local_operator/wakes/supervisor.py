@@ -1349,7 +1349,7 @@ def wedged_runtime(config_dir: Path, session_id: str) -> tuple[int, float] | Non
     return None
 
 
-def _monitor_still_due(config_dir: Path, session_id: str, now_ms: int) -> bool:
+def _monitor_still_due(config_dir: Path, session_id: str, now_ms: int | None) -> bool:
     """Recheck one session's current index and counters before a monitor boot."""
     from local_operator.monitors import store as monitor_store
 
@@ -1357,7 +1357,12 @@ def _monitor_still_due(config_dir: Path, session_id: str, now_ms: int) -> bool:
     if entry is None or monitor_store.is_held(entry):
         return False
     rows = monitor_store.effective_rows(config_dir, session_id, entry, include_health=False)
-    return any(due <= now_ms for due, _ in _armed_monitor_dues({"monitors": rows}, now_ms))
+    # A monitor can expire while the worker waits for a thread or reads the
+    # store. Only an explicit diagnostic clock should precede that wait.
+    checked_at_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    return any(
+        due <= checked_at_ms for due, _ in _armed_monitor_dues({"monitors": rows}, checked_at_ms)
+    )
 
 
 async def _engage_one(
@@ -1527,7 +1532,7 @@ async def _engage_one(
             if not permits_wake(config_dir / "sessions" / session_id, due_ms):
                 return False
         if is_monitor and not await asyncio.to_thread(
-            _monitor_still_due, config_dir, session_id, decision_ms()
+            _monitor_still_due, config_dir, session_id, now_ms
         ):
             # Stop/cancel or a concurrent check can invalidate the scan and
             # verdict. The probe covers the whole session, not just the first

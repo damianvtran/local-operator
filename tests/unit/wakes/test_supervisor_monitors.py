@@ -88,6 +88,10 @@ def _arm(
         monitor_state.write_counters(config_dir, session_id, "m1", counters)
 
 
+async def _no_live_owner(_config_dir: Path, _session_id: str) -> bool:
+    return False
+
+
 async def _not_quiet(config_dir, session_id, cwd=""):  # noqa: ANN001, ANN202
     """The probe's "engage" answer, for tests about the ENGAGEMENT after it.
 
@@ -456,7 +460,9 @@ async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
     """Two probes hold the cap; a later waiter can only enter a released slot."""
     due = NOW_MS - 15_500
     wall, monotonic = NOW_MS / 1000, 0.0
-    monkeypatch.setattr(sup, "time", SimpleNamespace(time=lambda: wall, monotonic=lambda: monotonic))
+    monkeypatch.setattr(
+        sup, "time", SimpleNamespace(time=lambda: wall, monotonic=lambda: monotonic)
+    )
     caplog.set_level("INFO", logger=sup.__name__)
     events: list[str] = []
     active: set[str] = set()
@@ -519,11 +525,18 @@ async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_probe)
     monkeypatch.setattr(sup, "_sweep_probe_group", lambda _pid: None)
     monkeypatch.setattr(sup, "_reap_probe", reap_probe)
+    # This test is about permit ownership, not registry startup or disk reads.
+    # The post-probe matrix below exercises those ownership and store decisions.
+    monkeypatch.setattr(sup, "_has_live_runtime", _no_live_owner)
+    monkeypatch.setattr(sup, "wedged_runtime", lambda *_args: None)
+    monkeypatch.setattr(sup, "_monitor_entry_is_parked", lambda *_args: False)
+    monkeypatch.setattr(sup, "_session_exists", lambda *_args: True)
+    monkeypatch.setattr(sup, "_monitor_still_due", lambda *_args: True)
+    # Resolve _engage_one's lazy launch import before starting the event waits.
     monkeypatch.setattr("local_operator.session.runtime.launch.engage_runtime", engage)
     sweeper = sup._Sweeper()
 
     def queue(session_id: str) -> None:
-        _arm(tmp_path, session_id, index_due=due)
         assert sweeper.engage(
             tmp_path,
             session_id,
@@ -564,7 +577,9 @@ async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
         assert sweeper.in_flight == 0
         if verdict in {"changed", "failed"}:
             engaging = next(m for m in caplog.messages if m.startswith("engaging target:"))
-            started = next(m for m in caplog.messages if m.startswith("started a runtime for target "))
+            started = next(
+                m for m in caplog.messages if m.startswith("started a runtime for target ")
+            )
             assert "2500.0s overdue" in engaging
             assert "2500.0s overdue, took 3.2s" in started
     finally:
@@ -573,7 +588,8 @@ async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "after_probe", ["live", "ghost", "wedged", "stopped", "cancelled", "disabled", "advanced", "sibling"]
+    "after_probe",
+    ["live", "ghost", "wedged", "stopped", "cancelled", "disabled", "advanced", "sibling"],
 )
 async def test_nonquiet_probe_still_needs_current_monitor_work_and_no_owner(
     after_probe: str,
@@ -638,6 +654,69 @@ async def test_nonquiet_probe_still_needs_current_monitor_work_and_no_owner(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("advance_on", "frozen_ms", "expected_starts"),
+    [
+        pytest.param("handoff", None, 0, id="live-clock-crosses-expiry-at-handoff"),
+        pytest.param("store-read", None, 0, id="live-clock-crosses-expiry-during-read"),
+        pytest.param("handoff", NOW_MS, 1, id="frozen-clock-ignores-wall-time"),
+    ],
+)
+async def test_monitor_boot_rechecks_expiry_after_the_worker_reads_current_rows(
+    advance_on: str,
+    frozen_ms: int | None,
+    expected_starts: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_id = "expiring-monitor"
+    _arm(tmp_path, session_id, index_due=NOW_MS - 1, until_at=NOW_MS + 1_000)
+    wall = NOW_MS / 1000
+    rechecking = False
+    rechecked_at: list[float] = []
+    launched: list[str] = []
+    real_to_thread = asyncio.to_thread
+    real_effective_rows = monitor_store.effective_rows
+
+    def effective_rows(*args: Any, **kwargs: Any) -> Any:
+        nonlocal wall
+        rows = real_effective_rows(*args, **kwargs)
+        if rechecking:
+            if advance_on == "store-read":
+                wall += 10
+            rechecked_at.append(wall)
+        return rows
+
+    async def to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        nonlocal rechecking, wall
+        if func is sup._monitor_still_due:
+            # Call arguments are already evaluated. Advance at this boundary
+            # without sleeping or relying on actual thread-pool latency.
+            assert wall == NOW_MS / 1000
+            rechecking = True
+            if advance_on == "handoff":
+                wall += 10
+        return await real_to_thread(func, *args, **kwargs)
+
+    async def launch(sid: str, *_args: Any, **_kwargs: Any) -> None:
+        launched.append(sid)
+
+    monkeypatch.setattr(
+        sup, "time", SimpleNamespace(time=lambda: wall, monotonic=sup.time.monotonic)
+    )
+    monkeypatch.setattr(sup, "_parked_monitors_quiet", _not_quiet)
+    monkeypatch.setattr(sup, "_has_live_runtime", _no_live_owner)
+    monkeypatch.setattr(sup, "wedged_runtime", lambda *_args: None)
+    monkeypatch.setattr(monitor_store, "effective_rows", effective_rows)
+    monkeypatch.setattr(asyncio, "to_thread", to_thread)
+    monkeypatch.setattr("local_operator.session.runtime.launch.engage_runtime", launch)
+
+    assert await fire_due_wakes(tmp_path, now_ms=frozen_ms) == expected_starts
+    assert rechecked_at == [NOW_MS / 1000 + 10]
+    assert launched == ([session_id] if expected_starts else [])
 
 
 @pytest.mark.asyncio
