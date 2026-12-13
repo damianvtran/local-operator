@@ -44,6 +44,7 @@ from local_operator.memory import (
     MemoryStore,
     _dump,
     fact_markers,
+    fact_tokens,
     legacy_log_note,
 )
 from local_operator.memory_inspect import _exportable, _read_only_connection
@@ -102,8 +103,12 @@ def plan(
             local = db.execute("SELECT value FROM meta WHERE key='origin'").fetchone()
             local_origin = str(local[0]) if local else ""
             for row in rows:
-                entity, revision, tokens = row["entity_id"], row["op_id"], row["tokens"]
+                entity, revision = row["entity_id"], row["op_id"]
                 fact = json.loads(row["fact"])
+                # Recompute content tokens from the fact JSON rather than trusting
+                # ``c.tokens`` so a read-only preview on an unmigrated 0444 snapshot
+                # reports the exact same quota charge as an upgraded store.
+                tokens = fact_tokens(fact)
                 total["facts"] += 1
                 total["tokens"] += tokens
                 markers = fact_markers(fact)
@@ -246,9 +251,10 @@ def apply(
             }
         )
     with _read_only_connection(store.path) as db:
-        used = db.execute(
-            "SELECT coalesce(sum(tokens),0) FROM current WHERE scope='global'"
-        ).fetchone()[0]
+        used = sum(
+            fact_tokens(json.loads(row[0]))
+            for row in db.execute("SELECT fact FROM current WHERE scope='global'")
+        )
     return {
         "action": "triaged",
         "scope": "global",

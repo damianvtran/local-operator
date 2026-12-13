@@ -713,6 +713,91 @@ def test_last_role_header_names_the_section_the_text_ends_in():
     assert any("reconcile the finance report" in ask for ask in mined.asks)
 
 
+def test_mine_skips_code_fences_tables_headings_and_caps_user_turn_asks():
+    block = (
+        "[User]\n"
+        "## Implementation Brief\n"
+        "| col | val |\n"
+        "| --- | --- |\n"
+        "First ask line for the migration\n"
+        "- bullet one of the pasted brief\n"
+        "- bullet two of the pasted brief\n"
+        "- bullet three should be capped out\n"
+        "1. numbered bullet four should also be capped out\n"
+        "```python\n"
+        "we decided inside a fenced block should never be mined\n"
+        "```\n"
+        "```inline-snippet```\n"
+        "Second prose ask line after fence\n"
+        "Third prose ask line exceeds turn cap of 4\n"
+        "[User]\n"
+        "Fresh turn resets the per-turn ask and bullet caps\n"
+        "- fresh bullet one\n"
+        "[Assistant]\n"
+        "### Summary Table\n"
+        "| check | decision |\n"
+        "| --- | --- |\n"
+        "```bash\n"
+        "we will never run this fenced decision\n"
+        "```\n"
+        "we decided to ship after the fence closes\n"
+    )
+    carry = mine_carry(block)
+    assert "## Implementation Brief" not in carry.asks
+    assert "| col | val |" not in carry.asks
+    assert "we decided inside a fenced block should never be mined" not in carry.asks
+    assert "- bullet three should be capped out" not in carry.asks
+    assert "1. numbered bullet four should also be capped out" not in carry.asks
+    assert "Third prose ask line exceeds turn cap of 4" not in carry.asks
+    assert carry.asks == [
+        "First ask line for the migration",
+        "- bullet one of the pasted brief",
+        "- bullet two of the pasted brief",
+        "Second prose ask line after fence",
+        "Fresh turn resets the per-turn ask and bullet caps",
+        "- fresh bullet one",
+    ]
+    assert carry.decisions == ["we decided to ship after the fence closes"]
+
+
+def test_mine_filters_first_person_tool_narration_but_keeps_commitments():
+    block = (
+        "[Assistant]\n"
+        "I'll check the logs now\n"
+        "- I'll inspect the failing diff\n"
+        "Now I will run pytest on the memory module\n"
+        "I'll take a look at the metrics table\n"
+        "I'll keep the legacy reader until Friday\n"
+        "I'll check the build — do not merge yet\n"
+        "We will keep the storage cap at 128 MiB\n"
+    )
+    carry = mine_carry(block)
+    assert carry.decisions == [
+        "I'll keep the legacy reader until Friday",
+        "I'll check the build — do not merge yet",
+        "We will keep the storage cap at 128 MiB",
+    ]
+
+
+def test_mine_closes_four_backtick_fences_cleanly():
+    """MINOR 2: a 4+-backtick closing fence toggles fenced back to False."""
+    block = (
+        "[User]\n"
+        "````markdown\n"
+        "inside a four-backtick fence must not be mined\n"
+        "````\n"
+        "please preserve this ask right after the four-backtick fence\n"
+        "[Assistant]\n"
+        "````python\n"
+        "we decided inside a four-backtick fence\n"
+        "````\n"
+        "we decided to keep the rollback plan after the fence\n"
+    )
+    carry = mine_carry(block)
+    assert carry.asks == ["please preserve this ask right after the four-backtick fence"]
+    assert carry.decisions == ["we decided to keep the rollback plan after the fence"]
+
+
 def test_last_role_header_stops_at_an_oldest_history_drop_marker():
     """Text past a drop marker belongs to an unknown speaker (PR #3750, Q1).
 

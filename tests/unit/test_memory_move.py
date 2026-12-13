@@ -364,7 +364,7 @@ def test_move_out_resets_the_source_warning_state(store, monkeypatch):
     monkeypatch.setattr(memory, "OWNER_TOKENS", 1000)
     references = []
     while store.inventory("session")["active_tokens"] < 900:
-        item = store.put("session", fact(f"Work checkpoint {len(references)}"))
+        item = store.put("session", fact(f"Work checkpoint {len(references)} " + "alpha " * 60))
         references.append(reference("session", item))
         if len(references) > 20:
             break
