@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -18,7 +19,7 @@ from starlette.requests import Request
 from local_operator.mobile import push_devices
 from local_operator.mobile.auth import COOKIE_NAME, IMAGE_SCOPE_HEADER, image_principal
 from local_operator.mobile.transfer_receipts import MAX_ENTRIES
-from local_operator.mobile.types import COMPOSER_MAX_IMAGES, validate_control_frame
+from local_operator.mobile.types import COMPOSER_MAX_IMAGES
 from local_operator.session.attachments import (
     MAX_ATTACHMENT_UPLOAD_BYTES,
     AttachmentStore,
@@ -154,6 +155,15 @@ class _Batch:
                 raise OSError("attachment_store_unavailable")
 
 
+class ResolvedUpload(NamedTuple):
+    """Scoped metadata only: preflight must not pin expired or signed-out bytes."""
+
+    scope: _Scope
+    batch: weakref.ReferenceType[_Batch]
+    identity: bytes
+    images: list[dict[str, str]]
+
+
 class ImageUploads:
     def __init__(self, ttl: float) -> None:
         self._ttl = ttl
@@ -271,7 +281,7 @@ class ImageUploads:
 
     async def resolve(
         self, request: Request, password: str, body: dict[str, Any]
-    ) -> list[dict[str, str]]:
+    ) -> ResolvedUpload:
         scope = _scope(request, password, body.get("command_id"))
         hashes = body.get("image_uploads")
         if (
@@ -297,13 +307,25 @@ class ImageUploads:
             if batch.command and identity != batch.command:
                 raise ValueError("image_command_conflict")
             images = [{"digest": batch.images[i].digest} for i in range(len(hashes))]
-            validate_control_frame({**body, "session_id": scope.session_id, "images": images})
+            return ResolvedUpload(scope, weakref.ref(batch), identity, images)
+
+    async def publish(self, upload: ResolvedUpload) -> None:
+        # Validation and skill discovery run outside the lock. Expiry/logout
+        # can remove or replace the batch; another request can extend it or
+        # commit an identity. Completed slots themselves are immutable.
+        async with self._lock:
+            batch = self._pending.get(upload.scope)
+            if (
+                batch is None
+                or batch is not upload.batch()
+                or len(batch.images) != len(upload.images)
+            ):
+                raise ValueError("image_upload_missing")
+            if batch.command and batch.command != upload.identity:
+                raise ValueError("image_command_conflict")
             if not batch.command:
-                # Only validated commands publish normalized bytes. A retry
-                # retains the small receipt, not another copy of the image.
                 await asyncio.to_thread(batch.store)
                 for image in batch.images.values():
                     image.payload = b""
-                batch.command = identity
-            self._touch(scope, batch)
-            return images
+                batch.command = upload.identity
+            self._touch(upload.scope, batch)

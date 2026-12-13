@@ -234,6 +234,15 @@ class ContinuationCommand:
         )
 
 
+class ImageRefsUnsupported(ValueError):
+    """Only a known, pre-dispatch refusal permits an inline photo retry."""
+
+    code = "image_refs_unsupported"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
 def has_image_refs(images: Any) -> bool:
     """Only the authenticated local control socket carries digest references."""
     return isinstance(images, list) and any(

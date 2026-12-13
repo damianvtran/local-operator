@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
 import os
 import random
 import time
+from collections.abc import AsyncIterator
+from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlencode
 
 import httpx
@@ -23,7 +26,10 @@ from local_operator.mobile.types import SessionRecord, validate_control_frame
 from local_operator.session.attachments import AttachmentStore
 from local_operator.session.inline_ui_text import INLINE_UI_V1
 from local_operator.session.runtime.server import image_blocks
-from local_operator.session.runtime.types import IMAGE_REFS_CAPABILITY
+from local_operator.session.runtime.types import (
+    BUSY_DELIVERY_UNSUPPORTED,
+    IMAGE_REFS_CAPABILITY,
+)
 from local_operator.tunnels.gateway import MAX_BODY_BYTES
 
 SESSION = "photo-test"
@@ -32,7 +38,7 @@ PASSWORD = "test-password"
 
 
 def _chunk(
-    client: TestClient,
+    client: TestClient | httpx.AsyncClient,
     raw: bytes,
     *,
     index: int = 0,
@@ -108,7 +114,13 @@ def _live(daemon: MobileDaemon, tmp_path: Path, *, busy: bool = False) -> list[d
     return frames
 
 
-def _send(client: TestClient, raw: list[bytes], *, session: str = SESSION, **extra: Any) -> Any:
+def _send(
+    client: TestClient | httpx.AsyncClient,
+    raw: list[bytes],
+    *,
+    session: str = SESSION,
+    **extra: Any,
+) -> Any:
     return client.post(
         f"/api/sessions/{session}/image-command",
         json={
@@ -252,6 +264,88 @@ async def test_verified_tunnel_chunks_span_cookie_rotation(
         assert len(frames) == 1 and image_blocks(frames[0]["images"])[0].digest
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["daemon", "tui"])
+async def test_photo_continuations_through_current_owners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: Literal["daemon", "tui"]
+) -> None:
+    from local_operator.analytics import recorder
+    from local_operator.harness.types import ChatRequest, ImageContent, StreamEvent
+    from local_operator.mobile.daemon import _dial
+    from local_operator.mobile.tui_handle import TuiSessionHandle
+    from local_operator.session.runtime.server import RuntimeServer
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from tests.e2e.harness import build_session, text_turn
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    analytics = recorder.AnalyticsRecorder()
+    monkeypatch.setattr(recorder, "_recorder", analytics)
+    requests: list[ChatRequest] = []
+
+    async def stream(request: ChatRequest, _signal: Any = None) -> AsyncIterator[StreamEvent]:
+        if request.purpose == "turn":
+            requests.append(request)
+        for event in text_turn("Seen"):
+            yield event
+
+    session = build_session(tmp_path / "sessions" / SESSION, stream, cwd=tmp_path)
+    loop = asyncio.get_running_loop()
+
+    class App:
+        # Only the Textual thread hop is simulated. Let the actual handles
+        # negotiate, resolve references and hydrate provider-visible images.
+        _session = session
+
+        def call_from_thread(self, callback: Any) -> None:
+            async def run() -> None:
+                callback()
+
+            asyncio.run_coroutine_threadsafe(run(), loop).result(timeout=5)
+
+    serving = ServingSessionHandle(session, loop, cwd=str(tmp_path)) if kind == "daemon" else None
+    handle = serving if serving is not None else TuiSessionHandle(App())  # type: ignore[arg-type]
+    server = RuntimeServer(handle, kind=kind)
+    await server.start_in_process()
+    daemon = MobileDaemon(port=0, password=PASSWORD, dial_registrants=False)
+    entry = SessionEntry(server.record)
+    daemon.table.entries[entry.record.pid] = entry
+    dial = asyncio.create_task(_dial(daemon, entry))
+    try:
+        async with (
+            asyncio.timeout(15),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=build_app(daemon)), base_url="http://fixture"
+            ) as client,
+        ):
+            await entry.ready.wait()
+            await client.post("/login", data={"password": PASSWORD})
+            for index, op in enumerate(("prompt", "steer")):
+                command = COMMAND[:-1] + str(index)
+                raw = _photo(seed=index)
+                mark = session.turns_settled
+                assert (await _chunk(client, raw, command=command)).status_code == 200
+                response = await _send(client, [raw], op=op, command_id=command)
+                assert response.status_code == 200, response.text
+                assert IMAGE_REFS_CAPABILITY in server.record.capabilities
+                assert response.json()["delivered_as"] == op
+                await session.wait_turn_settled(mark)
+                assert len(requests) == index + 1
+                (image,) = [
+                    b for b in requests[-1].messages[-1].content if isinstance(b, ImageContent)
+                ]
+                assert base64.b64decode(image.data) == raw
+    finally:
+        dial.cancel()
+        with suppress(asyncio.CancelledError):
+            await dial
+        await server.aclose()
+        if serving is not None:
+            await serving.dispose()
+        else:
+            await session.dispose()
+        analytics.close()
+
+
 @pytest.mark.parametrize("capable", [True, False])
 def test_cold_prompt_through_real_runtime_socket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capable: bool
@@ -291,7 +385,11 @@ def test_cold_prompt_through_real_runtime_socket(
             assert _chunk(client, raw).status_code == 200
             response = _send(client, [raw], text="" if capable else "do not send alone")
             if not capable:
-                assert response.status_code == 422 and "image_refs_unsupported" in response.text
+                assert response.status_code == 422
+                assert response.json() == {
+                    "code": "image_refs_unsupported",
+                    "error": "image_refs_unsupported",
+                }
                 assert calls == []
                 return
             assert response.status_code == 200, response.text
@@ -431,14 +529,120 @@ def test_no_cross_scope_or_client_supplied_refs(
         assert not frames
         entry.record.capabilities.remove(IMAGE_REFS_CAPABILITY)
         response = _send(client, [raw], op="steer", text="caption")
-        assert response.status_code == 422 and response.json()["error"] == "image_refs_unsupported"
-        assert not frames
+        assert response.status_code == 422
+        assert response.json() == {
+            "code": "image_refs_unsupported",
+            "error": "image_refs_unsupported",
+        }
+        assert not frames and not (tmp_path / "attachments").exists()
         entry.record.capabilities.append(IMAGE_REFS_CAPABILITY)
-        assert _send(client, [raw], op="steer", text="caption").status_code == 200
+        assert _send(client, [raw], op="steer", text="corrected caption").status_code == 200
         assert len(frames) == 1 and frames[0]["op"] == "steer"
         assert client.get("/logout", follow_redirects=False).status_code == 303
         client.cookies.set(COOKIE_NAME, original)
-        assert _send(client, [raw], op="steer", text="caption").status_code == 422
+        assert _send(client, [raw], op="steer", text="corrected caption").status_code == 422
+
+
+def test_known_legacy_owner_allows_same_id_inline_retry_only_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password=PASSWORD)
+    frames = _live(daemon, tmp_path)
+    entry = daemon.table.entries[4242]
+    entry.record.capabilities.remove(IMAGE_REFS_CAPABILITY)
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": PASSWORD})
+        raw = _photo()
+        assert _chunk(client, raw).status_code == 200
+        writer, entry.writer = entry.writer, None
+        disconnected = _send(client, [raw])
+        assert disconnected.status_code == 409 and "code" not in disconnected.json()
+        entry.writer = writer
+        refused = _send(client, [raw])
+        assert refused.status_code == 422
+        assert refused.json() == {
+            "error": "image_refs_unsupported",
+            "code": "image_refs_unsupported",
+        }
+        assert not frames and not (tmp_path / "attachments").exists()
+        inline = [{"data_b64": base64.b64encode(raw).decode(), "mime_type": "image/jpeg"}]
+        retry = client.post(
+            f"/api/sessions/{SESSION}/command",
+            json={"op": "prompt", "command_id": COMMAND, "text": "", "images": inline},
+        )
+        assert retry.status_code == 200, retry.text
+        (frame,) = frames
+        assert frame["command_id"] == COMMAND and frame["images"] == inline
+
+
+@pytest.mark.parametrize(
+    ("rejected", "error"),
+    [
+        ({"submitted_at": "yesterday"}, "submitted_at must be a number"),
+        ({"input_mode": "unexpected"}, "input_mode"),
+        ({"delivery": "queue"}, BUSY_DELIVERY_UNSUPPORTED),
+        ({"expand_skills": True}, "skills_too_large"),
+    ],
+)
+def test_refused_photo_command_can_be_corrected_without_reupload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rejected: dict[str, Any], error: str
+) -> None:
+    from local_operator.skills.invoke import SkillPayloadTooLarge
+
+    def too_large(*args: Any) -> None:
+        raise SkillPayloadTooLarge(2, 1)
+
+    monkeypatch.setattr("local_operator.mobile.daemon._expand_session_skills", too_large)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password=PASSWORD)
+    frames = _live(daemon, tmp_path)
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": PASSWORD})
+        raw = _photo()
+        assert _chunk(client, raw).status_code == 200
+        refusal = _send(client, [raw], text="$large", **rejected)
+        assert refusal.status_code == 422 and error in refusal.text, refusal.text
+        assert refusal.json().get("code") != "image_refs_unsupported"
+        assert not frames and not (tmp_path / "attachments").exists()
+        ack = _send(client, [raw], text="$large", submitted_at=123)
+        assert ack.status_code == 200, ack.text
+        (frame,) = frames
+        assert frame["command_id"] == COMMAND
+        assert AttachmentStore().get_bytes(frame["images"][0]["digest"]) == (raw, "image/jpeg")
+
+
+@pytest.mark.asyncio
+async def test_logout_during_preflight_cannot_publish_a_replacement_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.mobile.auth import COOKIE_NAME
+    from local_operator.mobile.image_uploads import ImageUploads
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password=PASSWORD)
+    frames = _live(daemon, tmp_path)
+    original = ImageUploads.resolve
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=build_app(daemon)), base_url="http://fixture"
+    ) as client:
+        await client.post("/login", data={"password": PASSWORD})
+        cookie = client.cookies[COOKIE_NAME]
+        raw = _photo()
+        assert (await _chunk(client, raw)).status_code == 200
+
+        async def interleave(self: ImageUploads, *args: Any) -> Any:
+            resolved = await original(self, *args)
+            assert (await client.get("/logout")).status_code == 303
+            # A new login in the same second can have the same principal.
+            client.cookies.set(COOKIE_NAME, cookie)
+            assert (await _chunk(client, _photo(seed=6))).status_code == 200
+            return resolved
+
+        monkeypatch.setattr(ImageUploads, "resolve", interleave)
+        response = await _send(client, [raw])
+        assert response.status_code == 422 and response.json() == {"error": "image_upload_missing"}
+        assert not frames and not (tmp_path / "attachments").exists()
 
 
 def test_abandoned_image_expires_without_writing_an_attachment(
@@ -466,7 +670,7 @@ def test_waking_retries_retain_one_scoped_photo_command(
         _wait_until,
     )
 
-    _durable_session(tmp_path, monkeypatch)
+    cfg = _durable_session(tmp_path, monkeypatch)
     boot = _SlowBoot()
     monkeypatch.setattr("local_operator.mobile.attach_client.continue_command", boot)
     daemon = MobileDaemon(port=0, password=PASSWORD)
@@ -474,6 +678,10 @@ def test_waking_retries_retain_one_scoped_photo_command(
         client.post("/login", data={"password": PASSWORD})
         raw = _photo()
         try:
+            assert _chunk(client, raw, session=cold).status_code == 200
+            assert _send(client, [raw], session=cold, submitted_at=False).status_code == 422
+            assert _send(client, [raw], session=cold, op="steer").status_code == 409
+            assert not boot.calls and not (cfg / "attachments").exists()
             for _ in range(2):
                 assert _chunk(client, raw, session=cold).status_code == 200
                 assert _send(client, [raw], session=cold, accept_waking=True).json()["waking"]
@@ -498,6 +706,12 @@ def test_no_stored_attachment_on_invalid_sealed_or_revoked_command(
         raw = _photo()
         assert _chunk(client, raw).status_code == 200
         assert _send(client, [raw], delivery="unexpected").status_code == 422
+        # The HTTP request fits, but a digest cannot shrink to make room for
+        # metadata larger than the control socket. Do not publish on refusal.
+        from local_operator.mobile.attach_client import _READ_LIMIT_BYTES
+
+        oversized = _send(client, [raw], text="x" * _READ_LIMIT_BYTES)
+        assert oversized.status_code == 422 and "code" not in oversized.json()
         certificate, device_id, _ = _paired_certificate(tmp_path, monkeypatch)
         devices.record_revocation(tmp_path, device_id)
         response = _send(client, [raw], operator_cert=certificate)

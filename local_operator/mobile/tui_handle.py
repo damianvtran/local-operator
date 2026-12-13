@@ -171,6 +171,10 @@ def _decode_attachments(images: list[dict[str, str]] | None) -> dict[int, Any]:
 
 
 class TuiSessionHandle(SessionHandle):
+    # Both prompt and steer use the serving owner's reference-aware decoder.
+    # RuntimeServer gates advertisement on the actual handle, not its kind.
+    supports_image_refs: bool = True
+
     def __init__(self, app: "OperatorApp") -> None:
         self._app = app
         session = app._session

@@ -126,6 +126,7 @@ from local_operator.mobile.types import (
     CHILD_OPS,
     PROJECTION_TRANSCRIPT_LIMIT,
     PROTOCOL_VERSION,
+    ImageRefsUnsupported,
     SessionProjection,
     SessionRecord,
     SubagentRow,
@@ -3436,6 +3437,24 @@ class _CapabilityCarrier(Protocol):
     """
 
     capabilities: list[str]
+
+
+def _prepare_continuation_frame(record: _CapabilityCarrier, frame: dict[str, Any]) -> None:
+    """Apply the same capability gates at photo preflight and final socket write."""
+    # Refuse, never strip: neither a caption alone nor an urgent steer is equivalent.
+    if has_image_refs(frame.get("images")) and IMAGE_REFS_CAPABILITY not in record.capabilities:
+        raise ImageRefsUnsupported()
+    if (
+        (delivery := frame.get("delivery"))
+        and delivery != "steer"
+        and BUSY_DELIVERY_CAPABILITY not in record.capabilities
+    ):
+        raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
+    # Unlike content and delivery, metadata is additive. Only the selected
+    # owner can accept a viewer declaration on a negotiated connection.
+    _strip_unsupported_annotation(record, frame)
+    if frame.get("inline_ui") is not True or INLINE_UI_V1 not in record.capabilities:
+        frame.pop("inline_ui", None)
 
 
 def _strip_unsupported_annotation(record: _CapabilityCarrier, frame: dict[str, Any]) -> None:
@@ -6917,27 +6936,6 @@ class MobileDaemon:
 
         frame: dict[str, Any] = {"op": op, "req": req, **fields}
         if (
-            op in ("prompt", "steer")
-            and has_image_refs(frame.get("images"))
-            and IMAGE_REFS_CAPABILITY not in entry.record.capabilities
-        ):
-            raise ValueError("image_refs_unsupported")
-        if (
-            op in ("prompt", "steer")
-            and (delivery := frame.get("delivery"))
-            and delivery not in ("steer", "")
-            and BUSY_DELIVERY_CAPABILITY not in entry.record.capabilities
-        ):
-            # REFUSE, NEVER STRIP — the relay's half of the gate the attach
-            # client enforces on its own connections (``AttachClient.
-            # _delivery_fields``). A ``queue``/``both`` mode is a promise
-            # about WHEN the owner's running tool may be cancelled; an owner
-            # without ``busy-delivery-v1`` would silently drop the key and
-            # deliver an urgent steer the user explicitly did not ask for.
-            # Raised before a future is registered, as a ``ValueError`` the
-            # HTTP layer already renders as a 422 carrying this sentence.
-            raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
-        if (
             op == "ask_respond"
             and frame.get("images")
             and ASK_ATTACHMENTS_CAPABILITY not in entry.record.capabilities
@@ -6951,21 +6949,10 @@ class MobileDaemon:
             # already renders as a 422 carrying this sentence.
             raise ValueError(ASK_ATTACHMENTS_UNSUPPORTED)
         if op in ("prompt", "steer"):
-            # THE STRIP-GATE (mobile STT — see _strip_unsupported_annotation): the
-            # phone sends its provenance, the relay forwards it only to an owner
-            # that advertised the capability. Placed here, in the relay's own
-            # hand-written writer, beside where the operator signature is attached
-            # — the same seam, because this is the one place a phone-shaped frame
-            # becomes a control frame.
-            _strip_unsupported_annotation(entry.record, frame)
-        # The declaration is per send and is not authority. Only the selected
-        # owner can accept it, on a connection that negotiated this capability.
-        # A busy prompt and its same-id steer fallback keep the same declaration.
-        if (
-            op not in ("prompt", "steer")
-            or frame.get("inline_ui") is not True
-            or INLINE_UI_V1 not in entry.record.capabilities
-        ):
+            # Recheck at send time, including the same-id busy fallback: the
+            # owner may have changed since the phone's upload preflight.
+            _prepare_continuation_frame(entry.record, frame)
+        else:
             frame.pop("inline_ui", None)
         proof = _operator_request_proof(entry, op, fields)
         if proof is not None:
@@ -11317,15 +11304,18 @@ def build_app(daemon: MobileDaemon):
                         },
                         status_code=409,
                     )
+            resolved = None
             if upload is not None:
                 if op == "steer" and entry is None:
                     raise KeyError(session_id)
-                body["images"] = await uploads.resolve(
+                resolved = await uploads.resolve(
                     upload,
                     daemon.password or "",
                     {"op": op, "expand_skills": expand_skills, **body},
                 )
+                body["images"] = resolved.images
                 body.pop("image_uploads")
+                validate_control_frame({"op": op, "session_id": session_id, **body})
             if op in CHILD_OPS:
                 # THE OPERATOR→SUBAGENT FAMILY rides this route as its OWN ops
                 # (docs/SUBAGENT_COMPOSER.md §3.7), never as a ``job_id`` on
@@ -11400,6 +11390,32 @@ def build_app(daemon: MobileDaemon):
                         "attached": list(expansion.attached),
                         "skipped": [skipped.name for skipped in expansion.skipped],
                     }
+            if resolved is not None:
+                # A skill walk can outlive a dial. Admit against the owner we
+                # can actually reach, before making any staged photo durable.
+                from local_operator.mobile.attach_client import fit_request_frame
+
+                entry = _entry_for_session(daemon, session_id)
+                if entry is None:
+                    if op == "steer":
+                        raise KeyError(session_id)
+                    # The winner is unknown until engage. At minimum, the
+                    # mandatory fields of the cold errand must fit the socket.
+                    frame = {
+                        "op": op,
+                        "req": 1,
+                        "command_id": body["command_id"],
+                        "text": body["text"],
+                        "images": resolved.images,
+                    }
+                else:
+                    if entry.writer is None:
+                        raise KeyError(session_id)
+                    frame = {"op": op, "req": entry._req_seq + 1, **body}
+                    if op == "prompt":
+                        frame["wait_for_turn"] = False
+                    _prepare_continuation_frame(entry.record, frame)
+                await fit_request_frame(frame)
             # ONE import for BOTH engage branches below: the prompt wake and the
             # queued-ask cold answer each need the resolved root, and two
             # function-local imports of the same name in one scope is an F811.
@@ -11420,6 +11436,9 @@ def build_app(daemon: MobileDaemon):
                 command = ContinuationCommand.from_json(
                     {**body, "session_id": session_id, "images": body.get("images", [])}
                 )
+
+                if resolved is not None:
+                    await uploads.publish(resolved)
 
                 async def _deliver_prompt(on_constructing: Callable[[], None]) -> str:
                     # ADR 0009: a phone prompt that wakes a cold conversation
@@ -11607,6 +11626,8 @@ def build_app(daemon: MobileDaemon):
                 return JSONResponse({"ok": True, "detail": detail})
             if entry is None:
                 raise KeyError(session_id)
+            if resolved is not None:
+                await uploads.publish(resolved)
             reply, delivered_as = await _deliver_continuation(daemon, entry.record.pid, op, body)
         except KeyError:
             return JSONResponse({"error": "session not connected"}, status_code=409)

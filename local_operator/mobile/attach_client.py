@@ -70,6 +70,7 @@ from local_operator.harness.approval import (
 from local_operator.mobile.types import (
     PROTOCOL_VERSION,
     ContinuationCommand,
+    ImageRefsUnsupported,
     SessionProjection,
     SessionRecord,
     _projection_from_json,
@@ -2348,7 +2349,7 @@ class AttachClient:
         ):
             # A cold mobile wake may have discovered an old serving process.
             # Sending refs to it risks an acknowledged caption without photos.
-            raise ValueError("image_refs_unsupported")
+            raise ImageRefsUnsupported()
         fields = self._strip_unsupported_annotation(fields)
         if (
             op not in ("prompt", "steer")
