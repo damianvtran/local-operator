@@ -447,6 +447,7 @@ if TYPE_CHECKING:
     from local_operator.output_contract import OutputContract
     from local_operator.research_evidence import AuxiliaryUsageReceipt
     from local_operator.resume import SessionAttachment
+    from local_operator.session.side_conversations import SideSnapshot
     from local_operator.session.warm_tool_prefix import _WarmToolPrefix
 
     # Type-only: ``session_factory`` builds sessions, so a runtime import
@@ -4854,6 +4855,9 @@ class Session:
         #: inventory instead of the factory's gate-less view.
         self._knowledge_hooks: _KnowledgeHooks | None = None
         self._transcript = transcript
+        from local_operator.session.side_conversations import is_side
+
+        self._side_conversation = is_side(transcript.directory)
         # Native producer handles only; never populated from retained/replayed
         # messages. Completed consumers verify disk, not this runtime object.
         self._file_provenance_state = None
@@ -14028,8 +14032,25 @@ class Session:
             # above this spawn cannot silently drop the wake.
             return
 
+    def promote_side_conversation(self) -> bool:
+        """Lift only the side ceiling, in the runtime that owns this inventory."""
+        from local_operator.session.side_conversations import promote
+
+        if not promote(self._transcript.directory):
+            return False
+        if self._side_conversation:
+            self._side_conversation = False
+            # Rebuild through construction/profile/declared tool filters. Do
+            # not grant task by appending an unrestricted tool to the roster.
+            self._merge_capability_tools(("task", "sessions"))
+        return True
+
     async def fork_snapshot(
-        self, message: str = "", *, through_entry_id: str | None = None
+        self,
+        message: str = "",
+        *,
+        through_entry_id: str | None = None,
+        side: SideSnapshot | None = None,
     ) -> dict[str, Any]:
         """Fork the committed prefix without interrupting the live agent loop.
 
@@ -14054,6 +14075,7 @@ class Session:
         fork_id, omitted, cut_entry_id = await self._transcript.fork_snapshot(
             message=message,
             is_compacting=lambda: self._compacting,
+            side=side,
             through_entry_id=through_entry_id,
         )
         return {
@@ -19639,6 +19661,8 @@ class Session:
         :meth:`_scope_declared_ops`; this method is where every inventory writer
         passes, so this is where the two cannot be applied apart.
         """
+        if self._side_conversation:
+            tools = [tool for tool in tools if tool.name != "task"]
         inherited = getattr(self, "_team_generic_tool_ceiling", None)
         if inherited is not None:
             tools = [tool for tool in tools if tool.name in inherited]
@@ -20449,6 +20473,8 @@ class Session:
         ``None``, which the loop reports as "Tool not found" exactly like any
         other absent tool.
         """
+        if self._side_conversation and name == "task":
+            return None
         declared = self._declared_tools
         if declared is not None and name not in declared:
             return None
@@ -30206,7 +30232,7 @@ class Session:
             on_todos_changed=self.refresh_frontend_state,
             browser=self._browser,
             web_io=self._web_io,
-            subagent_launcher=self._launch_subagent,
+            subagent_launcher=None if self._side_conversation else self._launch_subagent,
             subagent_suggestion_selector=self._subagent_suggestion_selector,
             # DERIVED from the live inventory every turn, never configured.
             # ``task`` is the signal and ``subagent_launcher`` above is not: the
@@ -30362,6 +30388,9 @@ class Session:
         # launch cannot register a child that would outlive the snapshot the
         # shutdown is joining. (The ``dispose`` gate alone leaves the window
         # between the wrapper's entry and dispose's first line.)
+        # Last line of defence for indirect dispatch and retained callbacks.
+        if self._side_conversation:
+            raise RuntimeError("side conversations cannot delegate to subagents")
         if self._disposed or self._owned_work_closing:
             raise RuntimeError(
                 "this session is shutting down; no new delegated work can be admitted"
@@ -30618,6 +30647,8 @@ class Session:
             and not typed_evidence.images
         ):
             return refused("required image evidence is unavailable")
+        if self._side_conversation:
+            return refused("side conversations cannot delegate to subagents")
         if self._disposed or self._owned_work_closing:
             return refused("this session is shutting down")
         # The same admission every child pays (``_launch_subagent``): a verifier

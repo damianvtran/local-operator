@@ -24,7 +24,7 @@ from typing import Any
 from local_operator.i18n.duration_message import format_duration as _format_duration
 from local_operator.i18n.messages import Msg
 from local_operator.resume import UNTITLED_CONVERSATION, SessionRow
-from local_operator.session import temporary
+from local_operator.session import side_conversations, temporary
 from local_operator.session.archived import archived_ids
 from local_operator.session.creation import (
     CREATED_AT_NAME,
@@ -1606,6 +1606,8 @@ def decorate_rows(
                 # The same temporary-chat predicate as the scan's: a live
                 # runtime the scan did not carry must not put a temporary chat
                 # back into a listing that did not ask for one.
+                if side_conversations.is_side(session_dir):
+                    continue
                 is_temporary = temporary.is_marked_path(session_dir)
                 if is_temporary and not include_temporary:
                     continue
@@ -2382,6 +2384,8 @@ def _ranked_candidates(
             archived_marker_rows = archived_ids(directory)
         # A desktop draft marked temporary (the create writes the mark
         # before the desktop marker) follows the scan's predicate.
+        if side_conversations.is_side(entry_path):
+            continue
         marker_temporary = temporary.is_marked_path(entry_path)
         if marker_temporary and not include_temporary:
             continue

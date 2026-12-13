@@ -1609,6 +1609,50 @@ def test_a_fork_of_a_temporary_chat_is_retained(tmp_path: Path) -> None:
     assert temporary.is_marked(tmp_path, PARENT_ID)
 
 
+def test_nested_side_conversations_keep_team_manager_and_tool_ceiling(tmp_path: Path) -> None:
+    from local_operator.agents import AgentRegistry
+    from local_operator.resume import read_session_attachment
+    from local_operator.session.side_conversations import SideSnapshot, is_side
+    from local_operator.teams import TeamEditFields, TeamRegistry
+    from local_operator.web_search.tool import build_web_search_tool
+    from tests.unit.network.test_mobility import (
+        _agent_fields,
+        _authorize_source,
+        _open_team_session,
+    )
+
+    parent = _seed_parent(tmp_path)
+    AgentRegistry(tmp_path).create_agent(_agent_fields(name="lead", tags=["role"]))
+    team = TeamRegistry(tmp_path).create_team(
+        TeamEditFields(name="bound-team", instructions="original", manager="lead")
+    )
+    _authorize_source(tmp_path, parent, team.name)
+    source = _open_team_session(tmp_path, parent)
+    assert (source.active_team_name, source.active_agent) == (team.name, "lead")
+    side = SideSnapshot(require_approval=True)
+    child = parent.parent / fork_session(tmp_path, parent.name, side=side)
+    nested = parent.parent / fork_session(tmp_path, child.name, side=side)
+    web = build_web_search_tool()
+    assert web is not None
+    task = next(tool for tool in source._tools if tool.name == "task")
+    for directory in (child, nested):
+        assert is_side(directory)
+        assert read_session_attachment(directory) == read_session_attachment(parent)
+        reopened = _open_team_session(tmp_path, directory)
+        assert (reopened.active_team_name, reopened.active_agent) == (team.name, "lead")
+        reopened.set_fallback_tool_resolver(lambda name: task)
+        assert reopened._resolve_tool_outside_inventory("task") is None
+        reopened.refresh_tools([web, task])
+        assert {tool.name for tool in reopened._tools} == {"web_search"}
+        reopened.set_tool_inventory(["web_search"])
+        assert reopened.promote_side_conversation()
+        assert not is_side(directory)
+        assert {tool.name for tool in reopened._tools} == {"web_search"}
+        promoted = _open_team_session(tmp_path, directory)
+        assert (promoted.active_team_name, promoted.active_agent) == (team.name, "lead")
+        assert read_session_attachment(directory) == read_session_attachment(parent)
+
+
 def test_fork_carries_team_identity_without_carrying_mesh_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

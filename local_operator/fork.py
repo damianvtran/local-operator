@@ -87,6 +87,7 @@ from local_operator.session.approval_policy import (
 #: a second literal here is how they would come apart (§1.2). ``placement`` is
 #: stdlib-only, so this keeps the module's no-beyond-stdlib import discipline.
 from local_operator.session.placement import MESH_STAMP_NAME
+from local_operator.session.side_conversations import SideSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +265,7 @@ def fork_session(
     *,
     message: str = "",
     exclude_entry_ids: frozenset[str] = frozenset(),
+    side: SideSnapshot | None = None,
 ) -> str:
     """Clone ``parent_id``'s conversation into a fresh session. Returns its id.
 
@@ -323,6 +325,16 @@ def fork_session(
         # A fork inherits journal bytes, never its parent's creation identity.
         from local_operator.session.creation import ensure_session_created_at
 
+        if side is not None:
+            # Unlike best-effort fork hints this is an authority boundary. It
+            # must land before the first discoverable file, or no fork at all.
+            from local_operator.session.side_conversations import mark
+
+            try:
+                mark(fork_dir, parent_id, side)
+            except BaseException:
+                _discard_failed_fork(fork_dir)
+                raise
         ensure_session_created_at(fork_dir, time.time())
     except OSError as exc:
         raise ForkError(f"cannot create the fork's session directory: {exc}") from exc
@@ -383,7 +395,11 @@ def fork_session(
                             outgoing.write(line)
             else:
                 shutil.copyfile(source, fork_dir / name)
-    except OSError as exc:
+    except (OSError, ForkError) as exc:
+        if side is not None:
+            _discard_failed_fork(fork_dir)
+        if isinstance(exc, ForkError):
+            raise
         raise ForkError(f"cannot copy the conversation into the fork: {exc}") from exc
 
     # While the claim is still held, and BEFORE the goal judge is rewritten or
