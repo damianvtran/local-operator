@@ -1,4 +1,5 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "इस सत्र में समानांतर बातचीत उपलब्ध नहीं है।",
   "wire.errors.desktop.agents_config_client_fields": "कॉन्फ़िगरेशन रन अपना कार्य डायरेक्टरी और मॉडल खुद चुनता है, इसलिए {fields} उसके साथ नहीं भेजे जा सकते।",
   "wire.errors.desktop.agents_config_local_only": "कॉन्फ़िगरेशन रन इस डिवाइस के एजेंट और टीम बदलता है, इसलिए इसे दूसरे डिवाइस पर शुरू नहीं किया जा सकता।",
   "wire.errors.desktop.agents_config_running": "एक कॉन्फ़िगरेशन रन पहले से चल रहा है। उसे खोलकर देखें, या पहले रोकें।",

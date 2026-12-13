@@ -1,4 +1,9 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": {
+    "role": "Desktop API refusal for creating or promoting a side conversation",
+    "tone": "plain, calm",
+    "note": "A side conversation is a saved branch alongside the main chat. This session or its runtime does not support that operation."
+  },
   "wire.errors.desktop.attachment_fetch_pending": {
     "role": "API refusal text shown where a remote conversation's file would render (image tile, audio player, document preview)",
     "tone": "plain, calm, tells the user what happens next",

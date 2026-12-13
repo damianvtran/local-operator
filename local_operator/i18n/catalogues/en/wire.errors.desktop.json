@@ -1,4 +1,5 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "Side conversations are unavailable for this session.",
   "wire.errors.desktop.agents_config_client_fields": "A configuration run chooses its own working directory and model, so {fields} cannot be sent with it.",
   "wire.errors.desktop.agents_config_local_only": "A configuration run edits this device's agents and teams, so it cannot be started on another device.",
   "wire.errors.desktop.agents_config_running": "A configuration run is already going. Open it to follow it, or stop it first.",

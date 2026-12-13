@@ -1,4 +1,5 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "Les conversations parallèles ne sont pas disponibles pour cette session.",
   "wire.errors.desktop.agents_config_client_fields": "Une exécution de configuration choisit son propre répertoire de travail et son modèle ; {fields} ne peut donc pas lui être envoyé.",
   "wire.errors.desktop.agents_config_local_only": "Une exécution de configuration modifie les agents et équipes de cet appareil, elle ne peut donc pas être lancée sur un autre appareil.",
   "wire.errors.desktop.agents_config_running": "Une exécution de configuration est déjà en cours. Ouvrez-la pour la suivre, ou arrêtez-la d’abord.",
