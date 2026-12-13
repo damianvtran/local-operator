@@ -6190,7 +6190,7 @@ def test_sidebar_calendar_priority_and_independent_facts():
 
     sidebar = SessionSidebar()
     sidebar.set_pins(["pin2", "pin1"])
-    sidebar.set_asking({"asks": 3})
+    sidebar.set_asking({"asks": 3, "pin1": 1})
     sidebar.set_attention_times({"asks": 150}, {"notify": 200})
     entries = [
         row("pin1"),
@@ -6211,9 +6211,9 @@ def test_sidebar_calendar_priority_and_independent_facts():
     assert [e.id for e in sidebar.entries] == [
         "pin2",
         "pin1",
+        "asks",
         "second",
         "notify",
-        "asks",
         "reply",
         "busy",
         "child",
@@ -6233,10 +6233,45 @@ def test_sidebar_calendar_priority_and_independent_facts():
         "header:older",
     ]
     sidebar.set_entries([*entries[:-1], row("second", 0, human=300)])
-    assert [e.id for e in sidebar.entries[2:6]] == ["second", "notify", "asks", "reply"]
+    assert [e.id for e in sidebar.entries[2:6]] == ["asks", "second", "notify", "reply"]
     sidebar.set_asking({})
-    sidebar.set_entries([row("asks", 14)])
-    assert sidebar._section_key(sidebar.entries[0])[1] == "older"
+    # A local registry mirror may outlive the last answer or expiry. Only
+    # the fleet tally can still attest to a local outstanding question.
+    settled = next(e for e in sidebar.entries if e.id == "asks")
+    assert sidebar._section_key(settled)[1] == "older"
+    assert sidebar._asking_mark(settled) is None
+
+
+@pytest.mark.asyncio
+async def test_open_asks_move_running_rows_without_changing_the_work_or_reply_marks():
+    from local_operator.tui.terminal_title import SPINNER_FRAMES
+    from local_operator.tui.widgets.ask_queue import ASK_MARKER
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(110, 35)) as pilot:
+        await pilot.pause()
+        busy = _plain("busy", active=True, name="Working")
+        gate = CatalogEntry(SessionRow("gate", 1, "Decision", pending="approval"))
+        reply = replace(_plain("reply", name="New reply"), human_token="direct", human_at_ms=900)
+        sidebar = await _sidebar_with(pilot, app, [busy, reply, gate])
+        sidebar.set_attention_times({"busy": 200, "gate": 300}, {})
+
+        for count in (0, 2, 1, 0):
+            sidebar.set_asking({"busy": count, "gate": 1})
+            lines = sidebar.render().plain.splitlines()
+            expected = ["gate", "busy", "reply"] if count else ["gate", "reply", "busy"]
+            assert [e.id for e in sidebar.entries] == expected
+            assert _section_of_line(lines, "Working") == ("Unread" if count else "Running")
+            assert _section_of_line(lines, "Decision") == "Unread"
+            assert _section_of_line(lines, "New reply") == "Unread"
+            working = next(line for line in lines if "Working" in line)
+            assert working[_ROW_MARK_COLUMN] in SPINNER_FRAMES
+            if count:
+                assert f"{count}{ASK_MARKER}" in working
+            else:
+                assert ASK_MARKER not in working
+            assert any("! Decision" in line for line in lines)
+            assert any("New reply •" in line for line in lines)
 
 
 @pytest.mark.asyncio

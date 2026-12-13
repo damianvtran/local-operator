@@ -1017,13 +1017,20 @@ class SessionSidebar(Widget, can_focus=True):
     def _ask_count(self, entry: CatalogEntry) -> int:
         return 0 if entry.row.is_remote else self._asking.get(entry.id, 0)
 
+    def _has_open_ask(self, entry: CatalogEntry) -> bool:
+        # A local registry mirror can outlive an answer or expiry. Only peers
+        # rely on the owner's queue flag, never a local namesake's tally.
+        if entry.row.is_remote:
+            return entry.row.pending_queued and not entry.row.pending
+        return self._ask_count(entry) > 0
+
     def _notify_time(self, entry: CatalogEntry) -> int:
         return 0 if entry.row.is_remote else self._notify_times.get(entry.id, 0)
 
     def _asking_mark(self, entry: CatalogEntry) -> tuple[str, str] | None:
         """The count rides beside the title. Never displace a gate, error or spinner."""
         if (
-            (not self._ask_count(entry) and not entry.row.pending_queued)
+            not self._has_open_ask(entry)
             or entry.running
             or entry.row.pending
             or (entry.human_kind or entry.completion_kind) == "error"
@@ -1073,21 +1080,19 @@ class SessionSidebar(Widget, can_focus=True):
         )
 
     def _unpinned_rank(self, entry: CatalogEntry) -> int:
-        """Local and remote rows share one axis. Assignment and display order differ:
-        running work keeps its place even when it also carries an unread mark.
+        """An open question, unlike a reply mark, outranks ongoing work.
+
+        Only placement changes: the running state still owns its glyph.
         """
         if entry.subagent:
             return 7
         if entry.row.temporary:
             return -1
+        if self._has_open_ask(entry):
+            return 1
         if entry.running:
             return 2
-        if (
-            entry.human_token
-            or entry.row.pending_queued
-            or self._ask_count(entry)
-            or self._notify_time(entry)
-        ):
+        if entry.human_token or self._notify_time(entry):
             return 1
         # Local calendar arithmetic, not elapsed 24-hour intervals across DST.
         if entry.row.mtime <= 0:
@@ -1139,9 +1144,12 @@ class SessionSidebar(Widget, can_focus=True):
         """Group on the entire list. Paging, keyboard movement and paint then agree."""
         pins = {session_id: index for index, session_id in enumerate(self._pins)}
 
-        def key(entry: CatalogEntry) -> tuple[int, str, int, str, float, str]:
-            group = self._group_key(entry)
-            rank = group[0]
+        def key(entry: CatalogEntry) -> tuple[int, str, int, str, bool, float, str]:
+            section = self._group_key(entry)
+            rank = section[0]
+            # Keep each tag together. Inside Unread, questions precede even a
+            # newer reply; the count itself must not reorder a partial answer.
+            group = (*section, rank == 1 and not self._has_open_ask(entry))
             if rank == 0:
                 return *group, pins[entry.id], entry.id
             if rank == 1:
@@ -3021,12 +3029,7 @@ class SessionSidebar(Widget, can_focus=True):
             # Supplementary marks never borrow the state cell (also patched
             # in place by the spinner). Reserve space before cropping the title.
             ask = f" {count}{ASK_MARKER}" if count and not inline_count else ""
-            if (
-                entry.row.is_remote
-                and entry.row.pending_queued
-                and not entry.row.pending
-                and mark != ASK_MARKER
-            ):
+            if entry.row.is_remote and self._has_open_ask(entry) and mark != ASK_MARKER:
                 ask = f" {ASK_MARKER}"
             failure_visible = mark == COMPLETION_MARKERS["error"][0]
             dot = (

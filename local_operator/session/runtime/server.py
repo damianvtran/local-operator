@@ -12348,6 +12348,9 @@ class RuntimeServer:
             jobs_running,
             subagents_running,
             subagents_queued,
+            # A partial answer leaves pending="ask". Ring the list for the
+            # changed index tally without adding anything to the wire frame.
+            getattr(proj, "asks_open", None),
         )
         frame = {
             "op": "status_meta",
@@ -12449,12 +12452,27 @@ class RuntimeServer:
         # per-connection frames are derived from ``ordinary`` on the loop after
         # the hop returns, so the wire bytes are unchanged.
         revision = self._switch_revision
+        # A forced repaint supersedes the gated daemon's previous status. Sample
+        # before the worker hop: a later mutation may already need another push.
+        gated = (
+            [c for c in recipients if c.kind == "daemon" and c.watch_gated_projections]
+            if force_unwatched
+            else []
+        )
+        baseline = self._status_meta_frame()[0] if gated else None
         ordinary = await asyncio.to_thread(self._projection_payload)
         if revision != self._switch_revision:
             # A worker may finish an old model's frame after the next switch
             # commits. Never publish that stale selection over its newer event.
             self._push_soon()
             return
+        if baseline is not None:
+            # If the queue moved during serialization, do not suppress either
+            # edge on the strength of a count we did not actually send.
+            if baseline[-1] != ordinary["data"].get("asks_open"):
+                baseline = None
+            for conn in gated:
+                conn.last_status_meta = baseline
         await asyncio.gather(
             *(self._send_to(conn, self._projection_frame(conn, ordinary)) for conn in recipients)
         )

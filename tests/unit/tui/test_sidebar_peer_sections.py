@@ -180,9 +180,14 @@ async def test_local_attention_never_decorates_a_remote_namesake() -> None:
         busy = CatalogEntry(queued.row._replace(live_state="busy"))
         sidebar.set_entries([local, busy])
         lines = sidebar.render().plain.splitlines()
-        assert _section_of_line(lines, "Remote work") == "Running"
+        assert _section_of_line(lines, "Remote work") == "Unread"
         peer_line = _line_with(lines, "Remote work")
         assert ASK_MARKER in peer_line and f"3{ASK_MARKER}" not in peer_line
+        # A stale queue bit on an approval is not a second, answerable question.
+        sidebar.set_entries([local, CatalogEntry(busy.row._replace(pending="approval"))])
+        lines = sidebar.render().plain.splitlines()
+        assert _section_of_line(lines, "Remote work") == "Running"
+        assert ASK_MARKER not in _line_with(lines, "Remote work")
 
 
 @pytest.mark.asyncio
