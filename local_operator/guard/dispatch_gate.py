@@ -2,25 +2,32 @@
 
 WHAT IT IS FOR.
 A signed batch is built under ``handoff_lock`` and then sent OUTSIDE it, so a
-Stop that lands between "signed" and "first body byte" could not stop the POST.
-The gate closes that window without making Stop wait on a network call:
+Stop that lands between "signed" and the send could not stop the POST. For a
+batch that carries a TEAM NAME the gate closes that window without making Stop
+wait on a network call:
 
-* Every sender takes the gate for ONE destination ``(account, tenant,
-  install)``, re-reads the durable authority cut under it at the last point
-  before the body is written, and releases it once the body is handed to the
-  transport -- NOT when the response arrives. The gate therefore serializes
-  senders and names the one attempt currently handing its body over.
+* Every NAMED sender takes the gate for ONE destination ``(account, tenant,
+  install)``, re-reads the durable authority cut under it BEFORE CONNECT (DNS,
+  TLS and request headers still follow that re-read and are not bounded by any
+  measurement in this change), and releases the gate once the body is handed to
+  the transport -- NOT when the response arrives. The gate therefore serializes
+  named senders and names the one attempt currently handing its body over.
 * It does NOT gate Stop. Stop commits the durable cut first (the consent row)
   and only then purges; it never takes this gate, so a stalled or slow-drip
   receiver cannot delay a Stop. :func:`dispatch_in_progress` lets a caller ask
   non-blockingly whether a body is mid-handoff ("already dispatching") instead
   of promising a cancellation it cannot deliver.
+* UNNAMED batches and traces never come here. ``WorkV2Uploader._dispatch``
+  decides from the SIGNED envelope and sends them exactly as before this change
+  on every platform, so a platform or filesystem without ``flock`` cannot strand
+  existing traffic.
 
-FAIL CLOSED.
+FAIL CLOSED (named sends only).
 Exclusion across OS processes is the whole point, so a platform or filesystem
-that cannot provide it (no ``fcntl``, ``flock`` refused, e.g. the process-only
-Windows / non-flock fallback ``handoff_lock`` silently tolerates) gets NO
-dispatch: :class:`DispatchGateUnavailable`. Queued data simply waits.
+that cannot provide it (no ``fcntl``, ``flock`` refused, a gate directory or
+file that cannot be created or opened, e.g. the process-only Windows /
+non-flock fallback ``handoff_lock`` silently tolerates) gets NO named dispatch:
+:class:`DispatchGateUnavailable`. Queued data simply waits.
 """
 
 from __future__ import annotations
@@ -78,11 +85,29 @@ def _import_fcntl():  # -> module
 
 
 def _open_lock(path: Path) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
-    os.chmod(path, 0o600)
-    return fd
+    """Open (creating) the lock file; ANY failure is :class:`DispatchGateUnavailable`.
+
+    A gate path that cannot be created or opened is the same answer as "no
+    cross-process exclusion": the named send fails closed as a result instead of
+    raising out of ``flush_destination``, and the descriptor is closed on every
+    failure path (a leaked fd per attempt would otherwise accumulate forever).
+    ``O_NOFOLLOW`` keeps a symlink planted at the lock path from redirecting the
+    pid write that :func:`acquire` does into some other file; ``O_CLOEXEC`` keeps
+    the lock out of any child process this one spawns.
+    """
+
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = -1
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        fd = os.open(str(path), flags, 0o600)
+        os.fchmod(fd, 0o600)
+        return fd
+    except OSError as exc:
+        if fd >= 0:
+            os.close(fd)
+        raise DispatchGateUnavailable(f"gate path unusable ({exc.errno})") from exc
 
 
 class DispatchGate:
@@ -172,7 +197,7 @@ def dispatch_in_progress(
         return None
     try:
         fcntl = _import_fcntl()
-        fd = os.open(str(path), os.O_RDONLY)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except (DispatchGateUnavailable, OSError):
         return None
     try:

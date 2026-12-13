@@ -1264,7 +1264,8 @@ class WorkV2Uploader:
         self._transport_factory = transport_factory
         self._key_store = key_store
         self._clock = clock
-        # Sends whose Stop landed after the last pre-body check: reported, never retried.
+        # NAMED sends whose Stop landed after the re-check (made before connect): reported,
+        # never retried.
         self._overtaken = 0
 
     def _resolve_transport(self) -> tuple[Any, str | None] | None:
@@ -1751,6 +1752,12 @@ class WorkV2Uploader:
             bound = sidecar.get(row.id)
             if bound is None:
                 continue
+            # 3b ENTRY CONDITION (found after Wave 1, dormant while names are disabled): this is
+            # one team_binding() per row (a sqlite open, a TeamRegistry read and a signed-owner
+            # read each), and _recheck_cut runs it under BOTH the dispatch gate and handoff_lock
+            # (500 named rows measured 0.4-23 s on a loaded machine; see the PR's "Deferred to
+            # 3b"). Memoize per team_id, or move the proof outside the gate and the lock, then
+            # measure a Stop issued inside that window (its purge/revoke POST take handoff_lock).
             ok, _gen, live_name, source = scope_store.team_binding(
                 account_id, tenant_id, row.team_id, expected_policy_gen=live_gen
             )
@@ -1786,17 +1793,30 @@ class WorkV2Uploader:
         install_id: str,
         is_trace: bool,
     ) -> ingest.IngestResult:
-        """Send one SIGNED envelope only if the durable authority cut still permits it.
+        """Send one SIGNED envelope; a NAMED one only if the durable cut still permits it.
 
-        A signature parked between ``_prepare_*`` and here is not a permit. Under
-        the destination gate (cross-process, so a Stop in another lop process is
-        seen too) the cut is re-read at the last point before the body is written;
-        the gate is released at body handoff, never after the response, and the
-        general ``handoff_lock`` is only ever taken for the brief local re-read,
-        never over network I/O. Stop never takes this gate, so it cannot wait on a
-        stalled receiver. Without cross-process exclusion nothing is sent.
+        The branch is decided from the SIGNED envelope, never from
+        ``names_enabled()``: an envelope that carries no team name (every event
+        batch and trace the shipped build can sign) is sent exactly as before this
+        change -- ``send(client, envelope)`` straight after signing, with no gate,
+        no handoff transport and no re-check -- on EVERY platform. That is the
+        baseline: unnamed Guard traffic must never queue-and-never-send on a
+        platform or filesystem that cannot provide ``flock`` (Windows, ENOLCK).
+
+        A NAMED envelope is the only sender class that needs cross-process
+        exclusion to be correct: a signature parked between ``_prepare_*`` and
+        here is not a permit, and a Stop (or a names-only cut) in another lop
+        process must still be honoured. Under the destination gate the cut is
+        re-read BEFORE CONNECT (DNS, TLS and headers still follow it and are not
+        bounded by anything measured here); the gate is released at body handoff,
+        never after the response, and the general ``handoff_lock`` is only ever
+        taken for the brief local re-read, never over network I/O. Stop never takes
+        this gate, so it cannot wait on a stalled receiver. Without cross-process
+        exclusion a named envelope is not sent (fail closed; the rows stay queued).
         """
 
+        if not ingest.carries_team_name(envelope["payload"]):
+            return send(client, envelope)
         self._before_dispatch()
         try:
             with dispatch_gate.acquire(
@@ -1815,8 +1835,8 @@ class WorkV2Uploader:
                 if verdict is not None:
                     return verdict
                 result = send(_HandoffTransport(client, gate.handed_off), envelope)
-            # A Stop that committed after the last check above cannot recall bytes
-            # already handed over: say so instead of implying it was cancelled. The
+            # A Stop that committed after the re-check above (made before connect) cannot
+            # recall bytes already handed over: say so instead of implying it was cancelled. The
             # signed bytes are never retried (the next loop pass re-reads consent).
             if self._live_consent(host, tenant_id) is None:
                 self._overtaken += 1

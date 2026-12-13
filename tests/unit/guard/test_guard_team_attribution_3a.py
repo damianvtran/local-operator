@@ -11,10 +11,17 @@ Approved amendment (Notion 42ef0efb926681489fdfe435b7d5198d, approved 2026-12-06
   client (``git archive`` of the release tag, run out of process) drains through
   this build to the same signed bytes the real 0.118.16 client sends, with no
   name, and ``consent.sqlite3`` / ``work_scope.sqlite3`` keep their schema.
-* THE CUT IS RE-READ AT DISPATCH, ACROSS PROCESSES. Two real OS processes, a
-  barrier after signing, a local receiver: a full revoke before dispatch means
-  no POST, a names-only cut means a valid unnamed POST, and a Stop that lands
-  after the last check is reported as already dispatching, never retried.
+* UNNAMED TRAFFIC IS UNTOUCHED. An envelope that carries no team name (every
+  batch and trace the shipped build can sign) is sent exactly as before this
+  change on EVERY platform: no gate, no re-check, no handoff transport, so a
+  platform or filesystem without ``flock`` never strands existing uploads.
+* A NAMED ENVELOPE'S CUT IS RE-READ AT DISPATCH, ACROSS PROCESSES. Named sends
+  are unreachable in 3a, so these run through the test-only seam. Two real OS
+  processes, a barrier after signing, a local receiver: a full revoke before
+  dispatch means no POST, a names-only cut means a valid unnamed POST, and a
+  Stop that lands after the re-check (made before connect) is reported as
+  already dispatching, never retried. Without cross-process exclusion a named
+  envelope is not sent at all.
 
 Real legacy trees are optional locally (``TA3A_LEGACY_TREE_14`` / ``_16`` or the
 release tags in the checkout); tests that need them skip, never pass vacuously.
@@ -530,6 +537,76 @@ def _bind_names(dest: Dest, name: str = "Alpha") -> int:
     return bound
 
 
+def _named_dest(
+    tmp_path: Path,
+    srv: _GuardV2Server,
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[dict[str, Any]] | None = None,
+    **kw: Any,
+) -> Dest:
+    """A destination whose queued rows carry a bound team name (test-only seam; 3a ships none)."""
+
+    dest = _destination(tmp_path, srv, monkeypatch, org_owned=True, **kw)
+    rows = rows if rows is not None else [_dec("block", extra=_enriched("Alpha"))]
+    _promote(dest, rows)
+    _enable_names(monkeypatch)
+    assert _bind_names(dest) == len(rows)
+    return dest
+
+
+def _no_exclusion(monkeypatch: pytest.MonkeyPatch, how: str) -> None:
+    """Make this process look like one that cannot give cross-process exclusion.
+
+    ``no_fcntl`` is Windows (``import fcntl`` fails); the ``flock_*`` cases are a filesystem
+    that refuses the lock. Apply it AFTER the fixture setup: only dispatch should feel it.
+    """
+
+    if how == "no_fcntl":
+        # The harness imports ``tests.ci_test_cache`` lazily (the real-store descriptor guard)
+        # and captures ``fcntl.fcntl`` at import. Load it BEFORE hiding fcntl: imported inside
+        # the window it would capture ``None`` and every later temp-dir cleanup in this process
+        # would fail closed ("cannot verify directory descriptor").
+        import tests.ci_test_cache  # noqa: F401
+
+        monkeypatch.setitem(sys.modules, "fcntl", None)
+        return
+    import fcntl
+
+    code = {"flock_enolck": errno.ENOLCK, "flock_enotsup": errno.ENOTSUP}[how]
+
+    def refuse(fd: int, op: int) -> None:
+        raise OSError(code, "locking is not available here")
+
+    monkeypatch.setattr(fcntl, "flock", refuse)
+
+
+NO_EXCLUSION = ["no_fcntl", "flock_enolck", "flock_enotsup"]
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def _names_the_seam(source: str) -> list[int]:
+    """Lines at which ``source`` names the ``_ENABLED`` switch in any spelling that matters.
+
+    Not a substring heuristic: a plain name, an attribute (``team_names._ENABLED = True``), an
+    aliased import (``from ...team_names import _ENABLED``) and a ``getattr``/``setattr`` string
+    literal all count, while an unrelated ``FEATURE_ENABLED`` does not.
+    """
+
+    hits = []
+    for node in ast.walk(ast.parse(source)):
+        if (
+            (isinstance(node, ast.Name) and node.id == "_ENABLED")
+            or (isinstance(node, ast.Attribute) and node.attr == "_ENABLED")
+            or (isinstance(node, ast.alias) and node.name == "_ENABLED")
+            or (isinstance(node, ast.Constant) and node.value == "_ENABLED")
+        ):
+            hits.append(getattr(node, "lineno", 0))
+    return hits
+
+
 # ---------------------------------------------------------------------------
 # 1. Disabled BY CONSTRUCTION
 # ---------------------------------------------------------------------------
@@ -549,15 +626,30 @@ def test_names_are_disabled_by_construction_and_no_shipped_module_reaches_the_se
     }
     assert not names & {"environ", "getenv", "open", "read_text", "load", "loads", "connect"}
 
-    # No other shipped module assigns or even names the seam (tests live under tests/).
+    # No other shipped module assigns or even names the seam (tests live under tests/). The
+    # text prefilter only skips files that cannot contain the identifier; the AST decides.
     offenders = []
     for path in (REPO / "local_operator").rglob("*.py"):
         if path.name == "team_names.py" and path.parent.name == "guard":
             continue
         text = path.read_text(errors="ignore")
-        if "team_names._ENABLED" in text or "_ENABLED = True" in text and "team_names" in text:
-            offenders.append(str(path.relative_to(REPO)))
+        if "_ENABLED" in text:
+            offenders += [f"{path.relative_to(REPO)}:{n}" for n in _names_the_seam(text)]
     assert offenders == []
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "from local_operator.guard.team_names import _ENABLED\n",
+        "from local_operator.guard import team_names\nteam_names._ENABLED = True\n",
+        "import local_operator.guard.team_names as t\nsetattr(t, '_ENABLED', True)\n",
+        "_ENABLED = True\n",
+    ],
+)
+def test_the_seam_scan_catches_every_spelling_a_substring_check_would_miss(snippet: str) -> None:
+    assert _names_the_seam(snippet)
+    assert _names_the_seam("FEATURE_ENABLED = True\nx = obj.GUARD_ENABLED\n") == []
 
 
 def test_sidecar_refuses_every_write_and_creates_nothing_while_names_are_disabled(
@@ -987,22 +1079,153 @@ def test_real_0_118_16_can_read_decline_and_fully_revoke_a_store_this_build_wrot
 # ---------------------------------------------------------------------------
 
 
-def test_no_cross_process_exclusion_means_no_post_and_the_rows_stay_queued(
-    tmp_path: Path, srv: _GuardV2Server, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("how", NO_EXCLUSION)
+def test_unnamed_sends_never_depend_on_cross_process_exclusion(
+    tmp_path: Path, srv: _GuardV2Server, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
+    """The baseline: with no ``fcntl`` (Windows) or a refused ``flock`` an unnamed batch sends."""
+
     dest = _destination(tmp_path, srv)
-    rows = [_dec("block", extra=_enriched("Alpha"))]
+    rows = [_dec("block", extra=_enriched("Alpha")), _dec("warn", extra=_enriched("Alpha"))]
     _promote(dest, rows)
-
-    def no_fcntl() -> Any:
-        raise dispatch_gate.DispatchGateUnavailable("process-only fallback")
-
-    monkeypatch.setattr(dispatch_gate, "_import_fcntl", no_fcntl)
+    _no_exclusion(monkeypatch, how)
     client = _FakeClient(capability=True)
     report = _uploader(dest, client).flush_destination(ACCOUNT, ORG_A, dest.install_id)
-    assert client.ingests == [] and report.sent_batches == 0
+    assert len(client.ingests) == 1 and report.sent_batches == 1  # exactly one POST
+    assert "guard_dispatch_exclusion_unavailable" not in report.results
+    assert not ingest.carries_team_name(client.ingests[0]["payload"])
+    assert _pending(dest) == []  # delivered, not left queued to age out
+    # Main's path: no gate directory is even created for an unnamed send.
+    assert not (dest.root / "guard" / "dispatch").exists()
+
+
+@pytest.mark.parametrize("is_trace", [False, True], ids=["events", "traces"])
+def test_unnamed_envelopes_reach_the_sender_with_the_raw_client_and_no_gate(
+    tmp_path: Path, srv: _GuardV2Server, monkeypatch: pytest.MonkeyPatch, is_trace: bool
+) -> None:
+    """``_dispatch`` decides from the SIGNED envelope: a trace never carries a name either."""
+
+    dest = _destination(tmp_path, srv)
+    _no_exclusion(monkeypatch, "no_fcntl")
+    payload = {"traces": [{"trace_id": "t"}]} if is_trace else {"decisions": [{"record_id": "r"}]}
+    seen: list[Any] = []
+
+    def send(client: Any, envelope: Any) -> ingest.IngestResult:
+        seen.append(client)
+        return ingest.IngestResult("accepted")
+
+    client = object()
+    nothing: Any = None  # the re-check inputs: an unnamed envelope must not touch them
+    out = _uploader(dest, client)._dispatch(
+        client=client,
+        send=send,
+        envelope={"payload": payload},
+        rows=[],
+        host=nothing,
+        queue=nothing,
+        account_id=ACCOUNT,
+        tenant_id=ORG_A,
+        install_id=dest.install_id,
+        is_trace=is_trace,
+    )
+    assert out.kind == "accepted"
+    assert len(seen) == 1 and seen[0] is client  # not wrapped in the handoff transport
+    assert not (dest.root / "guard" / "dispatch").exists()
+
+
+@pytest.mark.parametrize("how", NO_EXCLUSION)
+def test_named_sends_fail_closed_without_cross_process_exclusion_and_rows_stay_queued(
+    tmp_path: Path, srv: _GuardV2Server, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    dest = _named_dest(tmp_path, srv, monkeypatch)
+    _no_exclusion(monkeypatch, how)
+    client = _FakeClient(capability=True)
+    report = _uploader(dest, client).flush_destination(ACCOUNT, ORG_A, dest.install_id)
+    assert client.ingests == [] and report.sent_batches == 0  # not one byte went out
     assert "guard_dispatch_exclusion_unavailable" in report.results
     assert len(_pending(dest)) == 1  # queued, not dropped
+
+
+def test_a_named_send_with_cross_process_exclusion_posts_once_and_releases_the_gate(
+    tmp_path: Path, srv: _GuardV2Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dest = _named_dest(tmp_path, srv, monkeypatch)
+    client = _FakeClient(capability=True)
+    report = _uploader(dest, client).flush_destination(ACCOUNT, ORG_A, dest.install_id)
+    assert len(client.ingests) == 1 and report.sent_batches == 1
+    assert ingest.carries_team_name(client.ingests[0]["payload"])
+    assert _pending(dest) == []
+    assert dispatch_gate.dispatch_in_progress(dest.root, ACCOUNT, ORG_A, dest.install_id) is None
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["unnamed", "named"])
+def test_a_gate_directory_that_cannot_be_created_fails_closed_only_for_named_sends(
+    tmp_path: Path, srv: _GuardV2Server, monkeypatch: pytest.MonkeyPatch, named: bool
+) -> None:
+    if named:
+        dest = _named_dest(tmp_path, srv, monkeypatch)
+    else:
+        dest = _destination(tmp_path, srv)
+        _promote(dest, [_dec("block", extra=_enriched("Alpha"))])
+    (dest.root / "guard" / "dispatch").write_text("a regular file where the gate directory goes")
+    client = _FakeClient(capability=True)
+    before = _open_fds()
+    # Must RETURN a result: the synchronous callers of flush_destination do not guard it.
+    report = _uploader(dest, client).flush_destination(ACCOUNT, ORG_A, dest.install_id)
+    assert _open_fds() == before
+    if named:
+        assert client.ingests == [] and report.sent_batches == 0
+        assert "guard_dispatch_exclusion_unavailable" in report.results
+        assert len(_pending(dest)) == 1
+    else:
+        assert len(client.ingests) == 1 and report.sent_batches == 1  # main sends
+        assert _pending(dest) == []
+
+
+@pytest.mark.parametrize("how", ["parent_is_a_file", "lock_path_is_a_directory", "fchmod_refused"])
+def test_an_unusable_gate_path_is_unavailable_not_an_exception_and_leaks_no_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    path = dispatch_gate.gate_path(tmp_path, "a", "t", "i")
+    if how == "parent_is_a_file":
+        path.parent.parent.mkdir(parents=True)
+        path.parent.write_text("not a directory")
+    elif how == "lock_path_is_a_directory":
+        path.mkdir(parents=True)
+    else:
+
+        def refuse(fd: int, mode: int) -> None:
+            raise OSError(errno.EPERM, "operation not permitted")
+
+        monkeypatch.setattr(os, "fchmod", refuse)
+    before = _open_fds()
+    for _ in range(25):  # a leak would show as +25 here (the reviewer measured 25 of 25)
+        with pytest.raises(dispatch_gate.DispatchGateUnavailable):
+            with dispatch_gate.acquire(tmp_path, "a", "t", "i", wait_s=0.05):
+                pytest.fail("a gate was granted on an unusable path")
+    assert _open_fds() == before
+
+
+def test_a_symlink_planted_at_the_lock_path_is_not_followed(tmp_path: Path) -> None:
+    import fcntl
+
+    path = dispatch_gate.gate_path(tmp_path, "a", "t", "i")
+    path.parent.mkdir(parents=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious")
+    path.symlink_to(victim)
+    before = _open_fds()
+    with pytest.raises(dispatch_gate.DispatchGateUnavailable):
+        with dispatch_gate.acquire(tmp_path, "a", "t", "i", wait_s=0.05):
+            pytest.fail("a gate was granted through a symlink")
+    assert victim.read_text() == "precious"  # the pid write never reached the target
+    assert _open_fds() == before
+    assert dispatch_gate.dispatch_in_progress(tmp_path, "a", "t", "i") is None  # nor the probe
+    # A normal gate is close-on-exec: it never leaks into a child this process spawns.
+    path.unlink()
+    with dispatch_gate.acquire(tmp_path, "a", "t", "i", wait_s=0.05) as gate:
+        assert gate._fd is not None
+        assert fcntl.fcntl(gate._fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
 
 
 def test_a_filesystem_that_refuses_flock_is_not_downgraded_to_a_process_lock(
@@ -1066,14 +1289,15 @@ def _await(path: Path, timeout: float = 60) -> None:
 
 
 def test_barrier_full_revoke_before_dispatch_means_no_post(
-    tmp_path: Path, srv: _GuardV2Server, receivers: list[_Receiver]
+    tmp_path: Path, srv: _GuardV2Server, receivers: list[_Receiver], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dest = _destination(tmp_path, srv)
-    _promote(dest, [_dec("block", extra=_enriched("Alpha"))])
+    # NAMED rows: only a named envelope is gated and re-checked (unnamed sends go straight out).
+    dest = _named_dest(tmp_path, srv, monkeypatch)
     recv = _receiver(receivers, capability=True)
     park = tmp_path / "park"
     park.mkdir()
-    proc = _spawn(REPO, _flush_cfg(dest, recv.base_url, park_dir=str(park)), tmp_path)
+    cfg = _flush_cfg(dest, recv.base_url, park_dir=str(park), enable_names=True)
+    proc = _spawn(REPO, cfg, tmp_path)
     try:
         _await(park / "parked")  # signed, parked before the gate
         started = time.monotonic()
@@ -1125,12 +1349,11 @@ def test_barrier_names_only_cut_before_dispatch_sends_a_valid_unnamed_post(
 
 
 def test_barrier_inverse_race_reports_already_in_progress_and_never_retries_signed_bytes(
-    tmp_path: Path, srv: _GuardV2Server, receivers: list[_Receiver]
+    tmp_path: Path, srv: _GuardV2Server, receivers: list[_Receiver], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dest = _destination(tmp_path, srv)
-    _promote(dest, [_dec("block", extra=_enriched("Alpha"))])
+    dest = _named_dest(tmp_path, srv, monkeypatch)  # named: the only gated class
     recv = _receiver(receivers, capability=True, mode="hold")
-    proc = _spawn(REPO, _flush_cfg(dest, recv.base_url), tmp_path)
+    proc = _spawn(REPO, _flush_cfg(dest, recv.base_url, enable_names=True), tmp_path)
     try:
         assert recv.arrived.wait(60), "the body never reached the receiver"
         # The gate is already released (body handed off); a response is still outstanding.
@@ -1192,10 +1415,9 @@ def test_new_client_against_a_legacy_server_never_attempts_a_name(
 
 
 def test_a_stale_signature_is_replaced_not_sent_after_a_revision_or_scope_change(
-    tmp_path: Path, srv: _GuardV2Server
+    tmp_path: Path, srv: _GuardV2Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dest = _destination(tmp_path, srv)
-    _promote(dest, [_dec("block", extra=_enriched("Alpha"))])
+    dest = _named_dest(tmp_path, srv, monkeypatch)  # named: an unnamed send is never re-checked
     sent_revs: list[int] = []
 
     class Spy(_FakeClient):
@@ -1243,16 +1465,19 @@ def _stats(values: list[float]) -> dict[str, Any]:
 
 @pytest.mark.parametrize("mode", ["stall", "slowdrip"])
 def test_stop_latency_is_independent_of_a_stalled_or_slow_drip_receiver(
-    tmp_path: Path, srv: _GuardV2Server, receivers: list[_Receiver], mode: str
+    tmp_path: Path,
+    srv: _GuardV2Server,
+    receivers: list[_Receiver],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
     samples: list[float] = []
     gate_held: list[bool] = []
     for i in range(10):
-        dest = _destination(tmp_path, srv, name=f"cfg{i}")
         big = [_dec("block", extra=_enriched("Alpha")) for _ in range(500)]
-        _promote(dest, big)
+        dest = _named_dest(tmp_path, srv, monkeypatch, big, name=f"cfg{i}")  # named: gated
         recv = _receiver(receivers, capability=True, mode=mode)
-        proc = _spawn(REPO, _flush_cfg(dest, recv.base_url), tmp_path)
+        proc = _spawn(REPO, _flush_cfg(dest, recv.base_url, enable_names=True), tmp_path)
         try:
             assert recv.arrived.wait(60)
             time.sleep(0.3)  # the sender is now blocked in (or past) its body write
@@ -1273,31 +1498,61 @@ def test_stop_latency_is_independent_of_a_stalled_or_slow_drip_receiver(
     assert max(samples) < 2.0  # Stop commits locally; it never waits on the receiver
 
 
-def test_body_handoff_time_distribution_that_sizes_the_second_sender_wait(
+def test_named_gate_hold_is_measured_and_split_into_recheck_and_handoff(
     tmp_path: Path, srv: _GuardV2Server, receivers: list[_Receiver], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """How long a NAMED sender holds the gate: acquire -> re-check -> connect -> body handed over.
+
+    ``gate.released_at`` is stamped when the body is handed to the transport, NOT when the
+    response arrives, so this is the interval a second sender has to outwait. The re-check
+    under the gate re-proves every queued name, one ``team_binding`` store read per row, so it
+    is timed apart. Measured, NOT bounded: the re-check dominates and grows with the number of
+    rows and with machine load, so no ``GATE_WAIT_S`` is claimed to be justified here (see the
+    PR's "Deferred to 3b"). Stop never takes this gate, so none of this delays a Stop's cut.
+    """
+
     held: list[float] = []
+    rechecked: list[float] = []
     real = dispatch_gate.acquire
+    real_recheck = WR.WorkV2Uploader._recheck_cut
 
     @contextlib.contextmanager
     def timed(*a: Any, **k: Any) -> Iterator[Any]:
-        t0 = time.monotonic()
+        t0 = time.time()  # the same wall clock the gate stamps released_at with
         with real(*a, **k) as gate:
             yield gate
             if gate.released_at is not None:
-                held.append(time.monotonic() - t0)
+                held.append(gate.released_at - t0)
+
+    def timed_recheck(self: WR.WorkV2Uploader, **kw: Any) -> Any:
+        t0 = time.monotonic()
+        try:
+            return real_recheck(self, **kw)
+        finally:
+            rechecked.append(time.monotonic() - t0)
 
     monkeypatch.setattr(dispatch_gate, "acquire", timed)
+    monkeypatch.setattr(WR.WorkV2Uploader, "_recheck_cut", timed_recheck)
     recv = _receiver(receivers, capability=True)
     from pydantic import SecretStr
 
     from local_operator.clients.radient import RadientClient
 
-    for i in range(30):
-        dest = _destination(tmp_path, srv, name=f"h{i}")
-        _promote(dest, [_dec("block", extra=_enriched("Alpha")) for _ in range(500)])
+    for i in range(10):
+        big = [_dec("block", extra=_enriched("Alpha")) for _ in range(500)]
+        dest = _named_dest(tmp_path, srv, monkeypatch, big, name=f"h{i}")  # named: gated
         client = RadientClient(api_key=SecretStr("b"), base_url=recv.base_url)
         report = _uploader(dest, client).flush_destination(ACCOUNT, ORG_A, dest.install_id)
         assert report.sent_batches == 1
-    print("MEASURE", json.dumps({"gate_hold_to_body_handoff": "500 decisions", **_stats(held)}))
-    assert max(held) < dispatch_gate.GATE_WAIT_S / 2
+    print(
+        "MEASURE",
+        json.dumps(
+            {
+                "gate_hold_to_body_handoff": "500 named decisions",
+                **_stats(held),
+                "recheck_under_gate": _stats(rechecked),
+            }
+        ),
+    )
+    assert len(held) == len(rechecked) == 10
+    assert all(h > 0 for h in held)  # every send released the gate at body handoff

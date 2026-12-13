@@ -71,6 +71,11 @@ def _flush(cfg: dict[str, Any]) -> dict[str, Any]:
     park_dir = cfg.get("park_dir")
     if cfg.get("enable_names"):
         # TEST-ONLY: the one way to reach the enabled branch. No shipped module does this.
+        # NOTE what the stub below bypasses: ``_names_permitted`` is the SECOND lock (the live
+        # consent must hold the ``team_attribution`` scope, which the local vocabulary cannot
+        # hold in 3a). Replacing it with ``True`` means the child-process tests prove the
+        # named dispatch plumbing (gate, re-check, handoff, fail closed) and nothing about
+        # scope gating; that lock is only pinned in-process (disabled-flush test).
         from local_operator.guard import team_names
 
         team_names._ENABLED = True
