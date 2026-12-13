@@ -117,9 +117,9 @@ class HarnessImportService:
         return await asyncio.to_thread(detect)
 
     async def browse_sessions(self, source: str) -> tuple[list[SourceSession], list[ImportWarning]]:
-        """Give the terminal the staged ChatGPT rows and warnings from one scan."""
+        """Give the terminal archive rows and empty-inventory diagnostics from one scan."""
         adapter = self.adapters.get(source)
-        if source == "chatgpt" and isinstance(adapter, SnapshotSourceAdapter):
+        if source in ("chatgpt", "grokbot") and isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
             return scan.sessions, scan.warnings
         # Preserve the ordinary listing policy for all other adapters.
@@ -147,6 +147,7 @@ class HarnessImportService:
         discovered: dict[str, SourceInfo] | None = None,
     ) -> list[tuple[SourceAdapter, SourceSession]]:
         selected: list[tuple[SourceAdapter, SourceSession]] = []
+        scoped_warnings: list[ImportWarning] = []
         names = request.sources or list(self.adapters if request.all else request.session_ids)
         for name in dict.fromkeys(names):
             wanted = request.session_ids.get(name, [])
@@ -167,7 +168,13 @@ class HarnessImportService:
                     for session in scan.sessions
                     if request.include_subagents or session.kind != "subagent"
                 ]
-                warnings.extend(scan.warnings)
+                # A snapshot scan inventories every row. Only report per-session
+                # counts for the final selection; retain archive-wide diagnostics.
+                for warning in scan.warnings:
+                    if name == "grokbot" and warning.session_id:
+                        scoped_warnings.append(warning)
+                    else:
+                        warnings.append(warning)
                 if discovered is not None:
                     discovered[name] = scan.info
             else:
@@ -197,6 +204,9 @@ class HarnessImportService:
         )
         if request.max_sessions is not None:
             ordered = ordered[: max(0, request.max_sessions)]
+        if scoped_warnings:
+            cohort = {(a.source, s.source_id) for a, s in ordered}
+            warnings.extend(w for w in scoped_warnings if (w.source, w.session_id) in cohort)
         return ordered
 
     # -- preview ------------------------------------------------------------
