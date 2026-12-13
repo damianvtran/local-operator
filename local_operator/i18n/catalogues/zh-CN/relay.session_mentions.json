@@ -1,0 +1,8 @@
+{
+  "relay.session_mentions.copy_id_label": "复制会话ID {id}",
+  "relay.session_mentions.open_hint": "选择以打开会话",
+  "relay.session_mentions.pill_label": "打开会话{name}（{status}）",
+  "relay.session_mentions.pill_label_current": "{name}（当前会话）",
+  "relay.session_mentions.pill_label_unknown": "打开会话{name}",
+  "relay.session_mentions.remote_device": "位于{device}"
+}

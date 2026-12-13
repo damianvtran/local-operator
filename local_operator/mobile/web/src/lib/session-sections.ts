@@ -6,6 +6,30 @@ export function unreadReply(row: SessionSummary): boolean {
 	return Boolean(row.unseen && row.human_unread?.completion_token) || (row.agent_unread_at_ms ?? 0) > 0;
 }
 
+/** True when a session is parked on a blocking approval or legacy ask gate. */
+export function isSessionBlockingGate(row: SessionSummary): boolean {
+	// A modern queued ask mirrors the old pending card without blocking work.
+	return Boolean(row.needs_attention && !(row.pending_kind === "ask" && row.asks_open !== undefined));
+}
+
+/** True when a session has active work in flight (turn, background work, or subagents). */
+export function isSessionBusy(row: SessionSummary): boolean {
+	return Boolean(
+		row.running ||
+			row.streaming ||
+			row.background_work ||
+			(row.subagents_running ?? 0) > 0 ||
+			(row.subagents_queued ?? 0) > 0,
+	);
+}
+
+/** True when a session has an open queued ask (local count or peer attestation). */
+export function isSessionAsking(row: SessionSummary): boolean {
+	// Peers attest to a queue without sharing a tally. Never sort by the
+	// count: a partial answer leaves the conversation in the same tier.
+	return row.asks_open === undefined ? row.pending_queued === true : row.asks_open > 0;
+}
+
 const sections = [
 	["unread", "relay.chrome.list.section.unread"],
 	["running", "relay.chrome.list.section.running"],
@@ -23,12 +47,9 @@ function day(date: Date): number {
 }
 
 function position(row: SessionSummary, today: number, asking: boolean): [Section, number] {
-	// A modern queued ask mirrors the old pending card without blocking work.
-	const gate = row.needs_attention && !(row.pending_kind === "ask" && row.asks_open !== undefined);
 	// Only open questions lift work into Unread. A retained reply alone does
 	// not, and neither signal changes the card's independent activity marks.
-	if (!asking && (row.running || row.streaming || gate || row.background_work ||
-		(row.subagents_running ?? 0) > 0 || (row.subagents_queued ?? 0) > 0)) {
+	if (!asking && (isSessionBusy(row) || isSessionBlockingGate(row))) {
 		return ["running", row.last_user_at || row.created_at || 0];
 	}
 	if (asking || unreadReply(row)) {
@@ -46,9 +67,7 @@ export function sessionSections(rows: SessionSummary[], now = new Date()) {
 	const today = day(now);
 	const buckets = new Map<Section, { row: SessionSummary; time: number; asking: boolean }[]>();
 	for (const row of rows) {
-		// Peers attest to a queue without sharing a tally. Never sort by the
-		// count: a partial answer leaves the conversation in the same tier.
-		const asking = row.asks_open === undefined ? row.pending_queued === true : row.asks_open > 0;
+		const asking = isSessionAsking(row);
 		const [key, time] = position(row, today, asking);
 		const bucket = buckets.get(key) ?? [];
 		bucket.push({ row, time, asking });

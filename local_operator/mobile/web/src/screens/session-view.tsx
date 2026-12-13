@@ -28,6 +28,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { HttpError, setSessionPin, setSessionTemporary, startSession } from "../api";
 import { AskDock } from "../components/ask-dock";
 import { AskChipHostProvider } from "../components/ask-id";
+import { SessionMentionProvider } from "../components/session-mention-pill";
 import { askChipFacts } from "../lib/ask-chip";
 import { AsksSheet } from "../components/asks-sheet";
 import { ModelSheet } from "../components/model-sheet";
@@ -1022,6 +1023,7 @@ export function SessionScreen({
 					</p>
 				</div>
 			) : (
+				<SessionMentionProvider currentSessionId={sessionId}>
 				<AskChipHostProvider value={chipHost}>
 					<Transcript
 						pid={sessionId}
@@ -1053,6 +1055,7 @@ export function SessionScreen({
 						/* The transcript presents inline intent; the composer owns the fixed Stop. */
 					/>
 				</AskChipHostProvider>
+				</SessionMentionProvider>
 			)}
 
 			{/* EVERYTHING BETWEEN THE TRANSCRIPT AND THE COMPOSER sits in ONE slot

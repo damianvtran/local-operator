@@ -61,6 +61,8 @@ describe("retainConfigStream", () => {
 		// relay.chart is the inline chart's "Chart data" toggle, legend words (Other,
 		// Total, Also) and screen-reader position/role text, bundled so a chart in a
 		// cold-open transcript is labelled and announced with no fetch.
+		// relay.session_mentions is the inline session-mention pill and hover card
+		// copy, bundled so cited sessions in a cold-open transcript are labelled.
 		const ownedNamespaces = Object.keys(BUNDLED_OWNED).sort();
 		expect(ownedNamespaces).toEqual([
 			"relay.account_policy",
@@ -79,6 +81,7 @@ describe("retainConfigStream", () => {
 			"relay.pairing",
 			"relay.session",
 			"relay.session.tags",
+			"relay.session_mentions",
 			"relay.shell",
 			"relay.skills",
 			"relay.transcript",

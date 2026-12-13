@@ -14,6 +14,7 @@ import type { AssistantPart, InlineUiMessages } from "../inline-ui-parts";
 import { AssistantContent } from "./inline-ui";
 import { AskRow } from "./ask-row";
 import { useAskChipHost } from "./ask-id";
+import { useCurrentSessionId } from "./session-mention-pill";
 import { BridgeCardBodyPanel, isBridgeCardNotice } from "./bridge-card-body";
 import { AttachmentImage } from "./attachment-image";
 import { ImageGenCard } from "./image-gen-card";
@@ -309,6 +310,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 	   other caller has no provider, and the assistant row there stays plain text.
 	   The hook is unconditional — a branch would change the hook count. */
 	const askChips = useAskChipHost() !== null;
+	const sessionChips = useCurrentSessionId() !== null;
 	switch (entry.kind) {
 		case "user": {
 			/* The user's own words. Right-aligned like the desktop app's bubble,
@@ -487,7 +489,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   report). */
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
-					<AssistantContent messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
+					<AssistantContent messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
 				</div>
 			);
 		case "tool": {

@@ -501,6 +501,12 @@ export type MessageParams = {
   "relay.session.tags.save_error": undefined;
   "relay.session.tags.saving": undefined;
   "relay.session.tags.sheet_title": undefined;
+  "relay.session_mentions.copy_id_label": { "id": string };
+  "relay.session_mentions.open_hint": undefined;
+  "relay.session_mentions.pill_label": { "name": string; "status": string };
+  "relay.session_mentions.pill_label_current": { "name": string };
+  "relay.session_mentions.pill_label_unknown": { "name": string };
+  "relay.session_mentions.remote_device": { "device": string };
   "relay.shell.list.connecting": undefined;
   "relay.shell.list.empty": undefined;
   "relay.shell.list.section.active": undefined;

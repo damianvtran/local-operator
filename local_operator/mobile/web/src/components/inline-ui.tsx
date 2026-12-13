@@ -72,7 +72,7 @@ function InlineUiPreview({ value }: { value: InlineUi }) {
 	}
 }
 
-export function AssistantContent({ text, messageId, overlay, live = false, askChips = false }: {
+export function AssistantContent({ text, messageId, overlay, live = false, askChips = false, sessionChips = false }: {
 	messageId?: string;
 	text: string;
 	overlay?: readonly AssistantPart[];
@@ -81,6 +81,8 @@ export function AssistantContent({ text, messageId, overlay, live = false, askCh
 	 *  segment, so a reply that carries widgets chips its ask ids exactly like
 	 *  a prose-only reply; widgets themselves never chip. */
 	askChips?: boolean;
+	/** Render `[Name](session://<id>)` mentions as interactive pills in prose. */
+	sessionChips?: boolean;
 }) {
 	// Widgets split the render, not the identity. Use the envelope's own prose
 	// rather than the legacy fallback and retain one offset space across parts.
@@ -100,7 +102,7 @@ export function AssistantContent({ text, messageId, overlay, live = false, askCh
 	}, [text, messageId, overlay]);
 	// Only the authenticated renderer contract can create widgets. In its
 	// absence the row is prose, including literal fences in older journals.
-	if (!overlay?.length) return <Markdown tasks={tasks} text={text} live={live} askChips={askChips} />;
+	if (!overlay?.length) return <Markdown tasks={tasks} text={text} live={live} askChips={askChips} sessionChips={sessionChips} />;
 	let cursor = 0;
 	const starts = overlay.map(part => {
 		const start = cursor;
@@ -114,7 +116,7 @@ export function AssistantContent({ text, messageId, overlay, live = false, askCh
 			{overlay.map((part, i) => part.kind === "markdown"
 				/* Only the last prose segment is still growing; pacing an earlier one
 				   would reveal it in parallel with the segment being written. */
-				? <Markdown key={`prose-${i}`} tasks={tasks} start={starts[i]} text={part.text} live={live && i === lastProse} askChips={askChips} />
+				? <Markdown key={`prose-${i}`} tasks={tasks} start={starts[i]} text={part.text} live={live && i === lastProse} askChips={askChips} sessionChips={sessionChips} />
 				: <InlineUiPreview key={`preview-${i}`} value={part.value} />)}
 		</div>
 	);

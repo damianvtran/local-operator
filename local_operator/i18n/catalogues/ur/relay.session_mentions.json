@@ -1,0 +1,8 @@
+{
+  "relay.session_mentions.copy_id_label": "سیشن ID {id} کاپی کریں",
+  "relay.session_mentions.open_hint": "سیشن کھولنے کے لیے منتخب کریں",
+  "relay.session_mentions.pill_label": "سیشن {name} کھولیں ({status})",
+  "relay.session_mentions.pill_label_current": "{name} (موجودہ سیشن)",
+  "relay.session_mentions.pill_label_unknown": "سیشن {name} کھولیں",
+  "relay.session_mentions.remote_device": "{device} پر"
+}

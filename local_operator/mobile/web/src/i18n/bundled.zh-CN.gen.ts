@@ -563,6 +563,16 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.session.tags.sheet_title": "\u6807\u7b7e",
     },
   },
+  "relay.session_mentions": {
+    "zh-CN": {
+      "relay.session_mentions.copy_id_label": "\u590d\u5236\u4f1a\u8bddID {id}",
+      "relay.session_mentions.open_hint": "\u9009\u62e9\u4ee5\u6253\u5f00\u4f1a\u8bdd",
+      "relay.session_mentions.pill_label": "\u6253\u5f00\u4f1a\u8bdd{name}\uff08{status}\uff09",
+      "relay.session_mentions.pill_label_current": "{name}\uff08\u5f53\u524d\u4f1a\u8bdd\uff09",
+      "relay.session_mentions.pill_label_unknown": "\u6253\u5f00\u4f1a\u8bdd{name}",
+      "relay.session_mentions.remote_device": "\u4f4d\u4e8e{device}",
+    },
+  },
   "relay.shell": {
     "zh-CN": {
       "relay.shell.list.connecting": "\u6b63\u5728\u8fde\u63a5\u2026\u2026",

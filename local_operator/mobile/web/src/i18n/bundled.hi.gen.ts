@@ -563,6 +563,16 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.session.tags.sheet_title": "\u091f\u0948\u0917",
     },
   },
+  "relay.session_mentions": {
+    "hi": {
+      "relay.session_mentions.copy_id_label": "\u0938\u0924\u094d\u0930 ID {id} \u0915\u0949\u092a\u0940 \u0915\u0930\u0947\u0902",
+      "relay.session_mentions.open_hint": "\u0938\u0924\u094d\u0930 \u0916\u094b\u0932\u0928\u0947 \u0915\u0947 \u0932\u093f\u090f \u091a\u0941\u0928\u0947\u0902",
+      "relay.session_mentions.pill_label": "\u0938\u0924\u094d\u0930 {name} \u0916\u094b\u0932\u0947\u0902 ({status})",
+      "relay.session_mentions.pill_label_current": "{name} (\u092e\u094c\u091c\u0942\u0926\u093e \u0938\u0924\u094d\u0930)",
+      "relay.session_mentions.pill_label_unknown": "\u0938\u0924\u094d\u0930 {name} \u0916\u094b\u0932\u0947\u0902",
+      "relay.session_mentions.remote_device": "{device} \u092a\u0930",
+    },
+  },
   "relay.shell": {
     "hi": {
       "relay.shell.list.connecting": "\u0915\u0928\u0947\u0915\u094d\u091f \u0939\u094b \u0930\u0939\u093e \u0939\u0948\u2026",

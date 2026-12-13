@@ -563,6 +563,16 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.session.tags.sheet_title": "nh\u00e3n",
     },
   },
+  "relay.session_mentions": {
+    "vi": {
+      "relay.session_mentions.copy_id_label": "Sao ch\u00e9p ID phi\u00ean {id}",
+      "relay.session_mentions.open_hint": "Ch\u1ecdn \u0111\u1ec3 m\u1edf phi\u00ean",
+      "relay.session_mentions.pill_label": "M\u1edf phi\u00ean {name} ({status})",
+      "relay.session_mentions.pill_label_current": "{name} (phi\u00ean hi\u1ec7n t\u1ea1i)",
+      "relay.session_mentions.pill_label_unknown": "M\u1edf phi\u00ean {name}",
+      "relay.session_mentions.remote_device": "Tr\u00ean {device}",
+    },
+  },
   "relay.shell": {
     "vi": {
       "relay.shell.list.connecting": "\u0111ang k\u1ebft n\u1ed1i\u2026",

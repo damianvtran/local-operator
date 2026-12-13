@@ -563,6 +563,16 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.session.tags.sheet_title": "\u0679\u06cc\u06af\u0632",
     },
   },
+  "relay.session_mentions": {
+    "ur": {
+      "relay.session_mentions.copy_id_label": "\u0633\u06cc\u0634\u0646 ID {id} \u06a9\u0627\u067e\u06cc \u06a9\u0631\u06cc\u06ba",
+      "relay.session_mentions.open_hint": "\u0633\u06cc\u0634\u0646 \u06a9\u06be\u0648\u0644\u0646\u06d2 \u06a9\u06d2 \u0644\u06cc\u06d2 \u0645\u0646\u062a\u062e\u0628 \u06a9\u0631\u06cc\u06ba",
+      "relay.session_mentions.pill_label": "\u0633\u06cc\u0634\u0646 {name} \u06a9\u06be\u0648\u0644\u06cc\u06ba ({status})",
+      "relay.session_mentions.pill_label_current": "{name} (\u0645\u0648\u062c\u0648\u062f\u06c1 \u0633\u06cc\u0634\u0646)",
+      "relay.session_mentions.pill_label_unknown": "\u0633\u06cc\u0634\u0646 {name} \u06a9\u06be\u0648\u0644\u06cc\u06ba",
+      "relay.session_mentions.remote_device": "{device} \u067e\u0631",
+    },
+  },
   "relay.shell": {
     "ur": {
       "relay.shell.list.connecting": "\u0645\u0646\u0633\u0644\u06a9 \u06c1\u0648 \u0631\u06c1\u0627 \u06c1\u06d2\u2026",

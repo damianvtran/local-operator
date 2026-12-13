@@ -563,6 +563,16 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.session.tags.sheet_title": "tags",
     },
   },
+  "relay.session_mentions": {
+    "fr": {
+      "relay.session_mentions.copy_id_label": "Copier l\u2019ID de session {id}",
+      "relay.session_mentions.open_hint": "S\u00e9lectionnez pour ouvrir la session",
+      "relay.session_mentions.pill_label": "Ouvrir la session {name} ({status})",
+      "relay.session_mentions.pill_label_current": "{name} (session actuelle)",
+      "relay.session_mentions.pill_label_unknown": "Ouvrir la session {name}",
+      "relay.session_mentions.remote_device": "Sur {device}",
+    },
+  },
   "relay.shell": {
     "fr": {
       "relay.shell.list.connecting": "connexion\u2026",
