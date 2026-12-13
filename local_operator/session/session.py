@@ -23297,7 +23297,7 @@ class Session:
         token = saved.get("token")
         return str(token) if token else None
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
         """Acknowledge the observed outcome, never whichever turn is newest now.
 
         ``token`` must be the completion the conversation is CURRENTLY asking
@@ -23313,7 +23313,7 @@ class Session:
         )
 
         identity = conversation_identity(self._transcript.directory)
-        state = await asyncio.to_thread(AttentionStore().acknowledge, identity, token)
+        state = await asyncio.to_thread(AttentionStore().acknowledge, identity, token, human=human)
         self._attention = state
         self.refresh_frontend_state()
         return state

@@ -2,7 +2,7 @@
 
 WHY THIS FILE EXISTS. The operator's goal is that switching language leaves no
 English in the interface, and rendered frames still showed the sidebar's
-section headings ("Active Sessions"), its body states, footer notes and the
+section headings ("Running"), its body states, footer notes and the
 wedged tooltip clause ("· lop stop if it stays silent"). None of those reached
 the i18n scanner: they flow through ``truncate_cells``, a dict lookup or a
 module constant, which ``scripts/i18n/check.py``'s collector cannot see (its
@@ -165,6 +165,8 @@ async def _overflow_painted(pilot, app) -> str:
     """
     entries = [_plain(f"p{i:02d}") for i in range(40)]
     sidebar = await _sidebar_with(pilot, app, entries, pins=("p37", "p38", "p39"))
+    # Pins now lead the paging axis. Scroll past them to exercise the note.
+    sidebar._offset = 3
     lines = [line.strip() for line in sidebar.render().plain.splitlines()]
     notes = [line for line in lines if "more pinned" in line]
     assert len(notes) == 1, lines
@@ -178,7 +180,7 @@ async def test_english_bytes_match_the_pre_extraction_literals(fr_sidebar) -> No
         await pilot.pause()
         got = await _surfaces(pilot, app)
         frame = got["frame"]
-        for heading in ("★ Pinned", "Active Sessions", "Previous Sessions", "⌥ Subagent Runs"):
+        for heading in ("★ Pinned", "Running", "Today", "⌥ Subagent Runs"):
             assert heading in [line.strip() for line in frame], frame
         assert any("Untitled conversation" in line for line in frame), frame
         assert got["wedged"] == f"{wedged_status()} · lop stop if it stays silent"
@@ -221,6 +223,10 @@ def fr_sidebar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     (tmp_path / "fr" / f"{NS}.json").write_text(
         json.dumps({k: _fr(v) for k, v in BASE.items()}, ensure_ascii=False), encoding="utf-8"
     )
+    # Date headings are intentionally shared with the existing inbox.
+    (tmp_path / "fr" / "tui.notifications.json").write_text(
+        json.dumps({"tui.notifications.group_today": _fr("Today")}), encoding="utf-8"
+    )
     monkeypatch.setattr(catalogues, "_CATALOGUES", tmp_path)
     monkeypatch.setattr(text, "_active_locale", "en")
     # Isolated so `set_active_locale` re-materialises nothing against tmp_path
@@ -236,10 +242,10 @@ def fr_sidebar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def _assert_fixture_english() -> None:
     """Pin a literal and its provenance: raw IDs must never look like English."""
-    message = sidebar_keys.section_active()
-    assert text.tr(NS)(message) == "Active Sessions"
+    message = sidebar_keys.section_running()
+    assert text.tr(NS)(message) == "Running"
     rendered = text.tr_record(NS)(message)
-    assert rendered.text == "Active Sessions"
+    assert rendered.text == "Running"
     assert rendered.source_locale == "en"
 
 
@@ -256,9 +262,7 @@ def test_synthetic_fixture_preserves_real_english(fr_sidebar) -> None:
         copied = root / "en" / original.name
         assert not copied.is_symlink()
         assert copied.read_bytes() == original.read_bytes()
-    assert catalogues.load_catalogue("en", NS)[sidebar_keys.section_active().code] == (
-        "Active Sessions"
-    )
+    assert catalogues.load_catalogue("en", NS)[sidebar_keys.section_running().code] == ("Running")
     _assert_fixture_english()
 
 
@@ -273,8 +277,8 @@ def test_original_symlink_is_rejected_and_english_guard_detects_raw_ids(
     monkeypatch.setattr(catalogues, "_CATALOGUES", broken)
     with pytest.raises(catalogues.CatalogueNotFound, match="escapes the catalogue root"):
         catalogues.load_catalogue("en", NS)
-    rendered = text.tr_record(NS)(sidebar_keys.section_active())
-    assert rendered.text == sidebar_keys.section_active().code
+    rendered = text.tr_record(NS)(sidebar_keys.section_running())
+    assert rendered.text == sidebar_keys.section_running().code
     assert rendered.source_locale is None
     with pytest.raises(AssertionError):
         _assert_fixture_english()
@@ -291,8 +295,8 @@ async def test_every_surface_follows_a_live_language_change(fr_sidebar) -> None:
         stripped = [line.strip() for line in got["frame"]]
         for heading in (
             "★ FR Pinned",
-            "FR Active Sessions",
-            "FR Previous Sessions",
+            "FR Running",
+            "FR Today",
             "⌥ FR Subagent Runs",
         ):
             assert heading in stripped, got["frame"]
@@ -344,7 +348,7 @@ async def test_shipped_fr_catalogue_paints_the_sidebar(shipped_fr) -> None:
         await pilot.pause()
         text.set_active_locale("fr")
         got = await _surfaces(pilot, app)
-        assert "Sessions actives" in [line.strip() for line in got["frame"]], got["frame"]
+        assert "En cours" in [line.strip() for line in got["frame"]], got["frame"]
         # `lop stop` is a command the operator types, so it must stay literal
         # inside the translated clause rather than being translated with it.
         assert got["wedged"] == f"{wedged_status()} · lop stop si le silence persiste"

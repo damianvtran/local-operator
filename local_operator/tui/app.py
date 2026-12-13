@@ -12226,12 +12226,15 @@ class OperatorApp(App[None]):
         def collect() -> tuple[
             list[CatalogEntry],
             tuple[bool, tuple[tuple[str, str], ...], dict[str, str]],
+            list[str],
+            tuple[dict[str, int], dict[str, int], dict[str, int]] | None,
         ]:
             from local_operator.paths import config_dir
             from local_operator.tui.session_catalog import load_catalog
             from local_operator.tui.sidebar_pins import read_pins
 
             root = config_dir()
+            pins = read_pins(root)
             # Sectioning needs both, so a closed-list switch traverses the
             # same ranking an open one shows. The population count does NOT
             # belong here: this runs with the list closed, so there is no
@@ -12242,7 +12245,8 @@ class OperatorApp(App[None]):
                 # Temporary chats live in the sidebar's own `Temporary · N`
                 # group (``_unpinned_rank`` files them at rank -1).
                 include_temporary=True,
-                pinned_hidden_ids=tuple(read_pins(root)),
+                pinned_hidden_ids=tuple(pins),
+                pinned_off_page=pins,
             )
             # `/tags on` is persisted, so a shortcut pressed while the drawer
             # is shut must still traverse the grouped order the next open will
@@ -12259,10 +12263,11 @@ class OperatorApp(App[None]):
             else:
                 categories, primaries = (), {}
             tag_groups = (enabled, categories, primaries)
-            return entries, tag_groups
+            attention, _ = self._sidebar_attention(root)
+            return entries, tag_groups, pins, attention
 
         try:
-            entries, tag_groups = await asyncio.to_thread(collect)
+            entries, tag_groups, pins, attention = await asyncio.to_thread(collect)
         except Exception:
             logger.debug("sidebar switch catalog load failed", exc_info=True)
             return
@@ -12277,6 +12282,9 @@ class OperatorApp(App[None]):
         # shows the order the switch just traversed rather than the stale one.
         self._session_sidebar.set_current(str(getattr(self._session, "session_id", "")))
         self._session_sidebar.set_tag_groups(*tag_groups)
+        self._session_sidebar.set_pins(pins)
+        if attention is not None:
+            self._adopt_sidebar_attention(attention)
         self._session_sidebar.set_entries(entries)
         self._switch_session_from(self._session_sidebar.entries, delta)
 
@@ -12562,7 +12570,7 @@ class OperatorApp(App[None]):
             int | None,
             tuple[SessionRow, ...],
             tuple[UnansweredPeer, ...],
-            dict[str, int],
+            tuple[dict[str, int], dict[str, int], dict[str, int]] | None,
             tuple[bool, tuple[tuple[str, str], ...], dict[str, str]],
             dict[str, int] | None,
         ]:
@@ -12583,6 +12591,7 @@ class OperatorApp(App[None]):
                 # group (``_unpinned_rank`` files them at rank -1).
                 include_temporary=True,
                 pinned_hidden_ids=tuple(pins),
+                pinned_off_page=pins,
             )
             # THE PEER TIER (``mesh-ui.md`` §1.3, review round 4 MINOR 3): the
             # sessions other devices hold, appended to this device's own
@@ -12628,8 +12637,7 @@ class OperatorApp(App[None]):
             # all — `index_asks` has no cross-session cap and its own comment
             # says a cap belongs before it "ever feeds a frame"; the fleet list
             # fetches them once, off-thread, when that scope is opened (D2).
-            ask_marks: dict[str, int] = {}
-            from local_operator.asks import policy
+            attention = None
 
             # THE INBOX FIGURE rides the same slow cadence and the same worker
             # hop (notifications design §11): an indexed COUNT plus the open
@@ -12637,9 +12645,7 @@ class OperatorApp(App[None]):
             # tick", which is not zero.
             inbox_counts: dict[str, int] | None = None
             if self._ask_index_poll % ASK_INDEX_POLL_EVERY == 0:
-                if policy.enabled():
-                    ask_marks, _ask_total = self._read_fleet_asks()
-                inbox_counts = self._read_inbox_counts(root)
+                attention, inbox_counts = self._sidebar_attention(root)
             self._ask_index_poll += 1
             # The tally is NOT carried out of here: A4 derives the total by
             # SUMMING the marks at paint time, and the current session's live
@@ -12668,7 +12674,7 @@ class OperatorApp(App[None]):
                 total,
                 peer_rows,
                 unanswered,
-                ask_marks,
+                attention,
                 tag_groups,
                 inbox_counts,
             )
@@ -12681,7 +12687,7 @@ class OperatorApp(App[None]):
                     total,
                     peer_rows,
                     unanswered,
-                    ask_marks,
+                    attention,
                     tag_groups,
                     inbox_counts,
                 ) = await asyncio.to_thread(collect)
@@ -12698,16 +12704,14 @@ class OperatorApp(App[None]):
                 # reorder under the pointer on the next tick. The mode is the
                 # one this collect ran under, never a later flip.
                 self._session_sidebar.set_tag_groups(*tag_groups)
-                self._session_sidebar.set_entries(entries)
                 self._session_sidebar.set_pins(pins)
+                if attention is not None:
+                    self._adopt_sidebar_attention(attention)
+                self._session_sidebar.set_entries(entries)
                 if total is not None:
                     self._session_sidebar.set_subagent_total(total)
-                # THE FLEET ASK TALLY, from the same throttled read that fed the
-                # subagent population above. The marks go through the app's own
-                # painter so the CURRENT session's live wire count is unioned in
-                # (A3) rather than being overwritten by an index that lags it.
-                self._ask_marks = dict(ask_marks)
-                self._paint_sidebar_asks()
+                # A skipped index tick is NOT a zero: keep marks until the next
+                # successful read, rather than moving asks out every other poll.
                 if inbox_counts is not None:
                     self._paint_notifications_total(inbox_counts)
                 self._prewarm_sidebar(list(self._session_sidebar.visible_entries))
@@ -13991,10 +13995,11 @@ class OperatorApp(App[None]):
             # A new canonical result may paint before the one-second receipt
             # poll. Let its first real input witness B rather than stale A;
             # on_event still checks committed geometry before granting evidence.
+            observed = attention.get("human_unread") or attention
             self._attention_rendered_receipt = (
                 self._session,
-                str(attention["completion_token"]),
-                str(attention.get("anchor_id") or ""),
+                str(observed.get("completion_token") or ""),
+                str(observed.get("anchor_id") or ""),
             )
         cost = getattr(state, "cumulative_cost", None)
         knowledge = getattr(
@@ -29866,23 +29871,31 @@ class OperatorApp(App[None]):
             logger.debug("could not set the picker ask total", exc_info=True)
 
     @staticmethod
-    def _read_inbox_counts(root: Any) -> dict[str, int] | None:
-        """The inbox's badge figures, or None when the store cannot be read.
+    def _sidebar_attention(
+        root: Any,
+    ) -> tuple[tuple[dict[str, int], dict[str, int], dict[str, int]] | None, dict[str, int] | None]:
+        """One ask index read for heading membership, row clocks and badge."""
+        from local_operator.asks import policy
+        from local_operator.notifications import items as inbox
 
-        ``notifications.items.counts`` is the ONE reader every surface badges
-        from, so the footer, the desktop pill and the relay block always agree.
-        A store that has never been written is not created by this read: an
-        absent ``notifications.db`` is zero updates, and the open-ask half
-        still counts. A failure answers None so a broken store paints nothing
-        rather than a ``0`` the footer cannot substantiate.
-        """
         try:
-            from local_operator.notifications import items as inbox
+            asks = inbox.open_asks(root)
+            counts = inbox.counts(root, asks=asks)
+        except Exception:  # noqa: BLE001 — a missing store is not a cleared badge
+            logger.debug("could not load sidebar inbox", exc_info=True)
+            return None, None
+        try:
+            return inbox.session_attention(root, asks if policy.enabled() else ()), counts
+        except Exception:  # noqa: BLE001 — keep the independent badge
+            logger.debug("could not load sidebar notification clocks", exc_info=True)
+            return None, counts
 
-            return inbox.counts(root)
-        except Exception:  # noqa: BLE001 — absence is not emptiness
-            logger.debug("could not read the inbox counts", exc_info=True)
-            return None
+    def _adopt_sidebar_attention(
+        self, facts: tuple[dict[str, int], dict[str, int], dict[str, int]]
+    ) -> None:
+        self._ask_marks, opened, notified = facts
+        self._session_sidebar.set_attention_times(opened, notified)
+        self._paint_sidebar_asks()
 
     def _read_fleet_asks(self) -> tuple[dict[str, int], int]:
         """``(per-session outstanding counts, fleet total)`` from the index.
@@ -35352,9 +35365,13 @@ class OperatorApp(App[None]):
                     else None
                 )
                 self._attention_input_catalogue = {
-                    entry.id: (entry.completion_token, entry.anchor_id, self._attention_input_at)
+                    entry.id: (
+                        entry.human_token or entry.completion_token,
+                        entry.human_anchor if entry.human_token else entry.anchor_id,
+                        self._attention_input_at,
+                    )
                     for entry in self._session_sidebar.visible_entries
-                    if entry.unseen and entry.completion_token and entry.anchor_id
+                    if entry.unseen and (entry.human_token or entry.completion_token)
                 }
         await super().on_event(event)
 
@@ -35444,6 +35461,22 @@ class OperatorApp(App[None]):
                     block.completion_anchor_id = anchor
                     self._append_block(block)
                     return  # Let the committed frame paint before measuring it.
+            # Synthesized end notices above belong only to the latest outcome.
+            # For a retained reply require its own committed anchor, never the
+            # later automation notice. All focus/visibility checks still apply.
+            reply = state.get("human_unread")
+            retained = bool(reply and reply.get("completion_token") != token)
+            if retained:
+                revision = state.get("revision")
+                if not (
+                    isinstance(revision, list)
+                    and len(revision) == 2
+                    and type(reply.get("sequence")) is int
+                    and revision[1] < reply["sequence"] < revision[0]
+                    and state.get("conversation_id")
+                ):
+                    return
+                token, anchor = reply.get("completion_token"), reply.get("anchor_id")
             if (
                 not state.get("unseen")
                 or not token
@@ -35502,13 +35535,30 @@ class OperatorApp(App[None]):
                 and self._completion_anchor_visible(anchor)
             ):
                 current = await cast(Any, refresh)()
+                target = current.get("human_unread") or current
                 if (
                     self._session is session
-                    and current.get("completion_token") == token
+                    and current.get("unseen")
+                    and current.get("conversation_id") == state.get("conversation_id")
+                    and target.get("completion_token") == token
+                    and target.get("anchor_id") == anchor
+                    and (not retained or target.get("sequence") == reply.get("sequence"))
                     and self._attention_focus_evidenced(session, token, anchor)
                     and not getattr(session, "is_streaming", False)
                     and self._completion_anchor_visible(anchor)
                 ):
+                    if retained:
+                        settled = await cast(Any, acknowledge)(token, human=True)
+                        # The broad head can and should remain unread. A stale
+                        # follower projection is inconclusive; the next poll
+                        # always reconciles with the owner, never a local latch.
+                        from local_operator.tui.attention import (
+                            retained_receipt_settled,
+                        )
+
+                        if not retained_receipt_settled(current, settled):
+                            logger.debug("retained completion receipt not yet confirmed")
+                        return
                     settled = await cast(Any, acknowledge)(token)
                     # VERIFY, never assume — and never invent a verdict the
                     # transport cannot support. A resolved acknowledgement is not

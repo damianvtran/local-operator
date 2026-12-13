@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "receipt_kind": "translation-only; independent audit pending",
+  "instance": "46c0f52d2299",
+  "date": "2026-12-12",
+  "translator": {
+    "agent": "i18n-translator (lopdev translation pass)",
+    "session": "46c0f52d2299",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none"
+  },
+  "status": "translated-awaiting-independent-audit",
+  "scope_note": "Only the listed new keys are translated. No audit, rendered-fit or activation claim. Sin leer is a status, En curso marks work in progress, and Anteriores groups earlier conversations. Error is also the Spanish word. The relay error label follows wire.session_status.error.",
+  "style_inputs": {
+    "repository": "local-operator",
+    "revision": "a4520ce15dcb687a6745c8aadc3672788bcf3e72",
+    "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+    "style_sha256": "4a6f6270f028e5f5fbca7156a8f5099077f92585db94c14653482e9b188248a6",
+    "terminology_reference": "local-operator-ui@321bf21c55ab267a10f84391440b23e2d721a1cf ui.chat.sidebar_view.section.*"
+  },
+  "namespaces": {
+    "tui.session_sidebar": {
+      "keys_translated_reviewed": [
+        "tui.session_sidebar.section.unread",
+        "tui.session_sidebar.section.running",
+        "tui.session_sidebar.section.week"
+      ],
+      "source_path": "local_operator/i18n/catalogues/en/tui.session_sidebar.json",
+      "target_path": "local_operator/i18n/catalogues/es/tui.session_sidebar.json",
+      "context_path": "local_operator/i18n/catalogues/en/tui.session_sidebar.context.json",
+      "sha256": {
+        "en": "2b7563e1bc320306e3a072caaf8363a3e6a18c697587b9dad3763135e85c596e",
+        "es": "7b4a5b5b87a58b9d1a641d6febf7f7f61255e86e529454ddc19dfc0ebffd2ba0",
+        "context": "12d8ba4b0e629d737730976c5e72e02636723719be0101991d0916a132daf749"
+      },
+      "mechanical_checks": {
+        "namespace_key_parity": true,
+        "scoped_placeholder_parity": true,
+        "scoped_nfc": true,
+        "scoped_no_bidi_controls": true
+      }
+    },
+    "relay.chrome": {
+      "keys_translated_reviewed": [
+        "relay.chrome.list.section.unread",
+        "relay.chrome.list.section.running",
+        "relay.chrome.list.section.week",
+        "relay.chrome.list.section.older",
+        "relay.chrome.row.error"
+      ],
+      "source_path": "local_operator/i18n/catalogues/en/relay.chrome.json",
+      "target_path": "local_operator/i18n/catalogues/es/relay.chrome.json",
+      "context_path": "local_operator/i18n/catalogues/en/relay.chrome.context.json",
+      "sha256": {
+        "en": "1c1d5debe7eb298a3037ddc6d1b020f5d768b3b3055188ab5f7bfeeaaa91d7d0",
+        "es": "7855c876ff8e72e49684e6c49a128e9ccfcad01e39aac3d44f237c426256137b",
+        "context": "9135f526ca677b392a2acfc1b2b2b34669e2457cfe8100b0bf4d404bab2288b7"
+      },
+      "mechanical_checks": {
+        "namespace_key_parity": true,
+        "scoped_placeholder_parity": true,
+        "scoped_nfc": true,
+        "scoped_no_bidi_controls": true
+      }
+    }
+  }
+}

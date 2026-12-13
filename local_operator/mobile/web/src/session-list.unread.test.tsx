@@ -1,10 +1,7 @@
 // @vitest-environment happy-dom
 //
-// The four-state attention ladder (spec §1): NEEDS DECISION > WORKING >
-// NEW/UNREAD > IDLE. Flags coexist in data; exactly one state renders. These
-// tests render the REAL SessionListScreen so the render ladder, the reserved
-// left dot slot, and the `new` word's classes/aria are asserted against the
-// production card, not a copy of it.
+// Exercise the same card under a retained reply, a blocking gate, and a
+// concurrent stream. The outcome and the state slot are separate signals.
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionListScreen } from "./screens/session-list";
@@ -69,20 +66,15 @@ afterEach(() => {
 });
 
 describe("SessionCard attention ladder", () => {
-	it("renders the unread card with a static accent dot and the word `new`", () => {
+	const reply = { sequence: 1, completion_token: "human", anchor_id: "result", kind: "complete" as const, at_ms: 50 };
+	it("renders one static accent dot with a localized accessible name", () => {
 		sessionList = [
-			summary({ session_id: "u1", conversation_name: "Alpha", unseen: true }),
+			summary({ session_id: "u1", conversation_name: "Alpha", unseen: true, human_unread: reply }),
 		];
 		render(<SessionListScreen />);
 		const card = cardByName("Alpha");
-		expect(card.textContent).toContain("new");
-
-		const word = Array.from(card.querySelectorAll("span")).find(
-			(span) => span.textContent === "new",
-		)!;
-		expect(word.className).toContain("text-accent");
-		expect(word.getAttribute("aria-label")).toBe("new activity");
-
+		expect(card.textContent).toContain("Unread");
+		expect(card.querySelectorAll("[data-unread-dot]")).toHaveLength(1);
 		const marker = dot(card);
 		expect(marker.className).toContain("bg-accent");
 		/* Motion is reserved for danger: the unread dot never pulses. */
@@ -95,6 +87,7 @@ describe("SessionCard attention ladder", () => {
 				session_id: "d1",
 				conversation_name: "Beta",
 				unseen: true,
+				human_unread: reply,
 				needs_attention: true,
 				pending_kind: "approval",
 			}),
@@ -102,8 +95,7 @@ describe("SessionCard attention ladder", () => {
 		render(<SessionListScreen />);
 		const card = cardByName("Beta");
 		expect(card.textContent).toContain("approval");
-		/* The unread mark is suppressed, not stacked. */
-		expect(card.textContent).not.toContain("new");
+		expect(card.querySelectorAll("[data-unread-dot]")).toHaveLength(1);
 
 		const marker = dot(card);
 		expect(marker.className).toContain("bg-danger");
@@ -192,7 +184,7 @@ describe("SessionCard attention ladder", () => {
 		expect(dot(decisionCard).className).toContain("bg-danger");
 		const status = decisionCard.querySelector('[role="status"]') as HTMLElement;
 		expect(status).toBeTruthy();
-		expect(status.textContent).toBe("working");
+		expect(status.textContent).toBe("Working");
 		/* sr-only keeps it out of the layout, so it cannot revive D2's shift. */
 		expect(status.className).toContain("sr-only");
 
@@ -266,6 +258,46 @@ describe("SessionCard attention ladder", () => {
 		}
 		fireEvent.click(beta);
 		expect(window.location.hash).toBe("#/s/b");
+	});
+
+	it("keeps keyboard focus on the same conversation across a section move", () => {
+		sessionList = [summary({ session_id: "alpha", conversation_name: "Alpha", streaming: true })];
+		const view = render(<SessionListScreen />);
+		cardByName("Alpha").focus();
+		sessionList = [summary({ session_id: "alpha", conversation_name: "Alpha", unseen: true, human_unread: reply })];
+		view.rerender(<SessionListScreen />);
+		expect(document.activeElement).toBe(cardByName("Alpha"));
+	});
+
+	it("orders pins and separates direct replies, decisions, ask mirrors and ambient activity", () => {
+		const now = new Date();
+		const daysAgo = (n: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - n, 12).getTime() / 1000;
+		sessionList = [
+			summary({ session_id: "pin1", conversation_name: "First", pinned: true, pin_order: 1 }),
+			summary({ session_id: "pin2", conversation_name: "Second", pinned: true, pin_order: 0, streaming: true, unseen: true, human_unread: reply }),
+			summary({ session_id: "ambient", conversation_name: "Wake", mtime: daysAgo(0), unseen: true, human_unread: null }),
+			summary({ session_id: "yesterday", mtime: daysAgo(1) }),
+			summary({ session_id: "week", mtime: daysAgo(6) }),
+			summary({ session_id: "older", mtime: daysAgo(7) }),
+			summary({ session_id: "asks", conversation_name: "Ask", needs_attention: true, pending_kind: "ask", asks_open: 3, ask_opened_at_ms: 100 }),
+			summary({ session_id: "reply", conversation_name: "Direct", unseen: true, human_unread: reply, mtime: daysAgo(0) }),
+			summary({ session_id: "notify", conversation_name: "Notify", agent_unread_at_ms: 80 }),
+			summary({ session_id: "gate", conversation_name: "Decision", needs_attention: true, pending_kind: "approval" }),
+			summary({ session_id: "child", conversation_name: "Job", background_work: true, unseen: true, human_unread: reply }),
+		];
+		render(<SessionListScreen />);
+		expect(screen.getAllByRole("heading", { level: 2 }).map(h => h.textContent)).toEqual([
+			"Pinned", "Unread", "Running", "Today", "Yesterday", "This week", "Older",
+		]);
+		const names = (key: string) => Array.from(document.querySelectorAll(`[data-section="${key}"] button[aria-haspopup] span.flex-1`), s => s.textContent);
+		expect(names("unread")).toEqual(["Ask", "Notify", "Direct"]);
+		expect(names("running")).toEqual(["Decision", "Job"]);
+		expect(names("today")).toEqual(["Wake"]);
+		expect(cardByName("Wake").querySelector("[data-unread-dot]")).toBeNull();
+		expect(cardByName("Second").querySelector(".lo-spinner")).toBeTruthy();
+		expect(cardByName("Second").querySelectorAll("[data-unread-dot]")).toHaveLength(1);
+		expect(screen.getAllByText("Second")).toHaveLength(1);
+		expect(cardByName("Second").compareDocumentPosition(cardByName("First")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 	});
 
 	it("keeps the reserved dot slot on an idle card", () => {

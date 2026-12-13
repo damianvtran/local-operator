@@ -332,7 +332,7 @@ async def test_remote_viewer_refuses_the_write_and_grouping_agrees() -> None:
         sidebar.set_tag_groups(True, categories, primaries)
         painted = sidebar._display_rows()
         assert [kind for kind, _entry in painted] == [
-            "header:active",
+            "header:running",
             "blank",
             f"header:tag:{review['id']}",
             "entry",

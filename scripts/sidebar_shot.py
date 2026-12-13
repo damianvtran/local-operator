@@ -449,7 +449,9 @@ def _serve_fixture_to_app_poll() -> list[str]:
         limit: int | None = None,
         *,
         include_subagents: bool = False,
+        include_temporary: bool = False,
         pinned_hidden_ids: Sequence[str] = (),
+        pinned_off_page: Sequence[str] = (),
     ) -> list[CatalogEntry]:
         # `_entries` already models both arguments the refresh path passes:
         # `include_subagents` by filtering the hidden population, and the
@@ -756,12 +758,22 @@ def _require_merged_bins(sidebar: Any) -> None:
     "no stray heading" passes vacuously on a frame where the rows fell below
     the fold, and a guard that cannot fail refutes nothing.
     """
-    tier = {"header:pinned", "header:active", "header:previous", "header:subagent"}
+    tier = {
+        "header:pinned",
+        "header:unread",
+        "header:running",
+        "header:today",
+        "header:yesterday",
+        "header:week",
+        "header:older",
+        "header:subagent",
+        "header:temporary",
+    }
     kinds = [kind for kind, _entry in sidebar._display_rows()]
     stray = [kind for kind in kinds if kind.startswith("header:") and kind not in tier]
     if stray:
         raise SystemExit(
-            f"the frame paints {stray!r}: a section outside the four tier names is "
+            f"the frame paints {stray!r}: a section outside the shared tier names is "
             "the per-device peer section this case exists to show REMOVED — remote "
             "rows are first-class now, so re-capture against the changed tree"
         )

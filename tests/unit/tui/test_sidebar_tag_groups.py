@@ -83,7 +83,7 @@ def test_sections_subdivide_by_primary_tag_then_untagged() -> None:
         {"111111111111": A[0], "222222222222": B[0]},
     )
     assert _headers(sidebar) == [
-        "header:active",
+        "header:running",
         f"header:tag:{A[0]}",
         f"header:tag:{B[0]}",
         "header:tag:untagged",
@@ -102,7 +102,7 @@ def test_secondary_tags_never_duplicate_and_primary_wins() -> None:
     sidebar = _sidebar(entries, {"111111111111": A[0], "222222222222": B[0]})
     assert _row_ids(sidebar) == ["111111111111", "222222222222"]
     assert _headers(sidebar) == [
-        "header:active",
+        "header:running",
         f"header:tag:{A[0]}",
         f"header:tag:{B[0]}",
     ]
@@ -116,7 +116,7 @@ def test_occupied_untagged_bucket_is_explicit_and_empty_ones_are_omitted() -> No
     assert "header:tag:untagged" not in _headers(only_alpha)
 
     all_untagged = _sidebar([_entry("111111111111", 10, "Loose", busy=True)], {})
-    assert _headers(all_untagged) == ["header:active", "header:tag:untagged"]
+    assert _headers(all_untagged) == ["header:running", "header:tag:untagged"]
 
 
 def test_unknown_primary_is_untagged_not_its_own_bucket() -> None:
@@ -125,7 +125,7 @@ def test_unknown_primary_is_untagged_not_its_own_bucket() -> None:
         [_entry("111111111111", 10, "Stale", busy=True)],
         {"111111111111": "dddddddddd"},
     )
-    assert _headers(sidebar) == ["header:active", "header:tag:untagged"]
+    assert _headers(sidebar) == ["header:running", "header:tag:untagged"]
 
 
 def test_off_restores_the_exact_flat_order_and_chrome() -> None:
@@ -136,9 +136,9 @@ def test_off_restores_the_exact_flat_order_and_chrome() -> None:
     ]
     sidebar = _sidebar(entries, {"111111111111": A[0], "222222222222": B[0]})
     assert _headers(sidebar) == [
-        "header:active",
+        "header:running",
         f"header:tag:{A[0]}",
-        "header:previous",
+        "header:older",
         f"header:tag:{B[0]}",
         "header:tag:untagged",
     ]
@@ -146,8 +146,8 @@ def test_off_restores_the_exact_flat_order_and_chrome() -> None:
     sidebar.set_tag_groups(False)
     assert tuple(sidebar.entries) == rank_entries(entries)
     assert _headers(sidebar) == [
-        "header:active",
-        "header:previous",
+        "header:running",
+        "header:older",
     ]
 
 

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "tui.session_sidebar",
-  "history_sha256": "9b94b8600c9a3147b630b303e71fcba20accaa88e63591ddc8db7309962b19e5",
+  "history_sha256": "423138d7b7f9e9cef01324695d43181a9f83b394823c7a8445c1c1889dbdda96",
   "entries": [
     {
       "locale": "ur",
@@ -39,6 +39,34 @@
       "note": "Independent full audit (round 1 (terminal: clean, file unchanged since)) of the new tui.session_sidebar namespace (21 keys), source commit c8343f3a6087. Auditor 94bdbc7fa06a (openai/gpt-6.1-sol) verdict clean: 0 blocker, 0 major, 0 minor, 0 nit. Record: i18n/audits/evidence/ur/tui.session_sidebar/sb1/record.json. Native-speaker review and rendered-frame certification not claimed.",
       "evidence": "i18n/audits/evidence/ur/tui.session_sidebar/sb1/record.json",
       "round": "sb1"
+    },
+    {
+      "locale": "ur",
+      "namespace": "tui.session_sidebar",
+      "source_sha256": "2b7563e1bc320306e3a072caaf8363a3e6a18c697587b9dad3763135e85c596e",
+      "translator": {
+        "agent": "i18n-translator (lopdev translation pass)",
+        "session": "46c0f52d2299",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-12"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "session": "7ddc6c79066c",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Round 1: 3 new labels, 24 keys at parity. No translation findings. Evidence: i18n/audits/evidence/ur/tui.session_sidebar/attention-sections-7ddc6c79066c/record.json",
+      "evidence": "i18n/audits/evidence/ur/tui.session_sidebar/attention-sections-7ddc6c79066c/record.json",
+      "target_sha256": "5b6394194dfb259be1a029bb92684cabb1f86c541ac9bc9afed03da2c60821d1",
+      "context_sha256": "12d8ba4b0e629d737730976c5e72e02636723719be0101991d0916a132daf749"
     }
   ]
 }

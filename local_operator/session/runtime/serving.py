@@ -4418,8 +4418,12 @@ class ServingSessionHandle(SessionHandle):
         return state
 
     @_on_session_loop
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
-        state = await self._session.acknowledge_attention(token)
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
+        state = (
+            await self._session.acknowledge_attention(token, human=True)
+            if human
+            else await self._session.acknowledge_attention(token)
+        )
         self._projection.attention = state
         return state
 

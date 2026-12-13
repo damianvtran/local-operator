@@ -1,5 +1,6 @@
 import { useEffect, type RefObject } from "react";
 import { markSessionSeen } from "./api";
+import { confirmsRead } from "./lib/completion-receipt";
 import type { SessionProjection } from "./types";
 
 /** Poll cadence while the completion has not been acknowledged. */
@@ -12,8 +13,8 @@ const MAX_BACKOFF_MS = 60_000;
 /** Mounting, subscribing and rendering offscreen history are not evidence of a
  * read. Sample the committed result while it is uncovered in the focused tab.
  * The effect captures identity and token together; navigation cancels its work.
- * An acknowledgement is believed only when its ANSWER says the conversation is
- * read (`unseen: false`) -- see the verification in `check` below.
+ * A retained receipt can succeed while a newer, unobserved completion remains
+ * unread. Verify the named target and the owner's actual watermark, not HTTP.
  */
 export function useCompletionView(
 	sessionId: string,
@@ -24,11 +25,20 @@ export function useCompletionView(
 	const attention = projection?.attention;
 	useEffect(() => {
 		if (blocked || projection?.streaming || !attention?.unseen ||
-			!attention.completion_token || !attention.anchor_id ||
+			!attention.completion_token || !Array.isArray(attention.revision) ||
+			attention.revision.length !== 2 || !attention.revision.every(Number.isSafeInteger) ||
 			projection?.session_id !== sessionId ||
 			attention.conversation_id !== `session/${sessionId}`) return;
-		const token = attention.completion_token;
-		const anchor = attention.anchor_id;
+		const reply = attention.human_unread;
+		const retained = Boolean(reply && reply.completion_token !== attention.completion_token);
+		// A pass-through projection from an older owner may contain the earlier
+		// answer but cannot target it. Never fall back to acknowledging later work.
+		if (retained && attention.human_unread_supported !== true) return;
+		const token = reply ? reply.completion_token : attention.completion_token;
+		const anchor = reply ? reply.anchor_id : attention.anchor_id;
+		if (!token || !anchor || (reply && (!Number.isSafeInteger(reply.sequence) ||
+			reply.sequence <= attention.revision[1] || reply.sequence > attention.revision[0] ||
+			retained !== (reply.sequence < attention.revision[0])))) return;
 		let cancelled = false;
 		let pending = false;
 		let acknowledged = false;
@@ -61,20 +71,9 @@ export function useCompletionView(
 			const top = document.elementFromPoint(x, y);
 			if (!top || !element.contains(top)) return;
 			pending = true;
-			void markSessionSeen(sessionId, token)
+			void (retained ? markSessionSeen(sessionId, token, "human_unread") : markSessionSeen(sessionId, token))
 				.then((answer) => {
-					// VERIFY, never assume. A resolved call is not a read: `unseen` is
-					// the whole verdict, and an older daemon answered a superseded
-					// token with a 200 whose state still said `unseen` -- latching here
-					// on the resolution is what left the "new" mark on for good.
-					// Anything else keeps polling, so a fresh token re-runs this
-					// effect and is acknowledged on its own. Identity is part of the
-					// verdict rather than assumed, exactly as in the desktop twin: an
-					// answer about another conversation settles nothing here.
-					const settled = answer?.attention;
-					if (settled?.unseen === false &&
-						settled.conversation_id === `session/${sessionId}` &&
-						settled.completion_token === token) acknowledged = true;
+					if (answer?.ok && confirmsRead(sessionId, attention, reply, answer.attention)) acknowledged = true;
 					else unresolved("answer did not settle the rendered completion");
 				})
 				.catch((error: unknown) => unresolved(error))
@@ -88,5 +87,7 @@ export function useCompletionView(
 			cancelAnimationFrame(frame);
 		};
 	}, [sessionId, projection?.session_id, projection?.streaming, attention?.completion_token,
-		attention?.anchor_id, attention?.unseen, attention?.conversation_id, blocked, root]);
+		attention?.anchor_id, attention?.unseen, attention?.conversation_id, attention?.human_unread_supported,
+		attention?.human_unread?.completion_token, attention?.human_unread?.anchor_id,
+		attention?.human_unread?.sequence, attention?.revision?.[0], attention?.revision?.[1], blocked, root]);
 }

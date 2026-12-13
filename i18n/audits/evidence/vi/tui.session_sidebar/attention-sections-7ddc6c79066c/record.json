@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "record_kind": "i18n-audit",
+  "audit_id": "attention-sections-7ddc6c79066c",
+  "audit_date": "2026-12-12",
+  "round": 1,
+  "base_commit": "a4520ce15dcb687a6745c8aadc3672788bcf3e72",
+  "locale": "vi",
+  "namespace": "tui.session_sidebar",
+  "source_sha256": "2b7563e1bc320306e3a072caaf8363a3e6a18c697587b9dad3763135e85c596e",
+  "target_sha256": "a972cb63a070a7e2c84a1a2e3cdbcb202480e2e7134cd3365496641910a04963",
+  "context_sha256": "12d8ba4b0e629d737730976c5e72e02636723719be0101991d0916a132daf749",
+  "key_count": 24,
+  "keys_audited": [
+    "tui.session_sidebar.section.unread",
+    "tui.session_sidebar.section.running",
+    "tui.session_sidebar.section.week"
+  ],
+  "context_only_keys": [],
+  "translator_receipt": "i18n/receipts/attention-sections-translator-vi-46c0f52d2299.json",
+  "translator_receipt_sha256": "68414e43a088ae25571d5d91daefa8165aa333ddea07f2923e79cb66d8be08d6",
+  "translator": {
+    "agent": "i18n-translator (lopdev translation pass)",
+    "session": "46c0f52d2299",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-12"
+  },
+  "style_inputs": {
+    "repository": "local-operator",
+    "revision": "a4520ce15dcb687a6745c8aadc3672788bcf3e72",
+    "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+    "style_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+    "terminology_reference": "local-operator-ui@321bf21c55ab267a10f84391440b23e2d721a1cf ui.chat.sidebar_view.section.*"
+  },
+  "cell_widths": {
+    "tui.session_sidebar.section.unread": 8,
+    "tui.session_sidebar.section.running": 9,
+    "tui.session_sidebar.section.week": 8
+  },
+  "auditor": {
+    "agent": "i18n-auditor (lopdev)",
+    "session": "7ddc6c79066c",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-12",
+    "fallback": "none",
+    "independent_from_translator": true,
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0
+  },
+  "checks": {
+    "scope": "Exact additions vs base; every pre-existing English and translated value unchanged. Full namespace key parity; semantic audit limited to the listed delta.",
+    "catalogue": "Valid JSON, no duplicate members. New messages are NFC labels with no arguments, plural/select branches, markup, commands or bidi controls.",
+    "terminology": "Chưa đọc and Đang chạy are concise states. Tuần này is chronological. Vietnamese tone marks are NFC.",
+    "fit": "Rich cell_len: 9 cells maximum against 29. Bracketed English with one-third padding also fits.",
+    "runtime": "Core catalogue validator and ICU render_message passed for the scoped values."
+  },
+  "findings": [],
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "scope": "Independent translation delta, not full namespace retranslation."
+  },
+  "limitations": "Copy and rendering checks only; not a device, terminal shaping, browser layout or design sign-off."
+}

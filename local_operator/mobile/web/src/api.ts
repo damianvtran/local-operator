@@ -474,11 +474,12 @@ export function changeDirectory(
 export function markSessionSeen(
 	sessionId: string,
 	completionToken: string,
+	target?: "human_unread",
 ): Promise<{ ok: boolean; attention?: CompletionAttention }> {
 	return request(`/api/sessions/${encodeURIComponent(sessionId)}/seen`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ completion_token: completionToken }),
+		body: JSON.stringify({ completion_token: completionToken, target }),
 	});
 }
 
@@ -517,7 +518,7 @@ export type AttentionSeenManyReceipt = {
     reads ``attention.unseen`` rather than the resolution. Mirrors the desktop
     plane's ``POST /v1/desktop/attention/seen``. */
 export function markAllSeen(
-	items: { session_id: string; completion_token: string }[],
+	items: { session_id: string; completion_token: string; target?: "human_unread" }[],
 ): Promise<AttentionSeenManyReceipt> {
 	return request("/api/attention/seen", {
 		method: "POST",

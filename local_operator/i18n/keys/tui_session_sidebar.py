@@ -45,8 +45,20 @@ def section_previous() -> Msg:
     return Msg("tui.session_sidebar.section.previous", {})
 
 
+def section_running() -> Msg:
+    return Msg("tui.session_sidebar.section.running", {})
+
+
 def section_subagent() -> Msg:
     return Msg("tui.session_sidebar.section.subagent", {})
+
+
+def section_unread() -> Msg:
+    return Msg("tui.session_sidebar.section.unread", {})
+
+
+def section_week() -> Msg:
+    return Msg("tui.session_sidebar.section.week", {})
 
 
 def state_empty() -> Msg:

@@ -17,7 +17,7 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +120,12 @@ class CatalogEntry:
     #: keeps announcing exactly as before, and a pre-field store state reads
     #: the same way.
     completion_notify: bool = True
+    # The broad head above can advance while an earlier reply is still unread.
+    # Keep these immutable (entries are paint keys) and out of picker ranking.
+    human_token: str = ""
+    human_kind: str = ""
+    human_anchor: str = ""
+    human_at_ms: int = 0
 
     @property
     def id(self) -> str:
@@ -314,6 +320,17 @@ class CatalogEntry:
             or self.row.waiting_on > 0
             or self.row.background_work
         )
+
+    def for_sidebar(self) -> CatalogEntry:
+        """The legacy open-ask mirror is not a parked gate.
+
+        Keep the catalogue rank and picker untouched. Only the sidebar's
+        liveness and glyph should see the underlying work rather than an
+        approval the operator does not actually owe.
+        """
+        if self.row.pending_queued and self.row.pending and self.row.pending != "approval":
+            return replace(self, row=self.row._replace(pending=None))
+        return self
 
     @property
     def running(self) -> bool:
@@ -920,6 +937,9 @@ def entry_for(row: SessionRow, attention: Mapping[str, Any] | None) -> CatalogEn
     exactly what ``state_many`` hands back for an unknown conversation.
     """
     state = attention or {}
+    human = state.get("human_unread") if state.get("unseen") else None
+    if not isinstance(human, dict):
+        human = {}
     return CatalogEntry(
         row,
         bool(state.get("unseen", False)),
@@ -928,6 +948,10 @@ def entry_for(row: SessionRow, attention: Mapping[str, Any] | None) -> CatalogEn
         str(state.get("anchor_id") or ""),
         str(state.get("reason") or ""),
         completion_notify=bool(state.get("notify", True)),
+        human_token=str(human.get("completion_token") or ""),
+        human_kind=str(human.get("kind") or ""),
+        human_anchor=str(human.get("anchor_id") or ""),
+        human_at_ms=human.get("at_ms") or 0,
     )
 
 
@@ -1705,6 +1729,9 @@ def decorate_rows(
             row._replace(
                 live_state=live_state,
                 pending=pending,
+                pending_queued=bool(
+                    record_state and pending and getattr(record_state[0], "pending_queued", False)
+                ),
                 leaving=leaving,
                 waiting_on=waiting_on,
                 jobs_running=jobs_running,

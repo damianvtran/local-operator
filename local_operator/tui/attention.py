@@ -143,3 +143,30 @@ def input_evidence_is_fresh(observed_at: float) -> bool:
     is only an additional fence: freshness cannot replace token identity.
     """
     return bool(observed_at) and (time.monotonic() - observed_at) <= ATTENTION_INPUT_EVIDENCE_S
+
+
+def retained_receipt_settled(observed: Mapping[str, Any], settled: Any) -> bool:
+    """A newer broad read is NOT evidence of reading exactly the old reply."""
+    if not isinstance(settled, dict):
+        return False
+    reply = observed.get("human_unread")
+    before = observed.get("revision")
+    after = settled.get("revision")
+    if not isinstance(before, list) or not isinstance(after, list):
+        return False
+    for revision in (before, after):
+        if not (len(revision) == 2 and all(type(n) is int and n >= 0 for n in revision)):
+            return False
+    token = settled.get("completion_token")
+    return bool(
+        isinstance(reply, dict)
+        and type(reply.get("sequence")) is int
+        and before[1] < reply["sequence"] == after[1] < before[0] <= after[0]
+        and observed.get("conversation_id")
+        and settled.get("conversation_id") == observed.get("conversation_id")
+        and settled.get("human_unread", False) is None
+        and settled.get("unseen") is True
+        and isinstance(token, str)
+        and token
+        and token != reply.get("completion_token")
+    )

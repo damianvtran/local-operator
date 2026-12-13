@@ -51,13 +51,13 @@ describe("session row outstanding asks", () => {
 		render(<SessionListScreen />);
 		/* The chip states ASKS, the field's own unit (agent review round 1, R3):
 		   `asks_open` counts outstanding asks and it was labelled with the bar's unit. */
-		expect(screen.getByText("2 asks")).toBeTruthy();
+		expect(screen.getByRole("img", { name: "2 questions waiting" })).toBeTruthy();
 	});
 
 	it("says it in the singular for one, and is absent at zero", () => {
 		sessionList = [summary({ session_id: "a", conversation_name: "One", asks_open: 1 })];
 		render(<SessionListScreen />);
-		expect(screen.getByText("1 ask")).toBeTruthy();
+		expect(screen.getByRole("img", { name: "1 question waiting" })).toBeTruthy();
 		cleanup();
 		sessionList = [summary({ session_id: "b", conversation_name: "None", asks_open: 0 })];
 		render(<SessionListScreen />);

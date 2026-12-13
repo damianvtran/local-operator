@@ -101,7 +101,7 @@ def _remote(
     )
 
 
-TIER_HEADINGS = {"★ Pinned", "Active Sessions", "Previous Sessions", "⌥ Subagent Runs"}
+TIER_HEADINGS = {"★ Pinned", "Running", "Today", "⌥ Subagent Runs"}
 
 
 def _tier_headings(lines: list[str]) -> list[str]:
@@ -289,13 +289,13 @@ async def test_remote_rows_file_into_the_ordinary_bins_by_their_own_state() -> N
         ]
         sidebar = await _sidebar_with(pilot, app, entries)
         lines = sidebar.render().plain.splitlines()
-        assert _tier_headings(lines) == ["Active Sessions", "Previous Sessions"]
+        assert _tier_headings(lines) == ["Running", "Today"]
         # The chrome IS the tier list: a kind outside the table would be a
         # section the names do not own — which is exactly what the per-device
         # peer headings were.
-        assert _header_kinds(sidebar) == ["header:active", "header:previous"]
-        active = lines.index(_line_with(lines, "Active Sessions"))
-        previous = lines.index(_line_with(lines, "Previous Sessions"))
+        assert _header_kinds(sidebar) == ["header:running", "header:today"]
+        active = lines.index(_line_with(lines, "Running"))
+        previous = lines.index(_line_with(lines, "Today"))
         # Busy files with busy; cold with cold — each by its OWN state, and the
         # remote busy row sits INSIDE the active run rather than in a block of
         # its own.
@@ -389,7 +389,7 @@ async def test_several_remote_devices_add_no_chrome() -> None:
         ]
         sidebar = await _sidebar_with(pilot, app, entries)
         rows = sidebar._display_rows()
-        assert _header_kinds(sidebar) == ["header:active", "header:previous"]
+        assert _header_kinds(sidebar) == ["header:running", "header:today"]
         # Chrome = headings + blanks, per section — exact, because every
         # section has rows.
         assert sidebar._header_lines() == 2 * 2 + 1
@@ -468,17 +468,14 @@ async def test_a_device_with_no_peers_paints_exactly_as_before() -> None:
         lines = sidebar.render().plain.splitlines()
         assert _tier_headings(lines) == [
             "★ Pinned",
-            "Active Sessions",
-            "Previous Sessions",
+            "Running",
+            "Today",
             "⌥ Subagent Runs",
         ]
         assert "↗" not in "\n".join(lines)
         assert "↛" not in "\n".join(lines)
-        # And `_section_of` is unchanged for every row: 0/1/2/4. Rank 3 is
-        # UNASSIGNED — the retired peer axis held it — and `subagent` keeps 4
-        # rather than renumbering for a hole nothing reads.
         ranks = {sidebar._section_of(entry) for entry in entries}
-        assert ranks == {0, 1, 2, 4}
+        assert ranks == {0, 2, 3, 7}
 
 
 @pytest.mark.asyncio
@@ -532,7 +529,7 @@ async def test_the_poll_adopts_what_the_producer_returns(monkeypatch) -> None:
         # No device heading exists, and the row files under the ordinary bin
         # for its state — the two halves of claim 2, through the REAL poll.
         assert "↗ radiant-m4" not in joined, joined
-        assert _header_kinds(sidebar) == ["header:active"]
+        assert _header_kinds(sidebar) == ["header:today"]  # idle is not working
         row = next(line for line in lines if "Federated catalogue" in line)
         # The mark rides the locality cell — after the pin cell's two columns
         # and the caret's — and the title starts after the mark column.

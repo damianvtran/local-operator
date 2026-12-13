@@ -383,3 +383,90 @@ def test_a_cleared_batch_nudges_the_worker_once_per_conversation(
     _publish("aaaaaaaaaaaa")
     assert _seen_many(client, _items(client)).status_code == 200
     assert len(recorder.nudged) == 2
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_retained_reply_requires_explicit_observed_target(tmp_path, monkeypatch, bulk):
+    from local_operator.asks import store as asks
+    from local_operator.mobile.daemon import _projection_frame
+    from local_operator.mobile.types import SessionProjection
+    from local_operator.notifications.store import NotificationStore
+
+    sid = "aaaaaaaaaaaa"
+    cfg, daemon = _fixture(tmp_path, monkeypatch, sid)
+    client = _logged_in(daemon)
+    identity = f"session/{sid}"
+    store = AttentionStore()
+    token = str(uuid.uuid4())
+    store.publish(identity, token, "answer", "complete", human_at_ms=1234)
+    ambient = _publish(sid)
+    asks.write_entry(
+        cfg,
+        sid,
+        cwd="/project",
+        asks=[
+            {
+                "ask_id": f"ask{n}",
+                "created_at": 900 + n,
+                "status": "open",
+                "questions": [{"question": "Ready?"}],
+            }
+            for n in range(2)
+        ],
+    )
+    NotificationStore(cfg).notify(sid, title="Please check", priority="low")
+    before = store.state(identity)
+    payload = client.get("/api/sessions").json()
+    assert payload["capabilities"]["human_unread"] == 1
+    [row] = payload["sessions"]
+    assert row["human_unread"] == before["human_unread"]
+    assert row["human_unread"]["completion_token"] == token and row["unseen"]
+    assert row["agent_unread_at_ms"] > 0 and row["ask_opened_at_ms"] > 0
+    assert row["asks_open"] == 2 and not row["running"]
+    projection = SessionProjection(session_id=sid, pid=123, attention=before)
+    assert _projection_frame(projection)["attention"]["human_unread_supported"] is True
+    assert "human_unread_supported" not in projection.attention
+
+    def post(observed, **extra):
+        data = {"completion_token": observed, **extra}
+        if bulk:
+            return client.post(SEEN_MANY, json={"items": [{"session_id": sid, **data}]})
+        return client.post(f"/api/sessions/{sid}/seen", json=data)
+
+    for invalid in (True, None, "all"):
+        assert post(token, target=invalid).status_code == 422
+    if bulk:
+        assert (
+            client.post(
+                SEEN_MANY, json={"target": "human_unread", "items": _items(client)}
+            ).status_code
+            == 422
+        )
+    for observed, kwargs in (
+        (token, {}),
+        (token, {"human": True}),
+        (ambient, {"target": "human_unread"}),
+    ):
+        response = post(observed, **kwargs)
+        if bulk:
+            assert response.json()["superseded"] == [sid]
+        else:
+            assert response.status_code == 409
+        assert store.state(identity) == before
+
+    response = post(token, target="human_unread")
+    assert response.status_code == 200
+    read = response.json()["read"][0] if bulk else response.json()["attention"]
+    assert read["revision"] == [2, 1] and read["human_unread"] is None and read["unseen"]
+    assert _unread(client)["count"] == 1
+    after = client.get("/api/sessions").json()
+    [row] = after["sessions"]
+    assert row["human_unread"] is None and row["asks_open"] == 2
+    assert row["agent_unread_at_ms"] and after["notifications"] == payload["notifications"]
+    newer = store.publish(identity, str(uuid.uuid4()), "new", "error", human_at_ms=1600)
+    response = post(token, target="human_unread")
+    if bulk:
+        assert response.json()["superseded"] == [sid]
+    else:
+        assert response.status_code == 409
+    assert store.state(identity) == newer

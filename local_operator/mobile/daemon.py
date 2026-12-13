@@ -762,8 +762,8 @@ def _rank_row(
     attention: dict[str, Any],
     pending_kind: str,
     provisional: bool = False,
-) -> tuple[tuple[int, int, float, str], bool]:
-    """``(rank, active)`` for one merged summary, taken from the SHARED home.
+) -> tuple[tuple[int, int, float, str], bool, bool]:
+    """``(rank, active, running)`` for one merged summary, taken from the SHARED home.
 
     WHY THIS EXISTS AT ALL — the jitter it removes. The phone used to sort on a
     key it derived here, out of whatever the merge happened to hold, while the
@@ -855,6 +855,15 @@ def _rank_row(
         # rather than left in the idle band for a poll.
         pending = "approval" if pending_kind == "approval" else "answer"
 
+    # A legacy queued question mirror is not a gate. Prefer the explicit
+    # owner bit; the live projection may reach us before the registry update.
+    queued = bool(entry and getattr(entry.record, "pending_queued", False))
+    if entry is not None and entry.projection is not None:
+        p = entry.projection
+        if p.pending_count or pending_kind == "approval":
+            queued = False
+        elif pending_kind == "ask" and p.asks_open is not None:
+            queued = True
     shared = SessionRow(
         session_id,
         mtime,
@@ -862,9 +871,10 @@ def _rank_row(
         created_at=created_at,
         live_state=live_state,
         pending=pending,
+        pending_queued=queued,
     )
     built = entry_for(shared, attention)
-    return built.rank, built.active
+    return built.rank, built.active, built.for_sidebar().running
 
 
 def _advertisable_counts(entry: SessionEntry | None) -> tuple[int | None, int | None]:
@@ -1878,6 +1888,7 @@ class SessionTable:
                 degraded = bool(entry.degraded)
             counts = _advertisable_counts(entry)
             p = entry.projection if entry else None
+            opened = _open_ask_time(p)
             row = durable.get(session_id)
             identity = self._durable_identities.get(session_id) or _DurableIdentity()
             live_model = p.model_label if p else (entry.record.model_label if entry else "")
@@ -1904,7 +1915,8 @@ class SessionTable:
                 or (float(getattr(entry.record, "started_at", 0.0) or 0.0) if entry else 0.0)
             )
             mtime = row.mtime if row else entry.record.started_at if entry else 0
-            rank, is_active = _rank_row(
+            background = _advertisable_background(entry)
+            rank, is_active, running = _rank_row(
                 session_id,
                 entry=entry,
                 row=row,
@@ -2003,7 +2015,10 @@ class SessionTable:
                     "subagents_queued": counts[1],
                     # The orthogonal Running fact and the two counts the pair
                     # above does not carry; see ``_advertisable_background``.
-                    **_advertisable_background(entry),
+                    **background,
+                    "running": bool(
+                        running or background["background_work"] or (p and p.streaming)
+                    ),
                     "ended": ended,
                     "degraded": degraded,
                     # WHO opened this conversation, when an agent did — the
@@ -2056,6 +2071,7 @@ class SessionTable:
                         self._last_user_times.get(session_id) if entry is not None else None
                     ),
                     "completion_kind": attention.get("kind") or "",
+                    "human_unread": attention.get("human_unread"),
                     # Shared completion receipts, not transcript activity or
                     # heartbeat freshness, decide whether an outcome is unread.
                     "unseen": self._is_unseen(session_id, row, entry),
@@ -2076,6 +2092,7 @@ class SessionTable:
                     # the APPROVAL signals, and an ask is a question the agent
                     # can keep working through rather than a run held hostage.
                     "asks_open": (p.asks_open if p is not None else None),
+                    **({"ask_opened_at_ms": opened} if opened else {}),
                 }
             )
         # THE SHARED RANK, straight from ``_rank_row`` — not a key re-derived
@@ -3341,7 +3358,7 @@ def _lapsed_window(config_dir: Path) -> int:
     return lapsed_visible_ms(config_dir, poll_now=True)
 
 
-def _notifications_block() -> dict[str, Any] | None:
+def _notifications_block(sessions: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """The list payload's ``notifications`` block: the inbox badge, one read.
 
     A SIBLING of ``unread`` on the list payload, for that block's own reason: a
@@ -3359,19 +3376,41 @@ def _notifications_block() -> dict[str, Any] | None:
     ``waiting_count`` is every pending ask, and a second implementation of that
     split is a second thing that can disagree with the reel.
     """
-    from local_operator.notifications.items import counts as inbox_counts
+    from local_operator.notifications import items as inbox
     from local_operator.paths import config_dir
 
     try:
-        return dict(inbox_counts(config_dir()))
+        root = config_dir()
+        asks = inbox.open_asks(root)
+        block = dict(inbox.counts(root, asks=asks))
+        if sessions is not None:
+            # Enrich the frame's copies, not the cached list or badge aggregate.
+            # A lost notification decoration cannot suppress a valid badge.
+            try:
+                counts, opened, notified = inbox.session_attention(root, asks)
+                for row in sessions:
+                    if row.get("locality") == "remote":
+                        continue
+                    sid = row["session_id"]
+                    if sid in notified:
+                        row["agent_unread_at_ms"] = notified[sid]
+                    if sid in counts and row.get("asks_open") is None:
+                        # A cold conversation can still own a durable ask. Live
+                        # counts (including zero) are authoritative when present.
+                        row["asks_open"] = counts[sid]
+                    if sid in opened and row.get("asks_open"):
+                        row["ask_opened_at_ms"] = max(row.get("ask_opened_at_ms", 0), opened[sid])
+            except Exception:  # noqa: BLE001 -- return the independent badge
+                logger.debug("relay: sidebar attention unavailable", exc_info=True)
+        return block
     except Exception:  # noqa: BLE001 -- absent means unknown, never zero
         logger.debug("relay: notifications block unavailable", exc_info=True)
         return None
 
 
-def _notifications_frame() -> dict[str, dict[str, Any]]:
+def _notifications_frame(sessions: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
     """The frame's inbox key, present only when the store could be read."""
-    block = _notifications_block()
+    block = _notifications_block(sessions)
     return {} if block is None else {"notifications": block}
 
 
@@ -3456,6 +3495,13 @@ def _strip_unsupported_annotation(record: _CapabilityCarrier, frame: dict[str, A
     frame.pop("input_path", None)
 
 
+def _open_ask_time(projection: SessionProjection | None) -> int:
+    """The newest open question may precede the next fleet-index write."""
+    if not projection or not projection.asks_open:
+        return 0
+    return max((ask.created_at for ask in projection.asks or () if ask.status == "open"), default=0)
+
+
 def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
     """Compact signature of every field ``_merge_summaries`` reads from ``entry``.
 
@@ -3467,6 +3513,11 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
     rec = entry.record
     counts = _advertisable_counts(entry)
     bg = tuple(sorted(_advertisable_background(entry).items()))
+    work = (
+        getattr(rec, "busy", False),
+        getattr(rec, "pending", None),
+        getattr(rec, "pending_queued", False),
+    )
     if p is None:
         return (
             entry.ended,
@@ -3478,6 +3529,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
             str(getattr(rec, "updating", "") or ""),
             counts,
             bg,
+            work,
             None,
         )
     todos_open = sum(
@@ -3493,6 +3545,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
         str(getattr(rec, "updating", "") or ""),
         counts,
         bg,
+        work,
         p.conversation_name,
         p.cwd,
         p.model_label,
@@ -3502,6 +3555,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
         p.pending.kind if p.pending else "",
         p.pending_count,
         p.asks_open,
+        _open_ask_time(p),
         bool(p.asks),
         p.ended,
         p.degraded,
@@ -3915,7 +3969,10 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
         projection.transcript = visible
     data, degraded = cap_projection_frame(projection)
     attention = projection.attention
-    data["attention"] = attention
+    # A projection can be the first frame of a deep link. Older relays already
+    # passed through human_unread without supporting a retained-token receipt;
+    # advertise that distinction here, never on the shared attach projection.
+    data["attention"] = {**attention, "human_unread_supported": True} if attention else attention
     # A CUT-OFF'S END REACHES THE PHONE HERE OR NOWHERE. ``ProjectionFold``
     # learns ``stop_reason``/``cut_off`` from a folded ``AgentEndEvent``, and a
     # runtime that dies mid-turn never emits one — the follower's socket simply
@@ -8508,7 +8565,7 @@ def build_app(daemon: MobileDaemon):
 
         # A copy: ``summaries()`` hands out the cache, and the appends below are
         # this request's answer, not the table's state.
-        sessions = list(await daemon.table.summaries())
+        sessions = [dict(row) for row in await daemon.table.summaries()]
         # TEMPORARY CHATS only for a client that asked (``include_temporary``,
         # gated on ``features.temporary_chats``): both transports take the flag,
         # for the reason ``include_peers`` does — the home screen reads the SSE
@@ -8528,9 +8585,13 @@ def build_app(daemon: MobileDaemon):
                 # refuses a remote id with 404 rather than needing a flag.
                 row["tags"] = []
                 row["primary"] = None
-            sessions.extend(peers)
+            sessions.extend(dict(row) for row in peers)
+        pin_order = {sid: i for i, sid in enumerate(daemon.table.pins)}
+        for row in sessions:
+            if row.get("pinned") and row["session_id"] in pin_order:
+                row["pin_order"] = pin_order[row["session_id"]]
         notifications_frame, feature_flags = await asyncio.to_thread(
-            lambda: (_notifications_frame(), _feature_flags())
+            lambda: (_notifications_frame(sessions), _feature_flags())
         )
         return {
             "sessions": sessions,
@@ -8552,6 +8613,7 @@ def build_app(daemon: MobileDaemon):
                 # Sourced from core's feature registry (`notifications_seen`), so
                 # the phone keys on ONE fact rather than a relay-side literal.
                 "features": feature_flags,
+                "human_unread": 1,
                 "i18n": {"catalogues": 1},
                 "stt": await stt_availability(),
                 # A RELAY capability, like ``i18n``: it says this build actually
@@ -9556,9 +9618,13 @@ def build_app(daemon: MobileDaemon):
         # not need; what IS checked is the value's shape and whether it names a
         # device of this computer (see ``known_device_id``).
         device_id = body.get("device_id") if isinstance(body, dict) else None
+        if "target" in body and body["target"] != "human_unread":
+            return JSONResponse({"error": "unknown receipt target"}, status_code=422)
+        # Unadvertised, legacy `human: true` was ignored. Preserve that refusal:
+        # only the new discriminator allows a read below the broad head.
         try:
             state = await asyncio.to_thread(
-                AttentionStore().acknowledge, f"session/{session_id}", token
+                AttentionStore().acknowledge, f"session/{session_id}", token, human="target" in body
             )
         except SupersededCompletionToken:
             # A REAL token that a newer completion has replaced. Its own 409
@@ -9662,6 +9728,8 @@ def build_app(daemon: MobileDaemon):
             body = await request.json()
         except (ValueError, UnicodeDecodeError):
             return JSONResponse({"error": "items is required; update the client"}, status_code=422)
+        if isinstance(body, dict) and "target" in body:
+            return JSONResponse({"error": "receipt target belongs on each item"}, status_code=422)
         items = body.get("items") if isinstance(body, dict) else None
         if not isinstance(items, list) or not items:
             return JSONResponse(
@@ -9677,7 +9745,7 @@ def build_app(daemon: MobileDaemon):
         # copy cannot drift (``local_operator.session.attention``'s own note).
         from local_operator.session.attention import _SESSION_ID_RE
 
-        receipts: list[tuple[str, str]] = []
+        receipts: list[tuple[str, str, bool]] = []
         for item in items:
             session_id = item.get("session_id") if isinstance(item, dict) else None
             token = item.get("completion_token") if isinstance(item, dict) else None
@@ -9698,7 +9766,9 @@ def build_app(daemon: MobileDaemon):
                     },
                     status_code=422,
                 )
-            receipts.append((session_id, token))
+            if "target" in item and item["target"] != "human_unread":
+                return JSONResponse({"error": "unknown receipt target"}, status_code=422)
+            receipts.append((session_id, token, "target" in item))
         # The known-session check runs in the worker with the write: it stats
         # the durable directory, and the single route's own contract is the bar
         # (a live generation OR a durable user conversation; everything else is
@@ -9713,17 +9783,17 @@ def build_app(daemon: MobileDaemon):
                 ("unknown", None) for _ in receipts
             ]
             batched: list[int] = []
-            for index, (session_id, _token) in enumerate(receipts):
+            for index, (session_id, _, _) in enumerate(receipts):
                 if session_id not in entry_ids and _durable_user_session_dir(session_id) is None:
                     continue
                 batched.append(index)
             verdicts = store.acknowledge_many(
-                [(f"session/{receipts[index][0]}", receipts[index][1]) for index in batched]
+                [(f"session/{receipts[i][0]}", receipts[i][1], receipts[i][2]) for i in batched]
             )
             for index, verdict in zip(batched, verdicts):
                 outcomes[index] = (verdict["status"], verdict["state"])
             result: dict[str, Any] = {"read": [], "superseded": [], "unknown": []}
-            for (session_id, _token), (status, state) in zip(receipts, outcomes):
+            for (session_id, _, _), (status, state) in zip(receipts, outcomes):
                 if status == "read":
                     result["read"].append(state)
                 else:

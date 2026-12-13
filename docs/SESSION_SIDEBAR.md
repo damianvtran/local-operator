@@ -81,30 +81,34 @@ there it stays the editor's kill-to-end).
 
 ## Sections, pins and the subagent layer
 
-The list is drawn in up to four sections, in this order: **★ Pinned**, **Active
-Sessions**, **Previous Sessions**, **⌥ Subagent Runs**. An empty section costs
-no heading. `rank_entries` still decides the ranking — every row's tier, and
-pins never reorder it — which is what keeps the terminal and the mobile relay
-agreeing on the same active/previous partition. The sections are also the
-scroll order: each peer's rows form one contiguous block after **Previous
-Sessions** and before **⌥ Subagent Runs**, so the window the list scrolls by
-and the frame it paints are one order, and rows enter and leave at the frame's
-edges. Page keys move that window a page at a time: the next page starts where
+The ordinary sections are **★ Pinned**, **Unread**, **Running**, **Today**,
+**Yesterday**, **This week** and **Older**. Empty headings disappear. Temporary
+chats keep their separate group at the top. The optional **⌥ Subagent Runs**
+layer still follows the ordinary sessions. Local and remote rows share the
+same axis; a peer does not get a section of its own.
+
+A pin wins. Otherwise work in progress and blocking gates stay in Running even
+when a reply is unread. Idle and attached alone are not running. Unread holds
+unread replies to a person's request, outstanding questions and explicit agent
+notifications. Its order uses the newest of those three clocks, never an
+unattended wake's activity. A small accent dot remains visible on pinned and
+running rows too. A question count is independent of that dot: opening a chat
+cannot answer a question or approve a decision.
+
+Running follows the latest user message when available, otherwise creation.
+The date groups follow activity, newest first. Today and Yesterday use the
+reader's local calendar; This week covers the preceding five dates, even over
+a daylight-saving change. Missing dates fall under Older.
+
+The scroll window and keyboard use the same order as the painted sections.
+Page keys move that window a page at a time: the next page starts where
 the previous ended (overlap is allowed, a gap never), and a press whose
 landing reaches the tail settles bottom-aligned, on the same window the wheel
 clamp and `End` land on, rather than on a remainder stub.
 
-The phone draws the same partition and the same ★ Pinned section, and it does
-so off the SAME key: the mobile daemon ranks through `session.catalog.entry_for`
-(see `_rank_row` in `mobile/daemon.py`) rather than re-deriving an order from
-live state, so the two surfaces agree about a row's tier (within a section) and
-its place. Two known, deliberate asymmetries:
-
-* the wake band — the phone's rows carry no wake data, so `wake_rank` is a
-  constant there (`CatalogEntry.rank` names this);
-* the phone-woken window — a `/wake` accepted but not yet discovered is ranked
-  as a live `idle` row so it lands in Active at once, where the sidebar has no
-  equivalent window and so no equivalent tier.
+The relay provides the same facts for the phone to group in its own time zone.
+The shared catalogue rank and legacy `active`/`previous` wire field remain for
+older clients. Neither changes how the session picker orders its rows.
 
 A pin made on the phone — the list's long-press or the session view's ☆/★ header
 control — is written to this same store below, and a pin made here reaches an
@@ -149,12 +153,9 @@ row keeps the behaviour it always had (open/select), and a click meant for the
 star never opens or selects the row. Like every other press on the panel, a
 pin-cell press takes the keyboard (see "Click-to-focus and typing-home").
 
-Pinned rows are not lifted into view: a pin is a display lift, and the list
-still scrolls over the slot the row would occupy in its own section, so a
-pinned session whose slot is below the page is not on screen. When that
-happens the `★ Pinned` section ends with a `+N more pinned` line (at the top of
-the page when no pinned row is on it), so the heading never claims to be
-showing the whole pinned set. That line is chrome — clicking it does nothing.
+Pins are lifted before paging, in the shared store's order (within each tag
+bucket when grouping is on). `+N more pinned` counts pins outside the window,
+including pins above a scrolled page. The note is not a selectable row.
 
 Pins live in `sidebar-pins.json` in the configuration directory
 (`~/.local-operator` unless `LOCAL_OPERATOR_CONFIG_DIR` says otherwise), newest
@@ -253,8 +254,8 @@ is an explicit request for that row.
 
 ### When the completion mark can appear
 
-A row's completion mark, and its place in **Active Sessions**, both read the
-durable attention row for that conversation, so a completion that could not be
+The completion mark and the independent reply dot read the durable
+attention row for that conversation, so a completion that could not be
 published yet is a mark that cannot be drawn yet. `attention.db` adopts WAL on
 its write path, so on a converted store readers never block a writer's `COMMIT`
 at all; what remains, and stays rare, is writer-against-writer contention, under

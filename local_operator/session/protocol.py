@@ -2304,7 +2304,7 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
         """Reconcile cross-process attention receipts."""
         ...
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
         """Acknowledge one observed attention outcome."""
         ...
 

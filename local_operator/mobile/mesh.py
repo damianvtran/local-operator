@@ -220,6 +220,9 @@ def remote_session_rows(
                     # ``active`` rule, so a remote row and a local row cannot
                     # answer "which list is this in" differently.
                     "section": "active" if entry.active else "previous",
+                    # Derive only from the facts the owner already shares. A
+                    # local namesake's receipt or queued asks are never ours.
+                    "running": entry.for_sidebar().running,
                     "pinned": str(getattr(row, "id", "") or "") in pinned,
                     "conversation_name": str(getattr(row, "name", "") or ""),
                     "mtime": float(getattr(row, "mtime", 0.0) or 0.0),

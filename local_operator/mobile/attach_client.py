@@ -2655,7 +2655,9 @@ class AttachClient:
     async def abort(self) -> str:
         return await self._request("abort")
 
-    async def acknowledge_attention_state(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention_state(
+        self, token: str, *, human: bool = False
+    ) -> dict[str, Any]:
         """Acknowledge a completion and return the state the OWNER computed.
 
         The follower's own projection cannot answer "did my receipt land?": the
@@ -2669,7 +2671,14 @@ class AttachClient:
         """
         if not self._attention_supported:
             raise RuntimeError("update the owner to acknowledge completions")
-        reply = await self._request_frame("acknowledge_attention", completion_token=token)
+        # An older owner ignores the extra field and safely refuses a non-head
+        # token. Never swap in the latest (unobserved) token on that refusal.
+        if human:
+            reply = await self._request_frame(
+                "acknowledge_attention", completion_token=token, target="human_unread"
+            )
+        else:
+            reply = await self._request_frame("acknowledge_attention", completion_token=token)
         self._raise_for_reply_error(reply)
         attention = reply.get("attention")
         return dict(attention) if isinstance(attention, dict) else {}

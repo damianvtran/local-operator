@@ -797,6 +797,30 @@ def unread_waiting_count(config_dir: Path | str, store: NotificationStore) -> in
     return _waiting_counts(open_asks(config_dir), store)[1]
 
 
+def session_attention(
+    config_dir: Path | str, asks: Sequence[Mapping[str, Any]]
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """Sidebar facts for the whole fleet, never a store read per conversation.
+
+    Only open questions compete for position. A notification's read mark and
+    the completion receipt are independent: neither settles the question.
+    """
+    from local_operator.asks import store as ask_store
+
+    counts_by_id: dict[str, int] = {}
+    opened: dict[str, int] = {}
+    for row in asks:
+        if ask_store.is_lapsed(row.get("status")):
+            continue
+        sid = str(row.get("session_id") or "")
+        counts_by_id[sid] = counts_by_id.get(sid, 0) + 1
+        at = int(row.get("created_at") or 0)
+        if at > opened.get(sid, 0):
+            opened[sid] = at
+    _, notified = NotificationStore(config_dir).session_facts()
+    return counts_by_id, opened, notified
+
+
 def counts(
     config_dir: Path | str,
     store: NotificationStore | None = None,

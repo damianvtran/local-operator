@@ -10222,7 +10222,13 @@ class RuntimeServer:
             acknowledge = getattr(self._handle, "acknowledge_attention", None)
             if not callable(acknowledge):
                 raise ValueError("completion acknowledgements unavailable; update the owner")
-            state = await cast(Any, acknowledge)(token)
+            if "target" in frame and frame["target"] != "human_unread":
+                raise ValueError("unknown receipt target")
+            state = (
+                await cast(Any, acknowledge)(token, human=True)
+                if "target" in frame
+                else await cast(Any, acknowledge)(token)
+            )
             self._schedule_push()
             # The store's own answer, computed in the same write transaction that
             # decided the receipt. A handle that returns nothing (a test double,

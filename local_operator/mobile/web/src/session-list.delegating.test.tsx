@@ -181,7 +181,7 @@ describe("SessionCard delegated-work rung", () => {
 		expect(card.textContent).not.toContain("subagent");
 	});
 
-	it("lets an unseen completion keep the slot, since a receipt outranks live work", () => {
+	it("does not mistake an ambient completion for a new reply", () => {
 		sessionList = [
 			summary({
 				session_id: "p1",
@@ -193,9 +193,8 @@ describe("SessionCard delegated-work rung", () => {
 		render(<SessionListScreen />);
 		const card = cardByName("Unread parent");
 
-		/* The single unread dot stays; the delegating pair does not stack on it. */
-		expect(marks(card)).toHaveLength(0);
-		expect(card.textContent).toContain("new");
+		expect(marks(card)).toHaveLength(2);
+		expect(card.querySelector("[data-unread-dot]")).toBeNull();
 		/* ...and the count is still told, because the chip is not the mark. */
 		expect(card.textContent).toContain("2 subagents");
 	});

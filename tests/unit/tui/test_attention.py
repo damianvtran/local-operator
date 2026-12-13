@@ -873,3 +873,63 @@ async def test_the_held_interrupt_row_rides_a_sidebar_switch(tmp_path) -> None:
         await app._poll_completion_attention()
         await pilot.pause()
         assert _notice_texts(app) == ["interrupted"]
+
+
+@pytest.mark.asyncio
+async def test_retained_reply_needs_its_own_visible_anchor(tmp_path, monkeypatch):
+    class RetainedSession(ReceiptSession):
+        async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
+            return await asyncio.to_thread(
+                self.store.acknowledge, "session/sess", token, human=human
+            )
+
+    session = RetainedSession(tmp_path / "attention.db")
+    session.store.publish(
+        "session/sess", str(uuid.uuid4()), session.result.id, "complete", human_at_ms=100
+    )
+    session.store.publish("session/sess", str(uuid.uuid4()), "wake", "complete")
+    monkeypatch.setattr("local_operator.tui.attention.terminal_is_foreground", lambda: True)
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(app, pilot, session.result.id)
+        await app._poll_completion_attention()
+        assert (await session.refresh_attention())["revision"] == [3, 0]
+        app.on_app_focus(AppFocus())
+        await app._poll_completion_attention()
+        state = await session.refresh_attention()
+        assert state["revision"] == [3, 2] and state["human_unread"] is None and state["unseen"]
+        # A later direct outcome outside the committed view must survive even
+        # if the broad head's anchor is the visible one.
+        session.store.publish(
+            "session/sess", str(uuid.uuid4()), "offscreen", "complete", human_at_ms=200
+        )
+        session.store.publish("session/sess", str(uuid.uuid4()), session.result.id, "complete")
+        await app._poll_completion_attention()
+        assert (await session.refresh_attention())["revision"] == [5, 2]
+
+
+def test_only_the_retained_sequence_is_a_confirmed_read():
+    from local_operator.tui.attention import retained_receipt_settled
+
+    observed = {
+        "conversation_id": "session/sess",
+        "revision": [4, 1],
+        "completion_token": "wake",
+        "human_unread": {"completion_token": "reply", "sequence": 2},
+    }
+    settled = {**observed, "revision": [4, 2], "human_unread": None, "unseen": True}
+    assert retained_receipt_settled(observed, settled)
+    assert retained_receipt_settled(
+        observed, {**settled, "revision": [5, 2], "completion_token": "later"}
+    )
+    for patch in (
+        {"conversation_id": "session/other"},
+        {"revision": [4, 4], "unseen": False},
+        {"revision": [4, 3]},
+        {"revision": [3, 2]},
+        {"revision": [4, True]},
+        {"completion_token": "reply"},
+        {"completion_token": ""},
+        {"human_unread": observed["human_unread"]},
+    ):
+        assert not retained_receipt_settled(observed, {**settled, **patch}), patch
