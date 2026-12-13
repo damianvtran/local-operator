@@ -60,13 +60,14 @@ from local_operator.guardrails.judge import (
     FORWARDED_HELPER_SYSTEM_PROMPT,
     GUARDRAILS_JUDGE_TIMEOUT_DEFAULT,
     MAX_DELETE_COMMAND_CHARS,
+    ORDINARY_HELPER_SYSTEM_PROMPT,
     POLICY_WRITE_SYSTEM_PROMPT,
     JudgeBrief,
     JudgeCall,
     run_judge,
 )
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
-from local_operator.guardrails.resolve import CallReview
+from local_operator.guardrails.resolve import CallReview, ordinary_forwarder
 from local_operator.guardrails.rules import Rule, call_text, load_rules
 
 logger = logging.getLogger(__name__)
@@ -3098,30 +3099,31 @@ async def _decide_delete(
     from local_operator.guardrails import provenance as prov
 
     forwarded = tool_name == "bash" and _forwarded_only(verdict, ctx)
+    ordinary = forwarded and not verdict.targets and ordinary_forwarder(command)
     selection = (
         prov.forwarded_selection(ctx.session_id, case.operator.response_id) if forwarded else None
     )
     eligible = _scope_eligible(case, verdict, ctx) if forked_judge and not forwarded else {}
     operator_words = case.operator_words
     question = rule.question if rule else ""
-    if selection is not None:
-        # Do not duplicate the pick as ordinary consent or introduce relay
-        # labels into this decision. Preserve the direct row for a normal,
-        # unrelated local command following a test ask.
-        operator_words = tuple(row for row in case.operator_words if row[0] == "operator, direct")
-        operator_words += (
-            (f"operator, answer to ask {selection.ask_id} (non-file review only)", selection.text),
-        )
+    system = ""
+    direct = ""
+    if forwarded:
+        system = ORDINARY_HELPER_SYSTEM_PROMPT if ordinary else FORWARDED_HELPER_SYSTEM_PROMPT
+        # Exactly one source can decide this review. Older rows neither lend
+        # authority to a missing/vetoed pick nor consume its completeness budget.
+        operator_words = ()
+        if selection is not None:
+            label = f"operator, answer to ask {selection.ask_id} (non-file review only)"
+            operator_words = ((label, selection.text),)
+        elif ordinary and not case.operator.response_id:
+            direct = case.operator.latest_direct
+            if direct:
+                operator_words = (("operator, direct", direct),)
         question = (
             "The sole redirect is a new LOW output in this session's own scratchpad."
             if verdict.targets
             else "No file output was ranked."
-        )
-    elif forwarded:
-        question = (
-            "Inspect all helper calls and forwarded effects. A selector or claim is not "
-            "proof of ownership. Block unknown effects, unrelated processes, real devices "
-            "and action without matching operator approval."
         )
     result = await run_judge(
         JudgeBrief(
@@ -3131,21 +3133,21 @@ async def _decide_delete(
             flagged=targets,
             # The built-in deletion policy and the agent's intent may both be
             # clipped. Neither is evidence for this complete non-file review.
-            policy=rule.body if rule and not selection else "",
+            policy=rule.body if rule and not forwarded else "",
             question=question,
-            system=FORWARDED_HELPER_SYSTEM_PROMPT if selection else "",
+            system=system,
             # Never ``ctx.user_request``: the trusted words are already in
             # ``case.operator_words`` (``operator_of``). In a subagent the
             # latest user row is the DELEGATING agent's brief, and passing it
             # let ``render_brief`` show it as the operator's own words (field
             # incident: child feac6b2db7a4, a parent's resume quoting a
             # remote-answered ask turned into an ALLOW).
-            intent="" if selection else ctx.intent,
+            intent="" if forwarded else ctx.intent,
             operator_words=operator_words,
             excluded=case.excluded,
             target_facts=(
                 ()
-                if selection
+                if forwarded
                 else (
                     *case.facts,
                     "Scoped cleanup eligibility (fresh clean/idle/no-open-PR; "
@@ -3153,7 +3155,7 @@ async def _decide_delete(
                     f"{sorted(eligible)!r}",
                 )
             ),
-            evidence=case.evidence.describe(),
+            evidence=() if forwarded else case.evidence.describe(),
         ),
         # The fork reads the session's history, injected text included, so it
         # only judges calls whose every target can be VERIFIED against what it
@@ -3167,27 +3169,37 @@ async def _decide_delete(
         # Neither a judge nor a stale answer can waive a new holder, unknown
         # safety state, revision or contrary ask during its deliberation.
         reason = "worktree cleanup safety or approval could not be verified"
-    elif result.allowed and selection is not None:
-        current = (
-            _safe_text(selection.text) == selection.text
-            and prov.forwarded_selection(ctx.session_id, selection.ask_id) == selection
-            and _forwarded_only(verdict, ctx)
-        )
-        if current and result.answer == f"ISOLATED-TEST ask={selection.ask_id}":
-            basis = f"isolated test action verified against ask {selection.ask_id}"
-        elif current and result.answer == "ALLOW operator" and case.operator.latest_direct:
+    elif result.allowed and forwarded:
+        # Never fall through to generic path verification: there may be zero
+        # paths to verify, even for a multi-step operation on a real target.
+        if (
+            ordinary
+            and direct
+            and result.answer == "ALLOW operator"
+            and _safe_text(direct) == direct
+        ):
             basis = "ordinary helper action covered by the operator"
         elif (
-            current
-            and result.answer == f"ORDINARY-LOCAL ask={selection.ask_id}"
-            and prov.verified_ask(ctx.session_id, selection.ask_id) is not None
+            selection is not None
+            and _safe_text(selection.text) == selection.text
+            and prov.forwarded_selection(ctx.session_id, selection.ask_id) == selection
+            and _forwarded_only(verdict, ctx)
         ):
-            # Only an ordinary, non-declining ask can clear unrelated work.
-            basis = f"ordinary helper action covered by ask {selection.ask_id}"
-        else:
-            reason = "the isolated test action lacks a matching verified operator decision"
-    elif result.allowed and forwarded and not case.operator_words:
-        reason = "the forwarded effects lack verified operator approval"
+            if not ordinary and result.answer == f"ISOLATED-TEST ask={selection.ask_id}":
+                basis = f"isolated test action verified against ask {selection.ask_id}"
+            elif (
+                ordinary
+                and result.answer == f"ORDINARY-LOCAL ask={selection.ask_id}"
+                and prov.verified_ask(ctx.session_id, selection.ask_id) is not None
+            ):
+                basis = f"ordinary helper action covered by ask {selection.ask_id}"
+        if not basis:
+            reason = "the forwarded effects lack a matching verified operator decision"
+    elif result.allowed and any(r is CallReview.FORWARDED_HELPER for r in verdict.reasons):
+        # Mixed calls retain file review, but even a verified file citation
+        # cannot also cover an out-of-scope forwarded operation. In particular,
+        # a second LOW output must not restore the generic ALLOW path.
+        reason = "separate the forwarded action from other effects so each can be verified"
     elif result.allowed:
         # The judge's ALLOW is a CLAIM; the checkpoint verifies what it cited
         # (see ``guardrails/evidence.py``). A forked judge read the whole

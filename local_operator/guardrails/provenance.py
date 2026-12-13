@@ -5996,14 +5996,33 @@ def forwarded_selection(session_id: str, response_id: str) -> ForwardedSelection
     q = questions[0]
     labels = [o.get("label") for o in q.get("options") or []]
     answers = (record.get("answers") or {}).get(q.get("id"))
-    if not isinstance(answers, list) or len(answers) != 1 or labels.count(answers[0]) != 1:
+    if (
+        not isinstance(answers, list)
+        or len(answers) != 1
+        or not isinstance(answers[0], str)
+        or not answers[0].strip()
+        or labels.count(answers[0]) != 1
+    ):
         return None
     pick = answers[0]
+    # A bare affirmative would make the agent's proposal, not the selected
+    # action, the entire source of the scope.
+    if _BARE_AFFIRM_RE.fullmatch(pick):
+        return None
     # Only the transitive process imperative is ambiguous for the file veto.
     # Never reinterpret a bare stop, a typed refusal or another negative clause.
     if _answer_declines(pick, labels):
-        action = re.fullmatch(r"(?i)stop (.+ process(?:es)?)", pick)
-        if not action or _DECLINE_RE.search(action[1]) or _CARVE_OUT_RE.search(action[1]):
+        action = re.fullmatch(
+            r"(?i)stop ((?:[\w-]+ )+process(?:es| groups?)?)(?: now)?[.!]?", pick.strip()
+        )
+        if (
+            not action
+            or _DECLINE_RE.search(action[1])
+            or _CARVE_OUT_RE.search(action[1])
+            or re.search(
+                r"(?i)\b(?:and|or|but|if|unless|not|never|without|then|however)\b", action[1]
+            )
+        ):
             return None
     # Keep agent-authored questions and alternatives distinct from the pick.
     text = json.dumps(

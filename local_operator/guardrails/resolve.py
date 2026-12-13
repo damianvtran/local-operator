@@ -4639,6 +4639,9 @@ class _FunctionDef:
     #: not take effect in this shell and never REPLACES an earlier body
     #: (review R1/R2, PR #4188).
     nested: bool = False
+    #: Available only on a single, top-level, one-command helper. Proof is
+    #: attached to this definition, never inherited by another shell or body.
+    forwarder_roots: dict[str, str] = field(default_factory=dict)
 
 
 class CallReview(StrEnum):
@@ -5254,6 +5257,135 @@ def _collapse_definitions(
     return out_p, out_o, defs
 
 
+def ordinary_forwarder(command: str) -> bool:
+    """Only a fixed helper's simplest local shape can use ordinary review.
+
+    Called after the resolver proved the dispatch. Inspect the original pieces,
+    not deduplicated findings: a second call, a selector in the body or at the
+    call site, a redirect or any other step needs the scoped contract instead.
+    The judge still decides what the one literal operation actually does.
+    """
+    parsed = lex(command)
+    if (
+        parsed.open
+        or any(parsed.bodies)
+        or any(op not in ("", ";", "\n") for _, _, op in parsed.segments)
+    ):
+        return False
+    pieces, _, definitions = _collapse_definitions(
+        parsed.segments, [list(b) for b in parsed.bodies]
+    )
+    helper = definitions.get(1)
+    if (
+        len(pieces) != 3
+        or not _ASSIGN_RE.match(pieces[0][0])
+        or not helper
+        or helper.nested
+        or helper.subshell
+        or len(helper.pieces) != 1
+        or not _NAME_RE.fullmatch(helper.name)
+        or not re.fullmatch(rf"{helper.name}(?:[ \t]+[A-Za-z_]+)?", pieces[2][0])
+    ):
+        return False
+    words, redirects = scan(helper.pieces[0][0])
+    return len(words) == 2 and not redirects
+
+
+_INDIRECT_SETTERS = (
+    _DECLARE_WORDS
+    | _OPAQUE_FUNCTION_CALLERS
+    | {"unset", "read", "mapfile", "readarray", "getopts", "let"}
+)
+
+
+_PLAIN_PARAM_READ = re.compile(r"\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)")
+
+
+def _plain_export_writes(text: str) -> set[str] | None:
+    """Only literal export destinations with inert values and plain reads.
+
+    An exported path derived from the root does not rebind the root. In
+    contrast, options, computed destinations, substitutions and parameter
+    assignments can change shell state this proof does not model.
+    """
+    words, redirects = scan(text)
+    if (
+        redirects
+        or len(words) < 2
+        or words[0].parts != [_Part("bare", "export")]
+        or _CASE_ARGV_STATE_SYNTAX.search(text)
+    ):
+        return None
+    writes: set[str] = set()
+    for word in words[1:]:
+        if (
+            word.broken
+            or not word.parts
+            or word.parts[0].kind != "bare"
+            or not (match := _ASSIGN_RE.match(word.parts[0].text))
+            or any(
+                p.kind not in ("bare", "sq", "dq")
+                and not (p.kind in ("pdq", "pbare") and _PLAIN_PARAM_READ.fullmatch(p.text))
+                for p in word.parts
+            )
+        ):
+            return None
+        writes.add(match[1])
+    return writes
+
+
+def _forwarder_roots(
+    pieces: Sequence[tuple[str, bool, str]], nested: Sequence[bool], helper_index: int
+) -> dict[str, str]:
+    """Prove one unconditional literal assignment before the function walk.
+
+    ``env`` alone has the first loop value and the last branch walked. And two
+    different programs can leave identical review reasons after union. Reject
+    rebinding anywhere, including after a call (a loop can run it again), and
+    keep non-literal or indirect bindings on the speculative function walk.
+    """
+    roots: dict[str, str] = {}
+    uncertain: set[str] = set()
+    callable_seen = False
+    for index, (text, _, op) in enumerate(pieces):
+        if (
+            not callable_seen
+            and not nested[index]
+            and op in (";", "\n")
+            and (not index or pieces[index - 1][2] in (";", "\n"))
+            and (match := _ASSIGN_RE.match(text))
+            and (value := _literal_case_word(text[match.end() :]))
+            and value.startswith("/")
+        ):
+            var = match[1]
+            if var in roots:
+                uncertain.add(var)
+            roots[var] = value
+            continue
+        # A later assignment cannot retroactively prove an earlier call,
+        # even when the same string was also present in the inherited env.
+        callable_seen |= index > helper_index
+        # Only plain parameter reads are harmless mentions. Any other use of
+        # the name (for, unset, a prefix assignment, read, etc.) loses proof.
+        other = _PLAIN_PARAM_READ.sub(" ", text)
+        # A flag like -d is not a use of the shell name d. Keep assignments,
+        # loop headers and other bare names visible even inside substitutions.
+        names = set(re.findall(r"(?<![\w-])[A-Za-z_]\w*", other))
+        if "export" in names and (writes := _plain_export_writes(text)) is not None:
+            uncertain.update(writes)
+            continue
+        # Some shell builtins can mutate a variable named indirectly, so
+        # absence of a literal mention is not proof for those commands.
+        if (
+            names & _INDIRECT_SETTERS
+            or _CASE_ARGV_STATE_SYNTAX.search(text)
+            or ("printf" in names and "-v" in text)
+        ):
+            return {}
+        uncertain.update(names)
+    return {var: value for var, value in roots.items() if var not in uncertain}
+
+
 class _UnsetType:
     pass
 
@@ -5653,6 +5785,7 @@ class _Walker:
                         for body, nested in zip(owned_bodies[index], lexed.nested_bodies[index])
                         if not nested
                     ]
+        prove_forwarder = False
         if depth == 0 or self.case_argv:
             # Startup files/imported functions can rewrite bindings or shadow
             # builtins before a selected case starts. No new proof in that scope.
@@ -5662,6 +5795,7 @@ class _Walker:
             )
             if depth == 0:
                 self.fresh_scope = _fresh_errexit_scope(command) and not startup_code
+                prove_forwarder = not (startup_code or lexed.open or any(lexed.bodies))
             if self.case_argv and startup_code:
                 self.case_argv_selected = None
         pieces, owned_bodies = _fd_redirect_merge(lexed.segments, owned_bodies)
@@ -5690,7 +5824,7 @@ class _Walker:
         level = _PsubLevel(command, self._redirect_process_bodies(command))
         self.psub_levels.append(level)
         try:
-            self._walk_pieces(pieces, owned_bodies, depth)
+            self._walk_pieces(pieces, owned_bodies, depth, prove_forwarder=prove_forwarder)
             for entry in level.bodies:
                 if entry.used:
                     continue
@@ -5738,6 +5872,8 @@ class _Walker:
         pieces: list[tuple[str, bool, str]],
         owned_bodies: list[list[str]],
         depth: int,
+        *,
+        prove_forwarder: bool = False,
     ) -> None:
         """Walk lexed pieces in order: a whole command, or a called function's body."""
         # Compound coproc bodies are bracketed as subshells by ``walk``; a
@@ -5824,6 +5960,14 @@ class _Walker:
                     and op not in ("|", "|&", "&")
                     and (index == 0 or pieces[index - 1][2] not in ("&&", "||"))
                 )
+                if (
+                    prove_forwarder
+                    and certain
+                    and len(definitions) == 1
+                    and len(definition.pieces) == 1
+                    and '"$@"' in definition.pieces[0][0]
+                ):
+                    definition.forwarder_roots = _forwarder_roots(pieces, nest_at, index)
                 self._register_function(definition, certain=certain)
                 continue
             if self.functions is not None and definitions and _loop_opener(text):
@@ -6170,8 +6314,14 @@ class _Walker:
         var = ref.text[2:-1] if ref.text.startswith("${") else ref.text[1:]
         if not _NAME_RE.fullmatch(var):
             return False
-        value = self.state.env.get(var)
-        if not value or name != value + tail.text or not name.isprintable():
+        value = self.call_stack[-1].forwarder_roots.get(var)
+        if (
+            not value
+            or var in self.for_lists
+            or self.state.env.get(var) != value
+            or name != value + tail.text
+            or not name.isprintable()
+        ):
             return False
         return raw_words[-1].parts == [_Part("pdq", "$@")] and all(
             p.kind in ("bare", "sq", "dq") for w in raw_words[1:-1] for p in w.parts
