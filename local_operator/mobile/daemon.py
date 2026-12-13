@@ -10684,17 +10684,12 @@ def build_app(daemon: MobileDaemon):
 
         The projection carries only lightweight image REFERENCES (entry id +
         block index + mime) so a per-token repaint stays small; the pixels are
-        served here on demand. The cached replay handles the tail; on a row
-        miss, the retained journal can still resolve images that cursor pages
-        expose from before compaction.
+        served here on demand. Live sessions use the cached replay for the
+        tail. The retained journal resolves older rows from before compaction
+        and all rows of ended conversations, without resuming a runtime.
 
-        Cacheable and immutable: the true content key is the ``entry`` id — a
-        globally-unique message uuid — plus the image-only ``i``. The ``pid``
-        in the path only routes to a live session; pids recycle, but a
-        recycled pid maps to a DIFFERENT session whose transcript does not
-        contain this message uuid, so it 404s rather than serving another
-        session's cached bytes. The uuid content key is what makes ``immutable``
-        safe despite the mutable pid in the URL.
+        The session id, transcript row id and image-only index address the
+        same image across runtime generations, so the response is immutable.
         """
         denied = gate(request)
         if denied is not None:
@@ -10708,7 +10703,13 @@ def build_app(daemon: MobileDaemon):
                     return await remote_media_response(request, owner_row, "image")
             except (RemoteSessionError, MeshRefusal) as exc:
                 return remote_failure(exc)
-            return JSONResponse({"error": "unknown session"}, status_code=404)
+            # No remote owner can mean either a local conversation or an
+            # unknown id. Apply history's user-session guard before parsing.
+            directory = await asyncio.to_thread(
+                _durable_user_session_dir, session_id, root=relay_root
+            )
+            if directory is None:
+                return JSONResponse({"error": "unknown session"}, status_code=404)
         entry_id = request.query_params.get("entry", "")
         try:
             index = int(request.query_params.get("i", "0"))
@@ -10716,7 +10717,12 @@ def build_app(daemon: MobileDaemon):
             return JSONResponse({"error": "bad image index"}, status_code=400)
         if not entry_id:
             return JSONResponse({"error": "entry id is required"}, status_code=400)
-        found = await asyncio.to_thread(_image_bytes, entry.record, entry_id, index)
+        if entry is None:
+            found = await asyncio.to_thread(
+                _retained_image_bytes, relay_root, session_id, entry_id, index
+            )
+        else:
+            found = await asyncio.to_thread(_image_bytes, entry.record, entry_id, index)
         if found is None:
             return JSONResponse({"error": "no such image"}, status_code=404)
         data, mime_type = found
