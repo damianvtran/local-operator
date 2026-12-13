@@ -13,6 +13,7 @@ The rows the slice brief names:
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -291,7 +292,10 @@ def test_cost_advisory_scope_and_approval_boundaries(
         {"harness": "bad/slug"},
     ],
 )
-def test_cost_handoff_never_broadens_invalid_comparisons(invalid: dict[str, Any]) -> None:
+def test_cost_handoff_never_broadens_invalid_comparisons(
+    invalid: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(guard_tool, "_utc_today", lambda: date(2026, 12, 9))
     args = {"tenant_id": TENANT, "account_id": "member1", "from": "2026-12-01", "to": "2026-12-08"}
     item = {
         "code": "api_spend_spike",
@@ -304,6 +308,79 @@ def test_cost_handoff_never_broadens_invalid_comparisons(invalid: dict[str, Any]
     clean = guard_tool._sanitize_data(data, tenant=TENANT, read=read)
     assert clean["members"][0]["advisories"][0]["agent"] is None
     assert "opaque-proof" not in str(clean) and "mcp_args" not in str(clean)
+
+
+@pytest.mark.parametrize(
+    "start,end,first,last,valid",
+    [
+        (1, 6, 1, 6, True),  # Five prior days and the observation.
+        (1, 5, 1, 5, False),
+        (8, 8, 8, 8, False),
+        (1, 9, 8, 8, False),
+        (1, 9, 2, 8, False),
+        (1, 9, 1, 9, False),  # Incomplete UTC day.
+        (1, 8, 1, 7, False),  # A complete end cannot be shortened.
+        (1, 12, 1, 8, True),  # Future days are also clipped.
+        (None, None, 2, 8, True),  # Default start precedes clipping.
+        (None, None, 1, 8, False),
+        (None, 8, 1, 8, True),
+        (1, None, 1, 8, True),
+    ],
+)
+def test_cost_handoff_reproduces_completed_window(
+    monkeypatch: pytest.MonkeyPatch,
+    start: int | None,
+    end: int | None,
+    first: int,
+    last: int,
+    valid: bool,
+) -> None:
+    monkeypatch.setattr(guard_tool, "_utc_today", lambda: date(2026, 12, 9))
+    read = guard_tool.GuardParams(
+        action="my_insights",
+        from_day=f"2026-12-{start:02}" if start else None,
+        to_day=f"2026-12-{end:02}" if end else None,
+        workflow_class="coder",
+    )
+    hint = guard_tool._project_advisory_handoff(
+        {
+            "console_path": "/dashboard/guard/me",
+            "mcp_args": {
+                "from": f"2026-12-{first:02}",
+                "to": f"2026-12-{last:02}",
+            },
+        },
+        code="subscription_usage_surge",
+        tenant=TENANT,
+        read=read,
+        member=None,
+    )
+    assert (hint is not None) is valid
+    if hint:
+        assert hint["workflow_class"] == "coder"
+
+
+def test_cost_account_exception_requires_the_enclosing_member_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(guard_tool, "_utc_today", lambda: date(2026, 12, 9))
+    dates = {"from": "2026-12-01", "to": "2026-12-08"}
+    read = guard_tool.GuardParams(action="diagnostics", from_day=dates["from"], to_day=dates["to"])
+    item = {
+        "severity": "high",
+        "code": "api_spend_spike",
+        "agent": {"console_path": "/dashboard/guard", "mcp_args": {**dates, "account_id": "alice"}},
+    }
+    row = {"account_id": "alice", "handled_advisories": [item]}
+    data = {**row, "members": [row, {**row, "account_id": "bob"}, {"handled_advisories": [item]}]}
+    clean = guard_tool._sanitize_data(data, tenant=TENANT, read=read)
+    assert clean["handled_advisories"][0]["agent"] is None
+    own, other, missing = [m["handled_advisories"][0]["agent"] for m in clean["members"]]
+    assert own["account_id"] == "alice" and own["scope"] == "member"
+    assert other is None and missing is None
+    selected = read.model_copy(update={"account_id": "bob"})
+    mismatch = guard_tool._sanitize_data(data, tenant=TENANT, read=selected)
+    assert mismatch["members"][0]["handled_advisories"][0]["agent"] is None
 
 
 def test_cost_advisory_rejects_wrong_tenant_and_admin_hints_on_personal_reads(

@@ -839,6 +839,33 @@ def _pick_tenant(requested: str | None, candidates: list[tuple[str, str]]) -> tu
     return f"several Guard orgs; pass tenant= one of: {names}."
 
 
+def _utc_today() -> _dt.date:
+    return _dt.datetime.now(_dt.UTC).date()
+
+
+def _matches_cost_window(read: GuardParams, hint: GuardParams) -> bool:
+    """Mirror the server's inclusive day selection, not just containment in it."""
+
+    if not hint.from_day or not hint.to_day:
+        return False
+    today = _utc_today()
+    selected_end = _dt.date.fromisoformat(read.to_day) if read.to_day else today
+    start = _dt.date.fromisoformat(hint.from_day)
+    end = _dt.date.fromisoformat(hint.to_day)
+    # The default start is resolved *before* clipping unfinished UTC days.
+    # Guard accepts up to 180 days and needs five prior days plus the observation.
+    if read.from_day:
+        if hint.from_day != read.from_day:
+            return False
+    elif (selected_end - start).days != 7:
+        return False
+    return (
+        end == min(selected_end, today - _dt.timedelta(days=1))
+        and (end - start).days >= 5
+        and (selected_end - start).days < 180
+    )
+
+
 def _project_advisory_handoff(
     value: Any,
     *,
@@ -902,27 +929,28 @@ def _project_advisory_handoff(
     if code in _COST_ADVISORY_CODES:
         if read is None or read.action != action or action not in ("my_insights", "diagnostics"):
             return None
-        if "from_day" not in selectors:
-            return None  # No default window can reproduce an unbound comparison.
         if action == "my_insights":
-            if code in _ORG_ADVISORY_CODE_SET:
+            if (
+                member is not None
+                or code in _ORG_ADVISORY_CODE_SET
+                or any(key in args for key in ("account_id", "harness", "team"))
+            ):
                 return None
-            # MCP cannot express this personal filter, but native Guard can.
+            # MCP omits this personal filter. Only the native read may supply it.
+            if "workflow_class" in args and args["workflow_class"] != read.workflow_class:
+                return None
             if read.workflow_class:
                 selectors["workflow_class"] = read.workflow_class
         else:
-            account = selectors.get("account_id")
-            if read.account_id and account != read.account_id:
+            if "workflow_class" in args or selectors.get("harness") != read.harness:
                 return None
-            for key, selected in (("harness", read.harness), ("team", read.team)):
-                if selected and selectors.get(key) != selected:
-                    return None
+            account = selectors.get("account_id")
             if code in _ORG_ADVISORY_CODE_SET:
-                # An account filter on an aggregate doesn't change its triage scope.
-                if member is not None:
+                # Filtering an aggregate to an account doesn't change its triage scope.
+                if member is not None or account != read.account_id:
                     return None
                 scope = "org"
-            elif not account or account != member:
+            elif not account or account != member or read.account_id not in (None, account):
                 return None
 
     # Require an exact round trip through the native grammar, including real,
@@ -933,8 +961,18 @@ def _project_advisory_handoff(
         return None
     if native.model_dump(exclude_none=True) != selectors:
         return None
-    # The server can exclude an unfinished UTC day, never extend the request.
-    if read is not None and (
+    if read is not None and code in _COST_ADVISORY_CODES:
+        if not _matches_cost_window(read, native):
+            return None
+        if action == "diagnostics" and native.team != read.team:
+            # Both labels passed the ASCII team grammar. The service resolves a
+            # lowercased, space-collapsed key but returns the team's display name.
+            if not native.team or not read.team:
+                return None
+            if native.team.lower().split() != read.team.lower().split():
+                return None
+            selectors["team"] = read.team
+    elif read is not None and (
         (read.from_day and native.from_day and native.from_day < read.from_day)
         or (read.to_day and native.to_day and native.to_day > read.to_day)
     ):
@@ -950,6 +988,7 @@ def _sanitize_data(
     tenant: str | None = None,
     read: GuardParams | None = None,
     member: Any = None,
+    member_rows: bool = False,
 ) -> Any:
     """Recursively sanitize untrusted server values before placing them in tool details."""
 
@@ -983,14 +1022,25 @@ def _sanitize_data(
                 text_cap=_MAX_ADVISORY_NOTE_LEN if key.lower() == "note" else _TEXT_CAP,
                 tenant=tenant,
                 read=read,
-                member=(
-                    value.get("account_id") if key in ("advisories", "handled_advisories") else None
-                ),
+                member=member if key in ("advisories", "handled_advisories") else None,
+                member_rows=depth == 0 and key == "members",
             )
         return clean
     if isinstance(value, list):
         return [
-            _sanitize_data(v, depth=depth + 1, tenant=tenant, read=read, member=member)
+            _sanitize_data(
+                v,
+                depth=depth + 1,
+                tenant=tenant,
+                read=read,
+                # Only a diagnostics member row can supply an unselected account.
+                # A row missing its ID isn't an aggregate (None), either.
+                member=(
+                    (v.get("account_id") or "")
+                    if member_rows and isinstance(v, Mapping)
+                    else member
+                ),
+            )
             for v in value[:_MAX_DETAIL_ITEMS]
         ]
     return _safe_text(value, cap=text_cap)
@@ -1367,12 +1417,18 @@ def _format_advisory_handoff(item: Mapping[str, Any], *, compact: bool = False) 
             "team",
             "workflow_class",
         )
-        if compact:
-            bits = _quoted_fields(handoff, *keys)
-            return "Read hint: " + ", ".join(bits) if bits else ""
-        bits = _quoted_fields(handoff, "scope", *keys, "console_path")
+        # Quote the validated selectors verbatim. The generic evidence formatter
+        # folds whitespace, changing team labels in text-only transcript replay.
+        if not compact:
+            keys = ("scope", *keys, "console_path")
+        bits = [
+            f"{key}={json.dumps(value)}"
+            for key in keys
+            if isinstance(value := handoff.get(key), str)
+        ]
         if bits:
-            return "Guard read handoff (reference only): " + ", ".join(bits)
+            label = "Read hint: " if compact else "Guard read handoff (reference only): "
+            return label + ", ".join(bits)
     return ""
 
 
@@ -2599,10 +2655,6 @@ def _format_diagnostics(
             subjects.append((heading, [], advisories(m)))
             if section:
                 detail_groups.append([f"Member {i + 1} detail:", *section])
-    for i, heading in displayed_members:
-        if stats := _format_diagnostic_member_stats(members[i], compact=True):
-            take_detail(heading, f"  Stats: {stats}")
-
     org_rows: list[str] = []
     if (org_items := advisories(data)) and take(org_rows, "Org advisories (server-supplied):"):
         subjects.insert(0, (org_rows, [], org_items))
@@ -2612,7 +2664,10 @@ def _format_diagnostics(
     # Preserve discovery before spending space on rich evidence. Show code,
     # title, severity and state rather than repeating the category label, and
     # take one header per subject per pass so no noisy subject owns the page.
-    discovered: list[tuple[list[str], Mapping[str, Any]]] = []
+    critical: list[tuple[list[str], Mapping[str, Any]]] = []
+    high_cost: list[tuple[list[str], Mapping[str, Any]]] = []
+    other_cost: list[tuple[list[str], Mapping[str, Any]]] = []
+    remaining: list[tuple[list[str], Mapping[str, Any]]] = []
     for layer in zip_longest(*(items for _, _, items in subjects)):
         for (_, groups, _), entry in zip(subjects, layer, strict=True):
             if entry is None:
@@ -2624,25 +2679,36 @@ def _format_diagnostics(
             rows: list[str] = []
             if take(rows, header):
                 groups.append(rows)
-                discovered.append((rows, item))
+                severity = _safe_text(item.get("severity"), cap=16).lower()
+                if severity == "critical":
+                    critical.append((rows, item))
+                elif item.get("code") in _COST_ADVISORY_CODES:
+                    (high_cost if severity == "high" else other_cost).append((rows, item))
+                else:
+                    remaining.append((rows, item))
+
+    # Charge critical findings and scoped comparisons before optional stats.
+    # This only changes admission order; each block stays under its own subject.
+    for rows, item in chain(critical, high_cost, other_cost):
+        if hint := _format_advisory_handoff(item, compact=True):
+            take_detail(rows, "    " + hint)
+        for row in _compact_advisory(item):
+            take_detail(rows, row)
+
+    for i, heading in displayed_members:
+        if stats := _format_diagnostic_member_stats(members[i], compact=True):
+            take_detail(heading, f"  Stats: {stats}")
+
     handoff_indent = "    "
-    handoffs = [_format_advisory_handoff(item) for _, item in discovered]
-    actions = [_compact_advisory(item) for _, item in discovered]
+    handoffs = [_format_advisory_handoff(item) for _, item in remaining]
+    actions = [_compact_advisory(item) for _, item in remaining]
     # Drop explanatory handoff context before it crowds out actionability.
     hint_size = sum(len(hint.encode()) + len(handoff_indent) + 1 for hint in handoffs if hint)
     if hint_size + sum(len(row.encode()) + 1 for block in actions for row in block) > space.free:
-        handoffs = [_format_advisory_handoff(item, compact=True) for _, item in discovered]
-    deferred: list[tuple[list[str], list[str]]] = []
-    for (rows, item), handoff, block in zip(discovered, handoffs, actions, strict=True):
+        handoffs = [_format_advisory_handoff(item, compact=True) for _, item in remaining]
+    for (rows, _), handoff in zip(remaining, handoffs, strict=True):
         if handoff:
             take(rows, handoff_indent + handoff)
-        # A page of scoped selectors can crowd out every actual comparison.
-        # Keep the evidence beside its hint before taking optional breakdowns.
-        if item.get("code") in _COST_ADVISORY_CODES:
-            for row in block:
-                take(rows, row)
-        else:
-            deferred.append((rows, block))
 
     # Spend what remains on breakdowns independently, so a large breakdown
     # cannot hide another member's advisory header or projected read selector.
@@ -2653,7 +2719,7 @@ def _format_diagnostics(
         for row in breakdowns[i][1]:
             take_detail(heading, row)
     take_detail(lead, summary_line)
-    for rows, block in deferred:
+    for (rows, _), block in zip(remaining, actions, strict=True):
         for row in block:
             take(rows, row)
 
