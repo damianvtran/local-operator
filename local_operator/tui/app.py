@@ -46550,11 +46550,8 @@ class OperatorApp(App[None]):
                 if not isinstance(side_id, str) or not re.fullmatch(r"[0-9a-f]{12}", side_id):
                     self._notice(f"/btw · {_te_projects(_pc.send_session(short='?'))}", "warning")
                 elif block_type == "side_snapshot":
-                    from local_operator.i18n.keys import wire_settings
-
-                    desktop = tr("wire.settings")(wire_settings.desktop_title())
                     saved = _te_projects_edit(_pe.saved())
-                    self._notice(f"/btw · {desktop} › Canvas · {saved} · {side_id}", "info")
+                    self._notice(f"/btw · Canvas · {saved} · {side_id}", "info")
                 else:
                     label = _te_projects(_pc.send_session(short=side_id))
                     self._notice(f"/btw → {label} · /resume {side_id}", "info")
