@@ -708,7 +708,14 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 442 -> 446 after #5185 (4b70c228963e): tests/unit/harness_import/test_grokbot.py
 #: reads imported session files (320,381) or checks for no targets (398,674).
 #: All four walks stay under the `isolated` fixture's `tmp_path/config/sessions`.
-_UNSEEN_WALKS = 446
+#: 446 -> 448 after #5194 (d7b3289344e8, 2026-12-13):
+#: tests/unit/guardrails/test_delete_review_context.py's
+#: `test_exported_paths_and_pipeline_flags_keep_one_fixed_program` (347) and
+#: `test_second_output_cannot_restore_generic_approval` (518) use `iterdir()`
+#: to check that the scratchpad is empty. The `ctx` fixture sets
+#: `LOCAL_OPERATOR_SCRATCHPAD` to a synthetic directory under `tmp_path/home`,
+#: so neither call scans product files.
+_UNSEEN_WALKS = 448
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
