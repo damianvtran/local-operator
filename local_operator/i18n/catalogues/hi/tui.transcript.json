@@ -17,5 +17,6 @@
   "tui.transcript.hub.steered": "दिशा बदलने वाला संदेश",
   "tui.transcript.hub.from": "{identity} से",
   "tui.transcript.jump_to_latest": "नवीनतम पर जाएँ",
-  "tui.transcript.jump_to_latest.short": "नवीनतम"
+  "tui.transcript.jump_to_latest.short": "नवीनतम",
+  "tui.transcript.checklist_failed": "यह चेकलिस्ट अपडेट नहीं हो सकी। फिर कोशिश करें।"
 }

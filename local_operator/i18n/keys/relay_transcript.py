@@ -69,6 +69,10 @@ def bridge_unavailable() -> Msg:
     return Msg("relay.transcript.bridge.unavailable", {})
 
 
+def checklist_failed() -> Msg:
+    return Msg("relay.transcript.checklist_failed", {})
+
+
 def composer_queued(*, count: int | float) -> Msg:
     return Msg("relay.transcript.composer.queued", {"count": count})
 

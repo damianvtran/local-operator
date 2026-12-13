@@ -54,5 +54,6 @@
   "relay.transcript.tool_group.past_edits": "{count, plural, one {Изменил # файл} few {Изменил # файла} many {Изменил # файлов} other {Изменил # файла}}",
   "relay.transcript.tool_group.past_web": "{count, plural, =1 {Искал в интернете} one {Искал в интернете # раз} few {Искал в интернете # раза} many {Искал в интернете # раз} other {Искал в интернете # раза}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, one {Выполнил # поиск} few {Выполнил # поиска} many {Выполнил # поисков} other {Выполнил # поиска}}",
-  "relay.transcript.tool_group.past_tasks": "{count, plural, one {Выполнил # задачу} few {Выполнил # задачи} many {Выполнил # задач} other {Выполнил # задачи}}"
+  "relay.transcript.tool_group.past_tasks": "{count, plural, one {Выполнил # задачу} few {Выполнил # задачи} many {Выполнил # задач} other {Выполнил # задачи}}",
+  "relay.transcript.checklist_failed": "Не удалось обновить этот список задач. Повторите попытку."
 }

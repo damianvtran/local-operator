@@ -95,5 +95,10 @@
     "tone": "noun phrase, one word",
     "maxCells": 10,
     "note": "EN-only context sidecar. Replaces the full sentence when the transcript's content width is under 24 cells; the down arrow is still prefixed outside this string. No ICU arguments."
+  },
+  "tui.transcript.checklist_failed": {
+    "role": "Transcript checklist update error",
+    "tone": "Concise, helpful, not blaming the reader.",
+    "note": "Shown when checking or unchecking a task in an assistant message fails. Keep it brief and calm, with an invitation to retry. No placeholders."
   }
 }

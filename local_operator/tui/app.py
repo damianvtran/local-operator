@@ -5152,6 +5152,9 @@ class OperatorApp(App[None]):
         # consumes Esc (and stops the event) only while it has a list open, and
         # every other time the key arrives here.
         Binding("escape", "stop", "Stop", show=False),
+        # Tab completes a draft and Shift+Tab changes effort. A bubbling
+        # non-printable key reaches tasks without taking either editor gesture.
+        Binding("alt+l", "focus_checklist", "○ → ✓", show=False),
         # Cycle reasoning effort, the gesture omp uses for the same setting.
         #
         # `priority=True` is REQUIRED here, and for the opposite reason Esc must
@@ -35375,6 +35378,11 @@ class OperatorApp(App[None]):
         # ``high`` items, and in-view receipts for this session's notify cards.
         self._notify_inbox_items()
         self._receipt_inbox_items_in_view()
+        # Presentation-only writes leave the journal and model stream alone.
+        # Share the one-second attention tick; never poll from each row.
+        view = getattr(self, "_transcript", None)
+        if view is not None and view.checklists is not None and view.display:
+            view.checklists.poll()
         if getattr(self, "_attention_poll_pending", False):
             return
         session = self._session
@@ -51368,6 +51376,12 @@ class OperatorApp(App[None]):
         # rather than raising a receipt for it, so this needs no notice of its
         # own; a warning row per stray press would be drawn behind the card.
         self._put_on_clipboard(panel.copy_text())
+
+    def action_focus_checklist(self) -> None:
+        if not self._focus_is_claimed():
+            tasks = self._transcript_view().checklists
+            if tasks:
+                tasks.move()
 
     def action_transcript_home(self) -> None:
         """``ctrl+home`` — take the transcript to its oldest row (UX1, U2).

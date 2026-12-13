@@ -17,5 +17,6 @@
   "tui.transcript.hub.steered": "Steered",
   "tui.transcript.hub.from": "From {identity}",
   "tui.transcript.jump_to_latest": "Jump to latest",
-  "tui.transcript.jump_to_latest.short": "Latest"
+  "tui.transcript.jump_to_latest.short": "Latest",
+  "tui.transcript.checklist_failed": "Couldn’t update this checklist. Try again."
 }

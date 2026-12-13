@@ -54,5 +54,6 @@
   "relay.transcript.tool_group.past_edits": "{count, plural, one {# फ़ाइल संपादित की} other {# फ़ाइलें संपादित कीं}}",
   "relay.transcript.tool_group.past_web": "{count, plural, =1 {वेब पर खोजा} one {# वेब खोज की} other {# वेब खोजें कीं}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, one {# खोज की} other {# खोजें कीं}}",
-  "relay.transcript.tool_group.past_tasks": "{count, plural, one {# कार्य चलाया} other {# कार्य चलाए}}"
+  "relay.transcript.tool_group.past_tasks": "{count, plural, one {# कार्य चलाया} other {# कार्य चलाए}}",
+  "relay.transcript.checklist_failed": "यह चेकलिस्ट अपडेट नहीं हो सकी। फिर कोशिश करें।"
 }

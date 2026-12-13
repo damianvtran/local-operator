@@ -54,5 +54,6 @@
   "relay.transcript.tool_group.past_edits": "{count, plural, other {编辑了#个文件}}",
   "relay.transcript.tool_group.past_web": "{count, plural, =1 {已搜索网页} other {搜索了#次网页}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, other {搜索了#次}}",
-  "relay.transcript.tool_group.past_tasks": "{count, plural, other {运行了#项任务}}"
+  "relay.transcript.tool_group.past_tasks": "{count, plural, other {运行了#项任务}}",
+  "relay.transcript.checklist_failed": "无法更新此任务列表。请重试。"
 }

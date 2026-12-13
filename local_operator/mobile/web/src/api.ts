@@ -376,6 +376,14 @@ export function getTags(): Promise<TagsResponse> {
 	return request("/api/tags");
 }
 
+export function sessionChecklist(sessionId: string, change?: import("./checklist").ChecklistChange): Promise<import("./checklist").ChecklistState> {
+	return request(`/api/sessions/${encodeURIComponent(sessionId)}/checklist`, change ? {
+		method: "PUT",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(change),
+	} : {cache: "no-store"});
+}
+
 /** Assign a conversation's tags as DESIRED STATE.
 
     `{tags, primary}` and nothing else: the relay refuses a body without

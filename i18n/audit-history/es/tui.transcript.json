@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "tui.transcript",
-  "history_sha256": "570c5bfab2dc3ab445110e36e125490261387b5b517c98183c716a605f6f6d90",
+  "history_sha256": "ac399e6fdbf63c9b0b30858a20d223a645178d547ef0cebd0e20ba68ef3e781d",
   "entries": [
     {
       "locale": "es",
@@ -46,6 +46,37 @@
       },
       "status": "passed",
       "note": "Independent delta re-audit at worktree HEAD 8704efd8e (round 2; round-1 audit was a different run at 94ecb8983). Whole namespace read at the new bytes against en source; source/context/target sha256 re-derived from disk and match the translator draft. Checked: meaning, native idiom, glossary + style-guide terms vs the locale's shipped catalogue usage, display-cell widths (rich cell_len, CJK double-width) vs sidecar maxCells (chip 20/10, hotkey label 24, help 72, legend 44, tip 57) and vs the namespace's widest existing row (no layout widening), literal keys (⌥J/K, alt+g/G), placeholder/ICU parity, key-set parity, NFC/controls/stray spaces, fr U+202F before ';', ur no manual bidi controls. Namespace bytes unchanged since round 1 (no correction was requested or applied); round-1 verdict stands. NITs (no change required): 'Ir a lo más reciente' is exactly 20/20 cells; fits, no headroom (carried). Note: en/tui.chrome.bindings.json was re-formatted (minified->pretty-printed, JSON-equal to the audited content) between rounds, so its source_sha256 moved dfe44861…->3189693e…; no wording change."
+    },
+    {
+      "locale": "es",
+      "namespace": "tui.transcript",
+      "source_sha256": "0064420382490c2406ef76751542d5a0a6d57777c8bab6c14d7ca642961e15ab",
+      "context_sha256": "3196c20cb69e6eb73268a16f3b1f60d0dc0e9b886102f6461a6694fe893880a1",
+      "target_sha256": "b0dfd78fa14f28e9ee613f6c5ee6bef55337260bedf5eb55e7bcb6830320a8c2",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0221b4360d42",
+        "job": "427b78c30ca5",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "provenance": "Translator identity and actual model from the assignment; no fallback reported."
+      },
+      "changed_keys": [
+        "tui.transcript.checklist_failed"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "a9e5b711fb6e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "independent": true,
+        "provenance": "Session runtime; no fallback indicated. One independent audit of changed copy only.",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "guide_revision": "e40c277b8b80026369773656fd7c77a453f5f120",
+      "note": "One addition vs 6607277d0268. Lista de tareas fits a task checklist. Impersonal No se pudo and the neutral tú imperative Inténtalo de nuevo preserve failure and retry. Exact render_record; 63 Rich cells, no cap. No app layout claim."
     }
   ]
 }

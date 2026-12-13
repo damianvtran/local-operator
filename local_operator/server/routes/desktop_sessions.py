@@ -138,7 +138,7 @@ from local_operator.server.utils.store_failures import (
     sqlite_store_failure,
     store_failure,
 )
-from local_operator.session import open_trace, transcript_index
+from local_operator.session import checklist, compression, open_trace, transcript_index
 from local_operator.session.attached import RuntimeUnresponsiveError
 from local_operator.session.attention import (
     BULK_RECEIPT_SESSION_ID_PATTERN,
@@ -6912,6 +6912,43 @@ async def replace_tags(body: TagRegistry, request: Request):
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+
+
+async def _checklist_target(request: Request, session_id: str) -> pathlib.Path:
+    # No bridge: viewing/ticking an old list must not start a turn or wake a
+    # runtime. In particular a peer's row cannot fall back to a local file.
+    kind, directory = await host(request).files_target(session_id)
+    if kind == "peer":
+        raise HTTPException(409, {"code": "session_is_remote"})
+    if directory is None:
+        raise KeyError(session_id)
+    return directory
+
+
+@router.get(
+    "/v1/desktop/sessions/{session_id}/checklist", response_model=CRUDResponse[checklist.State]
+)
+async def session_checklist(session_id: str, request: Request):
+    async with errors(request):
+        directory = await _checklist_target(request, session_id)
+        try:
+            return reply(await asyncio.to_thread(checklist.read, directory))
+        except OSError:
+            raise HTTPException(503, {"code": "checklist_unavailable"}) from None
+
+
+@router.put(
+    "/v1/desktop/sessions/{session_id}/checklist", response_model=CRUDResponse[checklist.State]
+)
+async def change_checklist(session_id: str, body: checklist.Change, request: Request):
+    async with errors(request):
+        directory = await _checklist_target(request, session_id)
+        try:
+            return reply(await asyncio.to_thread(checklist.update, directory, body))
+        except checklist.Conflict:
+            raise HTTPException(409, {"code": "checklist_conflict"}) from None
+        except (OSError, compression.ArchiveError):
+            raise HTTPException(503, {"code": "checklist_unavailable"}) from None
 
 
 @router.put("/v1/desktop/sessions/{session_id}/tags", response_model=CRUDResponse[dict[str, Any]])

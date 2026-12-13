@@ -9919,6 +9919,37 @@ def build_app(daemon: MobileDaemon):
 
         return _etag_json_response(request, await asyncio.to_thread(read))
 
+    async def api_checklist(request: Request) -> Response:
+        """Read or replace one item without mutating the live projection or its ETag."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.session import checklist, compression
+
+        sid = str(request.path_params["session_id"])
+        directory = (
+            await asyncio.to_thread(_durable_user_session_dir, sid)
+            if re.fullmatch(r"[a-f0-9]{12}", sid)
+            else None
+        )
+        if directory is None:
+            return JSONResponse({"error": "unknown session"}, status_code=404)
+        try:
+            if request.method == "PUT":
+                change = checklist.Change.model_validate(await request.json())
+                state = await asyncio.to_thread(checklist.update, directory, change)
+            else:
+                state = await asyncio.to_thread(checklist.read, directory)
+        except ValueError:
+            return JSONResponse({"error": "invalid_checklist"}, status_code=422)
+        except KeyError:
+            return JSONResponse({"error": "unknown_message"}, status_code=404)
+        except checklist.Conflict:
+            return JSONResponse({"error": "checklist_conflict"}, status_code=409)
+        except (OSError, compression.ArchiveError):
+            return JSONResponse({"error": "checklist_unavailable"}, status_code=503)
+        return JSONResponse(state.model_dump(), headers={"Cache-Control": "no-store"})
+
     async def api_session_tags(request: Request) -> Response:
         """``PUT /api/sessions/{session_id}/tags`` -- set ONE conversation's tags.
 
@@ -14484,6 +14515,7 @@ def build_app(daemon: MobileDaemon):
         # Read-only catalogue + per-conversation desired-state assignment; see
         # the handlers for why creation/rename does not exist on this surface.
         Route("/api/tags", api_tags),
+        Route("/api/sessions/{session_id:str}/checklist", api_checklist, methods=["GET", "PUT"]),
         Route("/api/sessions/{session_id:str}/tags", api_session_tags, methods=["PUT"]),
         Route("/api/sessions/{session_id:str}/agents/{job_id:str}", api_subagent_detail),
         Route(

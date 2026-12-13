@@ -41,12 +41,16 @@ from rich.console import Console, RenderableType
 from rich.markdown import Markdown
 from rich.style import Style
 from rich.text import Text
+from textual import events
 from textual.content import Content
 from textual.reactive import Reactive
 from textual.selection import Selection
 
+from local_operator.session import checklist
+from local_operator.tui import checklist as task_ui
 from local_operator.tui import theme as theme_mod
 from local_operator.tui.ask_ink import without_marks
+from local_operator.tui.composer_focus import return_focus_to_composer
 from local_operator.tui.link_markup import autolink_bare_urls
 from local_operator.tui.markdown_theme import brand_markdown_theme
 from local_operator.tui.settings import settings_get
@@ -476,6 +480,11 @@ class AssistantBlock(TranscriptBlock):
         super().__init__()
         self.add_class("assistant-block")
         self._full_text: str = ""
+        self.tasks: dict[int, checklist.Marker] = {}
+        self.checked: dict[int, bool] = {}
+        self.task_cursor = 0
+        self._task_hover: int | None = None
+        self.checklist: task_ui.ChecklistSession | None = None
         #: Whether the message ENDED EARLY — the turn was aborted or the
         #: provider stopped mid-sentence — as opposed to running to a normal
         #: stop. Distinct from ``_finalized``, which is the FINALIZED-BLOCK
@@ -1020,8 +1029,14 @@ class AssistantBlock(TranscriptBlock):
             return
         self._full_text = self._full_text or ""
         self._settled = True
+        if self.completion_anchor_id and not self._truncated and "[" in self._full_text:
+            self.tasks = checklist.markers(self._full_text)
+            if self.tasks:
+                self.task_cursor = next(iter(self.tasks.values())).index
         self._apply_rows(self._flat_whole())
         self.finalize()
+        if self.tasks and self.is_mounted:
+            task_ui.attach(self)
 
     def commit_text(self, text: str) -> None:
         """Apply a WHOLE, already-committed message and freeze it — one render.
@@ -1090,7 +1105,14 @@ class AssistantBlock(TranscriptBlock):
         """
         from local_operator.tui.ask_ink import decorate_source
 
-        return _markdown(decorate_source(source, self._ask_states))
+        decorated = decorate_source(source, self._ask_states)
+        if self.tasks:
+            markdown = task_ui.TaskMarkdown(autolink_bare_urls(decorated))
+            markdown.decorate(
+                self.tasks, self.checked, self.task_cursor if self.has_focus else self._task_hover
+            )
+            return markdown
+        return _markdown(decorated)
 
     def _paint_ask_marks(self, rows: Text) -> None:
         """Paint every decorated id in the link style and wire its click.
@@ -1175,6 +1197,85 @@ class AssistantBlock(TranscriptBlock):
         states = getattr(self.app, "_ask_mark_states", None)
         if states:
             self.set_ask_states(dict(states))
+        if self.tasks:
+            task_ui.attach(self)
+
+    def on_unmount(self) -> None:
+        if self.checklist:
+            self.checklist.blocks.discard(self)
+
+    def repaint_tasks(self) -> None:
+        # A presentation change, like re-theming. Keep the settled source
+        # immutable, including what /copy and the next model turn read.
+        if not self.tasks or not self._finalized:
+            return
+        self._finalized = False
+        try:
+            self._apply_rows(self._flat_whole())
+        finally:
+            self._finalized = True
+
+    def task_row(self, index: int) -> int:
+        rows = self.renderable
+        if isinstance(rows, Text):
+            for span in rows.spans:
+                if isinstance(span.style, Style) and span.style.meta.get("task") == index:
+                    return rows.plain.count("\n", 0, span.start)
+        return 0
+
+    def focus_on_click(self) -> bool:
+        # A pointer press must not take the caret out of an unfinished draft.
+        return False
+
+    def _task_at(self, event: events.MouseEvent) -> int | None:
+        if not self.checklist or not self.checklist.active():
+            return None
+        style = self.get_style_at(event.x, event.y)
+        if style.link or "@click" in style.meta:
+            return None
+        index = style.meta.get("task")
+        return index if isinstance(index, int) else None
+
+    def on_click(self, event: events.Click) -> None:
+        index = self._task_at(event)
+        if index is not None and self.checklist and event.button == 1 and not self.text_selection:
+            self.run_worker(self.checklist.toggle(self, index))
+            event.stop()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        index = self._task_at(event)
+        if index != self._task_hover:
+            self._task_hover = index
+            self.repaint_tasks()
+
+    def on_leave(self) -> None:
+        if self._task_hover is not None:
+            self._task_hover = None
+            self.repaint_tasks()
+
+    def on_focus(self) -> None:
+        self.repaint_tasks()
+
+    def on_blur(self) -> None:
+        self.repaint_tasks()
+
+    def on_key(self, event: events.Key) -> None:
+        if not self.has_focus or not self.checklist:
+            return
+        if event.key in ("space", "enter"):
+            self.run_worker(self.checklist.toggle(self, self.task_cursor))
+        elif event.key in ("up", "down"):
+            self.checklist.move(self, -1 if event.key == "up" else 1)
+        elif event.is_printable:
+            # focus() is deferred; testing has_focus here drops the first
+            # character of a draft typed while navigating the checklist.
+            editor = self._composer()
+            if editor is not None and return_focus_to_composer(self.app, editor):
+                editor.post_message(events.Key(event.key, event.character))
+        else:
+            return
+        event.stop()
+        event.prevent_default()
 
     def set_fold_muted(self, muted: bool) -> None:
         """Draw this message in the step's secondary ink (By response).

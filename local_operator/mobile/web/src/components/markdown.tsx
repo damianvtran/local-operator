@@ -15,6 +15,8 @@
 import { Component, Fragment, memo, useLayoutEffect, useReducer, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { cn } from "../lib/cn";
+import { type ChecklistMarker, useChecklistItem } from "../checklist";
+import { messageRuntime } from "../store";
 import { isolateTechnicalRuns } from "../lib/bidi";
 import { diagramKey, shouldDrawDiagram } from "../lib/diagram-fence";
 import { DiagramBlock } from "./diagram-block";
@@ -700,7 +702,28 @@ function parseMarkdown(text: string, previous: ParsedMarkdown | null): Block[] {
 	}));
 }
 
-const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = false }: {
+type ChecklistProps = { tasks?: ReadonlyMap<number, ChecklistMarker>; start?: number };
+
+function TaskItem({ task, children }: { task: ChecklistMarker; children: ReactNode }) {
+	const { checked, toggle, failed } = useChecklistItem(task);
+	return <>
+		<label className="group flex min-h-12 cursor-pointer items-start gap-2.5 py-3 ps-4" onClickCapture={event => {
+			const selection = window.getSelection();
+			if (selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(event.currentTarget)) event.preventDefault();
+		}}>
+			<input type="checkbox" className="peer sr-only" checked={checked} onChange={toggle} disabled={!toggle} />
+			<span aria-hidden="true" className={cn("mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border border-control motion-safe:transition-colors group-hover:border-accent peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent",
+				checked && "border-accent bg-accent text-on-accent")}>
+				{checked && <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m3 8 3.2 3.2L13 4.5" /></svg>}
+			</span>
+			<span className={cn("min-w-0 flex-1 select-text motion-safe:transition-colors", checked && "text-ink-muted line-through decoration-ink-dim decoration-1")}>{children}</span>
+		</label>
+		{failed && <span role="alert" className="text-meta text-danger">{messageRuntime.t("relay.transcript.checklist_failed")}</span>}
+	</>;
+}
+
+const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = false, tasks, start = 0, source }: ChecklistProps & {
+	source?: string;
 	block: Block; from?: number; askChips?: boolean;
 }) {
 	const line = (index: number) => renderInline(b.lines[index], from === undefined || index !== b.lines.length - 1
@@ -727,13 +750,20 @@ const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = f
 		case "hr":
 			return <hr ref={ref} className="border-hairline" />;
 		case "ul":
-			return <ul ref={ref} className="flex list-disc flex-col gap-0.5 ps-5">
-				{b.lines.map((_, i) => <li key={b.lineStarts[i]}>{inline(i)}</li>)}
-			</ul>;
-		case "ol":
-			return <ol ref={ref} className="flex list-decimal flex-col gap-0.5 ps-5">
-				{b.lines.map((_, i) => <li key={b.lineStarts[i]}>{inline(i)}</li>)}
-			</ol>;
+		case "ol": {
+			const List = b.kind;
+			const mixed = tasks && b.lineStarts.some(offset => tasks.has(start + offset));
+			return <List ref={ref} className={cn("flex flex-col gap-0.5", !mixed && "ps-5", b.kind === "ul" ? "list-disc" : "list-decimal")}>
+				{b.lines.map((line, i) => {
+					const offset = b.lineStarts[i];
+					const task = tasks?.get(start + offset);
+					const indent = source?.slice(source.lastIndexOf("\n", offset - 1) + 1, offset).match(/^[ \t]*/)?.[0].replace(/\t/g, "    ").length ?? 0;
+					return <li key={offset} style={mixed ? {marginInlineStart: `${indent * 0.75 + (task ? 0 : 2.875)}rem`} : undefined} className={task ? "list-none" : undefined}>
+						{task ? <TaskItem task={task}>{renderInline(line.slice(3).trimStart(), undefined, askChips)}</TaskItem> : inline(i)}
+					</li>;
+				})}
+			</List>;
+		}
 		case "quote":
 			return <div ref={ref} className="border-s-2 border-control ps-3 text-ink-muted">
 				{b.lines.map((_, i) => <div key={b.lineStarts[i]}>{inline(i)}</div>)}
@@ -800,7 +830,7 @@ function diagramOwner(block: Block) {
  * `live` enables opacity effects on an append; the parser (not a clock) handles
  * incomplete Markdown. A final render starts no new effects, and Transcript
  * decides whether the ones already running survived the snapshot boundary. */
-export const Markdown = memo(function Markdown({ text, live = false, askChips = false }: { text: string; live?: boolean; askChips?: boolean }) {
+export const Markdown = memo(function Markdown({ text, live = false, askChips = false, tasks, start }: ChecklistProps & { text: string; live?: boolean; askChips?: boolean }) {
 	const root = useRef<HTMLDivElement>(null);
 	const committed = useRef<ParsedMarkdown | null>(null);
 	const previous = committed.current;
@@ -832,7 +862,7 @@ export const Markdown = memo(function Markdown({ text, live = false, askChips = 
 					diagramSeen.set(owner.source, occurrence + 1);
 					key = owner.keys[occurrence] ??= diagramKey(owner.source, occurrence);
 				}
-				return <MarkdownBlock key={key} block={block} askChips={askChips}
+				return <MarkdownBlock key={key} block={block} askChips={askChips} tasks={tasks} start={start} source={tasks ? text : undefined}
 					from={i === blocks.length - 1 && block !== previous?.blocks[i] ? from : undefined} />;
 			})}
 		</SelectionGuard>

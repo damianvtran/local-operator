@@ -17,5 +17,6 @@
   "tui.transcript.hub.steered": "Redirigido",
   "tui.transcript.hub.from": "De {identity}",
   "tui.transcript.jump_to_latest": "Ir a lo más reciente",
-  "tui.transcript.jump_to_latest.short": "Reciente"
+  "tui.transcript.jump_to_latest.short": "Reciente",
+  "tui.transcript.checklist_failed": "No se pudo actualizar esta lista de tareas. Inténtalo de nuevo."
 }

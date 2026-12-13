@@ -25,7 +25,8 @@ import { Disclosure } from "./ui/disclosure";
 import { CONTENT_RESIZED_EVENT } from "../lib/content-resized";
 import { MESSAGE_PRESSED_EVENT } from "../lib/message-fold";
 import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follow";
-import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
+import { getHistory, getSubagentHistory, sessionChecklist, type TranscriptPage } from "../api";
+import { ChecklistContext, createChecklist } from "../checklist";
 import { messageRuntime } from "../store";
 import { cn } from "../lib/cn";
 import { isPrivateAskQuestion } from "../lib/asks";
@@ -472,7 +473,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   report). */
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
-					<AssistantContent text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
+					<AssistantContent messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
 				</div>
 			);
 		case "tool": {
@@ -1033,6 +1034,7 @@ export function Transcript({
 	   never arrives over SSE — it is paged in from the transcript on disk as
 	   the user scrolls up. */
 	const [older, setOlder] = useState<TranscriptEntry[]>([]);
+	const checklist = useMemo(() => jobId ? null : createChecklist(change => sessionChecklist(pid, change)), [pid, jobId]);
 	// A held overlay belongs to the actual row snapshot, not just its id.
 	// A current live row lacking an overlay must not inherit one from a page,
 	// while a settled row scrolling out of the live tail may keep its last view.
@@ -1916,7 +1918,7 @@ export function Transcript({
 		sessionStorage.setItem(`lo-mobile-scroll:${scrollKey}`, String(el.scrollTop));
 	};
 
-	return (<>
+	return (<ChecklistContext.Provider value={checklist}>
 		{/* THE CHIP'S BOX. The scroller is the only child that scrolls; this
 		   wrapper adds no padding and no gap, so the transcript's geometry is
 		   exactly what it was, and the chip floats over the scroller's own
@@ -2038,5 +2040,5 @@ export function Transcript({
 			{jumpChip ? <JumpToLatest onJump={jumpToLatest} /> : null}
 		</div>
 		{renderAfterScroller?.(condensed.hasActiveToolGroup)}
-	</>);
+	</ChecklistContext.Provider>);
 }

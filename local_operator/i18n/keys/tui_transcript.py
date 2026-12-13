@@ -33,6 +33,10 @@ def catchup_missed(*, count: int | float) -> Msg:
     return Msg("tui.transcript.catchup.missed", {"count": count})
 
 
+def checklist_failed() -> Msg:
+    return Msg("tui.transcript.checklist_failed", {})
+
+
 def group_actions(*, count: int | float, label: str) -> Msg:
     return Msg("tui.transcript.group.actions", {"count": count, "label": label})
 

@@ -17,5 +17,6 @@
   "tui.transcript.hub.steered": "Инструкции изменены",
   "tui.transcript.hub.from": "От: {identity}",
   "tui.transcript.jump_to_latest": "К последнему",
-  "tui.transcript.jump_to_latest.short": "Новое"
+  "tui.transcript.jump_to_latest.short": "Новое",
+  "tui.transcript.checklist_failed": "Не удалось обновить этот список задач. Повторите попытку."
 }

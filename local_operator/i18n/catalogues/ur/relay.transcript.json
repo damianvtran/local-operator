@@ -54,5 +54,6 @@
   "relay.transcript.tool_group.past_edits": "{count, plural, one {# فائل میں ترمیم کی} other {# فائلوں میں ترمیم کی}}",
   "relay.transcript.tool_group.past_web": "{count, plural, one {ویب پر تلاش کی} other {ویب پر # بار تلاش کی}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, one {# تلاش کی} other {# تلاشیں کیں}}",
-  "relay.transcript.tool_group.past_tasks": "{count, plural, one {# کام انجام دیا} other {# کام انجام دیے}}"
+  "relay.transcript.tool_group.past_tasks": "{count, plural, one {# کام انجام دیا} other {# کام انجام دیے}}",
+  "relay.transcript.checklist_failed": "یہ چیک لسٹ اپ ڈیٹ نہیں ہو سکی۔ دوبارہ کوشش کریں۔"
 }

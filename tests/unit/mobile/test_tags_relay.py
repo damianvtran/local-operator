@@ -582,3 +582,35 @@ def test_the_scan_tick_wakes_the_stream(monkeypatch) -> None:
     assert not queue.empty(), "the scan tick must wake the list for an external write"
     assert daemon.table._summaries_cache is None, "the merge cache must be dropped"
     assert daemon.table._summaries_at == 0.0
+
+
+def test_checklist_requires_login_and_round_trips_an_external_write() -> None:
+    from local_operator.session import checklist
+
+    path = f"/api/sessions/{SESSION_A}/checklist"
+    anonymous = TestClient(build_app(MobileDaemon(port=0, password=PASSWORD)))
+    assert anonymous.get(path).status_code == 401
+    assert anonymous.put(path, json={}).status_code == 401
+    client = _login()
+    assert client.get(path).status_code == 404
+    _seed_session(SESSION_A)
+    directory = config_dir() / "sessions" / SESSION_A
+    text = "- [ ] Tea"
+    asyncio.run(Transcript(directory).append_message(Message.assistant(text, id="row")))
+    body = dict(
+        message_id="row",
+        source=checklist.markers(text)[0].source,
+        index=0,
+        checked=True,
+        expected_revision=0,
+    )
+    assert (
+        client.put(path, json=body, headers={"origin": "https://evil.example"}).status_code == 403
+    )
+    assert client.put(path, json=body | {"checked": "yes"}).status_code == 422
+    assert client.put(path, json=body | {"message_id": "u-000"}).status_code == 404
+    assert client.put(path, json=body).json()["items"]["row"]["0"]["checked"] is True
+    assert client.put(path, json=body | {"checked": False}).status_code == 409
+    change = checklist.Change.model_validate(body | {"checked": False, "expected_revision": 1})
+    checklist.update(directory, change)
+    assert client.get(path).json()["items"]["row"]["0"]["checked"] is None

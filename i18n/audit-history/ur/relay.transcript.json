@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "relay.transcript",
-  "history_sha256": "449695a8bb08172a0ed2f01fa62abb5ad4f3e294d7f20d277fcc8f6a9d178b8e",
+  "history_sha256": "7cc55c514759ef2de66d27bd6464b1ac6a7e20d6442dcf9833cd66952d291356",
   "entries": [
     {
       "locale": "ur",
@@ -253,6 +253,37 @@
         "relay.transcript.tool_group.working"
       ],
       "note": "Wave 1 independent audit passed for 13 relay.transcript.tool_group.* keys (check.py 0 errors, pure Urdu NFC, 0 bidi controls, oblique/broken plurals verified; IntentShimmer RTL dir inherited in aec50533)."
+    },
+    {
+      "locale": "ur",
+      "namespace": "relay.transcript",
+      "source_sha256": "c53ef1667eddfd18b9505212ab9d780a336488a809946f44db7a37ebb1a7b163",
+      "context_sha256": "26742e1cb4c80b6bbe8e583f31f3b0d47f1fe4744ab9c418eea39a8ec50f09c2",
+      "target_sha256": "ddfddc7ed1a67218585a18fba4e835b945c95327646c698d01e3bf6f9da45a97",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0221b4360d42",
+        "job": "427b78c30ca5",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "provenance": "Translator identity and actual model from the assignment; no fallback reported."
+      },
+      "changed_keys": [
+        "relay.transcript.checklist_failed"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "a9e5b711fb6e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "independent": true,
+        "provenance": "Session runtime; no fallback indicated. One independent audit of changed copy only.",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "guide_revision": "e40c277b8b80026369773656fd7c77a453f5f120",
+      "note": "One addition vs 6607277d0268. چیک لسٹ has feminine agreement in نہیں ہو سکی۔ The respectful دوبارہ کوشش کریں۔ follows in logical RTL order, with Urdu stops and no mixed-direction tokens. Exact render_record; 48 Rich cells, no cap. No app layout claim."
     }
   ]
 }

@@ -278,5 +278,10 @@
     "role": "settled single-family tool-group summary for delegated subagent tasks",
     "tone": "Quiet, concise past tense.",
     "note": "Shown when duration is unknown and every action in the settled tool group ran delegated tasks. Preserve ICU plural syntax and #."
+  },
+  "relay.transcript.checklist_failed": {
+    "role": "Transcript checklist update error",
+    "tone": "Concise, helpful, not blaming the reader.",
+    "note": "Shown when checking or unchecking a task in an assistant message fails. Keep it brief and calm, with an invitation to retry. No placeholders."
   }
 }
