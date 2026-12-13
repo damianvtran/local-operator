@@ -145,8 +145,9 @@ def _older_owner_rows(marker: str = _MARKER) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("journal", [False, True])
 @pytest.mark.parametrize("receipt_bound", [False, True])
+@pytest.mark.parametrize("marker", [_MARKER, "job_result"])
 def test_http_peer_history_crosses_hidden_pages_with_owner_auth(
-    tmp_path, monkeypatch, journal, receipt_bound
+    tmp_path, monkeypatch, journal, receipt_bound, marker
 ):
     from local_operator.network import relay, store
     from local_operator.notification_claims import (
@@ -171,7 +172,7 @@ def test_http_peer_history_crosses_hidden_pages_with_owner_auth(
         )
     record = object()
     monkeypatch.setattr(store, "find_own_relay", lambda _root: record)
-    rows = _older_owner_rows()
+    rows = _older_owner_rows(marker)
     calls = []
     fault = None
 
@@ -249,10 +250,51 @@ def test_http_peer_history_crosses_hidden_pages_with_owner_auth(
         assert response.status_code == status and response.json()["code"] == code
         assert calls == [("answer", None), ("typed", None)]
 
+    if marker == "job_result":
+        # Split the same execution immediately after a run of hidden notices.
+        # Only the first notice opens the invocation, so both directions have
+        # to cross an unstamped hidden row, with the same issuer checks above.
+        fault = None
+        rows[2] = {"id": "work1", "kind": "tool", "invocation_start": True}
+        rows[3]["invocation_start"] = True
+        rows[-1] = {"id": "work2", "kind": "tool"}
+        whole = client.get(path, params=params).json()["entries"]
+        assert whole[-1] == {**rows[-1], "invocation_start": True}
+        tail = client.get(path, params={**params, "limit": 1}).json()
+        assert tail["has_more"] and tail["entries"] == whole[-1:]
+        older = client.get(path, params={**params, "before": "work2"}).json()
+        assert older["entries"] + tail["entries"] == whole
+        if not journal:
+            newer = client.get(path, params={"after": "work1", "limit": 1}).json()
+            assert newer["entries"] == whole[-1:]
+        fault = "refused"
+        assert client.get(path, params={**params, "limit": 1}).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_pin_only_peer_seed_recovers_answer_once(tmp_path, monkeypatch):
+    row = SessionRow(id="remote-chat", mtime=0.0, name="synthetic", owner_device="peer-b")
+    view = remote.RemoteView(tmp_path, row)
+    opener = {"id": "open", "kind": "user", "text": "question"}
+    answer = {"id": "answer", "kind": "assistant", "text": "answer"}
+    reports = [{"id": f"job{i}", "kind": "notice", "custom_type": "job_result"} for i in range(2)]
+
+    def read(root, owner, purpose, *, before_id, limit, **kwargs):
+        assert root == tmp_path and owner is row and purpose == "history"
+        assert before_id == "job0" and limit == 2
+        return {"entries": [opener, answer], "has_more": False}
+
+    monkeypatch.setattr(remote, "mesh_read", read)
+    await view._publish_seed(
+        {"transcript_head_pinned": True, "transcript": [opener, *reports]}, keepalive=False
+    )
+    assert view.frame is not None and view.frame["transcript"] == [opener, answer]
+    assert not view.frame["transcript_head_pinned"] and not view.frame["transcript_has_older"]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query", [b"", b"tail=20&delta=1&have="])
-@pytest.mark.parametrize("marker", [_MARKER, "session_model_switch"])
+@pytest.mark.parametrize("marker", [_MARKER, "session_model_switch", "job_result"])
 async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypatch, query, marker):
     import json
     from types import SimpleNamespace

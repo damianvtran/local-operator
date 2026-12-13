@@ -4988,23 +4988,15 @@ def test_a_held_child_report_and_a_delivered_one_do_not_read_alike_on_the_phone(
         entries = fold_messages_to_entries(
             [row("qa-r2", report, held=True), row("rev-r6", report, held=False)]
         )
-        held, delivered = entries
+        (held,) = entries
 
-        assert held.kind == "notice" and delivered.kind == "notice"
+        assert held.kind == "notice" and held.details["job_held"] is True
         assert (
             held.details.get("severity") == "warning"
         ), f"the held row takes the tier the shared decision gives it (len={length})"
-        # THE MARKER SURVIVES AT EVERY LENGTH — the finding, stated as an assertion
-        # rather than as a threshold table.
-        assert marker in held.text, (
-            f"the arrival sentence was cut away at {length} characters of report: "
-            f"{held.text[-120:]!r}"
-        )
-        # ...and therefore the two rows are never byte-identical.
-        assert (
-            held.text != delivered.text
-        ), f"a held row must never fold identical to a delivered one (len={length})"
-        assert marker not in delivered.text
+        # The marker alone survives at every length, not the raw report or label.
+        assert held.text == marker
+        assert "label" not in held.details
 
 
 def test_set_spend_context_assigns_every_field_and_never_skips_a_none() -> None:
