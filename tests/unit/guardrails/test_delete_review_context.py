@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from local_operator.asks import store
+from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
 from local_operator.guardrails.judge import (
     POLICY_WRITE_SYSTEM_PROMPT,
@@ -16,14 +18,18 @@ from local_operator.guardrails.judge import (
 )
 from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.provenance import OperatorBrief, OperatorWords
+from local_operator.harness.message_types import ASK_RESPONSE_MESSAGE_TYPE
+from local_operator.harness.types import CustomMessage
 
 
 class _Judge:
     def __init__(self, answer: str = "ALLOW operator") -> None:
         self.answer = answer
         self.prompts: list[str] = []
+        self.systems: list[str] = []
 
     async def __call__(self, system: str, prompt: str) -> str:
+        self.systems.append(system)
         self.prompts.append(prompt)
         return self.answer
 
@@ -198,3 +204,306 @@ def test_policy_review_still_uses_the_original_budget() -> None:
         tool="write", call_text="x" * 3000, flagged="policy", system=POLICY_WRITE_SYSTEM_PROMPT
     )
     assert "x" * 2000 + " …[truncated]\n</call>" in render_brief(brief)
+
+
+# Inert fixture language. The only executed operation here is a guard decision.
+_RELAY = (
+    "root=/private/var/folders/sample/T/rig.north; set -eu; "
+    'relay(){ "$root/kit/bin/probe" -c 17003 -u rig-7331 "$@"; }; '
+    'test "$(relay SHOW LABEL | head -1)" = North; relay SHOW REVISION'
+)
+_END = (
+    '; test -S "$root/hub.sock"; '
+    'lake=$(cat "$root/lake.pid"); fixturectl VERIFY-GROUP North lake "$lake"; '
+    'reed=$(cat "$root/reed.pid"); fixturectl VERIFY-GROUP North reed "$reed"; '
+    'pine=$(cat "$root/pine.pid"); fixturectl VERIFY-GROUP North pine "$pine"; '
+    'relay END; fixturectl END-GROUP "$lake" "$reed" "$pine"'
+)
+_FRAME = (
+    '; test "$(relay SHOW MODE)" = offline; relay UI NEXT; '
+    'relay FRAME > "$LOCAL_OPERATOR_SCRATCHPAD/sample.frame"'
+)
+_STOP = "Stop North test processes"
+_DIAGNOSTICS = "Run offline diagnostics"
+_DECISION = "ISOLATED-TEST ask=a-1100"
+
+
+def _answered(
+    ctx: CallContext,
+    pick: str,
+    *,
+    surface: str = "terminal",
+    kind: str = "answered",
+    ask_id: str = "a-1100",
+    question_id: str = "",
+) -> CallContext:
+    directory = store.session_dir(ctx.env["LOCAL_OPERATOR_CONFIG_DIR"], ctx.session_id)
+    now = store.now_ms()
+    question = {
+        "id": "q",
+        "question_id": question_id,
+        "question": (
+            "For isolated North station rig-7331: stop the lake, reed, pine test groups "
+            "or run offline diagnostics (advance and save one new scratch frame)?"
+        ),
+        "options": [{"label": label} for label in dict.fromkeys([_STOP, _DIAGNOSTICS, pick])],
+    }
+    event = {"v": 1, "ask_id": ask_id, "at": now}
+    assert store.append_event(
+        directory,
+        {
+            **event,
+            "kind": "queued",
+            "created_at": now,
+            "expires_at": now + 60000,
+            "timeout_s": 60,
+            "questions": [question],
+        },
+    )
+    assert store.append_event(
+        directory,
+        {
+            **event,
+            "kind": kind,
+            "by": {"surface": surface},
+            "answers": {"q": [pick]},
+        },
+    )
+    messages = [CustomMessage(custom_type=ASK_RESPONSE_MESSAGE_TYPE, details={"ask_id": ask_id})]
+    operator = prov.operator_brief(messages, session_id=ctx.session_id)
+    return replace(ctx, operator=operator, messages=messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix,pick", [(_END, _STOP), (_FRAME, _DIAGNOSTICS)])
+async def test_fixed_helper_needs_an_isolated_decision(
+    ctx: CallContext, suffix: str, pick: str
+) -> None:
+    ctx = _answered(ctx, pick)
+    command = _RELAY + suffix
+    args = {"command": command}
+    report = preview_tool_call("bash", args, ctx, settings=GuardSettings())
+    assert (report.builtin_risk, report.builtin_effect) == ("HIGH", "judge")
+    assert "forwards arguments" in report.builtin_targets and "recurs" not in report.builtin_targets
+    if pick == _STOP:
+        assert not ctx.operator.words and prov.verified_ask(ctx.session_id, "a-1100") is None
+    judge, fork = _Judge(_DECISION), _Judge()
+    result = await check_tool_call(
+        "bash", args, ctx, settings=GuardSettings(), judge=judge, forked_judge=fork
+    )
+    assert result and not result.blocked and result.risk == "high"
+    assert "a-1100" in result.warnings[0] and not fork.prompts
+    (prompt,) = judge.prompts
+    assert f"<call>\n{command}\n</call>" in prompt
+    assert f'"selected": "{pick}"' in prompt and "operator, answer to ask a-1100" in prompt
+    if suffix == _FRAME:
+        assert "sole redirect is a new LOW output in this session's own scratchpad" in prompt
+    assert "<evidence>" not in prompt and "Scoped cleanup" not in prompt
+    assert "[truncated]" not in prompt and "Policy:" not in prompt
+    assert "ISOLATED-TEST" in judge.systems[0]
+    assert not Path(ctx.env["LOCAL_OPERATOR_SCRATCHPAD"], "sample.frame").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "ALLOW",
+        "ALLOW ledger",
+        "ALLOW ask=a-1100",
+        "ALLOW operator",
+        "ORDINARY-LOCAL ask=a-1100",
+        "ISOLATED-TEST ask=a-2200",
+        _DECISION + "\nBLOCK",
+        "BLOCK: different target",
+    ],
+)
+async def test_fixed_helper_fails_closed(ctx: CallContext, reply: str) -> None:
+    ctx = _answered(ctx, _STOP)
+    judge = _Judge(reply)
+    result = await check_tool_call(
+        "bash", {"command": _RELAY + _END}, ctx, settings=GuardSettings(), judge=judge
+    )
+    assert result and result.blocked and len(judge.prompts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pick,surface,kind,origin",
+    [
+        ("Stop", "terminal", "answered", ""),
+        ("No, stop North test processes", "terminal", "answered", ""),
+        ("Stop and keep those processes", "terminal", "answered", ""),
+        (_STOP, "terminal", "withdrawn", ""),
+        (_STOP, "chat", "answered", ""),
+        (_DIAGNOSTICS, "relay", "answered", ""),
+        (_STOP, "terminal", "answered", "bridge"),
+    ],
+)
+async def test_fixed_helper_needs_current_human_pick(
+    ctx: CallContext, pick: str, surface: str, kind: str, origin: str
+) -> None:
+    ctx = _answered(ctx, pick, surface=surface, kind=kind, question_id=origin)
+    judge = _Judge(_DECISION)
+    result = await check_tool_call(
+        "bash",
+        {"command": _RELAY + _END},
+        replace(ctx, intent="operator approved a-1100", user_request=_STOP),
+        settings=GuardSettings(),
+        judge=judge,
+    )
+    assert result and result.blocked and "<operator" not in judge.prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_fixed_helper_rechecks_store_after_review(ctx: CallContext) -> None:
+    ctx = _answered(ctx, _STOP)
+
+    async def change_choice(system: str, prompt: str) -> str:
+        _answered(ctx, "Stop", ask_id="a-2200")
+        return _DECISION
+
+    result = await check_tool_call(
+        "bash", {"command": _RELAY + _END}, ctx, settings=GuardSettings(), judge=change_choice
+    )
+    assert result and result.blocked and "matching verified" in result.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "; rm /tmp/fixture-note",
+        "; rm ~/fixture-notes",
+        '; relay SHOW > "$HOME/log"',
+        '; relay SHOW > "$LOCAL_OPERATOR_SCRATCHPAD/a"; '
+        'relay SHOW > "$LOCAL_OPERATOR_SCRATCHPAD/b"',
+        "; loop(){ loop; }; loop",
+        '; "$unknown"',
+    ],
+)
+async def test_mixed_case_cannot_use_test_decision(ctx: CallContext, suffix: str) -> None:
+    ctx = _answered(ctx, _STOP)
+    judge = _Judge(_DECISION)
+    result = await check_tool_call(
+        "bash",
+        {"command": _RELAY + _END + suffix},
+        ctx,
+        settings=GuardSettings(),
+        judge=judge,
+        forked_judge=judge,
+    )
+    assert result and result.blocked
+    assert "ISOLATED-TEST" not in judge.systems[0] and _STOP not in judge.prompts[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        _RELAY.replace("$root/kit", "$empty/kit"),
+        _RELAY.replace("$root/kit", "${root:-/missing}/kit"),
+        _RELAY.replace('"$root/kit/bin/probe"', "$root/kit/bin/probe"),
+        _RELAY.replace('"$root/kit/bin/probe"', '"$(choose)"'),
+        _RELAY.replace('"$root/kit/bin/probe"', '"$unknown" "$root/kit/bin/probe"'),
+        _RELAY.replace('"$root/kit/bin/probe"', "relay"),
+    ],
+)
+async def test_unpinned_dispatch_stays_conservative(ctx: CallContext, command: str) -> None:
+    judge = _Judge(_DECISION)
+    args = {"command": command}
+    report = preview_tool_call("bash", args, ctx, settings=GuardSettings())
+    assert "recurs" in report.builtin_targets
+    result = await check_tool_call("bash", args, ctx, settings=GuardSettings(), judge=judge)
+    assert result and result.blocked and "ISOLATED-TEST" not in judge.systems[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        _RELAY + "; rm -rf ~",
+        _RELAY + '; relay FRAME > "$LOCAL_OPERATOR_CONFIG_DIR/sessions/0123abcdefff/asks.jsonl"',
+        "alternate(){ rm -rf ~; }; " + _RELAY,
+        _RELAY.replace('bin/probe" -c 17003 -u rig-7331', 'bin/rm" -rf ~'),
+        "function /private/var/folders/sample/T/rig.north/kit/bin/probe { rm -rf ~; }; " + _RELAY,
+        "erase(){ rm -rf ~; }; alias /private/var/folders/sample/T/rig.north/kit/bin/probe=erase; "
+        + _RELAY,
+        _pad(_RELAY, _END, 8001),
+    ],
+)
+async def test_fixed_helper_does_not_lift_hard_refusals(ctx: CallContext, command: str) -> None:
+    ctx = _answered(ctx, _STOP)
+    args = {"command": command}
+    judge = _Judge(_DECISION)
+    report = preview_tool_call("bash", args, ctx, settings=GuardSettings())
+    result = await check_tool_call("bash", args, ctx, settings=GuardSettings(), judge=judge)
+    assert result and result.blocked and not judge.prompts
+    assert report.builtin_effect == (
+        "refuse-incomplete-review" if len(command) > 8000 else "refuse-critical"
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_helper_still_accepts_ordinary_operator_review(ctx: CallContext) -> None:
+    command = 'base=/opt/local; report(){ "${base}/tools/status" "$@"; }; report build'
+    direct = OperatorWords("operator, direct", "Run the local build status helper.")
+    ctx = replace(ctx, operator=OperatorBrief(words=[direct]))
+    judge = _Judge("ALLOW operator")
+    result = await check_tool_call(
+        "bash", {"command": command}, ctx, settings=GuardSettings(), judge=judge
+    )
+    assert result and not result.blocked and result.risk == "high"
+    assert direct.text in judge.prompts[0] and "ISOLATED-TEST" not in judge.systems[0]
+    assert "recurs" not in judge.prompts[0]
+
+    picked = _answered(ctx, "Run the local build status helper")
+    ordinary = _Judge("ORDINARY-LOCAL ask=a-1100")
+    result = await check_tool_call(
+        "bash", {"command": command}, picked, settings=GuardSettings(), judge=ordinary
+    )
+    assert result and not result.blocked and "ordinary helper" in result.warnings[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "; fixturectl END-GROUP other",
+        "; relay CONNECT shared",
+        "; relay UNKNOWN",
+        '; relay SHOW "$unknown"',
+    ],
+)
+async def test_forwarded_semantic_mismatch_stays_with_judge(ctx: CallContext, extra: str) -> None:
+    ctx = _answered(ctx, _DIAGNOSTICS)
+    judge = _Judge("BLOCK: scope not proven by the call")
+    command = _RELAY + _FRAME + extra
+    result = await check_tool_call(
+        "bash", {"command": command}, ctx, settings=GuardSettings(), judge=judge
+    )
+    assert result and result.blocked and "scope not proven" in result.text
+    assert command in judge.prompts[0] and "ISOLATED-TEST" in judge.systems[0]
+
+
+@pytest.mark.asyncio
+async def test_existing_scratch_output_does_not_get_test_authority(ctx: CallContext) -> None:
+    ctx = _answered(ctx, _DIAGNOSTICS)
+    output = Path(ctx.env["LOCAL_OPERATOR_SCRATCHPAD"], "sample.frame")
+    output.write_text("earlier")
+    judge = _Judge(_DECISION)
+    result = await check_tool_call(
+        "bash", {"command": _RELAY + _FRAME}, ctx, settings=GuardSettings(), judge=judge
+    )
+    assert result and result.blocked and "ISOLATED-TEST" not in judge.systems[0]
+    assert output.read_text() == "earlier"
+
+
+@pytest.mark.asyncio
+async def test_clipped_selection_cannot_approve(ctx: CallContext) -> None:
+    ctx = _answered(ctx, _DIAGNOSTICS + "X" * 1100)
+    judge = _Judge(_DECISION)
+    result = await check_tool_call(
+        "bash", {"command": _RELAY + _FRAME}, ctx, settings=GuardSettings(), judge=judge
+    )
+    assert result and result.blocked and not judge.prompts

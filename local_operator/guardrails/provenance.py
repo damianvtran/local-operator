@@ -5871,6 +5871,9 @@ class OperatorBrief:
     words: list[OperatorWords] = field(default_factory=list)
     #: kind -> count of untrusted rows deliberately left out (never their text).
     excluded: dict[str, int] = field(default_factory=dict)
+    # A pointer only, never a consent row. A selected imperative can look like
+    # a veto to the file guard; only non-file review may consult its source.
+    response_id: str = ""
 
     @property
     def latest_direct(self) -> str:
@@ -5947,17 +5950,72 @@ def _answer_declines(answer: str, labels: Sequence[str]) -> bool:
     return bool(_DECLINE_RE.search(head)) or bool(_CARVE_OUT_RE.search(answer))
 
 
+def _trusted_questions(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Shared human-surface and origin checks, independent of the decision."""
+    if str(record.get("status") or "") not in ("answered", "late"):
+        return []
+    surface = str((record.get("answered_by") or {}).get("surface") or "")
+    if surface not in TRUSTED_ASK_SURFACES:
+        return []
+    questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
+    if any(str(q.get("question_id") or "") for q in questions):
+        return []
+    return questions
+
+
+@dataclass(frozen=True)
+class ForwardedSelection:
+    """Non-file review input only. Not OperatorWords and never a grant."""
+
+    ask_id: str
+    text: str
+
+
+def forwarded_selection(session_id: str, response_id: str) -> ForwardedSelection | None:
+    """The current session's latest single, explicit pick, not a cited/relayed id."""
+    from local_operator.asks import store
+    from local_operator.paths import config_dir
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id) or not _ASK_ID_RE.fullmatch(
+        response_id
+    ):
+        return None
+    events = store.read_complete_events(store.session_dir(config_dir(), session_id))
+    now = store.now_ms()
+    records = store.fold(events, now) if events else []
+    if not records or records[-1]["ask_id"] != response_id:
+        return None
+    record = records[-1]
+    questions = _trusted_questions(record)
+    if (
+        len(questions) != 1
+        or questions[0].get("secret")
+        or not 0 <= now - int(record.get("answered_at") or 0) <= _LINEAGE_ASK_WINDOW_MS
+    ):
+        return None
+    q = questions[0]
+    labels = [o.get("label") for o in q.get("options") or []]
+    answers = (record.get("answers") or {}).get(q.get("id"))
+    if not isinstance(answers, list) or len(answers) != 1 or labels.count(answers[0]) != 1:
+        return None
+    pick = answers[0]
+    # Only the transitive process imperative is ambiguous for the file veto.
+    # Never reinterpret a bare stop, a typed refusal or another negative clause.
+    if _answer_declines(pick, labels):
+        action = re.fullmatch(r"(?i)stop (.+ process(?:es)?)", pick)
+        if not action or _DECLINE_RE.search(action[1]) or _CARVE_OUT_RE.search(action[1]):
+            return None
+    # Keep agent-authored questions and alternatives distinct from the pick.
+    text = json.dumps(
+        {"question": q.get("question"), "options": labels, "selected": pick}, ensure_ascii=False
+    )
+    return ForwardedSelection(response_id, text.replace("<", r"\u003c"))
+
+
 def _ask_words(record: Mapping[str, Any], session_id: str) -> OperatorWords | None:
     """One folded ask record as consent (see :func:`verified_ask` for the bar)."""
     ask_id = str(record.get("ask_id") or "")
-    if str(record.get("status") or "") not in ("answered", "late"):
-        return None
-    surface = str((record.get("answered_by") or {}).get("surface") or "")
-    if surface not in TRUSTED_ASK_SURFACES:
-        return None
-    questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
-    if any(str(q.get("question_id") or "") for q in questions):
-        return None
+    questions = _trusted_questions(record)
     answers = record.get("answers") or {}
     parts: list[str] = []
     approved: list[str] = []
@@ -6985,6 +7043,8 @@ def operator_brief(
                 if custom_type == ASK_RESPONSE_MESSAGE_TYPE:
                     ask_id = str((getattr(message, "details", None) or {}).get("ask_id") or "")
                     if ask_id:
+                        if not direct and not brief.response_id:
+                            brief.response_id = ask_id
                         pointers.append((ask_id, ""))
                     continue
                 kind = _custom_kind(str(custom_type))

@@ -44,6 +44,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from local_operator.tools.search_guard import (
     _DURATION_RE,
@@ -4640,6 +4641,12 @@ class _FunctionDef:
     nested: bool = False
 
 
+class CallReview(StrEnum):
+    """Typed call-level findings. Never infer the category from rendered text."""
+
+    FORWARDED_HELPER = "shell helper forwards arguments to a fixed program with unverified effects"
+
+
 def _function_header(text: str) -> tuple[str, str] | None:
     """``(name, rest)`` when a piece opens a function definition, else ``None``.
 
@@ -6133,6 +6140,43 @@ class _Walker:
             if name in self.functions:
                 self._call_candidates(name, depth)
 
+    def _fixed_forwarder(self, raw_words: list[_RawWord], name: str) -> bool:
+        """Recognize only a direct ``"$dir/bin/tool" … "$@"`` in a called body.
+
+        Compare both the raw command position and the actual expanded head:
+        an unset prefix, a dropped word or a wrapper must not pin dispatch.
+        Bash even permits slash-named functions; keep the conservative walk
+        if one could shadow a path under another reading of the assignments.
+        """
+        if (
+            not self.call_stack
+            or not name.startswith("/")
+            or self.functions_exported
+            or not self.functions
+            # Narrow the speculative walk only when its sole candidate is
+            # the function already on the stack. Never lose another body's
+            # higher-ranked effects, even across ambiguous redefinitions.
+            or list(self.functions.values()) != [[self.call_stack[-1]]]
+            or "/" in self.call_stack[-1].name
+            or name in self.function_aliases
+            or len(raw_words) < 2
+            or any(w.broken for w in raw_words)
+            or len(raw_words[0].parts) != 2
+        ):
+            return False
+        ref, tail = raw_words[0].parts
+        if ref.kind != "pdq" or tail.kind != "dq" or not tail.text.startswith("/"):
+            return False
+        var = ref.text[2:-1] if ref.text.startswith("${") else ref.text[1:]
+        if not _NAME_RE.fullmatch(var):
+            return False
+        value = self.state.env.get(var)
+        if not value or name != value + tail.text or not name.isprintable():
+            return False
+        return raw_words[-1].parts == [_Part("pdq", "$@")] and all(
+            p.kind in ("bare", "sq", "dq") for w in raw_words[1:-1] for p in w.parts
+        )
+
     def _opaque_function_call(
         self,
         raw_words: list[_RawWord],
@@ -6179,6 +6223,11 @@ class _Walker:
             and (command.broken or any(p.kind in ("pbare", "pdq", "sub") for p in command.parts))
         )
         why: str | None = None
+        if dynamic and self._fixed_forwarder(raw_words, name):
+            # Skip only speculative re-entry. The caller still inspects this
+            # program, its operands, redirections and nested commands normally.
+            self.result.opaque_reasons.append(CallReview.FORWARDED_HELPER)
+            return
         if dynamic:
             why = "a command word only known at run time"
         elif name in _OPAQUE_FUNCTION_CALLERS:
