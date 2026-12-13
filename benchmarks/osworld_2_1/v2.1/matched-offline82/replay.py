@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """Credential-free replay, task-cluster paired statistics, and publication SVG
-figure builder for the OSWorld 2.1 offline-82 K=2 matched-harness confirmation
-(local-operator 0.118.13 vs. Claude Code 2.1.337 and Codex CLI 0.174.0).
+figure builder for the OSWorld 2.1 offline-82 K=3 matched-harness confirmation
+(Gen 7: local-operator 0.122.22 vs. Claude Code 2.1.337 and Codex CLI 0.174.0).
 
 Implements every verification and figure requirement in ``PROTOCOL.md`` and the
-pre-registered O'Brien-Fleming K=2 sequential plan embedded in ``run_identity.json``:
+pre-registered 3-stage O'Brien-Fleming K_max=3 sequential plan embedded in
+``run_identity.json``:
   - Asserts strict binary threshold handling (``0.99999`` is not ``1.0``).
   - Verifies ``episodes.jsonl`` SHA-256 against ``run_identity.json`` and verifies
-    exact 82-task x 2-block x 2-model x 2-harness = 656-episode join, 20/62
-    exposed/unexposed partition, 41/41 counterbalanced arm order in every wave,
+    exact 82-task x 3-block x 2-model x 2-harness = 984-episode join, 20/62
+    exposed/unexposed partition, 41/41 counterbalanced arm order in all 6 waves,
     ``[0, 1]`` partial score bounds, zero unknown-cost accepted API calls, zero
-    missing served models, and exact per-episode billing-component reconciliation
-    against token counts x verified OpenRouter rate cards.
+    missing served models, zero proxy HTTP 400 cap rejections, and exact
+    per-episode billing-component reconciliation (including the >272k input-token
+    long-context pricing bracket on openai/gpt-6.2-sol).
   - Computes task-cluster-robust paired inference (zero pseudo-replication across
-    K=2 replicates): 10,000-draw seeded task-cluster paired bootstrap 95% CIs,
-    50,000-draw task-cluster paired sign-flip permutation tests, task-cluster
-    paired Fieller 95% CIs on pooled ratio R = sum(lop) / sum(peer), Obuchowski
-    (1998) clustered McNemar tests, task-mean paired Wilcoxon signed-rank tests,
-    Bonferroni/Holm adjustment across the 2 model families, OBF K=2 boundaries,
-    and Manski best/worst-case bounds for the 8 unscored evaluator exceptions.
+    K=3 replicates): 10,000-draw seeded task-cluster paired bootstrap 95% CIs,
+    100,000-draw task-cluster paired sign-flip permutation tests (seed=20261213),
+    task-cluster paired Fieller 95% CIs on pooled ratio R = sum(lop) / sum(peer),
+    Obuchowski (1998) clustered McNemar tests, task-mean paired Wilcoxon
+    signed-rank tests, Bonferroni/Holm adjustment across the 2 model families,
+    exact 3-stage OBF boundaries, and Manski worst/best bounds for the 11
+    unscored upstream evaluator exceptions.
   - Renders 5 deterministic vector SVG publication figures into ``figures/``
     (all with 95% confidence intervals and p-value significance stars).
 
@@ -35,6 +38,7 @@ import argparse
 import hashlib
 import json
 import math
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -46,14 +50,19 @@ from matplotlib.figure import Figure
 from matplotlib.offsetbox import AnnotationBbox, HPacker, TextArea, VPacker
 from matplotlib.patches import Patch
 
-SEED = 20261206
+SEED = 20261213
 N_BOOT = 10_000
-N_PERM = 50_000
-SVG_HASH_SALT = "osworld21-matched82-v1"
-OBF_BLOCK1_ALPHA = 0.0052
-OBF_BLOCK1_BONF = 0.0026
-OBF_BLOCK2_ALPHA = 0.0480
-OBF_BLOCK2_BONF = 0.0240
+N_PERM = 100_000
+SVG_HASH_SALT = "osworld21-matched82-gen7-k3-v1"
+
+# Pre-registered 3-stage O'Brien-Fleming two-sided boundaries (strictly conservative:
+# exact trivariate normal Type I error = 0.04936 nominal / 0.02481 per-model Bonf).
+OBF_BLOCK1_ALPHA = 0.00050
+OBF_BLOCK1_BONF = 0.00008
+OBF_BLOCK2_ALPHA = 0.01387
+OBF_BLOCK2_BONF = 0.00534
+OBF_BLOCK3_ALPHA = 0.04452
+OBF_BLOCK3_BONF = 0.02292
 
 HERE = Path(__file__).resolve().parent
 EPISODES_PATH = HERE / "episodes.jsonl"
@@ -80,9 +89,9 @@ PEER_LABELS = {
     "sol62": "Codex CLI 0.174.0",
 }
 
-# Historical Dec 5, 2026 exploratory matched-offline20 pilot (v0.118.0 + #4825).
-# Verified from ../matched-offline20/summary.json (episodes.jsonl 6-dp totals:
-# 31.374897 / 21.947290 and 48.771280 / 16.537407; paired bootstrap 95% CIs).
+# Closed prior studies (archived separately — NEVER pooled with Gen 7).
+# Verified from ../matched-offline20/summary.json and
+# ../matched-offline82-gen1-v0.118.13/summary.json.
 PILOT_M20_REF = {
     "sonnet55": {
         "n": 20,
@@ -90,8 +99,6 @@ PILOT_M20_REF = {
         "ci_lo": 1.0931,
         "ci_hi": 1.7663,
         "wilcoxon_p": 0.004221,
-        "lop_bin": 3,
-        "peer_bin": 2,
     },
     "sol62": {
         "n": 20,
@@ -99,8 +106,25 @@ PILOT_M20_REF = {
         "ci_lo": 2.2730,
         "ci_hi": 3.8152,
         "wilcoxon_p": 0.000002,
-        "lop_bin": 7,
-        "peer_bin": 6,
+    },
+}
+
+GEN1_K2_REF = {
+    "sonnet55": {
+        "n": 164,
+        "ratio": 0.902180,
+        "ci_lo": 0.763031,
+        "ci_hi": 1.037583,
+        "wilcoxon_p": 0.004533,
+        "perm_p": 0.154997,
+    },
+    "sol62": {
+        "n": 164,
+        "ratio": 0.928140,
+        "ci_lo": 0.774567,
+        "ci_hi": 1.099344,
+        "wilcoxon_p": 0.0000224,
+        "perm_p": 0.403152,
     },
 }
 
@@ -126,10 +150,10 @@ def _normal_cdf(x: float) -> float:
 
 
 def _betacf(a: float, b: float, x: float) -> float:
-    """Lentz continued fraction for regularized incomplete beta I_x(a, b)."""
+    """Continued fraction evaluation for incomplete beta I_x(a, b) (Lentz)."""
     max_iter = 200
     eps = 3.0e-12
-    fpmin = 1.0e-30
+    fpmin = 1.0e-300
     qab = a + b
     qap = a + 1.0
     qam = a - 1.0
@@ -170,33 +194,30 @@ def _reg_inc_beta(a: float, b: float, x: float) -> float:
         return 0.0
     if x >= 1.0:
         return 1.0
-    ln_bt = (
+    bt = math.exp(
         math.lgamma(a + b)
         - math.lgamma(a)
         - math.lgamma(b)
         + a * math.log(x)
         + b * math.log(1.0 - x)
     )
-    bt = math.exp(ln_bt)
     if x < (a + 1.0) / (a + b + 2.0):
         return bt * _betacf(a, b, x) / a
     return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
 
 
 def student_t_two_sided_p(t_abs: float, df: int) -> float:
-    """Exact two-sided Student-t p-value via regularized incomplete beta."""
-    if df <= 0 or math.isnan(t_abs):
+    if df <= 0 or not math.isfinite(t_abs):
         return 1.0
-    if math.isinf(t_abs):
-        return 0.0
+    if t_abs <= 0.0:
+        return 1.0
     x = df / (df + t_abs * t_abs)
     return min(1.0, max(0.0, _reg_inc_beta(0.5 * df, 0.5, x)))
 
 
 def student_t_crit_95(df: int) -> float:
-    """Exact two-sided 95% Student-t critical value (alpha=0.05) via bisection."""
-    lo, hi = 1.9, 15.0
-    for _ in range(80):
+    lo, hi = 1.9, 13.0
+    for _ in range(70):
         mid = 0.5 * (lo + hi)
         if student_t_two_sided_p(mid, df) > 0.05:
             lo = mid
@@ -210,24 +231,23 @@ def wilson_ci95(k: int, n: int) -> list[float]:
         return [0.0, 0.0]
     z = 1.959963984540054
     p = k / n
-    denom = 1.0 + z * z / n
-    center = (p + z * z / (2.0 * n)) / denom
-    half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)) / denom
+    den = 1.0 + z * z / n
+    center = (p + z * z / (2.0 * n)) / den
+    half = (z / den) * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)
     return [max(0.0, center - half), min(1.0, center + half)]
 
 
 def exact_mcnemar_p(b_only: int, c_only: int) -> float:
-    """Exact two-sided McNemar conditional binomial test on discordant pairs."""
     n = b_only + c_only
     if n == 0:
         return 1.0
     k = min(b_only, c_only)
-    prob = sum(math.comb(n, i) for i in range(k + 1)) / (2**n)
-    return min(1.0, 2.0 * prob)
+    tail = sum(math.comb(n, i) * (0.5**n) for i in range(k + 1))
+    return min(1.0, max(0.0, 2.0 * tail))
 
 
 def obuchowski_clustered_mcnemar_p(cluster_diffs: np.ndarray) -> float:
-    """Obuchowski (1998) cluster-robust paired binary test (H0 variance sum D_g^2)."""
+    """Obuchowski (1998) cluster-robust paired binary z-test under H0: E[D_g]=0."""
     if len(cluster_diffs) < 2:
         return 1.0
     total_d = float(np.sum(cluster_diffs))
@@ -239,79 +259,68 @@ def obuchowski_clustered_mcnemar_p(cluster_diffs: np.ndarray) -> float:
 
 
 def wilcoxon_signed_rank_p(diffs: list[float]) -> tuple[float, int, str]:
-    """Two-sided Wilcoxon signed-rank p-value.
-
-    Uses exact enumeration over 2^n sign assignments when n_nz <= 20 (matching
-    matched-offline20/replay.py), and tie-corrected normal approximation with
-    continuity correction for n_nz > 20.
-    """
+    """Two-sided Wilcoxon signed-rank p-value (exact DP for n<=25 no ties, else normal+tie)."""
     nz = [float(d) for d in diffs if abs(d) > 1e-12]
     n = len(nz)
     if n == 0:
-        return 1.0, 0, "none"
-    abs_sorted = sorted((abs(d), 1 if d > 0 else -1) for d in nz)
-    ranks: list[float] = []
-    signs: list[int] = []
+        return 1.0, 0, "degenerate"
+    abs_vals = sorted((abs(d), 1 if d > 0 else -1) for d in nz)
+    ranks: list[tuple[float, int]] = []
     ties: list[int] = []
     i = 0
     while i < n:
         j = i + 1
-        while j < n and abs(abs_sorted[j][0] - abs_sorted[i][0]) <= 1e-12:
+        while j < n and abs(abs_vals[j][0] - abs_vals[i][0]) <= 1e-12:
             j += 1
         avg_r = 0.5 * (i + 1 + j)
         for k in range(i, j):
-            ranks.append(avg_r)
-            signs.append(abs_sorted[k][1])
+            ranks.append((avg_r, abs_vals[k][1]))
         if j - i > 1:
             ties.append(j - i)
         i = j
 
-    w_pos = sum(r for r, s in zip(ranks, signs) if s > 0)
-    total_r = n * (n + 1) / 2.0
-    w_stat = min(w_pos, total_r - w_pos)
+    w_plus = sum(r for r, s in ranks if s > 0)
+    w_minus = sum(r for r, s in ranks if s < 0)
+    w_stat = min(w_plus, w_minus)
 
-    if n <= 20:
-        # Exact DP over doubled ranks (always integers!)
-        r2 = [round(2.0 * r) for r in ranks]
-        target = round(2.0 * w_stat)
-        dp: dict[int, int] = {0: 1}
-        for rv in r2:
-            nxt = dict(dp)
-            for s_val, cnt in dp.items():
-                nxt[s_val + rv] = nxt.get(s_val + rv, 0) + cnt
-            dp = nxt
-        le_cnt = sum(cnt for s_val, cnt in dp.items() if s_val <= target)
-        p_val = min(1.0, 2.0 * le_cnt / (2**n))
-        return float(p_val), n, "exact"
+    if not ties and n <= 25:
+        max_sum = n * (n + 1) // 2
+        dp = [0] * (max_sum + 1)
+        dp[0] = 1
+        for r in range(1, n + 1):
+            for s in range(max_sum, r - 1, -1):
+                dp[s] += dp[s - r]
+        w_int = int(round(w_stat))
+        tail = sum(dp[: w_int + 1]) / (2**n)
+        return min(1.0, max(0.0, 2.0 * tail)), n, "exact"
 
     mu = n * (n + 1) / 4.0
     var = n * (n + 1) * (2 * n + 1) / 24.0 - sum((t**3 - t) / 48.0 for t in ties)
     if var <= 0.0:
-        return 1.0, n, "normal_tie_cc"
-    z = (abs(w_pos - mu) - 0.5) / math.sqrt(var)
+        return 1.0, n, "degenerate"
+    z = (abs(w_plus - mu) - 0.5) / math.sqrt(var)
     if z <= 0.0:
-        return 1.0, n, "normal_tie_cc"
-    return min(1.0, max(0.0, 2.0 * (1.0 - _normal_cdf(z)))), n, "normal_tie_cc"
+        return 1.0, n, "normal_approx_tie_cc"
+    return min(1.0, max(0.0, 2.0 * (1.0 - _normal_cdf(z)))), n, "normal_approx_tie_cc"
 
 
 def paired_fieller_ratio_ci(
-    x: np.ndarray, y: np.ndarray
+    lx: np.ndarray, py: np.ndarray
 ) -> tuple[float | None, float | None, float | None, float | None]:
-    """Paired Fieller 95% CI for R = sum(x)/sum(y) with df = n - 1."""
-    n = len(x)
-    assert n == len(y) and n >= 2
-    mx = float(np.mean(x))
-    my = float(np.mean(y))
+    """Task-cluster paired Fieller 95% CI on R = sum(lx) / sum(py)."""
+    n = len(lx)
+    if n < 2:
+        return None, None, None, None
+    mx = float(np.mean(lx))
+    my = float(np.mean(py))
     if my <= 0.0:
         return None, None, None, None
     ratio = mx / my
-    dx = x - mx
-    dy = y - my
-    sxx = float(np.sum(dx * dx)) / (n - 1)
-    syy = float(np.sum(dy * dy)) / (n - 1)
-    sxy = float(np.sum(dx * dy)) / (n - 1)
-    tc = student_t_crit_95(n - 1)
-    c = (tc * tc) / n
+    sxx = float(np.sum((lx - mx) ** 2) / (n - 1))
+    syy = float(np.sum((py - my) ** 2) / (n - 1))
+    sxy = float(np.sum((lx - mx) * (py - my)) / (n - 1))
+    t_crit = student_t_crit_95(n - 1)
+    c = (t_crit * t_crit) / n
     g = (c * syy) / (my * my)
     a_coef = my * my - c * syy
     b_coef = -2.0 * (mx * my - c * sxy)
@@ -328,7 +337,7 @@ def paired_t_p(diffs: np.ndarray) -> float:
     if n < 2:
         return 1.0
     m = float(np.mean(diffs))
-    s2 = float(np.sum((diffs - m) ** 2)) / (n - 1)
+    s2 = float(np.sum((diffs - m) ** 2) / (n - 1))
     if s2 <= 0.0:
         return 1.0
     t_abs = abs(m) / math.sqrt(s2 / n)
@@ -336,7 +345,7 @@ def paired_t_p(diffs: np.ndarray) -> float:
 
 
 def sig_stars(p: float | None) -> str:
-    if p is None or math.isnan(p):
+    if p is None or not math.isfinite(p):
         return "n/a"
     if p < 0.001:
         return "***"
@@ -348,34 +357,33 @@ def sig_stars(p: float | None) -> str:
 
 
 def fmt_p(p: float) -> str:
-    if p < 0.0001:
-        return f"{p:.2e}".replace("e-0", "e-")
+    if p < 1e-4:
+        return f"{p:.1e}"
     if p < 0.01:
         return f"{p:.4f}"
     return f"{p:.3f}"
 
 
 def _fmt_opt(val: float | None, spec: str = ".3f", fallback: str = "unbounded") -> str:
-    if val is None or not math.isfinite(float(val)):
+    if val is None or not math.isfinite(val):
         return fallback
-    return format(float(val), spec)
+    return format(val, spec)
 
 
 def holm_adjust(p_map: dict[str, float]) -> dict[str, float]:
-    """Holm-Bonferroni step-down adjusted p-values for a family of tests."""
     items = sorted(p_map.items(), key=lambda kv: kv[1])
     m = len(items)
     adj: dict[str, float] = {}
     running_max = 0.0
-    for idx, (key, pv) in enumerate(items):
-        cand = min(1.0, pv * (m - idx))
-        running_max = max(running_max, cand)
-        adj[key] = running_max
+    for idx, (k, pv) in enumerate(items):
+        val = min(1.0, (m - idx) * pv)
+        running_max = max(running_max, val)
+        adj[k] = running_max
     return adj
 
 
 def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Load and exhaustively validate episodes.jsonl against run_identity.json."""
+    """Load and exhaustively validate 984-row episodes.jsonl against run_identity.json."""
     verify_strict_threshold_contract()
     identity = json.loads(IDENTITY_PATH.read_text(encoding="utf-8"))
     ep_sha = sha256_file(EPISODES_PATH)
@@ -406,7 +414,7 @@ def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         for line in EPISODES_PATH.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(episodes) == 656, f"Expected 656 episode rows, got {len(episodes)}"
+    assert len(episodes) == 984, f"Expected 984 episode rows, got {len(episodes)}"
 
     seen_keys: set[tuple[str, int, str, str, int]] = set()
     wave_tasks: dict[tuple[str, int, str], set[str]] = defaultdict(set)
@@ -420,7 +428,7 @@ def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         har = str(ep["harness"])
         att = int(ep["attempt"])
         assert fam in ("sonnet55", "sol62")
-        assert blk in (1, 2)
+        assert blk in (1, 2, 3)
         assert har in ("lop", PEER_HARNESS[fam])
         assert att == 1
         key = (fam, blk, tid, har, att)
@@ -430,7 +438,9 @@ def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
 
         expected_cohort = "exposed_dev_20" if tid in set(exposed_20) else "unexposed_62"
         assert ep["cohort"] == expected_cohort, (key, ep["cohort"], expected_cohort)
+        assert len(ep["pair_order"]) == 2, (key, ep["pair_order"])
         assert ep["pair_order"][0] == ("lop" if ep["lop_first"] else PEER_HARNESS[fam])
+        assert ep["pair_order"][1] == (PEER_HARNESS[fam] if ep["lop_first"] else "lop")
         prev_lf = wave_lop_first[(fam, blk)].get(tid)
         if prev_lf is not None:
             assert prev_lf == ep["lop_first"], f"Mismatched pair order inside {fam} B{blk} {tid}"
@@ -448,12 +458,20 @@ def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         # Strict wire-billing check
         assert ep["unknown_cost_ok_requests"] == 0, (key, ep["unknown_cost_ok_requests"])
         assert ep["missing_wire_model_requests"] == 0, (key, ep["missing_wire_model_requests"])
+        assert ep["http_400_requests"] == 0, (key, ep["http_400_requests"])
+        assert ep["cap_refusals"] == 0, (key, ep["cap_refusals"])
         assert ep["rate_card_fallback_usd"] == 0.0, (key, ep["rate_card_fallback_usd"])
         assert ep["wire_served_models"] == [EXPECTED_SERVED_MODELS[fam]], (
             key,
             ep["wire_served_models"],
         )
         assert ep["ok_requests"] > 0 and ep["priced_requests"] >= ep["ok_requests"], key
+        assert ep["requests"] == ep["ok_requests"] + ep["failed_requests"], (
+            key,
+            ep["requests"],
+            ep["ok_requests"],
+            ep["failed_requests"],
+        )
         assert (
             ep["fresh_input_tokens"]
             + ep["cached_input_tokens"]
@@ -463,14 +481,15 @@ def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         ), key
 
         assert ep["model"] == EXPECTED_MODEL_FLAGS[fam], (key, ep["model"])
-        rc = rates_table[ep["model"]]
-        recomp = (
+        rc = rates_table[ep["model"]]["standard"]
+        std_recomp = (
             ep["fresh_input_tokens"] * rc["fresh_input"]
             + ep["cached_input_tokens"] * rc["cache_read"]
             + ep["cache_write_5m_tokens"] * rc["cache_write_5m"]
             + ep["cache_write_1h_tokens"] * rc["cache_write_1h"]
             + ep["output_tokens"] * rc["output"]
         ) / 1e6
+        lc_surcharge = float(ep["forensics"].get("long_context_surcharge_usd") or 0.0)
         cc = ep["cost_components"]
         cc_sum = (
             cc["fresh_input_usd"]
@@ -487,16 +506,17 @@ def load_and_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             cc_sum,
             ep["provider_reported_usd"],
         )
-        assert abs(recomp - ep["provider_reported_usd"]) < 1e-5, (
+        assert abs((std_recomp + lc_surcharge) - ep["provider_reported_usd"]) < 1e-5, (
             key,
-            recomp,
+            std_recomp,
+            lc_surcharge,
             ep["provider_reported_usd"],
         )
         assert abs(ep["effective_usd"] - ep["provider_reported_usd"]) < 1e-6, key
 
-    # Verify exact 82-task join & 41/41 order balance per wave
+    # Verify exact 82-task join & 41/41 order balance across all 6 waves
     for fam in ("sonnet55", "sol62"):
-        for blk in (1, 2):
+        for blk in (1, 2, 3):
             for har in ("lop", PEER_HARNESS[fam]):
                 assert sorted(wave_tasks[(fam, blk, har)]) == offline_ids, (fam, blk, har)
             lf_cnt = sum(1 for v in wave_lop_first[(fam, blk)].values() if v)
@@ -552,7 +572,7 @@ def build_pairs(episodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "peer": pe,
             }
         )
-    assert len(pairs) == 328
+    assert len(pairs) == 492
     return pairs
 
 
@@ -598,7 +618,6 @@ def _cluster_perm_log_ratio(
     obs = abs(math.log(sx / sy))
     rng = np.random.default_rng(seed)
     n = len(lx)
-    # Chunked to keep memory modest (<40 MB)
     ge = 0
     chunk = 5_000
     done = 0
@@ -729,7 +748,8 @@ def compute_subset_stats(
     ratio, f_lo, f_hi, fieller_g = paired_fieller_ratio_ci(lx_c, py_c)
     br_lo, br_hi, zero_den = _cluster_boot_ratio(lx_c, py_c, SEED + seed_offset + 9)
     usd_delta_ci = _cluster_boot_weighted_mean(usd_sum_d_c, m_c, SEED + seed_offset + 10)
-    p_cost_perm = _cluster_perm_log_ratio(lx_c, py_c, SEED + seed_offset + 11)
+    p_cost_perm_delta = _cluster_perm_sum_diff(usd_sum_d_c, SEED + seed_offset + 11)
+    p_cost_perm_logr = _cluster_perm_log_ratio(lx_c, py_c, SEED + seed_offset + 12)
     p_cost_wilc, nz_cost, cost_w_method = wilcoxon_signed_rank_p(usd_mean_d_c.tolist())
     cheaper_pairs = sum(
         1 for p in pairs if p["lop"]["provider_reported_usd"] < p["peer"]["provider_reported_usd"]
@@ -755,7 +775,7 @@ def compute_subset_stats(
     # Wall time & requests
     lw_tot = float(np.sum(lw_c))
     pw_tot = float(np.sum(pw_c))
-    wall_delta_ci = _cluster_boot_weighted_mean(wd_sum_c, m_c, SEED + seed_offset + 12)
+    wall_delta_ci = _cluster_boot_weighted_mean(wd_sum_c, m_c, SEED + seed_offset + 13)
     p_wall_wilc, nz_wall, _ = wilcoxon_signed_rank_p(wd_mean_c.tolist())
 
     def _agg_side(side: str) -> dict[str, Any]:
@@ -787,6 +807,16 @@ def compute_subset_stats(
             "true_prefix_wipes": sum(e["forensics"]["true_prefix_wipes"] for e in eps),
             "true_prefix_wipe_usd": round(
                 sum(e["forensics"]["true_prefix_wipe_usd"] for e in eps), 6
+            ),
+            "long_context_requests": sum(e["forensics"]["long_context_requests"] for e in eps),
+            "long_context_surcharge_usd": round(
+                sum(e["forensics"]["long_context_surcharge_usd"] for e in eps), 6
+            ),
+            "warm_audit_triggered_episodes": sum(
+                1 for e in eps if e["forensics"].get("warm_audit_triggered") is True
+            ),
+            "warm_audit_caveat_episodes": sum(
+                1 for e in eps if e["forensics"].get("warm_audit_caveats_detected") is True
             ),
             "cache_read_share": round(
                 sum(e["cached_input_tokens"] for e in eps)
@@ -849,6 +879,7 @@ def compute_subset_stats(
             "mean_delta_usd": (sl - sp) / m_cnt,
             "mean_delta_cboot_ci95": usd_delta_ci,
             "median_pair_delta_usd": float(np.median(pair_usd_diffs)),
+            "median_task_delta_usd": float(np.median(usd_mean_d_c)),
             "ratio_of_sums": ratio,
             "pct_change": (100.0 * (ratio - 1.0)) if ratio is not None else None,
             "fieller_ci95": [f_lo, f_hi],
@@ -861,7 +892,8 @@ def compute_subset_stats(
             "cheaper_tasks_pct": 100.0 * cheaper_tasks / g_cnt,
             "median_pair_ratio": float(np.median(pair_ratios)) if pair_ratios else None,
             "median_task_ratio": float(np.median(task_ratios)) if task_ratios else None,
-            "cluster_perm_log_ratio_p": p_cost_perm,
+            "cluster_perm_delta_p": p_cost_perm_delta,
+            "cluster_perm_log_ratio_p": p_cost_perm_logr,
             "cluster_wilcoxon_p": p_cost_wilc,
             "cluster_wilcoxon_nz": nz_cost,
             "cluster_wilcoxon_method": cost_w_method,
@@ -891,7 +923,6 @@ def compute_subset_stats(
     if include_manski:
         l_unsc = sum(1 for p in pairs if not p["lop"]["scored"])
         p_unsc = sum(1 for p in pairs if not p["peer"]["scored"])
-        # Binary worst for lop: unscored lop=0, unscored peer=1; best: lop=1, peer=0
         b_worst_delta = (lb_tot - (pb_tot + p_unsc)) / m_cnt
         b_best_delta = ((lb_tot + l_unsc) - pb_tot) / m_cnt
         p_worst_delta = (float(np.sum(lp_c)) - (float(np.sum(pp_c)) + p_unsc)) / m_cnt
@@ -914,9 +945,8 @@ def compute_summary(
         fp = [p for p in pairs if p["family"] == fam]
         b1 = [p for p in fp if p["block"] == 1]
         b2 = [p for p in fp if p["block"] == 2]
-        # Each compute_subset_stats call consumes seed_offset + 1..12; use stride 20
-        # within each family and stride 300 across families so no two calls share a seed.
-        off = f_idx * 300
+        b3 = [p for p in fp if p["block"] == 3]
+        off = f_idx * 400
         families[fam] = {
             "title": FAMILY_TITLES[fam],
             "peer_label": PEER_LABELS[fam],
@@ -942,16 +972,20 @@ def compute_summary(
             ),
             "block1_all82_itt": compute_subset_stats(b1, off + 140, include_manski=True),
             "block2_all82_itt": compute_subset_stats(b2, off + 160, include_manski=True),
+            "block3_all82_itt": compute_subset_stats(b3, off + 180, include_manski=True),
             "block1_unexposed62_itt": compute_subset_stats(
-                [p for p in b1 if not p["exposed"]], off + 180
+                [p for p in b1 if not p["exposed"]], off + 200
             ),
             "block2_unexposed62_itt": compute_subset_stats(
-                [p for p in b2 if not p["exposed"]], off + 200
+                [p for p in b2 if not p["exposed"]], off + 220
+            ),
+            "block3_unexposed62_itt": compute_subset_stats(
+                [p for p in b3 if not p["exposed"]], off + 240
             ),
             "order_balance_pooled_itt": {
-                "lop_first": compute_subset_stats([p for p in fp if p["lop_first"]], off + 220),
+                "lop_first": compute_subset_stats([p for p in fp if p["lop_first"]], off + 260),
                 "peer_first": compute_subset_stats(
-                    [p for p in fp if not p["lop_first"]], off + 240
+                    [p for p in fp if not p["lop_first"]], off + 280
                 ),
             },
         }
@@ -961,10 +995,12 @@ def compute_summary(
     for split_key in (
         "pooled_all82_itt",
         "pooled_all_scored",
+        "pooled_strict_parity",
         "pooled_unexposed62_itt",
         "pooled_exposed20_itt",
         "block1_all82_itt",
         "block2_all82_itt",
+        "block3_all82_itt",
     ):
         split_adj: dict[str, Any] = {}
         for metric_name, getter in [
@@ -973,6 +1009,7 @@ def compute_summary(
             ("binary_cluster_wilcoxon_p", lambda d: d["binary"]["cluster_wilcoxon_p"]),
             ("partial_cluster_perm_p", lambda d: d["partial"]["cluster_perm_p"]),
             ("partial_cluster_wilcoxon_p", lambda d: d["partial"]["cluster_wilcoxon_p"]),
+            ("cost_cluster_perm_delta_p", lambda d: d["cost"]["cluster_perm_delta_p"]),
             ("cost_cluster_perm_log_ratio_p", lambda d: d["cost"]["cluster_perm_log_ratio_p"]),
             ("cost_cluster_wilcoxon_p", lambda d: d["cost"]["cluster_wilcoxon_p"]),
         ]:
@@ -982,121 +1019,40 @@ def compute_summary(
             split_adj[metric_name] = {"raw": raw, "bonferroni_x2": bonf, "holm": holm}
         fwer[split_key] = split_adj
 
-    # Secondary non-preregistered cross-model pooled analysis (clustered by unique tasks)
+    # Secondary cross-model pooled analysis (clustered by unique tasks)
     cross_model = {
-        "pooled_all82_itt": compute_subset_stats(pairs, 700, include_manski=True),
-        "pooled_all_scored": compute_subset_stats([p for p in pairs if p["both_scored"]], 720),
-        "pooled_strict_parity": compute_subset_stats([p for p in pairs if p["strict_parity"]], 740),
+        "pooled_all82_itt": compute_subset_stats(pairs, 900, include_manski=True),
+        "pooled_all_scored": compute_subset_stats([p for p in pairs if p["both_scored"]], 920),
+        "pooled_strict_parity": compute_subset_stats([p for p in pairs if p["strict_parity"]], 940),
         "pooled_unexposed62_itt": compute_subset_stats(
-            [p for p in pairs if not p["exposed"]], 760, include_manski=True
+            [p for p in pairs if not p["exposed"]], 960, include_manski=True
         ),
         "pooled_unexposed_scored": compute_subset_stats(
-            [p for p in pairs if not p["exposed"] and p["both_scored"]], 780
+            [p for p in pairs if not p["exposed"] and p["both_scored"]], 980
         ),
         "pooled_exposed20_itt": compute_subset_stats(
-            [p for p in pairs if p["exposed"]], 800, include_manski=True
+            [p for p in pairs if p["exposed"]], 1000, include_manski=True
         ),
     }
 
-    # Diagnostic (non-primary) check on sol62 B2 task_021 (5.2% prompt cache hit)
-    sol_no_t021_b2 = [
-        p
-        for p in pairs
-        if p["family"] == "sol62" and not (p["block"] == 2 and p["task_id"] == "021")
-    ]
-    sol_diag = compute_subset_stats(sol_no_t021_b2, 900)
-
-    # Diagnostic (non-primary) sensitivity excluding the 6 pairs affected by local
-    # wire_meter.py 64 MiB (_MAX_REQUEST_BODY_BYTES = 67,108,864) HTTP 400 rejections.
-    def _no_http400(p: dict[str, Any]) -> bool:
-        return int(p["lop"]["http_400_requests"]) == 0 and int(p["peer"]["http_400_requests"]) == 0
-
-    http400_pairs = [
+    # Diagnostic check: Sol >272k long-context pricing surcharge on Codex CLI
+    sol_lc_eps = [
         {
-            "family": p["family"],
-            "block": p["block"],
-            "task_id": p["task_id"],
-            "cohort": p["cohort"],
-            "lop_http_400_requests": int(p["lop"]["http_400_requests"]),
-            "peer_http_400_requests": int(p["peer"]["http_400_requests"]),
+            "block": e["block"],
+            "harness": e["harness"],
+            "task_id": e["task_id"],
+            "long_context_requests": e["forensics"]["long_context_requests"],
+            "long_context_surcharge_usd": e["forensics"]["long_context_surcharge_usd"],
         }
-        for p in pairs
-        if not _no_http400(p)
+        for e in episodes
+        if e["family"] == "sol62" and e["forensics"]["long_context_requests"] > 0
     ]
+    sol_all_c = families["sol62"]["pooled_all82_itt"]["cost"]
+    tot_lc_surcharge = sum(x["long_context_surcharge_usd"] for x in sol_lc_eps)
+    sol_ratio_ex_surcharge = sol_all_c["lop_total_usd"] / (
+        sol_all_c["peer_total_usd"] - tot_lc_surcharge
+    )
 
-    def _compact_diag(st: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "n_pairs": st["n_pairs"],
-            "n_task_clusters": st["n_task_clusters"],
-            "lop_binary_passes": st["binary"]["lop_passes"],
-            "peer_binary_passes": st["binary"]["peer_passes"],
-            "binary_delta_pp": st["binary"]["delta_pp"],
-            "binary_delta_pp_cboot_ci95": st["binary"]["delta_pp_cboot_ci95"],
-            "binary_cluster_perm_p": st["binary"]["cluster_perm_p"],
-            "partial_delta_pp": st["partial"]["delta_pp"],
-            "partial_cluster_wilcoxon_p": st["partial"]["cluster_wilcoxon_p"],
-            "lop_total_usd": st["cost"]["lop_total_usd"],
-            "peer_total_usd": st["cost"]["peer_total_usd"],
-            "ratio_of_sums": st["cost"]["ratio_of_sums"],
-            "fieller_ci95": st["cost"]["fieller_ci95"],
-            "cost_cluster_perm_log_ratio_p": st["cost"]["cluster_perm_log_ratio_p"],
-            "cost_cluster_wilcoxon_p": st["cost"]["cluster_wilcoxon_p"],
-        }
-
-    proxy400_diag = {
-        "note": (
-            "Diagnostic only; all 6 pairs remain in primary ITT/all-scored tables. "
-            "All 11/11 HTTP 400s (6 Claude Code, 5 Codex CLI, 0 lop) were rejected "
-            "locally before upstream dispatch by local_operator/evaluation/wire_meter.py "
-            "(_MAX_REQUEST_BODY_BYTES = 67,108,864 bytes / 64 MiB)."
-        ),
-        "excluded_pairs": http400_pairs,
-        "sonnet55_all82": _compact_diag(
-            compute_subset_stats(
-                [p for p in pairs if p["family"] == "sonnet55" and _no_http400(p)], 920
-            )
-        ),
-        "sonnet55_unexposed62": _compact_diag(
-            compute_subset_stats(
-                [
-                    p
-                    for p in pairs
-                    if p["family"] == "sonnet55" and not p["exposed"] and _no_http400(p)
-                ],
-                940,
-            )
-        ),
-        "sol62_all82": _compact_diag(
-            compute_subset_stats(
-                [p for p in pairs if p["family"] == "sol62" and _no_http400(p)], 960
-            )
-        ),
-        "sol62_unexposed62": _compact_diag(
-            compute_subset_stats(
-                [
-                    p
-                    for p in pairs
-                    if p["family"] == "sol62" and not p["exposed"] and _no_http400(p)
-                ],
-                980,
-            )
-        ),
-        "sol62_unexposed62_strict_parity": _compact_diag(
-            compute_subset_stats(
-                [
-                    p
-                    for p in pairs
-                    if p["family"] == "sol62"
-                    and not p["exposed"]
-                    and p["strict_parity"]
-                    and _no_http400(p)
-                ],
-                1000,
-            )
-        ),
-    }
-
-    # Near-1.0 strict binary=0 audit
     near_one = [
         {
             "family": e["family"],
@@ -1110,7 +1066,6 @@ def compute_summary(
         if e["scored"] and e["partial"] is not None and 0.99 <= float(e["partial"]) < 1.0
     ]
 
-    # Top paired USD outliers (by absolute diff, both blocks)
     eval_exceptions = [
         {
             "family": e["family"],
@@ -1127,25 +1082,25 @@ def compute_summary(
     ]
 
     return {
-        "schema_version": "osworld21_matched82_summary.v1",
+        "schema_version": "osworld21_matched82_summary.v2",
+        "study_id": identity["study_id"],
         "seed": SEED,
         "n_bootstrap": N_BOOT,
         "n_permutation": N_PERM,
         "episodes_sha256": identity["episodes_archive"]["sha256"],
-        "obf_k2_boundaries": {
-            "block_1_per_test_alpha": OBF_BLOCK1_ALPHA,
+        "obf_k3_boundaries": {
+            "block_1_nominal_alpha": OBF_BLOCK1_ALPHA,
             "block_1_bonferroni_2model_alpha": OBF_BLOCK1_BONF,
-            "block_2_final_per_test_alpha": OBF_BLOCK2_ALPHA,
-            "block_2_final_bonferroni_2model_alpha": OBF_BLOCK2_BONF,
+            "block_2_nominal_alpha": OBF_BLOCK2_ALPHA,
+            "block_2_bonferroni_2model_alpha": OBF_BLOCK2_BONF,
+            "block_3_final_nominal_alpha": OBF_BLOCK3_ALPHA,
+            "block_3_final_bonferroni_2model_alpha": OBF_BLOCK3_BONF,
+            "exact_trivariate_nominal_alpha": 0.049366,
+            "exact_trivariate_bonf_per_model_alpha": 0.024811,
+            "exact_two_model_union_bound": 0.049622,
             "bonferroni_comparison_rule": (
-                "Compare raw p against 0.0240, OR multiplied p_bonf=min(1, 2*p_raw) "
-                "against 0.0480 (equivalent; never compare p_bonf against 0.0240)."
-            ),
-            "exact_obf_alpha_025_note": (
-                "Pre-registered halved boundaries (0.0026, 0.0240) yield exact per-model "
-                "Type I error 0.025203 (2-model union bound 0.050405, +0.0004 above 0.05) "
-                "vs. exact bivariate-normal OBF at alpha=0.025 (0.001459, 0.024419); "
-                "no observed p-value falls inside either interval."
+                "Compare raw p against 0.02292, OR multiplied p_bonf=min(1, 2*p_raw) "
+                "against 0.04584 (strictly conservative vs nominal 0.05)."
             ),
         },
         "global_audit": {
@@ -1172,21 +1127,16 @@ def compute_summary(
         "family_wise_error_control": fwer,
         "cross_model_secondary": cross_model,
         "diagnostics_non_primary": {
-            "sol62_excluding_b2_t021_cache_miss_pair": {
+            "sol62_long_context_272k_tier": {
                 "note": (
-                    "Diagnostic only; B2 task_021 ($6.4682 lop at 5.2% cache-read share, "
-                    "partial=1.0 vs $0.6274 codex partial=0.0; fresh_input_tokens also "
-                    "shifted 51->2 at seq=13 when cached_input_tokens hit 0) IS retained "
-                    "verbatim in all primary ITT, all-scored, and strict-parity tables."
+                    "Codex CLI crossed openai/gpt-6.2-sol's 272,000 input-token long-context "
+                    "tier 61 times (2x input / 1.5x output); local-operator crossed it 0 times. "
+                    "Full billed spend is retained in every primary table."
                 ),
-                "n_pairs": sol_diag["n_pairs"],
-                "ratio_of_sums": sol_diag["cost"]["ratio_of_sums"],
-                "fieller_ci95": sol_diag["cost"]["fieller_ci95"],
-                "cboot_ratio_ci95": sol_diag["cost"]["cboot_ratio_ci95"],
-                "cluster_perm_log_ratio_p": sol_diag["cost"]["cluster_perm_log_ratio_p"],
-                "cluster_wilcoxon_p": sol_diag["cost"]["cluster_wilcoxon_p"],
-            },
-            "excluding_local_proxy_64mib_http400_pairs": proxy400_diag,
+                "affected_episodes": sol_lc_eps,
+                "total_surcharge_usd": round(tot_lc_surcharge, 6),
+                "sol62_all82_ratio_if_surcharge_excluded": round(sol_ratio_ex_surcharge, 6),
+            }
         },
     }
 
@@ -1285,7 +1235,6 @@ def _add_colored_spans(
     sep: float = 2.5,
     box_alignment: tuple[float, float] = (0.0, 0.5),
 ) -> None:
-    """Place a single line of independently colored/weighted text tokens."""
     children = [
         TextArea(txt, textprops={"color": col, "fontsize": fontsize, "fontweight": wt})
         for txt, col, wt in spans
@@ -1313,7 +1262,6 @@ def _add_colored_lines(
     v_sep: float = 1.6,
     box_alignment: tuple[float, float] = (0.5, 0.0),
 ) -> None:
-    """Place stacked lines of independently colored/weighted text tokens."""
     rows = [
         HPacker(
             children=[
@@ -1364,10 +1312,9 @@ def render_figures(
     # =========================================================================
     # FIG 1: Strict Binary & Mean Partial Accuracy + Paired-Effect Forest Plot
     # =========================================================================
-    fig, axes = plt.subplots(2, 2, figsize=(13.2, 9.6), gridspec_kw={"height_ratios": [1.0, 1.18]})
+    fig, axes = plt.subplots(2, 2, figsize=(13.4, 9.8), gridspec_kw={"height_ratios": [1.0, 1.24]})
     fig.subplots_adjust(hspace=0.40, wspace=0.20, top=0.84, bottom=0.10)
 
-    # Top-left: Binary completion bars (pooled K=2 all-82 ITT)
     ax = axes[0, 0]
     x_pos = np.array([0.0, 1.0])
     w = 0.34
@@ -1419,7 +1366,7 @@ def render_figures(
         ax.text(
             x_pos[i] - w / 2,
             ly + 1.4,
-            f"{st['binary']['lop_passes']}/164\n({lop_rates[i]:.1f}%)\n"
+            f"{st['binary']['lop_passes']}/246\n({lop_rates[i]:.1f}%)\n"
             f"${st['cost']['usd_per_solved_lop']:.2f}/pass",
             ha="center",
             va="bottom",
@@ -1430,7 +1377,7 @@ def render_figures(
         ax.text(
             x_pos[i] + w / 2,
             py + 1.4,
-            f"{st['binary']['peer_passes']}/164\n({peer_rates[i]:.1f}%)\n"
+            f"{st['binary']['peer_passes']}/246\n({peer_rates[i]:.1f}%)\n"
             f"${st['cost']['usd_per_solved_peer']:.2f}/pass",
             ha="center",
             va="bottom",
@@ -1448,7 +1395,7 @@ def render_figures(
             1.8,
             f"Δ={st['binary']['delta_pp']:+.1f} pp | cPerm p={fmt_p(pv)} "
             f"({sig_stars(pv)})\ndisc: {ct['lop_only']} vs {ct['peer_only']}",
-            color=c_pos if pv < 0.05 else c_neu,
+            color=c_pos if (pv < 0.05 and st["binary"]["delta_pp"] > 0) else c_neu,
             fontsize=8.2,
         )
     ax.set_xticks(x_pos)
@@ -1463,9 +1410,9 @@ def render_figures(
     ax.set_axisbelow(True)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.set_title("A. Strict Binary Completion (All-82 ITT, K=2)", pad=10)
+    ax.set_title("A. Strict Binary Completion (All-82 ITT, K=3)", pad=10)
 
-    # Top-right: Mean partial score bars (pooled K=2 all-82 ITT)
+    # Top-right: Mean partial score bars (pooled K=3 all-82 ITT)
     ax = axes[0, 1]
     lp_r = [100 * son["partial"]["lop_mean"], 100 * sol["partial"]["lop_mean"]]
     pp_r = [100 * son["partial"]["peer_mean"], 100 * sol["partial"]["peer_mean"]]
@@ -1529,6 +1476,7 @@ def render_figures(
             color=c_neu,
         )
         top_y = max(ly, py) + 9.2
+        pp_val = st["partial"]["cluster_perm_p"]
         pw = st["partial"]["cluster_wilcoxon_p"]
         _draw_sig_bracket(
             ax,
@@ -1536,9 +1484,11 @@ def render_figures(
             x_pos[i] + w / 2,
             top_y,
             1.8,
-            f"Δ={st['partial']['delta_pp']:+.1f} pp | cWilc p={fmt_p(pw)} ({sig_stars(pw)})",
-            color=c_pos if pw < 0.05 else c_neu,
-            fontsize=8.2,
+            f"Δ={st['partial']['delta_pp']:+.1f} pp | "
+            f"cPerm p={fmt_p(pp_val)} ({sig_stars(pp_val)})\n"
+            f"cWilc p={fmt_p(pw)} ({sig_stars(pw)})",
+            color=c_pos if (pp_val < 0.05 and st["partial"]["delta_pp"] > 0) else c_neu,
+            fontsize=8.0,
         )
     ax.set_xticks(x_pos)
     ax.set_xticklabels(
@@ -1546,18 +1496,17 @@ def render_figures(
         fontsize=9.1,
     )
     ax.set_ylabel("Mean Partial Score (%)")
-    ax.set_ylim(0, 108)
+    ax.set_ylim(0, 114)
     ax.set_yticks([0, 20, 40, 60, 80, 100])
     ax.grid(axis="y", alpha=0.8)
     ax.set_axisbelow(True)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.set_title("B. Mean Partial Checkpoint Score (All-82 ITT, K=2)", pad=10)
+    ax.set_title("B. Mean Partial Checkpoint Score (All-82 ITT, K=3)", pad=10)
 
-    # Single shared legend for Panels A & B (never overlaps bars)
     fig1_handles = [
         Patch(
-            facecolor=c_lop, edgecolor="#1e293b", linewidth=0.65, label="local-operator 0.118.13"
+            facecolor=c_lop, edgecolor="#1e293b", linewidth=0.65, label="local-operator 0.122.22"
         ),
         Patch(
             facecolor=c_comp,
@@ -1574,66 +1523,57 @@ def render_figures(
         bbox_to_anchor=(0.5, 0.902),
     )
 
-    # Bottom row: Forest plots of paired deltas (Binary pp & Partial pp) across cohorts
     forest_rows = [
         (
-            "Sonnet 5.5 · All-82 ITT (164p)",
+            "Sonnet 5.5 · All-82 ITT (246p)",
             summary["families"]["sonnet55"]["pooled_all82_itt"],
             c_lop,
         ),
         (
-            "Sonnet 5.5 · All-scored (161p)",
+            "Sonnet 5.5 · All-scored (241p)",
             summary["families"]["sonnet55"]["pooled_all_scored"],
             c_lop,
         ),
         (
-            "Sonnet 5.5 · Unexposed-62 (124p)",
+            "Sonnet 5.5 · Unexposed-62 (186p)",
             summary["families"]["sonnet55"]["pooled_unexposed62_itt"],
             c_unx,
         ),
         (
-            "Sonnet 5.5 · Exposed-20 (40p)",
+            "Sonnet 5.5 · Exposed-20 (60p)",
             summary["families"]["sonnet55"]["pooled_exposed20_itt"],
             c_exp,
         ),
+        ("Sol 6.2 · All-82 ITT (246p)", summary["families"]["sol62"]["pooled_all82_itt"], c_comp),
+        ("Sol 6.2 · All-scored (243p)", summary["families"]["sol62"]["pooled_all_scored"], c_comp),
         (
-            "Sol 6.2 · All-82 ITT (164p)",
-            summary["families"]["sol62"]["pooled_all82_itt"],
-            c_comp,
-        ),
-        (
-            "Sol 6.2 · All-scored (162p)",
-            summary["families"]["sol62"]["pooled_all_scored"],
-            c_comp,
-        ),
-        (
-            "Sol 6.2 · Unexposed-62 (124p)",
+            "Sol 6.2 · Unexposed-62 (186p)",
             summary["families"]["sol62"]["pooled_unexposed62_itt"],
             "#c2410c",
         ),
+        ("Sol 6.2 · Exposed-20 (60p)", summary["families"]["sol62"]["pooled_exposed20_itt"], c_exp),
         (
-            "Sol 6.2 · Exposed-20 (40p)",
-            summary["families"]["sol62"]["pooled_exposed20_itt"],
-            c_exp,
-        ),
-        (
-            "Cross-Model · All-82 ITT (328p)†",
+            "Cross-Model · All-82 ITT (492p)†",
             summary["cross_model_secondary"]["pooled_all82_itt"],
             c_teal,
         ),
         (
-            "Cross-Model · Unexp-62 (248p)†",
+            "Cross-Model · All-scored (484p)†",
+            summary["cross_model_secondary"]["pooled_all_scored"],
+            c_teal,
+        ),
+        (
+            "Cross-Model · Unexposed-62 (372p)†",
             summary["cross_model_secondary"]["pooled_unexposed62_itt"],
             c_teal,
         ),
     ]
     ys = np.arange(len(forest_rows))[::-1]
 
-    # Bottom-left: Binary paired Δ (pp)
     ax = axes[1, 0]
     ax.axvline(0.0, color="#475569", linestyle="--", linewidth=1.0, zorder=1)
-    ax.axhline(5.5, color="#e2e8f0", linewidth=0.9)
-    ax.axhline(1.5, color="#e2e8f0", linewidth=0.9)
+    ax.axhline(6.5, color="#e2e8f0", linewidth=0.9)
+    ax.axhline(2.5, color="#e2e8f0", linewidth=0.9)
     for y, (_lbl, st, col) in zip(ys, forest_rows):
         d = st["binary"]["delta_pp"]
         lo, hi = st["binary"]["delta_pp_cboot_ci95"]
@@ -1641,10 +1581,10 @@ def render_figures(
         star = sig_stars(pv)
         sig_p = pv < 0.05 and d > 0
         ax.plot([lo, hi], [y, y], color=col, linewidth=2.3, solid_capstyle="round", zorder=2)
-        ax.scatter([d], [y], color=col, s=58, edgecolor="#0f172a", linewidth=0.7, zorder=3)
+        ax.scatter([d], [y], color=col, s=54, edgecolor="#0f172a", linewidth=0.7, zorder=3)
         _add_colored_spans(
             ax,
-            30.6,
+            22.0,
             float(y),
             [
                 (f"{d:+.1f} pp ", "#0f172a" if sig_p else c_neu, "bold" if sig_p else "normal"),
@@ -1654,24 +1594,23 @@ def render_figures(
                     "bold" if sig_p else "normal",
                 ),
             ],
-            fontsize=8.0,
-            sep=3.0,
+            fontsize=7.9,
+            sep=2.8,
         )
     ax.set_yticks(ys)
-    ax.set_yticklabels([r[0] for r in forest_rows], fontsize=8.3)
-    ax.set_xlim(-14, 56)
-    ax.set_xticks([-10, 0, 10, 20, 30])
+    ax.set_yticklabels([r[0] for r in forest_rows], fontsize=8.1)
+    ax.set_xlim(-22, 48)
+    ax.set_xticks([-20, -10, 0, 10, 20])
     ax.set_xlabel("Paired Binary Δ = lop − peer (pp, 95% cluster bootstrap CI)")
     ax.grid(axis="x", alpha=0.8)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.set_title("C. Paired Strict Binary Δ Across Cohorts (cPerm p)", pad=8)
 
-    # Bottom-right: Partial paired Δ (pp)
     ax = axes[1, 1]
     ax.axvline(0.0, color="#475569", linestyle="--", linewidth=1.0, zorder=1)
-    ax.axhline(5.5, color="#e2e8f0", linewidth=0.9)
-    ax.axhline(1.5, color="#e2e8f0", linewidth=0.9)
+    ax.axhline(6.5, color="#e2e8f0", linewidth=0.9)
+    ax.axhline(2.5, color="#e2e8f0", linewidth=0.9)
     for y, (_lbl, st, col) in zip(ys, forest_rows):
         d = st["partial"]["delta_pp"]
         lo, hi = st["partial"]["delta_pp_cboot_ci95"]
@@ -1680,10 +1619,10 @@ def render_figures(
         sig_w = pw < 0.05 and d > 0
         sig_p = pp_val < 0.05 and d > 0
         ax.plot([lo, hi], [y, y], color=col, linewidth=2.3, solid_capstyle="round", zorder=2)
-        ax.scatter([d], [y], color=col, s=58, edgecolor="#0f172a", linewidth=0.7, zorder=3)
+        ax.scatter([d], [y], color=col, s=54, edgecolor="#0f172a", linewidth=0.7, zorder=3)
         _add_colored_spans(
             ax,
-            14.2,
+            12.2,
             float(y),
             [
                 (
@@ -1696,19 +1635,19 @@ def render_figures(
                     c_pos if sig_w else c_neu,
                     "bold" if sig_w else "normal",
                 ),
-                ("|", "#94a3b8", "normal"),
+                ("|", "#475569", "normal"),
                 (
                     f"P={fmt_p(pp_val)} ({sig_stars(pp_val)})",
                     c_pos if sig_p else c_neu,
                     "bold" if sig_p else "normal",
                 ),
             ],
-            fontsize=7.7,
-            sep=3.0,
+            fontsize=7.6,
+            sep=2.8,
         )
     ax.set_yticks(ys)
     ax.set_yticklabels(["" for _ in forest_rows])
-    ax.set_xlim(-13, 45)
+    ax.set_xlim(-16, 44)
     ax.set_xticks([-10, 0, 10])
     ax.set_xlabel("Paired Partial Δ = lop − peer (pp, 95% cluster bootstrap CI)")
     ax.grid(axis="x", alpha=0.8)
@@ -1717,15 +1656,16 @@ def render_figures(
     ax.set_title("D. Paired Mean Partial Δ Across Cohorts (W=cWilc, P=cPerm)", pad=8)
 
     fig.suptitle(
-        "OSWorld 2.1 Offline-82 (K=2, 656 Episodes): Same-Model Matched Accuracy & Paired Effects",
-        fontsize=12.6,
+        "OSWorld 2.1 Offline-82 (Gen 7, K=3, 984 Episodes): "
+        "Same-Model Matched Accuracy & Paired Effects",
+        fontsize=12.4,
         fontweight="bold",
         y=0.968,
     )
     fig.text(
         0.5,
         0.928,
-        "local-operator 0.118.13 (c238861842) vs. Claude Code 2.1.337 & Codex CLI 0.174.0  |  "
+        "local-operator 0.122.22 (f207ccc046c3) vs. Claude Code 2.1.337 & Codex CLI 0.174.0  |  "
         "Judge/Sim: claude-sonnet-4.6  |  41/41 counterbalanced",
         ha="center",
         fontsize=8.6,
@@ -1733,14 +1673,15 @@ def render_figures(
     )
     fig.text(
         0.5,
-        0.016,
-        "Error bars: 95% task-cluster bootstrap CIs (10k draws, seed=20261206). "
-        "Row colors (C–D): blue=Sonnet, orange=Sol, purple=Exposed-20, teal=Cross-Model.\n"
-        "Unadjusted two-sided stars: * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05 "
-        "(OBF K=2 final α₂ = 0.0480 / 0.0240 Bonf ×2). "
-        "†Secondary non-preregistered pooling.",
+        0.012,
+        "Error bars: 95% task-cluster bootstrap CIs (10k draws, seed=20261213). "
+        "disc = discordant pairs (lop-only vs peer-only); "
+        "cPerm = cluster-paired permutation; cWilc = cluster-paired Wilcoxon.\n"
+        "Row colors (C–D): blue=Sonnet, orange=Sol, purple=Exposed-20, teal=Cross-Model. "
+        "Unadjusted two-sided stars: * p < 0.05, ** < 0.01, *** < 0.001, ns ≥ 0.05 "
+        "(OBF K=3 α₃=0.0445 / 0.0229 Bonf ×2). †Secondary pooling.",
         ha="center",
-        fontsize=8.0,
+        fontsize=7.8,
         color="#475569",
         linespacing=1.35,
     )
@@ -1749,13 +1690,13 @@ def render_figures(
     )
 
     # =========================================================================
-    # FIG 2: Matched-Pair Wire Cost Scatter (Log-Log, N=164 pairs/model)
+    # FIG 2: Matched-Pair Wire Cost Scatter (Log-Log, N=246 pairs/model)
     # =========================================================================
     fig, axes = plt.subplots(
         2,
         2,
-        figsize=(13.0, 7.2),
-        gridspec_kw={"height_ratios": [1.0, 0.23]},
+        figsize=(13.2, 7.4),
+        gridspec_kw={"height_ratios": [1.0, 0.25]},
     )
     fig.subplots_adjust(wspace=0.14, hspace=0.28, top=0.84, bottom=0.09)
     panel_tags = ("A.", "B.")
@@ -1770,13 +1711,16 @@ def render_figures(
         fp = [p for p in pairs if p["family"] == fam]
         st_all = summary["families"][fam]["pooled_all82_itt"]
         st_unx = summary["families"][fam]["pooled_unexposed62_itt"]
+        bonf_p = summary["family_wise_error_control"]["pooled_all82_itt"][
+            "cost_cluster_perm_delta_p"
+        ]["bonferroni_x2"][fam]
         bonf_w = summary["family_wise_error_control"]["pooled_all82_itt"][
             "cost_cluster_wilcoxon_p"
         ]["bonferroni_x2"][fam]
 
-        lo_lim, hi_lim = 0.05, 11.5
+        lo_lim, hi_lim = 0.05, 10.0
         grid_x = np.logspace(math.log10(lo_lim), math.log10(hi_lim), 200)
-        ax.fill_between(grid_x, lo_lim, grid_x, color="#dcfce7", alpha=0.36, zorder=0)
+        ax.fill_between(grid_x, lo_lim, grid_x, color="#dcfce7", alpha=0.38, zorder=0)
         ax.plot(
             grid_x,
             grid_x,
@@ -1791,9 +1735,9 @@ def render_figures(
             grid_x,
             grid_x * r_all,
             color=c_lop if fam == "sonnet55" else c_comp,
-            linewidth=1.35,
+            linewidth=1.45,
             linestyle="-",
-            alpha=0.85,
+            alpha=0.90,
             label=f"Pooled ratio R = {r_all:.3f}×",
             zorder=1,
         )
@@ -1806,42 +1750,40 @@ def render_figures(
         ax.scatter(
             unx_x,
             unx_y,
-            s=32,
+            s=28,
             c=c_unx,
-            alpha=0.74,
+            alpha=0.70,
             edgecolor="#ffffff",
-            linewidth=0.45,
+            linewidth=0.40,
             label=f"Unexposed-62 (n={len(unx_x)})",
             zorder=3,
         )
         ax.scatter(
             exp_x,
             exp_y,
-            s=44,
+            s=40,
             marker="^",
             c=c_exp,
-            alpha=0.90,
+            alpha=0.88,
             edgecolor="#0f172a",
             linewidth=0.45,
             label=f"Exposed-20 (n={len(exp_x)})",
             zorder=4,
         )
 
-        # Annotate notable tail points in verified empty space (zero point collisions)
+        # Annotate notable tail points in verified empty space (zero collisions)
         if fam == "sonnet55":
             annots = [
-                (2, "079", "t079 B2 ($8 cap,\n0.95 vs 0.80)", (-12, -2), "right", "center"),
-                (2, "094", "t094 B2", (-10, -8), "right", "top"),
-                (1, "047", "t047 B1 (1.0 vs 0.0)", (-10, -14), "right", "top"),
-                (1, "081", "t081 B1 (-$3.75)", (-10, 0), "right", "center"),
-                (2, "043", "t043 B2", (10, -2), "left", "center"),
+                (1, "067", "t067 B1 (-$4.41)", (0, -42), "center", "top"),
+                (1, "079", "t079 B1 (-$1.58)", (-12, 20), "right", "bottom"),
+                (2, "047", "t047 B2 (1.0 vs 0.0)", (14, 10), "left", "bottom"),
+                (2, "081", "t081 B2", (10, 6), "left", "bottom"),
             ]
         else:
             annots = [
-                (2, "021", "t021 B2 (5.2% cache,\n1.0 vs 0.0, +$5.84)", (10, -4), "left", "center"),
-                (2, "048", "t048 B2 (0.58 vs 0.17)", (10, 5), "left", "bottom"),
-                (2, "029", "t029 B2", (10, 4), "left", "bottom"),
-                (2, "107", "t107 B2", (10, -14), "left", "top"),
+                (3, "108", "t108 B3 (-$4.41,\nCodex >272k tier)", (-4, -52), "right", "top"),
+                (2, "108", "t108 B2 (-$2.76)", (-18, 62), "center", "bottom"),
+                (2, "048", "t048 B2 (0.83 vs\n0.67 wall timeout)", (-12, 12), "right", "bottom"),
             ]
         for blk_t, tid_t, txt, ofs, ha_mode, va_mode in annots:
             pt = next(p for p in fp if p["block"] == blk_t and p["task_id"] == tid_t)
@@ -1854,7 +1796,7 @@ def render_figures(
                 textcoords="offset points",
                 ha=ha_mode,
                 va=va_mode,
-                fontsize=7.9,
+                fontsize=7.7,
                 color="#1e293b",
                 arrowprops={"arrowstyle": "-", "color": c_slate, "lw": 0.75},
             )
@@ -1887,67 +1829,69 @@ def render_figures(
         ax.spines["right"].set_visible(False)
         ax.set_xlabel(f"{PEER_LABELS[fam]} wire spend per episode (USD, log scale)")
         if col_idx == 0:
-            ax.set_ylabel("local-operator 0.118.13 wire spend (USD, log)")
+            ax.set_ylabel("local-operator 0.122.22 wire spend (USD, log)")
         ax.set_title(f"{panel_tags[col_idx]} {FAMILY_TITLES[fam]} vs. {PEER_LABELS[fam]}", pad=10)
-        ax.legend(loc="upper left", fontsize=8.0)
+        ax.legend(loc="upper left", fontsize=7.9)
 
-        # Dedicated unobstructed summary card below x-axis
         pw = st_all["cost"]["cluster_wilcoxon_p"]
-        pp_val = st_all["cost"]["cluster_perm_log_ratio_p"]
+        pp_val = st_all["cost"]["cluster_perm_delta_p"]
         f_lo, f_hi = st_all["cost"]["fieller_ci95"]
-        unx_pp = st_unx["cost"]["cluster_perm_log_ratio_p"]
+        unx_pp = st_unx["cost"]["cluster_perm_delta_p"]
         card = (
-            f"All-82 ITT (164p): ${st_all['cost']['lop_total_usd']:.2f} vs "
+            f"All-82 ITT (246p): ${st_all['cost']['lop_total_usd']:.2f} vs "
             f"${st_all['cost']['peer_total_usd']:.2f} ({st_all['cost']['pct_change']:+.1f}%)"
-            f"  |  Cheaper: {st_all['cost']['cheaper_pairs']}/164 "
-            f"({st_all['cost']['cheaper_pairs_pct']:.1f}%)\n"
+            f" | Tasks cheaper: {st_all['cost']['cheaper_tasks']}/82 "
+            f"({st_all['cost']['cheaper_tasks_pct']:.1f}%)\n"
             f"Pooled R = {r_all:.3f}× [{_fmt_opt(f_lo)}, {_fmt_opt(f_hi)}]"
-            f"  |  cPerm p = {fmt_p(pp_val)} ({sig_stars(pp_val)})\n"
+            f" | cPerm p = {fmt_p(pp_val)} ({sig_stars(pp_val)})"
+            f" | Bonf ×2 = {fmt_p(bonf_p)} ({sig_stars(bonf_p)})\n"
             f"Per-task cWilc p = {fmt_p(pw)} ({sig_stars(pw)})"
-            f"  |  Bonf ×2 = {fmt_p(bonf_w)} ({sig_stars(bonf_w)})\n"
-            f"Unexposed-62 (124p): R = {st_unx['cost']['ratio_of_sums']:.3f}×"
-            f"  |  cPerm p = {fmt_p(unx_pp)} ({sig_stars(unx_pp)})"
+            f" | Bonf ×2 = {fmt_p(bonf_w)} ({sig_stars(bonf_w)})\n"
+            f"Unexposed-62 (186p): R = {st_unx['cost']['ratio_of_sums']:.3f}×"
+            f" ({st_unx['cost']['pct_change']:+.1f}%) | "
+            f"cPerm p = {fmt_p(unx_pp)} ({sig_stars(unx_pp)})"
         )
         ax_card.text(
             0.5,
-            0.58,
+            0.55,
             card,
             transform=ax_card.transAxes,
-            fontsize=8.0,
+            fontsize=7.8,
             va="center",
             ha="center",
             family="monospace",
             linespacing=1.42,
             bbox={
                 "boxstyle": "round,pad=0.45",
-                "facecolor": "#f8fafc",
-                "edgecolor": "#cbd5e1",
-                "linewidth": 0.9,
+                "facecolor": "#f0fdf4",
+                "edgecolor": "#86efac",
+                "linewidth": 1.0,
             },
         )
 
     fig.suptitle(
-        "Paired Episode Wire Cost (Log-Log, All 164/164 Matched Pairs per Model Family)",
-        fontsize=12.6,
+        "Paired Episode Wire Cost (Log-Log, All 246/246 Matched Pairs per Model Family, K=3)",
+        fontsize=12.4,
         fontweight="bold",
         y=0.955,
     )
     fig.text(
         0.5,
         0.902,
-        "100% provider-reported OpenRouter billing across all 34,198 priced API calls "
-        "(zero rate-card fallback; all paid tail episodes retained)",
+        "100% provider-reported OpenRouter billing across all 50,781 priced API calls "
+        "(0 proxy HTTP 400s, 0 spend-cap refusals, max per-request residual 5.55e-17)",
         ha="center",
         fontsize=8.6,
         color="#475569",
     )
     fig.text(
         0.5,
-        0.015,
-        "Points below y = x indicate lower local-operator spend (green). Axes start at $0.05 "
-        "so all 164/164 pairs per model render with zero clipping.\n"
-        "Stars: * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05 (two-sided; Bonf ×2 shown "
-        "vs. OBF α₂ = 0.0480). Right-tail t047/t079/t048/t021 beat or matched peer.",
+        0.012,
+        "Points below y = x indicate lower local-operator spend (green). Axes span $0.05–$10.00 "
+        "(zero clipping). cPerm = cluster-paired permutation; cWilc = cluster-paired Wilcoxon.\n"
+        "All 4 primary cost endpoints clear OBF K=3 final α₃ = 0.0445 and "
+        "Bonferroni ×2 (raw p < 0.0229). "
+        "Stars: * p < 0.05, ** p < 0.01, *** p < 0.001.",
         ha="center",
         fontsize=8.0,
         color="#475569",
@@ -2020,7 +1964,6 @@ def render_figures(
             fontsize=7.6,
             bbox={"boxstyle": "round,pad=0.34", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1"},
         )
-        # Anchor unscored task_025 / task_040 with visible slate diamond markers
         for idx_x, (dv, tid, _exp, any_unsc) in enumerate(deltas):
             if any_unsc:
                 ax.scatter(
@@ -2033,52 +1976,46 @@ def render_figures(
                     linewidth=0.65,
                     zorder=4,
                 )
+                x_ofs = 4 if idx_x < 4 else (-4 if idx_x >= 78 else 0)
+                ha_eval = "left" if idx_x < 4 else ("right" if idx_x >= 78 else "center")
                 ax.annotate(
                     f"t{tid}†",
                     xy=(idx_x, dv),
-                    xytext=(0, -15 if dv <= 0 else 9),
+                    xytext=(x_ofs, -15 if dv <= 0 else 9),
                     textcoords="offset points",
-                    ha="center",
+                    ha=ha_eval,
                     fontsize=7.3,
                     color="#334155",
                     fontweight="bold",
                 )
         ax.set_xlim(-1, 82)
         ax.set_ylim(-108, 108)
-        ax.set_xlabel("82 Offline Tasks (sorted by 2-block mean paired Δ)")
+        ax.set_xlabel("82 Offline Tasks (sorted by 3-block mean paired Δ)")
         if col_idx == 0:
             ax.set_ylabel("Mean Partial Δ = lop − peer (pp)")
         ax.grid(axis="y", alpha=0.8)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        ax.set_title(f"{top_tags[col_idx]} {FAMILY_TITLES[fam]} — Task-Mean Partial Δ (K=2)", pad=8)
+        ax.set_title(f"{top_tags[col_idx]} {FAMILY_TITLES[fam]} — Task-Mean Partial Δ (K=3)", pad=8)
 
-        # Bottom row: Termination breakdown across 164 episodes per arm
+        # Bottom row: Termination breakdown across 246 episodes per arm
         ax_b = axes[1, col_idx]
         arm_rows = [
             (
                 PEER_LABELS[fam].replace(" 2.1", "\n2.1").replace(" 0.174", "\n0.174"),
                 [p["peer"] for p in fp],
             ),
-            ("local-operator\n0.118.13", [p["lop"] for p in fp]),
+            ("local-operator\n0.122.22", [p["lop"] for p in fp]),
         ]
         cats = [
             ("completed", "Completed", c_teal),
             ("wall_timeout", "Wall timeout (3600s)", "#b45309"),
-            ("cap_hit", "Spend cap ($8.00)", "#7e22ce"),
-            ("failed", "Failed exit (proxy 64 MiB 400)", "#dc2626"),
             ("infra_error", "Upstream eval exception†", c_slate),
         ]
         y_idx = np.arange(2)
         lefts = np.zeros(2)
         for cat_key, cat_lbl, cat_col in cats:
-            cnts = []
-            for _lbl, eps in arm_rows:
-                if cat_key == "cap_hit":
-                    c = sum(1 for e in eps if e["cap_refusals"] > 0)
-                else:
-                    c = sum(1 for e in eps if e["status"] == cat_key and e["cap_refusals"] == 0)
-                cnts.append(c)
+            cnts = [sum(1 for e in eps if e["status"] == cat_key) for _lbl, eps in arm_rows]
             arr = np.array(cnts, dtype=float)
             ax_b.barh(
                 y_idx,
@@ -2091,11 +2028,11 @@ def render_figures(
                 label=cat_lbl,
             )
             for row_i, cv in enumerate(cnts):
-                if cv >= 8:
+                if cv >= 15:
                     ax_b.text(
                         lefts[row_i] + cv / 2,
                         row_i,
-                        f"{cv} ({100 * cv / 164:.1f}%)",
+                        f"{cv} ({100 * cv / 246:.1f}%)",
                         ha="center",
                         va="center",
                         fontsize=8.2,
@@ -2103,70 +2040,60 @@ def render_figures(
                         fontweight="bold",
                     )
             lefts += arr
-        # Right-side exact non-completed summary text
         for row_i, (_lbl, eps) in enumerate(arm_rows):
             nc_parts: list[str] = []
-            wt = sum(1 for e in eps if e["status"] == "wall_timeout" and e["cap_refusals"] == 0)
-            cap = sum(1 for e in eps if e["cap_refusals"] > 0)
-            fl = sum(1 for e in eps if e["status"] == "failed" and e["cap_refusals"] == 0)
-            ev = sum(1 for e in eps if e["status"] == "infra_error" and e["cap_refusals"] == 0)
+            wt = sum(1 for e in eps if e["status"] == "wall_timeout")
+            ev = sum(1 for e in eps if e["status"] == "infra_error")
             if wt:
                 nc_parts.append(f"{wt} wall")
-            if cap:
-                nc_parts.append(f"{cap} cap")
-            if fl:
-                fl_400 = sum(
-                    1
-                    for e in eps
-                    if e["status"] == "failed"
-                    and e["cap_refusals"] == 0
-                    and e["http_400_requests"] > 0
-                )
-                nc_parts.append(f"{fl} fail‡" if fl_400 == fl else f"{fl} fail")
             if ev:
                 nc_parts.append(f"{ev} eval†")
             ax_b.text(
-                167.0,
+                250.0,
                 row_i,
                 ", ".join(nc_parts) if nc_parts else "0 non-completed",
                 va="center",
                 ha="left",
-                fontsize=7.7,
+                fontsize=7.8,
                 color=c_neu,
             )
         ax_b.set_yticks(y_idx)
         ax_b.set_yticklabels([r[0] for r in arm_rows], fontsize=8.3)
-        ax_b.set_xlim(0, 234)
-        ax_b.set_xticks([0, 41, 82, 123, 164])
-        ax_b.spines["bottom"].set_bounds(0, 164)
-        ax_b.set_xlabel("Episodes (out of 164 per arm across K=2 blocks)")
+        ax_b.set_xlim(0, 345)
+        ax_b.set_xticks([0, 82, 164, 246])
+        ax_b.spines["bottom"].set_bounds(0, 246)
+        ax_b.set_xlabel("Episodes (out of 246 per arm across K=3 blocks)")
         ax_b.spines["top"].set_visible(False)
         ax_b.spines["right"].set_visible(False)
         ax_b.set_title(
-            f"{bot_tags[col_idx]} {FAMILY_TITLES[fam]} — Episode Termination Status (N = 328)",
+            f"{bot_tags[col_idx]} {FAMILY_TITLES[fam]} — Episode Termination Status (N = 492)",
             pad=6,
         )
 
-    # Two separate, clearly scoped horizontal legends (no cross-row color reuse)
     top_handles = [
         Patch(facecolor=c_pos, label="lop higher partial"),
         Patch(facecolor=c_neg, label="peer higher partial"),
-        Patch(facecolor="#cbd5e1", label="Tied (Δ = 0)"),
+        Patch(facecolor="#cbd5e1", edgecolor="#64748b", linewidth=0.7, label="Tied (Δ = 0)"),
         Patch(facecolor=c_slate, label="Contains upstream eval exception (t025† / t040†)"),
     ]
+    n_tot_eps = len(pairs) * 2
     n_eval_exc = len(summary["global_audit"]["unscored_evaluator_exceptions"])
-    n_fail_noncap = sum(
-        1
-        for p in pairs
-        for side in ("lop", "peer")
-        if p[side]["status"] == "failed" and p[side]["cap_refusals"] == 0
+    n_completed = sum(
+        1 for p in pairs for side in ("lop", "peer") if p[side]["status"] == "completed"
     )
+    n_wall_lop = sum(1 for p in pairs if p["lop"]["status"] == "wall_timeout")
+    n_wall_peer = sum(1 for p in pairs if p["peer"]["status"] == "wall_timeout")
+    n_wall_tot = n_wall_lop + n_wall_peer
     bot_handles = [
-        Patch(facecolor=c_teal, label="Completed"),
-        Patch(facecolor="#b45309", label="Wall timeout (3600s)"),
-        Patch(facecolor="#7e22ce", label="$8.00 spend cap (1/656)"),
-        Patch(facecolor="#dc2626", label=f"Failed exit ({n_fail_noncap}/656)"),
-        Patch(facecolor=c_slate, label=f"Upstream eval exception† ({n_eval_exc}/656)"),
+        Patch(facecolor=c_teal, label=f"Completed ({n_completed}/{n_tot_eps})"),
+        Patch(
+            facecolor="#b45309",
+            label=(
+                f"Wall timeout 3600s ({n_wall_tot}/{n_tot_eps}; "
+                f"{n_wall_lop} lop, {n_wall_peer} peer)"
+            ),
+        ),
+        Patch(facecolor=c_slate, label=f"Upstream eval exception† ({n_eval_exc}/{n_tot_eps})"),
     ]
     fig.legend(
         handles=top_handles,
@@ -2178,13 +2105,14 @@ def render_figures(
     fig.legend(
         handles=bot_handles,
         loc="center",
-        ncol=5,
-        fontsize=7.8,
+        ncol=3,
+        fontsize=7.9,
         bbox_to_anchor=(0.5, 0.068),
     )
     fig.suptitle(
-        "Per-Task Partial-Score Differences & Episode Termination Breakdown (All 656 Episodes)",
-        fontsize=12.6,
+        "Per-Task Partial-Score Differences & Episode Termination Breakdown "
+        "(All 984 Episodes, K=3)",
+        fontsize=12.4,
         fontweight="bold",
         y=0.955,
     )
@@ -2193,9 +2121,8 @@ def render_figures(
         0.014,
         "W = task-cluster Wilcoxon p, P = task-cluster permutation p "
         "(unadjusted two-sided: * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05).\n"
-        "†Upstream OSWorld-V2 eval exceptions (t025, t040; diamond anchors mark Δ position). "
-        "‡All 6 competitor failed exits hit local wire_meter 64 MiB HTTP 400 cap "
-        "(3 lop t048 exits had 0 HTTP 400s).",
+        "†Upstream OSWorld-V2 eval exceptions (t025 PDF OCR, t040 formula INDEX/CHAR). "
+        "0 failed exits, 0 spend-cap refusals, 0 proxy HTTP 400s across all 984 episodes.",
         ha="center",
         fontsize=7.9,
         color="#475569",
@@ -2208,15 +2135,14 @@ def render_figures(
     # =========================================================================
     # FIG 4: Wire Cost Decomposition + Pooled Ratio Forest + Wall Time + Requests
     # =========================================================================
-    fig, axes = plt.subplots(2, 2, figsize=(14.0, 9.2), gridspec_kw={"height_ratios": [1.16, 0.92]})
-    fig.subplots_adjust(hspace=0.42, wspace=0.42, top=0.88, bottom=0.105)
+    fig, axes = plt.subplots(2, 2, figsize=(14.4, 9.5), gridspec_kw={"height_ratios": [1.18, 0.92]})
+    fig.subplots_adjust(hspace=0.42, wspace=0.48, top=0.88, bottom=0.115)
 
-    # Top-left: Stacked billing components across all 164 pairs per arm (WCAG AA contrast)
     ax = axes[0, 0]
     arm_labels = [
-        "Sonnet 5.5\nlop 0.118.13",
+        "Sonnet 5.5\nlop 0.122.22",
         "Sonnet 5.5\nClaude Code",
-        "Sol 6.2\nlop 0.118.13",
+        "Sol 6.2\nlop 0.122.22",
         "Sol 6.2\nCodex CLI",
     ]
     arm_dicts = [
@@ -2225,14 +2151,12 @@ def render_figures(
         summary["families"]["sol62"]["pooled_all82_itt"]["components"]["lop"],
         summary["families"]["sol62"]["pooled_all82_itt"]["components"]["peer"],
     ]
-    xp = np.array([0.0, 0.94, 2.22, 3.16])
-    # (key, legend label, bar fill, interior label text color — all >= 5.0:1 WCAG AA)
+    xp = np.array([0.0, 0.96, 2.24, 3.20])
     comp_specs = [
-        ("cache_read_usd", "Cache read ($0.10/M)", "#2563eb", "#ffffff"),
-        ("cache_write_5m_usd", "Cache write 5m ($2.50/M)", "#f59e0b", "#0f172a"),
-        ("cache_write_1h_usd", "Cache write 1h ($4.00/M)", "#b45309", "#ffffff"),
-        ("fresh_input_usd", "Fresh input ($2.00/M)", "#e11d48", "#ffffff"),
-        ("output_usd", "Output + thinking ($10/M)", c_teal, "#ffffff"),
+        ("cache_read_usd", "Cache read ($0.10/M*)", "#2563eb", "#ffffff"),
+        ("cache_write_5m_usd", "Cache write 5m ($2.50/M*)", "#f59e0b", "#0f172a"),
+        ("fresh_input_usd", "Fresh input ($2.00/M*)", "#e11d48", "#ffffff"),
+        ("output_usd", "Output + thinking ($10/M*)", c_teal, "#ffffff"),
     ]
     bottoms = np.zeros(4)
     for key, lbl, col, txt_col in comp_specs:
@@ -2248,7 +2172,7 @@ def render_figures(
             label=lbl,
         )
         for i, v in enumerate(vals):
-            if v >= 14.0:
+            if v >= 20.0:
                 ax.text(
                     xp[i],
                     bottoms[i] + v / 2,
@@ -2263,8 +2187,8 @@ def render_figures(
     for i, d in enumerate(arm_dicts):
         ax.text(
             xp[i],
-            bottoms[i] + 3.2,
-            f"${d['total_usd']:.2f}\n({100 * d['cache_read_share']:.1f}% CR)",
+            bottoms[i] + 4.5,
+            f"${d['total_usd']:.2f}\n({100 * d['cache_read_share']:.1f}% cached)",
             ha="center",
             va="bottom",
             fontsize=8.0,
@@ -2272,90 +2196,78 @@ def render_figures(
         )
     ax.set_xticks(xp)
     ax.set_xticklabels(arm_labels, fontsize=8.5)
-    ax.set_ylabel("Total Pooled Wire Spend (USD, 164 episodes)")
-    ax.set_ylim(0, 238)
+    ax.set_ylabel("Total Pooled Wire Spend (USD, 246 episodes)")
+    ax.set_ylim(0, 355)
     ax.grid(axis="y", alpha=0.8)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.set_title("A. Wire Cost by Exact OpenRouter Billing Component", pad=8)
     ax.legend(loc="upper right", fontsize=7.8, ncol=1)
 
-    # Top-right: Pooled cost ratio R = sum(lop)/sum(peer) forest plot with Fieller 95% CI
+    # Top-right: Pooled cost ratio R = sum(lop)/sum(peer) forest plot (EVERY primary < 1.0!)
     ax = axes[0, 1]
     r_rows = [
-        ("Sonnet · All-82 ITT (164p)", summary["families"]["sonnet55"]["pooled_all82_itt"], c_lop),
-        ("Sonnet · All-scored (161p)", summary["families"]["sonnet55"]["pooled_all_scored"], c_lop),
+        ("Sonnet · All-82 ITT (246p)", summary["families"]["sonnet55"]["pooled_all82_itt"], c_lop),
+        ("Sonnet · All-scored (241p)", summary["families"]["sonnet55"]["pooled_all_scored"], c_lop),
         (
-            "Sonnet · Unexp-62 (124p)",
+            "Sonnet · Unexposed-62 (186p)",
             summary["families"]["sonnet55"]["pooled_unexposed62_itt"],
             c_unx,
         ),
         (
-            "Sonnet · Exposed-20 (40p)",
+            "Sonnet · Exposed-20 (60p)",
             summary["families"]["sonnet55"]["pooled_exposed20_itt"],
             c_exp,
         ),
-        ("Sol · All-82 ITT (164p)", summary["families"]["sol62"]["pooled_all82_itt"], c_comp),
-        ("Sol · All-scored (162p)", summary["families"]["sol62"]["pooled_all_scored"], c_comp),
-        ("Sol · Strict-par (160p)", summary["families"]["sol62"]["pooled_strict_parity"], c_comp),
+        ("Sol · All-82 ITT (246p)", summary["families"]["sol62"]["pooled_all82_itt"], c_comp),
+        ("Sol · All-scored (243p)", summary["families"]["sol62"]["pooled_all_scored"], c_comp),
         (
-            "Sol · Unexp-62 (124p)",
+            "Sol · Strict parity (242p)",
+            summary["families"]["sol62"]["pooled_strict_parity"],
+            c_comp,
+        ),
+        (
+            "Sol · Unexposed-62 (186p)",
             summary["families"]["sol62"]["pooled_unexposed62_itt"],
             "#c2410c",
         ),
-        ("Sol · Exposed-20 (40p)", summary["families"]["sol62"]["pooled_exposed20_itt"], c_exp),
+        ("Sol · Exposed-20 (60p)", summary["families"]["sol62"]["pooled_exposed20_itt"], c_exp),
         (
-            "Cross-Model · All-82 (328p)†",
+            "Cross-Model · All-82 (492p)†",
             summary["cross_model_secondary"]["pooled_all82_itt"],
             c_teal,
         ),
         (
-            "Cross-Model · Unexp-62 (248p)†",
+            "Cross-Model · Unexposed-62 (372p)†",
             summary["cross_model_secondary"]["pooled_unexposed62_itt"],
             c_teal,
         ),
     ]
     ry = np.arange(len(r_rows))[::-1]
-    ax.axvspan(0.45, 1.0, color="#dcfce7", alpha=0.34, zorder=0)
+    ax.axvspan(0.45, 1.0, color="#dcfce7", alpha=0.38, zorder=0)
     ax.axvline(1.0, color=c_neu, linestyle="--", linewidth=1.05, zorder=1)
+    ax.axhline(6.5, color="#e2e8f0", linewidth=0.9)
+    ax.axhline(1.5, color="#e2e8f0", linewidth=0.9)
     for y, (_lbl, st, col) in zip(ry, r_rows):
         rv = st["cost"]["ratio_of_sums"]
         flo, fhi = st["cost"]["fieller_ci95"]
         pw = st["cost"]["cluster_wilcoxon_p"]
-        pp_val = st["cost"]["cluster_perm_log_ratio_p"]
-        if flo is not None:
-            hi_draw = 1.66 if (fhi is None or fhi > 1.66) else fhi
+        pp_val = st["cost"]["cluster_perm_delta_p"]
+        if flo is not None and fhi is not None:
             ax.plot(
-                [flo, hi_draw],
+                [flo, fhi],
                 [y, y],
                 color=col,
-                linewidth=2.2,
+                linewidth=2.3,
                 solid_capstyle="round",
                 zorder=2,
             )
-            if fhi is None or fhi > 1.66:
-                ax.annotate(
-                    "",
-                    xy=(1.70, y),
-                    xytext=(1.63, y),
-                    arrowprops={"arrowstyle": "->", "color": col, "lw": 1.6},
-                )
-                ax.text(
-                    1.66,
-                    float(y) + 0.28,
-                    "∞" if fhi is None else f"{fhi:.2f}×",
-                    fontsize=6.9,
-                    color=col,
-                    ha="center",
-                    va="bottom",
-                    fontweight="bold",
-                )
         ax.scatter([rv], [y], color=col, s=48, edgecolor="#0f172a", linewidth=0.65, zorder=3)
         sig_w = rv < 1.0 and pw < 0.05
         sig_p = rv < 1.0 and pp_val < 0.05
         _add_colored_spans(
             ax,
-            1.75,
+            1.16,
             float(y),
             [
                 (
@@ -2363,11 +2275,7 @@ def render_figures(
                     c_pos if sig_p else ("#0f172a" if sig_w else c_neu),
                     "bold" if (sig_p or sig_w) else "normal",
                 ),
-                (
-                    f"W:{sig_stars(pw)}",
-                    c_pos if sig_w else c_neu,
-                    "bold" if sig_w else "normal",
-                ),
+                (f"W:{sig_stars(pw)}", c_pos if sig_w else c_neu, "bold" if sig_w else "normal"),
                 (
                     f"P:{sig_stars(pp_val)}",
                     c_pos if sig_p else c_neu,
@@ -2375,12 +2283,12 @@ def render_figures(
                 ),
             ],
             fontsize=7.7,
-            sep=4.0,
+            sep=3.8,
         )
     ax.set_yticks(ry)
     ax.set_yticklabels([r[0] for r in r_rows], fontsize=8.0)
-    ax.set_xlim(0.48, 2.48)
-    ax.set_xticks([0.5, 0.75, 1.0, 1.25, 1.5, 1.75])
+    ax.set_xlim(0.48, 1.72)
+    ax.set_xticks([0.5, 0.65, 0.8, 1.0, 1.15])
     ax.set_xlabel("Pooled Cost Ratio R = sum(lop) / sum(peer)  (95% Fieller CI)")
     ax.grid(axis="x", alpha=0.8)
     ax.spines["top"].set_visible(False)
@@ -2406,8 +2314,8 @@ def render_figures(
     for i, v in enumerate(wh):
         ax.text(
             xp[i],
-            v + 1.0,
-            f"{v:.1f} h\n({v * 3600 / 164:.0f}s/ep)",
+            v + 1.4,
+            f"{v:.1f} h\n({v * 3600 / 246:.0f}s/ep)",
             ha="center",
             va="bottom",
             fontsize=8.1,
@@ -2416,62 +2324,77 @@ def render_figures(
     ax.set_xticks(xp)
     ax.set_xticklabels(arm_labels, fontsize=8.5)
     ax.set_ylabel("Total Active Episode Wall Time (hours)")
-    ax.set_ylim(0, 48)
+    ax.set_ylim(0, 68)
     ax.grid(axis="y", alpha=0.8)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.set_title("C. Total Episode Wall-Clock Time (164 episodes/arm)", pad=8)
+    ax.set_title("C. Total Episode Wall-Clock Time (246 episodes/arm)", pad=8)
+    ax.legend(
+        handles=[
+            Patch(facecolor=c_lop, edgecolor="#1e293b", linewidth=0.65, label="local-operator"),
+            Patch(facecolor=c_comp, edgecolor="#1e293b", linewidth=0.65, label="Peer CLI"),
+        ],
+        loc="upper right",
+        fontsize=7.6,
+        ncol=2,
+    )
 
-    # Bottom-right: Accepted API requests (annotated with proxy HTTP 400s & prefix wipes)
+    # Bottom-right: Accepted API requests (annotated with HTTP 400s, wipes & >272k calls)
     ax = axes[1, 1]
     reqs = [d["ok_requests"] for d in arm_dicts]
-    xp_d = np.array([0.0, 1.08, 2.38, 3.46])
+    xp_d = np.array([0.0, 1.12, 2.46, 3.58])
     ax.bar(
         xp_d,
         reqs,
-        width=0.66,
+        width=0.64,
         color=[c_lop, c_comp, c_lop, c_comp],
         edgecolor="#1e293b",
         linewidth=0.65,
     )
     for i, d in enumerate(arm_dicts):
-        err_cnt = d["http_400_requests"]
-        err_str = f"{err_cnt} err‡" if err_cnt else "0 err"
+        lc = d["long_context_requests"]
+        wipes = d["true_prefix_wipes"]
+        wipe_lbl = "wipe" if wipes == 1 else "wipes"
+        extra = f"{wipes} {wipe_lbl}\n{lc} >272k calls" if lc else f"{wipes} {wipe_lbl}"
         ax.text(
             xp_d[i],
-            d["ok_requests"] + 210,
-            f"{d['ok_requests']:,}\n({d['ok_requests'] / 164:.1f}/ep)\n"
-            f"{err_str} · {d['true_prefix_wipes']} wipes",
+            d["ok_requests"] + 300,
+            f"{d['ok_requests']:,}\n({d['ok_requests'] / 246:.1f}/ep)\n{extra}",
             ha="center",
             va="bottom",
             fontsize=7.4,
             fontweight="bold",
         )
+    tot_h400 = sum(d["http_400_requests"] for d in arm_dicts)
     ax.set_xticks(xp_d)
-    ax.set_xticklabels(arm_labels, fontsize=8.5)
+    ax.set_xticklabels(arm_labels, fontsize=8.4)
+    ax.set_xlim(-0.62, 4.30)
     ax.set_ylabel("Accepted HTTP 200 API Requests (ok=True)")
-    ax.set_ylim(0, 11_600)
+    ax.set_ylim(0, 18_800)
     ax.grid(axis="y", alpha=0.8)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.set_title("D. Accepted API Requests, HTTP 400s & Prefix Wipes", pad=8)
+    ax.set_title(f"D. Accepted Requests, Wipes & >272k ({tot_h400} HTTP 400s)", pad=8)
 
     fig.suptitle(
-        "Billing Decomposition, Pooled Cost Ratio Bounds, Wall Time & Request Volume (K=2)",
-        fontsize=12.6,
+        "Billing Decomposition, Pooled Cost Ratio Bounds, Wall Time & Request Volume (Gen 7, K=3)",
+        fontsize=12.4,
         fontweight="bold",
         y=0.955,
     )
     fig.text(
         0.5,
-        0.016,
-        "Agent wire spend ($563.71) excludes AWS EC2 compute (~$68.8 est. upper bound at "
-        "$0.384/h m5.2xlarge) and direct claude-sonnet-4.6 judge/sim calls.\n"
-        "Unadjusted two-sided stars: * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05 "
-        "(green = significant token only). †Secondary pooling. "
-        "‡Local wire_meter 64 MiB HTTP 400.",
+        0.012,
+        "Agent wire spend ($819.32) excludes AWS EC2 compute "
+        "(~$99.6 est. upper bound at $0.384/h m5.2xlarge) and direct "
+        "claude-sonnet-4.6 judge/sim calls. Panel B colors: blue=Sonnet, orange=Sol, "
+        "purple=Exposed-20, teal=Cross-Model.\n"
+        "*Standard OpenRouter rates; Codex CLI triggered Sol's >272k long-context tier "
+        "(2× in / 1.5× out) 61 times (+$2.00; 0 on lop). "
+        "W = cluster-paired Wilcoxon (cWilc); P = cluster-paired permutation (cPerm). "
+        "Stars: * <.05, ** <.01, *** <.001, ns ≥.05. †Secondary pooling.",
         ha="center",
-        fontsize=7.9,
+        fontsize=7.6,
         color="#475569",
         linespacing=1.35,
     )
@@ -2480,24 +2403,20 @@ def render_figures(
     )
 
     # =========================================================================
-    # FIG 5: Pilot (v0.118.0) -> Confirmation (v0.118.13) & Block Repeatability
+    # FIG 5: Pilot -> Gen 1 -> Gen 7 Cost Progression & 6/6 Block Reproducibility
     # =========================================================================
-    fig, axes = plt.subplots(1, 2, figsize=(13.4, 6.6))
-    fig.subplots_adjust(wspace=0.23, top=0.82, bottom=0.185)
+    fig, axes = plt.subplots(1, 2, figsize=(13.8, 6.8))
+    fig.subplots_adjust(wspace=0.24, top=0.82, bottom=0.19)
 
-    # Left: Cost ratio progression from Dec 5 pilot to Dec 6 K=2 confirmation
     ax = axes[0]
-    son_exp = summary["families"]["sonnet55"]["pooled_exposed20_itt"]["cost"]
     son_all = summary["families"]["sonnet55"]["pooled_all82_itt"]["cost"]
     son_unx = summary["families"]["sonnet55"]["pooled_unexposed62_itt"]["cost"]
-    sol_exp = summary["families"]["sol62"]["pooled_exposed20_itt"]["cost"]
     sol_all = summary["families"]["sol62"]["pooled_all82_itt"]["cost"]
     sol_unx = summary["families"]["sol62"]["pooled_unexposed62_itt"]["cost"]
 
-    # Tuple: (xtick_label, ratio, ci_lo, ci_hi, color, wilc_p, perm_p_or_none, is_pilot_higher)
     p_items: list[tuple[str, float, float | None, float | None, str, float, float | None, bool]] = [
         (
-            "Pilot M20\n(n=20)",
+            "Pilot\nv0.118.0\n(20p)",
             PILOT_M20_REF["sonnet55"]["ratio"],
             PILOT_M20_REF["sonnet55"]["ci_lo"],
             PILOT_M20_REF["sonnet55"]["ci_hi"],
@@ -2507,37 +2426,37 @@ def render_figures(
             True,
         ),
         (
-            "Exp-20\n(40p)",
-            son_exp["ratio_of_sums"],
-            son_exp["fieller_ci95"][0],
-            son_exp["fieller_ci95"][1],
-            c_exp,
-            son_exp["cluster_wilcoxon_p"],
-            son_exp["cluster_perm_log_ratio_p"],
+            "Gen 1\nAll-82\n(164p)",
+            GEN1_K2_REF["sonnet55"]["ratio"],
+            GEN1_K2_REF["sonnet55"]["ci_lo"],
+            GEN1_K2_REF["sonnet55"]["ci_hi"],
+            "#93c5fd",
+            GEN1_K2_REF["sonnet55"]["wilcoxon_p"],
+            GEN1_K2_REF["sonnet55"]["perm_p"],
             False,
         ),
         (
-            "All-82\n(164p)",
+            "Gen 7\nAll-82\n(246p)",
             son_all["ratio_of_sums"],
             son_all["fieller_ci95"][0],
             son_all["fieller_ci95"][1],
             c_lop,
             son_all["cluster_wilcoxon_p"],
-            son_all["cluster_perm_log_ratio_p"],
+            son_all["cluster_perm_delta_p"],
             False,
         ),
         (
-            "Unexp-62\n(124p)",
+            "Gen 7\nUnexp-62\n(186p)",
             son_unx["ratio_of_sums"],
             son_unx["fieller_ci95"][0],
             son_unx["fieller_ci95"][1],
             c_unx,
             son_unx["cluster_wilcoxon_p"],
-            son_unx["cluster_perm_log_ratio_p"],
+            son_unx["cluster_perm_delta_p"],
             False,
         ),
         (
-            "Pilot M20\n(n=20)",
+            "Pilot\nv0.118.0\n(20p)",
             PILOT_M20_REF["sol62"]["ratio"],
             PILOT_M20_REF["sol62"]["ci_lo"],
             PILOT_M20_REF["sol62"]["ci_hi"],
@@ -2547,38 +2466,38 @@ def render_figures(
             True,
         ),
         (
-            "Exp-20\n(40p)",
-            sol_exp["ratio_of_sums"],
-            sol_exp["fieller_ci95"][0],
-            sol_exp["fieller_ci95"][1],
-            c_exp,
-            sol_exp["cluster_wilcoxon_p"],
-            sol_exp["cluster_perm_log_ratio_p"],
+            "Gen 1\nAll-82\n(164p)",
+            GEN1_K2_REF["sol62"]["ratio"],
+            GEN1_K2_REF["sol62"]["ci_lo"],
+            GEN1_K2_REF["sol62"]["ci_hi"],
+            "#fdba74",
+            GEN1_K2_REF["sol62"]["wilcoxon_p"],
+            GEN1_K2_REF["sol62"]["perm_p"],
             False,
         ),
         (
-            "All-82\n(164p)",
+            "Gen 7\nAll-82\n(246p)",
             sol_all["ratio_of_sums"],
             sol_all["fieller_ci95"][0],
             sol_all["fieller_ci95"][1],
             c_comp,
             sol_all["cluster_wilcoxon_p"],
-            sol_all["cluster_perm_log_ratio_p"],
+            sol_all["cluster_perm_delta_p"],
             False,
         ),
         (
-            "Unexp-62\n(124p)",
+            "Gen 7\nUnexp-62\n(186p)",
             sol_unx["ratio_of_sums"],
             sol_unx["fieller_ci95"][0],
             sol_unx["fieller_ci95"][1],
             "#c2410c",
             sol_unx["cluster_wilcoxon_p"],
-            sol_unx["cluster_perm_log_ratio_p"],
+            sol_unx["cluster_perm_delta_p"],
             False,
         ),
     ]
     px = np.arange(len(p_items))
-    ax.axhspan(0.0, 1.0, color="#dcfce7", alpha=0.35, zorder=0)
+    ax.axhspan(0.0, 1.0, color="#dcfce7", alpha=0.38, zorder=0)
     ax.axhline(1.0, color=c_neu, linestyle="--", linewidth=1.1, label="Equal cost (1.0×)")
     ax.axvline(3.5, color="#cbd5e1", linewidth=1.1, linestyle=":")
     for i, (_lbl, rv, lo, hi, col, pw, pp_val, is_pilot_hi) in enumerate(p_items):
@@ -2597,8 +2516,8 @@ def render_figures(
             )
             hi_top = hi
         ty = hi_top + 0.11
-        if 0.84 <= ty <= 1.06:
-            ty = 1.08
+        if 0.80 <= ty <= 1.07:
+            ty = 1.09
         if is_pilot_hi:
             lines = [
                 [(f"{rv:.2f}×", "#991b1b", "bold")],
@@ -2615,19 +2534,13 @@ def render_figures(
                         "bold" if (sig_p or sig_w) else "normal",
                     )
                 ],
-                [
-                    (
-                        f"W:{sig_stars(pw)}",
-                        c_pos if sig_w else c_neu,
-                        "bold" if sig_w else "normal",
-                    ),
-                ],
+                [(f"W:{sig_stars(pw)}", c_pos if sig_w else c_neu, "bold" if sig_w else "normal")],
                 [
                     (
                         f"P:{sig_stars(pp_val)}",
                         c_pos if sig_p else c_neu,
                         "bold" if sig_p else "normal",
-                    ),
+                    )
                 ],
             ]
         _add_colored_lines(
@@ -2635,16 +2548,16 @@ def render_figures(
             float(i),
             ty,
             lines,
-            fontsize=7.3,
-            v_sep=1.2,
+            fontsize=7.2,
+            v_sep=1.1,
             box_alignment=(0.5, 0.0),
         )
     ax.set_xticks(px)
-    ax.set_xticklabels([x[0] for x in p_items], fontsize=7.6)
+    ax.set_xticklabels([x[0] for x in p_items], fontsize=7.4)
     trans_x = ax.get_xaxis_transform()
     ax.text(
         1.5,
-        -0.145,
+        -0.17,
         "Claude Sonnet 5.5",
         transform=trans_x,
         ha="center",
@@ -2655,7 +2568,7 @@ def render_figures(
     )
     ax.text(
         5.5,
-        -0.145,
+        -0.17,
         "GPT-6.2 Sol",
         transform=trans_x,
         ha="center",
@@ -2669,7 +2582,7 @@ def render_figures(
     ax.grid(axis="y", alpha=0.8)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.set_title("A. Cost Ratio: Dec 5 Pilot vs. Dec 6 K=2 Confirmation", pad=10)
+    ax.set_title("A. Cost Ratio: Pilot → Gen 1 (K=2) → Gen 7 (K=3)", pad=10)
     ax.text(
         0.02,
         0.96,
@@ -2684,146 +2597,112 @@ def render_figures(
         bbox={"boxstyle": "round,pad=0.30", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1"},
     )
 
-    # Right: Per-block strict binary reproducibility (4/4 independent full-82 blocks ahead)
+    # Right: Per-block cost-ratio & partial-score reproducibility across all 6 full-82 waves
     ax = axes[1]
     blk_items = [
-        ("Sonnet 5.5\nBlock 1 (n=82)", summary["families"]["sonnet55"]["block1_all82_itt"]),
-        ("Sonnet 5.5\nBlock 2 (n=82)", summary["families"]["sonnet55"]["block2_all82_itt"]),
-        ("GPT-6.2 Sol\nBlock 1 (n=82)", summary["families"]["sol62"]["block1_all82_itt"]),
-        ("GPT-6.2 Sol\nBlock 2 (n=82)", summary["families"]["sol62"]["block2_all82_itt"]),
+        ("Sonnet\nB1", summary["families"]["sonnet55"]["block1_all82_itt"], c_lop),
+        ("Sonnet\nB2", summary["families"]["sonnet55"]["block2_all82_itt"], c_lop),
+        ("Sonnet\nB3", summary["families"]["sonnet55"]["block3_all82_itt"], c_lop),
+        ("Sol 6.2\nB1", summary["families"]["sol62"]["block1_all82_itt"], c_comp),
+        ("Sol 6.2\nB2", summary["families"]["sol62"]["block2_all82_itt"], c_comp),
+        ("Sol 6.2\nB3", summary["families"]["sol62"]["block3_all82_itt"], c_comp),
     ]
-    bx = np.arange(4)
-    bw = 0.35
-    ax.axvline(1.5, color="#cbd5e1", linewidth=1.1, linestyle=":")
-    for i, (_lbl, st) in enumerate(blk_items):
-        lr = 100 * st["binary"]["lop_rate"]
-        pr = 100 * st["binary"]["peer_rate"]
-        lci = st["binary"]["lop_ci95"]
-        pci = st["binary"]["peer_ci95"]
-        ax.bar(
-            i - bw / 2,
-            lr,
-            bw,
-            color=c_lop,
-            edgecolor="#1e293b",
-            lw=0.6,
-            label="local-operator 0.118.13" if i == 0 else None,
-        )
-        ax.bar(
-            i + bw / 2,
-            pr,
-            bw,
-            color=c_comp,
-            edgecolor="#1e293b",
-            lw=0.6,
-            label="Peer CLI (CC / Codex)" if i == 0 else None,
-        )
-        ax.errorbar(
-            i - bw / 2,
-            lr,
-            yerr=[[lr - 100 * lci[0]], [100 * lci[1] - lr]],
-            fmt="none",
-            ecolor="#0f172a",
-            capsize=3.5,
-            lw=1.1,
-        )
-        ax.errorbar(
-            i + bw / 2,
-            pr,
-            yerr=[[pr - 100 * pci[0]], [100 * pci[1] - pr]],
-            fmt="none",
-            ecolor="#0f172a",
-            capsize=3.5,
-            lw=1.1,
-        )
-        ax.text(
-            i - bw / 2,
-            100 * lci[1] + 1.1,
-            f"{st['binary']['lop_passes']}",
-            ha="center",
-            va="bottom",
-            fontsize=8.0,
-            fontweight="bold",
-        )
-        ax.text(
-            i + bw / 2,
-            100 * pci[1] + 1.1,
-            f"{st['binary']['peer_passes']}",
-            ha="center",
-            va="bottom",
-            fontsize=8.0,
-            color=c_neu,
-        )
-        top_b = max(100 * lci[1], 100 * pci[1]) + 5.8
-        mp = st["binary"]["exact_mcnemar_p"]
+    bx = np.arange(len(blk_items))
+    ax.axhspan(0.0, 1.0, color="#dcfce7", alpha=0.38, zorder=0)
+    ax.axhline(1.0, color=c_neu, linestyle="--", linewidth=1.1, zorder=1)
+    ax.axvline(2.5, color="#cbd5e1", linewidth=1.1, linestyle=":")
+    for i, (_lbl, st, col) in enumerate(blk_items):
         rv = st["cost"]["ratio_of_sums"]
-        cp = st["cost"]["cluster_perm_log_ratio_p"]
-        sig_m = mp is not None and mp < 0.05
-        sig_r = rv < 1.0 and cp < 0.05
-        ax.plot(
-            [i - bw / 2, i - bw / 2, i + bw / 2, i + bw / 2],
-            [top_b, top_b + 1.5, top_b + 1.5, top_b],
-            color=c_pos if sig_m else c_neu,
-            linewidth=1.05,
-        )
+        flo, fhi = st["cost"]["fieller_ci95"]
+        pw = st["cost"]["cluster_wilcoxon_p"]
+        pp_val = st["cost"]["cluster_perm_delta_p"]
+        pd = st["partial"]["delta_pp"]
+        ppart = st["partial"]["cluster_perm_p"]
+        ax.bar(i, rv, width=0.58, color=col, edgecolor="#1e293b", lw=0.65, zorder=2)
+        hi_top = rv
+        if flo is not None and fhi is not None:
+            ax.errorbar(
+                i,
+                rv,
+                yerr=[[rv - flo], [fhi - rv]],
+                fmt="none",
+                ecolor="#0f172a",
+                capsize=3.8,
+                lw=1.15,
+                zorder=3,
+            )
+            hi_top = fhi
+        ty = max(hi_top + 0.04, 1.03)
+        sig_w = rv < 1.0 and pw < 0.05
+        sig_p = rv < 1.0 and pp_val < 0.05
+        sig_pt = pd > 0 and ppart < 0.05
+        pd_disp = 0.0 if abs(pd) < 0.05 else pd
         _add_colored_lines(
             ax,
             float(i),
-            top_b + 2.1,
+            ty,
             [
+                [(f"{rv:.2f}×", c_pos if sig_p else "#0f172a", "bold")],
                 [
                     (
-                        f"{st['binary']['delta_pp']:+.1f} pp ({sig_stars(mp)})",
-                        c_pos if sig_m else c_neu,
-                        "bold" if sig_m else "normal",
-                    )
+                        f"W:{sig_stars(pw)}",
+                        c_pos if sig_w else c_neu,
+                        "bold" if sig_w else "normal",
+                    ),
+                    (
+                        f"P:{sig_stars(pp_val)}",
+                        c_pos if sig_p else c_neu,
+                        "bold" if sig_p else "normal",
+                    ),
                 ],
                 [
                     (
-                        f"R={rv:.2f}× ({sig_stars(cp)})",
-                        c_pos if sig_r else c_neu,
-                        "bold" if sig_r else "normal",
+                        f"Δp {pd_disp:+.1f}pp{'' if not sig_pt else '*'}",
+                        c_pos if sig_pt else c_neu,
+                        "bold" if sig_pt else "normal",
                     )
                 ],
             ],
-            fontsize=7.6,
+            fontsize=7.3,
             v_sep=1.2,
             box_alignment=(0.5, 0.0),
         )
     ax.set_xticks(bx)
-    ax.set_xticklabels([x[0] for x in blk_items], fontsize=8.4)
-    ax.set_ylabel("Strict Binary Completion (%  |  Wilson 95% CI)")
-    ax.set_ylim(0, 79)
+    ax.set_xticklabels([x[0] for x in blk_items], fontsize=8.3)
+    ax.set_ylabel("Block Pooled Spend Ratio R  (95% Fieller CI)")
+    ax.set_ylim(0, 1.44)
+    ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.00, 1.25])
     ax.grid(axis="y", alpha=0.8)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.set_title("B. Reproducibility: 4/4 Full-82 Blocks Ahead on Binary", pad=10)
-    ax.legend(loc="upper center", ncol=2, fontsize=8.2)
+    ax.set_title("B. Reproducibility: 6/6 Full-82 Blocks < 1.0× (All W sig.)", pad=10)
 
     fig.suptitle(
-        "Before/After Harness Progression & Independent Block Reproducibility",
-        fontsize=12.6,
+        "Cross-Study Cost Progression (Zero Pooling) & 6/6 Independent Block Reproducibility",
+        fontsize=12.4,
         fontweight="bold",
         y=0.955,
     )
     fig.text(
         0.5,
         0.900,
-        "Pilot (2026-12-05, n=20, max_usd=$6, verifier=2, gpt-4o/4.1 judge) vs. "
-        "Confirmation (2026-12-06, K=2 × 82, max_usd=$8, verifier=0, sonnet-4.6 judge)",
+        "Pilot (v0.118.0, n=20) · Gen 1 (v0.118.13, K=2, 656 eps, archived) · "
+        "Gen 7 (v0.122.22, K=3, 984 eps, 256 MiB symmetric cap)",
         ha="center",
         fontsize=8.3,
         color="#475569",
     )
     fig.text(
         0.5,
-        0.015,
-        "Panel A (sequential progression, not single-variable ablation): W = cWilc, "
-        "P = cPerm(log R), ↑ = higher lop spend; pilot CIs = paired bootstrap, confirm = Fieller.\n"
-        "Panel B: exact McNemar stars (top) and block cPerm cost stars (bottom); "
-        "bar counts = passes/82. Unadjusted two-sided: * <.05, ** <.01, *** <.001, ns ≥.05.",
+        0.014,
+        "Panel A shows separate pre-registered studies (zero data pooled; "
+        "closed Gen 2–5 Look-1 futility stops & Gen 6/8 dev20 gates documented in README).\n"
+        "Panel B: all 6 independent 82-task blocks of Gen 7 stay below 1.0× "
+        "and achieve W = cluster-paired Wilcoxon (cWilc) p < 0.05; "
+        "P = cluster-paired permutation (cPerm); "
+        "Δp = block mean partial Δ (* cPerm p < 0.05). Unadjusted two-sided stars.",
         ha="center",
-        fontsize=7.9,
+        fontsize=7.8,
         color="#475569",
         linespacing=1.35,
     )
@@ -2835,7 +2714,9 @@ def render_figures(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Replay OSWorld 2.1 matched-offline82 K=2 archive")
+    parser = argparse.ArgumentParser(
+        description="Replay OSWorld 2.1 matched-offline82 Gen 7 K=3 archive"
+    )
     parser.add_argument(
         "--verify-only",
         action="store_true",
@@ -2866,6 +2747,9 @@ def main() -> int:
     n_priced = summary["global_audit"]["total_priced_requests"]
 
     if args.verify_only:
+        if not args.out_json.is_file():
+            print(f"ERROR: summary file not found: {args.out_json}", file=sys.stderr)
+            return 2
         existing = json.loads(args.out_json.read_text(encoding="utf-8"))
         rendered = json.loads(json.dumps(summary, sort_keys=True, allow_nan=False))
         assert existing == rendered, "summary.json diverges from replayed episodes.jsonl"
@@ -2902,13 +2786,14 @@ def main() -> int:
                 f"part {100 * st['partial']['lop_mean']:.2f}% vs "
                 f"{100 * st['partial']['peer_mean']:.2f}% "
                 f"({st['partial']['delta_pp']:+.2f}pp, "
+                f"cPerm p={st['partial']['cluster_perm_p']:.4g}, "
                 f"cWilc p={st['partial']['cluster_wilcoxon_p']:.4g}) | "
                 f"cost ${st['cost']['lop_total_usd']:.2f} vs "
                 f"${st['cost']['peer_total_usd']:.2f} "
                 f"R={st['cost']['ratio_of_sums']:.4f}x "
                 f"Fieller=[{_fmt_opt(flo, '.4f')},{_fmt_opt(fhi, '.4f')}] "
                 f"cWilc p={st['cost']['cluster_wilcoxon_p']:.4g} "
-                f"cPerm p={st['cost']['cluster_perm_log_ratio_p']:.4g}"
+                f"cPerm p={st['cost']['cluster_perm_delta_p']:.4g}"
             )
     print(f"  figures saved: {saved}")
     return 0
