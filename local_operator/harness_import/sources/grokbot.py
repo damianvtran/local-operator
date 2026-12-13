@@ -22,6 +22,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
+from local_operator.ansi import strip_control_sequences
 from local_operator.harness_import import store
 from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.sources.base import (
@@ -38,6 +39,7 @@ from local_operator.harness_import.types import (
     SourceSession,
 )
 from local_operator.i18n.keys import wire_harness_import_detail as _copy
+from local_operator.redaction_shapes import REDACTION_MARKER
 
 _LABEL = "Grok Bot"
 _INBOX = ("imports", "inbox", "grokbot")
@@ -49,10 +51,32 @@ _KEY = re.compile(
 _TOKEN = re.compile(r"[a-zA-Z0-9_-]+(?:[.:][a-zA-Z0-9_-]+)*")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 _REFERENCE = re.compile(r"(?i)://|\b(?:data|file|mailto|javascript):|(?:^|\s)(?:[~.]?/|\w:\\)")
+# The directory names alone are public setup instructions. Protect real account
+# slots, lookup keys, reversible blob names and paths into the private store.
+_SLICE_PREFIX = base64.b32encode(b"sand.client.slice.account").decode()
+_STORE = r"(?:sand-client-persistence|imports[/\\]inbox[/\\]grokbot)"
+# Keep punctuation around a pasted path, including Markdown and sentence
+# endings, but match the spaces in the desktop installation as part of it.
+_PATH_PREFIX = (
+    r"(?<![^\s`\"'(<\[=])(?:file://|[a-z]:|~)?[/\\][^\s`\"'<>=(\[]*?"
+    r"(?:Application Support[/\\])?(?:Grok Bot[/\\])?"
+)
+_PATH_TAIL = r"[^\s`\"'<>]*[^\s`\"'<>,.;:!?)}\]]"
 _PRIVATE = re.compile(
-    r"(?i)(?:grok|google-oauth2)(?:%7c|\|)user_|sand-client-persistence[/\\]|imports/inbox/grokbot/"
+    r"(?:sand\.client\.slice\.account\.)?(?:grok|google-oauth2)(?:%7c|\|)user_[a-z0-9_-]+"
+    r"(?:\.transcript\.replicas\.[0-9a-f-]+)?"
+    rf"|\b{_SLICE_PREFIX}[a-z2-7]+\.blob"
+    rf"|{_PATH_PREFIX}{_STORE}\b(?:[/\\](?:{_PATH_TAIL})?)?"
+    rf"|{_STORE}[/\\]{_PATH_TAIL}",
+    re.I | re.ASCII,
 )
 _MAX_INT = 2**53 - 1  # Exact integer range of the Electron writer.
+
+
+def snapshot_label(sid: str) -> str:
+    # Only the digest is public. Use the same short handle in listings and
+    # diagnostics, even if the snapshot has no trustworthy human title.
+    return f"{_LABEL} · {sid[:8]}"
 
 
 def _identity(name: str) -> str | None:
@@ -127,19 +151,33 @@ def _number(value: object) -> TypeGuard[int]:
 
 
 def _token(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and bool(_TOKEN.fullmatch(value)) and not _REFERENCE.search(value)
-
-
-def _text(value: Any) -> bool:
     return (
         isinstance(value, str)
-        and bool(value.strip())
-        and not (_CONTROLS.search(value) or _PRIVATE.search(value))
+        and bool(_TOKEN.fullmatch(value))
+        and not (_REFERENCE.search(value) or _PRIVATE.search(value))
     )
 
 
+def _chat_text(value: Any) -> str:
+    # Malformed Unicode is not a well-formed text turn. For valid text strip
+    # terminal controls *before* matching locators split by e.g. ANSI colour.
+    if not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value):
+        return ""
+    text = strip_control_sequences(value) if _CONTROLS.search(value) else value
+    clean, hits = _PRIVATE.subn(REDACTION_MARKER, text)
+    if hits and not clean.replace(REDACTION_MARKER, "").strip(" \t\r\n`\"'()[]<>{}.,;:!?"):
+        return ""
+    return clean if clean.strip() else ""
+
+
 def _history(value: Any) -> bool:
-    return _text(value) and not _REFERENCE.search(value)
+    # Historical fields and interactive cards are not authorized chat bodies.
+    # Keep the stricter all-or-nothing projection for those untrusted shapes.
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and not (_CONTROLS.search(value) or _PRIVATE.search(value) or _REFERENCE.search(value))
+    )
 
 
 def _fields(row: dict[str, Any], **tests: Callable[[Any], bool]) -> dict[str, Any]:
@@ -301,15 +339,18 @@ def _project(row: dict[str, Any], group: bool) -> _Entry:
             entry.omitted = True
             return entry
         content = message.get("content")
-        entry.incomplete |= _unsettled(message) or not _text(content)
+        entry.incomplete |= _unsettled(message)
         if not (handoff or group or entry.incomplete):
+            # Sanitization affects fidelity, not delivery state. Comparing the
+            # projected text also counts a scrubbed turn once, not once per hit.
+            entry.text = _chat_text(content)
+            if not entry.text:
+                entry.omitted = True
+                return entry
             entry.role = role
-            entry.text = str(content)
-            # Count *entries* with omitted details, including on replayable
-            # rows, but do not duplicate the native content in provenance.
-            dest["content"] = content
+            dest["content"] = entry.text
             entry.omitted = out != row
-            del dest["content"]
+            del dest["content"]  # Do not duplicate native content in provenance.
             return entry
         if _history(content):
             dest["content"] = content
@@ -336,8 +377,11 @@ def _document(raw: bytes) -> dict[str, Any]:
     )
 
 
-def _snapshot(raw: bytes) -> tuple[list[_Entry], bool, dict[str, Any]]:
-    document = _document(raw)
+def _timestamp(value: Any) -> TypeGuard[int]:
+    return _number(value) and 0 < value < 253402300800000  # UTC through year 9999
+
+
+def _snapshot(document: dict[str, Any]) -> tuple[list[_Entry], bool, dict[str, Any]]:
     version = document.get("schemaVersion")
     value = json_object(document.get("value"))
     rows = value.get("entries")
@@ -365,7 +409,7 @@ def _snapshot(raw: bytes) -> tuple[list[_Entry], bool, dict[str, Any]]:
         if not _token(rid) or rid in ids or not _token(record.get("kind")):
             raise ValueError
         # Milliseconds even in small examples; never infer seconds or import time.
-        if not _number(ts) or not 0 < ts < 253402300800000:  # UTC through year 9999
+        if not _timestamp(ts):
             raise ValueError
         ids.add(rid)
         if seq is not None:
@@ -391,7 +435,7 @@ class GrokBotAdapter:
         self.config = config
 
     @contextlib.contextmanager
-    def _directory(self) -> Iterator[int]:
+    def _directory(self) -> Iterator[tuple[int, str]]:
         if not (
             getattr(os, "O_NOFOLLOW", 0)
             and getattr(os, "O_DIRECTORY", 0)
@@ -414,6 +458,7 @@ class GrokBotAdapter:
             # Do not silently fall through on permission failures or links.
             try:
                 directory = pin(self.config, _INBOX)
+                detail = str(Path(*_INBOX))
             except FileNotFoundError:
                 if sys.platform == "darwin":
                     parts = ("Library", "Application Support")
@@ -422,26 +467,30 @@ class GrokBotAdapter:
                 else:
                     raise
                 directory = pin(Path.home(), (*parts, *_NATIVE))
-            yield directory
+                detail = str(Path("~", *parts, *_NATIVE))
+            yield directory, detail
 
     def probe(self) -> SourceInfo:
         # Settings polls this. Neither parse bodies nor open non-transcript slices.
         try:
-            with self._directory() as directory:
+            with self._directory() as (directory, detail):
                 count = sum(_identity(name) is not None for name in os.listdir(directory))
-        except OSError:
-            count = 0
-        return SourceInfo("grokbot", _LABEL, None, bool(count), count)
+        except FileNotFoundError:
+            return SourceInfo("grokbot", _LABEL, None, False)
+        # Let discovery distinguish an inconclusive probe (e.g. permission
+        # denied) from a confirmed absence. Never fall back to another store.
+        return SourceInfo("grokbot", _LABEL, None, bool(count), count, detail=detail)
 
     def detect(self) -> SourceInfo:
-        return self.probe()
+        return self.scan(snapshot_ids=set()).info
 
     def scan(self, *, snapshot_ids: Set[str] | None) -> ArchiveScan:
         del snapshot_ids  # Keep digests only; reread the selected replicas on demand.
         sessions: list[SourceSession] = []
         warnings: list[ImportWarning] = []
+        detail = ""
         try:
-            with self._directory() as directory:
+            with self._directory() as (directory, detail):
                 parent = os.fstat(directory)
                 for name in sorted(os.listdir(directory)):
                     sid = _identity(name)
@@ -452,6 +501,7 @@ class GrokBotAdapter:
                         "grokbot",
                         sid,
                         Path(sid),
+                        title=snapshot_label(sid),
                         filename=name,
                         snapshot_digest="",
                         directory_id=(parent.st_dev, parent.st_ino),
@@ -473,6 +523,7 @@ class GrokBotAdapter:
             bool(sessions or warnings),
             len(sessions),
             availability="unsupported",
+            detail=detail,
         )
         if any(s.availability == "full" for s in sessions):
             info.availability = "full"
@@ -492,26 +543,38 @@ class GrokBotAdapter:
         try:
             raw = _read(directory, row.filename, sid)
             row.snapshot_digest = hashlib.sha256(raw).hexdigest()
-            entries, incomplete, _ = _snapshot(raw)
+            document = _document(raw)
+            # Even a non-importable window may have a useful last-seen date.
+            # Never trust content or authorship from an unknown schema.
+            rows = json_object(document.get("value")).get("entries")
+            if isinstance(rows, list):
+                times = (json_object(record).get("timestampMs") for record in rows)
+                row.updated_ts = max((ts for ts in times if _timestamp(ts)), default=0) / 1000
+            version = document.get("schemaVersion")
+            if type(version) is int and version != 1:
+                report("grokbot_version", diagnostic(_copy.grokbot_version))
+                return
+            entries, incomplete, _ = _snapshot(document)
         except OSError:
             report(
                 "grokbot_unreadable",
-                diagnostic(partial(_copy.chatgpt_archive_unreadable, file=sid)),
+                diagnostic(partial(_copy.chatgpt_archive_unreadable, file=snapshot_label(sid))),
             )
             return
         except OverflowError:
             report(
                 "grokbot_oversized",
                 diagnostic(
-                    partial(_copy.chatgpt_archive_oversized, file=sid, limit=store.MAX_LINE_BYTES)
+                    partial(
+                        _copy.chatgpt_archive_oversized,
+                        file=snapshot_label(sid),
+                        limit=store.MAX_LINE_BYTES,
+                    )
                 ),
             )
             return
         except (ValueError, RecursionError):
-            report(
-                "grokbot_invalid",
-                diagnostic(partial(_copy.chatgpt_invalid_records, file=sid, count=1)),
-            )
+            report("grokbot_invalid", diagnostic(_copy.grokbot_invalid))
             return
         row.created_ts = entries[0].fields["timestampMs"] / 1000
         row.updated_ts = entries[-1].fields["timestampMs"] / 1000
@@ -525,7 +588,9 @@ class GrokBotAdapter:
         from local_operator.harness_import.service import normalise_title
 
         first = next((entry.text for entry in entries if entry.role == "user"), "")
-        row.title = normalise_title(redact_text(first)[0]) or None
+        row.title = normalise_title(redact_text(first)[0]) or row.title
+        if not replay:
+            report("grokbot_no_chat", diagnostic(_copy.grokbot_no_chat))
         report("grokbot_snapshot", diagnostic(_copy.grokbot_snapshot))
         if incomplete:
             report("grokbot_incomplete", diagnostic(_copy.grokbot_incomplete))
@@ -551,7 +616,7 @@ class GrokBotAdapter:
             and session.availability == "full"
         ):
             try:
-                with self._directory() as directory:
+                with self._directory() as (directory, _):
                     # Removing a staged override must not redirect this selection
                     # into a different directory (even with the same filename).
                     parent = os.fstat(directory)
@@ -563,7 +628,9 @@ class GrokBotAdapter:
             except (OSError, OverflowError):
                 pass  # Never interpolate a filesystem exception into the result.
         raise UnsupportedBody(
-            ImportDiagnostic.from_message(partial(_copy.chatgpt_archive_changed, file=_LABEL))
+            ImportDiagnostic.from_message(
+                partial(_copy.chatgpt_archive_changed, file=snapshot_label(session.source_id))
+            )
         )
 
     def snapshot_fingerprint(self, session: SourceSession) -> dict[str, Any]:
@@ -576,7 +643,7 @@ class GrokBotAdapter:
         return {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
 
     def read_session(self, session: SourceSession) -> Iterator[SourceEvent]:
-        entries, _, hints = _snapshot(self._selected(session))
+        entries, _, hints = _snapshot(_document(self._selected(session)))
         for ordinal, entry in enumerate(entries):
             ts = entry.fields["timestampMs"] / 1000
             details = {

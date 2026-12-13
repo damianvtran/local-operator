@@ -19,5 +19,8 @@
   "wire.harness_import_detail.chatgpt_archive_changed": "{file} बदल गई है। फिर से पूर्वावलोकन करें।",
   "wire.harness_import_detail.grokbot_snapshot": "हो सकता है कि Grok Bot के इस स्नैपशॉट में कुछ पुराने संदेश न हों। संलग्न फ़ाइलें और इंटरैक्टिव कंट्रोल बहाल नहीं किए जाते।",
   "wire.harness_import_detail.grokbot_incomplete": "इस स्नैपशॉट में कुछ हिस्से गायब हैं या कुछ संदेश अधूरे हैं। इसमें पूरी बातचीत नहीं है।",
-  "wire.harness_import_detail.grokbot_counts": "रीप्ले के लिए संदेश: {replay, number}। सिर्फ़ इतिहास में रखी गई प्रविष्टियाँ: {history, number}। ऐसी प्रविष्टियाँ जिनमें कुछ विवरण छोड़ दिए गए हैं: {omitted, number}।"
+  "wire.harness_import_detail.grokbot_counts": "रीप्ले के लिए संदेश: {replay, number}। सिर्फ़ इतिहास में रखी गई प्रविष्टियाँ: {history, number}। ऐसी प्रविष्टियाँ जिनमें कुछ विवरण छोड़ दिए गए हैं: {omitted, number}।",
+  "wire.harness_import_detail.grokbot_version": "Grok Bot के इस स्नैपशॉट में इस्तेमाल किए गए फ़ॉर्मैट का संस्करण समर्थित नहीं है।",
+  "wire.harness_import_detail.grokbot_invalid": "Grok Bot का यह स्नैपशॉट नहीं पढ़ा जा सका।",
+  "wire.harness_import_detail.grokbot_no_chat": "इस स्नैपशॉट से चैट का कोई भी संदेश बहाल नहीं किया जा सकता। कोई बातचीत नहीं बनाई जाएगी।"
 }

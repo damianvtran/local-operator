@@ -19,5 +19,8 @@
   "wire.harness_import_detail.chatgpt_archive_changed": "{file}已更改。请重新预览。",
   "wire.harness_import_detail.grokbot_snapshot": "这份Grok Bot快照可能不包含较早的消息。附件和交互式控件不会恢复。",
   "wire.harness_import_detail.grokbot_incomplete": "这份快照缺少部分内容，或有消息尚未写完。会话记录不完整。",
-  "wire.harness_import_detail.grokbot_counts": "用于重放的消息：{replay, number}条。仅保留在历史记录中的条目：{history, number}项。省略了部分详情的条目：{omitted, number}项。"
+  "wire.harness_import_detail.grokbot_counts": "用于重放的消息：{replay, number}条。仅保留在历史记录中的条目：{history, number}项。省略了部分详情的条目：{omitted, number}项。",
+  "wire.harness_import_detail.grokbot_version": "这份Grok Bot快照使用的格式版本不受支持。",
+  "wire.harness_import_detail.grokbot_invalid": "无法读取这份Grok Bot快照。",
+  "wire.harness_import_detail.grokbot_no_chat": "无法从这份快照中恢复任何聊天消息。不会创建会话。"
 }

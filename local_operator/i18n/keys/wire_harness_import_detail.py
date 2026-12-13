@@ -94,8 +94,20 @@ def grokbot_incomplete() -> Msg:
     return Msg("wire.harness_import_detail.grokbot_incomplete", {})
 
 
+def grokbot_invalid() -> Msg:
+    return Msg("wire.harness_import_detail.grokbot_invalid", {})
+
+
+def grokbot_no_chat() -> Msg:
+    return Msg("wire.harness_import_detail.grokbot_no_chat", {})
+
+
 def grokbot_snapshot() -> Msg:
     return Msg("wire.harness_import_detail.grokbot_snapshot", {})
+
+
+def grokbot_version() -> Msg:
+    return Msg("wire.harness_import_detail.grokbot_version", {})
 
 
 def omp_missing() -> Msg:

@@ -103,5 +103,20 @@
     "role": "Secondary Grok Bot import diagnostic in review and result details, not an approval or prompt",
     "tone": "Terse and factual; sentence copy",
     "note": "{replay} counts messages for native chat replay. {history} counts entries retained only as inert history, not replayed as chat. {omitted} counts entries with omitted details; it can overlap either count and is not a third category to add to the total. All three are numbers."
+  },
+  "wire.harness_import_detail.grokbot_version": {
+    "role": "Secondary Grok Bot import diagnostic, shown as a row title or in review and result details",
+    "tone": "Terse and factual; sentence copy",
+    "note": "The snapshot declares a format version the importer does not support. Do not imply corruption. Keep Grok Bot verbatim. No paths, IDs or ICU arguments."
+  },
+  "wire.harness_import_detail.grokbot_invalid": {
+    "role": "Secondary Grok Bot import diagnostic, shown as a row title or in review and result details",
+    "tone": "Terse and factual; sentence copy",
+    "note": "The snapshot is unreadable, damaged or inaccessible. Do not assume a cause or describe an unsupported version. Keep Grok Bot verbatim. No paths, IDs or ICU arguments."
+  },
+  "wire.harness_import_detail.grokbot_no_chat": {
+    "role": "Secondary Grok Bot import diagnostic, shown as a row title or in review and result details",
+    "tone": "Terse and factual; sentence copy",
+    "note": "The snapshot may contain history-only entries but no chat messages can be restored. No native conversation will be created; do not imply a read failure or an empty file. No paths, IDs or ICU arguments."
   }
 }

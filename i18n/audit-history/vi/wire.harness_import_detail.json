@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "wire.harness_import_detail",
-  "history_sha256": "aba4a9dacd7742bc18fb0de991e0d5de11d3697f2f1f77f987c07907196af0b4",
+  "history_sha256": "04d3941fc9f83278c918a1b4ad622b0e69bf6fd396d5fbde5e8e17ad0fc3ea7e",
   "entries": [
     {
       "locale": "vi",
@@ -133,6 +133,37 @@
       },
       "status": "passed",
       "note": "3 Grok Bot diagnostics; 18 inherited values unchanged. Possible vs detected gaps, replay vs history-only, overlapping omissions. ICU, preview/result, fallback, pseudo and wrapping passed. ảnh chụp (not a screenshot); NFC."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "5c4471191ea6c9d92d0b079bf1e768da937dc86a61ddda86bce1e6f2b73e3f3b",
+      "context_sha256": "ebc06b39106d62f91c011bc6a17aea3dabbf871967889c80ab83f4b440ccebd5",
+      "target_sha256": "bb3013205f5a3f75147247f6e7269fd78c632c2356fbf5fc343c2bd6a6525f33",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "3e65be95cc74",
+        "provenance": "Served model and session supplied by the delegating manager."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "c0c80eefa225",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "scope": "3 new secondary diagnostic keys; 21 inherited values verified unchanged",
+        "audited_keys": [
+          "grokbot_version",
+          "grokbot_invalid",
+          "grokbot_no_chat"
+        ]
+      },
+      "status": "passed",
+      "note": "3 Grok Bot diagnostics; 21 inherited values unchanged. Unsupported version vs unreadable vs no restorable chat/no conversation. ICU, preview/result, fallback, pseudo and wrapping passed. ảnh chụp (not a screenshot); NFC."
     }
   ]
 }

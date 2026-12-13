@@ -1061,7 +1061,10 @@ export type MessageParams = {
   "wire.harness_import_detail.codex_missing": { "path": string };
   "wire.harness_import_detail.grokbot_counts": { "replay": number; "history": number; "omitted": number };
   "wire.harness_import_detail.grokbot_incomplete": undefined;
+  "wire.harness_import_detail.grokbot_invalid": undefined;
+  "wire.harness_import_detail.grokbot_no_chat": undefined;
   "wire.harness_import_detail.grokbot_snapshot": undefined;
+  "wire.harness_import_detail.grokbot_version": undefined;
   "wire.harness_import_detail.omp_missing": undefined;
   "wire.host_speed.retire_below_tps.help": undefined;
   "wire.host_speed.retire_below_tps.label": undefined;

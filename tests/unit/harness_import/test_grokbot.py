@@ -13,6 +13,7 @@ import json
 import os
 import time
 from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,6 +35,7 @@ from local_operator.harness_import.types import ImportRequest
 from local_operator.i18n import resolve
 from local_operator.i18n.keys import wire_harness_import_detail as details
 from local_operator.i18n.messages import render
+from local_operator.redaction_shapes import REDACTION_MARKER
 from local_operator.server.routes import desktop_imports
 from local_operator.session.transcript import Transcript
 from local_operator.tools import harness_import_tool
@@ -238,6 +240,89 @@ async def test_captured_entries_reopen_once_with_distinct_native_replay(isolated
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "question,answer",
+    [
+        ("Should I create imports/inbox/grokbot/ first?", "Yes."),
+        (
+            "Is sand-client-persistence/ a directory?",
+            "Yes. Copy only transcripts from sand-client-persistence/.",
+        ),
+    ],
+)
+async def test_public_directory_names_are_not_gaps(isolated, inbox, question, answer):
+    _, config = isolated
+    rows = [
+        _chat(question, seq=1),
+        dict(_send("text", content=answer), id="v", seq=2, timestampMs=3000),
+    ]
+    _stage(inbox, rows, acceptedSequenceHint=2, precedingTimestampMs=0)
+    service = HarnessImportService(config)
+    preview = await service.preview(_ALL)
+    assert preview.total_messages == 2 and preview.sessions[0]["title"] == question
+    result = await service.import_sessions(_ALL)
+    for report in (preview, result):
+        assert [w.code for w in report.warnings if w.source] == [
+            "grokbot_snapshot",
+            "grokbot_counts",
+        ]
+    chat, history = _reopen(config / "sessions" / result.sessions[0].target_session_id)
+    assert chat == [("user", question), ("assistant", answer)]
+    assert not any(entry["omitted"] for entry in history)
+
+
+@pytest.mark.asyncio
+async def test_sanitization_counts_entries_not_gaps_and_keeps_handoffs_inert(isolated, inbox):
+    _, config = isolated
+    native = (
+        f"/Users/synthetic/Library/Application Support/Grok Bot/sand-client-persistence/{_name()}"
+    )
+    rows = [
+        _chat(f"Try `{native}` and {inbox / _name()}. Or (file://{native})!", seq=1),
+        dict(
+            _send("text", content=f"\x1b[31mError\x1b[0m: {_SLOT} or {_KEY}\n"),
+            id="v",
+            seq=2,
+            timestampMs=3000,
+        ),
+        _chat(f"\x1b]0;{_HIDDEN}\x07  trailing text\t", id="w", seq=3),
+        _chat(_OTHER, id="x", seq=4),
+        _chat("\x1b[31m\x1b[0m", id="y", seq=5),
+        _chat("See sand-client-persistence/", id="z", seq=6, fromAgent={"id": "bot2"}),
+    ]
+    _stage(inbox, rows, acceptedSequenceHint=len(rows))
+    service = HarnessImportService(config)
+    preview = await service.preview(_ALL)
+    assert preview.total_messages == 3
+    result = await service.import_sessions(_ALL)
+    directory = config / "sessions" / result.sessions[0].target_session_id
+    chat, history = _reopen(directory)
+    assert chat == [
+        ("user", f"Try `{REDACTION_MARKER}` and {REDACTION_MARKER}. Or ({REDACTION_MARKER})!"),
+        ("assistant", f"Error: {REDACTION_MARKER} or {REDACTION_MARKER}\n"),
+        ("user", "  trailing text\t"),
+    ]
+    assert [row["replay_role"] for row in history] == [
+        "user",
+        "assistant",
+        "user",
+        None,
+        None,
+        None,
+    ]
+    assert [row["omitted"] for row in history] == [True] * 5 + [False]
+    expected = details.grokbot_counts(replay=3, history=3, omitted=5)
+    for report in (preview, result):
+        warnings = {w.code: w.message for w in report.warnings}
+        assert "grokbot_incomplete" not in warnings
+        assert warnings["grokbot_counts"] == render(expected.code, expected.params, locale="en")
+    public = json.dumps([preview.to_dict(), result.to_dict()]).encode()
+    saved = b"".join(path.read_bytes() for path in directory.rglob("*") if path.is_file())
+    for marker in (str(inbox), "/Users/synthetic", _name(), _SLOT, _BOT, _OTHER, _HIDDEN):
+        assert marker.encode() not in public + saved
+
+
+@pytest.mark.asyncio
 async def test_no_seq_repeated_request_no_inference_or_silent_replay(isolated, inbox):
     _, config = isolated
     # Native order, including two equal turns with different IDs, wins over
@@ -354,8 +439,11 @@ def test_probe_and_discovery_confine_exact_keys(isolated, inbox, monkeypatch, pl
 
     monkeypatch.setattr(grokbot, "_read", watch)
     adapter = GrokBotAdapter(config)
-    assert adapter.probe().session_count == 1 and adapter.detect().label == "Grok Bot"
-    assert not opened
+    probe = adapter.probe()
+    assert probe.session_count == 1 and probe.label == "Grok Bot" and not opened
+    assert probe.detail == str(Path("~", *parts, "Grok Bot", "sand-client-persistence"))
+    assert adapter.detect().label == "Grok Bot" and opened == [good.name]
+    opened.clear()
     (row,) = adapter.list_sessions()
     assert row.source_id == _ID and row.availability == "full" and opened == [good.name]
     inbox.mkdir(parents=True)
@@ -370,6 +458,51 @@ def test_probe_and_discovery_confine_exact_keys(isolated, inbox, monkeypatch, pl
     assert len(opened) == 2  # No fallback read of the native file after selection.
 
 
+def test_probe_failure_is_not_absence_and_scan_failure_is_archive_wide(
+    isolated, inbox, monkeypatch
+):
+    adapter = GrokBotAdapter(isolated[1])
+    assert not adapter.probe().detected
+    _stage(inbox, [_chat()])
+
+    def denied(*args, **kwargs):
+        raise PermissionError(_HIDDEN)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "_directory", denied)
+        with pytest.raises(PermissionError):
+            adapter.probe()
+        scan = adapter.scan(snapshot_ids=set())
+    assert not scan.sessions and scan.info.detected and scan.info.availability == "unsupported"
+    assert [(w.session_id, w.code) for w in scan.warnings] == [("", "grokbot_unreadable")]
+    assert _HIDDEN not in str(scan.warnings)
+
+
+@pytest.mark.parametrize(
+    "version,role,availability,code",
+    [
+        (2, "user", "unsupported", "grokbot_version"),
+        (1, "bad", "unsupported", "grokbot_invalid"),
+        (1, None, "metadata_only", "grokbot_no_chat"),
+    ],
+)
+def test_counted_discovery_and_non_importable_reasons(
+    isolated, inbox, version, role, availability, code
+):
+    adapter = GrokBotAdapter(isolated[1])
+    row = _chat(role=role) if role else {"id": "n", "kind": "notice", "timestampMs": 2000}
+    path = _stage(inbox, [row])
+    path.write_text(path.read_text().replace('"schemaVersion": 1', f'"schemaVersion": {version}'))
+    info = adapter.detect()
+    assert info.detected and info.session_count == 1 and info.availability == availability
+    assert info.detail == "imports/inbox/grokbot"
+    scan = adapter.scan(snapshot_ids=set())
+    (session,) = scan.sessions
+    assert session.updated_ts == 2 and session.title == f"Grok Bot · {_ID[:8]}"
+    assert session.availability == availability and scan.warnings[0].code == code
+    assert all(w.session_id == _ID and _ID not in w.message for w in scan.warnings)
+
+
 @pytest.mark.asyncio
 async def test_account_and_bot_scope_diagnostics_only_for_selected(isolated, inbox):
     _, config = isolated
@@ -380,7 +513,12 @@ async def test_account_and_bot_scope_diagnostics_only_for_selected(isolated, inb
     assert len({s.source_id for s in sessions}) == 3
     selected = ImportRequest(session_ids={"grokbot": [_ID]})
     for report in (await service.preview(selected), await service.import_sessions(selected)):
-        assert {w.session_id for w in report.warnings if w.source} == {_ID}
+        assert [(w.session_id, w.code) for w in report.warnings if w.source] == [
+            ("", "grokbot_snapshot"),
+            (_ID, "grokbot_counts"),
+        ]
+    limited = await service.preview(ImportRequest(sources=["grokbot"], all=True, max_sessions=0))
+    assert not limited.sessions and not limited.warnings
     result = await service.import_sessions(_ALL)
     assert len({r.target_session_id for r in result.sessions}) == 3
     assert sum(r.outcome == "skipped_already_imported" for r in result.sessions) == 1
@@ -426,7 +564,8 @@ async def test_unreadable_and_ambiguous_windows_do_not_hide_siblings(isolated, i
     assert [r.source_id for r in result.sessions if r.outcome == "imported"] == [_ID]
     assert sum(r.outcome == "metadata_only" for r in result.sessions) == 20
     codes = [w.code for w in result.warnings]
-    assert codes.count("grokbot_invalid") == 16 and codes.count("grokbot_unreadable") == 3
+    assert codes.count("grokbot_invalid") == 15 and codes.count("grokbot_version") == 1
+    assert codes.count("grokbot_unreadable") == 3
     assert codes.count("grokbot_oversized") == 1
     assert _SLOT not in json.dumps(result.to_dict()) and str(inbox) not in json.dumps(
         result.to_dict()
@@ -489,6 +628,7 @@ async def test_mapping_reread_after_fingerprint_is_pinned(isolated, inbox, monke
     monkeypatch.setattr(adapter, "snapshot_fingerprint", changed)
     result = await service.import_sessions(_ALL)
     assert result.sessions[0].outcome == "failed"
+    assert f"Grok Bot · {_ID[:8]} changed" in result.sessions[0].warnings[-1]
     assert not (config / "sessions" / target_session_id("grokbot", _ID)).exists()
     assert path.name not in json.dumps(result.to_dict())
 
