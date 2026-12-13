@@ -343,7 +343,7 @@ class OpenCodeAdapter:
         try:
             with self._directory():
                 detected = True
-        except OSError:
+        except FileNotFoundError:
             detected = False
         return SourceInfo("opencode", "OpenCode", self.root, detected)
 

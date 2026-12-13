@@ -86,11 +86,18 @@ def _shares_pi_sessions(root: Path) -> bool:
         return False
 
 
-def _session_files(agent_dir: Path, *, pi: bool) -> Iterator[Path]:
+def _session_files(
+    agent_dir: Path, *, pi: bool, status: store.BrowseStatus | None = None
+) -> Iterator[Path]:
     sessions = agent_dir / "sessions"
-    if not sessions.is_dir():
-        return
-    candidates = sessions.glob("*/*.jsonl") if pi else sessions.rglob("*.jsonl")
+    if status is not None:
+        candidates = (
+            p
+            for p in status.files(sessions, subdirs=("*",) if pi else None)
+            if p.suffix == ".jsonl"
+        )
+    else:
+        candidates = sessions.glob("*/*.jsonl") if pi else sessions.rglob("*.jsonl")
     for path in sorted(candidates):
         if path.name.startswith(".") or not store.is_confined(sessions, path):
             continue
@@ -366,12 +373,13 @@ class PiFamilyAdapter:
 
     def probe(self) -> SourceInfo:
         root = self._agent_dir()
-        detected = bool(root and (root / "sessions").is_dir())
+        detected = bool(root and store.source_exists(root / "sessions", directory=True))
         if detected and root is not None and self.source == "omp" and _shares_pi_sessions(root):
             # A shared directory needs a format check, not metadata for every
             # transcript. Stop at the first top-level header owned by omp.
             detected = False
-            for path in _session_files(root, pi=False):
+            status = store.BrowseStatus()
+            for path in _session_files(root, pi=False, status=status):
                 if _is_nested(path, root):
                     continue
                 try:
@@ -380,8 +388,9 @@ class PiFamilyAdapter:
                         detected = True
                         break
                 except (OSError, ValueError):
-                    detected = True  # list_sessions surfaces an unreadable row
-                    break
+                    status.complete = False
+            if not detected and not status.complete:
+                raise OSError("shared store probe incomplete")
         return self._info(root, detected, [])
 
     def detect(self) -> SourceInfo:
@@ -410,7 +419,9 @@ class PiFamilyAdapter:
             detail_key="omp_missing" if not detected and self.source == "omp" else "",
         )
 
-    def list_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
+    def list_sessions(
+        self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
+    ) -> list[SourceSession]:
         root = self._agent_dir()
         if root is None:
             return []
@@ -418,7 +429,7 @@ class PiFamilyAdapter:
         shared = not pi and _shares_pi_sessions(root)
         rows: list[SourceSession] = []
         fork_parents: list[tuple[SourceSession, str]] = []
-        for path in _session_files(root, pi=pi):
+        for path in _session_files(root, pi=pi, status=status):
             try:
                 # Claim a matching header-first v3 file in Pi's layout only
                 # once. An omp title slot disambiguates even with a v3 header.
@@ -428,6 +439,8 @@ class PiFamilyAdapter:
                     continue
                 meta = _metadata(path, pi=pi)
             except (OSError, ValueError) as exc:
+                if status is not None:
+                    status.complete = False
                 rows.append(
                     SourceSession(
                         source=self.source,

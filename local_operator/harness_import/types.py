@@ -79,7 +79,7 @@ class ImportDiagnostic(str):
         return cls(render(display.code, display.params, locale="en"), key)
 
 
-def _display(message: Msg, locale: str | None) -> str:
+def _t(message: Msg, locale: str | None) -> str:
     if locale is not None:
         return render(message.code, message.params, locale=locale)
     return render_resolved(message)
@@ -87,7 +87,7 @@ def _display(message: Msg, locale: str | None) -> str:
 
 def display_warning(warning: str, *, locale: str | None = None) -> str:
     if isinstance(warning, ImportDiagnostic):
-        return _display(warning.key(), locale)
+        return _t(warning.key(), locale)
     return warning
 
 
@@ -134,11 +134,11 @@ class SourceInfo:
         if not self.detail:
             return self.detail
         if self.detail_key == "omp_missing":
-            return _display(_detail_keys.omp_missing(), locale)
+            return _t(_detail_keys.omp_missing(), locale)
         if self.detail_key == "claude_missing":
-            return _display(_detail_keys.claude_missing(path=self.detail_path), locale)
+            return _t(_detail_keys.claude_missing(path=self.detail_path), locale)
         if self.detail_key == "codex_missing":
-            return _display(_detail_keys.codex_missing(path=self.detail_path), locale)
+            return _t(_detail_keys.codex_missing(path=self.detail_path), locale)
         return self.detail
 
     def to_dict(self, *, localized: bool = False) -> dict[str, Any]:

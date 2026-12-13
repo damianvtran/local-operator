@@ -42,6 +42,8 @@ from local_operator.harness_import.sources.base import (
     SourceAdapter,
 )
 from local_operator.harness_import.sources.claude import ClaudeAdapter
+from local_operator.harness_import.sources.codex import CodexAdapter
+from local_operator.harness_import.sources.omp import PiFamilyAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
@@ -111,11 +113,11 @@ class HarnessImportService:
             adapter.warm_browse(cancelled)
 
     async def sources(self, *, presence_only: bool = False) -> list[SourceInfo]:
-        def discover() -> list[SourceInfo]:
+        def presence() -> list[SourceInfo]:
             rows: list[SourceInfo] = []
             for adapter in self.adapters.values():
                 try:
-                    rows.append(adapter.probe() if presence_only else adapter.detect())
+                    rows.append(adapter.probe())
                 except Exception as exc:
                     # One broken store must not hide the rest. A parser error
                     # can contain private source text, so log only its type.
@@ -129,13 +131,14 @@ class HarnessImportService:
                 cached = self._sources_cache
                 if cached is not None and time.monotonic() - cached[0] < SOURCE_CACHE_SECONDS:
                     return list(cached[1])
-                rows = discover()
-                if len(rows) == len(self.adapters):
-                    self._sources_cache = (time.monotonic(), rows)
+                # Legacy clients treat any omitted source as a deletion. Fail
+                # the request rather than publish or cache a partial inventory.
+                rows = [adapter.detect() for adapter in self.adapters.values()]
+                self._sources_cache = (time.monotonic(), rows)
                 return list(rows)
 
         # A concurrent counted scan must never delay the Settings selector.
-        return await asyncio.to_thread(discover if presence_only else counted)
+        return await asyncio.to_thread(presence if presence_only else counted)
 
     async def browse_sessions(self, source: str) -> tuple[list[SourceSession], list[ImportWarning]]:
         """Give the terminal the staged ChatGPT rows and warnings from one scan."""
@@ -147,21 +150,36 @@ class HarnessImportService:
         return await self.list_sessions(source), []
 
     async def list_sessions(
-        self, source: str, *, include_subagents: bool = False, browse: bool = False
+        self,
+        source: str,
+        *,
+        include_subagents: bool = False,
+        browse: bool = False,
+        status: store.BrowseStatus | None = None,
     ) -> list[SourceSession]:
         adapter = self.adapters.get(source)
         if adapter is None:
             raise ValueError(f"unknown import source: {source}")
         if browse and isinstance(adapter, ClaudeAdapter):
             return await asyncio.to_thread(
-                adapter.browse_sessions, include_subagents=include_subagents
+                adapter.browse_sessions, include_subagents=include_subagents, status=status
             )
         if isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
+            # Only archive-level failures mean records/shards could not be
+            # listed. Adapters may also report diagnostics for listed IDs.
+            if status is not None and any(not w.session_id for w in scan.warnings):
+                status.complete = False
             # This metadata-only shortcut bypasses the adapter's listing filter.
             if include_subagents:
                 return scan.sessions
             return [session for session in scan.sessions if session.kind != "subagent"]
+        if status is not None and isinstance(
+            adapter, (AntigravityAdapter, CodexAdapter, PiFamilyAdapter)
+        ):
+            return await asyncio.to_thread(
+                adapter.list_sessions, include_subagents=include_subagents, status=status
+            )
         return await asyncio.to_thread(adapter.list_sessions, include_subagents=include_subagents)
 
     def _select(

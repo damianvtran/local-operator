@@ -295,16 +295,25 @@ class AntigravityAdapter:
             availability=availability,
         )
 
-    def list_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
-        _, rows = self._discover()
+    def list_sessions(
+        self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
+    ) -> list[SourceSession]:
+        _, rows = self._discover(status=status)
         return sorted(rows, key=lambda row: (-row.updated_ts, row.source_id))
 
-    def _discover(self, *, presence_only: bool = False) -> tuple[bool, list[SourceSession]]:
+    def _discover(
+        self, *, presence_only: bool = False, status: store.BrowseStatus | None = None
+    ) -> tuple[bool, list[SourceSession]]:
         home = Path.home()
         rows: list[SourceSession] = []
         detected = False
         if os.scandir not in os.supports_fd:
+            if presence_only:
+                raise OSError("confined discovery unavailable")
+            if status is not None:
+                status.complete = False
             return detected, rows
+        failure: OSError | None = None
         for variant, product in _ROOTS.items():
             components = (".gemini", product, "brain")
             try:
@@ -322,7 +331,8 @@ class AntigravityAdapter:
                         try:
                             if not entry.is_dir(follow_symlinks=False):
                                 continue
-                        except OSError:
+                        except OSError as exc:
+                            failure = exc
                             continue
                         # The same UUID may exist in multiple product roots.
                         session = SourceSession(
@@ -333,8 +343,21 @@ class AntigravityAdapter:
                         found = _session_from_file(brain, name, session)
                         if found is not None:
                             rows.append(found)
-            except OSError:
+                        if status is not None and (
+                            found is None or found.availability == "unsupported"
+                        ):
+                            status.complete = False
+            except FileNotFoundError:
                 continue
+            except OSError as exc:
+                # Keep looking: another product root can prove presence and
+                # still supply usable sessions, but not an exhaustive list.
+                failure = exc
+        if failure is not None:
+            if presence_only:
+                raise failure
+            if status is not None:
+                status.complete = False
         return detected, rows
 
     def open_journal(self, session: SourceSession) -> AbstractContextManager[BinaryIO]:

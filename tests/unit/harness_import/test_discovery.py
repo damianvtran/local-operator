@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,8 @@ from fastapi.testclient import TestClient
 from local_operator.harness_import import store
 from local_operator.harness_import.service import HarnessImportService
 from local_operator.harness_import.sources import claude
-from local_operator.harness_import.types import ImportRequest
+from local_operator.harness_import.sources.base import SnapshotSourceAdapter
+from local_operator.harness_import.types import SOURCES, ImportRequest, ImportWarning
 from local_operator.i18n import resolve
 from local_operator.server.routes import desktop_imports
 
@@ -82,6 +84,22 @@ def test_presence_uses_no_listings_and_refresh_rechecks_staged_files(
         sessions = client.get(f"{BASE}/sessions?source=chatgpt").json()["result"]["sessions"]
         assert len(sessions) == 2 and sum(len(row["warnings"]) for row in sessions) > 1
         assert len(calls) == 1
+        # Some snapshot adapters attach diagnostics to every listed session.
+        # Those are not skipped shards and must not disable reconciliation.
+        adapter = service.adapters["chatgpt"]
+        assert isinstance(adapter, SnapshotSourceAdapter)
+        scan = adapter.scan
+
+        def with_diagnostic(*, snapshot_ids):
+            listing = scan(snapshot_ids=snapshot_ids)
+            listing.warnings.append(
+                ImportWarning("chatgpt", listing.sessions[0].source_id, "info", "info")
+            )
+            return listing
+
+        with monkeypatch.context() as patch:
+            patch.setattr(adapter, "scan", with_diagnostic)
+            assert _listing(client, "chatgpt") == (True, 2)
         staged.unlink()
         assert not sources(url)["chatgpt"]["detected"]
         assert not client.get(f"{BASE}/sessions?source=chatgpt").json()["result"]["sessions"]
@@ -190,3 +208,177 @@ def test_cancelled_or_out_of_budget_warmup_never_publishes_partial_metadata(
         service.warm_browse(stop)
         assert stop.is_set() and not adapter._index
     assert adapter.browse_sessions()[0].compaction_count == 2
+
+
+@pytest.fixture
+def desktop(isolated, monkeypatch):
+    _, config = isolated
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", "test")
+    app = FastAPI()
+    app.include_router(desktop_imports.router)
+    app.state.config_manager = SimpleNamespace(config_dir=config)
+    with TestClient(
+        app,
+        headers={"Host": "127.0.0.1:1111", "Authorization": "Bearer test"},
+        raise_server_exceptions=False,
+    ) as client:
+        yield client
+
+
+def _sources(client):
+    result = client.get(f"{BASE}/sources?presence_only=true").json()["result"]
+    return {row["source"]: row["detected"] for row in result["sources"]}
+
+
+def _listing(client, source):
+    result = client.get(f"{BASE}/sessions?source={source}").json()["result"]
+    return result["complete"], len(result["sessions"])
+
+
+@contextmanager
+def _denied(directory):
+    mode = directory.stat().st_mode
+    directory.chmod(0)
+    try:
+        try:
+            os.listdir(directory)
+        except PermissionError:
+            yield
+        else:
+            pytest.skip("test user bypasses directory modes")
+    finally:
+        directory.chmod(mode)
+
+
+def test_access_denied_is_neither_absence_nor_a_complete_scan(desktop, isolated):
+    home, config = isolated
+    fixtures = Path(__file__).parent / "fixtures"
+    gemini = home / ".gemini"
+    for variant in ("antigravity", "antigravity-ide", "antigravity-cli"):
+        brain = gemini / variant / "brain"
+        logs = brain / "ab13ebf9-0cba-4100-8142-c61503f6c587/.system_generated/logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_bytes(
+            (fixtures / "antigravity/antigravity-native.jsonl").read_bytes()
+        )
+    with _denied(gemini / "antigravity/brain"):
+        assert _sources(desktop)["antigravity"]
+        assert _listing(desktop, "antigravity") == (False, 2)
+    roots = {"antigravity": gemini}
+    for source, name in (("opencode", "v2-session.json"), ("chatgpt", "conversations-000.json")):
+        inbox = config / "imports/inbox" / source
+        roots[source] = inbox
+        inbox.mkdir(parents=True)
+        (inbox / name).write_bytes((fixtures / source / name).read_bytes())
+    for source, expected in (("antigravity", 3), ("opencode", 1), ("chatgpt", 2)):
+        with _denied(roots[source]):
+            assert set(_sources(desktop)) == set(SOURCES) - {source}
+            assert _listing(desktop, source) == (False, 0)
+        assert _sources(desktop)[source]
+        assert _listing(desktop, source) == (True, expected)
+    for source, name, count in (
+        ("chatgpt", "conversations-001.json", 2),
+        ("opencode", "broken.json", 1),
+    ):
+        broken = roots[source] / name
+        broken.write_text("[{")
+        assert _listing(desktop, source) == (False, count)
+        broken.unlink()
+        assert _listing(desktop, source) == (True, count)
+
+
+@pytest.mark.parametrize(
+    "source,root",
+    [
+        ("claude", ".claude/projects"),
+        ("codex", ".codex/sessions"),
+        ("omp", ".omp/agent/sessions"),
+        ("pi", ".pi/agent/sessions"),
+    ],
+)
+def test_native_probe_and_nested_listing_deny_are_not_deletions(desktop, isolated, source, root):
+    home, _ = isolated
+    sessions = home / root
+    subtree = sessions / "private"
+    subtree.mkdir(parents=True)
+    with _denied(sessions.parent):
+        assert source not in _sources(desktop)
+    with _denied(subtree):
+        assert _sources(desktop)[source]
+        assert _listing(desktop, source) == (False, 0)
+    assert _listing(desktop, source) == (True, 0)
+    sessions.rename(sessions.with_name("gone"))
+    assert not _sources(desktop)[source]
+
+
+def test_counted_failure_does_not_publish_or_cache_a_short_inventory(desktop, claude_store):
+    home, _ = claude_store
+    broken = home / ".claude/projects/encoded/overflow.jsonl"
+    broken.write_text(json.dumps({"sessionId": "broken", "timestamp": 10**500}))
+    assert desktop.get(f"{BASE}/sources").status_code == 500
+    assert _sources(desktop)["claude"]
+    broken.unlink()
+    rows = desktop.get(f"{BASE}/sources").json()["result"]["sources"]
+    assert [row["source"] for row in rows] == list(SOURCES)
+
+
+def test_warm_scan_never_enumerates_linked_directories_and_cancels_without_files(
+    isolated, monkeypatch
+):
+    home, _ = isolated
+    root = home / ".claude"
+    outside = home / "outside"
+    (outside / "tmp/deep").mkdir(parents=True)
+    (outside / "tmp/hidden.jsonl").write_text('{"sessionId":"external"}')
+    (root / "jobs/job").mkdir(parents=True)
+    for path in (root / "projects", root / "jobs/job/tmp", root / "jobs/linked"):
+        path.symlink_to(outside, target_is_directory=True)
+    original = os.scandir
+    visits = []
+    stop = threading.Event()
+    cancel = False
+
+    def observed(path):
+        info = os.fstat(path) if isinstance(path, int) else os.stat(path)
+        visits.append(info.st_ino)
+        if cancel:
+            stop.set()
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", observed)
+    monkeypatch.setattr(os, "supports_fd", os.supports_fd | {observed})
+    adapter = claude.ClaudeAdapter()
+    adapter.warm_browse(stop)
+    assert visits and set(visits) == {
+        (root / "jobs").stat().st_ino,
+        (root / "jobs/job").stat().st_ino,
+    }
+    assert not adapter._index
+    visits.clear()
+    cancel = True
+    adapter.warm_browse(stop)
+    assert len(visits) == 1 and stop.is_set() and not adapter._index
+
+
+def test_warm_hits_avoid_path_resolution_but_replaced_links_are_rechecked(
+    claude_store, monkeypatch
+):
+    home, _ = claude_store
+    path = home / ".claude/projects/encoded/sess-claude.jsonl"
+    adapter = claude.ClaudeAdapter()
+    adapter.warm_browse(threading.Event())
+    original = store.is_confined
+    checks = []
+
+    def observe(root, candidate):
+        checks.append(candidate)
+        return original(root, candidate)
+
+    monkeypatch.setattr(store, "is_confined", observe)
+    assert len(adapter.browse_sessions()) == 1
+    assert path not in checks
+    outside = home / path.name
+    path.rename(outside)
+    path.symlink_to(outside)
+    assert adapter.browse_sessions() == []
+    assert path in checks and not adapter._index

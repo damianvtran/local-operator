@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_operator.harness_import.jobs import JOBS, ImportJob, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService
+from local_operator.harness_import.store import BrowseStatus
 from local_operator.harness_import.types import (
     ImportRequest,
     display_sessions,
@@ -131,11 +132,17 @@ async def import_sessions(
     service = service_for(request)
     if source not in service.adapters:
         raise HTTPException(status_code=404, detail=f"unknown import source: {source}")
-    sessions = await service.list_sessions(source, include_subagents=include_subagents, browse=True)
+    status = BrowseStatus()
+    sessions = await service.list_sessions(
+        source, include_subagents=include_subagents, browse=True, status=status
+    )
     return CRUDResponse(
         status=200,
         message="Import sessions.",
-        result={"sessions": await asyncio.to_thread(display_sessions, sessions)},
+        result={
+            "sessions": await asyncio.to_thread(display_sessions, sessions),
+            "complete": status.complete,
+        },
     )
 
 

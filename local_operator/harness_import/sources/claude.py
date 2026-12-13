@@ -18,8 +18,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import stat
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Literal
 
@@ -94,6 +96,38 @@ def _plain_text(record: dict[str, Any]) -> str:
         if block.get("type") == "text" and isinstance(block.get("text"), str):
             out.append(block["text"])
     return "\n".join(out)
+
+
+def _warm_files(root: Path, cancelled: threading.Event) -> Iterator[tuple[Path, int]]:
+    """Never enumerate through links during unsolicited work, even before a leaf exists."""
+    if os.scandir not in os.supports_fd:
+        return
+
+    def walk(parent: int, path: Path, jobs_depth: int | None) -> Iterator[tuple[Path, int]]:
+        if cancelled.is_set():
+            return
+        try:
+            with store.open_source_directory(parent, path.name) as fd, os.scandir(fd) as entries:
+                for entry in entries:
+                    if cancelled.is_set():
+                        return
+                    if jobs_depth == 1 and entry.name != "tmp":
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if jobs_depth != 0:
+                            depth = None if jobs_depth is None else jobs_depth - 1
+                            yield from walk(fd, path / entry.name, depth)
+                    elif not jobs_depth and entry.name.endswith(".jsonl"):
+                        yield path / entry.name, fd
+        except (OSError, ValueError):
+            return  # An unavailable subtree can still be retried on demand.
+
+    try:
+        with store.open_source_directory(root) as fd:
+            yield from walk(fd, root / "projects", None)
+            yield from walk(fd, root / "jobs", 2)
+    except OSError:
+        return
 
 
 def _candidates(root: Path) -> Iterator[Path]:
@@ -195,7 +229,7 @@ def _summarize(
 def _history_only(root: Path, seen: set[str]) -> list[SourceSession]:
     """Prompt-history rows with no body anywhere: listed, never imported."""
     history = root / "history.jsonl"
-    if not history.is_file() or not store.is_confined(root, history):
+    if not store.source_exists(history) or not store.is_confined(root, history):
         return []
     rows: dict[str, dict[str, Any]] = {}
     for _, record in store.iter_jsonl(history):
@@ -244,6 +278,39 @@ def _stamp(stat: os.stat_result) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _browse_files(
+    root: Path, status: store.BrowseStatus, index: dict[Path, tuple[tuple[int, ...], bytes]]
+) -> dict[Path, tuple[int, ...] | None]:
+    """Keep project precedence. Fast hits never open a body or follow a link."""
+    result: dict[Path, tuple[int, ...] | None] = {}
+    for base, subdirs in ((root / "projects", None), (root / "jobs", ("*", "tmp"))):
+        candidates = sorted(
+            p for p in status.files(base, subdirs=subdirs) if p.name.endswith(".jsonl")
+        )
+        for parent, paths in groupby(candidates, key=lambda p: p.parent):
+            # Resolve no absolute path per warm hit. Pin the whole parent chain
+            # once per directory; only an unchanged non-link can reuse metadata.
+            # For links, misses and platforms without dir_fd, keep the existing
+            # foreground confinement policy before any path-based body read.
+            files = list(paths)
+            hits: dict[Path, tuple[int, ...]] = {}
+            if index:
+                try:
+                    with store.open_source_directory(root, *parent.relative_to(root).parts) as fd:
+                        for path in files:
+                            saved = index.get(path)
+                            if saved is not None:
+                                info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                                if stat.S_ISREG(info.st_mode) and _stamp(info) == saved[0]:
+                                    hits[path] = saved[0]
+                except (OSError, ValueError):
+                    pass
+            for path in files:
+                if path in hits or store.is_confined(base, path):
+                    result[path] = hits.get(path)
+    return result
+
+
 class ClaudeAdapter(SourceAdapter):
     source = "claude"
     label = "Claude Code"
@@ -267,14 +334,13 @@ class ClaudeAdapter(SourceAdapter):
             root = resolve_root()
             remaining = store.MAX_SOURCE_BYTES
             budget = store.MAX_LINE_BYTES
-            for path in _candidates(root):
+            for path, parent in _warm_files(root, cancelled):
                 if cancelled.is_set() or not remaining or not budget:
                     break
                 try:
                     # Do not follow any links or block on special files during
                     # unsolicited work. Foreground policy remains authoritative.
-                    parts = path.relative_to(root).parts
-                    with store.open_source_file(root, *parts[:-1], name=parts[-1]) as handle:
+                    with store.open_source_file(parent, name=path.name) as handle:
                         opened = os.fstat(handle.fileno())
                         before = _stamp(opened)
                         size = opened.st_size
@@ -287,18 +353,20 @@ class ClaudeAdapter(SourceAdapter):
                             )
                     if cancelled.is_set():
                         break
-                    if _stamp(path.stat()) == before:
+                    if _stamp(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) == before:
                         payload = json.dumps(result).encode()
                         budget -= len(payload) + len(bytes(path))
                         if budget < 0:
                             break
                         self._index[path] = (before, payload)
-                except (ValueError, OSError):
+                except (ValueError, OSError, OverflowError):
                     continue
         finally:
             self._browse_lock.release()
 
-    def browse_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
+    def browse_sessions(
+        self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
+    ) -> list[SourceSession]:
         """Re-walk confined paths even on concurrent Refresh. Only per-file
         metadata is reusable: job state, grouping, history-only rows and project
         claims must reflect the current files. Preview/import always scan afresh.
@@ -307,9 +375,13 @@ class ClaudeAdapter(SourceAdapter):
             current: dict[Path, tuple[tuple[int, ...], bytes]] = {}
             budget = store.MAX_LINE_BYTES
 
+            status = status or store.BrowseStatus()
+            root = resolve_root()
+            files = _browse_files(root, status, self._index)
+
             def indexed(path: Path) -> dict[str, Any]:
                 nonlocal budget
-                before = _stamp(path.stat())
+                before = files[path] or _stamp(path.stat())
                 saved = self._index.get(path)
                 if saved and saved[0] == before:
                     payload = saved[1]
@@ -328,7 +400,7 @@ class ClaudeAdapter(SourceAdapter):
                     budget -= size
                 return result
 
-            rows = self._list_sessions(indexed, include_subagents)
+            rows = self._list_sessions(indexed, include_subagents, root, files, status)
             self._index = current
             return rows
 
@@ -337,10 +409,10 @@ class ClaudeAdapter(SourceAdapter):
         # History survives transcript deletion. Its metadata-only rows should
         # remain reachable even when the projects and jobs trees are gone.
         detected = (
-            (root / "projects").is_dir()
-            or (root / "jobs").is_dir()
+            store.source_exists(root / "projects", directory=True)
+            or store.source_exists(root / "jobs", directory=True)
             or (
-                (root / "history.jsonl").is_file()
+                store.source_exists(root / "history.jsonl")
                 and store.is_confined(root, root / "history.jsonl")
             )
         )
@@ -367,18 +439,25 @@ class ClaudeAdapter(SourceAdapter):
         return info
 
     def list_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
-        return self._list_sessions(_scan_group, include_subagents)
+        root = resolve_root()
+        return self._list_sessions(_scan_group, include_subagents, root, _files(root))
 
     def _list_sessions(
-        self, scan_file: Callable[[Path], dict[str, Any]], include_subagents: bool
+        self,
+        scan_file: Callable[[Path], dict[str, Any]],
+        include_subagents: bool,
+        root: Path,
+        files: Iterable[Path],
+        status: store.BrowseStatus | None = None,
     ) -> list[SourceSession]:
-        root = resolve_root()
         groups: dict[str, dict[str, Any]] = {}
         rows: list[SourceSession] = []
-        for path in _files(root):
+        for path in files:
             try:
                 scan = scan_file(path)
             except (OSError, ValueError) as exc:
+                if status is not None:
+                    status.complete = False
                 rows.append(_unreadable(path, exc))
                 continue
             sid = scan["session_id"]
@@ -441,7 +520,12 @@ class ClaudeAdapter(SourceAdapter):
                     model=scan["model"],
                 )
             )
-        rows.extend(_history_only(root, set(groups)))
+        try:
+            rows.extend(_history_only(root, set(groups)))
+        except OSError:
+            if status is None:
+                raise
+            status.complete = False
         rows.sort(key=lambda row: row.updated_ts, reverse=True)
         if include_subagents:
             for row in rows:

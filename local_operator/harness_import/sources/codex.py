@@ -296,7 +296,9 @@ class CodexAdapter(SourceAdapter):
 
     def probe(self) -> SourceInfo:
         root = resolve_root()
-        detected = root.is_dir() and (_database(root).exists() or (root / "sessions").is_dir())
+        detected = store.source_exists(_database(root)) or store.source_exists(
+            root / "sessions", directory=True
+        )
         return SourceInfo(
             source="codex",
             label=self.label,
@@ -321,13 +323,15 @@ class CodexAdapter(SourceAdapter):
         info.availability = _worst_availability(rows)
         return info
 
-    def _threads(self) -> tuple[list[dict[str, Any]], str]:
+    def _threads(
+        self, status: store.BrowseStatus | None = None
+    ) -> tuple[list[dict[str, Any]], str]:
         self._thread_warning = ""
         root = resolve_root()
         database = _database(root)
-        if self.config is None or not database.exists():
-            return [], "thread index unavailable"
         try:
+            if self.config is None or not store.source_exists(database):
+                return [], "thread index unavailable"
             with store.sqlite_snapshot(self.config, database) as snapshot:
                 db = store.connect_snapshot(snapshot)
                 try:
@@ -335,6 +339,8 @@ class CodexAdapter(SourceAdapter):
                         "SELECT name FROM sqlite_master WHERE type='table' AND name='threads'"
                     ).fetchone()
                     if not table:
+                        if status is not None:
+                            status.complete = False
                         self._thread_warning = "threads table missing"
                         return [], self._thread_warning
                     rows = db.execute(
@@ -345,15 +351,19 @@ class CodexAdapter(SourceAdapter):
                 finally:
                     db.close()
         except (sqlite3.Error, OSError) as exc:
+            if status is not None:
+                status.complete = False
             self._thread_warning = f"thread index unreadable ({type(exc).__name__})"
             return [], self._thread_warning
         self._thread_warning = ""
         return [dict(zip(THREAD_COLUMNS, row, strict=False)) for row in rows], ""
 
-    def list_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
+    def list_sessions(
+        self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
+    ) -> list[SourceSession]:
         del include_subagents  # Codex has no child-transcript files here
         root = resolve_root()
-        threads, reason = self._threads()
+        threads, reason = self._threads(status)
         rows: dict[str, SourceSession] = {}
         for thread in threads:
             source_id = str(thread.get("id") or "")
@@ -390,8 +400,13 @@ class CodexAdapter(SourceAdapter):
             )
         # Rollout files not indexed by threads must still be listable.
         sessions_root = root / "sessions"
-        if sessions_root.is_dir():
-            for path in sorted(sessions_root.rglob("rollout-*.jsonl*")):
+        if status is not None or sessions_root.is_dir():
+            candidates = (
+                (p for p in status.files(sessions_root) if p.match("rollout-*.jsonl*"))
+                if status is not None
+                else sessions_root.rglob("rollout-*.jsonl*")
+            )
+            for path in sorted(candidates):
                 if not store.is_confined(sessions_root, path):
                     continue
                 if path.stat().st_size > store.MAX_SOURCE_BYTES:
@@ -447,7 +462,8 @@ class CodexAdapter(SourceAdapter):
                 )
         result = list(rows.values())
         result.sort(key=lambda row: row.updated_ts, reverse=True)
-        del reason
+        if status is not None and any(row.availability == "unsupported" for row in result):
+            status.complete = False
         return result
 
     def preview_counts(self, session: SourceSession) -> tuple[int, int]:
