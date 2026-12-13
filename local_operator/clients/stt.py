@@ -29,11 +29,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import os
-import shutil
-import tempfile
+import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from local_operator.stt import RemovedSpan
 from local_operator.stt.cleanup import normalize_language_hint, resolve_cleanup
@@ -41,6 +39,10 @@ from local_operator.stt.radient_cleanup import (
     normalize_radient_cleanup,
     radient_cleanup_options,
 )
+
+if TYPE_CHECKING:
+    from requests import Response
+    from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +267,51 @@ def _suffix_for_mime(mime: str) -> str:
     return _SUFFIX_BY_MIME.get(base, ".bin")
 
 
+class RadientSttTransport:
+    """Keep one idle connection pool for the lifetime of the phone relay.
+
+    Lease only the adapter, never the Session (cookies, auth, headers). Overlapping
+    takes use their own adapters rather than queueing behind a long upload or
+    racing on requests' proxy managers. No lock spans network I/O.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: HTTPAdapter | None = None
+        self._closed = False
+
+    def post(self, url: str, **kwargs: Any) -> Response:
+        from requests import Session
+        from requests.adapters import HTTPAdapter
+
+        # A fresh Session still applies the current proxy and CA environment.
+        # Keep requests' default zero retries: a failed POST may already be billed.
+        prefix = url.partition(":")[0].lower() + "://"
+        with Session() as session:
+            with self._lock:
+                if self._idle is not None and prefix in session.adapters:
+                    session.mount(prefix, self._idle)
+                    self._idle = None
+            response = session.post(url, **kwargs)
+            adapter = session.adapters.get(prefix)
+            # Leave failed, proxied (may carry proxy credentials), and surplus
+            # transports to Session.close(). A cancelled to_thread worker can
+            # return after shutdown and must not repopulate the idle slot.
+            if isinstance(adapter, HTTPAdapter) and not adapter.proxy_manager:
+                with self._lock:
+                    if not self._closed and self._idle is None:
+                        del session.adapters[prefix]
+                        self._idle = adapter
+            return response
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            idle, self._idle = self._idle, None
+        if idle is not None:
+            idle.close()
+
+
 def _transcribe_radient_sync(
     audio: bytes,
     mime: str,
@@ -276,35 +323,20 @@ def _transcribe_radient_sync(
     model: Optional[str],
     cleanup: Optional[str] = None,
     caller_language: Optional[str] = None,
+    transport: RadientSttTransport | None = None,
 ) -> SttOutcome:
-    """Blocking Radient leg: temp file in, ``create_transcription`` out.
-
-    Runs on a ``to_thread`` worker (see :func:`_transcribe_radient`): the client
-    is sync ``requests`` and must not park the daemon's event loop.
-    The credential is resolved by the caller, off this thread, so this function
-    stays a pure "bytes in, result out" seam that tests can drive directly.
-
-    The temp directory is created BEFORE the try so the ``finally: rmtree``
-    owns it unconditionally — the desktop route documents (``transcription.py``
-    §"Save the uploaded file temporarily") how the other ordering leaked a temp
-    directory on every failed upload, and that lesson is not repeated here.
-    """
+    """Post the already-buffered clip on a worker; never spool it a second time."""
     from local_operator.clients.radient import RadientClient
 
-    temp_dir = tempfile.mkdtemp(prefix="lop-stt-")
-    try:
-        file_path = os.path.join(temp_dir, f"audio{_suffix_for_mime(mime)}")
-        with open(file_path, "wb") as handle:
-            handle.write(audio)
-        client = RadientClient(api_key=api_key, base_url=base_url)
-        result = client.create_transcription(
-            file_path=file_path,
-            model=model,
-            language=language,
-            **radient_cleanup_options(resolve_cleanup(cleanup), prompt, language),
-        )
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+    client = RadientClient(api_key=api_key, base_url=base_url)
+    result = client.create_transcription(
+        file_path=f"audio{_suffix_for_mime(mime)}",
+        audio_bytes=audio,
+        post=transport.post if transport is not None else None,
+        model=model,
+        language=language,
+        **radient_cleanup_options(resolve_cleanup(cleanup), prompt, language),
+    )
 
     normalized = normalize_radient_cleanup(
         result,
@@ -334,6 +366,7 @@ async def _transcribe_radient(
     cleanup: Optional[str],
     config_root: Any,
     store: Any,
+    transport: RadientSttTransport | None,
 ) -> SttOutcome:
     """Resolve the Radient credential, then transcribe off the event loop.
 
@@ -370,6 +403,7 @@ async def _transcribe_radient(
         model=model,
         cleanup=cleanup,
         caller_language=language,
+        transport=transport,
     )
 
 
@@ -481,6 +515,7 @@ async def transcribe_with_backend(
     cleanup: Optional[str] = None,
     config_root: Any = None,
     store: Any = None,
+    radient_transport: RadientSttTransport | None = None,
 ) -> SttOutcome:
     """Dispatch one clip to the backend ``path`` names. The dispatch seam.
 
@@ -510,6 +545,7 @@ async def transcribe_with_backend(
             cleanup=cleanup,
             config_root=config_root,
             store=store,
+            transport=radient_transport,
         )
     if row.executor == "cascade":
         return await _transcribe_via_cascade(

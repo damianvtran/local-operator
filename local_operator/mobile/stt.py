@@ -52,6 +52,7 @@ from typing import Any, Callable, Optional
 from local_operator.clients._http import APIError
 from local_operator.clients.stt import (
     STT_BACKENDS,
+    RadientSttTransport,
     SttBackendUnavailable,
     SttOutcome,
     backend_ready,
@@ -358,6 +359,7 @@ async def transcribe_audio(
     resolver: Optional[Callable[..., Any]] = None,
     config_root: Any = None,
     store: Any = None,
+    radient_transport: RadientSttTransport | None = None,
 ) -> SttOutcome:
     """The daemon route's ONE entry point: availability, then dispatch.
 
@@ -395,6 +397,7 @@ async def transcribe_audio(
         cleanup=cleanup,
         config_root=config_root,
         store=store,
+        radient_transport=radient_transport,
     )
     if not outcome.path:
         outcome = SttOutcome(

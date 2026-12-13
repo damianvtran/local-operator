@@ -13800,6 +13800,7 @@ def build_app(daemon: MobileDaemon):
                 model=_optional_field("model"),
                 cleanup=requested_cleanup or default_cleanup,
                 availability=answer,
+                radient_transport=getattr(request.state, "radient_stt", None),
             )
         except SttBackendUnavailable as exc:
             # Defence in depth: availability said available a moment ago (or the
@@ -15106,6 +15107,8 @@ def build_app(daemon: MobileDaemon):
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
+        from local_operator.clients.stt import RadientSttTransport
+
         # The temporary-chat sweeper (``session.cleanup``), hosted by the phone
         # daemon too so a chat started from the phone still expires when no
         # session process is left. Idempotent per process; never fails startup.
@@ -15120,7 +15123,8 @@ def build_app(daemon: MobileDaemon):
         except Exception:  # noqa: BLE001 — housekeeping never fails the daemon
             logger.debug("temporary sweeper could not start", exc_info=True)
         try:
-            yield
+            with contextlib.closing(RadientSttTransport()) as transport:
+                yield {"radient_stt": transport}
         finally:
             if sweeper:
                 from local_operator.session.cleanup import stop_temporary_sweeper

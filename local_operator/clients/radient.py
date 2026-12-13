@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import IO, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import IO, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import requests
 from pydantic import BaseModel, Field, SecretStr
@@ -3267,11 +3267,17 @@ class RadientClient:
         remove_disfluencies: Optional[bool] = None,
         include_audio_events: Optional[bool] = None,
         edit_instruction: Optional[str] = None,
+        *,
+        audio_bytes: Optional[bytes] = None,
+        post: Optional[Callable[..., requests.Response]] = None,
     ) -> RadientTranscriptionResponseData:
         """Create an audio transcription using the Radient API.
 
         Args:
-            file_path (str): Path to the audio file to transcribe.
+            file_path (str): Path to the audio file, or just the multipart filename
+                when the caller already has the bytes.
+            audio_bytes (bytes): Buffered mobile upload; no filesystem access.
+            post: Optional mobile transport for a buffered upload.
             model (Optional[str]): Transcription model id. Defaults to None, which
                                    sends no `model` field and leaves the choice to
                                    the Radient agent-server's configured default.
@@ -3361,9 +3367,21 @@ class RadientClient:
         # returned a response.
         response: Optional[requests.Response] = None
         try:
-            with open(file_path, "rb") as audio_file:
-                files = {"file": (file_path, audio_file)}
-                response = requests.post(url, headers=headers, data=form_data, files=files)
+            if audio_bytes is None:
+                with open(file_path, "rb") as audio_file:
+                    files = {"file": (file_path, audio_file)}
+                    response = requests.post(url, headers=headers, data=form_data, files=files)
+            else:
+                # A 307/308 would replay the recording, even with zero retries.
+                response = (post or requests.post)(
+                    url,
+                    headers=headers,
+                    data=form_data,
+                    files={"file": (file_path, audio_bytes)},
+                    allow_redirects=False,
+                )
+                if response.is_redirect:
+                    raise requests.HTTPError("Unexpected transcription redirect", response=response)
             response.raise_for_status()
             try:
                 api_response_data = response.json()
