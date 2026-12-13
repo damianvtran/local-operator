@@ -54,5 +54,6 @@
   "relay.transcript.tool_group.past_edits": "{count, plural, other {Đã sửa # tệp}}",
   "relay.transcript.tool_group.past_web": "{count, plural, =1 {Đã tìm trên web} other {Đã tìm trên web # lần}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, other {Đã tìm kiếm # lần}}",
-  "relay.transcript.tool_group.past_tasks": "{count, plural, other {Đã chạy # tác vụ}}"
+  "relay.transcript.tool_group.past_tasks": "{count, plural, other {Đã chạy # tác vụ}}",
+  "relay.transcript.checklist_failed": "Không thể cập nhật danh sách kiểm tra này. Hãy thử lại."
 }

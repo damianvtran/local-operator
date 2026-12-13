@@ -175,6 +175,8 @@ COPY_SET_NAMES: tuple[str, ...] = (
     "transcript.jsonl.zst",
     "transcript.jsonl.gz",
     "title.json",
+    # Per-answer overrides travel with their transcript, not the current device.
+    "checklist.json",
     "attachment.json",
     "origin.json",
     "turn-journal.json",

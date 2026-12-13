@@ -924,6 +924,38 @@ JSON file under the config root (`mobile-transfer-receipts.json`); an
 unreadable journal refuses with a named 503 rather than resetting, because a
 reset would silently re-open every recorded id.
 
+### Assistant Markdown checklists
+
+An authenticated **GET or PUT `/api/sessions/{id}/checklist`** addresses the
+conversation's local owner, including saved conversations. The desktop peer
+is `/v1/desktop/sessions/{id}/checklist` (same body, response in `result`).
+Neither route wakes a runtime, edits Markdown/model history or starts a turn.
+The TUI uses the same store directly: click the item, or use **Alt+L** for the
+latest checklist, **↑/↓** to move, **Space/Enter** to check or uncheck and
+**Tab** to return to the composer. This is separate from the todo tool.
+
+* GET returns `{revision, items: {<message_id>: {<index>: {source, checked,
+  revision}}}}`. Missing or `checked: null` means the original `[ ]`, `[x]`
+  or `[X]` state. A cleared override retains its revision to reject late retries.
+* PUT takes `{message_id, index, source, checked, expected_revision}`. Send the
+  **desired boolean**, not a toggle; use the item's own last revision (0 if
+  absent). A repeat is a no-op; a stale contrary edit or source returns 409.
+  Success returns the complete GET shape. Missing messages and non-assistant
+  rows return 404; malformed input returns 422. Older hosts without the route
+  keep the authored state read-only. No peer row is saved on a viewing device.
+* Use the durable **assistant entry id**, not a label or turn id. `index` is
+  zero-based across all physical marker candidates in the message's projected
+  Markdown, before splitting around widgets. Include examples in this count
+  so differing renderers cannot silently retarget a click; only actual list
+  items are mutable. See `session/checklist.py` for the grammar. `source` is
+  the lowercase eight-hex FNV-1a stamp of the candidate lines (outer spaces
+  and tabs removed, LF appended to each, UTF-16LE bytes without BOM). It
+  guards against stale projections, not access. Neither labels nor message
+  text are stored in the sidecar.
+* Visible lists refresh independently of transcript SSE: a checklist-only
+  write does not change that feed. Clients ignore older snapshots, retain
+  local pending choices during a write, and reconcile on failure.
+
 ### Conversation tags — central registry, rendered on the phone
 
 Tags are a CROSS-SURFACE contract, not a phone feature: the categories and the

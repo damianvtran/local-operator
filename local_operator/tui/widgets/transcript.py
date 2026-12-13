@@ -125,6 +125,7 @@ if TYPE_CHECKING:
     # module scope while this module takes it lazily (see
     # ``TranscriptView.__init__``). This guarded import is only for the type
     # checker; nothing at runtime resolves it.
+    from local_operator.tui.checklist import ChecklistSession
     from local_operator.tui.tool_fold import ToolFoldLayer
     from local_operator.tui.widgets.tool_card import ToolCard
 
@@ -8694,6 +8695,7 @@ class TranscriptView(ScrollableContainer):
         super().__init__(id=id, classes=classes)
         self._blocks: list[TranscriptBlock] = []
         self.work_session_id: str | None = None
+        self.checklists: ChecklistSession | None = None
         self.work_view_generation = 0
         self._on_clear: Callable[[], None] | None = None
         #: Fired from :meth:`note_user_scroll` after the tail-anchor release.
@@ -8930,6 +8932,7 @@ class TranscriptView(ScrollableContainer):
         if session_id == self.work_session_id:
             return
         self.work_session_id = session_id
+        self.checklists = None
         self.work_view_generation += 1
         tracker = self._quiet_groups
         tracker._work_projector = WorkProjector()

@@ -592,6 +592,7 @@ export type MessageParams = {
   "relay.transcript.bridge.signed_out": undefined;
   "relay.transcript.bridge.thread_reply": undefined;
   "relay.transcript.bridge.unavailable": undefined;
+  "relay.transcript.checklist_failed": undefined;
   "relay.transcript.composer.queued": { "count": number };
   "relay.transcript.fold.failed_label": undefined;
   "relay.transcript.fold.more": { "count": number };
