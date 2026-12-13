@@ -2549,18 +2549,29 @@ async def run_guest_worker(
                     audit_uninstall: Callable[[], None] | None = None
                     if hasattr(session, "install_scoped_request_budget"):
                         audit_uninstall = session.install_scoped_request_budget(audit_budget)
+                    round_exhausted = False
                     try:
-                        await _prompt_with_recovery(
-                            audit_prompt,
-                            repair_budget=audit_budget,
-                        )
+                        try:
+                            await _prompt_with_recovery(
+                                audit_prompt,
+                                repair_budget=audit_budget,
+                            )
+                        finally:
+                            if audit_uninstall is not None:
+                                audit_uninstall()
+                                audit_uninstall = None
+                        round_exhausted = audit_budget.exhausted
                         # Deterministic tool-verification enforcement: if no tool
                         # ran across the warm audit so far (and no caveat-triggered
                         # next round is already guaranteed to follow), issue at most
-                        # one tiny warm-cache nudge inside the SAME round budget
-                        # (requiring >= 2 remaining requests: tool check + reply).
+                        # one tiny warm-cache nudge budgeted strictly from
+                        # ``audit_budget.remaining`` (>= 2 requests: 1 tool check +
+                        # 1 reply). Installing a fresh ScopedRequestBudget sized to
+                        # ``remaining`` avoids the cap>=3 reserve-handoff gate
+                        # blocking the nudge's tool call when ``remaining == 2``
+                        # while keeping total round+nudge requests <= round_request_cap.
                         if (
-                            not audit_budget.exhausted
+                            not round_exhausted
                             and not wall_fired
                             and (admission is None or admission.stop is None)
                             and _turn_ended_cleanly(last_agent_end)
@@ -2572,6 +2583,7 @@ async def run_guest_worker(
                                 cumulative_audit_tools = warm_audit_tool_calls + max(
                                     0, executed_tool_calls - tool_calls_before_audit
                                 )
+                                remaining_audit_reqs = audit_budget.remaining
                                 nudge_ok, _nudge_reason = should_run_warm_audit_tool_nudge(
                                     require_tool_check=config.warm_audit_require_tool_check,
                                     audit_tool_calls=cumulative_audit_tools,
@@ -2581,17 +2593,32 @@ async def run_guest_worker(
                                         admission.remaining_usd() if admission is not None else None
                                     ),
                                     aborted=wall_fired,
-                                    remaining_requests=audit_budget.remaining,
+                                    remaining_requests=remaining_audit_reqs,
                                 )
                                 if nudge_ok:
                                     warm_audit_tool_nudge_triggered = True
                                     nudge_prompt = build_warm_audit_tool_nudge_prompt(
                                         has_visual_surface=has_visual_surface,
                                     )
-                                    await _prompt_with_recovery(
-                                        nudge_prompt,
-                                        repair_budget=audit_budget,
+                                    nudge_budget = ScopedRequestBudget(
+                                        remaining_audit_reqs,
+                                        scope="verifier-repair",
                                     )
+                                    nudge_uninstall: Callable[[], None] | None = None
+                                    if hasattr(session, "install_scoped_request_budget"):
+                                        nudge_uninstall = session.install_scoped_request_budget(
+                                            nudge_budget
+                                        )
+                                    try:
+                                        await _prompt_with_recovery(
+                                            nudge_prompt,
+                                            repair_budget=nudge_budget,
+                                        )
+                                    finally:
+                                        if nudge_uninstall is not None:
+                                            nudge_uninstall()
+                                    if nudge_budget.exhausted:
+                                        round_exhausted = True
                     finally:
                         warm_audit_tool_calls += max(
                             0, executed_tool_calls - tool_calls_before_audit
@@ -2599,7 +2626,7 @@ async def run_guest_worker(
                         if audit_uninstall is not None:
                             audit_uninstall()
                     warm_audit_rounds_completed += 1
-                    if audit_budget.exhausted:
+                    if round_exhausted:
                         warm_audit_stopped_at_budget = True
                         break
                     # Fast-exit when the audit turn verified clean with zero tool

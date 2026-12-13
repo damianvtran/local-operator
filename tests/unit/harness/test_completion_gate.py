@@ -494,6 +494,9 @@ class TestBuildWarmCompletionAuditPrompt:
             "No network request was sent during offline testing.",
             "No error was confirmed in the build logs.",
             "The list was not ordered before sorting.",
+            "I didn't submit the unrelated form.",
+            "I didn't pay the extra fee.",
+            "I haven't submitted the optional form.",
             "Deleted the unsubmitted draft after submitting the final form.",
             "The fee is not paid by default.",
         ],
@@ -565,6 +568,12 @@ class TestBuildWarmCompletionAuditPrompt:
             ("I was unable to pay at checkout.", "unable to pay"),
             ("I failed to place the order.", "failed to place"),
             ("The export has not been confirmed yet.", "has not been confirmed"),
+            ("With no permission I couldn't save the file.", "couldn't save"),
+            ("With no login I failed to submit the form.", "failed to submit"),
+            ("Having no permission I failed to complete the step.", "failed to complete"),
+            ("With no borders it looks clipped.", "looks clipped"),
+            ("With no changes it still shows through.", "still shows through"),
+            ("With no card I couldn't pay for the booking.", "couldn't pay"),
         ],
     )
     def test_still_catches_live_or_negated_defects_and_inability(

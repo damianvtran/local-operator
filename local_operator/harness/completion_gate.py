@@ -53,7 +53,9 @@ MAX_AUDIT_TOOL_NUDGE_TOKENS = 60
 _NEGATED_PREFIX_RE = re.compile(
     r"(?:\b(?:no|zero|nothing|without|not\s+any|aren't\s+any|are\s+no|is\s+no|free\s+of)\s+"
     r"(?:(?:any|remaining|other|further|lingering|pending|leftover|open)\s+)*"
-    r"|\b(?:no|zero)\s+(?:[\w'-]+\s+){1,2}(?:(?:is|are|was|were)\s+(?:still\s+)?)?"
+    r"|\b(?:no|zero)\s+(?:[\w'-]+\s+){1,2}(?:is|are|was|were)\s+(?:still\s+)?"
+    r"|(?<!\bwith\s)(?<!\bhaving\s)\b(?:no|zero)\s+"
+    r"(?:(?!i\b|we\b|you\b|he\b|she\b|it\b|they\b)[\w'-]+\s+){1,2}"
     r"|\bnothing\s+(?:is|are|was|were)\s+(?:still\s+)?"
     r"|\b(?:(?:do|does|did|is|are|was|were)\s+(?:still\s+)?not"
     r"|(?:don't|doesn't|didn't|isn't|aren't|wasn't|weren't|won't|will\s+not)(?:\s+still)?)"
@@ -407,7 +409,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
             r"(?:submitted|confirmed|booked|enrolled|paid|pay|confirm|book|enroll|submit)"
             r"|(?:(?:has|have|is|are|was|were)\s+)?not\s+(?:yet\s+)?(?:been\s+)?"
             r"(?:submitted|confirmed|booked|enrolled|paid))\b"
-            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing|optional)\b)"
+            rf"(?!\s+(?:(?:any|the|a|an)\s+)?(?:{_RESTRAINT_ADJS})\b)"
             r"(?!\s+by\s+default\b)",
             re.IGNORECASE,
         ),

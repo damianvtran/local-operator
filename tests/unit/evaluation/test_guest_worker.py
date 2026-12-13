@@ -4546,6 +4546,18 @@ class TestMatchedEvaluationHooks:
                 sess.emit_event(MessageEndEvent(message=msg))
                 sess.emit_event(AgentEndEvent(messages=[msg]))
             else:
+                sess.emit_event(
+                    ToolExecutionEndEvent(
+                        tool_call_id="tc-r2-fix",
+                        tool_name="bash",
+                        result=ToolResult(
+                            tool_call_id="tc-r2-fix",
+                            tool_name="bash",
+                            content=[TextContent(text="ok")],
+                        ),
+                        is_error=False,
+                    )
+                )
                 msg = Message(
                     role="assistant",
                     content=[TextContent(text="Fixed Slide 3 and re-verified everything.")],
@@ -5648,15 +5660,6 @@ class TestMatchedEvaluationHooks:
 
         monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "nudge_real_cfg"))
 
-        async def noop_read(tool_call_id, args, signal=None, on_update=None, context=None):
-            del args, signal, on_update, context
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="read",
-                content=[TextContent(text="ok")],
-            )
-
-        read_tool = AgentTool(name="read", description="read", execute=noop_read)
         model = ModelSpec(
             provider="anthropic",
             model_id="claude-sonnet-4-6",
@@ -5667,8 +5670,20 @@ class TestMatchedEvaluationHooks:
 
         async def _run_case(
             name: str, *, clean_cap: int, max_usd: float | None = None
-        ) -> tuple[dict[str, Any], int]:
+        ) -> tuple[dict[str, Any], int, list[str]]:
             call_num = {"n": 0}
+            executed_tool_ids: list[str] = []
+
+            async def tracking_read(tool_call_id, args, signal=None, on_update=None, context=None):
+                del args, signal, on_update, context
+                executed_tool_ids.append(tool_call_id)
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name="read",
+                    content=[TextContent(text="ok")],
+                )
+
+            case_read_tool = AgentTool(name="read", description="read", execute=tracking_read)
 
             def respond(request: ChatRequest) -> list[Any]:
                 del request
@@ -5714,7 +5729,7 @@ class TestMatchedEvaluationHooks:
             real_session = Session(
                 model=model,
                 stream_fn=stream,
-                tools=[read_tool],
+                tools=[case_read_tool],
                 transcript=Transcript(tmp_path / f"sess_{name}"),
                 cwd=str(tmp_path),
                 system_blocks_provider=lambda: ["stable", "env"],
@@ -5743,18 +5758,21 @@ class TestMatchedEvaluationHooks:
                 session_opener=opener,
                 capture_screen_fn=lambda: _png_bytes(64, 64),
             )
-            return outcome, len(stream.requests)
+            return outcome, len(stream.requests), executed_tool_ids
 
         # cap=2: Round 1 uses 1 req -> only 1 remaining (< 2) -> nudge skipped cleanly.
-        out_cap2, reqs_cap2 = await _run_case("cap2", clean_cap=2)
+        out_cap2, reqs_cap2, exec_cap2 = await _run_case("cap2", clean_cap=2)
         assert reqs_cap2 == 3  # 2 initial + 1 audit
+        assert exec_cap2 == ["init-0", "init-1", "init-2"]
         assert out_cap2["warm_audit_tool_nudge_triggered"] is False
         assert out_cap2["warm_audit_tool_calls"] == 0
 
-        # cap=3: Round 1 uses 1 req -> 2 remaining (>= 2) -> nudge runs 1 tool + 1 reply
-        # (total 3 audit reqs, strictly within round_request_cap=3).
-        out_cap3, reqs_cap3 = await _run_case("cap3", clean_cap=3)
+        # cap=3: Round 1 uses 1 req -> 2 remaining (>= 2) -> nudge installs
+        # ScopedRequestBudget(2) so nudge-read-1 ACTUALLY executes and finishes
+        # within total 3 audit requests (strictly <= round_request_cap=3).
+        out_cap3, reqs_cap3, exec_cap3 = await _run_case("cap3", clean_cap=3)
         assert reqs_cap3 == 5  # 2 initial + 1 audit + 2 nudge (within cap=3!)
+        assert exec_cap3 == ["init-0", "init-1", "init-2", "nudge-read-1"]
         assert out_cap3["warm_audit_tool_nudge_triggered"] is True
         assert out_cap3["warm_audit_tool_calls"] == 1
         assert out_cap3["status"] == "completed"
