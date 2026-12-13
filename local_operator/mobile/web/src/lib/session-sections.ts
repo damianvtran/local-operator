@@ -22,14 +22,16 @@ function day(date: Date): number {
 	return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000;
 }
 
-function position(row: SessionSummary, today: number): [Section, number] {
+function position(row: SessionSummary, today: number, asking: boolean): [Section, number] {
 	// A modern queued ask mirrors the old pending card without blocking work.
 	const gate = row.needs_attention && !(row.pending_kind === "ask" && row.asks_open !== undefined);
-	if (row.running || row.streaming || gate || row.background_work ||
-		(row.subagents_running ?? 0) > 0 || (row.subagents_queued ?? 0) > 0) {
+	// Only open questions lift work into Unread. A retained reply alone does
+	// not, and neither signal changes the card's independent activity marks.
+	if (!asking && (row.running || row.streaming || gate || row.background_work ||
+		(row.subagents_running ?? 0) > 0 || (row.subagents_queued ?? 0) > 0)) {
 		return ["running", row.last_user_at || row.created_at || 0];
 	}
-	if (unreadReply(row) || row.pending_queued || (row.asks_open ?? 0) > 0) {
+	if (asking || unreadReply(row)) {
 		const at = Math.max(row.human_unread?.at_ms ?? 0, row.agent_unread_at_ms ?? 0, row.ask_opened_at_ms ?? 0);
 		return ["unread", at || (row.last_user_at || row.created_at || 0) * 1000];
 	}
@@ -42,17 +44,20 @@ function position(row: SessionSummary, today: number): [Section, number] {
  * of broad rank after an unattended completion must not break those ties. */
 export function sessionSections(rows: SessionSummary[], now = new Date()) {
 	const today = day(now);
-	const buckets = new Map<Section, { row: SessionSummary; time: number }[]>();
+	const buckets = new Map<Section, { row: SessionSummary; time: number; asking: boolean }[]>();
 	for (const row of rows) {
-		const [key, time] = position(row, today);
+		// Peers attest to a queue without sharing a tally. Never sort by the
+		// count: a partial answer leaves the conversation in the same tier.
+		const asking = row.asks_open === undefined ? row.pending_queued === true : row.asks_open > 0;
+		const [key, time] = position(row, today, asking);
 		const bucket = buckets.get(key) ?? [];
-		bucket.push({ row, time });
+		bucket.push({ row, time, asking });
 		buckets.set(key, bucket);
 	}
 	return sections.flatMap(([key, label]) => {
 		const bucket = buckets.get(key);
 		if (!bucket) return [];
-		bucket.sort((a, b) => b.time - a.time ||
+		bucket.sort((a, b) => Number(b.asking) - Number(a.asking) || b.time - a.time ||
 			(key === "unread" ? a.row.session_id.localeCompare(b.row.session_id) : 0));
 		return [{ key, label, rows: bucket.map(({ row }) => row) }];
 	});

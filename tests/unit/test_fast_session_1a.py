@@ -191,6 +191,13 @@ def test_watch_gated_projections_and_status_meta() -> None:
     assert len(sent) == 2
     assert sent[1]["data"]["conversation_name"] == "Chat B"
 
+    # One wake per count edge even when the pending kind doesn't change (a
+    # partial answer). No queue data is added to the lightweight wire frame.
+    for count in (2, 1, 1, 0):
+        srv._handle.session_projection_seed.asks_open = count
+        asyncio.run(srv._push_unwatched_status_meta())
+    assert sent[2:] == [sent[1]] * 3
+
     # Explicit op="snapshot" bypasses unwatched suppression and pushes a projection
     # directly before returning the ack detail while phone_watchers == 0.
     srv._switch_revision = 0

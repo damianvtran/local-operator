@@ -12348,6 +12348,9 @@ class RuntimeServer:
             jobs_running,
             subagents_running,
             subagents_queued,
+            # A partial answer leaves pending="ask". Ring the list for the
+            # changed index tally without adding anything to the wire frame.
+            getattr(proj, "asks_open", None),
         )
         frame = {
             "op": "status_meta",

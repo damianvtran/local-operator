@@ -6506,6 +6506,7 @@ class OperatorApp(App[None]):
         #: sidebar mark (`_fleet_marks`) count ANSWERABLE rows only, so neither a
         #: settled nor a timed-out row inflates a count of what is still owed.
         self._ask_rows: list[AskRow] = []
+        self._ask_open_count: int | None = None
         #: ``{ask_id: status}`` of THIS conversation's asks, handed to every
         #: assistant block so a cited id in the agent's prose can be painted as a
         #: link with its state (``tui/ask_ink.py``). A copy of the statuses rather
@@ -6523,7 +6524,7 @@ class OperatorApp(App[None]):
         #: the wire's snapshot is about the CURRENT session and must not replace
         #: another scope's rows under the reader.
         self._ask_fleet_rows: list[AskRow] = []
-        #: ``session_id -> outstanding count`` from the index, for the sidebar's
+        #: ``session_id -> outstanding count`` from the index and live session, for the sidebar's
         #: marks (amendment A3: the OUTSTANDING set, over every session). The
         #: fleet TOTAL is derived from this map at paint time rather than stored
         #: beside it (A4): two fields for one number is how a footer and the
@@ -29840,6 +29841,10 @@ class OperatorApp(App[None]):
         # the raw index instead would leave the footer one short of the marks on
         # screen, which is two surfaces disagreeing about one queue.
         marks = self._fleet_marks()
+        if self._ask_open_count is not None:
+            # Keep the corrected count between polls. A subsequent frame without
+            # queue support must not resurrect an already answered question.
+            self._ask_marks = marks
         try:
             sidebar.set_asking(marks)
             sidebar.set_asks_total(sum(marks.values()))
@@ -29847,22 +29852,33 @@ class OperatorApp(App[None]):
             logger.debug("could not paint the sidebar ask mark", exc_info=True)
 
     def _fleet_marks(self, index: dict[str, int] | None = None) -> dict[str, int]:
-        """``session_id -> outstanding count`` over the fleet, unioned with the wire.
-
-        Amendment A3's mark predicate: the OUTSTANDING set, every session. The
-        index supplies what other conversations hold; the CURRENT session's live
-        wire count is unioned in so a just-queued ask marks (and counts) before
-        any index write lands — ``max``, never replace, because the index lags.
-        """
+        """Overlay the current local queue on the slower fleet index, including zero."""
         marks = dict(self._ask_marks if index is None else index)
-        session_id = str(getattr(getattr(self, "_session", None), "session_id", "") or "")
-        # ANSWERABLE rows only (#2481 design D3 / UX U2), the same predicate
-        # `_read_fleet_asks` applies to the index and the desktop's marks apply
-        # (local-operator-ui #1116): the `?` mark says "you owe an answer here",
-        # and a timed-out ask owes nothing. The session's own bar still opens it.
+        session = self._session
+        session_id = self._conversation_id()
+        # The snapshot can lag a session swap. A peer's bare id can also name a
+        # different local queue; only its own catalogue row speaks for a peer.
+        if (
+            not session_id
+            or session is not self._ask_session
+            or getattr(session, "runtime_locality", "") == "another-machine"
+        ):
+            return marks
         live = sum(1 for row in self._ask_rows if row.answerable)
-        if session_id and live:
-            marks[session_id] = max(live, int(marks.get(session_id, 0)))
+        tally = self._ask_open_count
+        if tally is None:
+            # An older runtime can add evidence, but cannot attest to a clear.
+            live = max(live, marks.get(session_id, 0))
+        elif not tally or not names_every_outstanding(
+            tally=tally, named_outstanding=live + sum(row.lapsed for row in self._ask_rows)
+        ):
+            # Trust an explicit zero even before the next poll. A bounded frame
+            # can also drop open rows; pre-#2388 tallies included lapsed ones.
+            live = tally
+        if live:
+            marks[session_id] = live
+        else:
+            marks.pop(session_id, None)
         return marks
 
     def _fleet_ask_total_cached(self) -> int:
