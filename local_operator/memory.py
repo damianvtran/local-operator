@@ -294,6 +294,32 @@ _PUBLIC_ID_CONTEXT = re.compile(
 # generic status prose must still fail closed. Keep it separate from ID vocabulary,
 # which intentionally accepts other hex lengths (session IDs, checksums, etc.).
 _MERGED_COMMIT_CONTEXT = re.compile(r"\bmerged(?:\s{1,3}as)?\s{1,3}[`\"']?\Z", re.I)
+# Work notes also cite revisions without the word "commit". These are complete
+# phrases, NOT extra public field names ("source", "base", ...). A reference
+# starts a prose token, not a URL segment/query or assignment, and must end as
+# one too. In particular, '-' and '_' delimit _HEX_RUN but can continue a key.
+_REF_START = r"(?<!\S)[(\"'`<\[]*"
+_REF_END = re.compile(r"[\])>\"'`]*[.,;:]?(?=\s|\Z)")
+_REVISION_PREFIX = re.compile(
+    _REF_START
+    + r"(?:head(?: [0-9a-f]{40}, base)?|[#!][0-9]+ (?:merged(?: into origin/main)?|pushed) at) \Z",
+    re.I | re.ASCII,
+)
+# Each of these needs BOTH sides. The MR and its source must share the
+# secret check's bounded clause, and `source` itself must start a word of prose.
+_REVISION_PHRASES = tuple(
+    (re.compile(_REF_START + prefix + r" \Z", re.I | re.ASCII), suffix)
+    for prefix, suffix in (
+        (r"verified #[0-9]+", " patch"),
+        (r"remediation", " pushed"),
+        (r"![0-9]+(?=[ ,]).* source", ", merged"),
+    )
+)
+# Only the observed 32-lowerhex members of the Team Bridge id families
+# (team_bridge/types.py), or an exact Notion page locator. No generic /p/ rule.
+_PAGE_OR_BRIDGE_PREFIX = re.compile(
+    _REF_START + r"(?:bcv_|bcmsg_|Notion |https://app\.notion\.com/p/)\Z"
+)
 _SECRET_NAME_CONTEXT = re.compile(
     r"(?<![A-Za-z0-9])"
     r"(?:secret|token|passw(?:or)?d|pwd|passphrase|api[\s_-]?key|access[\s_-]?key"
@@ -764,8 +790,53 @@ def _mixed_token(chunk: str) -> bool:
     return False
 
 
+def _work_reference(text: str, start: int, end: int, clause_start: int) -> bool:
+    """Only the run adjacent to a known locator, within this same clause."""
+    if end - start not in (32, 40) or not _REF_END.match(text, end):
+        return False
+    if end - start == 32:
+        return (
+            text[start:end] == text[start:end].lower()
+            and _PAGE_OR_BRIDGE_PREFIX.search(text, clause_start, start) is not None
+        )
+    if _REVISION_PREFIX.search(text, clause_start, start):
+        return True
+    # Without the other half of the phrase these labels are ambiguous.
+    return any(
+        text.startswith(suffix, end)
+        and _REF_END.match(text, end + len(suffix))
+        and prefix.search(text, clause_start, start)
+        for prefix, suffix in _REVISION_PHRASES
+    )
+
+
+def _literal_reference_starts(original: str) -> set[int]:
+    """Map literal references to folded offsets, not vice versa.
+
+    Folding may expose a secret name, but must not *mint* a trusted host, bridge
+    prefix or hex run from lookalikes or invisible characters. Fold the gaps once,
+    so unrelated Unicode (including length-changing ellipses) is harmless.
+    """
+    starts: set[int] = set()
+    previous = offset = 0
+    for match in _HEX_RUN.finditer(original):
+        start, end = match.span()
+        if _work_reference(original, start, end, max(0, start - _CLAUSE_LOOKBACK)):
+            offset += len(_fold(original[previous:start]))
+            starts.add(offset)
+            previous = end
+            offset += end - start
+    return starts
+
+
 def _opaque_verdict(
-    text: str, start: int, end: int, field: str | None, *, hex_run: bool = True
+    text: str,
+    start: int,
+    end: int,
+    field: str | None,
+    *,
+    hex_run: bool = True,
+    literal: bool = True,
 ) -> str | None:
     """Classify the opaque run ``text[start:end]``: None = identifier/locator, else a kind.
 
@@ -786,6 +857,8 @@ def _opaque_verdict(
         if end - start in (40, 64) and _MERGED_COMMIT_CONTEXT.search(before):
             # Secret-name priority above and vendor/JWT/PEM/bearer checks in the
             # shared shape table still win, even inside this public syntax.
+            return None
+        if literal and _work_reference(text, start, end, start - len(clause)):
             return None
         if _ATTACHMENT_SUFFIX.match(text, end) and _LOCAL_ATTACHMENT_PREFIX.search(
             text[max(0, start - 512) : start]
@@ -818,7 +891,7 @@ def _opaque_verdict(
 
 
 def _rule_spans(
-    text: str, field: str | None = None, *, opaque: bool = True
+    text: str, field: str | None = None, *, opaque: bool = True, original: str | None = None
 ) -> list[tuple[str, int, int]]:
     """``(kind, start, end)`` for every memory-specific sensitive shape in FOLDED text.
 
@@ -857,13 +930,20 @@ def _rule_spans(
     if not opaque:
         return spans
     view = text
+    literal = _literal_reference_starts(original) if original is not None else None
     for match in _HEX_RUN.finditer(view):
         # A key or digest drawn at random uses most of the 16 hex digits (two or fewer
         # distinct in 32 draws has probability < 1e-30); a run like ``aaaa…`` or
         # ``0101…`` is padding or a placeholder, not a credential.
         if len(set(match.group().lower())) < 3:
             continue
-        verdict = _opaque_verdict(view, match.start(), match.end(), field)
+        verdict = _opaque_verdict(
+            view,
+            match.start(),
+            match.end(),
+            field,
+            literal=literal is None or match.start() in literal,
+        )
         if verdict:
             spans.append(("opaque-hex" if verdict == "opaque" else verdict, *match.span()))
     for match in _B64_RUN.finditer(view):
@@ -952,7 +1032,9 @@ def _sensitive_spans(
     for span in found:
         if span.start is not None and span.end is not None:
             shared.append((span.start, span.end))
-    for kind, start, end in _rule_spans(folded, field, opaque=opaque):
+    for kind, start, end in _rule_spans(
+        folded, field, opaque=opaque, original=None if exact else text
+    ):
         if exact and any(a <= start and end <= b for a, b in shared):
             continue  # one span, one report: the first (most specific) label wins
         if exact:

@@ -3555,6 +3555,15 @@ PEER_REASON_WORDS: dict[str, str] = {
     "peer_identity_mismatch": (
         "a different device answered at its address; the stored address is stale or redirected"
     ),
+    "stepup_required": (
+        "this tunnel requires confirming it is you with a step-up code in the desktop app"
+    ),
+    "tunnel_billing_required": (
+        "this account is not eligible for tunnel billing so a tunnel grant could not be issued"
+    ),
+    "tunnel_grant_failed": (
+        "a tunnel grant could not be obtained before dialling this tunnel endpoint"
+    ),
 }
 
 
@@ -3944,6 +3953,16 @@ DOCTOR_DETAIL_WORDS: dict[str, str] = {
     "peer_identity_mismatch": (
         "a different device answered at this address; nothing was sent to it, and this "
         "device now dials this address only after any other address the member has"
+    ),
+    "stepup_required": (
+        "this tunnel address was not dialled because it requires a step-up code in the desktop app"
+    ),
+    "tunnel_billing_required": (
+        "this account is not eligible for tunnel billing so no tunnel grant "
+        "can be issued for this address"
+    ),
+    "tunnel_grant_failed": (
+        "this tunnel address was not dialled because a tunnel grant could not be obtained"
     ),
 }
 

@@ -83,7 +83,10 @@ from local_operator.harness.intent import (
 )
 from local_operator.harness.provider_empty import is_provider_empty
 from local_operator.harness.redaction import PUBLIC_COPY_TOOLS, tool_source
-from local_operator.harness.replay_bound import bound_replay_payloads
+from local_operator.harness.replay_bound import (
+    MEMORY_RECOVERY_KEY,
+    bound_replay_payloads,
+)
 from local_operator.harness.request_admission import RequestAdmissionRefused
 from local_operator.harness.tool_names import (
     near_miss_tool,
@@ -1474,6 +1477,9 @@ class LoopContext:
     quiet_request_roots: set[str] = field(default_factory=set)
     quiet_request_failed: bool = False
     quiet_candidate: bool = False
+    # Only the plan guard sets this. Coalesce a whole batch, including nested calls,
+    # without trusting result text or retaining any part of a refused value.
+    memory_write_refused: bool = False
 
 
 @dataclass
@@ -5133,6 +5139,7 @@ class AgentLoop:
         finally:
             context.quiet_request_roots.clear()
             context.quiet_candidate = False
+            context.memory_write_refused = False
             self._clear_one_turn_secrets(context)
             self._unwire_deadline(deadline_task)
             # The fault-only recovery window dies with the run for the same
@@ -6782,20 +6789,22 @@ class AgentLoop:
         # the tools exempt (a read's ``q``, a recall's ``text``) are decided here
         # too — see _plan_guard_inputs; the executor below still gets the
         # caller's own arguments.
-        from local_operator.memory_privacy import refusal_message
+        from local_operator.memory_privacy import plan_refusal
 
         guard_arguments, guard_raw = _plan_guard_inputs(
             call.name, call.arguments, call.raw_arguments
         )
         # The reason names field, kind and span (never the value), so the agent can
         # correct the call instead of retrying blind.
-        refusal = refusal_message(call.name, guard_arguments, guard_raw)
+        refusal = plan_refusal(call.name, guard_arguments, guard_raw)
         if refusal is not None:
             from local_operator.memory import (
                 MEMORY_TOOL_CONTRACT_ERROR,
                 valid_memory_tool_arguments,
             )
 
+            if refusal.sensitive_write:
+                context.memory_write_refused = True
             invalid_contract = call.name == "memory" and not valid_memory_tool_arguments(
                 call.arguments
             )
@@ -6804,7 +6813,7 @@ class AgentLoop:
                 tool=tool,
                 failure=self._synthetic_result(
                     call,
-                    (MEMORY_TOOL_CONTRACT_ERROR if invalid_contract else refusal),
+                    (MEMORY_TOOL_CONTRACT_ERROR if invalid_contract else refusal.message),
                     details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
                 ),
             )
@@ -8992,7 +9001,7 @@ class AgentLoop:
         evidence_signal: AbortSignal | None = None,
         condition_evidence: bool = False,
     ) -> None:
-        for result in results:
+        for index, result in enumerate(results):
             # Idempotent backstop for a path that skipped the runner's step:
             # consumes any source evidence still attached BEFORE the row persists.
             await self._settle_write_diff(result, context, redact)
@@ -9064,6 +9073,15 @@ class AgentLoop:
             message = Message.tool_result(
                 result.model_copy(update={"content": content, "details": details})
             )
+            if context.memory_write_refused and index == len(results) - 1:
+                # Mark the END of the group even when the refusal was first. This
+                # host-only bit is outside tool-controlled details and content. No
+                # additional history row, dispatch or turn is needed to deliver it.
+                message.provider_payload = {
+                    **(message.provider_payload or {}),
+                    MEMORY_RECOVERY_KEY: True,
+                }
+                context.memory_write_refused = False
             if file_provenance is not None:
                 # Message.tool_result minted its real durable event ID only now.
                 # Bind the already frozen completion; never restat on delivery.
