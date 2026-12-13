@@ -10,6 +10,7 @@ from local_operator.harness.types import (
     StreamEndEvent,
     StreamTextDelta,
     StreamToolCallDelta,
+    TextContent,
     ToolCall,
 )
 from local_operator.memory_privacy import retained_arguments, retained_message
@@ -154,6 +155,21 @@ def test_direct_serializer_alternate_raw_carrier_and_original_execution_unchange
     assert fragment in json.dumps(message.provider_payload)
 
 
+def test_literal_json_note_is_masked_even_when_echoed_in_the_assistant_row():
+    note = json.dumps({"report": f"verified #42 {HEX40} patch"})
+    args = {"op": "store", "text": note}
+    message = Message(
+        role="assistant",
+        content=[TextContent(text=note)],
+        tool_calls=[ToolCall(name="memory", arguments=args, raw_arguments=json.dumps(args))],
+        provider_payload={"alternate": note},
+    )
+    retained = retained_message(message)
+    assert HEX40 not in retained.model_dump_json()
+    assert retained.tool_calls[0].arguments["text"] == note.replace(HEX40, "[redacted:opaque-hex]")
+    assert message.text == note  # original execution input is not rewritten
+
+
 def test_non_memory_message_byte_identity():
     args = {"path": "ordinary.txt", "content": "passport number AB" + "1234567"}
     message = Message(
@@ -184,7 +200,7 @@ def test_an_id_shaped_memory_read_argument_is_redacted_before_retention(path):
     assert json.loads(raw) == kept
 
 
-async def _run_memory_batch(tmp_path, first, requests, retry=()):
+async def _run_memory_batch(tmp_path, first, requests, retry=(), *, events=None):
     """A scripted provider that only retries if the actual request ends in the reminder."""
 
     async def stream(request, signal):
@@ -217,6 +233,8 @@ async def _run_memory_batch(tmp_path, first, requests, retry=()):
         yolo=True,
         cwd=str(tmp_path),
     )
+    if events is not None:
+        session.subscribe(events.append)
     await session.prompt("Remember the TestFlight feedback")
     return session, transcript
 
@@ -312,7 +330,7 @@ def test_untrusted_tool_details_cannot_request_recovery():
         MEMORY_RECOVERY_KEY,
         bound_replay_payloads,
     )
-    from local_operator.harness.types import TextContent, ToolResult
+    from local_operator.harness.types import ToolResult
 
     row = Message.tool_result(
         ToolResult(
@@ -379,6 +397,42 @@ async def test_reminder_follows_guard_verdict_not_result_text(tmp_path, route):
             [e.payload for e in transcript.entries()]
         )
         assert all(hidden not in surfaces for hidden in (HEX40, "23-45-6789", "/.env"))
+        assert not (session._config_dir / "memory").exists()
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["memory", "write", "edit"])
+async def test_json_note_refused_before_dispatch_and_retention(tmp_path, route):
+    # The decoded report ends in `patch`, but the literal note ends in `patch"}`.
+    # Only the former is a trusted revision phrase. The store checks the latter.
+    run = "a3bf" * 10
+    note = json.dumps({"report": f"verified #42 {run} patch"})
+    payload = json.dumps({"title": "Checkpoint", "body": note})
+    args = {
+        "memory": {"op": "store", "scope": "session", "text": note},
+        "write": {"path": "memory://session", "content": payload},
+        "edit": {"path": "memory://session/item", "old_text": "v1", "new_text": payload},
+    }[route]
+    requests, events = [], []
+    session, transcript = await _run_memory_batch(
+        tmp_path, [(route, args)], requests, events=events
+    )
+    try:
+        assert len(requests) == 2
+        messages = requests[1].messages
+        assert not any(e.type == "tool_execution_start" for e in events)
+        assert messages[-2].role == "tool" and "opaque-hex at chars 25-65" in messages[-2].text
+        assert [m for m in messages if "NOT SAVED" in m.text] == [messages[-1]]
+        assert messages[-1].provider_payload == {"harness_injected": True}
+        assert run not in requests[1].model_dump_json()
+        assert all(run not in e.model_dump_json() for e in events)
+        assert all(
+            run.encode() not in p.read_bytes()
+            for p in transcript.directory.iterdir()
+            if p.is_file()
+        )
         assert not (session._config_dir / "memory").exists()
     finally:
         await session.dispose()

@@ -660,6 +660,48 @@ def test_spelling_guard_skips_only_the_opaque_rule():
         guard_spelling(json.dumps({"body": SYNTH_GITHUB}))
 
 
+@pytest.mark.parametrize("name,carrier", [("write", "content"), ("edit", "new_text")])
+def test_only_the_outer_fact_is_a_json_carrier(name, carrier):
+    def arguments(body, **fields):
+        payload = json.dumps({"title": "Checkpoint", "body": body, **fields})
+        if name == "edit":
+            return {"path": "memory://session/item", "old_text": "v1", carrier: payload}
+        return {"path": "memory://session", carrier: payload}
+
+    # Judging the OUTER spelling would refuse the first two notes. A literal
+    # JSON note that passes in both views must also survive unchanged.
+    phrase = f"verified #42 {HEX40} patch"
+    for body in (
+        phrase,
+        f"token rotated\nCommit {HEX40}",
+        json.dumps({"report": f"head {HEX40} passed"}),
+    ):
+        args = arguments(body)
+        raw = json.dumps(args)
+        assert refusal_message(name, args, raw) is None
+        assert retained_arguments(name, args, raw) == (args, raw, False)
+
+    # A stringified object or array in ANY fact field is literal. The raw copy
+    # can disagree with the typed one; neither may retain the offending span.
+    note = json.dumps({"report": phrase})
+    safe = arguments("ready")
+    for unsafe in (arguments(note), arguments("ready", title=note), arguments(f"[{note}]")):
+        raw = json.dumps(unsafe)
+        for typed in (unsafe, safe):
+            assert "opaque-hex" in (refusal_message(name, typed, raw) or "")
+            kept, spelling, masked = retained_arguments(name, typed, raw)
+            assert masked and HEX40 not in json.dumps(kept) and HEX40 not in (spelling or "")
+
+
+def test_literal_json_note_still_checks_decoded_values():
+    # The spelling alone has no contiguous run; the decoded report does.
+    note = json.dumps({"report": HEX40}).replace(HEX40, "".join(f"\\u{ord(c):04x}" for c in HEX40))
+    guard(note, field="text")
+    args = {"op": "store", "text": note}
+    assert "text.report: opaque-hex" in (refusal_message("memory", args) or "")
+    assert retained_arguments("memory", args)[0]["memory_arguments_redacted"]
+
+
 # --- Issue #3573: public URL locators and attachment extensions -------------------------
 # Om Patil's original cases, remediated per agent review round 1 (B1, M1, M2, m1) and
 # QA round 1 (Q1-Q4): GitHub locators are host-anchored and exempt only the run the
