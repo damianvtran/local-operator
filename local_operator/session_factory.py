@@ -216,6 +216,9 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.session.session",
     "local_operator.session.tail_anchor",
     "local_operator.skills.discovery",
+    # Cold goal reconciliation reads the attachment before first paint. Its
+    # skill manifest parser has only stdlib imports and no import-time I/O.
+    "local_operator.skills.manifest",
     "local_operator.teams",
     "local_operator.tools.registry",
 )

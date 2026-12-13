@@ -2444,6 +2444,7 @@ class AttachedSession:
                 # Children can persist a roster before the parent's first transcript
                 # row. Absence of that file must not hide independently durable spend.
                 state = await self._restore_cold_details(state)
+                state = await asyncio.to_thread(self._cold_goal, state)
             with trace.phase("install_prepare") if trace else contextlib.nullcontext():
                 # THE INSTALL'S STATE-SIZED WORK, PAID OFF THE CALLER'S LOOP. The
                 # desktop opens cold facades on the ONE serving event loop, and on
@@ -2617,6 +2618,31 @@ class AttachedSession:
         except Exception:  # noqa: BLE001 — unreadable evidence is no authority
             return ""
 
+    def _cold_goal(self, state: FrontendSessionState) -> FrontendSessionState:
+        """A no-turn correction can be newer than the last transcript checkpoint.
+
+        Follow Session._restore_goal_record: attachment text wins, the record
+        supplies the lifecycle. Neither file nor a checkpoint is a live owner.
+        """
+        from local_operator.resume import read_goal_record, read_session_attachment
+        from local_operator.session.goal import GoalState, goal_status_for
+
+        directory = self._config_dir / "sessions" / self._session_id
+        update: dict[str, Any] = {"goal_edit_revision": None, "goal_control_revision": None}
+        attachment = read_session_attachment(directory)
+        payload = read_goal_record(directory)
+        if payload is not None or (attachment and attachment.goal):
+            record = GoalState.from_payload(payload)
+            text = (attachment.goal if attachment else "") or record.text
+            update.update(
+                goal=text,
+                goal_status=goal_status_for(text, record.status),
+                goal_judge=record.judge.to_wire() if text else None,
+                goal_history=record.history_view(),
+                goal_history_truncated=False,
+            )
+        return state.model_copy(update=update)
+
     async def _restore_cold_details(self, state: FrontendSessionState) -> FrontendSessionState:
         """Fold the durable turn-end checkpoint over synthesised cold state.
 
@@ -2717,7 +2743,8 @@ class AttachedSession:
                 "conversation_title_user_set": durable.conversation_title_user_set,
                 "conversation_title_forked": durable.conversation_title_forked,
                 "goal": durable.goal,
-                # The judged-goal record rides the SAME checkpoint as the text
+                # Fallback when no sidecars remain (see _cold_goal). The
+                # judged-goal record rides the SAME checkpoint as the text
                 # above, and it has to be folded by name for the same reason
                 # everything else here is: this dict is an explicit whitelist
                 # over ``durable``, so a field left out is a field the cold

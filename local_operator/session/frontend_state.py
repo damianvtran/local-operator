@@ -4219,6 +4219,12 @@ class FrontendSessionState(BaseModel):
     #: the pairing is what lets a surface strike the objective it is still
     #: showing, rather than having to forget it to stop displaying it.
     goal_status: str = ""
+    #: Optimistic concurrency, NOT authority. An old or read-only owner cannot
+    #: offer in-place editing, even if it publishes the goal lifecycle.
+    goal_edit_revision: str | None = None
+    #: A live owner that implements guarded lifecycle commands publishes the
+    #: current slot even when empty or done. Never infer this from goal text.
+    goal_control_revision: str | None = None
     #: NEW. The live judge's state (see `GoalJudgeState.to_wire`).
     #:
     #: Annotated with a SUBSCRIPTED ``dict[str, Any]`` ON PURPOSE, and the reason
@@ -7504,10 +7510,11 @@ def _fold_goal_status(session: Any) -> str:
     status band and the desktop chip all read this one projection, so there is no
     second place for the two to disagree.
     """
-    status = str(getattr(session, "goal_status", "") or "")
-    if status:
-        return status
-    return "active" if str(getattr(session, "goal", "") or "") else ""
+    from local_operator.session.goal import goal_status_for
+
+    return goal_status_for(
+        str(getattr(session, "goal", "") or ""), str(getattr(session, "goal_status", "") or "")
+    )
 
 
 class PublicStateView:
@@ -9410,6 +9417,17 @@ class FrontendStateStore:
             # same reduced-facade convention `conversation_title_forked`
             # documents above: an embedded SDK or a test double has no record).
             goal_status=_fold_goal_status(session),
+            goal_edit_revision=(
+                getattr(session, "goal_token", None) or None
+                if _fold_goal_status(session) == "active"
+                and callable(getattr(session, "edit_goal", None))
+                else None
+            ),
+            goal_control_revision=(
+                getattr(session, "goal_control_revision", None)
+                if callable(getattr(session, "edit_goal", None))
+                else None
+            ),
             goal_judge=getattr(session, "goal_judge", None),
             goal_history=getattr(session, "goal_history", []),
             active_agent=str(getattr(session, "active_agent", "") or ""),

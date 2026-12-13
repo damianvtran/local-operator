@@ -10485,6 +10485,17 @@ class Session:
         return self._goal_state.token
 
     @property
+    def goal_control_revision(self) -> str | None:
+        """Live owner only. Do not mint a judge token for empty or settled slots."""
+        holder = self._goal_state
+        if not holder.text:
+            return None if holder.status else holder.vacant_revision
+        if holder.status == "done":
+            # Pre-token records can still have a finished chip to dismiss.
+            return holder.token or holder.vacant_revision
+        return holder.token or None
+
+    @property
     def goal_turn_serial(self) -> int:
         """The monotone turn counter (``_generation``) a host reads for the judge.
 
@@ -10580,6 +10591,18 @@ class Session:
                 self._ensure_wake_supervisor()
         self.refresh_frontend_state()
         return stored
+
+    def edit_goal(self, text: str, *, expected_revision: str) -> bool:
+        """Correct this objective without arming, submitting or recording a replacement."""
+        if not self._goal_state.edit(text, expected_revision=expected_revision):
+            return False
+        if self.goal_token != expected_revision:
+            # Restore reads the attachment text first, but the token and judge
+            # from the sidecar. Both must describe the same edit before publish.
+            self._persist_attachment()
+            self._persist_goal_record()
+            self.refresh_frontend_state()
+        return True
 
     def mark_goal_done(self, reason: str = "") -> GoalHistoryEntry | None:
         """Mark the standing goal DONE and record it, or ``None`` if there was none.
