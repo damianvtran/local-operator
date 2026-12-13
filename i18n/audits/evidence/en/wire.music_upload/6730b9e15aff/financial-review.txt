@@ -1,0 +1,56 @@
+job 5b318b260492 (financial-copy-verification) [completed] model=openai/gpt-6.3-astra
+**PASS — second independent financial/safety copy audit.** All 14 translated locale/namespace pairs are clean. No BLOCKER or MAJOR findings.
+
+- **Date:** 2026-12-12 UTC
+- **Auditor:** reviewer, session `6730b9e15aff`
+- **Served model:** `openai/gpt-6.3-astra`; no fallback observed.
+- **Independence:** Read-only second audit; no translation, implementation, ledger edits, staging or forge comments. No translation service used.
+
+### Findings by locale and namespace
+
+Counts are `blocker / major / minor / nit`.
+
+| Locale | Core `wire.music_upload` | Desktop `ui.media_jobs` |
+|---|---|---|
+| es | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| fr | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| hi | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| ru | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| ur | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| vi | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| zh-CN | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| en (source only) | 0 / 0 / 0 / 2 | 0 / 0 / 0 / 1 |
+
+### Checks performed
+
+- **Safety and financial meaning — PASS.** All seven translations retain personal approval and rights affirmation, Radient → ElevenLabs routing, vendor storage and copyright checking, full upload fee, half charge on copyright rejection, separate music-generation cost, clip hash and tariff version. Refusal explicitly communicates no audio sent and no upload charge.
+- **Asynchronous status semantics — PASS.** Queued and unavailable remain distinct; neither stop-request status promises cancellation or a refund. Both retain potential completion and billing. Save failure directs recovery through the existing generation rather than repurchase.
+- **Linguistic review — PASS.** Read every value against English and both context sidecars, the shared glossary, and all eight style guides at the pinned Core revision. Checked address/register, terminology, punctuation, Unicode normalization, Latin identifiers and digits.
+- **ICU and placeholders — PASS.** 64 messages and eight context entries, including English. Core runtime rendered all 16 messages with synthetic prices `$0.08` / `$0.04`, fractional duration and a 64-character digest; removing `half` raised `MessageFormatError` in every locale. Desktop `intl-messageformat` exercised 104 count cases across all 18 CLDR arms; all 16 missing-argument negatives rejected. Both count fields retained in the intended order.
+- **RTL and length — PASS at copy level.** No manual bidi controls. ICU bidi projection preserved Urdu count ratios, numeric values, hash and vendor names. Raw RTL projection places `$` after the number; renderer-level value isolation preserves the prefix. No catalogue-side bidi correction warranted. No declared fixed widths; longest sampled consent was French, 548 cells across five logical lines; longest desktop status was French, 119 cells. Synthetic literal expansion also preserved substitutions. Native application layout, shaping and clipping were not tested or certified in this copy-only audit.
+
+### Deferred English-source nits
+
+- **EN-C1:** `en/wire.music_upload.json:2` renders `1 seconds` for a synthetic duration of `1`. Prefer `{duration} s`, preserving the placeholder and fractional support.
+- **EN-C2:** Same line uses curly quotation marks, whereas the English style guide specifies straight quotes.
+- **EN-D1:** `en/ui.media_jobs.json:6` uses `couldn’t` rather than the English guide's straight-apostrophe `couldn't`.
+
+These are source-only polish notes, not translation failures. No blocking replacement or retest required.
+
+### SHA-256 binding
+
+Rechecked both heads and all 18 untracked files at 17:51 UTC. Each aggregate covers nine files, including English, English context and all seven targets. Algorithm: SHA-256 of the repository-relative `shasum -a 256` manifest, sorted by path with `LC_ALL=C sort -k2`.
+
+| Input | SHA-256 |
+|---|---|
+| Core aggregate @ `158fa6cd0d8a35a3190b97c46534753b93919652` | `21ceae2fba92cabe9d0e17013233de91cbe2d489dcb8325a8028e5b4b38bc99c` |
+| Core English | `693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d` |
+| Core context | `3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238` |
+| Desktop aggregate @ `f9bc4c87983990df02e4fcf28f336334acdade93` | `826fed4b3465839c366c4b12acadccecddcf8872396c225e641fa99cd96ef750` |
+| Desktop English | `36de4ce5d494f41785cf67bafe6b600f272d7a443b888194482faf762c84239e` |
+| Desktop context | `d605887ade028621a0780aa9e95eaa68a4d8baa76fffb03157e25e4cf6ba13e3` |
+| Shared Core glossary | `5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7` |
+
+Two initial combined probes containing scratch-cleanup commands were guardrail-refused before execution. The subsequent read-only formatter checks completed without cleanup or repository writes.
+
+**Verdict: PASSED for all seven targets in both namespaces.** Primary auditor may incorporate this independent record against the bound bytes.

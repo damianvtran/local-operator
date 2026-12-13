@@ -30,7 +30,9 @@ from local_operator import settings_io
 from local_operator.config import ConfigManager
 from local_operator.config_watch import ConfigWatcher, _reset_for_tests, process_watcher
 from local_operator.harness.approval import (
+    ACCOUNT_PROFILE_GATE,
     LOOSENING_REFUSED_NOTICE,
+    MUSIC_UPLOAD_GATE,
     REARM_KEPT_BY_AUTO_NOTICE,
 )
 from local_operator.harness.types import TextContent
@@ -387,6 +389,165 @@ def _handle(
     watcher = process_watcher(config_dir)
     handle.follow_config(watcher)
     return handle, session, watcher, emitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("latched", [False, True])
+async def test_music_upload_live_mode_owns_the_only_review(tmp_path, monkeypatch, latched):
+    from unittest.mock import Mock
+
+    from local_operator.session.frontend_state import SlashResult
+    from tests.unit.session.test_session import wait_for
+
+    handle, session, _, _ = _handle(tmp_path, auto_approve=True)
+    announce = Mock()
+    monkeypatch.setattr(handle, "_announce_pending", announce)
+    gate = handle._approval_gate
+    assert await gate(MUSIC_UPLOAD_GATE, "clip")
+    announce.assert_not_called()
+    assert not handle._pending_futures and not handle._fold.projection.pending
+
+    handle._approvals_slash(session, "ask", SlashResult)
+    pending = asyncio.create_task(gate(MUSIC_UPLOAD_GATE, "exact clip", bridge_latched=latched))
+    await wait_for(lambda: handle._fold.projection.pending is not None)
+    card = handle._fold.projection.pending
+    assert card is not None
+    assert card.title == MUSIC_UPLOAD_GATE and "exact clip" in card.detail
+    handle._approvals_slash(session, "auto", SlashResult, bridge_ack=True)
+    assert not handle._fold.projection.pending
+    assert await asyncio.wait_for(pending, 3) is (not latched)
+    announce.assert_called_once_with("approval", MUSIC_UPLOAD_GATE, "exact clip")
+    assert not handle._pending_futures
+    assert await gate(MUSIC_UPLOAD_GATE, "next")
+    handle.refuse_gates_for_exit()
+    assert not await gate(MUSIC_UPLOAD_GATE, "stopped")
+    announce.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [MUSIC_UPLOAD_GATE, "write"])
+async def test_auto_retires_hidden_uploads_before_any_publication(tmp_path, monkeypatch, first):
+    """Parent and child share the gate. Check every repaint, not just eventual cleanup."""
+    from local_operator.session.frontend_state import (
+        FrontendSessionState,
+        FrontendStateStore,
+        SlashResult,
+    )
+    from tests.unit.session.runtime.test_parked_gates import _Server
+    from tests.unit.session.test_session import wait_for
+
+    handle, session, _, _ = _handle(tmp_path, auto_approve=False, session_dir=tmp_path)
+    server = _Server(attached=1)
+    monkeypatch.setattr(handle, "_registrant", server)
+    store = FrontendStateStore(FrontendSessionState(session_id=session.session_id, epoch="t"))
+    monkeypatch.setattr(session, "_frontend_state_store", store, raising=False)
+    projection = handle._fold.projection
+    desktop, phone = [], []
+
+    def record_desktop(_update):
+        state = store.state
+        if state.approval_mode == "auto":
+            desktop.append(state.pending_gate.request_id if state.pending_gate else None)
+
+    def record_phone():
+        if handle._auto_approve:
+            phone.append(projection.pending.request_id if projection.pending else None)
+
+    unsubscribe = store.subscribe_updates(record_desktop)
+    disconnect = handle.subscribe(record_phone)
+    front = asyncio.create_task(handle._approval_gate(first, "child"))
+    hidden = asyncio.create_task(handle._approval_gate(MUSIC_UPLOAD_GATE, "parent"))
+    try:
+        await wait_for(lambda: projection.pending_count == 2)
+        first_id, hidden_id = handle._pending_futures
+        assert store.pending_gate is not None and store.pending_gate.request_id == first_id
+        handle._approvals_slash(session, "auto", SlashResult, bridge_ack=True)
+        # No yield: a queued upload must not depend on another gate's finally
+        # (or on a human answering an unrelated write) to leave the queue.
+        survivor = first_id if first == "write" else None
+        assert projection.pending_count == int(survivor is not None)
+        assert list(handle._pending_futures) == ([survivor] if survivor else [])
+        assert desktop == phone == [survivor]
+        replay = ("approval", "write", "child") if survivor else None
+        assert handle._parked_announcement == replay
+        assert await asyncio.wait_for(hidden, 3)
+        assert handle._parked_announcement == replay
+        assert server.pending[-1] == ("approval" if survivor else None)
+        with pytest.raises(ValueError, match="no longer waiting"):
+            await handle.approval_answer(hidden_id, True, False)
+        if survivor:
+            assert not front.done() and list(handle._active_gate_items) == [survivor]
+            await handle.approval_answer(survivor, False, False)
+        assert await asyncio.wait_for(front, 3) is (not survivor)
+        assert not handle._active_gate_items
+        assert set(desktop + phone) == {survivor, None}
+    finally:
+        disconnect()
+        unsubscribe()
+        handle.refuse_gates_for_exit()
+        await asyncio.gather(front, hidden)
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_auto_checks_each_upload_and_preserves_other_waits_in_order(tmp_path):
+    from local_operator.session.frontend_state import SlashResult
+    from tests.unit.session.test_session import wait_for
+
+    handle, session, _, _ = _handle(tmp_path, auto_approve=False)
+    gate = handle._approval_gate
+    projection = handle._fold.projection
+    tasks = [
+        asyncio.create_task(gate("write", "first")),
+        asyncio.create_task(gate(MUSIC_UPLOAD_GATE, "clean")),
+        asyncio.create_task(gate(ACCOUNT_PROFILE_GATE, "second")),
+        asyncio.create_task(gate(MUSIC_UPLOAD_GATE, "latched", bridge_latched=True)),
+    ]
+    await wait_for(lambda: projection.pending_count == len(tasks))
+    write, _, profile, _ = handle._pending_futures
+    handle._approvals_slash(session, "auto", SlashResult, bridge_ack=True)
+    assert list(handle._pending_futures) == [write, profile]
+    assert projection.pending_count == 2
+    assert await asyncio.wait_for(tasks[1], 3) is True
+    assert await asyncio.wait_for(tasks[3], 3) is False
+    for request_id, task in ((write, tasks[0]), (profile, tasks[2])):
+        assert projection.pending is not None and projection.pending.request_id == request_id
+        assert not task.done()
+        await handle.approval_answer(request_id, False, False)
+        assert not await task
+    assert not projection.pending and not handle._active_gate_items
+    await handle.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["deny", "stop", "exit", "latch"])
+async def test_auto_does_not_overrule_prior_upload_decisions(tmp_path, monkeypatch, prior):
+    from local_operator.session.frontend_state import SlashResult
+    from tests.unit.session.test_session import wait_for
+
+    handle, session, _, _ = _handle(tmp_path, auto_approve=False)
+    tasks = [asyncio.create_task(handle._approval_gate(MUSIC_UPLOAD_GATE, name)) for name in "ab"]
+    await wait_for(lambda: handle._fold.projection.pending_count == 2)
+    first, second = handle._pending_futures
+    if prior == "deny":
+        await handle.approval_answer(first, False, False)
+    elif prior == "stop":
+        stopped = asyncio.Event()
+        handle.on_stop_requested = stopped.set
+        handle.request_stop()
+        assert stopped.is_set()
+    elif prior == "exit":
+        assert handle.refuse_gates_for_exit() == 2
+    else:
+        monkeypatch.setattr(session, "bridge_latched", True, raising=False)
+        handle._approvals_slash(session, "auto", SlashResult)
+        assert not handle._auto_approve and list(handle._pending_futures) == [first, second]
+    handle._approvals_slash(session, "auto", SlashResult, bridge_ack=True)
+    assert handle._auto_approve and not handle._pending_futures
+    assert not handle._fold.projection.pending
+    assert await asyncio.wait_for(asyncio.gather(*tasks), 3) == [False, prior == "deny"]
+    assert not handle._active_gate_items
+    await handle.dispose()
 
 
 @pytest.mark.asyncio

@@ -69,7 +69,10 @@ cannot represent is refused rather than quietly changed.
   calls its 720p tier `768P`; not every family offers every tier).
 - **Audio**: `audio=true` requests a soundtrack where the model supports
   one. Some models default to generating audio (Veo does), which changes the
-  per-second rate.
+  per-second rate. For Wan v2.7 video edits omit `audio`; use
+  `audio_setting="origin"` to keep the original soundtrack or `"auto"` to
+  let the model decide. Input is a 2–10 s MP4/MOV (max 100 MB), resolution
+  720p/1080p. Omit `duration_s` to match the input or request 2–10 seconds.
 - Omitting a knob leaves the provider's default in place.
 
 ## Cost
@@ -145,8 +148,10 @@ row and caption keep the requested label.
 
 `model` takes a provider-specific id and is optional:
 
-- **Radient**: any video id from its live list (read at call time); its
-  default row runs when you omit it.
+- **Radient**: the compatible live default, then the known per-mode choice if
+  listed, then another compatible priced row. A pinned model is never silently
+  changed. If a provider accepted the job, follow `video_status` rather than
+  buying another video after a timeout or failed save.
 - **FAL**: an app path like `alibaba/wan-3.0/text-to-video`,
   `minimax/h3-max/image-to-video` or `fal-ai/wan/v2.7/edit-video`. Defaults
   per mode run when omitted: Wan 3.0 for t2v, MiniMax H3-max for i2v, Wan

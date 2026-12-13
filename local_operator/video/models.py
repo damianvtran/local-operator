@@ -143,17 +143,23 @@ VIDEO_FAMILIES: tuple[VideoFamily, ...] = (
         # which the approval copy states); a promo never appears here.
         rates_per_second={"720p": 0.20, "1080p": 0.20, "4k": 0.40},
     ),
+    # The edit app is NOT a Wan 3.0 variant: its duration is a string
+    # enum (omit to match input), and preserving audio != requesting sound.
+    # https://fal.ai/models/fal-ai/wan/v2.7/edit-video/api
+    VideoFamily(
+        name="wan-2.7-edit",
+        prefixes=("fal-ai/wan/v2.7/edit-video",),
+        modes=frozenset({"v2v"}),
+        duration_range=(2, 10),
+        resolution={"720p": "720p", "1080p": "1080p"},
+        aspect=frozenset({"16:9", "9:16", "1:1"}),
+        source_fields={"video": "video_url"},
+        rates_per_second={"720p": 0.10, "1080p": 0.15},
+    ),
     VideoFamily(
         name="wan-3.0",
-        prefixes=("alibaba/wan-3.0", "fal-ai/wan/v2.7"),
-        modes=frozenset({"t2v", "i2v", "v2v"}),
-        # Wan 3.0/Prime t2v+i2v: integer seconds, 2-30 ("duration (5, nullable)",
-        # hub MEDIA.md table; prime i2v "duration (integer, optional)"). The
-        # v2.7 edit app's own enum is 0|2..10 where 0 is a "match input video
-        # duration" sentinel — so omitting duration_s stays the match-input
-        # path there, and a >10 s request on THAT app fails forward at the
-        # vendor; the family range quotes the wider Prime schema it shares
-        # its prefix space with.
+        prefixes=("alibaba/wan-3.0",),
+        modes=frozenset({"t2v", "i2v"}),
         duration_range=(2, 30),
         resolution={"480p": "480p", "720p": "720p", "1080p": "1080p"},
         aspect=frozenset({"16:9", "9:16", "1:1"}),
@@ -266,7 +272,7 @@ def _duration_wire(family: VideoFamily, seconds: int) -> Any:
     if family.duration_range is not None:
         low, high = family.duration_range
         if low <= seconds <= high:
-            return seconds
+            return str(seconds) if family.name == "wan-2.7-edit" else seconds
         raise VideoParamRejected(
             f"{family.name} supports durations {low}-{high}s — got {seconds}s."
         )
@@ -288,6 +294,7 @@ def map_family_params(
     resolution: str | None,
     aspect_ratio: str | None,
     audio: bool | None,
+    audio_setting: str | None = None,
     seed: int | None,
 ) -> dict[str, Any]:
     """Neutral params → the family's wire params; ``VideoParamRejected`` on a
@@ -321,7 +328,13 @@ def map_family_params(
             params[family.audio_field] = family.audio_values[audio]
         else:
             params[family.audio_field] = audio
+    if audio_setting is not None:
+        if family.name != "wan-2.7-edit" or audio_setting not in ("origin", "auto"):
+            raise VideoParamRejected(f"{family.name} cannot represent this audio_setting.")
+        params["audio_setting"] = audio_setting
     if seed is not None:
+        if family.name == "wan-2.7-edit" and not 0 <= seed <= 2147483647:
+            raise VideoParamRejected("Wan edit seed must be 0..2147483647.")
         params["seed"] = seed
     return params
 
@@ -340,6 +353,8 @@ def estimate_unit_price_usd(family: VideoFamily, resolution: str | None) -> floa
         return None
     if resolution is not None:
         return rates.get(resolution)
+    if family.name in {"wan-2.7-edit", "wan-3.0"}:
+        return rates["1080p"]  # the actual default, not the cheapest tier
     return min(rates.values())
 
 
@@ -349,8 +364,8 @@ def estimate_unit_price_usd(family: VideoFamily, resolution: str | None) -> floa
 #: Artificial Analysis T2V #1 at $0.10/s 720p. ``i2v``: h3-max — AA I2V #1,
 #: post-promo $0.08/s at its 768P tier. ``v2v``: wan v2.7 edit — the pin
 #: set's first entry with an id visible in every capture. These are defaults,
-#: not pins: any id the caller passes wins, and the hub rung has no table
-#: like this (its default is the hub's own ``default: true`` row).
+#: not pins: an explicit model wins. The hub prefers a compatible live
+#: default, then these known choices only if advertised and usable.
 FAL_DEFAULT_MODELS: Mapping[str, str] = {
     "t2v": "alibaba/wan-3.0/text-to-video",
     "i2v": "minimax/h3-max/image-to-video",

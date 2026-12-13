@@ -198,6 +198,7 @@ def test_each_deferred_media_generator_names_its_guide_in_its_phrase() -> None:
         "generate_sound_effect": "guide://sound-generation",
         "generate_music": "guide://music-generation",
         "modify_music": "guide://music-generation",
+        "upload_music_reference": "guide://music-generation",
     }
     for name, guide in wanted.items():
         assert name in DEFERRED_TOOLS

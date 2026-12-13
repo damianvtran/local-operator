@@ -5174,14 +5174,29 @@ class ProjectionFold:
         self._pending_queue.append(pending)
         self._sync_pending()
 
-    def pop_pending(self, request_id: str) -> None:
-        """Remove a settled (or timed-out) request by id and re-front the rest.
+    def pop_pending(self, request_id: str) -> bool:
+        """Remove a settled request by id; return False if already withdrawn.
 
         Identified by id, not position: concurrent gates settle in whatever
         order the user answers or a timeout fires, which is not the order they
         were enqueued."""
-        self._pending_queue = [req for req in self._pending_queue if req.request_id != request_id]
-        self._sync_pending()
+        return bool(self.pop_pending_matching(lambda req: req.request_id == request_id))
+
+    def pop_pending_matching(
+        self, matches: Callable[[PendingRequest], bool]
+    ) -> list[PendingRequest]:
+        """Withdraw even hidden matches in one repaint, preserving the rest in FIFO order."""
+        removed: list[PendingRequest] = []
+        remaining: list[PendingRequest] = []
+        for req in self._pending_queue:
+            if matches(req):
+                removed.append(req)
+            else:
+                remaining.append(req)
+        if removed:
+            self._pending_queue = remaining
+            self._sync_pending()
+        return removed
 
     def latch_pending(self, notice: str) -> bool:
         """Re-stamp every queued APPROVAL as a Team Bridge latched card, in place.

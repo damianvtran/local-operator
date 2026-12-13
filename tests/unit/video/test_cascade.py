@@ -158,3 +158,57 @@ async def test_cancellation_stops_without_failover(monkeypatch: pytest.MonkeyPat
     with pytest.raises(JobCancelled):
         await video_cascade.run_video_cascade(prompt="p", mode="t2v")
     assert calls == ["radient"], "a stop is a stop — no rung after it may run"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code,state", [("cancelled", "cancelled"), ("media_failed", "failed")])
+async def test_provider_terminal_stops_walk_and_settles_immediately(monkeypatch, code, state):
+    from local_operator.harness.types import AbortSignal
+    from local_operator.video.jobs import make_video_job_runner
+    from local_operator.video.rungs import VideoProviderTerminal
+
+    calls, rows = [], []
+
+    async def resolution(*args, **kwargs):
+        return _resolution(radient=True, fal=True)
+
+    async def route(which, **kwargs):
+        calls.append(str(which))
+        handle = kwargs["handle"]
+        handle.provider, handle.request_id = str(which), "paid"
+        await kwargs["on_accept"](handle)
+        raise VideoProviderTerminal("declined", status_code=None, code=code)
+
+    async def journal(record):
+        rows.append(record)
+
+    monkeypatch.setattr(video_cascade, "resolve_video_route", resolution)
+    monkeypatch.setattr(video_cascade, "_run_route", route)
+    run = make_video_job_runner(prompt="p", mode="t2v", journal=journal)
+    with pytest.raises(VideoGenerationUnavailable):
+        await run("orig", AbortSignal(), lambda _: None)
+    assert calls == ["radient"] and [row["state"] for row in rows] == ["running", state]
+
+
+@pytest.mark.asyncio
+async def test_accepted_then_lost_poll_does_not_submit_to_another_provider(monkeypatch):
+    calls = []
+
+    async def resolution(*args, **kwargs):
+        return _resolution(radient=True, fal=True)
+
+    async def route(which, **kwargs):
+        calls.append(str(which))
+        handle = kwargs["handle"]
+        handle.request_id = "paid"
+        handle.provider = str(which)
+        if kwargs.get("on_accept"):
+            await kwargs["on_accept"](handle)
+        handle.clear()
+        raise RuntimeError("result unavailable")
+
+    monkeypatch.setattr(video_cascade, "resolve_video_route", resolution)
+    monkeypatch.setattr(video_cascade, "_run_route", route)
+    with pytest.raises(video_cascade.VideoGenerationUnavailable):
+        await video_cascade.run_video_cascade(prompt="p", mode="t2v")
+    assert calls == ["radient"]

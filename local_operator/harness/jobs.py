@@ -1019,7 +1019,7 @@ class AsyncJobManager:
         # ``register(on_cancel=...)``: a runner's own ``finally`` cannot clean
         # up a coroutine that never ran, so ownership of an already-spawned
         # resource lives here until the runner takes it over.
-        self._pending_cleanups: dict[str, Callable[[], None]] = {}
+        self._pending_cleanups: dict[str, Callable[[], Awaitable[None] | None]] = {}
         # One event per job, set exactly once when the job settles. This is
         # what lets ``wait`` sleep until there is news instead of re-checking
         # a status field on a timer: a 50 ms poll loop wakes 6000 times over a
@@ -1038,6 +1038,15 @@ class AsyncJobManager:
         if registrant_id is not None and job.registrant_id != registrant_id:
             return None  # scoping: mismatch is not-found
         return job
+
+    def cancellation_reason(self, job_id: str) -> str | None:
+        """Let pre-start cleanup distinguish explicit stop from local disposal.
+
+        Once entered, a runner already gets this signal directly. Do not expose
+        the mutable signal itself to registration callbacks.
+        """
+        signal = self._signals.get(job_id)
+        return signal.reason if signal is not None else None
 
     def lookup_snapshot(self) -> Mapping[str, AsyncJob]:
         """Copy the non-sweeping lookup table, including attempt aliases.
@@ -1495,7 +1504,7 @@ class AsyncJobManager:
         registrant_id: str | None = None,
         agent_id: str | None = None,
         queued: bool = False,
-        on_cancel: Callable[[], None] | None = None,
+        on_cancel: Callable[[], Awaitable[None] | None] | None = None,
     ) -> str:
         """Register and start a background job. Returns the job id.
 
@@ -1571,8 +1580,9 @@ class AsyncJobManager:
 
         if not queued:
             progress = self._progress_fn(job_id)
-            coro = run(job_id, signal, progress)
-            task = asyncio.ensure_future(self._run_job(job, coro))
+            # Construct the coroutine on first entry, not before scheduling:
+            # a cancelled-before-start task cannot await a pre-built coroutine.
+            task = asyncio.ensure_future(self._run_job(job, run, signal, progress))
             self._tasks[job_id] = task
         else:
             # Parked behind a caller-managed gate; holds no execution slot and
@@ -1599,7 +1609,7 @@ class AsyncJobManager:
         del self._queued_runners[job_id]
         signal = self._signals[job_id]
         progress = self._progress_fn(job_id)
-        task = asyncio.ensure_future(self._run_job(job, runner(job_id, signal, progress)))
+        task = asyncio.ensure_future(self._run_job(job, runner, signal, progress))
         self._tasks[job_id] = task
         # The queued -> running transition is a status-affecting task-row change
         # like register/settle/cancel, so it notifies too: without this the flag
@@ -1718,7 +1728,9 @@ class AsyncJobManager:
         cleanup = self._pending_cleanups.pop(job_id, None)
         if cleanup is not None:
             try:
-                cleanup()
+                pending = cleanup()
+                if pending is not None:
+                    await pending
             except Exception:  # noqa: BLE001 — teardown must not fail a cancel
                 logger.warning("job %s pre-start cleanup raised", job_id, exc_info=True)
         self._settle(job)
@@ -1739,6 +1751,12 @@ class AsyncJobManager:
         """
         job_ids = [job_id for job_id, job in self._jobs.items() if job.status == "running"]
         for job_id in job_ids:
+            # Teardown cancels only local observation. Distinguish it on the
+            # signal before cancel() so detached paid work is never stopped by
+            # shutdown, even in a host without a Session lifecycle predicate.
+            signal = self._signals.get(job_id)
+            if signal is not None and self._jobs[job_id].type in ("music", "video"):
+                signal.abort("disposed")
             await self.cancel(job_id)
         self._signals.clear()
         self._tasks.clear()
@@ -1751,7 +1769,9 @@ class AsyncJobManager:
         for job_id, cleanup in list(self._pending_cleanups.items()):
             del self._pending_cleanups[job_id]
             try:
-                cleanup()
+                pending = cleanup()
+                if pending is not None:
+                    await pending
             except Exception:  # noqa: BLE001 — teardown must not fail a dispose
                 logger.warning("job %s pre-start cleanup raised", job_id, exc_info=True)
         # Wake anything still parked on a job before dropping the events: a
@@ -1851,7 +1871,9 @@ class AsyncJobManager:
 
         return report
 
-    async def _run_job(self, job: AsyncJob, coro: Awaitable[str | None]) -> None:
+    async def _run_job(
+        self, job: AsyncJob, run: JobRunFn, signal: AbortSignal, progress: ProgressFn
+    ) -> None:
         # FIRST statement, before any await: this is the fact "the runner
         # actually began", and everything that asks whether a job did work
         # reads it. Stamping it later would leave a window where the coroutine
@@ -1875,7 +1897,7 @@ class AsyncJobManager:
         # killing the same process twice through two different claimants.
         self._pending_cleanups.pop(job.id, None)
         try:
-            result = await coro
+            result = await run(job.id, signal, progress)
             if self._on_file_completed is not None and job._file_source is not None:
                 # FIRST native completion, before roster projection/delivery.
                 # Frozen evidence is never recreated on wait/peek or restart.
