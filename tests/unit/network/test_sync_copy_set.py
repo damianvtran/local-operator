@@ -453,6 +453,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "('lop-probe-') is an ``x-request-id`` value prefix marking the package's own "
         "loopback probe, not a path. None is a session entry to copy or exclude.",
     ),
+    "local_operator/tunnels/stepup.py": (
+        1,
+        "``GRANT_COOKIE_NAME`` ('__Host-radient-grant') is the HTTP Cookie header name "
+        "carrying the short-lived tunnel grant JWT on ``wss://`` dials, never a path or "
+        "session-directory entry.",
+    ),
     "local_operator/network/credentials/refresh.py": (
         2,
         "``DOC_FILENAME`` ('refresh.json') and ``LOCK_FILENAME`` ('.refresh.lock') sit in "
