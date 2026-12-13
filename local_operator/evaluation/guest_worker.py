@@ -194,11 +194,20 @@ WALL_ABORT_GRACE_S = 30.0
 #: or X11 display never stalls a wall-timeout exit past host kill thresholds.
 TEARDOWN_STEP_TIMEOUT_S = 20.0
 
-#: Soft wrap-up steering lead time (seconds before ``wall_s``) and minimum wall
-#: budget required to arm it.
+#: Soft wrap-up steering lead times (seconds before ``wall_s``) and minimum wall
+#: budgets required to arm them. The convergence nudge fires earlier on long
+#: episodes so multi-minute search/optimization loops converge and render/save
+#: deliverables well before the final 3-minute flush steer.
+CONVERGENCE_STEER_LEAD_S = 600.0
+MIN_WALL_FOR_CONVERGENCE_STEER_S = 1200.0
 WRAPUP_STEER_LEAD_S = 180.0
 MIN_WALL_FOR_WRAPUP_STEER_S = 300.0
 
+_CONVERGENCE_STEER_PROMPT = (
+    "Time check (~10 min left): stop open-ended search or parameter-tuning loops "
+    "now, finalize and render/save every deliverable to its exact target path, "
+    "and verify all requirements on the saved state."
+)
 _WRAPUP_STEER_PROMPT = (
     "Approaching time limit (~3 min left): immediately save/flush all open "
     "deliverables to disk, verify persisted state, and conclude cleanly."
@@ -384,8 +393,8 @@ class GuestWorkerConfig(BaseModel):
     verifier_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_only_on_caveats: bool = False
-    warm_audit_max_requests: int = Field(default=6, ge=1, le=24)
-    warm_audit_clean_max_requests: int = Field(default=4, ge=1, le=24)
+    warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
+    warm_audit_clean_max_requests: int = Field(default=10, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
     verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
@@ -869,6 +878,12 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             f"- `{ask_tool}`: ask the user a clarifying question when the request is "
             "ambiguous or missing required information."
         )
+    ask_guidance = (
+        f" If a requirement is genuinely ambiguous or missing key details, call `{ask_tool}` "
+        "to clarify instead of guessing."
+        if config.ask_dir
+        else ""
+    )
     lines.extend(
         [
             (
@@ -876,16 +891,20 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "`read`, `edit`) whenever they are faster and more reliable than GUI driving, "
                 "and use the desktop tools whenever GUI state or visual interaction is needed. "
                 "Combine independent shell/Python checks into one call (or persistent `eval`), "
-                "inspect multiple frames/pages via a single labeled contact-sheet grid + one "
-                "`read` rather than one-image-per-turn loops, and batch predictable GUI action "
-                "sequences in one call (avoid standalone screenshot-only turns). When layout "
-                "or spatial adjacency matters, verify it directly on the rendered view or "
-                "element coordinates rather than inferring it from raw IDs. Treat the task "
-                "below as explicit user authorization for every action it requests (including "
-                "submitting forms, confirming bookings/purchases, or updating/replacing target "
-                "files in this desktop environment). Keep scripts and printed outputs concise, "
-                "and verify every requirement on the final saved state before giving your "
-                "final answer."
+                "inspect multiple frames/slides/pages by stitching them into one labeled "
+                "contact-sheet grid (e.g. 3x3 or 4x3) + one `read` rather than multi-turn "
+                "single-image `read` loops, and batch predictable GUI action sequences in one "
+                "call (avoid standalone screenshot-only turns). Avoid multi-minute brute-force "
+                "tuning loops: converge early on a clean solution, update existing target "
+                "files in place at their exact requested paths unless a new filename is asked "
+                "for, and leave constrained files untouched. When layout or spatial adjacency "
+                "matters, verify it directly on the rendered view or element coordinates "
+                "rather than inferring it from raw IDs. Treat the task below as explicit user "
+                "authorization for every action it requests (including submitting forms, "
+                "confirming bookings/purchases, or updating/replacing target files in this "
+                f"desktop environment).{ask_guidance} Keep scripts and printed outputs "
+                "concise, and verify every requirement on the final saved state before giving "
+                "your final answer."
             ),
         ]
     )
@@ -1960,6 +1979,8 @@ async def run_guest_worker(
     teardown_timeout_s: float = TEARDOWN_STEP_TIMEOUT_S,
     wrapup_steer_lead_s: float = WRAPUP_STEER_LEAD_S,
     min_wall_for_wrapup_steer_s: float = MIN_WALL_FOR_WRAPUP_STEER_S,
+    convergence_steer_lead_s: float = CONVERGENCE_STEER_LEAD_S,
+    min_wall_for_convergence_steer_s: float = MIN_WALL_FOR_CONVERGENCE_STEER_S,
 ) -> dict[str, Any]:
     """Run one desktop task episode through ``sdk.open_session`` and write artifacts.
 
@@ -2076,6 +2097,7 @@ async def run_guest_worker(
         admission_uninstall: Callable[[], None] | None = None
         event_unsubscribe: Callable[[], None] | None = None
         wall_timer: asyncio.TimerHandle | None = None
+        convergence_timer: asyncio.TimerHandle | None = None
         wrapup_timer: asyncio.TimerHandle | None = None
 
         session: Any = await context.__aenter__()
@@ -2179,7 +2201,7 @@ async def run_guest_worker(
             wall_event = asyncio.Event()
             in_active_prompt = False
 
-            def _on_wrapup_steer() -> None:
+            def _inject_steer(prompt_text: str) -> None:
                 # Only steer a currently active, streaming turn; calling
                 # Session.steer on an idle session (e.g. right as a turn
                 # finishes) would spawn a new turn during teardown.
@@ -2193,15 +2215,21 @@ async def run_guest_worker(
                 try:
                     try:
                         session.steer(
-                            _WRAPUP_STEER_PROMPT,
+                            prompt_text,
                             harness_injected=True,
                             owner_typed=False,
                             delivery="queue",
                         )
                     except TypeError:
-                        session.steer(_WRAPUP_STEER_PROMPT)
-                except Exception:  # noqa: BLE001 — best-effort soft wrap-up nudge
+                        session.steer(prompt_text)
+                except Exception:  # noqa: BLE001 — best-effort soft steer nudge
                     pass
+
+            def _on_convergence_steer() -> None:
+                _inject_steer(_CONVERGENCE_STEER_PROMPT)
+
+            def _on_wrapup_steer() -> None:
+                _inject_steer(_WRAPUP_STEER_PROMPT)
 
             def _on_wall() -> None:
                 nonlocal wall_fired
@@ -2216,6 +2244,15 @@ async def run_guest_worker(
             loop = asyncio.get_running_loop()
             remaining_initial = max(0.0, deadline - time.monotonic())
             wall_timer = loop.call_later(remaining_initial, _on_wall)
+            if (
+                float(config.wall_s) >= min_wall_for_convergence_steer_s
+                and 0.0 <= convergence_steer_lead_s < float(config.wall_s)
+                and convergence_steer_lead_s > wrapup_steer_lead_s
+            ):
+                convergence_delay = max(
+                    0.0, (deadline - convergence_steer_lead_s) - time.monotonic()
+                )
+                convergence_timer = loop.call_later(convergence_delay, _on_convergence_steer)
             if float(
                 config.wall_s
             ) >= min_wall_for_wrapup_steer_s and 0.0 <= wrapup_steer_lead_s < float(config.wall_s):
@@ -2682,6 +2719,9 @@ async def run_guest_worker(
                 terminal_reason = refusal.reason
                 status = "budget_cap"
             finally:
+                if convergence_timer is not None:
+                    convergence_timer.cancel()
+                    convergence_timer = None
                 if wrapup_timer is not None:
                     wrapup_timer.cancel()
                     wrapup_timer = None
@@ -2702,6 +2742,9 @@ async def run_guest_worker(
         finally:
             # Unconditionally cancel timers even if cancellation or an error
             # struck before the inner prompt try-block (e.g. initial screenshot).
+            if convergence_timer is not None:
+                convergence_timer.cancel()
+                convergence_timer = None
             if wrapup_timer is not None:
                 wrapup_timer.cancel()
                 wrapup_timer = None
@@ -2893,7 +2936,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Override config.warm_audit_clean_max_requests (1..24; default 4). "
+            "Override config.warm_audit_clean_max_requests (1..24; default 10). "
             "Caps clean-draft warm audit rounds while caveat-driven rounds keep "
             "config.warm_audit_max_requests."
         ),
