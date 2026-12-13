@@ -12,6 +12,7 @@ import base64
 import hashlib
 import logging
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
@@ -29,7 +30,12 @@ from starlette.responses import (
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
+from local_operator.mobile.auth import (
+    COOKIE_NAME,
+    IMAGE_SCOPE_HEADER,
+    sign_cookie,
+    sign_image_scope,
+)
 from local_operator.tunnels.config import validate_connection
 from local_operator.tunnels.request_log import RequestLog, note_reason
 
@@ -1111,6 +1117,22 @@ class Gateway:
         except ValueError:
             note_reason(request.scope, "mobile_relay_not_installed")
             return JSONResponse({"error": "mobile relay is not installed"}, status_code=503)
+        if (
+            harness["id"] == "local-operator"
+            and request.method == "POST"
+            and re.fullmatch(r"/api/sessions/[^/]+/image-(chunk|command)", request.url.path)
+            and self.mobile_password
+        ):
+            # The verifier just checked all three fields, the body and the target.
+            # Never forward a caller's scope or the underlying account identity.
+            access = self.connection["origin_auth"]
+            headers[IMAGE_SCOPE_HEADER] = sign_image_scope(
+                self.mobile_password,
+                headers["cookie"].partition("=")[2],
+                access["owner_account_id"],
+                access["tunnel_id"],
+                access["version"],
+            )
         if (
             harness["id"] == "local-operator"
             and request.method == "POST"
