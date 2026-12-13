@@ -46540,6 +46540,22 @@ class OperatorApp(App[None]):
             if block_type == "agent_list":
                 self._append_block(self._agent_listing_block(data.get("items") or []))
                 return
+            if block_type in ("side_snapshot", "side_promoted"):
+                import re
+
+                # Only promotion makes a Canvas fork resumable. Never turn a
+                # malformed receipt into a command: fork.new_session_id mints
+                # exactly twelve lowercase hex digits.
+                side_id = data.get("session_id")
+                if not isinstance(side_id, str) or not re.fullmatch(r"[0-9a-f]{12}", side_id):
+                    self._notice(f"/btw · {_te_projects(_pc.send_session(short='?'))}", "warning")
+                elif block_type == "side_snapshot":
+                    saved = _te_projects_edit(_pe.saved())
+                    self._notice(f"/btw · Canvas · {saved} · {side_id}", "info")
+                else:
+                    label = _te_projects(_pc.send_session(short=side_id))
+                    self._notice(f"/btw → {label} · /resume {side_id}", "info")
+                return
             if block_type == "forked":
                 # The OWNER did the fork, so the viewer cannot narrate it the way
                 # the local path does (no snapshot worker ran here). What the
