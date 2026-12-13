@@ -1,4 +1,5 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "В этой сессии ветки разговора недоступны.",
   "wire.errors.desktop.agents_config_client_fields": "Прогон конфигурации сам выбирает рабочий каталог и модель, поэтому {fields} с ним отправить нельзя.",
   "wire.errors.desktop.agents_config_local_only": "Прогон конфигурации правит агентов и команды этого устройства, поэтому на другом устройстве его не запустить.",
   "wire.errors.desktop.agents_config_running": "Прогон конфигурации уже идёт. Откройте его, чтобы следить, или сначала остановите.",

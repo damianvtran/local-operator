@@ -150,6 +150,164 @@ async def until(predicate):
 
 
 @pytest.mark.asyncio
+async def test_side_conversation_lifecycle(headless_tui_env: Path, workspace: Path, monkeypatch):
+    """Real desktop HTTP + owner sockets; only the model responses are scripted."""
+    from local_operator.session.approval_policy import read_override
+    from local_operator.tools.builtin import execute_task
+    from tests.e2e.harness import tool_call_turn
+
+    root = headless_tui_env
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    monkeypatch.delenv("LOCAL_OPERATOR_DESKTOP_ORIGINS", raising=False)
+    (root / "config.yml").write_text(
+        "version: 0.0.0\nvalues:\n  hosting: test\n  model_name: mock\n"
+    )
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    owners = []
+    base = "/v1/desktop/sessions"
+
+    async def own(sid, stream):
+        directory = root / "sessions" / sid
+
+        # Title and checkpoint errands also call the provider, without tools.
+        # They must not consume a scripted user response (or the blocking turn).
+        def provider(request, signal=None):
+            if not request.tools:
+                return ScriptedStream([text_turn("Fixture conversation")])(request, signal)
+            return stream(request, signal)
+
+        session = build_session(directory, provider, cwd=workspace)
+        handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(workspace))
+        runtime = RuntimeServer(handle, kind="daemon")
+        owners.append((runtime, handle))
+        await runtime.start_in_process()
+        (directory / ".session.pid").write_text(str(os.getpid()))
+        return session
+
+    try:
+        await until(lambda: server.started)
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=30
+        ) as client:
+
+            async def post(path, **data):
+                response = await client.post(path, json={"request_id": request_id(), **data})
+                assert response.status_code == 200, response.text
+                return response.json()["result"]
+
+            async def catalogue():
+                response = await client.get(base)
+                return {row["id"] for row in response.json()["result"]["sessions"]}
+
+            async def branches(path):
+                response = await client.get(path + "/side-conversations")
+                return response.json()["result"]["data"]["branches"]
+
+            assert (await client.get(base + "/unknown/side-conversations")).status_code == 401
+            client.headers["Authorization"] = "Bearer " + token
+            # The configuration editor has a deliberately small tool surface.
+            # A snapshot must never reopen its transcript as a normal agent.
+            config_id = (await post(base, purpose="agents-config"))["session_id"]
+            await own(config_id, ScriptedStream([]))
+            config_path = base + "/" + config_id + "/side-conversations"
+            refused = await client.post(config_path, json={"request_id": request_id()})
+            assert refused.status_code == 409, refused.text
+            assert await branches(base + "/" + config_id) == []
+            sid = (await post(base, cwd=str(workspace)))["session_id"]
+            parent = base + "/" + sid
+            stream = ControlledStream([text_turn("Parent answer")])
+            session = await own(sid, stream)
+            side_path = parent + "/side-conversations"
+            assert (await client.post(side_path, json={})).status_code == 422
+            refused = await client.post(side_path + "/promote", json={"request_id": request_id()})
+            assert refused.status_code == 409, refused.text
+            command_id = request_id()
+            published = _completion_publication_event(session, command_id, monkeypatch)
+            await post(parent + "/messages", request_id=command_id, text="Parent question")
+            await asyncio.wait_for(published.wait(), 15)
+            stream.block = True
+            await post(parent + "/messages", text="Still working")
+            await asyncio.wait_for(stream.started.wait(), 15)
+            rid = request_id()
+            result = (await post(side_path, request_id=rid))["data"]
+            assert (await post(side_path, request_id=rid))["data"] == result
+            child_id = result["session_id"]
+            sibling_id = (await post(side_path))["data"]["session_id"]
+            assert child_id != sibling_id and session.is_streaming
+            child_path = base + "/" + child_id
+            directory = root / "sessions" / child_id
+            journal = (directory / "transcript.jsonl").read_bytes()
+            assert b"Parent answer" in journal
+            assert result["first_child_seq"] == journal.count(b"\n") > 0
+            assert (await branches(parent))[0]["first_child_seq"] == result["first_child_seq"]
+            assert read_override(directory)[0] == "ask"
+            child = await own(
+                child_id,
+                ScriptedStream(
+                    [
+                        tool_call_turn(
+                            text="Checking",
+                            tool_name="jobs",
+                            tool_call_id="j1",
+                            arguments={"op": "list"},
+                        ),
+                        text_turn("Side answer"),
+                        text_turn("Follow-up answer"),
+                    ]
+                ),
+            )
+            names = {tool.name for tool in child._tools}
+            assert "task" not in names and "jobs" in names
+            with pytest.raises(RuntimeError, match="cannot delegate"):
+                child._launch_subagent("test", "not allowed")
+            denied = await execute_task(
+                "denied",
+                {"label": "probe", "prompt": "blocked"},
+                None,
+                None,
+                child._build_tool_context(),
+            )
+            assert denied.is_error and not child.jobs.list()
+            for text in ("Side question", "Follow-up"):
+                command_id = request_id()
+                done = _completion_publication_event(child, command_id, monkeypatch)
+                await post(child_path + "/messages", request_id=command_id, text=text)
+                await asyncio.wait_for(done.wait(), 15)
+            history = (await client.get(child_path + "/history")).text
+            assert "Side answer" in history and "Follow-up answer" in history and "j1" in history
+            assert "Side answer" not in (await client.get(parent + "/history")).text
+            nested_id = (await post(child_path + "/side-conversations"))["data"]["session_id"]
+            assert {row["session_id"]: row["parent_id"] for row in await branches(parent)} == {
+                child_id: sid,
+                sibling_id: sid,
+                nested_id: child_id,
+            }
+            # The server may also have provisioned Aida and the Librarian.
+            family = {sid, child_id, sibling_id, nested_id}
+            assert await catalogue() & family == {sid}
+            promoted = await post(child_path + "/side-conversations/promote")
+            assert promoted["data"]["session_id"] == child_id
+            assert "task" in {tool.name for tool in child._tools}
+            assert await catalogue() & family == {sid, child_id}
+            assert [row["session_id"] for row in await branches(child_path)] == [nested_id]
+            assert [row["session_id"] for row in await branches(parent)] == [sibling_id]
+            assert "Follow-up answer" in (await client.get(child_path + "/history")).text
+            assert read_override(directory)[0] == "ask"
+            print("Live side snapshots, child tool, follow-up and nested promotion verified")
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serving, 30)
+        listener.close()
+        for runtime, handle in reversed(owners):
+            await runtime.aclose()
+            await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_desktop_control_surface(headless_tui_env: Path, workspace: Path, monkeypatch):
     root = headless_tui_env
     token = secrets.token_hex(32)

@@ -1079,6 +1079,19 @@ REFUSAL_MATRIX: tuple[_DoorRoute, ...] = (
         "/v1/desktop/sessions/{session_id}/credentials",
         {"action": "list", "key": "TEST_KEY"},
     ),
+    _DoorRoute("side_conversations", "GET", "/v1/desktop/sessions/{session_id}/side-conversations"),
+    _DoorRoute(
+        "create_side_conversation",
+        "POST",
+        "/v1/desktop/sessions/{session_id}/side-conversations",
+        {"request_id": "01234567-89ab-cdef-0123-456789abcdef"},
+    ),
+    _DoorRoute(
+        "promote_side_conversation",
+        "POST",
+        "/v1/desktop/sessions/{session_id}/side-conversations/promote",
+        {"request_id": "01234567-89ab-cdef-0123-456789abcdef"},
+    ),
     _DoorRoute(
         "fork",
         "POST",

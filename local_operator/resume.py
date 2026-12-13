@@ -2693,6 +2693,8 @@ def _scan_sessions_with_unlisted(
     # keeps the file bounded by the live store rather than by every session
     # that has ever existed.
     seen: set[str] = set()
+    from local_operator.session.side_conversations import is_side
+
     with scan:
         for entry in _scanned_entries(scan):
             previous = cached.get(entry.name)
@@ -2892,6 +2894,10 @@ def _scan_sessions_with_unlisted(
             activity = session_activity_path(entry.path)
             if activity is None:
                 unlisted_names.append(entry.name)
+                continue
+            # Check AFTER finding activity: a concurrent snapshot writes its
+            # marker first. Never let an unpromoted fork enter search or ranks.
+            if is_side(entry.path):
                 continue
             rows.append((entry.name, activity, origin, is_archived, is_temporary))
     merged = {

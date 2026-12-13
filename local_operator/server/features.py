@@ -270,6 +270,9 @@ def static_feature_flags() -> dict[str, Any]:
         # tag catalogue, so a backend with the catalogue and without
         # auto-tagging still shows tags and simply never tags a fork itself.
         "session_tags_auto_tag": 1,
+        # A side snapshot must never degrade to an ordinary, visible fork.
+        # Older clients can still use off-record asides unchanged.
+        "side_conversations": 1,
         # A catalogue that can be asked for ONE scope at a time, resumed
         # by an opaque cursor, and counted per group: the
         # `scope_kind`/`scope_name`/`cursor`/`with_counts` parameters on

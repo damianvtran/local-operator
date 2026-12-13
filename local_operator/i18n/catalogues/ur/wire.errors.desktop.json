@@ -1,4 +1,5 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "اس سیشن میں ذیلی گفتگو کی سہولت دستیاب نہیں ہے۔",
   "wire.errors.desktop.agents_config_client_fields": "کنفیگریشن رن اپنی ورکنگ ڈائریکٹری اور ماڈل خود چنتا ہے، اس لیے {fields} اس کے ساتھ نہیں بھیجے جا سکتے۔",
   "wire.errors.desktop.agents_config_local_only": "کنفیگریشن رن اس ڈیوائس کے ایجنٹس اور ٹیمیں بدلتا ہے، اس لیے اسے دوسرے ڈیوائس پر شروع نہیں کیا جا سکتا۔",
   "wire.errors.desktop.agents_config_running": "ایک کنفیگریشن رن پہلے سے چل رہا ہے۔ اسے کھول کر دیکھیں، یا پہلے روک دیں۔",

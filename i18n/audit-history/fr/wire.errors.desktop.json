@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "wire.errors.desktop",
-  "history_sha256": "d8ec910f3ea6b4fc9e527020ab8ba953b6cac45f8308020ee6d72de2723d01e5",
+  "history_sha256": "9ab70a5880911f9edf6740479a6f10a9aef117ed9a1b0b95d2f1829ed08d49e8",
   "entries": [
     {
       "locale": "fr",
@@ -237,6 +237,46 @@
         "base": "5bb7d2454aea"
       },
       "note": "1-key delta audit of wire.errors.desktop.conversation_deleted against en + context, glossary and style guide; the other keys are byte-identical to the 2026-11-13 passed row (base 5bb7d2454aea en and target hashes match it) and were carried, not re-read. Value corrected by this auditor: I4 (U+202F before the colon, fr style guide); that correction is the auditor's own wording, not independently re-audited. Translator and auditor ran the same model (anthropic/claude-opus-5-5): session independence only, single-model audit disclosed. 0 blocker/major."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "7e185938f4d0a7dd026e2b8026e2b26cbc7b5e7a0f6146469d04df267d85f852",
+      "context_sha256": "44868c365159ef28320d394387b6b87fb0a139ec2da451b6d63703ad329f3e5c",
+      "target_sha256": "169a9ef4384d465d2645b011b21d2ae075c76baeca14b2f24aed1bf3ff49a139",
+      "changed_keys": [
+        "wire.errors.desktop.side_conversation_unavailable"
+      ],
+      "keys_audited": 1,
+      "round": "r1",
+      "translator": {
+        "agent": "i18n-translator",
+        "job": "b39c91b44fa4",
+        "session": "56c8b5dfb063",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none reported",
+        "provenance": "Job, session and served model per delegating manager; independent sessions, same model."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "job": "c01c27aad0ff",
+        "session": "ec23afda93cb",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none observed",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "references": {
+        "base": "2739b2828285a3df56281b03a6ecec3f32d60b87",
+        "head": "550fb2c7ff29523a586654a8f04271f2c559f008",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7"
+      },
+      "note": "Only side_conversation_unavailable: calm, session-specific refusal; no arguments or markup. Previous 106 values unchanged; prior en/target/context hashes verified. Catalogue validator and direct ICU render passed. No UI fit or activation claim."
     }
   ]
 }

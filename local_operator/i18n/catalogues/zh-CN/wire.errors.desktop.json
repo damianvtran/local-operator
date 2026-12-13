@@ -1,4 +1,5 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "此会话不支持分支对话。",
   "wire.errors.desktop.agents_config_client_fields": "配置运行会自行选择工作目录和模型，因此不能同时传入{fields}。",
   "wire.errors.desktop.agents_config_local_only": "配置运行会编辑本设备的智能体和团队，因此不能在其他设备上启动。",
   "wire.errors.desktop.agents_config_running": "已有配置运行正在进行。打开它查看进展，或先将其停止。",

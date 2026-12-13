@@ -859,6 +859,7 @@ export type MessageParams = {
   "wire.errors.desktop.session_temporary": { "session_id": string };
   "wire.errors.desktop.session_temporary_deleted": undefined;
   "wire.errors.desktop.settings_intent_generation_moved": undefined;
+  "wire.errors.desktop.side_conversation_unavailable": undefined;
   "wire.errors.desktop.skill_alias_occupied": undefined;
   "wire.errors.desktop.skill_local_changes_unpublished": undefined;
   "wire.errors.desktop.skill_not_editable": undefined;

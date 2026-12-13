@@ -1,4 +1,5 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "Phiên này không hỗ trợ cuộc trò chuyện phụ.",
   "wire.errors.desktop.agents_config_client_fields": "Lần chạy cấu hình tự chọn thư mục làm việc và mô hình của nó, nên không thể gửi {fields} kèm theo.",
   "wire.errors.desktop.agents_config_local_only": "Lần chạy cấu hình sửa các tác nhân và nhóm của thiết bị này, nên không thể khởi chạy trên thiết bị khác.",
   "wire.errors.desktop.agents_config_running": "Đang có một lần chạy cấu hình. Hãy mở nó để theo dõi, hoặc dừng nó trước.",

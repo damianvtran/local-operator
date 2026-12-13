@@ -10482,6 +10482,52 @@ class ServingSessionHandle(SessionHandle):
                     complete_fn=complete_fn,
                 ),
             )
+        if command in {"desktop_side_snapshot", "desktop_side_promote"}:
+            # A distinct internal verb is essential: an older owner ignores
+            # unknown /fork payload keys and would produce a normal session.
+            from local_operator.fork import ForkError, first_child_seq
+            from local_operator.session import temporary
+            from local_operator.session.side_conversations import (
+                SideSnapshot,
+                can_snapshot,
+            )
+
+            root = _fork_store(session)
+            if (
+                locality != "local"
+                or temporary.is_marked(root, session.session_id)
+                or not can_snapshot(root / "sessions" / session.session_id)
+            ):
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            if command == "desktop_side_promote":
+                if not session.promote_side_conversation():
+                    return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+                return SlashResult(
+                    kind="block",
+                    data={
+                        "type": "side_promoted",
+                        "session_id": session.session_id,
+                    },
+                )
+            try:
+                snapshot = await session.fork_snapshot(
+                    side=SideSnapshot(require_approval=not self._approval_grant().auto)
+                )
+            except (ForkError, OSError):
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            boundary = first_child_seq(root / "sessions" / snapshot["fork_id"])
+            if boundary is None:
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            return SlashResult(
+                kind="block",
+                data={
+                    "type": "side_snapshot",
+                    "first_child_seq": boundary,
+                    "session_id": snapshot["fork_id"],
+                    "parent_id": session.session_id,
+                    "cut_entry_id": snapshot["cut_entry_id"],
+                },
+            )
         if command == "fork":
             from local_operator.fork import fork_session
             from local_operator.session.errors import ForkRefused

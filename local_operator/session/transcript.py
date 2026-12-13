@@ -109,6 +109,7 @@ from local_operator.supplements.contract import SUPPLEMENT_CUSTOM_TYPE
 
 if TYPE_CHECKING:
     from local_operator.session.history_window import _DisplayWindowCache
+    from local_operator.session.side_conversations import SideSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -5166,6 +5167,7 @@ class Transcript:
         *,
         message: str = "",
         is_compacting: Callable[[], bool] = lambda: False,
+        side: SideSnapshot | None = None,
         through_entry_id: str | None = None,
     ) -> tuple[str, bool, str | None]:
         """Copy a committed transcript without racing append or file compaction.
@@ -5315,13 +5317,14 @@ class Transcript:
                         and row.type == ENTRY_CUSTOM
                         and row.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
                     )
+                landed = paired[-1].id if paired else None
                 fork_id = fork_session(
                     self.directory.parent.parent,
                     self.directory.name,
                     message=message,
                     exclude_entry_ids=frozenset(excluded),
+                    side=replace(side, cut_entry_id=landed) if side is not None else None,
                 )
-                landed = paired[-1].id if paired else None
                 return fork_id, bool(excluded), landed
 
             worker = asyncio.create_task(asyncio.to_thread(copy_snapshot))
