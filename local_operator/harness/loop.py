@@ -119,6 +119,7 @@ from local_operator.harness.types import (
     CustomMessage,
     DocumentContent,
     FinalResponseCheck,
+    FinalResponseGate,
     ImageContent,
     InvalidToolArgumentsError,
     LoopConfig,
@@ -3366,13 +3367,14 @@ class AgentLoop:
 
         yield AgentStartEvent(generation=generation)
 
+        # An answer can span several tool waves and output-contract corrections.
+        # Fresh runs start empty; only a real follow-up resets this run's set.
+        source_photos: dict[str, AttachmentContent] = {}
         try:
             while True:
                 # ---- inner loop: model + tools until quiescent -----------
                 first_inner = True
-                # One answer may need several tool waves. A follow-up, resume,
-                # or other run must not inherit any previous photo candidates.
-                source_photos: dict[str, AttachmentContent] = {}
+                photo_check: tuple[str, FinalResponseCheck] | None = None
                 while has_more_tool_calls or pending:
                     context.quiet_request_roots.clear()
                     context.quiet_request_failed = False
@@ -3478,6 +3480,7 @@ class AgentLoop:
                                 event.stop_reason,
                                 event.error,
                             )
+                            photo_check = event.photo_check
                             turn_model = event.model
                             turn_connectivity_loss = event.connectivity_loss
                             turn_retryable_interruption = event.retryable_interruption
@@ -5075,6 +5078,7 @@ class AgentLoop:
                             generation=generation,
                         )
                         return
+                    source_photos.clear()
                     pending = [m for _, m in late]
                     has_more_tool_calls = True
                     continue
@@ -5095,11 +5099,14 @@ class AgentLoop:
                     # None means no assistant message at all ("" is a value:
                     # an empty answer is a failing answer, not a missing one).
                     text = _last_assistant_text(context.messages)
-                    check = (
-                        FinalResponseCheck(ok=False, error="the turn produced no assistant message")
-                        if text is None
-                        else gate.check(text)
-                    )
+                    if text is None:
+                        check = FinalResponseCheck(
+                            ok=False, error="the turn produced no assistant message"
+                        )
+                    elif photo_check is not None and photo_check[0] == text:
+                        check = photo_check[1]
+                    else:
+                        check = gate.check(text)
                     yield OutputValidationEvent(
                         format=gate.label,
                         attempt=final_response_attempts,
@@ -6389,6 +6396,7 @@ class AgentLoop:
                 assistant.tool_calls = retained.tool_calls
                 assistant.content = retained.content
                 assistant.provider_payload = retained.provider_payload
+        photo_check = None
         if (
             source_photos
             and stop_reason == "stop"
@@ -6397,22 +6405,15 @@ class AgentLoop:
             and assistant.text
             and not (signal and signal.aborted)
         ):
-            from local_operator.harness.source_photos import cited_photos
-
-            # Match public, already scrubbed prose. The end frame and the
-            # journal must agree, including on the private execution-copy path.
-            try:
-                photos = await asyncio.to_thread(cited_photos, assistant.text, source_photos)
-            except Exception:
-                logger.warning("could not match source photos", exc_info=True)
-            else:
-                assistant.content = [*assistant.content, *photos]
-                executing.content = assistant.content
+            photo_check = await _attach_cited_photos(
+                assistant, executing, source_photos, config.final_response_gate
+            )
         if config.file_provenance is not None:
             await config.file_provenance("assistant", assistant, None)
         yield MessageEndEvent(message=assistant)
         yield _ModelTurnResult(
             message=executing,
+            photo_check=photo_check,
             stop_reason=stop_reason,
             error=error,
             connectivity_loss=connectivity_loss,
@@ -9747,6 +9748,33 @@ def _materialize_asides(asides: Sequence[Aside]) -> list[AgentMessage]:
     return out
 
 
+async def _attach_cited_photos(
+    assistant: Message,
+    executing: Message,
+    candidates: dict[str, AttachmentContent],
+    gate: FinalResponseGate | None,
+) -> tuple[str, FinalResponseCheck] | None:
+    """Settle public photos before MessageEnd, never on a rejected draft."""
+    from local_operator.harness.source_photos import cited_photos
+
+    text = assistant.text  # public, already scrubbed prose
+    try:
+        photos = await asyncio.to_thread(cited_photos, text, candidates)
+    except Exception:
+        logger.warning("could not match source photos", exc_info=True)
+        return None
+    if not photos:
+        return None
+    # Reuse this exact verdict at the retry boundary rather than invoking a
+    # host's validator twice. An event subscriber can snapshot the answer now;
+    # attaching later would make that snapshot disagree with the journal.
+    verdict = (text, gate.check(text)) if gate is not None else None
+    if verdict is None or verdict[1].ok:
+        assistant.content = [*assistant.content, *photos]
+        executing.content = assistant.content  # also cover the private execution copy
+    return verdict
+
+
 def _last_assistant_text(messages: Sequence[AgentMessage]) -> str | None:
     """The last assistant message's text, or ``None`` when there is none.
 
@@ -9862,6 +9890,7 @@ class _ModelTurnResult:
     message: Message
     stop_reason: str
     error: str | None = None
+    photo_check: tuple[str, FinalResponseCheck] | None = None
     #: The spec the provider call was actually built with, resolved per call.
     #: Carried out so the run loop can act on what it SENT rather than on the
     #: run's snapshot -- the two differ whenever a host resolver is in play, and

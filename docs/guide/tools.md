@@ -89,9 +89,13 @@ doesn't verify price, stock, or any other page claim.
 
 Cite the exact source as `[item name](source)` in the same answer, keeping
 variant parameters. The first three distinct available photos appear in link
-order on supporting clients. They are retained locally, not loaded from the
-site by the viewer or sent to the model. If a photo fails, or the client
-only displays text, the ordinary source link still works.
+order on supporting clients. The viewer never loads them from the site, and
+the model never receives them. If a photo fails, or the client only displays
+text, the ordinary source link still works.
+
+Request photos only for likely picks. Each distinct successful download,
+even one you don't cite, uses local disk space in the attachment store.
+Unlike the page cache, those files don't expire.
 
 ## Skills and guides
 

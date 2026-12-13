@@ -243,7 +243,7 @@ export interface TranscriptEntry {
 	error: string;
 	details: TranscriptEntryDetails;
 	/** Image attachments on a transcript row, as lightweight references (never the
-	    bytes): each is `{index, mime_type}`. The pixels are fetched lazily from
+	    bytes): each is `{index, mime_type, name?}`. The pixels are fetched lazily from
 	    the image endpoint — see `imageUrl` in api.ts. */
 	images?: TranscriptImageRef[];
 	/** Video artifact refs — the parallel family to `images`, its own index
@@ -284,6 +284,8 @@ export interface TranscriptEntry {
 export interface TranscriptImageRef {
 	index: number;
 	mime_type: string;
+	/** The public link label on a cited answer photo, not a filename. */
+	name?: string;
 }
 
 /** A reference to one video artifact on a tool row — the parallel family to

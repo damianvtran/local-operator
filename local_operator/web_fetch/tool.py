@@ -377,6 +377,9 @@ def _query_preview(
     return preview, details
 
 
+_PHOTO_READY = "Photo ready; cite the exact source URL to show it."
+
+
 def _shape_from_content(
     result_like: dict[str, Any],
     content: str,
@@ -384,6 +387,7 @@ def _shape_from_content(
     context: ToolContext | None,
     variant: str | None = None,
     query: str | None = None,
+    photo: PhotoRequest | None = None,
 ) -> tuple[str, dict[str, Any], str | None]:
     """Build ``(preview_text, details, spill_handle)`` from full ``content``.
 
@@ -411,6 +415,10 @@ def _shape_from_content(
     skipped rather than pointing at nothing).
     """
     header = _header_line(result_like)
+    if photo is not None:
+        # Keep the normal status/meta lines first for structured tool cards,
+        # and account for this hint when budgeting a passage preview.
+        header += "\n" + (_PHOTO_READY if photo.image else "Photo unavailable.")
     # Without ``read`` the spill handle is unreachable to the MODEL, so the page
     # is inlined up to the larger bound (``result_inline_limit``) with no route
     # named. The page is still stored, so a ``query`` below ranks passages from
@@ -756,7 +764,9 @@ async def run_fetch(
         )
         result: FetchResult | None = await _fetch_or_abort(work, signal)
         if result is None:
-            return "Source page not read.", {"url": normalized, "cache": "miss"}, False
+            # A URL in details makes the card report a page fetch, even if
+            # only the direct image was requested.
+            return f"{_PHOTO_READY} Source page not read.", {}, False
     except asyncio.CancelledError:
         if photo is not None:
             # A direct image may have completed before the requested page did.
@@ -835,7 +845,13 @@ async def run_fetch(
         result_like["suggested_tool"] = "browser"
 
     preview, details, handle = _shape_from_content(
-        result_like, result.content, tool_name, context, variant=base_variant, query=query
+        result_like,
+        result.content,
+        tool_name,
+        context,
+        variant=base_variant,
+        query=query,
+        photo=photo,
     )
 
     # Record the cache entry pointing at the spill handle (metadata only). Only
@@ -906,8 +922,9 @@ async def execute_web_fetch(
         query=params.query,
     )
     image = photo.image if photo and not (signal and signal.aborted) else None
-    if photo is not None and (image or not is_error):
-        preview = ("Photo ready. " if image else "Photo unavailable. ") + preview
+    if image is not None and is_error and "status" not in details:
+        # Transport failure: no HTTP response, so no preview header above.
+        preview = f"{_PHOTO_READY} {preview}"
     result = _result(tool_call_id, "web_fetch", preview, error=is_error, details=details)
     if image is not None:
         result._source_photo = (params.url.strip(), image)
@@ -924,9 +941,9 @@ def build_web_fetch_tool(context: ToolContext | None = None) -> AgentTool | None
         label="Web Fetch",
         description=_DESCRIPTION,
         parameters=WebFetchParams.model_json_schema(),
-        # Reads a remote resource and produces no local side effect beyond the
-        # bounded spill/cache under config_dir(); the SSRF policy — not an
-        # approval prompt on every call — is the guardrail (design §3, §15.2).
+        # Reads a remote resource. Text uses bounded spill/cache; opt-in
+        # photos (including uncited candidates) use the durable, deduplicated
+        # attachment store. SSRF policy is the guardrail (design §3, §15.2).
         approval_tier="read",
         concurrency="shared",
         interruptible=True,

@@ -1012,10 +1012,27 @@ def _image_refs(message: AgentMessage) -> list[dict[str, Any]]:
     image index onto the wrong bytes.
     """
     content = getattr(message, "content", None)
-    return _image_refs_for_content(content if isinstance(content, list) else None)
+    return _image_refs_for_content(
+        content if isinstance(content, list) else None,
+        answer=isinstance(message, Message) and message.role == "assistant",
+    )
 
 
-def _image_refs_for_content(content: list[Any] | None) -> list[dict[str, Any]]:
+def _answer_image_refs(message: Message, transcript: Any) -> list[dict[str, Any]]:
+    # A fresh owner attach seeds from Session.history(), whose in-memory tail
+    # can be ahead of disk. The bound owner's journal has an O(1) committed-ID
+    # check. Cold replay reads the journal itself and needs no second lookup.
+    refs = _image_refs(message)
+    if refs:
+        has_entry = getattr(transcript, "has_entry", None)
+        if has_entry is not None and not has_entry(message.id):
+            return []
+    return refs
+
+
+def _image_refs_for_content(
+    content: list[Any] | None, *, answer: bool = False
+) -> list[dict[str, Any]]:
     """The walk both carriers share — a message's blocks or a result's blocks.
 
     Split out because a LIVE ``ToolExecutionEndEvent`` hands this fold a
@@ -1035,6 +1052,10 @@ def _image_refs_for_content(content: list[Any] | None) -> list[dict[str, Any]]:
             image_index += 1
         elif isinstance(block, AttachmentContent) and block.kind == "image":
             refs.append({"index": image_index, "mime_type": block.content_type or "image/png"})
+            # Only answer artifacts carry public citation labels; never expose
+            # user or tool filenames as a side effect of naming photos.
+            if answer and block.name:
+                refs[-1]["name"] = block.name
             image_index += 1
     return refs
 
@@ -3127,7 +3148,7 @@ def fold_messages_to_entries(
                         id=message.id,
                         kind="assistant",
                         text=assistant_text,
-                        images=_image_refs(message),
+                        images=_answer_image_refs(message, proof_transcript),
                         _inline_ui_source=source,
                         # The condensation facts (types.TranscriptEntry): the
                         # provider's phase declaration and whether this row
@@ -3996,6 +4017,16 @@ class ProjectionFold:
             # `stop_reason` value: the affordance is gated on `=== "aborted"`,
             # so a new token would strip it from every bundle not yet updated.
             p.cut_off = cut_off
+            # MessageEnd precedes the journal append. Only a successful AgentEnd
+            # is held by Session until commit; publishing earlier can latch a
+            # 404 in the phone's immutable image viewer for the entire visit.
+            if not (event.aborted or cut_off or event.error):
+                for message in event.messages:
+                    if isinstance(message, Message) and message.role == "assistant":
+                        if refs := _answer_image_refs(message, self._peer_transcript):
+                            row = self._find(message.id)
+                            if row is not None and row.kind == "assistant":
+                                row.images = refs
             # A turn cut off mid-think ends with a reasoning row still open and
             # no ``message_end`` coming; sealing it here keeps the row from
             # absorbing the NEXT call's fragments ("closes the row" is about
@@ -4094,9 +4125,6 @@ class ProjectionFold:
                     )["text"]
                 row.text = text
                 row.final = True
-                # Source photos settle with the final citations, never a streaming delta.
-                if row.kind == "assistant" and isinstance(event.message, Message):
-                    row.images = _image_refs(event.message)
                 # The provider's phase declaration arrives WITH the end frame,
                 # so it is stamped here rather than at start: a lead-in frame
                 # (prose that settles before its own tool row) is only

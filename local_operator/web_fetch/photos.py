@@ -105,39 +105,63 @@ class PhotoRequest:
             # source (credentials, private network, or malformed destination).
             async with asyncio.timeout(timeout):
                 await asyncio.to_thread(validate_public_url, url, allow_private=False)
-            self.image = await self._download(service, self.target, ceiling, deadline)
-            if self.image and not (raw or query):
-                return None
+            if not (raw or query):
+                self.image = await self._download(service, self.target, ceiling, deadline)
+                if self.image:
+                    return None
 
         source: list[FetchBytes] = []
         remaining = deadline - loop.time()
         if remaining <= 0:
             raise FetchError("web_fetch timed out")
-        page = await service.fetch(
+        # Capture also disables alternate-document probes: even a direct photo
+        # must be paired with the exact page requested, not a .md sibling.
+        read_page = service.fetch(
             url, raw=raw, max_bytes=max_bytes, timeout_seconds=remaining, capture=source.append
         )
-        if not direct and 200 <= page.status < 300:
-            try:
-                candidate = await asyncio.to_thread(_representative, source[0])
-            except (ValueError, LookupError):
-                candidate = None
-            if candidate:
-                self.image = await self._download(service, candidate, ceiling, deadline)
+        if direct and (raw or query):
+            # Explicit page reads get the full remaining budget, even when it
+            # is shorter than the media slice. Join both on error too: a failed
+            # page can still have a valid photo. Cancelling gather stops both.
+            page, image = await asyncio.gather(
+                read_page,
+                self._download(service, self.target, ceiling, deadline),
+                return_exceptions=True,
+            )
+            if isinstance(image, BaseException):
+                raise image
+            self.image = image
+            if isinstance(page, BaseException):
+                raise page
+            return page
+
+        page = await read_page
+        if not direct and 200 <= page.status < 300 and source:
+            self.image = await self._download(service, source[0], ceiling, deadline)
         return page
 
     @staticmethod
     async def _download(
-        service: WebFetchService, url: str, ceiling: int, deadline: float
+        service: WebFetchService, target: str | FetchBytes, ceiling: int, deadline: float
     ) -> AttachmentContent | None:
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining <= 0 or len(url) > MAX_URL_CHARS or not url.lower().startswith("https://"):
+        # Per-read HTTP timeouts restart on each chunk. Cap discovery, redirects,
+        # the entire stream and decode together, not just one socket operation.
+        remaining = min(deadline - asyncio.get_running_loop().time(), MEDIA_DEADLINE_S)
+        if remaining <= 0:
             return None
         try:
             async with asyncio.timeout(remaining):
+                url = (
+                    target
+                    if isinstance(target, str)
+                    else await asyncio.to_thread(_representative, target)
+                )
+                if not url or len(url) > MAX_URL_CHARS or not url.lower().startswith("https://"):
+                    return None
                 fetched = await service.fetch_bytes(
                     url,
                     max_bytes=ceiling,
-                    timeout_seconds=min(remaining, MEDIA_DEADLINE_S),
+                    timeout_seconds=remaining,
                     https_only=True,
                 )
                 if fetched.status != 200 or not fetched.complete or len(fetched.body) > ceiling:

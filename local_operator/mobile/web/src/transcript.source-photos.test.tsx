@@ -11,7 +11,7 @@ it("settles source photos under the answer using only its local, image-indexed v
 		id: "answer", kind: "assistant", text: "[Blue](https://shop.example/blue) and [Tan](https://shop.example/tan)",
 		tool_call_id: "", tool_name: "", tool_state: "done", summary: "", intent: "",
 		diff_added: 0, diff_removed: 0, elapsed_s: 0, error: "", details: {}, final: true,
-		images: [0, 1].map(index => ({ index, mime_type: "image/jpeg" })),
+		images: ["Blue", "Tan"].map((name, index) => ({ index, mime_type: "image/jpeg", name })),
 	};
 	const view = render(<Transcript pid="session" entries={[{ ...answer, final: false }]} streaming />);
 	expect(screen.queryAllByRole("img")).toHaveLength(0);
@@ -20,7 +20,12 @@ it("settles source photos under the answer using only its local, image-indexed v
 	const pictures = Array.from(view.container.querySelectorAll("img"));
 	const urls = [0, 1].map(index => `/api/sessions/session/image?entry=answer&i=${index}`);
 	expect(pictures.map(img => img.getAttribute("src"))).toEqual(urls);
-	fireEvent.load(pictures[1]);
-	fireEvent.click(pictures[1]);
-	expect(screen.getByRole("dialog").querySelector("img")?.getAttribute("src")).toBe(urls[1]);
+	expect(pictures.map(img => img.alt)).toEqual(["Blue", "Tan"]);
+	for (const image of pictures) fireEvent.load(image);
+	expect(view.container.querySelectorAll("figcaption")).toHaveLength(2);
+	expect(screen.getByRole("button", { name: /Blue/ })).toBeTruthy();
+	fireEvent.click(screen.getByRole("button", { name: /Tan/ }));
+	const viewer = screen.getByRole("dialog").querySelector("img");
+	expect(viewer?.getAttribute("src")).toBe(urls[1]);
+	expect(viewer?.alt).toBe("Tan");
 });

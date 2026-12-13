@@ -493,7 +493,14 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					{entry.final && !!entry.images?.length && (
 						<div className="flex flex-wrap gap-1.5 pt-2">
 							{entry.images.map((img) => (
-								<AttachmentImage key={img.index} pid={pid} entryId={entry.id} index={img.index} />
+								<figure key={img.index} className="max-w-full">
+									<AttachmentImage pid={pid} entryId={entry.id} index={img.index} name={img.name} />
+									{img.name && (
+										<figcaption dir="auto" className="w-0 min-w-full truncate pt-1 text-meta text-ink-dim">
+											{img.name}
+										</figcaption>
+									)}
+								</figure>
 							))}
 						</div>
 					)}
