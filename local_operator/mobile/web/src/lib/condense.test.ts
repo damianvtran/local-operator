@@ -48,10 +48,23 @@ import {
 	receiptFoldUnits,
 	workedSecondsOf,
 } from "./condense-fold";
-import { collapsePlan, staysVisibleWhileCollapsed } from "./condense-plan";
+import {
+	collapsePlan,
+	isTraceFoldable,
+	ownsDetachedMediaJob,
+	ownsMaterialArtifact,
+	quietGroupsOf,
+	staysVisibleWhileCollapsed,
+} from "./condense-plan";
 import { composeCondensedEntries } from "./condense-view";
 import { isQuietTurnCall } from "./condense-segments";
-import { isFailedResult, isInternalReceipt } from "./condense-predicates";
+import {
+	hasCompletedVideoStatusDetails,
+	hasVideoReceiptDetails,
+	isFailedResult,
+	isInternalReceipt,
+	videoJobIdOf,
+} from "./condense-predicates";
 import { toCondenseRecords, rowKey, type CondenseRecord } from "./condense-records";
 import type { TranscriptEntry } from "../types";
 import type { Row } from "./condense-rows";
@@ -1620,5 +1633,293 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 		expect(hcSeg.facts.firstTs).toBeNull();
 		expect(hcSeg.facts.lastTs).toBe(t0 + 30 * m + 5000);
 		expect(hcSeg.facts.group).toMatchObject({ family: "wake", count: 2, firstTs: null, lastTs: null });
+	});
+
+	it("matches Desktop #2354: pins monitor_prompt disabled/stalled/blind alerts while condensing routine monitor prompts", () => {
+		const mkEntry = (overrides: Partial<TranscriptEntry>): TranscriptEntry => ({
+			id: "e0",
+			kind: "notice",
+			text: "",
+			tool_call_id: "",
+			tool_name: "",
+			tool_state: "done",
+			summary: "",
+			intent: "",
+			diff_added: 0,
+			diff_removed: 0,
+			elapsed_s: 0,
+			error: "",
+			details: {},
+			final: true,
+			...overrides,
+		});
+
+		for (const alertKind of ["disabled", "stalled", "blind"] as const) {
+			const entries: TranscriptEntry[] = [
+				mkEntry({ id: "u1", kind: "user", text: "Monitor CI" }),
+				mkEntry({ id: "t1", kind: "tool", tool_call_id: "c1", tool_name: "read", summary: "a.ts" }),
+				mkEntry({
+					id: `m-${alertKind}`,
+					kind: "notice",
+					custom_type: "monitor_prompt",
+					text: `Watch ${alertKind}`,
+					details: { kind: alertKind, name: "CI watch" },
+				}),
+				mkEntry({ id: "t2", kind: "tool", tool_call_id: "c2", tool_name: "bash", summary: "check" }),
+				mkEntry({ id: "a1", kind: "assistant", text: "Looking into it.", stop_reason: "stop" }),
+			];
+			const records = toCondenseRecords(entries);
+			const alertRec = records.find((r) => r.id === `m-${alertKind}`);
+			expect(alertRec?.kind).toBe("custom");
+			expect(alertRec && alertRec.kind === "custom" ? alertRec.monitorAlert : undefined).toBe(true);
+			expect(alertRec && staysVisibleWhileCollapsed(alertRec)).toBe(true);
+
+			const plan = collapsePlan(buildRows(records, []), { live: false, mode: "by-turn" });
+			const hidden = new Set(
+				plan.runs.flatMap((run) =>
+					run.segments.filter((s) => s.collapsed).flatMap((s) => s.rows.map((r) => r.record.id)),
+				),
+			);
+			expect(hidden.has(`m-${alertKind}`)).toBe(false);
+			expect(hidden.has("call:c1")).toBe(true);
+			expect(hidden.has("call:c2")).toBe(true);
+
+			// Splits quiet groups of routine monitor prompts.
+			const routineRecords = toCondenseRecords([
+				mkEntry({ id: "m-1", custom_type: "monitor_prompt", text: "delta 1" }),
+				mkEntry({
+					id: `m-alert-${alertKind}`,
+					custom_type: "monitor_prompt",
+					text: `Watch ${alertKind}`,
+					details: { kind: alertKind },
+				}),
+				mkEntry({ id: "m-2", custom_type: "monitor_prompt", text: "delta 2" }),
+			]);
+			expect(quietGroupsOf(routineRecords)).toEqual([]);
+		}
+
+		// Routine monitor_prompt (kind="restored" or untyped, even with "disabled" in prose)
+		// does NOT set monitorAlert and condenses inside quiet groups / post-answer episodes.
+		const routineEntries: TranscriptEntry[] = [
+			mkEntry({ id: "u1", kind: "user", text: "Watch" }),
+			mkEntry({ id: "a1", kind: "assistant", text: "Watching.", stop_reason: "stop" }),
+			mkEntry({
+				id: "m-restored",
+				custom_type: "monitor_prompt",
+				text: "Watch restored after disabled state",
+				details: { kind: "restored", name: "CI watch" },
+			}),
+			mkEntry({ id: "m-delta", custom_type: "monitor_prompt", text: "Diff says disabled=true" }),
+			mkEntry({ id: "a2", kind: "assistant", text: "All clear.", stop_reason: "stop" }),
+		];
+		const routineMapped = toCondenseRecords(routineEntries);
+		for (const id of ["m-restored", "m-delta"]) {
+			const rec = routineMapped.find((r) => r.id === id);
+			expect(rec && rec.kind === "custom" ? rec.monitorAlert : undefined).toBeUndefined();
+			expect(rec && staysVisibleWhileCollapsed(rec)).toBe(false);
+		}
+		expect(quietGroupsOf(routineMapped.slice(2, 4))).toMatchObject([
+			{ family: "monitor", count: 2 },
+		]);
+		const routinePlan = collapsePlan(buildRows(routineMapped, []), { live: false, mode: "by-turn" });
+		expect(routinePlan.runs[0].segments).toHaveLength(1);
+		expect(routinePlan.runs[0].segments[0].collapsed).toBe(true);
+		expect(routinePlan.runs[0].segments[0].facts.group).toMatchObject({
+			family: "monitor",
+			count: 2,
+		});
+	});
+
+	it("matches Desktop #2357: pins detached generate_video, in-flight generate_video, completed video_status, and video job_result receipts", () => {
+		const mkEntry = (overrides: Partial<TranscriptEntry>): TranscriptEntry => ({
+			id: "e0",
+			kind: "notice",
+			text: "",
+			tool_call_id: "",
+			tool_name: "",
+			tool_state: "done",
+			summary: "",
+			intent: "",
+			diff_added: 0,
+			diff_removed: 0,
+			elapsed_s: 0,
+			error: "",
+			details: {},
+			final: true,
+			...overrides,
+		});
+
+		// 1. Detached generate_video queued registration vs negative controls.
+		const [gvQueued] = toCondenseRecords([
+			mkEntry({
+				id: "e-gv-q",
+				kind: "tool",
+				tool_call_id: "c-gv-q",
+				tool_name: "generate_video",
+				tool_state: "done",
+				details: { stage: "queued", job_id: "vid_1" },
+			}),
+		]);
+		expect(gvQueued.kind === "tool" && videoJobIdOf(gvQueued)).toBe("vid_1");
+		expect(ownsDetachedMediaJob(gvQueued)).toBe(true);
+		expect(isTraceFoldable(gvQueued)).toBe(false);
+
+		const negativeVideoCalls = toCondenseRecords([
+			mkEntry({
+				id: "gv-fail",
+				kind: "tool",
+				tool_call_id: "c-f",
+				tool_name: "generate_video",
+				tool_state: "failed",
+				details: { stage: "queued", job_id: "vid_1" },
+			}),
+			mkEntry({
+				id: "gv-stop",
+				kind: "tool",
+				tool_call_id: "c-s",
+				tool_name: "generate_video",
+				tool_state: "interrupted",
+				details: { stage: "queued", job_id: "vid_1" },
+			}),
+			mkEntry({
+				id: "gv-skip",
+				kind: "tool",
+				tool_call_id: "c-k",
+				tool_name: "generate_video",
+				tool_state: "done",
+				details: { stage: "queued", job_id: "vid_1", __fault: "skipped" },
+			}),
+			mkEntry({
+				id: "gv-media",
+				kind: "tool",
+				tool_call_id: "c-m",
+				tool_name: "generate_video",
+				tool_state: "done",
+				videos: [{ index: 0, mime_type: "video/mp4" }],
+				details: { stage: "queued", job_id: "vid_1" },
+			}),
+		]);
+		for (const rec of negativeVideoCalls) {
+			expect(rec.kind === "tool" ? videoJobIdOf(rec) : "bad").toBeNull();
+			expect(ownsDetachedMediaJob(rec)).toBe(false);
+		}
+
+		// 2. In-flight generate_video is excluded from trace folds and pinned inline.
+		const [gvRunning] = toCondenseRecords([
+			mkEntry({
+				id: "tc-gv-run",
+				kind: "tool",
+				tool_call_id: "c-gv-run",
+				tool_name: "generate_video",
+				tool_state: "running",
+			}),
+		]);
+		expect(isTraceFoldable(gvRunning)).toBe(false);
+
+		// 3. Completed video_status (state="completed" and direct cold poll) vs running/failed/faulted.
+		expect(
+			hasCompletedVideoStatusDetails({
+				job_id: "vid_2",
+				state: "completed",
+				content_type: "video/mp4",
+			}),
+		).toBe(true);
+		expect(
+			hasCompletedVideoStatusDetails({ job: "vid_3", content_type: "video/webm" }),
+		).toBe(true);
+		expect(hasCompletedVideoStatusDetails({ job_id: "vid_2", state: "running" })).toBe(false);
+		expect(
+			hasCompletedVideoStatusDetails({
+				job_id: "vid_2",
+				state: "completed",
+				content_type: "video/mp4",
+				__fault: "aborted",
+			}),
+		).toBe(false);
+		const [vsDone] = toCondenseRecords([
+			mkEntry({
+				id: "e-vs-done",
+				kind: "tool",
+				tool_call_id: "c-vs-done",
+				tool_name: "video_status",
+				tool_state: "done",
+				details: { job_id: "vid_2", state: "completed", content_type: "video/mp4" },
+			}),
+		]);
+		expect(vsDone.kind === "tool" && vsDone.video).toBe(true);
+		expect(ownsDetachedMediaJob(vsDone)).toBe(true);
+		expect(isTraceFoldable(vsDone)).toBe(false);
+
+		// 4. Video job_result (including empty-text row!) admits, pins inline, and splits quiet groups.
+		expect(
+			hasVideoReceiptDetails({
+				job: "vid_1",
+				job_id: "obs_1",
+				content_type: "video/mp4",
+			}),
+		).toBe(true);
+		expect(
+			hasVideoReceiptDetails({
+				job_id: "vid_1",
+				content_type: "video/mp4",
+				media_result: true,
+			}),
+		).toBe(true);
+		expect(hasVideoReceiptDetails({ job_id: "vid_1", content_type: "video/mp4" })).toBe(false);
+		expect(
+			hasVideoReceiptDetails({
+				job_id: "vid_1",
+				content_type: "video/mp4",
+				media_result: true,
+				material: "music",
+			}),
+		).toBe(false);
+
+		const mappedJobResults = toCondenseRecords([
+			mkEntry({ id: "jr-empty", custom_type: "job_result", text: "   " }),
+			mkEntry({
+				id: "jr-vid-empty",
+				custom_type: "job_result",
+				text: "",
+				details: { job: "vid_1", job_id: "obs_1", content_type: "video/mp4" },
+			}),
+		]);
+		expect(mappedJobResults.map((r) => r.id)).toEqual(["jr-vid-empty"]);
+		const jrVideo = mappedJobResults[0];
+		expect(jrVideo.kind === "custom" && jrVideo.video).toBe(true);
+		expect(ownsMaterialArtifact(jrVideo)).toBe(true);
+
+		// All three split quiet groups and stay pinned inline in collapsed turns.
+		for (const pinnedRec of [gvQueued, vsDone, jrVideo]) {
+			const qgPeer = toCondenseRecords([
+				mkEntry({ id: "p1", kind: "peer_message", text: "ping" }),
+			])[0];
+			const qgPeer2 = toCondenseRecords([
+				mkEntry({ id: "p2", kind: "peer_message", text: "pong" }),
+			])[0];
+			expect(quietGroupsOf([qgPeer, pinnedRec, qgPeer2])).toEqual([]);
+
+			const plan = collapsePlan(
+				buildRows(
+					[
+						{ kind: "user", id: "u-v", ts: TS, text: "Render video" },
+						foldTool("t-before", 1, "read"),
+						pinnedRec,
+						foldTool("t-after", 3, "bash"),
+						{ kind: "assistant", id: "a-v", ts: TS + 4, text: "Done.", streaming: false, stopReason: "stop" },
+					],
+					[],
+				),
+				{ live: false, mode: "by-turn" },
+			);
+			const hidden = new Set(
+				plan.runs.flatMap((run) =>
+					run.segments.filter((s) => s.collapsed).flatMap((s) => s.rows.map((r) => r.record.id)),
+				),
+			);
+			expect(hidden.has(pinnedRec.id)).toBe(false);
+			expect(hidden.has("t-before")).toBe(true);
+			expect(hidden.has("t-after")).toBe(true);
+		}
 	});
 });

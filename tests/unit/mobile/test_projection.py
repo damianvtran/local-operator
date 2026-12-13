@@ -5963,3 +5963,527 @@ def test_agent_start_retires_lingering_transient_rows_when_agent_end_skipped() -
     ]
     assert fold._tool_action_notice_ids == {}
     assert fold._ephemeral_nested_calls == {}
+
+
+def test_monitor_prompt_alert_details_match_across_live_replay_and_tier3() -> None:
+    """Desktop #2354: producer-typed monitor_prompt alert kind (disabled/stalled/blind)
+    and sanitized name survive live delivery, durable replay, and Tier-3 capping,
+    while routine/unlisted monitor kinds never emit an alert kind."""
+    from local_operator.mobile.projection import (
+        cap_projection_frame,
+        fold_messages_to_entries,
+    )
+    from local_operator.mobile.types import TranscriptEntry
+    from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
+
+    for kind in ("disabled", "stalled", "blind"):
+        raw_details = {
+            "kind": kind,
+            "name": "CI\x1b[31m watch\nline2",
+            "text": f"Watch {kind}",
+            "notify": True,
+        }
+        msg = CustomMessage(
+            id=f"m-{kind}", custom_type=MONITOR_PROMPT_MESSAGE_TYPE, details=raw_details
+        )
+        (replayed,) = fold_messages_to_entries([msg])
+        live = make_fold()
+        live.note_nonpeer_delivery(
+            raw_details["text"],
+            message_id=msg.id,
+            custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+            display_details=raw_details,
+        )
+        (live_row,) = live.projection.transcript
+        assert replayed.custom_type == live_row.custom_type == MONITOR_PROMPT_MESSAGE_TYPE
+        assert replayed.details == {"kind": kind, "name": "CI watch line2"}
+        assert live_row.details["kind"] == kind
+        assert live_row.details["name"] == "CI watch line2"
+
+        # Tier-3 frame pressure keeps alert kind + name while shedding unrelated expand payloads.
+        proj = SessionProjection(
+            session_id="s1",
+            pid=1,
+            transcript=[
+                live_row,
+                TranscriptEntry(id="big-tool", kind="tool", details={"output": "x" * 30_000}),
+            ],
+        )
+        frame, degraded = cap_projection_frame(proj, cap_bytes=12_000)
+        assert degraded
+        assert frame["transcript"][0]["details"] == {"kind": kind, "name": "CI watch line2"}
+        assert frame["transcript"][1]["details"] == {}
+
+    # Unlisted/routine kind (e.g. "restored") must NOT emit alert `kind` in live, replay, or Tier 3.
+    routine_details = {"kind": "restored", "name": "CI watch", "text": "Monitor restored"}
+    routine_msg = CustomMessage(
+        id="m-restored", custom_type=MONITOR_PROMPT_MESSAGE_TYPE, details=routine_details
+    )
+    (routine_replayed,) = fold_messages_to_entries([routine_msg])
+    assert routine_replayed.details == {"name": "CI watch"}
+
+    live_routine = make_fold()
+    live_routine.note_nonpeer_delivery(
+        routine_details["text"],
+        message_id=routine_msg.id,
+        custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+        display_details=routine_details,
+    )
+    (live_routine_row,) = live_routine.projection.transcript
+    assert "kind" not in live_routine_row.details
+    assert live_routine_row.details["name"] == "CI watch"
+
+    # Even if an unlisted kind were injected directly into a projection entry, Tier 3 strips it.
+    poisoned = SessionProjection(
+        session_id="s1",
+        pid=1,
+        transcript=[
+            TranscriptEntry(
+                id="m-poison",
+                kind="notice",
+                text="restored",
+                custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+                details={"kind": "restored", "name": "CI watch", "extra": "drop-me"},
+            ),
+            TranscriptEntry(id="big", kind="tool", details={"output": "x" * 30_000}),
+        ],
+    )
+    frame, degraded = cap_projection_frame(poisoned, cap_bytes=12_000)
+    assert degraded
+    assert frame["transcript"][0]["details"] == {"name": "CI watch"}
+
+    # Unhashable / non-string details.kind must never raise TypeError across
+    # replay, live delivery, or Tier-3 frame capping, and must not preserve "kind".
+    for idx, bad_kind in enumerate((["disabled"], {"a": 1}, 123, None)):
+        bad_details: dict[str, Any] = {"kind": bad_kind, "name": "CI watch", "text": "x"}
+        bad_msg = CustomMessage(
+            id=f"m-bad-kind-{idx}", custom_type=MONITOR_PROMPT_MESSAGE_TYPE, details=bad_details
+        )
+        (bad_replayed,) = fold_messages_to_entries([bad_msg])
+        assert "kind" not in bad_replayed.details
+        assert bad_replayed.details == {"name": "CI watch"}
+
+        bad_live = make_fold()
+        bad_live.note_nonpeer_delivery(
+            "x",
+            message_id=bad_msg.id,
+            custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+            display_details=bad_details,
+        )
+        (bad_live_row,) = bad_live.projection.transcript
+        assert "kind" not in bad_live_row.details
+
+        bad_proj = SessionProjection(
+            session_id="s1",
+            pid=1,
+            transcript=[
+                TranscriptEntry(
+                    id=f"m-tier3-bad-{idx}",
+                    kind="notice",
+                    text="x",
+                    custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+                    details={"kind": bad_kind, "name": "CI watch", "extra": "drop-me"},
+                ),
+                TranscriptEntry(id="big", kind="tool", details={"output": "x" * 30_000}),
+            ],
+        )
+        bad_frame, bad_degraded = cap_projection_frame(bad_proj, cap_bytes=12_000)
+        assert bad_degraded
+        assert bad_frame["transcript"][0]["details"] == {"name": "CI watch"}
+
+    # Legacy entries with empty custom_type and details.custom_kind preserve bounded
+    # monitor alert and video job_result keys AND retain custom_kind across Tier 3.
+    legacy_proj = SessionProjection(
+        session_id="s1",
+        pid=1,
+        transcript=[
+            TranscriptEntry(
+                id="m-legacy-alert",
+                kind="notice",
+                text="Watch disabled",
+                custom_type="",
+                details={
+                    "custom_kind": MONITOR_PROMPT_MESSAGE_TYPE,
+                    "kind": "disabled",
+                    "name": "CI watch",
+                    "extra": "drop-me",
+                },
+            ),
+            TranscriptEntry(
+                id="jr-legacy-vid",
+                kind="notice",
+                text="",
+                custom_type="",
+                details={
+                    "custom_kind": "job_result",
+                    "job": "vid_legacy",
+                    "job_id": "obs_legacy",
+                    "content_type": "video/mp4",
+                    "media_result": True,
+                    "material": "video",
+                    "signed_url": "https://secret.example/drop",
+                },
+            ),
+            TranscriptEntry(
+                id="m-legacy-bad-kind",
+                kind="notice",
+                text="ignored",
+                custom_type="",
+                details={"custom_kind": ["job_result"], "extra": "drop-me"},
+            ),
+            TranscriptEntry(id="big", kind="tool", details={"output": "x" * 30_000}),
+        ],
+    )
+    legacy_frame, legacy_degraded = cap_projection_frame(legacy_proj, cap_bytes=12_000)
+    assert legacy_degraded
+    assert legacy_frame["transcript"][0]["details"] == {
+        "custom_kind": MONITOR_PROMPT_MESSAGE_TYPE,
+        "kind": "disabled",
+        "name": "CI watch",
+    }
+    assert legacy_frame["transcript"][1]["details"] == {
+        "custom_kind": "job_result",
+        "job": "vid_legacy",
+        "job_id": "obs_legacy",
+        "content_type": "video/mp4",
+        "media_result": True,
+        "material": "video",
+    }
+    assert legacy_frame["transcript"][2]["details"] == {}
+
+
+def test_detached_media_tool_details_and_video_status_allowlist_across_live_replay_tier3() -> None:
+    """Desktop #2357: generate_video, generate_music, and video_status preserve
+    bounded job/status facts across live updates/settle, durable replay, and
+    Tier-3 capping while stripping signed URLs, provider payloads, and faults."""
+    from local_operator.mobile.projection import (
+        cap_projection_frame,
+        fold_messages_to_entries,
+    )
+    from local_operator.mobile.types import TranscriptEntry
+
+    digest = "0123456789abcdef0123456789abcdef"
+
+    # 1. generate_video queued registration + estimated_cost_usd + skipped fault
+    gv_call = ToolCall(id="c-gv", name="generate_video", arguments={"prompt": "ocean waves"})
+    gv_details = {
+        "stage": "queued",
+        "job_id": "vid_job_1",
+        "estimated_cost_usd": 0.45,
+        "provider_url": "https://example.invalid/provider",
+    }
+    gv_assistant = Message.assistant(tool_calls=[gv_call])
+    gv_result = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-gv",
+            content=[TextContent(text="Queued video")],
+            details=gv_details,
+        )
+    )
+    replayed_gv = [
+        e for e in fold_messages_to_entries([gv_assistant, gv_result]) if e.kind == "tool"
+    ][0]
+    assert replayed_gv.details["stage"] == "queued"
+    assert replayed_gv.details["job_id"] == "vid_job_1"
+    assert replayed_gv.details["estimated_cost_usd"] == 0.45
+    assert "provider_url" not in replayed_gv.details
+
+    live_gv = make_fold()
+    live_gv.fold_event(
+        ToolExecutionStartEvent(
+            tool_call_id="c-gv", tool_name="generate_video", args={"prompt": "ocean waves"}
+        )
+    )
+    live_gv.fold_event(
+        ToolExecutionUpdateEvent(
+            tool_call_id="c-gv",
+            tool_name="generate_video",
+            partial_result=AgentToolUpdate(
+                content=[TextContent(text="Submitting")],
+                details={"stage": "queued", "job_id": "vid_job_1", "estimated_cost_usd": 0.45},
+            ),
+        )
+    )
+    assert live_gv.projection.transcript[-1].details["job_id"] == "vid_job_1"
+    assert live_gv.projection.transcript[-1].details["estimated_cost_usd"] == 0.45
+    live_gv.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="c-gv",
+            tool_name="generate_video",
+            result=ToolResult(
+                tool_call_id="c-gv",
+                content=[TextContent(text="Queued video")],
+                details=gv_details,
+            ),
+        )
+    )
+    assert live_gv.projection.transcript[-1].details == replayed_gv.details
+
+    # Skipped generate_video keeps only __fault="skipped" (never stale queued stage/job_id).
+    gv_skip_call = ToolCall(id="c-gv-skip", name="generate_video", arguments={"prompt": "skip"})
+    gv_skip_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-gv-skip",
+            content=[TextContent(text="Skipped")],
+            details={"__fault": "skipped", "stage": "queued", "job_id": "stale"},
+        )
+    )
+    replayed_skip = [
+        e
+        for e in fold_messages_to_entries(
+            [Message.assistant(tool_calls=[gv_skip_call]), gv_skip_res]
+        )
+        if e.kind == "tool"
+    ][0]
+    assert replayed_skip.details["__fault"] == "skipped"
+    assert "stage" not in replayed_skip.details
+    assert "job_id" not in replayed_skip.details
+
+    # Non-"skipped" truthy __fault (aborted, denied, non-string True) on generate_video /
+    # generate_image must never strip __fault while forwarding queued stage/job_id.
+    for tool_nm, fault_val in (
+        ("generate_video", "aborted"),
+        ("generate_video", "denied"),
+        ("generate_video", True),
+        ("generate_image", "gate_failed"),
+    ):
+        f_call = ToolCall(id=f"c-f-{tool_nm}-{fault_val}", name=tool_nm, arguments={})
+        f_res = Message.tool_result(
+            ToolResult(
+                tool_call_id=f_call.id,
+                content=[TextContent(text="Faulted")],
+                details={"__fault": fault_val, "stage": "queued", "job_id": "stale_vid"},
+            )
+        )
+        replayed_fault = [
+            e
+            for e in fold_messages_to_entries([Message.assistant(tool_calls=[f_call]), f_res])
+            if e.kind == "tool"
+        ][0]
+        assert "stage" not in replayed_fault.details
+        assert "job_id" not in replayed_fault.details
+        if isinstance(fault_val, str):
+            assert replayed_fault.details["__fault"] == fault_val
+        else:
+            assert "__fault" not in replayed_fault.details
+
+    # 2. generate_music / modify_music keep material="music" + job_id ONLY when a
+    #    progress-contract discriminator is present (matching Desktop progressDetailsFrom).
+    gm_call = ToolCall(id="c-gm", name="generate_music", arguments={"prompt": "ambient"})
+    gm_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-gm",
+            content=[TextContent(text="Queued music")],
+            details={"material": "music", "job_id": "mus_1", "stage": "queued"},
+        )
+    )
+    replayed_gm = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[gm_call]), gm_res])
+        if e.kind == "tool"
+    ][0]
+    assert replayed_gm.details["material"] == "music"
+    assert replayed_gm.details["job_id"] == "mus_1"
+    assert replayed_gm.details["stage"] == "queued"
+
+    # Numeric non-bool total + item satisfies the discriminator gate too.
+    gm_num_call = ToolCall(id="c-gm-num", name="modify_music", arguments={"prompt": "remix"})
+    gm_num_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-gm-num",
+            content=[TextContent(text="Queued remix")],
+            details={"material": "music", "job_id": "mus_num", "total": 2, "item": 1},
+        )
+    )
+    replayed_gm_num = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[gm_num_call]), gm_num_res])
+        if e.kind == "tool"
+    ][0]
+    assert replayed_gm_num.details["material"] == "music"
+    assert replayed_gm_num.details["job_id"] == "mus_num"
+
+    # Without a progress discriminator (or with bool total/item), music tool drops job_id/material.
+    for idx, bad_music_details in enumerate(
+        (
+            {"material": "music", "job_id": "mus_no_disc"},
+            {"material": "music", "job_id": "mus_bool", "total": True, "item": 1},
+        )
+    ):
+        m_call = ToolCall(id=f"c-gm-bad-{idx}", name="generate_music", arguments={})
+        m_res = Message.tool_result(
+            ToolResult(
+                tool_call_id=m_call.id,
+                content=[TextContent(text="Done")],
+                details=bad_music_details,
+            )
+        )
+        replayed_m_bad = [
+            e
+            for e in fold_messages_to_entries([Message.assistant(tool_calls=[m_call]), m_res])
+            if e.kind == "tool"
+        ][0]
+        assert "material" not in replayed_m_bad.details
+        assert "job_id" not in replayed_m_bad.details
+
+    # 3. video_status allowlist: completed, direct poll, running (with watcher),
+    #    and rejection of signed URLs / arbitrary logs / __fault / non-video material.
+    vs_call = ToolCall(id="c-vs", name="video_status", arguments={"job_id": "vid_job_1"})
+    vs_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs",
+            content=[TextContent(text="Completed")],
+            details={
+                "job_id": "vid_job_1",
+                "state": "completed",
+                "content_type": "video/mp4",
+                "digest": digest,
+                "duration_s": 6.0,
+                "cost_usd": 0.42,
+                "billing_basis": "billed",
+                "signed_url": "https://example.invalid/clip.mp4",
+                "provider_payload": {"raw": "payload"},
+                "log_lines": ["should-not-leak"],
+            },
+        )
+    )
+    replayed_vs = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[vs_call]), vs_res])
+        if e.kind == "tool"
+    ][0]
+    assert replayed_vs.details["job_id"] == "vid_job_1"
+    assert replayed_vs.details["state"] == "completed"
+    assert replayed_vs.details["content_type"] == "video/mp4"
+    assert replayed_vs.details["digest"] == digest
+    assert replayed_vs.details["duration_s"] == 6.0
+    assert replayed_vs.details["cost_usd"] == 0.42
+    assert replayed_vs.details["billing_basis"] == "billed"
+    assert "signed_url" not in replayed_vs.details
+    assert "provider_payload" not in replayed_vs.details
+    assert "log_lines" not in replayed_vs.details
+
+    # Direct cold poll (no state/job_id, uses job) normalizes to state="completed" + job_id.
+    vs_direct_call = ToolCall(id="c-vs-d", name="video_status", arguments={})
+    vs_direct_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs-d",
+            content=[TextContent(text="Done")],
+            details={"job": "vid_direct", "content_type": "video/webm", "digests": [digest]},
+        )
+    )
+    replayed_vs_direct = [
+        e
+        for e in fold_messages_to_entries(
+            [Message.assistant(tool_calls=[vs_direct_call]), vs_direct_res]
+        )
+        if e.kind == "tool"
+    ][0]
+    assert replayed_vs_direct.details["job_id"] == "vid_direct"
+    assert replayed_vs_direct.details["state"] == "completed"
+    assert replayed_vs_direct.details["content_type"] == "video/webm"
+    assert replayed_vs_direct.details["digest"] == digest
+
+    # Running video_status keeps distinct watcher_job_id; faulted/non-video yields none.
+    vs_run_call = ToolCall(id="c-vs-r", name="video_status", arguments={})
+    vs_run_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs-r",
+            content=[TextContent(text="Running")],
+            details={
+                "job_id": "vid_r",
+                "state": "running",
+                "watcher_job_id": "watch_1",
+                "signed_url": "https://example.invalid/running",
+            },
+        )
+    )
+    replayed_vs_run = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[vs_run_call]), vs_run_res])
+        if e.kind == "tool"
+    ][0]
+    assert replayed_vs_run.details["job_id"] == "vid_r"
+    assert replayed_vs_run.details["state"] == "running"
+    assert replayed_vs_run.details["watcher_job_id"] == "watch_1"
+    assert "signed_url" not in replayed_vs_run.details
+
+    vs_bad_call = ToolCall(id="c-vs-b", name="video_status", arguments={})
+    vs_bad_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs-b",
+            content=[TextContent(text="Fault")],
+            details={
+                "job_id": "vid_bad",
+                "state": "completed",
+                "content_type": "video/mp4",
+                "__fault": "aborted",
+            },
+        )
+    )
+    replayed_vs_bad = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[vs_bad_call]), vs_bad_res])
+        if e.kind == "tool"
+    ][0]
+    assert "job_id" not in replayed_vs_bad.details
+    assert "state" not in replayed_vs_bad.details
+
+    # Explicit material=None on video_status is rejected (matching JS material !== undefined).
+    vs_null_call = ToolCall(id="c-vs-null", name="video_status", arguments={})
+    vs_null_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs-null",
+            content=[TextContent(text="Done")],
+            details={
+                "job_id": "vid_null",
+                "state": "completed",
+                "content_type": "video/mp4",
+                "material": None,
+            },
+        )
+    )
+    replayed_vs_null = [
+        e
+        for e in fold_messages_to_entries(
+            [Message.assistant(tool_calls=[vs_null_call]), vs_null_res]
+        )
+        if e.kind == "tool"
+    ][0]
+    assert "job_id" not in replayed_vs_null.details
+    assert "state" not in replayed_vs_null.details
+
+    # 4. Tier-3 cap preserves only bounded condense keys on detached media tools and
+    #    still sheds ordinary tools to {}.
+    proj = SessionProjection(
+        session_id="s1",
+        pid=1,
+        transcript=[
+            replayed_gv,
+            replayed_skip,
+            replayed_gm,
+            replayed_vs,
+            TranscriptEntry(
+                id="plain-bash",
+                kind="tool",
+                tool_name="bash",
+                details={"output": "x" * 30_000, "job_id": "ignored"},
+            ),
+        ],
+    )
+    frame, degraded = cap_projection_frame(proj, cap_bytes=12_000)
+    assert degraded
+    by_id = {row["id"]: row for row in frame["transcript"]}
+    assert by_id[replayed_gv.id]["details"] == {"stage": "queued", "job_id": "vid_job_1"}
+    assert by_id[replayed_skip.id]["details"] == {"__fault": "skipped"}
+    assert by_id[replayed_gm.id]["details"] == {
+        "material": "music",
+        "job_id": "mus_1",
+        "stage": "queued",
+    }
+    assert by_id[replayed_vs.id]["details"] == {
+        "job_id": "vid_job_1",
+        "state": "completed",
+        "content_type": "video/mp4",
+    }
+    assert by_id["plain-bash"]["details"] == {}

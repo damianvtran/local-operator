@@ -87,6 +87,10 @@ MUSIC_GEN_TOOL_NAMES: frozenset[str] = frozenset(
     }
 )
 
+VIDEO_GEN_TOOL_NAMES: frozenset[str] = frozenset({"generate_video"})
+
+_MONITOR_ALERT_KINDS: frozenset[str] = frozenset({"disabled", "stalled", "blind"})
+
 BRIDGE_POST_OPS: frozenset[str] = frozenset(
     {
         "channel_post",
@@ -155,6 +159,9 @@ _HUB_LABEL = re.compile(r"\blabel=(['\"])(.*?)\1")
 _HUB_JOB = re.compile(r"\bjob=(['\"])(.*?)\1")
 _HUB_ENVELOPE = re.compile(r"^<(parent-message|subagent-message)\b[^>]*>\n([\s\S]*)\n</\1>$")
 _MUSIC_DIGEST_RE = re.compile(r"^[a-f0-9]{32}$")
+_MEDIA_JOB_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]+\Z")
+_VIDEO_CONTENT_TYPE_RE = re.compile(r"\Avideo/[a-z0-9.+-]+\Z", re.IGNORECASE)
+_VIDEO_DIGEST_RE = re.compile(r"\A[a-f0-9]{32}\Z")
 
 _COUNT_ORDER: tuple[str, ...] = (
     "class:files",
@@ -315,6 +322,7 @@ class CondenseRecord:
     started_at: float | None = None  # ms epoch (optional, live/parity tool start)
     ended_at: float | None = None  # ms epoch (optional, live/parity tool end)
     is_music_job: bool = False
+    is_video_job: bool = False
     is_image_gen: bool = False
     # True for non-error queued local or relayed `tool(name="ask")` calls that
     # anchor inline ask cards/responses and must split collapsed tool groups.
@@ -328,6 +336,9 @@ class CondenseRecord:
     receipt: HubReceipt | None = None
     bridge_sender: str = ""
     has_music_receipt: bool = False
+    has_video_receipt: bool = False
+    # True only for producer-typed monitor_prompt lifecycle alerts (disabled/stalled/blind).
+    monitor_alert: bool = False
     # Media flags (attachment refs vs inline base64)
     has_media: bool = False
     has_inline_media: bool = False
@@ -821,6 +832,10 @@ def is_music_gen_tool(tool_name: str) -> bool:
     return tool_name in MUSIC_GEN_TOOL_NAMES
 
 
+def is_video_gen_tool(tool_name: str) -> bool:
+    return tool_name in VIDEO_GEN_TOOL_NAMES
+
+
 def _has_progress_details_discriminator(details: Any) -> bool:
     """Port of ``tool-row-model.ts::progressDetailsFrom`` discriminator gate.
 
@@ -894,6 +909,142 @@ def _music_receipt_media_refs(details: Mapping[str, Any]) -> list[MediaRef]:
                 )
             )
     return refs
+
+
+def _media_job_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and _MEDIA_JOB_ID_RE.match(value) else None
+
+
+def _video_digest(details: Mapping[str, Any]) -> str | None:
+    digest = details.get("digest")
+    if isinstance(digest, str) and _VIDEO_DIGEST_RE.match(digest):
+        return digest
+    digests = details.get("digests")
+    if isinstance(digests, list):
+        for item in digests:
+            if isinstance(item, str) and _VIDEO_DIGEST_RE.match(item):
+                return item
+    return None
+
+
+def is_video_receipt(details: Any) -> bool:
+    """Port of Desktop ``transcript-reducer.ts::videoReceiptOf`` structural gate."""
+    if not isinstance(details, Mapping):
+        return False
+    raw_job = details.get("job")
+    job = _media_job_id(raw_job if raw_job is not None else details.get("job_id"))
+    if (
+        not job
+        or not _media_job_id(details.get("job_id"))
+        or not isinstance(details.get("content_type"), str)
+        or not _VIDEO_CONTENT_TYPE_RE.match(details["content_type"])
+        or (details.get("media_result") is not True and _media_job_id(raw_job) is None)
+        or ("material" in details and details["material"] != "video")
+    ):
+        return False
+    return True
+
+
+def _video_receipt_media_refs(details: Mapping[str, Any]) -> list[MediaRef]:
+    raw_job = details.get("job")
+    job = _media_job_id(raw_job if raw_job is not None else details.get("job_id"))
+    digest = _video_digest(details)
+    ct = details.get("content_type")
+    if not job or not digest or not isinstance(ct, str) or not _VIDEO_CONTENT_TYPE_RE.match(ct):
+        return []
+    raw_dur = details.get("duration_s")
+    dur = (
+        float(raw_dur)
+        if isinstance(raw_dur, (int, float))
+        and not isinstance(raw_dur, bool)
+        and math.isfinite(raw_dur)
+        and raw_dur > 0
+        else None
+    )
+    return [
+        MediaRef(
+            id=f"video:{job}:{digest}",
+            attachment=digest,
+            data=None,
+            kind="video",
+            mime_type=ct,
+            duration_s=dur,
+        )
+    ]
+
+
+def _video_status_completed_receipt(details: Any) -> dict[str, Any] | None:
+    """Port of Desktop ``tool-result-details.ts::videoStatusDetails`` + ``toolResultFacts``.
+
+    Accepts both terminal status rereads (``state == "completed"``, ``job_id``)
+    and direct cold polls (``state`` and ``job_id`` absent, ``job`` present),
+    rejecting faulted or non-video payloads.
+    """
+    if (
+        not isinstance(details, Mapping)
+        or details.get("__fault")
+        or ("material" in details and details["material"] != "video")
+    ):
+        return None
+    direct = details.get("state") is None and details.get("job_id") is None
+    job = _media_job_id(details.get("job") if direct else details.get("job_id"))
+    if not job or (details.get("job") is not None and details.get("job") != job):
+        return None
+    if not direct and details.get("state") != "completed":
+        return None
+    ct = details.get("content_type")
+    if not isinstance(ct, str) or not _VIDEO_CONTENT_TYPE_RE.match(ct):
+        return None
+    raw_dur = details.get("duration_s")
+    dur = (
+        float(raw_dur)
+        if isinstance(raw_dur, (int, float))
+        and not isinstance(raw_dur, bool)
+        and math.isfinite(raw_dur)
+        and raw_dur > 0
+        else None
+    )
+    return {
+        "job": job,
+        "job_id": job,
+        "content_type": ct,
+        "digest": _video_digest(details),
+        "duration_s": dur,
+    }
+
+
+def video_job_id_of(
+    tool_name: str,
+    *,
+    phase: str,
+    is_error: bool,
+    stopped: bool,
+    never_sent: bool,
+    not_run_kind: str | None,
+    not_run_reason: str | None,
+    has_media: bool,
+    details: Any,
+) -> str | None:
+    """Port of Desktop ``image-gen-card-model.ts::videoJobIdOf``.
+
+    Matches only a settled, successful detached registration
+    (``stage == "queued"`` without inline media or any fault).
+    """
+    if (
+        not is_video_gen_tool(tool_name)
+        or phase != "done"
+        or is_error
+        or stopped
+        or never_sent
+        or not_run_kind
+        or not_run_reason
+        or has_media
+        or not isinstance(details, Mapping)
+        or details.get("stage") != "queued"
+        or details.get("__fault")
+    ):
+        return None
+    return _media_job_id(details.get("job_id"))
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -1158,12 +1309,16 @@ def stays_visible_while_collapsed(record: CondenseRecord) -> bool:
     # Settled ask answers, deadline notices, and queued local/relayed `ask`
     # tool calls stay visible outside collapsed tool groups so the user always
     # sees questions inline where they were asked (splitting long tool runs at
-    # each ask site instead of bunching responses at the bottom). Mid-turn
+    # each ask site instead of bunching responses at the bottom). Monitor
+    # lifecycle alerts (disabled/stalled/blind) stay pinned inline so a watch
+    # unable to report changes is never hidden behind a work bar. Mid-turn
     # context compaction rolls cleanly into its enclosing tool group instead of
     # splitting `[tool 1, compaction, tool 2]` into two groups. Standalone
     # post-answer compaction stays visible via `is_statement_row`, and quiet
     # groups explicitly keep compaction as a splitter below.
     if record.kind in ("ask_response", "ask_timeout"):
+        return True
+    if record.kind == "custom" and record.monitor_alert:
         return True
     if record.kind == "tool" and record.is_queued_ask:
         return True
@@ -1192,18 +1347,32 @@ def owns_detached_music_job(record: CondenseRecord) -> bool:
     return record.kind == "tool" and is_music_gen_tool(record.tool_name) and record.is_music_job
 
 
+def owns_detached_media_job(record: CondenseRecord) -> bool:
+    """Port of Desktop ``turn-collapse-model.ts::ownsDetachedMediaJob``."""
+    return record.kind == "tool" and (
+        (is_music_gen_tool(record.tool_name) and record.is_music_job)
+        or record.is_video_job
+        or record.has_video_receipt
+    )
+
+
 def owns_material_artifact(record: CondenseRecord) -> bool:
     if record.kind == "supplement":
         return True
     if record.kind == "custom":
-        if record.has_media or bool(record.media_refs) or record.has_music_receipt:
+        if (
+            record.has_media
+            or bool(record.media_refs)
+            or record.has_music_receipt
+            or record.has_video_receipt
+        ):
             return True
         return False
     if record.kind != "tool":
         return False
     if record.is_image_gen or is_image_gen_tool(record.tool_name):
         return True
-    if owns_detached_music_job(record):
+    if owns_detached_media_job(record):
         return True
     # Non-picture media (video, audio) stays pinned inline because collapsed
     # tool-group thumbnail strips preview pictures only. Picture-only tool calls
@@ -1216,9 +1385,11 @@ def owns_material_artifact(record: CondenseRecord) -> bool:
 def is_trace_foldable(record: CondenseRecord) -> bool:
     if record.kind != "tool":
         return False
-    if is_music_gen_tool(record.tool_name) and record.phase != "done":
+    if (
+        is_music_gen_tool(record.tool_name) or is_video_gen_tool(record.tool_name)
+    ) and record.phase != "done":
         return False
-    return not is_quiet_turn_call(record) and not owns_detached_music_job(record)
+    return not is_quiet_turn_call(record) and not owns_detached_media_job(record)
 
 
 def is_internal_episode_origin(record: CondenseRecord) -> bool:
@@ -1231,7 +1402,7 @@ def is_internal_episode_origin(record: CondenseRecord) -> bool:
             and record.id.startswith("subagent:")
             and len(record.id) > len("subagent:")
         )
-    if record.kind != "custom" or record.level == "error":
+    if record.kind != "custom" or record.level == "error" or record.monitor_alert:
         return False
     trigger = trigger_of(record)
     if trigger is None or trigger == "user":
@@ -1785,7 +1956,7 @@ def _group_splitter_of(record: CondenseRecord) -> bool:
         return True
     if stays_visible_while_collapsed(record):
         return True
-    if owns_detached_music_job(record):
+    if owns_detached_media_job(record) or (record.kind == "custom" and record.has_video_receipt):
         return True
     return record.kind == "assistant" and paints_something(record)
 
@@ -3130,9 +3301,13 @@ def _plan_run(
             return True
         if opening_receipt_pin == idx:
             return True
-        if owns_detached_music_job(rec):
+        if owns_detached_media_job(rec) or (rec.kind == "custom" and rec.has_video_receipt):
             return True
-        if rec.kind == "tool" and is_music_gen_tool(rec.tool_name) and rec.phase != "done":
+        if (
+            rec.kind == "tool"
+            and (is_music_gen_tool(rec.tool_name) or is_video_gen_tool(rec.tool_name))
+            and rec.phase != "done"
+        ):
             return True
         if pin_extra is not None and pin_extra(rec):
             return True
@@ -3752,16 +3927,32 @@ def _durable_record_body_from_entry(
         if ctype == "audio_settle_v1" and details_map.get("terminal") is True:
             # Terminal audio settlement renders a cost caption even when `detail` is empty.
             text = str(details_map.get("text") or details_map.get("detail") or "audio_settle_v1")
+            music = False
+            video = False
         else:
             raw_t = details_map.get("text")
             if raw_t is None:
                 raw_t = details_map.get("detail")
             text = "" if raw_t is None else str(raw_t)
-            if not text.strip():
+            music = ctype == "job_result" and is_music_receipt(details_map)
+            video = ctype == "job_result" and not music and is_video_receipt(details_map)
+            # Media receipts carry their own visible card even without prose.
+            if not text.strip() and not music and not video:
                 return None
-        music = ctype == "job_result" and is_music_receipt(details_map)
-        music_refs = _music_receipt_media_refs(details_map) if music else []
+        media_refs = (
+            _music_receipt_media_refs(details_map)
+            if music
+            else _video_receipt_media_refs(details_map) if video else []
+        )
         bridge_sender = _bridge_sender_name(details_map) if ctype == "team_bridge_message" else ""
+        # Lifecycle alerts and routine deltas share `monitor_prompt`; rely strictly
+        # on the producer's `details.kind`, never prose or opt-in `notify`.
+        raw_kind = details_map.get("kind")
+        monitor_alert = (
+            ctype == "monitor_prompt"
+            and isinstance(raw_kind, str)
+            and raw_kind in _MONITOR_ALERT_KINDS
+        )
         lvl = "error" if ctype == "session_incident" else "info"
         return CondenseRecord(
             kind="custom",
@@ -3774,8 +3965,10 @@ def _durable_record_body_from_entry(
             level=lvl,
             bridge_sender=bridge_sender,
             has_music_receipt=music,
-            has_media=bool(music_refs),
-            media_refs=tuple(music_refs),
+            has_video_receipt=video,
+            monitor_alert=monitor_alert,
+            has_media=bool(media_refs),
+            media_refs=tuple(media_refs),
         )
 
     role = str(payload.get("role") or "")
@@ -3889,6 +4082,28 @@ def _durable_record_body_from_entry(
             intent = _sanitize_intent_value(payload.get("intent"))
         refs, has_inline = extract_media_refs(payload, rec_id)
         is_error = False if interrupted else bool(payload.get("is_error"))
+        has_video_receipt = False
+        if tool_name == "video_status" and not is_error and not interrupted:
+            vs_receipt = _video_status_completed_receipt(details_map)
+            if vs_receipt is not None:
+                has_video_receipt = True
+                if not refs:
+                    refs = _video_receipt_media_refs(vs_receipt)
+        fault_kind = details_map.get("__fault")
+        is_video_job = (
+            video_job_id_of(
+                tool_name,
+                phase="done",
+                is_error=is_error,
+                stopped=interrupted,
+                never_sent=False,
+                not_run_kind=fault_kind if isinstance(fault_kind, str) else None,
+                not_run_reason=None,
+                has_media=bool(refs),
+                details=details_map,
+            )
+            is not None
+        )
         is_queued_ask = (
             tool_name == "ask"
             and not is_error
@@ -3915,8 +4130,10 @@ def _durable_record_body_from_entry(
                 and _has_progress_details_discriminator(details_map)
                 and music_job_id_of(details_map) is not None
             ),
+            is_video_job=is_video_job,
             is_image_gen=is_image_gen_tool(tool_name),
             is_queued_ask=is_queued_ask,
+            has_video_receipt=has_video_receipt,
             has_media=bool(refs),
             has_inline_media=has_inline,
             media_refs=tuple(refs),

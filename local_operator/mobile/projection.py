@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -146,6 +147,7 @@ from local_operator.mobile.types import (
     TranscriptEntry,
     ask_mirror_request,
 )
+from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
 
 # The PHASE WORDS the working line is dated by, imported rather than restated:
 # the fold below matches its own phase against the one the producer folded
@@ -216,11 +218,52 @@ TOOL_ARGS_CHARS = 4_000
 LIVE_IMAGE_DETAIL_KEYS: tuple[str, ...] = (
     "tool_name",
     "stage",
+    "job_id",
+    "estimated_cost_usd",
     "queue_position",
     "progress_fraction",
     "log_lines",
     "error",
     "error_type",
+)
+
+#: Monitor lifecycle alert kinds that pin visible across collapsed turns (#2354).
+_MONITOR_ALERT_KINDS: frozenset[str] = frozenset({"disabled", "stalled", "blind"})
+
+_MEDIA_JOB_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]+\Z")
+_VIDEO_CONTENT_TYPE_RE = re.compile(r"\Avideo/[a-z0-9.+-]+\Z", re.IGNORECASE)
+_VIDEO_DIGEST_RE = re.compile(r"\A[a-f0-9]{32}\Z")
+
+_TIER3_JOB_RESULT_DETAIL_KEYS: frozenset[str] = frozenset(
+    {
+        "job_status",
+        "label",
+        "media_result",
+        "job_held",
+        "severity",
+        "job",
+        "job_id",
+        "content_type",
+        "material",
+    }
+)
+_TIER3_MEDIA_TOOLS: frozenset[str] = frozenset(
+    {
+        "generate_video",
+        "video_status",
+        "generate_music",
+        "modify_music",
+    }
+)
+_TIER3_MEDIA_TOOL_DETAIL_KEYS: frozenset[str] = frozenset(
+    {
+        "job_id",
+        "stage",
+        "material",
+        "state",
+        "content_type",
+        "__fault",
+    }
 )
 
 #: How much of a subagent's launch prompt the roster row carries on the wire.
@@ -732,6 +775,135 @@ def _compact(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _media_job_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and _MEDIA_JOB_ID_RE.match(value) else None
+
+
+def _video_digest(source: Mapping[str, Any]) -> str | None:
+    digest = source.get("digest")
+    if isinstance(digest, str) and _VIDEO_DIGEST_RE.match(digest):
+        return digest
+    digests = source.get("digests")
+    if isinstance(digests, list):
+        for item in digests:
+            if isinstance(item, str) and _VIDEO_DIGEST_RE.match(item):
+                return item
+    return None
+
+
+def _has_progress_details_discriminator(details: Any) -> bool:
+    """Port of Desktop ``tool-row-model.ts::progressDetailsFrom`` discriminator gate."""
+    if not isinstance(details, Mapping):
+        return False
+    if any(
+        key in details for key in ("stage", "error_type", "billing_basis", "settled", "artifacts")
+    ):
+        return True
+    total = details.get("total")
+    item = details.get("item")
+    return (
+        isinstance(total, (int, float))
+        and not isinstance(total, bool)
+        and isinstance(item, (int, float))
+        and not isinstance(item, bool)
+    )
+
+
+def _is_music_receipt_details(source: Any) -> bool:
+    return (
+        isinstance(source, Mapping)
+        and source.get("material") == "music"
+        and isinstance(source.get("tracks"), list)
+    )
+
+
+def _is_video_receipt_details(source: Any) -> bool:
+    """Exact Desktop ``transcript-reducer.ts::videoReceiptOf`` structural gate."""
+    if not isinstance(source, Mapping):
+        return False
+    raw_job = source.get("job")
+    job = _media_job_id(raw_job if raw_job is not None else source.get("job_id"))
+    if (
+        not job
+        or not _media_job_id(source.get("job_id"))
+        or not isinstance(source.get("content_type"), str)
+        or not _VIDEO_CONTENT_TYPE_RE.match(source["content_type"])
+        or (source.get("media_result") is not True and _media_job_id(raw_job) is None)
+        or ("material" in source and source["material"] != "video")
+    ):
+        return False
+    return True
+
+
+def _has_media_job_result_receipt(source: Mapping[str, Any] | None) -> bool:
+    return _is_music_receipt_details(source) or _is_video_receipt_details(source)
+
+
+def _video_status_result_details(raw: Any) -> dict[str, Any] | None:
+    """Bounded allowlist matching Desktop ``tool-result-details.ts::videoStatusDetails``.
+
+    Never retains signed URLs, provider payloads, or arbitrary logs.
+    """
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("__fault")
+        or ("material" in raw and raw["material"] != "video")
+    ):
+        return None
+    direct = raw.get("state") is None and raw.get("job_id") is None
+    job = _media_job_id(raw.get("job") if direct else raw.get("job_id"))
+    if not job or (raw.get("job") is not None and raw.get("job") != job):
+        return None
+    state = raw.get("state")
+    if state == "running":
+        out: dict[str, Any] = {"job_id": job, "state": "running"}
+        watcher = _media_job_id(raw.get("watcher_job_id"))
+        if watcher and watcher != job:
+            out["watcher_job_id"] = watcher
+        return out
+    if state in ("failed", "cancelled"):
+        return {"job_id": job, "state": state}
+    if not direct and state != "completed":
+        return None
+    ct = raw.get("content_type")
+    if not isinstance(ct, str) or not _VIDEO_CONTENT_TYPE_RE.match(ct):
+        return None
+    out = {
+        "job_id": job,
+        "state": "completed",
+        "content_type": ct,
+    }
+    digest = _video_digest(raw)
+    if digest is not None:
+        out["digest"] = digest
+    dur = raw.get("duration_s")
+    if isinstance(dur, (int, float)) and not isinstance(dur, bool) and math.isfinite(dur):
+        out["duration_s"] = dur
+    cost = raw.get("cost_usd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost):
+        out["cost_usd"] = cost
+    basis = raw.get("billing_basis")
+    if basis in ("billed", "estimated"):
+        out["billing_basis"] = basis
+    return out
+
+
+def _monitor_prompt_details(source: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Project only producer-typed monitor alert kind and sanitized monitor name."""
+    if not isinstance(source, Mapping):
+        return {}
+    details: dict[str, Any] = {}
+    kind = source.get("kind")
+    if isinstance(kind, str) and kind in _MONITOR_ALERT_KINDS:
+        details["kind"] = kind
+    name = source.get("name")
+    if isinstance(name, str):
+        safe_name = sanitize_prompt_line(name, limit=_NOTICE_CHARS)
+        if safe_name:
+            details["name"] = safe_name
+    return details
+
+
 def _job_result_notice(text: str, source: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Project only the display facts the producer stamped, never parse the preview."""
     details: dict[str, Any] = {}
@@ -745,6 +917,18 @@ def _job_result_notice(text: str, source: dict[str, Any]) -> tuple[str, dict[str
                 details["label"] = safe_label
     if source.get("media_result") is True:
         details["media_result"] = True
+    if _is_music_receipt_details(source):
+        details["material"] = "music"
+    elif _is_video_receipt_details(source):
+        job = _media_job_id(source.get("job"))
+        if job is not None:
+            details["job"] = job
+        job_id = _media_job_id(source.get("job_id"))
+        if job_id is not None:
+            details["job_id"] = job_id
+        details["content_type"] = source["content_type"]
+        if source.get("material") == "video":
+            details["material"] = "video"
     # Reserve room for the existing held marker before the preview cap.
     held = held_delivery_notice(source, report_budget=_NOTICE_CHARS)
     if held is not None:
@@ -951,9 +1135,30 @@ def _tool_row_details(
         # which also keeps live and replayed rows identical: updates are
         # live-only, so a replayed row could never reproduce a retained live
         # value.
-        for key in LIVE_IMAGE_DETAIL_KEYS:
-            if key in result_details:
-                details[key] = result_details[key]
+        if tool_name == "video_status":
+            vs = _video_status_result_details(result_details)
+            if vs:
+                details.update(vs)
+        elif tool_name in ("generate_image", "generate_video") and result_details.get("__fault"):
+            # Match Desktop `tool-result-details.ts::preferToolResultDetails` and
+            # `videoJobIdOf`: a faulted generation call must never forward a stale
+            # queued `stage`/`job_id` without its `__fault` marker; keep only a
+            # bounded string `__fault` so detached-job checks stay closed.
+            fault = result_details.get("__fault")
+            if isinstance(fault, str):
+                details["__fault"] = _compact(fault, _NOTICE_CHARS)
+        else:
+            is_music_tool = tool_name in ("generate_music", "modify_music")
+            music_has_progress = (
+                _has_progress_details_discriminator(result_details) if is_music_tool else True
+            )
+            for key in LIVE_IMAGE_DETAIL_KEYS:
+                if key == "job_id" and is_music_tool and not music_has_progress:
+                    continue
+                if key in result_details:
+                    details[key] = result_details[key]
+            if is_music_tool and music_has_progress and result_details.get("material") == "music":
+                details["material"] = "music"
     if tool_name == "bridge":
         # The Team Bridge row's FACTS, decided once in ``harness/rows.py`` so
         # the phone, desktop and TUI agree on what a call did. The generic
@@ -2065,18 +2270,47 @@ def cap_projection_frame(
         if fits():
             return data, True
 
-    # Tier 3: drop expand payloads. A job's bounded display facts still decide
-    # grouping and held styling, so losing them here could change the verdict.
+    # Tier 3: drop expand payloads. Bounded display/condense facts for job
+    # results, monitor alerts, and detached media tools still decide visibility
+    # and grouping, so losing them here could change the verdict.
     for entry in data.get("transcript") or []:
-        entry["details"] = (
-            {
-                key: value
-                for key, value in (entry.get("details") or {}).items()
-                if key in ("job_status", "label", "media_result", "job_held", "severity")
-            }
-            if entry.get("custom_type") == JOB_RESULT_MESSAGE_TYPE
-            else {}
+        raw_details = entry.get("details")
+        if not isinstance(raw_details, dict):
+            raw_details = {}
+        entry_custom_type = entry.get("custom_type")
+        legacy_custom_kind = (
+            raw_details.get("custom_kind")
+            if not entry_custom_type and isinstance(raw_details.get("custom_kind"), str)
+            else ""
         )
+        custom_type = entry_custom_type or legacy_custom_kind
+        if custom_type == JOB_RESULT_MESSAGE_TYPE:
+            preserved = {
+                key: value
+                for key, value in raw_details.items()
+                if key in _TIER3_JOB_RESULT_DETAIL_KEYS
+            }
+            if legacy_custom_kind:
+                preserved["custom_kind"] = legacy_custom_kind
+            entry["details"] = preserved
+        elif custom_type == MONITOR_PROMPT_MESSAGE_TYPE:
+            preserved = {
+                key: value
+                for key, value in raw_details.items()
+                if (key == "kind" and isinstance(value, str) and value in _MONITOR_ALERT_KINDS)
+                or key == "name"
+            }
+            if legacy_custom_kind:
+                preserved["custom_kind"] = legacy_custom_kind
+            entry["details"] = preserved
+        elif entry.get("kind") == "tool" and entry.get("tool_name") in _TIER3_MEDIA_TOOLS:
+            entry["details"] = {
+                key: value
+                for key, value in raw_details.items()
+                if key in _TIER3_MEDIA_TOOL_DETAIL_KEYS
+            }
+        else:
+            entry["details"] = {}
     dirty.add("transcript")
     if fits():
         return data, True
@@ -2695,8 +2929,9 @@ def fold_messages_to_entries(
                 # A result is journaled even for live delivery. This fold serves
                 # both the live history tail and replay, so both use the producer's
                 # verdict, never the notice preview (its cap can cut the verdict).
-                text, details = _job_result_notice(_message_text(message), message.details or {})
-                if text:
+                source = message.details or {}
+                text, details = _job_result_notice(_message_text(message), source)
+                if text.strip() or _has_media_job_result_receipt(source):
                     _emit(
                         TranscriptEntry(
                             id=message.id,
@@ -2729,7 +2964,11 @@ def fold_messages_to_entries(
                         details=(
                             projected_display_receipt(message.details or {})
                             if message.custom_type == "team_bridge_message"
-                            else {}
+                            else (
+                                _monitor_prompt_details(message.details)
+                                if message.custom_type == MONITOR_PROMPT_MESSAGE_TYPE
+                                else {}
+                            )
                         ),
                         # A session incident ENDS the turn. The relay paints no
                         # separate row for a ``completion_attention`` marker,
@@ -4303,8 +4542,13 @@ class ProjectionFold:
             # history fold builds the same line, so live and replay agree.
             text = _bridge_receipt_line(display_details)
         elif custom_type == JOB_RESULT_MESSAGE_TYPE:
-            text, result_details = _job_result_notice(text, display_details or {})
+            source = display_details or {}
+            text, result_details = _job_result_notice(text, source)
+            if not text.strip() and not _has_media_job_result_receipt(source):
+                return
             details.update(result_details)
+        elif custom_type == MONITOR_PROMPT_MESSAGE_TYPE:
+            details.update(_monitor_prompt_details(display_details))
         if custom_type:
             details["custom_kind"] = _compact(custom_type, _NOTICE_CHARS)
         entry = TranscriptEntry(
