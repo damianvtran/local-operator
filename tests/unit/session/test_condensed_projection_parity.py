@@ -3023,13 +3023,18 @@ def test_monitor_prompt_lifecycle_alerts_stay_visible_and_split_quiet_groups() -
         assert alert.id not in hidden
         assert "t-1" in hidden and "t-2" in hidden
 
-    # Routine deltas and non-alert kinds (including restored, notify=True, or prose
-    # containing "disabled") must NOT become monitor alerts and still condense.
+    # Routine deltas and non-alert kinds (including restored, notify=True, prose
+    # containing "disabled", and unhashable/non-string kinds) must NOT crash or
+    # become monitor alerts and still condense.
     for idx, details in enumerate(
         [
             {"kind": "restored", "name": "CI watch", "text": "Monitor restored"},
             {"notify": True, "text": "Service disabled in staging diff"},
             {"text": "Routine monitor delta"},
+            {"kind": ["disabled"], "text": "x"},
+            {"kind": {"a": 1}, "text": "x"},
+            {"kind": 123, "text": "x"},
+            {"kind": None, "text": "x"},
         ]
     ):
         routine = durable_record_from_entry(
@@ -3278,6 +3283,15 @@ def test_detached_video_jobs_video_status_and_video_job_results_parity() -> None
                     "job_id": "vid_4",
                     "state": "completed",
                     "content_type": "video/mp4",
+                    "material": None,
+                },
+                False,
+            ),
+            (
+                {
+                    "job_id": "vid_4",
+                    "state": "completed",
+                    "content_type": "video/mp4",
                     "__fault": "aborted",
                 },
                 False,
@@ -3354,6 +3368,18 @@ def test_detached_video_jobs_video_status_and_video_job_results_parity() -> None
                 "content_type": "video/mp4",
                 "media_result": True,
                 "material": "music",
+            }
+        )
+        is False
+    )
+    assert (
+        is_video_receipt(
+            {
+                "job": "vid_1",
+                "job_id": "obs_1",
+                "content_type": "video/mp4",
+                "media_result": True,
+                "material": None,
             }
         )
         is False

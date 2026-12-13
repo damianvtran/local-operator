@@ -563,6 +563,7 @@ describe("monitor alerts (#2354) and detached video jobs (#2357)", () => {
 		expect(videoTextAnchor?.querySelector('[data-calm-receipt="job"]')).toBeNull();
 		const videoEmptyAnchor = view.container.querySelector('[data-completion-anchor="jr-video-empty"]');
 		expect(videoEmptyAnchor?.querySelector('[data-calm-receipt="job"]')).toBeNull();
+		expect(videoEmptyAnchor?.querySelector("span.min-w-0")?.textContent?.trim()).toBe("Job result");
 		// Ordinary non-media job_result still uses CalmReceiptBar when standalone.
 		const standalonePlain = render(
 			<Transcript
@@ -610,5 +611,66 @@ describe("monitor alerts (#2354) and detached video jobs (#2357)", () => {
 		expect(peerAnchors).toContain("tc-gv-live");
 		expect(peerAnchors).toContain("tc-vs-peer");
 		expect(peerWithVideo.container.querySelector('[data-quiet-group]')).toBeNull();
+	});
+
+	it("renders visible fallback text for empty-text video and music job_result notices (with and without details.label)", () => {
+		const rows = [
+			entry("u1", "user", "Render clips"),
+			tool("t1"),
+			entry("jr-vid-unlabeled", "notice", "", {
+				custom_type: "job_result",
+				details: {
+					job: "vid_10",
+					job_id: "obs_10",
+					content_type: "video/mp4",
+					media_result: true,
+				},
+			}),
+			entry("jr-vid-labeled", "notice", "   ", {
+				custom_type: "job_result",
+				details: {
+					job: "vid_11",
+					job_id: "obs_11",
+					content_type: "video/mp4",
+					media_result: true,
+					label: "Sunset render",
+				},
+			}),
+			entry("jr-mus-unlabeled", "notice", "", {
+				custom_type: "job_result",
+				details: {
+					material: "music",
+					media_result: true,
+				},
+			}),
+			entry("jr-mus-labeled", "notice", "", {
+				custom_type: "job_result",
+				details: {
+					material: "music",
+					media_result: true,
+					label: "Ambient track",
+				},
+			}),
+			tool("t2"),
+			entry("a1", "assistant", "Ready."),
+		];
+		const view = render(<Transcript pid="empty-media-job-result-ui" entries={rows} />);
+		// Both tools stay collapsed while all four media receipts stay visible outside collapsed groups.
+		expect(view.container.querySelectorAll("[data-condensed-turn]")).toHaveLength(2);
+
+		const expectations: Array<[string, string]> = [
+			["jr-vid-unlabeled", "Job result"],
+			["jr-vid-labeled", "Sunset render"],
+			["jr-mus-unlabeled", "Job result"],
+			["jr-mus-labeled", "Ambient track"],
+		];
+		for (const [id, expectedText] of expectations) {
+			const anchor = view.container.querySelector(`[data-completion-anchor="${id}"]`);
+			expect(anchor).not.toBeNull();
+			expect(anchor?.querySelector('[data-calm-receipt="job"]')).toBeNull();
+			const bodySpan = anchor?.querySelector("span.min-w-0");
+			expect(bodySpan).not.toBeNull();
+			expect(bodySpan?.textContent?.trim()).toBe(expectedText);
+		}
 	});
 });

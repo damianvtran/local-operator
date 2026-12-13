@@ -101,6 +101,18 @@ function NoticeRow({ entry }: { entry: TranscriptEntry }) {
 	   carries far more visual weight than the ✗/!/· it sits beside — two
 	   inks and two weights for one column. */
 	const glyph = isWake ? "○" : severity ? NOTICE_GLYPHS[severity] : NOTICE_GLYPHS.info;
+	const customType = entry.custom_type || entry.details?.custom_kind;
+	// Admitted media `job_result` receipts (video/music) can carry empty prose;
+	// synthesize a visible fallback so they never render a blank `·` ghost dot.
+	let noticeBody: ReactNode = entry.text;
+	if (!entry.text.trim() && customType === "job_result") {
+		const fallbackJobName = jobResultLabelOf(entry);
+		noticeBody = fallbackJobName ? (
+			<bdi dir="auto">{fallbackJobName}</bdi>
+		) : (
+			messageRuntime.t("relay.transcript.label.job")
+		);
+	}
 	return (
 		/* Severity ink mirrors the TUI's NoticeBlock kind. A refusal, a failed
 		   turn and a failed compaction are things the user has to know
@@ -138,7 +150,7 @@ function NoticeRow({ entry }: { entry: TranscriptEntry }) {
 			<span aria-hidden="true" className="w-4 shrink-0 text-center font-mono">
 				{glyph}
 			</span>
-			<span className="min-w-0">{entry.text}</span>
+			<span className="min-w-0">{noticeBody}</span>
 		</p>
 	);
 }

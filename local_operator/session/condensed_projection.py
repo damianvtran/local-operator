@@ -939,7 +939,7 @@ def is_video_receipt(details: Any) -> bool:
         or not isinstance(details.get("content_type"), str)
         or not _VIDEO_CONTENT_TYPE_RE.match(details["content_type"])
         or (details.get("media_result") is not True and _media_job_id(raw_job) is None)
-        or details.get("material") not in (None, "video")
+        or ("material" in details and details["material"] != "video")
     ):
         return False
     return True
@@ -983,7 +983,7 @@ def _video_status_completed_receipt(details: Any) -> dict[str, Any] | None:
     if (
         not isinstance(details, Mapping)
         or details.get("__fault")
-        or (details.get("material") is not None and details.get("material") != "video")
+        or ("material" in details and details["material"] != "video")
     ):
         return None
     direct = details.get("state") is None and details.get("job_id") is None
@@ -3947,8 +3947,11 @@ def _durable_record_body_from_entry(
         bridge_sender = _bridge_sender_name(details_map) if ctype == "team_bridge_message" else ""
         # Lifecycle alerts and routine deltas share `monitor_prompt`; rely strictly
         # on the producer's `details.kind`, never prose or opt-in `notify`.
+        raw_kind = details_map.get("kind")
         monitor_alert = (
-            ctype == "monitor_prompt" and details_map.get("kind") in _MONITOR_ALERT_KINDS
+            ctype == "monitor_prompt"
+            and isinstance(raw_kind, str)
+            and raw_kind in _MONITOR_ALERT_KINDS
         )
         lvl = "error" if ctype == "session_incident" else "info"
         return CondenseRecord(

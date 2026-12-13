@@ -172,6 +172,30 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
         custom_type=JOB_RESULT_MESSAGE_TYPE,
         details={"text": "Done", "job_id": "vid_2", "content_type": "video/mp4"},
     )
+    null_material_video = CustomMessage(
+        id="jr-null-mat",
+        custom_type=JOB_RESULT_MESSAGE_TYPE,
+        details={
+            "text": "",
+            "job": "vid_null",
+            "job_id": "obs_null",
+            "content_type": "video/mp4",
+            "media_result": True,
+            "material": None,
+        },
+    )
+    null_material_video_with_text = CustomMessage(
+        id="jr-null-mat-text",
+        custom_type=JOB_RESULT_MESSAGE_TYPE,
+        details={
+            "text": "Clip note",
+            "job": "vid_null2",
+            "job_id": "obs_null2",
+            "content_type": "video/mp4",
+            "media_result": True,
+            "material": None,
+        },
+    )
     video_msg = CustomMessage(
         id="jr-vid", custom_type=JOB_RESULT_MESSAGE_TYPE, details=video_details
     )
@@ -179,19 +203,34 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
         id="jr-mus", custom_type=JOB_RESULT_MESSAGE_TYPE, details=music_details
     )
 
-    replayed = fold_messages_to_entries([empty_non_media, malformed_video, video_msg, music_msg])
-    assert [entry.id for entry in replayed] == ["jr-bad-vid", "jr-vid", "jr-mus"]
+    replayed = fold_messages_to_entries(
+        [
+            empty_non_media,
+            malformed_video,
+            null_material_video,
+            null_material_video_with_text,
+            video_msg,
+            music_msg,
+        ]
+    )
+    assert [entry.id for entry in replayed] == [
+        "jr-bad-vid",
+        "jr-null-mat-text",
+        "jr-vid",
+        "jr-mus",
+    ]
     assert replayed[0].details == {}
-    assert replayed[1].text == ""
-    assert replayed[1].details == {
+    assert replayed[1].details == {"media_result": True}
+    assert replayed[2].text == ""
+    assert replayed[2].details == {
         "media_result": True,
         "job": "vid_1",
         "job_id": "obs_1",
         "content_type": "video/mp4",
         "material": "video",
     }
-    assert replayed[2].text == ""
-    assert replayed[2].details == {"media_result": True, "material": "music"}
+    assert replayed[3].text == ""
+    assert replayed[3].details == {"media_result": True, "material": "music"}
 
     # Live note_nonpeer_delivery matches replay: drops empty non-media, admits empty video/music.
     live = ProjectionFold(SessionProjection(session_id="sample", pid=1))
@@ -200,6 +239,12 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
         message_id="jr-empty",
         custom_type=JOB_RESULT_MESSAGE_TYPE,
         display_details={"text": "   "},
+    )
+    live.note_nonpeer_delivery(
+        "",
+        message_id="jr-null-mat",
+        custom_type=JOB_RESULT_MESSAGE_TYPE,
+        display_details=null_material_video.details,
     )
     live.note_nonpeer_delivery(
         "",
@@ -215,10 +260,10 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
     )
     assert [entry.id for entry in live.projection.transcript] == ["jr-vid", "jr-mus"]
     live_vid, live_mus = live.projection.transcript
-    for key, val in replayed[1].details.items():
+    for key, val in replayed[2].details.items():
         assert live_vid.details[key] == val
     assert "signed_url" not in live_vid.details
-    for key, val in replayed[2].details.items():
+    for key, val in replayed[3].details.items():
         assert live_mus.details[key] == val
 
     # Tier-3 frame pressure keeps bounded media receipt keys on job_result rows.
@@ -233,6 +278,6 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
     )
     frame, degraded = cap_projection_frame(proj, cap_bytes=12_000)
     assert degraded
-    assert frame["transcript"][0]["details"] == replayed[1].details
-    assert frame["transcript"][1]["details"] == replayed[2].details
+    assert frame["transcript"][0]["details"] == replayed[2].details
+    assert frame["transcript"][1]["details"] == replayed[3].details
     assert frame["transcript"][2]["details"] == {}

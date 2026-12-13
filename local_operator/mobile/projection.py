@@ -791,6 +791,24 @@ def _video_digest(source: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _has_progress_details_discriminator(details: Any) -> bool:
+    """Port of Desktop ``tool-row-model.ts::progressDetailsFrom`` discriminator gate."""
+    if not isinstance(details, Mapping):
+        return False
+    if any(
+        key in details for key in ("stage", "error_type", "billing_basis", "settled", "artifacts")
+    ):
+        return True
+    total = details.get("total")
+    item = details.get("item")
+    return (
+        isinstance(total, (int, float))
+        and not isinstance(total, bool)
+        and isinstance(item, (int, float))
+        and not isinstance(item, bool)
+    )
+
+
 def _is_music_receipt_details(source: Any) -> bool:
     return (
         isinstance(source, Mapping)
@@ -811,7 +829,7 @@ def _is_video_receipt_details(source: Any) -> bool:
         or not isinstance(source.get("content_type"), str)
         or not _VIDEO_CONTENT_TYPE_RE.match(source["content_type"])
         or (source.get("media_result") is not True and _media_job_id(raw_job) is None)
-        or source.get("material") not in (None, "video")
+        or ("material" in source and source["material"] != "video")
     ):
         return False
     return True
@@ -829,7 +847,7 @@ def _video_status_result_details(raw: Any) -> dict[str, Any] | None:
     if (
         not isinstance(raw, Mapping)
         or raw.get("__fault")
-        or (raw.get("material") is not None and raw.get("material") != "video")
+        or ("material" in raw and raw["material"] != "video")
     ):
         return None
     direct = raw.get("state") is None and raw.get("job_id") is None
@@ -1121,22 +1139,25 @@ def _tool_row_details(
             vs = _video_status_result_details(result_details)
             if vs:
                 details.update(vs)
-        elif (
-            tool_name in ("generate_image", "generate_video")
-            and result_details.get("__fault") == "skipped"
-        ):
-            # Match Desktop `tool-result-details.ts::preferToolResultDetails`:
-            # a skipped generation call keeps only its skipped fault, never a
-            # stale queued registration.
-            details["__fault"] = "skipped"
+        elif tool_name in ("generate_image", "generate_video") and result_details.get("__fault"):
+            # Match Desktop `tool-result-details.ts::preferToolResultDetails` and
+            # `videoJobIdOf`: a faulted generation call must never forward a stale
+            # queued `stage`/`job_id` without its `__fault` marker; keep only a
+            # bounded string `__fault` so detached-job checks stay closed.
+            fault = result_details.get("__fault")
+            if isinstance(fault, str):
+                details["__fault"] = _compact(fault, _NOTICE_CHARS)
         else:
+            is_music_tool = tool_name in ("generate_music", "modify_music")
+            music_has_progress = (
+                _has_progress_details_discriminator(result_details) if is_music_tool else True
+            )
             for key in LIVE_IMAGE_DETAIL_KEYS:
+                if key == "job_id" and is_music_tool and not music_has_progress:
+                    continue
                 if key in result_details:
                     details[key] = result_details[key]
-            if (
-                tool_name in ("generate_music", "modify_music")
-                and result_details.get("material") == "music"
-            ):
+            if is_music_tool and music_has_progress and result_details.get("material") == "music":
                 details["material"] = "music"
     if tool_name == "bridge":
         # The Team Bridge row's FACTS, decided once in ``harness/rows.py`` so
@@ -2253,20 +2274,35 @@ def cap_projection_frame(
     # results, monitor alerts, and detached media tools still decide visibility
     # and grouping, so losing them here could change the verdict.
     for entry in data.get("transcript") or []:
-        raw_details = entry.get("details") or {}
-        custom_type = entry.get("custom_type")
+        raw_details = entry.get("details")
+        if not isinstance(raw_details, dict):
+            raw_details = {}
+        entry_custom_type = entry.get("custom_type")
+        legacy_custom_kind = (
+            raw_details.get("custom_kind")
+            if not entry_custom_type and isinstance(raw_details.get("custom_kind"), str)
+            else ""
+        )
+        custom_type = entry_custom_type or legacy_custom_kind
         if custom_type == JOB_RESULT_MESSAGE_TYPE:
-            entry["details"] = {
+            preserved = {
                 key: value
                 for key, value in raw_details.items()
                 if key in _TIER3_JOB_RESULT_DETAIL_KEYS
             }
+            if legacy_custom_kind:
+                preserved["custom_kind"] = legacy_custom_kind
+            entry["details"] = preserved
         elif custom_type == MONITOR_PROMPT_MESSAGE_TYPE:
-            entry["details"] = {
+            preserved = {
                 key: value
                 for key, value in raw_details.items()
-                if (key == "kind" and value in _MONITOR_ALERT_KINDS) or key == "name"
+                if (key == "kind" and isinstance(value, str) and value in _MONITOR_ALERT_KINDS)
+                or key == "name"
             }
+            if legacy_custom_kind:
+                preserved["custom_kind"] = legacy_custom_kind
+            entry["details"] = preserved
         elif entry.get("kind") == "tool" and entry.get("tool_name") in _TIER3_MEDIA_TOOLS:
             entry["details"] = {
                 key: value
