@@ -44,6 +44,13 @@
 
 import type { PeerSender, TranscriptEntry } from "../types";
 import { messageRuntime } from "../store";
+import {
+	hasCompletedVideoStatusDetails,
+	isMusicGenTool,
+	isVideoGenTool,
+	musicJobIdOf,
+	videoJobIdOf,
+} from "./condense-predicates";
 
 /** The family word's set (design §5): the trigger kinds that can compose a
  * group, plus `mixed` for more than one. `monitor`/`job` are kept because
@@ -104,6 +111,8 @@ export type QuietGroupRecord = Pick<
 > & {
 	/** Epoch milliseconds; absent when the surface carries no per-entry time. */
 	ts?: number;
+	images?: readonly unknown[];
+	videos?: readonly unknown[];
 };
 
 /** A stretch of record indexes, `to` inclusive. */
@@ -161,7 +170,57 @@ function isQuietGroupTrigger(record: QuietGroupRecord): boolean {
  */
 function groupSplitterOf(record: QuietGroupRecord): boolean {
 	switch (record.kind) {
-		case "tool":
+		case "tool": {
+			const phase =
+				record.tool_state === "composing" ||
+				record.tool_state === "queued" ||
+				record.tool_state === "running"
+					? record.tool_state
+					: "done";
+			const rawFault = record.details?.__fault;
+			const notRunKind =
+				rawFault === "skipped" || rawFault === "aborted" ? rawFault : null;
+			// Match `condense-plan.ts`: detached media jobs, in-flight music/video
+			// registrations, and completed `video_status` polls stay pinned inline
+			// and must never be swallowed by a legacy QuietGroupRow.
+			if (
+				(isMusicGenTool(record.tool_name) || isVideoGenTool(record.tool_name)) &&
+				phase !== "done"
+			) {
+				return true;
+			}
+			if (
+				isMusicGenTool(record.tool_name) &&
+				musicJobIdOf(record.details) !== null
+			) {
+				return true;
+			}
+			if (
+				videoJobIdOf({
+					toolName: record.tool_name,
+					phase,
+					isError: record.tool_state === "failed",
+					stopped: record.tool_state === "interrupted",
+					neverSent: false,
+					notRunKind,
+					notRunReason: null,
+					images: record.images,
+					videos: record.videos,
+					details: record.details as Record<string, unknown> | undefined,
+				}) !== null
+			) {
+				return true;
+			}
+			if (
+				record.tool_name === "video_status" &&
+				record.tool_state !== "failed" &&
+				record.tool_state !== "interrupted" &&
+				hasCompletedVideoStatusDetails(record.details)
+			) {
+				return true;
+			}
+			return false;
+		}
 		case "reasoning":
 			return false;
 		case "peer_message":

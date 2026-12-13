@@ -38,6 +38,7 @@
  *   taken from `id`.
  */
 import type { TranscriptEntry } from "../types";
+import { hasCompletedVideoStatusDetails, hasVideoReceiptDetails } from "./condense-predicates";
 
 /**
  * Typed internal context/bookkeeping notices that must never paint or shift
@@ -212,6 +213,7 @@ export type CondenseRecord =
 			stopped: boolean;
 			/** Always false on this wire: a send mailbox is not modelled (G8). */
 			neverSent: boolean;
+			notRunKind?: string | null;
 			notRunReason: null;
 			durationS: number | null;
 			startedAt?: number | null;
@@ -220,6 +222,7 @@ export type CondenseRecord =
 			summary?: string;
 			args?: Record<string, unknown>;
 			details?: Record<string, unknown>;
+			video?: true;
 	  })
 	| (Base & {
 			kind: "notice";
@@ -235,6 +238,9 @@ export type CondenseRecord =
 			customType: string;
 			level: string;
 			receipt?: CondenseReceipt;
+			monitorAlert?: true;
+			music?: true;
+			video?: true;
 			details?: Record<string, unknown>;
 	  })
 	| (Base & { kind: "wake"; text: string })
@@ -330,7 +336,15 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 			 * really is thinking and the turn must not condense under the reader.
 			 */
 			return { kind: "assistant", id, ts, text: "", streaming: true };
-		case "tool":
+		case "tool": {
+			const rawFault = entry.details?.__fault;
+			const notRunKind =
+				rawFault === "skipped" || rawFault === "aborted" ? rawFault : null;
+			const hasCompletedVideoStatus =
+				entry.tool_name === "video_status" &&
+				entry.tool_state !== "failed" &&
+				entry.tool_state !== "interrupted" &&
+				hasCompletedVideoStatusDetails(entry.details);
 			return {
 				kind: "tool",
 				id,
@@ -342,6 +356,7 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 				isError: entry.tool_state === "failed",
 				stopped: entry.tool_state === "interrupted",
 				neverSent: false,
+				...(notRunKind ? { notRunKind } : {}),
 				notRunReason: null,
 				// `0.0` means UNKNOWN on this wire, never "instant": the desktop
 				// never claims `0s` (`factsOf`), so a zero becomes null here.
@@ -350,17 +365,29 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 				summary: entry.summary,
 				args: entry.details?.args as Record<string, unknown> | undefined,
 				details: entry.details as Record<string, unknown> | undefined,
+				...(hasCompletedVideoStatus ? { video: true as const } : {}),
 			};
+		}
 		case "notice": {
-			// Empty bookkeeping notices have no renderable content; internal
-			// runtime notices are typed, so genuine warnings with the same text stay.
-			if (isInternalTranscriptNotice(entry) || !entry.text.trim()) return null;
+			// Internal runtime notices are typed, so genuine warnings with the same text stay.
+			if (isInternalTranscriptNotice(entry)) return null;
 			const severity = String(entry.details?.severity ?? "info");
 			const customType = entry.custom_type || (typeof entry.details?.custom_kind === "string" ? entry.details.custom_kind : "");
 			// Durable music snapshots are observer bookkeeping, not result receipts.
 			// Match the desktop's silent-custom predicate even if a producer adds
 			// text; explicit job_result notices must remain visible and foldable.
 			if (customType === "music_job_v1") return null;
+			const isMusicReceiptNotice =
+				customType === "job_result" &&
+				entry.details?.material === "music" &&
+				(entry.details?.tracks === undefined || Array.isArray(entry.details?.tracks));
+			const isVideoReceiptNotice =
+				customType === "job_result" &&
+				!isMusicReceiptNotice &&
+				hasVideoReceiptDetails(entry.details);
+			// Empty bookkeeping notices have no renderable content; media
+			// receipts carry their own visible body even without prose.
+			if (!entry.text.trim() && !isMusicReceiptNotice && !isVideoReceiptNotice) return null;
 			if (customType === "wake_prompt" || entry.details?.notice_kind === "wake")
 				return { kind: "wake", id, ts, text: entry.text };
 			if (customType === "session_incident")
@@ -378,6 +405,12 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 					customType === "team_bridge_message" && (label || sender)
 						? { ...(label ? { label } : {}), ...(sender ? { sender } : {}) }
 						: undefined;
+				const monitorKind = entry.details?.kind;
+				const monitorAlert =
+					customType === "monitor_prompt" &&
+					(monitorKind === "disabled" ||
+						monitorKind === "stalled" ||
+						monitorKind === "blind");
 				const details = entry.details as Record<string, unknown> | undefined;
 				return {
 					kind: "custom",
@@ -387,6 +420,9 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 					customType,
 					level: "info",
 					...(receipt ? { receipt } : {}),
+					...(monitorAlert ? { monitorAlert: true as const } : {}),
+					...(isMusicReceiptNotice ? { music: true as const } : {}),
+					...(isVideoReceiptNotice ? { video: true as const } : {}),
 					...(details ? { details } : {}),
 				};
 			}

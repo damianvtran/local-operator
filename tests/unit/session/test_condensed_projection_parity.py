@@ -2948,3 +2948,464 @@ def test_sequential_wake_grouping_and_wire_invocation_start() -> None:
     assert hc_seg.facts.group is not None
     assert hc_seg.facts.group.first_ts is None
     assert hc_seg.facts.group.last_ts is None
+
+
+def test_monitor_prompt_lifecycle_alerts_stay_visible_and_split_quiet_groups() -> None:
+    """Desktop #2354: producer-typed monitor_prompt alerts (disabled/stalled/blind)
+    stay visible while collapsed, split quiet groups, and never fold as internal
+    episode origins — whereas routine deltas/restored notices condense normally
+    even when prose mentions 'disabled' or notify=True."""
+    from local_operator.session.condensed_projection import is_internal_episode_origin
+
+    for alert_kind in ("disabled", "stalled", "blind"):
+        alert = durable_record_from_entry(
+            {
+                "id": f"m-{alert_kind}",
+                "ts": 102.0,
+                "type": "message",
+                "payload": {
+                    "kind": "custom",
+                    "custom_type": "monitor_prompt",
+                    "details": {
+                        "kind": alert_kind,
+                        "name": "CI watch",
+                        "text": f"Monitor {alert_kind}",
+                    },
+                },
+            },
+            seq=2,
+        )
+        assert alert is not None
+        assert alert.monitor_alert is True
+        assert stays_visible_while_collapsed(alert) is True
+        assert is_internal_episode_origin(alert) is False
+
+        # Splits a quiet group of routine monitor prompts instead of folding inside it.
+        routine_before = CondenseRecord(
+            kind="custom",
+            id="m-before",
+            ts=float(_TS + 1),
+            text="delta 1",
+            custom_type="monitor_prompt",
+        )
+        routine_after = CondenseRecord(
+            kind="custom",
+            id="m-after",
+            ts=float(_TS + 3),
+            text="delta 2",
+            custom_type="monitor_prompt",
+        )
+        assert quiet_groups_of([routine_before, alert, routine_after]) == []
+
+        # Splits collapsed tool work inside a turn and stays visible.
+        records = [
+            CondenseRecord(kind="user", id="u-0", ts=float(_TS), text="Watch CI"),
+            _fold_tool("t-1", 1, "read"),
+            alert,
+            _fold_tool("t-2", 3, "bash"),
+            CondenseRecord(
+                kind="assistant",
+                id="a-0",
+                ts=float(_TS + 4),
+                text="Investigating.",
+                streaming=False,
+                stop_reason="stop",
+            ),
+        ]
+        plan = collapse_plan(build_rows(records), live=False, mode="by-turn")
+        hidden = {
+            r.record.id
+            for run in plan.runs
+            for seg in run.segments
+            if seg.collapsed
+            for r in seg.rows
+        }
+        assert alert.id not in hidden
+        assert "t-1" in hidden and "t-2" in hidden
+
+    # Routine deltas and non-alert kinds (including restored, notify=True, or prose
+    # containing "disabled") must NOT become monitor alerts and still condense.
+    for idx, details in enumerate(
+        [
+            {"kind": "restored", "name": "CI watch", "text": "Monitor restored"},
+            {"notify": True, "text": "Service disabled in staging diff"},
+            {"text": "Routine monitor delta"},
+        ]
+    ):
+        routine = durable_record_from_entry(
+            {
+                "id": f"m-routine-{idx}",
+                "ts": 200.0 + idx,
+                "type": "message",
+                "payload": {
+                    "kind": "custom",
+                    "custom_type": "monitor_prompt",
+                    "details": details,
+                },
+            },
+            seq=idx,
+        )
+        assert routine is not None
+        assert routine.monitor_alert is False
+        assert stays_visible_while_collapsed(routine) is False
+        assert is_internal_episode_origin(routine) is True
+
+
+def test_detached_video_jobs_video_status_and_video_job_results_parity() -> None:
+    """Desktop #2357: detached generate_video registrations, in-flight generate_video
+    calls, completed video_status polls, and standalone video job_result receipts
+    (including empty-text media receipts) stay inline, split quiet groups, and
+    attach bounded video MediaRefs while rejecting invalid/faulted shapes."""
+    from local_operator.session.condensed_projection import (
+        is_trace_foldable,
+        is_video_receipt,
+        owns_detached_media_job,
+        video_job_id_of,
+    )
+
+    digest_a = "0123456789abcdef0123456789abcdef"
+    digest_b = "fedcba9876543210fedcba9876543210"
+
+    # 1. Queued detached generate_video registration pins inline, splits quiet groups,
+    #    and is excluded from trace folds.
+    gv_queued = durable_record_from_entry(
+        {
+            "id": "e-gv-q",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c-gv-q",
+                "tool_name": "generate_video",
+                "content": [{"text": "Queued video job vid_1"}],
+                "provider_payload": {"details": {"stage": "queued", "job_id": "vid_1"}},
+            },
+        },
+        seq=1,
+    )
+    assert gv_queued is not None
+    assert gv_queued.is_video_job is True
+    assert owns_detached_media_job(gv_queued) is True
+    assert owns_material_artifact(gv_queued) is True
+    assert is_trace_foldable(gv_queued) is False
+
+    # Negative controls for video_job_id_of: failed, stopped, skipped/__fault, inline media, bad id
+    assert (
+        video_job_id_of(
+            "generate_video",
+            phase="done",
+            is_error=True,
+            stopped=False,
+            never_sent=False,
+            not_run_kind=None,
+            not_run_reason=None,
+            has_media=False,
+            details={"stage": "queued", "job_id": "vid_1"},
+        )
+        is None
+    )
+    assert (
+        video_job_id_of(
+            "generate_video",
+            phase="done",
+            is_error=False,
+            stopped=True,
+            never_sent=False,
+            not_run_kind=None,
+            not_run_reason=None,
+            has_media=False,
+            details={"stage": "queued", "job_id": "vid_1"},
+        )
+        is None
+    )
+    assert (
+        video_job_id_of(
+            "generate_video",
+            phase="done",
+            is_error=False,
+            stopped=False,
+            never_sent=False,
+            not_run_kind="skipped",
+            not_run_reason=None,
+            has_media=False,
+            details={"stage": "queued", "job_id": "vid_1"},
+        )
+        is None
+    )
+    assert (
+        video_job_id_of(
+            "generate_video",
+            phase="done",
+            is_error=False,
+            stopped=False,
+            never_sent=False,
+            not_run_kind=None,
+            not_run_reason=None,
+            has_media=False,
+            details={"stage": "queued", "job_id": "vid_1", "__fault": "denied"},
+        )
+        is None
+    )
+    assert (
+        video_job_id_of(
+            "generate_video",
+            phase="done",
+            is_error=False,
+            stopped=False,
+            never_sent=False,
+            not_run_kind=None,
+            not_run_reason=None,
+            has_media=True,
+            details={"stage": "queued", "job_id": "vid_1"},
+        )
+        is None
+    )
+    assert (
+        video_job_id_of(
+            "generate_video",
+            phase="done",
+            is_error=False,
+            stopped=False,
+            never_sent=False,
+            not_run_kind=None,
+            not_run_reason=None,
+            has_media=False,
+            details={"stage": "queued", "job_id": "bad/id\n"},
+        )
+        is None
+    )
+
+    # 2. In-flight generate_video is excluded from trace folds and pinned inline.
+    gv_running = _fold_tool("tool:gv-run", 2, "generate_video", phase="running")
+    assert is_trace_foldable(gv_running) is False
+    live_plan = collapse_plan(
+        build_rows(
+            [
+                CondenseRecord(kind="user", id="u-live", ts=float(_TS), text="Make a clip"),
+                _fold_tool("t-1", 1, "read"),
+                gv_running,
+            ]
+        ),
+        live=True,
+        mode="by-turn",
+    )
+    live_hidden = {
+        r.record.id
+        for run in live_plan.runs
+        for seg in run.segments
+        if seg.collapsed
+        for r in seg.rows
+    }
+    assert gv_running.id not in live_hidden
+
+    # 3. Completed video_status (state="completed" AND direct cold poll)
+    #    pins inline + attaches Video MediaRef.
+    vs_completed = durable_record_from_entry(
+        {
+            "id": "e-vs-done",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c-vs-done",
+                "tool_name": "video_status",
+                "content": [{"text": "Video ready"}],
+                "provider_payload": {
+                    "details": {
+                        "job_id": "vid_2",
+                        "state": "completed",
+                        "content_type": "video/mp4",
+                        "digest": digest_a,
+                        "duration_s": 5.5,
+                    }
+                },
+            },
+        },
+        seq=2,
+    )
+    assert vs_completed is not None
+    assert vs_completed.has_video_receipt is True
+    assert owns_detached_media_job(vs_completed) is True
+    assert is_trace_foldable(vs_completed) is False
+    assert len(vs_completed.media_refs) == 1
+    assert vs_completed.media_refs[0].id == f"video:vid_2:{digest_a}"
+    assert vs_completed.media_refs[0].kind == "video"
+    assert vs_completed.media_refs[0].duration_s == 5.5
+
+    vs_direct = durable_record_from_entry(
+        {
+            "id": "e-vs-direct",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c-vs-direct",
+                "tool_name": "video_status",
+                "content": [{"text": "Video ready"}],
+                "provider_payload": {
+                    "details": {
+                        "job": "vid_3",
+                        "content_type": "video/webm",
+                        "digests": ["not-a-digest", digest_b],
+                    }
+                },
+            },
+        },
+        seq=3,
+    )
+    assert vs_direct is not None
+    assert vs_direct.has_video_receipt is True
+    assert vs_direct.media_refs[0].id == f"video:vid_3:{digest_b}"
+    assert vs_direct.media_refs[0].mime_type == "video/webm"
+
+    # Non-completed / failed / non-video / faulted video_status must NOT pin as video receipt.
+    for bad_idx, (bad_details, bad_err) in enumerate(
+        [
+            ({"job_id": "vid_4", "state": "running"}, False),
+            ({"job_id": "vid_4", "state": "failed"}, False),
+            ({"job_id": "vid_4", "state": "completed", "content_type": "image/png"}, False),
+            (
+                {
+                    "job_id": "vid_4",
+                    "state": "completed",
+                    "content_type": "video/mp4",
+                    "material": "music",
+                },
+                False,
+            ),
+            (
+                {
+                    "job_id": "vid_4",
+                    "state": "completed",
+                    "content_type": "video/mp4",
+                    "__fault": "aborted",
+                },
+                False,
+            ),
+            ({"job_id": "vid_4", "state": "completed", "content_type": "video/mp4"}, True),
+        ]
+    ):
+        bad_vs = durable_record_from_entry(
+            {
+                "id": f"e-vs-bad-{bad_idx}",
+                "ts": 110.0 + bad_idx,
+                "type": "message",
+                "payload": {
+                    "role": "tool",
+                    "tool_call_id": f"c-vs-bad-{bad_idx}",
+                    "tool_name": "video_status",
+                    "is_error": bad_err,
+                    "content": [{"text": "status"}],
+                    "provider_payload": {"details": bad_details},
+                },
+            },
+            seq=10 + bad_idx,
+        )
+        assert bad_vs is not None
+        assert bad_vs.has_video_receipt is False
+        assert owns_detached_media_job(bad_vs) is False
+
+    # 4. job_result video receipt (including empty-text row!) admits, pins inline,
+    #    splits quiet groups, and attaches video MediaRef.
+    jr_empty_video = durable_record_from_entry(
+        {
+            "id": "e-jr-vid",
+            "ts": 120.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "job_result",
+                "details": {
+                    "text": "",
+                    "job": "vid_1",
+                    "job_id": "obs_1",
+                    "content_type": "video/mp4",
+                    "digest": digest_a,
+                    "duration_s": 8,
+                },
+            },
+        },
+        seq=20,
+    )
+    assert jr_empty_video is not None
+    assert jr_empty_video.has_video_receipt is True
+    assert owns_material_artifact(jr_empty_video) is True
+    assert len(jr_empty_video.media_refs) == 1
+    assert jr_empty_video.media_refs[0].id == f"video:vid_1:{digest_a}"
+
+    # Empty non-media job_result still returns None; malformed video details fail is_video_receipt.
+    assert (
+        durable_record_from_entry(
+            {
+                "id": "e-jr-empty",
+                "ts": 121.0,
+                "type": "message",
+                "payload": {"kind": "custom", "custom_type": "job_result", "details": {"text": ""}},
+            },
+            seq=21,
+        )
+        is None
+    )
+    assert is_video_receipt({"job_id": "vid_1", "content_type": "video/mp4"}) is False
+    assert (
+        is_video_receipt(
+            {
+                "job_id": "vid_1",
+                "content_type": "video/mp4",
+                "media_result": True,
+                "material": "music",
+            }
+        )
+        is False
+    )
+    assert (
+        is_video_receipt({"job_id": "vid_1", "content_type": "audio/mpeg", "media_result": True})
+        is False
+    )
+
+    # All three (generate_video queued, video_status completed, job_result video)
+    # pin inline and split quiet groups in collapse_plan + quiet_groups_of.
+    for splitter in (gv_queued, vs_completed, jr_empty_video):
+        assert (
+            quiet_groups_of(
+                [
+                    CondenseRecord(
+                        kind="peer", id="p-a", ts=float(_TS), body="ping", sender=PeerSender()
+                    ),
+                    splitter,
+                    CondenseRecord(
+                        kind="peer", id="p-b", ts=float(_TS + 5), body="pong", sender=PeerSender()
+                    ),
+                ]
+            )
+            == []
+        )
+        turn_plan = collapse_plan(
+            build_rows(
+                [
+                    CondenseRecord(kind="user", id="u-s", ts=float(_TS), text="Make video"),
+                    _fold_tool("t-before", 1, "read"),
+                    splitter,
+                    _fold_tool("t-after", 3, "bash"),
+                    CondenseRecord(
+                        kind="assistant",
+                        id="a-s",
+                        ts=float(_TS + 4),
+                        text="Done.",
+                        streaming=False,
+                        stop_reason="stop",
+                    ),
+                ]
+            ),
+            live=False,
+            mode="by-turn",
+        )
+        turn_hidden = {
+            r.record.id
+            for run in turn_plan.runs
+            for seg in run.segments
+            if seg.collapsed
+            for r in seg.rows
+        }
+        assert splitter.id not in turn_hidden
+        assert "t-before" in turn_hidden and "t-after" in turn_hidden

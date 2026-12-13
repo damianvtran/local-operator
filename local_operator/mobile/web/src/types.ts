@@ -84,8 +84,28 @@ export interface TranscriptEntryDetails {
 	/* Validated display receipt projected onto an inbound `team_bridge_message`
 	   notice (`projected_display_receipt`). */
 	bridge_receipt?: BridgeDisplayReceipt;
-	/* Material family discriminator (e.g. `"music"` on music job receipts). */
+	/* Material family discriminator (e.g. `"music"` / `"video"` on media job receipts). */
 	material?: string;
+	/* Bounded job_result and detached media job facts. */
+	job_status?: "completed" | "failed" | "cancelled" | "paused";
+	media_result?: boolean;
+	job_held?: boolean;
+	job?: string;
+	content_type?: string;
+	stage?: string;
+	state?: string;
+	watcher_job_id?: string;
+	digest?: string;
+	digests?: string[];
+	duration_s?: number;
+	cost_usd?: number;
+	estimated_cost_usd?: number;
+	billing_basis?: string;
+	__fault?: string;
+	tracks?: unknown[];
+	/* Monitor lifecycle alert kind (`"disabled" | "stalled" | "blind"`) and display name. */
+	kind?: string;
+	name?: string;
 	/* Optional hub receipt facts. A requested agent reply is not operator
 	   attention and cannot establish an outstanding-reply state. */
 	body?: string;

@@ -30,6 +30,7 @@ import { ChecklistContext, createChecklist } from "../checklist";
 import { messageRuntime } from "../store";
 import { cn } from "../lib/cn";
 import { isPrivateAskQuestion } from "../lib/asks";
+import { hasVideoReceiptDetails } from "../lib/condense-predicates";
 import { IMAGE_GEN_TOOLS } from "../lib/image-gen";
 import {
 	hubReceiptLabel,
@@ -171,6 +172,7 @@ function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
 		return false;
 	}
 	if (entry.details?.material === "music") return false;
+	if (hasVideoReceiptDetails(entry.details)) return false;
 	return true;
 }
 
