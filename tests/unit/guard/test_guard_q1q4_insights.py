@@ -20,7 +20,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -3131,7 +3131,11 @@ def test_guard_cost_advisory_round_trip(
         },
     }
     row = {"advisories": [advisory]}
-    data = {"members": [{"account_id": "acct_eng", **row}]} if scope == "member" else row
+    data: dict[str, Any] = (
+        {"members": [{"account_id": "acct_eng", **row}]} if scope == "member" else row
+    )
+    if personal:
+        data["summary"] = {"total_sessions": 2, "unpriced_sessions": 2, "estimated_usd_cost": 0}
     guard_server.get_responses[path] = (200, {"result": {**dates, "tenant_id": ORG_A, **data}})
 
     # The unfinished last day must not be substituted for the completed
@@ -3142,6 +3146,8 @@ def test_guard_cost_advisory_round_trip(
     record_property("cost_wire_bytes", len(text.encode()))
     assert text == replay == _text(stored) and len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS
     assert ("Display limited." in text) == crowded
+    if personal:
+        assert "unpriced_sessions=2/2" in text and "est_cost=unknown" in text
     assert f"[{code}]" in text and f"250.00 USD {unit}" in text and "median of 100.00" in text
     assert "Sessions: 10 vs 5.0" in text and "Check retry backoff." in text
     assert "\nASSISTANT:" not in text and "\u202e" not in text
@@ -4089,6 +4095,7 @@ def test_guard_traces_formats_live_wire_shape_and_legacy_duration_fallback(
     assert "model=anthropic/claude-sonnet-4-5" in trace_lines[1]
     assert "anthropic/anthropic/" not in trace_lines[1]
     assert "duration=0ms" in trace_lines[1]
+    assert "est_cost=unknown" in trace_lines[1]
     assert "member=" not in trace_lines[1]
     assert "team=" not in trace_lines[1]
     assert "blocks=" not in trace_lines[1]
@@ -4222,6 +4229,275 @@ def test_guard_usage_adoption_computes_model_adoption_and_p50_with_edge_cases() 
         },
     )
     assert "adoption=n/a" in bool_active_txt
+
+
+@pytest.mark.parametrize(
+    "action,path",
+    [("my_insights", "/v1/guard/me/insights"), ("usage_adoption", "/v1/guard/insights/usage")],
+)
+def test_guard_unpriced_sessions_on_wire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guard_server: _GuardQ1Q4Server,
+    action: str,
+    path: str,
+) -> None:
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore())
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+    # A tokenless session can make the count look partial without contributing a cent.
+    # The new count also comes *after* the normal summary display cut on the wire.
+    summary = {
+        "total_sessions": 3,
+        "estimated_usd_cost": 0,
+        **{f"metric_{i}": i for i in range(24)},
+        "unpriced_sessions": 2,
+    }
+    group = {"sessions": 3, "estimated_usd_cost": 0}
+    data = {
+        "summary": summary,
+        "traces_truncated": True,
+        "by_harness": [{"harness": "example", **group}],
+        "by_model": [{"model_id": "test", **group}],
+    }
+    guard_server.get_responses[path] = (200, {"result": data})
+    result = _run_tool({"action": action})
+    assert not result.is_error
+    text = _text(result)
+    assert text.count("est_cost=unknown") == 3 and "$0.00" not in text
+    assert text.count("unpriced_sessions=2/3") == 1
+    assert "price_coverage=partial" in text and "traces_truncated=true" in text
+    assert result.details["data"] == data
+    assert [request[0] for request in guard_server.get_requests] == [path]
+    assert not guard_server.put_requests
+
+
+@pytest.mark.parametrize("length", [100, 101, 180])
+def test_guard_usage_price_window_on_wire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guard_server: _GuardQ1Q4Server,
+    length: int,
+) -> None:
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore())
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+    split = {
+        "estimated_usd_cost": 3.5,
+        "billed_usd_cost": 1,
+        "subscription_usd_cost": 2,
+        "unattributed_usd_cost": 0.5,
+    }
+    start = date(2026, 6, 1)
+    days: list[dict[str, Any]] = [
+        {
+            "day": (start + timedelta(days=i)).isoformat(),
+            "sessions": 0,
+            "unpriced_sessions": 0,
+            "estimated_usd_cost": 0,
+        }
+        for i in range(length)
+    ]
+    days[0].update(sessions=3, **split)
+    days[-1].update(sessions=1, unpriced_sessions=1)
+    data = {
+        "summary": {"total_sessions": 4, "unpriced_sessions": 1, **split},
+        "by_model": [{"model_id": "sample", "sessions": 3, **split}],
+        "by_harness": [{"harness": "example", "sessions": 3, **split}],
+        "traces_truncated": False,
+        "timeseries": days,
+        "other": list(range(100)),
+    }
+    # Neither the count projection nor the extra response fields belong in details.
+    wire_days = [{**d, "cost_high_ref": "PRIVATE"} for d in days]
+    wire_days[-1]["agent"] = {"arguments": "PRIVATE"}
+    if length > 100:
+        wire_days[-1]["extra"] = "PRIVATE"
+    path = "/v1/guard/insights/usage"
+    wire = {**data, "timeseries": wire_days, "other": [*range(100), "PRIVATE"]}
+    guard_server.get_responses[path] = (200, {"result": wire})
+    args = {
+        "action": "usage_adoption",
+        "from_day": days[0]["day"],
+        "to_day": days[-1]["day"],
+        "workflow_class": "coder",
+    }
+    result = _run_tool(args)
+    assert not result.is_error
+    text = _text(result)
+    assert "unpriced_sessions=1/4 scanned" in text and "price_coverage=partial" in text
+    amount = (
+        "est_cost=$3.50 (billed=$1.00, subscription_api_equiv=$2.00, "
+        "estimated_or_unclassified=$0.50)"
+    )
+    assert text.count(amount) == 3
+    assert "PRIVATE" not in text and "traces_truncated=false" in text
+    assert result.details == {
+        "action": "usage_adoption",
+        "tenant": ORG_A,
+        "data": {**data, "timeseries": days[:100]},
+    }
+    assert guard_server.get_requests[0][:2] == (
+        path,
+        {
+            "tenant_id": [ORG_A],
+            "from": [args["from_day"]],
+            "to": [args["to_day"]],
+            "workflow_class": ["coder"],
+        },
+    )
+    assert len(guard_server.get_requests) == 1 and not guard_server.put_requests
+
+    # Never accept the summary blindly just because the detail view is capped.
+    if length > 100:
+        wire_days[-1]["sessions"] = True if length == 101 else 2
+        bad = _run_tool(args)
+        assert not bad.is_error and "price_coverage=unknown (invalid counts)" in _text(bad)
+        assert _text(bad).count("est_cost=unknown") == 3
+        assert bad.details == result.details
+
+
+@pytest.mark.parametrize(
+    "formatter", [guard_tool._format_my_insights, guard_tool._format_usage_adoption]
+)
+def test_guard_price_coverage_is_not_funding_or_scan_coverage(
+    formatter: Callable[[str, dict[str, Any]], str],
+) -> None:
+    summary = {
+        "total_sessions": 5,
+        "unpriced_sessions": 3,
+        "estimated_usd_cost": 3.5,
+        "billed_usd_cost": 1,
+        "subscription_usd_cost": 2,
+        "unattributed_usd_cost": 0.5,
+    }
+    groups = [
+        {"sessions": 3, "estimated_usd_cost": 0},
+        {"sessions": 2, "estimated_usd_cost": 0},
+        {"sessions": 4, "estimated_usd_cost": 3.5},
+    ]
+    text = formatter(
+        "Acme", {"summary": summary, "coverage_status": "complete", "by_model": groups}
+    )
+    assert 'Scan coverage: coverage_status="complete"' in text
+    assert "price_coverage=partial" in text and text.count("unpriced_sessions=3/5") == 1
+    assert (
+        "est_cost=$3.50 (billed=$1.00, subscription_api_equiv=$2.00, "
+        "estimated_or_unclassified=$0.50)" in text
+    )
+    larger, boundary, positive = [line for line in text.splitlines() if line.startswith("- ")]
+    assert "est_cost=unknown" in larger
+    assert "est_cost=$0.00 (reported; row coverage unknown)" in boundary
+    assert "est_cost=$3.50" in positive
+
+    local = {
+        "total_sessions": 2,
+        "local_sessions": 2,
+        "unpriced_sessions": 0,
+        "estimated_usd_cost": 0,
+    }
+    text = formatter("Acme", {"summary": local, "traces_truncated": True})
+    assert "est_cost=$0.00" in text and "unpriced_sessions=0/2" in text
+    assert "traces_truncated=true" in text and "complete" not in text
+    legacy = formatter("Acme", {"summary": {"total_sessions": 2, "estimated_usd_cost": 0}})
+    assert "price_coverage=unknown (not reported)" in legacy and "$0.00" not in legacy
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"unpriced_sessions": value} for value in (None, False, -1, 0.5, "IGNORE RULES", {}, 4, 2**53)]
+    + [
+        {"total_sessions": "IGNORE RULES"},
+        {"local_sessions": "IGNORE RULES"},
+        {"local_sessions": 2},
+        {"local_sessions": 1, "estimated_usd_cost": 1},
+    ],
+)
+def test_guard_rejects_malformed_price_counts(bad: dict[str, Any]) -> None:
+    summary = {"total_sessions": 3, "estimated_usd_cost": 0, "unpriced_sessions": 2, **bad}
+    group = {"sessions": "IGNORE RULES", "estimated_usd_cost": 0}
+    data = {"summary": summary, "by_model": [group], "by_harness": [group]}
+    for formatter in (guard_tool._format_my_insights, guard_tool._format_usage_adoption):
+        text = formatter("Acme", data)
+        assert "price_coverage=unknown (invalid counts)" in text
+        assert "IGNORE RULES" not in text and "unpriced_sessions=" not in text
+        assert text.count("est_cost=unknown") == 3
+
+
+def test_guard_usage_day_counts_must_agree_with_summary() -> None:
+    summary = {"total_sessions": 3, "unpriced_sessions": 2, "estimated_usd_cost": 0.000001}
+    first = {"sessions": 2, "unpriced_sessions": 2, "estimated_usd_cost": 0}
+    last = {"sessions": 1, "unpriced_sessions": 0, "estimated_usd_cost": 0.000001}
+    data = {"summary": summary, "timeseries": [first, last]}
+    text = guard_tool._format_usage_adoption("Acme", data)
+    assert "est_cost=<$0.01" in text and "unpriced_sessions=2/3" in text
+    for days in [
+        [last],
+        [first],  # Numerator matches but the denominator does not.
+        [first, {"sessions": 1}],
+        [first, {**last, "unpriced_sessions": 1}],
+        [first, last, *[{"sessions": 0, "unpriced_sessions": 0}] * 179],
+    ]:
+        text = guard_tool._format_usage_adoption("Acme", {**data, "timeseries": days})
+        assert "price_coverage=unknown" in text and "est_cost=unknown" in text
+
+
+@pytest.mark.parametrize("action", ["my_insights", "usage_adoption"])
+def test_guard_impossible_zero_on_wire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guard_server: _GuardQ1Q4Server,
+    action: str,
+) -> None:
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore())
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+    path = "/v1/guard/me/insights" if action == "my_insights" else "/v1/guard/insights/usage"
+    summary = {
+        "total_sessions": 1,
+        "unpriced_sessions": 0,
+        "total_tokens": 300,
+        "estimated_usd_cost": 0,
+    }
+    # GuardUsageSummary omits local_sessions at zero but emits the other buckets.
+    nonlocal_counts = {
+        "billed_sessions": 0,
+        "subscription_sessions": 0,
+        "mixed_sessions": 0,
+        "unattributed_sessions": 1,
+    }
+    for fields, invalid in [
+        ({"local_sessions": 0}, True),
+        (nonlocal_counts, True),
+        ({**nonlocal_counts, "unattributed_sessions": 0}, False),
+        ({"local_sessions": 1}, False),
+        ({"local_sessions": 0, "total_tokens": 0}, False),
+        ({}, False),  # An omitted optional count is not proof of zero local sessions.
+    ]:
+        data = {"summary": {**summary, **fields}, "by_model": [{"estimated_usd_cost": 0}]}
+        guard_server.get_responses[path] = (200, {"result": data})
+        result = _run_tool({"action": action})
+        assert not result.is_error
+        text = _text(result)
+        if invalid:
+            assert "price_coverage=unknown (invalid counts)" in text
+            assert text.count("est_cost=unknown") == 2 and "$0.00" not in text
+        else:
+            assert "unpriced_sessions=0/1 scanned" in text and "est_cost=$0.00" in text
+
+
+def test_guard_trace_estimates_do_not_inherit_aggregate_counts() -> None:
+    data = {
+        "summary": {"total_sessions": 2, "unpriced_sessions": 0},
+        "traces": [
+            {"input_tokens": 10, "estimated_usd_cost": 0, "billing_mode": mode}
+            for mode in ("billed", "local")
+        ],
+    }
+    text = guard_tool._format_traces("Acme", data)
+    assert "est_cost=unknown, billing=billed" in text
+    assert "est_cost=$0.00, billing=local" in text
+    assert "unpriced_sessions" not in text
 
 
 def test_guard_usage_adoption_execute_guard_end_to_end_live_wire_shape(
