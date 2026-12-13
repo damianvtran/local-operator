@@ -792,3 +792,135 @@ def test_an_overflowed_peer_reports_overflow_not_zero(tmp_path):
 
     assert net._owed({"ids": [], "overflow": True}) == "overflow"
     assert net._owed({"ids": ["a", "b"], "overflow": False}) == 2
+
+
+def test_triage_surfaces_read_only_stale_candidates_and_excludes_them_from_apply(tmp_path):
+    """Stale (>30d unverified, unpinned, uncalled/stale-recall) global facts surface read-only."""
+    import time
+
+    from local_operator import memory_triage
+
+    now = time.time()
+    ids = _seed_misrouted(tmp_path)
+    base_plan = memory_triage.plan(tmp_path)
+    base_fp = base_plan["fingerprint"]
+
+    store = _store(tmp_path)
+    old_unverified = store.put(
+        "global",
+        {
+            "title": "Old draft preference",
+            "body": "Prefer dark roast beans from local roaster.",
+            "created_at": now - 45 * 86400,
+        },
+    )
+    old_stale_recall = store.put(
+        "global",
+        {
+            "title": "Old dentist reminder",
+            "body": "Dentist clinic is on Queen Street.",
+            "created_at": now - 40 * 86400,
+        },
+    )
+    old_recent_recall = store.put(
+        "global",
+        {
+            "title": "Frequently used cafe",
+            "body": "Favourite cafe is on Lambton Quay.",
+            "created_at": now - 50 * 86400,
+        },
+    )
+    old_verified = store.put(
+        "global",
+        {
+            "title": "Verified personal address",
+            "body": "Lives in Auckland, New Zealand.",
+            "created_at": now - 60 * 86400,
+            "verified_at": now - 50 * 86400,
+        },
+    )
+    old_pinned = store.put(
+        "global",
+        {
+            "title": "Pinned emergency contact",
+            "body": "Emergency contact is Priya at home.",
+            "created_at": now - 60 * 86400,
+            "pinned": True,
+        },
+    )
+    recent_unverified = store.put(
+        "global",
+        {
+            "title": "Fresh personal note",
+            "body": "Pick up running shoes on Saturday.",
+            "created_at": now - 10 * 86400,
+        },
+    )
+
+    # First check BEFORE ``recall_stats`` exists at all: read-only plan must succeed
+    # without creating the table, and must safely tolerate a null ``created_at``.
+    with store.connection() as db:
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_stats'"
+        ).fetchone()
+    plan_no_stats = memory_triage.plan(tmp_path)
+    stale_ids_no_stats = {row["id"] for row in plan_no_stats["stale"]}
+    assert stale_ids_no_stats == {
+        old_unverified["id"],
+        old_stale_recall["id"],
+        old_recent_recall["id"],
+    }
+    assert old_verified["id"] not in stale_ids_no_stats
+    assert old_pinned["id"] not in stale_ids_no_stats
+    assert recent_unverified["id"] not in stale_ids_no_stats
+    # Adding non-work stale facts must NOT change the move-plan fingerprint!
+    assert plan_no_stats["fingerprint"] == base_fp
+
+    # Record recall telemetry: recent recall (3d ago) excludes the fact from stale;
+    # stale recall (20d ago) keeps it surfaced with its recall count.
+    store.begin_recall_turn("t1")
+    store.note_recall([old_stale_recall["id"], old_recent_recall["id"]])
+    with store.connection() as db:
+        db.execute(
+            "UPDATE recall_stats SET last_at=?, n=4 WHERE entity=?",
+            (now - 20 * 86400, old_stale_recall["id"]),
+        )
+        db.execute(
+            "UPDATE recall_stats SET last_at=?, n=2 WHERE entity=?",
+            (now - 3 * 86400, old_recent_recall["id"]),
+        )
+        # Also inject a row with ``created_at: null`` to prove null-safe handling.
+        row_fact = json.loads(
+            db.execute(
+                "SELECT fact FROM current WHERE entity_id=?", (recent_unverified["id"],)
+            ).fetchone()[0]
+        )
+        row_fact["created_at"] = None
+        db.execute(
+            "UPDATE current SET fact=? WHERE entity_id=?",
+            (json.dumps(row_fact), recent_unverified["id"]),
+        )
+        db.commit()
+
+    raw, failed, human = _cli(tmp_path, "triage --scope global")
+    assert not failed, raw
+    preview = json.loads(raw)
+    stale_by_id = {row["id"]: row for row in preview["stale"]}
+    assert set(stale_by_id) == {old_unverified["id"], old_stale_recall["id"]}
+    assert stale_by_id[old_unverified["id"]]["recalls"] == 0
+    assert stale_by_id[old_stale_recall["id"]]["recalls"] == 4
+    assert stale_by_id[old_unverified["id"]]["age_days"] >= 44
+    assert "Stale review candidates (unverified, >30d old):" in human
+    assert old_unverified["id"][:13] in human
+    assert "rec=4" in human
+    assert "forget --scope global --older-than 30d --unverified" in human
+    assert "--verified" in human
+
+    # Applying the triage plan moves ONLY the work-shaped facts and leaves stale facts intact.
+    raw_apply, failed_apply, _ = _cli(
+        tmp_path, f"triage --scope global --apply --expect {preview['fingerprint']}"
+    )
+    assert not failed_apply, raw_apply
+    assert store.show("global", old_unverified["id"])["status"] == "active"
+    assert store.show("global", old_stale_recall["id"])["status"] == "active"
+    assert ids["work1"] not in {item["id"] for item in store.inventory("global")["items"]}

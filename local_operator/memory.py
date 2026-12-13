@@ -17,6 +17,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -665,6 +666,12 @@ _DATED_WORK_LOG = re.compile(
     + r"[\s\S]{0,200}?\b\d{4}-\d{2}-\d{2}\b",
     re.I,
 )
+# Exact twin of ``_SESSION_SELF_REF`` for ephemeral scratchpad document handles
+# (12-hex id containing at least one a-f letter so plain 12-digit numbers store).
+_SCRATCHPAD_REF = re.compile(r"\bscratchpad\s+(?=[0-9a-f]*[a-f])[0-9a-f]{12}\b", re.I)
+# Numbered execution-lane incident notes ("Lane5 evidence loss #2", "lane 3 blocker");
+# requiring an attached digit keeps street names ("Miikan Lane") and prose ("other lanes") safe.
+_LANE_INCIDENT = re.compile(r"\blane\s*\d+\b[^.\n]{0,40}\b(?:evidence\s+loss|blocker|wip)\b", re.I)
 
 #: The closed vocabulary a refusal reports, one row per SHAPE. Splitting them is what
 #: lets a refusal name the shape that matched (`session-todo`, `hold-branch`) instead
@@ -685,6 +692,8 @@ _WORK_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("session-self-reference", _SESSION_SELF_REF),
     ("goal-statement", _GOAL_STATEMENT),
     ("dated-work-log", _DATED_WORK_LOG),
+    ("scratchpad-ref", _SCRATCHPAD_REF),
+    ("lane-incident", _LANE_INCIDENT),
 )
 
 
@@ -1377,6 +1386,71 @@ def suggestion_block(lines: str) -> str:
     return SUGGESTION_BLOCK_HEADER + lines + SUGGESTION_BLOCK_CLOSING
 
 
+#: Verbose attribution/date/meta preambles that crowd out the actual fact in
+#: ``<memory_suggestions>`` titles (e.g. ``Operator decision (2026-11-15, ...): ``,
+#: ``Damian (2026-11-23): ``, ``2026-10-24: ``). Genuine topic prefixes like
+#: ``Minerva QA: `` or ``Radient stack: `` do not match and stay untouched.
+_SUGGESTION_PREAMBLE_RE = re.compile(
+    r"^(?:"
+    r"\[?\d{4}-\d{2}-\d{2}\]?(?:\s*\([^)]{1,50}\))?"
+    r"|(?:operator|user)\s+(?:standing\s+)?(?:decision|directive|requirement|instruction|"
+    r"rule|preference|policy|note|ruling|permission|feedback)\b[^:]{0,65}"
+    r"|standing\s+(?:permission|directive|rule|instruction|policy|decision)\b[^:]{0,65}"
+    r"|(?:ruling|lesson(?:\s+learned)?)\b[^:]{0,65}"
+    r"|(?-i:[A-Z][a-z]{1,20})\s*\((?!v?\d+(?:\.\d+)*\))[^)]{2,60}\)"
+    r")\s*:\s*",
+    re.I,
+)
+
+
+def _clip_preview(text: str, limit: int) -> str:
+    """Clip suggestion preview text cleanly on a word boundary within ``limit`` chars."""
+    if len(text) <= limit:
+        return text
+    clipped = text[: limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    if len(clipped) < limit // 2:
+        clipped = text[: limit - 1].rstrip()
+    return clipped + "…"
+
+
+def _suggestion_preview(title: str, body: str) -> str:
+    """Render an informative suggestion preview without mutating stored titles.
+
+    Stored titles stay untouched (preserving write-time content-token deduplication
+    when ``body`` starts with ``title`` and improving already-stored facts). Three
+    cases:
+    1. Verbose attribution/date/meta preamble ending in ``:`` within the first 90
+       chars -> surface the substantive post-colon text from ``body`` (<=96 chars).
+    2. Short distinct label (<32 chars, not already a prefix of ``body``) -> pair
+       ``"{title} — {snippet}"`` (<=100 chars) so the agent sees the fact content.
+    3. Otherwise return ``title`` unchanged.
+    """
+    clean_title = " ".join(title.split()).strip()
+    clean_body = " ".join(body.split()).strip()
+    match = _SUGGESTION_PREAMBLE_RE.match(clean_title)
+    if match is not None and match.group(0).rfind(":") < 90:
+        body_match = _SUGGESTION_PREAMBLE_RE.match(clean_body)
+        if body_match is not None and body_match.group(0).rfind(":") < 90:
+            substantive = clean_body[body_match.end() :].strip()
+        elif clean_body:
+            substantive = clean_body
+        else:
+            substantive = clean_title[match.end() :].strip()
+        if not substantive:
+            substantive = clean_title[match.end() :].strip()
+        if substantive:
+            return _clip_preview(substantive, 96)
+        return title
+    if (
+        clean_title
+        and len(clean_title) < 32
+        and clean_body
+        and not clean_body.lower().startswith(clean_title.lower())
+    ):
+        return _clip_preview(f"{clean_title} — {clean_body}", 100)
+    return title
+
+
 def suggest_line(item: Mapping[str, Any]) -> str:
     """The single rendered line a suggestion actually costs on the wire.
 
@@ -1389,7 +1463,9 @@ def suggest_line(item: Mapping[str, Any]) -> str:
     silently crowded out the third relevant fact in every measured fixture.
     """
     captured = " (captured)" if item["status"] == "candidate" else ""
-    return f"- memory://{item['scope']}/{item['id']}: {json.dumps(item['title'])}{captured}\n"
+    label = item.get("preview") or item["title"]
+    encoded = json.dumps(label, ensure_ascii=False)
+    return f"- memory://{item['scope']}/{item['id']}: {encoded}{captured}\n"
 
 
 def _suggestion_key(fact: Mapping[str, Any]) -> str:
@@ -4775,20 +4851,77 @@ class MemoryStore:
                         terms.append(word)
         if not terms:
             return []
+        now = time.time()
+        pool_limit = max(limit * 5, 50)
         with self.connection() as db:
             match = " OR ".join('"' + term + '"' for term in terms)
+            # SQLite FTS5 ``bm25()`` is negative (more negative = better match), so
+            # scaling candidate rows by 0.72 softly demotes them without letting weak
+            # stated hits starve strong candidates out of the bounded rerank pool.
             rows = db.execute(
-                "SELECT c.entity_id,c.scope,c.op_id,c.fact FROM recall JOIN current c "
-                "ON c.entity_id=recall.entity_id WHERE recall MATCH ? AND "
-                f"{where} AND {_NOT_REPLACED_SQL} "
+                "SELECT c.entity_id,c.scope,c.op_id,c.fact,bm25(recall,0,4.0,2.0,1.0) "
+                "FROM recall JOIN current c ON c.entity_id=recall.entity_id "
+                f"WHERE recall MATCH ? AND {where} AND {_NOT_REPLACED_SQL} "
                 "AND (json_extract(c.fact,'$.expires_at') IS NULL "
                 "OR json_extract(c.fact,'$.expires_at')>?) "
                 "AND (?=0 OR json_extract(c.fact,'$.status')<>'disputed') "
-                "ORDER BY (json_extract(c.fact,'$.status')='candidate'), "
-                "bm25(recall,0,4,2,1),json_extract(c.fact,'$.created_at') DESC, "
-                "c.entity_id DESC LIMIT 10",
-                [match, *values, time.time(), int(suggest)],
+                "ORDER BY bm25(recall,0,4.0,2.0,1.0) * "
+                "(CASE WHEN json_extract(c.fact,'$.status')='candidate' THEN 0.72 ELSE 1.0 END), "
+                "json_extract(c.fact,'$.created_at') DESC, "
+                "c.entity_id DESC LIMIT ?",
+                [match, *values, now, int(suggest), pool_limit],
             ).fetchall()
+            # Read ``recall_stats`` ONLY when the side table already exists so a
+            # read-only search never materializes pages before a read is recorded.
+            recall_counts: dict[str, int] = {}
+            if rows:
+                has_stats = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_stats'"
+                ).fetchone()
+                if has_stats:
+                    ids = [row[0] for row in rows]
+                    placeholders = ",".join("?" for _ in ids)
+                    for ent, n_val in db.execute(
+                        f"SELECT entity, n FROM recall_stats WHERE entity IN ({placeholders})",
+                        ids,
+                    ).fetchall():
+                        recall_counts[str(ent)] = int(n_val or 0)
+            # Deterministic Python rerank over the <=100-row candidate pool combining
+            # lexical relevance, status/pin/verification authority, scope-aware
+            # recency, and a capped (+15%) recall boost so frequently suggested rows
+            # cannot drown out stronger BM25 matches.
+            ranked: list[tuple[float, float, str, Any, dict[str, Any]]] = []
+            for row in rows:
+                fact = json.loads(row[3])
+                if fact["expires_at"] is not None and fact["expires_at"] <= now:
+                    continue
+                if suggest and fact["status"] == "disputed":
+                    continue
+                rel = max(0.0, -float(row[4]))
+                bm25_norm = rel / (rel + 2.0)
+                status = fact.get("status")
+                status_mult = (
+                    1.0 if status == "active" else (0.72 if status == "candidate" else 0.65)
+                )
+                if fact.get("pinned"):
+                    status_mult *= 1.15
+                if fact.get("verified_at") is not None:
+                    status_mult *= 1.08
+                ts = max(
+                    float(fact.get("verified_at") or 0),
+                    float(fact.get("source_time") or 0),
+                    float(fact.get("created_at") or 0),
+                )
+                age_days = max(0.0, (now - ts) / 86400.0) if ts > 0 else 1e6
+                half_life = 30.0 if row[1] == "session" else 180.0
+                recency_boost = 1.0 + 0.20 * (0.5 ** (age_days / half_life))
+                recall_n = recall_counts.get(row[0], 0)
+                recall_boost = 1.0 + min(0.15, 0.05 * math.log1p(recall_n))
+                scope_mult = 1.05 if (scope is None and row[1] == "session") else 1.0
+                score = bm25_norm * status_mult * recency_boost * recall_boost * scope_mult
+                created_at = float(fact.get("created_at") or 0)
+                ranked.append((score, created_at, str(row[0]), row, fact))
+            ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
             result: list[dict[str, Any]] = []
             used = 0
             # The suggestion budget is the WHOLE emitted block, matching
@@ -4804,15 +4937,12 @@ class MemoryStore:
             seen: set[str] = set()
             # Document frequency is indexed, not an O(bank) Python pass. Ask FTS
             # itself for per-term matches so porter stemming cannot disagree.
-            authorized_count = db.execute(
-                f"SELECT count(*) FROM current WHERE {where}", values
-            ).fetchone()[0]
-            for row in rows:
-                fact = json.loads(row[3])
-                if fact["expires_at"] is not None and fact["expires_at"] <= time.time():
-                    continue
-                if suggest and fact["status"] == "disputed":
-                    continue
+            authorized_count = (
+                db.execute(f"SELECT count(*) FROM current WHERE {where}", values).fetchone()[0]
+                if suggest
+                else 0
+            )
+            for _score, _created_at, _entity_id, row, fact in ranked:
                 if suggest:
                     hits = []
                     specific = False
@@ -4846,7 +4976,9 @@ class MemoryStore:
                     "origin": origin_label(fact),
                     "untrusted": True,
                 }
-                if not suggest:
+                if suggest:
+                    item["preview"] = _suggestion_preview(fact["title"], fact["body"])
+                else:
                     item.update(
                         body=fact["body"],
                         source=fact["source"],

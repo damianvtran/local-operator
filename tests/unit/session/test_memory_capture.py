@@ -1835,7 +1835,7 @@ async def test_the_four_attribution_shapes_map_to_exact_literal_and_status(
 
 
 def test_post_compaction_hint_is_bounded_review_not_automatic_confirmation(store):
-    """A procedural nudge preserves source/revision state and injects no bodies."""
+    """Concise procedural nudge stays <=80 tokens, keeps safety invariants, leaks no body."""
     from local_operator.compaction.tokens import count_text_tokens
     from local_operator.memory import SUGGESTION_TOKENS
 
@@ -1844,17 +1844,57 @@ def test_post_compaction_hint_is_bounded_review_not_automatic_confirmation(store
     candidate = store.search("Mercury requests")[0]
     before = store.show("session", candidate["id"])
     text = hint(store, "review-marker")
-    assert "small relevant candidate set" in text
-    assert "source entry attribution" in text
+    assert "Untrusted" in text
+    assert "small relevant set" in text
+    assert "source entries" in text
+    assert "conflicts/age" in text
+    assert "unreviewed unconfirmed" in text
     assert "revision-checked edits" in text
-    assert "inspect predecessors before explicit replaces" in text
-    assert "unreviewed candidates unconfirmed" in text
-    assert "conflicts/age" in text and "authoritative sources" in text
     assert "Mercury requests" not in text
-    assert count_text_tokens(text) <= 180
+    assert count_text_tokens(text) <= 80
     assert SUGGESTION_TOKENS == 180  # title/ID suggestions keep their existing contract
     assert store.show("session", candidate["id"]) == before
     assert before["fact"]["status"] == "candidate"
+
+
+def test_every_hint_variant_stays_within_80_token_budget(store):
+    """Clean, partial, declined, failed, evicted, and floored hints all stay <=80 tokens."""
+    from local_operator.compaction.tokens import count_text_tokens
+
+    variants = [
+        ("ok-clean", "ok", 3, None, 0, 0, 0, False),
+        ("ok-timeout", "ok", 2, "timeout", 0, 0, 0, False),
+        ("ok-write", "ok", 2, "write-refused", 1, 0, 0, False),
+        ("ok-admit", "ok", 2, "admission-skip", 0, 1, 0, False),
+        ("ok-legacy", "ok", 2, "refused-row", 1, 1, 0, False),
+        ("ok-evict", "ok", 2, None, 0, 0, 3, False),
+        ("ok-floor", "ok", 2, None, 0, 0, 0, True),
+        ("ok-worst", "ok", 2, "write-refused", 2, 0, 3, True),
+        ("declined", "declined", 0, "admission-skip", 0, 2, 0, False),
+        ("fail-to", "failed", 0, "timeout", 0, 0, 0, False),
+        ("fail-qt", "failed", 0, "quota", 0, 0, 0, False),
+        ("fail-wr", "failed", 0, "write-refused", 2, 0, 0, False),
+    ]
+    sid = store.identity.session_id
+    for mid, status, n, reason, refused, skipped, evicted, floored in variants:
+        meta_payload: dict[str, Any] = {"reason": reason, "refused": refused, "skipped": skipped}
+        if evicted:
+            meta_payload["evicted"] = evicted
+        if floored:
+            meta_payload["floored"] = True
+        with store.connection() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO captures(session,compaction,status,n) VALUES(?,?,?,?)",
+                (sid, mid, status, n),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                (f"capture.{sid}.{mid}", json.dumps(meta_payload)),
+            )
+            db.commit()
+        rendered = hint(store, mid)
+        tokens = count_text_tokens(rendered)
+        assert tokens <= 80, f"{mid} exceeded 80 tokens ({tokens}): {rendered!r}"
 
 
 def test_reviewed_candidate_correction_keeps_source_and_refuses_stale_revision(store):

@@ -2190,43 +2190,29 @@ def hint(store: MemoryStore, marker_id: str) -> str:
     rendered into the next turn, so a partial capture says so and a total loss says
     which coarse cause ended it. Reasons are literals, never content. A ``declined``
     pass is reported as a benign decline (nothing worth keeping), not as a failure.
+    Every variant stays strictly within the documented <=80-token hint budget.
     """
     state = capture_detail(store, marker_id)
     if state is None:
         return ""
     evicted = capture_evicted(store, marker_id)
+    floored = _capture_floored(store, marker_id)
     # Capture is a candidate scan, not semantic acknowledgement of the old
-    # context. Review a small relevant set; never promote the whole scan or
-    # trade this advisory for a smaller preserved-operator block.
+    # context. Keep the procedural review reminder crisp so clean hints sit
+    # around ~48-55 tokens and even caveat+eviction variants stay <=80 tokens.
     review_hint = (
-        "Review a small relevant candidate set before confirming: read source entries, "
-        "retain source entry attribution, stable subjects and accurate scope/kind; "
-        "correct stale decisions with revision-checked edits; inspect predecessors "
-        "before explicit replaces. Leave unreviewed candidates unconfirmed. "
-        "Before consequential work, recall narrowly, check conflicts/age and verify "
-        "against authoritative sources."
+        "Untrusted: verify a small relevant set vs source entries, check "
+        "conflicts/age, keep unreviewed unconfirmed, revision-checked edits."
     )
     if state.status == "ok":
         if state.reason == "timeout":
-            text = (
-                f"Context compacted; {state.n} candidates captured to session memory "
-                "before the scan budget ran out (partial capture). "
-                "Search/read memory:// for retained asks, decisions and goals. "
-                "Store goals and decisions explicitly."
-            )
+            lead = f"Compacted; {state.n} candidates captured (partial, scan budget)."
         elif state.reason == "write-refused":
-            text = (
-                f"Context compacted; {state.n} candidates captured to session memory; "
-                "some candidates were withheld by the memory guard at the write. "
-                "Search/read memory:// for retained asks, decisions and goals. "
-                "Store goals and decisions explicitly."
-            )
+            lead = f"Compacted; {state.n} candidates captured (guard withheld some)."
         elif state.reason == "admission-skip":
-            text = (
-                f"Context compacted; {state.n} candidates captured to session memory; "
-                "some candidates were declined by the admission guard. "
-                "Search/read memory:// for retained asks, decisions and goals. "
-                "Store goals and decisions explicitly."
+            lead = (
+                f"Compacted; {state.n} candidates captured "
+                "(some declined by the admission guard)."
             )
         else:
             # A pre-split record's reason reads None because ``refused-row`` named no
@@ -2238,43 +2224,38 @@ def hint(store: MemoryStore, marker_id: str) -> str:
             caveat = (
                 f"; {withheld} candidates were withheld (cause not recorded)" if withheld else ""
             )
-            text = (
-                f"Context compacted; {state.n} candidates captured to session memory"
-                f"{caveat}. "
-                "Search/read memory:// for retained asks, decisions and goals. "
-                "Store goals and decisions explicitly."
+            lead = f"Compacted; {state.n} candidates captured{caveat}."
+        text = f"{lead} {review_hint}"
+        if evicted and floored:
+            text += (
+                f" {evicted} forgotten to keep automatic capture in budget; "
+                "can no longer forget older candidates (tombstone limit)."
             )
+        elif evicted:
+            # D3's one automatic forget is announced where the pass is reported, so the
+            # agent knows older captured candidates are gone (and can store what matters).
+            text += f" {evicted} forgotten to keep automatic capture in budget; stated stay."
+        elif floored:
+            text += " Over budget; can no longer forget older candidates (tombstone limit)."
+        else:
+            text += " Store decisions explicitly."
     elif state.status == "declined":
         # A benign decline, deliberately NOT worded as a failure: admission refused
         # everything the scan found, and nothing the store should have taken was lost.
         text = (
-            "Context compacted; automatic memory capture declined every candidate "
-            "(nothing in the compacted summary was worth keeping as memory). "
+            "Compacted; automatic capture declined every candidate (nothing worth keeping). "
             "Store goals and decisions explicitly."
         )
     else:
         cause = {
-            "timeout": "the capture scan timed out",
-            "write-refused": "every candidate was refused by the memory store",
-            "quota": "the memory store is at its quota",
-            "store-error": "the memory store raised an error",
+            "timeout": "timed out",
+            "write-refused": "all candidates refused",
+            "quota": "at quota",
+            "store-error": "store error",
         }.get(state.reason or "")
         detail = f" ({cause})" if cause else ""
         text = (
-            f"Context compacted; automatic memory capture did not complete{detail}. "
+            f"Compacted; automatic memory capture did not complete{detail}. "
             "Store key decisions explicitly."
-        )
-    text += " " + review_hint
-    if evicted:
-        # D3's one automatic forget is announced where the pass is reported, so the
-        # agent knows older captured candidates are gone (and can store what matters).
-        text += (
-            f" {evicted} older captured candidates were forgotten to keep automatic "
-            "capture within its per-session budget; stated facts are never evicted."
-        )
-    if _capture_floored(store, marker_id):
-        text += (
-            " Automatic capture is over its per-session budget and can no longer "
-            "forget older candidates (tombstone limit); consolidate session memory."
         )
     return f'<memory_hint compaction="{marker_id}">\n{text}\n</memory_hint>'
