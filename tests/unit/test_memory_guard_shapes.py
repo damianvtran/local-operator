@@ -724,6 +724,86 @@ def _every_path_refusals(text: str) -> tuple[bool, ...]:
     return (*_verdicts(text), reported)
 
 
+PAGE_ID = HEX40[:32]
+WORK_REFERENCES = [
+    f"verified #42 {HEX40} patch, tested staging",
+    f"PR #42, head {HEX40}, base {UNRELATED_HEX}",
+    f"QA passed at head {HEX40}.",
+    f"PR #42 merged at {HEX40}",
+    f"PR #42 merged into origin/main at {HEX40}",
+    f"#42 pushed at {HEX40}",
+    f"remediation {HEX40} pushed",
+    f"MR !42 tested, source {HEX40}, merged as {UNRELATED_HEX}",
+    f"(bcv_{PAGE_ID}) and `bcmsg_{PAGE_ID}`",
+    f"<https://app.notion.com/p/{PAGE_ID}>",
+    f"Notion {PAGE_ID}",
+    f"… verified #42 {HEX40} patch, head {UNRELATED_HEX} … bcmsg_{PAGE_ID}",
+]
+
+
+@pytest.mark.parametrize("text", WORK_REFERENCES)
+def test_work_references_are_local_to_one_run(text):
+    assert _every_path_refusals(text) == (False,) * 7
+    # A valid locator must not license an unrelated run, even in the same clause.
+    mixed = f"{text} and also {DIGEST64}"
+    assert _every_path_refusals(mixed) == (True,) * 7
+    kept, raw, masked = retained_arguments("memory", {"op": "store", "text": mixed})
+    assert masked and DIGEST64 not in json.dumps(kept) and DIGEST64 not in (raw or "")
+    assert refused(text, field="deploy_token")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"#42 {HEX40}",
+        f"verified #42 {HEX40} patchwork",
+        f"#42 uploaded at {HEX40}",
+        f"merged at {HEX40}",
+        f"pushed at {HEX40}",
+        f"remediation {HEX40} pushed-back",
+        f"base {HEX40}",
+        f"source {HEX40}, merged",
+        f"!42 /source {HEX40}, merged",
+        f"!42 shipped. source {HEX40}, merged",
+        f"!42 source {HEX40}, mergedness",
+        f"head={HEX40}",
+        f"ahead {HEX40}",
+        f"head {HEX40}-tail",
+        f"head {PAGE_ID}",
+        f"head {DIGEST64}",
+        f"head {ALNUM40}",
+        f"PR #42 merged at {SYNTH_GITHUB}",
+        f"head {HEX40} and SSN 123-45-6789",
+        f"head {HEX40} and docs/.env",
+        f"api key for PR #42 merged at {HEX40}",
+        f"t\u043eken head {HEX40}",
+        f"head {HEX40[:10]}\u200b{HEX40[10:]}",
+        f"Notion {HEX40}",
+        f"bcv_{PAGE_ID.upper()}",
+        f"bcmsg_{HEX40}",
+        f"BCV_{PAGE_ID}",
+        f"prefix_bcv_{PAGE_ID}",
+        f"bcv_{PAGE_ID}_tail",
+        f"secret bcmsg_{PAGE_ID}",
+        f"b\u0441v_{PAGE_ID}",
+        f"https://example.invalid/bcv_{PAGE_ID}",
+        f"https://example.invalid/p/{PAGE_ID}",
+        f"https://example.invalid/https://app.notion.com/p/{PAGE_ID}",
+        f"https://app.not\u0456on.com/p/{PAGE_ID}",
+        f"https://app.notion.com/p/{PAGE_ID}/file",
+        f"https://app.notion.com/p/{PAGE_ID}?code=1",
+        f"https://app.notion.com/p/{PAGE_ID}.env",
+        f"https://example.invalid/?u=https://app.notion.com/p/{PAGE_ID}",
+        f"https://example.invalid/?u=(https://app.notion.com/p/{PAGE_ID})",
+        f"https://app.notion.com.evil.invalid/p/{PAGE_ID}",
+        f"https://example.invalid/(bcv_{PAGE_ID})",
+        f"token https://app.notion.com/p/{PAGE_ID}",
+    ],
+)
+def test_work_reference_lookalikes_and_sensitive_neighbours_are_refused(text):
+    assert _every_path_refusals(text) == (True,) * 7
+
+
 @pytest.mark.parametrize("text", PUBLIC_URL_LOCATORS)
 def test_public_url_locators_store_on_every_path(text):
     assert _every_path_refusals(text) == (False,) * 7, text

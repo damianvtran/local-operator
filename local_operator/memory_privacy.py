@@ -9,7 +9,7 @@ No general redaction policy changes for non-memory calls live here.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, NamedTuple
 
 
 def is_memory(name: str, arguments: Any) -> bool:
@@ -203,8 +203,13 @@ def _raw_is_sound(name: str, raw: str | None) -> bool:
     return name != "memory" or valid_memory_tool_arguments(decoded)
 
 
-def refusal_message(name: str, arguments: Any, raw: str | None = None) -> str | None:
-    """The value-free reason this memory call is refused, or None when it is not.
+class MemoryRefusal(NamedTuple):
+    message: str
+    sensitive_write: bool
+
+
+def plan_refusal(name: str, arguments: Any, raw: str | None = None) -> MemoryRefusal | None:
+    """Classify at the guard, not from tool text or a redacted argument copy.
 
     ``SensitiveValueError`` names field, kind and character span so the agent can fix
     the call. Other refusals (unparseable/invalid shape, size cap) keep the generic
@@ -217,10 +222,22 @@ def refusal_message(name: str, arguments: Any, raw: str | None = None) -> str | 
     try:
         _check(name, arguments, raw)
     except SensitiveValueError as exc:
-        return str(exc)
+        # _check has validated the memory contract; is_memory checked the path.
+        write = (name == "memory" and arguments["op"] == "store") or (
+            name in ("write", "edit") and arguments["path"].strip().lower().startswith("memory://")
+        )
+        return MemoryRefusal(str(exc), write)
     except MemoryError:
-        return "Sensitive value refused. Use lop secret; memory may hold its NAME only."
+        return MemoryRefusal(
+            "Sensitive value refused. Use lop secret; memory may hold its NAME only.", False
+        )
     return None
+
+
+def refusal_message(name: str, arguments: Any, raw: str | None = None) -> str | None:
+    """Value-free diagnostic for callers that only need the text."""
+    refusal = plan_refusal(name, arguments, raw)
+    return refusal.message if refusal else None
 
 
 def retained_arguments(
