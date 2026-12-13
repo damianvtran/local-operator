@@ -426,7 +426,8 @@ async def test_plain_own_checkout_holds_unverified_payload(
     # failed; an ignored-only hold must not read like unpushed work.
     text = result.text
     assert report.builtin_text == text, report.render()
-    assert PRESERVATION_TAIL in text
+    if payload != "tracked-deletion":
+        assert PRESERVATION_TAIL in text
     if payload == "ignored":
         assert "1 ignored entry the guard cannot prove regenerable" in text
         assert "ignored files (build output, caches, environments)" in text
@@ -434,7 +435,11 @@ async def test_plain_own_checkout_holds_unverified_payload(
         assert "commit or stash" not in text and "push commits" not in text
         assert ".env" not in text  # counted, never listed
     elif payload == "tracked-deletion":
-        assert "tracked deletions remain" in text
+        assert "tracked deletions remain; plain Git refuses a dirty checkout" in text
+        assert "Do not ask for approval or re-issue the plain removal" in text
+        assert "read-only `preview_tool_call` to assess a separate" in text
+        assert "A preview is not authority to execute or to lift this refusal" in text
+        assert "identical call before asking" not in text
         assert (home / "preserved-a.txt").read_text() == "a\n"
     else:
         assert "Git cleanliness could not be verified" in text

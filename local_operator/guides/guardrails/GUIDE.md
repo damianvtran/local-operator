@@ -70,9 +70,26 @@ writing no operand or supplying another operand that remains in the argument lis
   `for` loops (`for d in ~/Library/Caches/*; do rm -rf "$d"; done`,
   `for wt in ~/repo/.worktrees/*; do rm -rf "$wt/target"; done`).
 - **Own creations** (this session, its parents or its subagents): remove by
-  exact path (`git worktree remove <exact path>`, or `--force` for an own
-  detached worktree under `.worktrees/`). Never ask the operator about your own
-  worktrees or scratch.
+  exact path. Never ask the operator to remove your own worktrees or scratch.
+  Keep the creator's existing detached-scratch policy separate from recovery
+  delegated to a child: a child can prove recovery for an idle ancestor's
+  exact registered, detached checkout under the primary repo's `.worktrees/`
+  only with unstaged tracked deletions (` D `) of files actually absent, no
+  other edits or unverified payload, and HEAD verified on origin. A known
+  cache name (such as `.next` or `.pnpm-store`) alone does not verify its
+  contents. Lineage proves who created the checkout, not permission to
+  remove it while that creator or any in-tree holder is active.
+- **When tracked deletions remain:** plain Git refuses a dirty
+  checkout even with approval. Status does not prove what caused the deletions.
+  Do not ask, reissue the refused call, add force to it, or switch tools. After
+  verifying the exact path, Git registration, ownership, idleness and payload,
+  you can use read-only `preview_tool_call` on a separate recovery plan:
+  `git -C <primary-repo> worktree remove --force -- <absolute-path>`.
+  A preview is evidence, not authority to execute or lift a refusal. Stop on
+  unresolved facts, staged/mixed changes, foreign ownership, active holders,
+  locks, pending Git operations or an open PR/MR. Send unexpected holds on
+  your own worktree to the guardrails session with the exact facts rather
+  than asking the operator.
 - **Finished idle linked worktrees** (any creator): plain `git worktree remove <path>`
   (no `--force`) is LOW when the worktree has zero tracked/untracked changes,
   no open PR, no live owner/cwd holder, and its branch is merged on origin
