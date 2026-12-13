@@ -62095,12 +62095,12 @@ class OperatorApp(App[None]):
         command = primary_slash_name(command)
         if command == "context":
             return self._context_slash_result(SlashResult)
-        if command == "goal-edit":
+        if command.startswith("goal-"):
             # Desktop can be attached to a terminal-owned session, too. Never
-            # edit a viewer facade or offer this wire verb in the slash picker.
-            from local_operator.session.goal import goal_edit_result
+            # mutate a viewer facade or offer these verbs in the slash picker.
+            from local_operator.session.goal import goal_control_result
 
-            return goal_edit_result(self._goal_record(), args)
+            return goal_control_result(self._goal_record(), command, args)
         if command == "goal":
             return self._goal_slash_result(args, SlashResult)
         if command == "rename":

@@ -809,3 +809,90 @@ async def test_goal_edit_rejects_same_text_rearm_invalid_objectives_and_cleared_
     finally:
         await handle.dispose()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [False, True])
+async def test_goal_controls_compare_on_owner_after_an_intervening_write(tmp_path, terminal):
+    from local_operator.tui.app import OperatorApp
+
+    session = make_owner_session(tmp_path / "syntheticgoal", JudgeStream([]))
+    handle = make_handle(session)
+
+    async def factory():
+        return session
+
+    if terminal:
+        app = OperatorApp(factory)
+        app._session = session
+        route = app.run_slash_authoritative
+    else:
+        route = handle.run_slash_authoritative
+
+    async def act(verb, revision, **kwargs):
+        args = json.dumps({"expected_revision": revision, **kwargs})
+        reply = await route("goal-" + verb, args, consumers={"goal_set"})
+        return reply["data"]
+
+    try:
+        vacant = session.frontend_state.goal_control_revision
+        assert vacant
+        changed = {"code": "goal_changed"}
+        for text in ["done", "--bad", " ", "x" * 2001]:
+            assert await act("start", vacant, text=text) == {"code": "goal_invalid"}
+        session.arm_goal("First")
+        assert await act("start", vacant, text="Stale") == changed
+        first = session.frontend_state.goal_control_revision
+        assert first and session.edit_goal("Second", expected_revision=first)
+        for verb in ["stop", "finish"]:
+            assert await act(verb, first) == changed
+        assert session.goal == "Second" and session.history_view() == []
+        second = session.frontend_state.goal_control_revision
+        assert await act("dismiss", second) == changed
+        assert await act("finish", second) == {"type": "goal_done"}
+        assert await act("stop", second) == changed  # same token, different status
+        session.arm_goal("Another")
+        session.mark_goal_done()
+        assert await act("dismiss", second) == changed
+        assert session.goal == "Another"
+        assert await act("dismiss", session.goal_token) == {"type": "goal_dismissed"}
+        assert await act("start", vacant, text="Replayed") == changed
+        empty = session.frontend_state.goal_control_revision
+        assert await act("start", empty, text=" New ") == {
+            "type": "goal_set",
+            "stored": "New",
+            "request": "New",
+        }
+        assert await act("start", empty, text="New") == changed
+        assert await act("stop", session.goal_token) == {"type": "goal_cleared"}
+        assert await act("start", empty, text="New") == changed
+        assert not session.goal and not _user_rows(session)
+        assert [r["text"] for r in session.history_view()] == ["Another", "Second"]
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_goal_edit_migrates_attachment_only_goal_without_settling(tmp_path):
+    from local_operator.resume import read_goal_record, write_session_attachment
+
+    directory = tmp_path / "syntheticgoal"
+    directory.mkdir()
+    write_session_attachment(directory, team="", agent="", goal="Migrate ledger")
+    session = make_owner_session(directory, JudgeStream([]))
+    handle = make_handle(session)
+    try:
+        frame = session.frontend_state
+        assert frame.goal_status == "active" and frame.goal_edit_revision == session.goal_token
+        assert frame.goal_control_revision == frame.goal_edit_revision
+        args = json.dumps({"text": "Review ledger", "expected_revision": frame.goal_edit_revision})
+        receipt = await handle.run_slash_authoritative("goal-edit", args)
+        assert receipt["data"] == {"type": "goal_edited"}
+        record = read_goal_record(directory)
+        assert record and record["status"] == session.goal_status == "active"
+        assert record["goal"] == "Review ledger" and not record["created_at"]
+        assert not session.history_view() and not _user_rows(session)
+    finally:
+        await handle.dispose()
+        await session.dispose()

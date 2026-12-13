@@ -10637,10 +10637,10 @@ class ServingSessionHandle(SessionHandle):
             return await self._mcp_slash(session, args, SlashResult, locality)
         if command == "model":
             return await self._model_slash(session, args, SlashResult)
-        if command == "goal-edit":
-            from local_operator.session.goal import goal_edit_result
+        if command.startswith("goal-"):
+            from local_operator.session.goal import goal_control_result
 
-            result = goal_edit_result(session, args)
+            result = goal_control_result(session, command, args)
             if result.kind != "error":
                 self._notify()
             return result

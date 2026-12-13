@@ -1330,3 +1330,36 @@ async def test_private_goal_edit_uses_command_receipts_but_never_submits(desktop
         response = await client.post(url, json={**body, **invalid})
         assert response.status_code == 422
     assert len(remote.routed) == 2 and not remote.admissions
+
+
+@pytest.mark.asyncio
+async def test_private_goal_start_uses_existing_admission_and_replays_once(desktop):
+    client, remote, _bridge = desktop
+    url = f"/v1/desktop/sessions/{SESSION}/commands"
+    args = json.dumps({"expected_revision": "vacant", "text": "Review ledger"})
+    body = {"request_id": REQUEST_ID, "command": "goal-start", "args": args}
+    remote.receipt = _goal_set_receipt("Review ledger")
+    for _ in range(2):
+        response = await client.post(url, json=body)
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["command"] == "goal-start"
+        assert result["result"]["admission"]["status"] == "admitted"
+    assert remote.routed == [("goal-start", args)]
+    assert remote.admissions == [("Review ledger", REQUEST_ID)]
+
+    for receipt in [
+        {"kind": "noop"},
+        {"kind": "error", "data": {"code": "goal_changed"}},
+        _goal_set_receipt("Wrong request"),
+        {**_goal_set_receipt("Review ledger"), "kind": "error"},
+    ]:
+        remote.receipt = receipt
+        response = await client.post(url, json={**body, "request_id": str(uuid.uuid4())})
+        assert response.json()["result"]["result"]["kind"] == "error"
+    for command in ["goal-finish", "goal-stop", "goal-dismiss"]:
+        remote.receipt = _goal_set_receipt("Unexpected turn")
+        data = {"command": command, "args": json.dumps({"expected_revision": "active"})}
+        response = await client.post(url, json={**data, "request_id": str(uuid.uuid4())})
+        assert response.json()["result"]["result"]["kind"] == "error"
+    assert remote.admissions == [("Review ledger", REQUEST_ID)]

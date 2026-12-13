@@ -10485,6 +10485,17 @@ class Session:
         return self._goal_state.token
 
     @property
+    def goal_control_revision(self) -> str | None:
+        """Live owner only. Do not mint a judge token for empty or settled slots."""
+        holder = self._goal_state
+        if not holder.text:
+            return None if holder.status else holder.vacant_revision
+        if holder.status == "done":
+            # Pre-token records can still have a finished chip to dismiss.
+            return holder.token or holder.vacant_revision
+        return holder.token or None
+
+    @property
     def goal_turn_serial(self) -> int:
         """The monotone turn counter (``_generation``) a host reads for the judge.
 
