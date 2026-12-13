@@ -1356,9 +1356,9 @@ def _monitor_still_due(config_dir: Path, session_id: str, now_ms: int | None) ->
     entry = monitor_store.read_entry(config_dir, session_id)
     if entry is None or monitor_store.is_held(entry):
         return False
-    rows = monitor_store.effective_rows(config_dir, session_id, entry, include_health=False)
-    # A monitor can expire while the worker waits for a thread or reads the
-    # store. Only an explicit diagnostic clock should precede that wait.
+    # The iterator reads counters lazily. Finish that I/O before sampling the
+    # live clock: a monitor can expire while the worker waits or reads the store.
+    rows = list(monitor_store.effective_rows(config_dir, session_id, entry, include_health=False))
     checked_at_ms = int(time.time() * 1000) if now_ms is None else now_ms
     return any(
         due <= checked_at_ms for due, _ in _armed_monitor_dues({"monitors": rows}, checked_at_ms)

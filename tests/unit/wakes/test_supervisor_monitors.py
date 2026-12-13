@@ -673,22 +673,24 @@ async def test_monitor_boot_rechecks_expiry_after_the_worker_reads_current_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session_id = "expiring-monitor"
-    _arm(tmp_path, session_id, index_due=NOW_MS - 1, until_at=NOW_MS + 1_000)
+    due = NOW_MS - 1
+    _arm(tmp_path, session_id, index_due=due, counters_due=due, until_at=NOW_MS + 1_000)
     wall = NOW_MS / 1000
     rechecking = False
     rechecked_at: list[float] = []
     launched: list[str] = []
     real_to_thread = asyncio.to_thread
-    real_effective_rows = monitor_store.effective_rows
+    real_read_counters = monitor_state.read_counters
 
-    def effective_rows(*args: Any, **kwargs: Any) -> Any:
+    def read_counters(config_dir: Path, sid: str, monitor_id: str) -> dict[str, Any] | None:
         nonlocal wall
-        rows = real_effective_rows(*args, **kwargs)
+        counters = real_read_counters(config_dir, sid, monitor_id)
         if rechecking:
+            # Counter I/O happens during iteration, not when effective_rows is called.
             if advance_on == "store-read":
                 wall += 10
             rechecked_at.append(wall)
-        return rows
+        return counters
 
     async def to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
         nonlocal rechecking, wall
@@ -710,7 +712,7 @@ async def test_monitor_boot_rechecks_expiry_after_the_worker_reads_current_rows(
     monkeypatch.setattr(sup, "_parked_monitors_quiet", _not_quiet)
     monkeypatch.setattr(sup, "_has_live_runtime", _no_live_owner)
     monkeypatch.setattr(sup, "wedged_runtime", lambda *_args: None)
-    monkeypatch.setattr(monitor_store, "effective_rows", effective_rows)
+    monkeypatch.setattr(monitor_state, "read_counters", read_counters)
     monkeypatch.setattr(asyncio, "to_thread", to_thread)
     monkeypatch.setattr("local_operator.session.runtime.launch.engage_runtime", launch)
 
