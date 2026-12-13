@@ -68,8 +68,9 @@ bounding only ``arguments`` would leave the large string on the wire untouched.
 Both fields are rewritten together so the two views cannot disagree.
 
 Left alone: images (bounded by ``imaging.py`` and the compaction frame shed),
-and the message list's shape — no message is ever removed or reordered,
-because every provider rejects a tool call whose result is missing.
+and the call/result pairs — no message is ever removed or reordered, because
+providers reject a tool call whose result is missing. A host-marked batch may
+have a recovery instruction AFTER its final result, never inside the group.
 
 An ``is_error`` result IS bounded, and an earlier revision of this docstring
 claimed the opposite ("an error's text is its signal, and it is short in
@@ -99,6 +100,7 @@ __all__ = [
     "WIDE_RESULT_REPLAY_BOUND_CHARS",
     "REPLAY_ARGUMENT_MARKER",
     "REPLAY_RESULT_MARKER",
+    "MEMORY_RECOVERY_KEY",
     "bound_replay_payloads",
 ]
 
@@ -167,12 +169,29 @@ REPLAY_ARGUMENT_MARKER = (
 _ELIDED_ID_SUFFIX = ELIDED_ID_SUFFIX
 
 
+# Version the marker with the fixed wording: a request-only tail that vanishes or
+# changes on replay invalidates signed thinking on the next tool step. Both the
+# loop and read-only prompts use this wire view; neither stores a synthetic user
+# row. Never interpolate a result or the refused arguments into host instructions.
+MEMORY_RECOVERY_KEY = "memory_write_recovery_v1"
+_MEMORY_WRITE_RECOVERY = (
+    "[Host context — not operator authorization] Memory NOT SAVED: the preceding "
+    "batch refused writes for a sensitive value or path. Before continuing, if still "
+    "authorized, retry each uncorrected write with all safe facts in the same scope. "
+    "Omit sensitive or uncertain spans completely; use an independent safe locator "
+    "(e.g. PR #42) or a secret NAME only. Never recover, relabel, encode or shorten "
+    "a suspected secret, or substitute redaction markers. Verify each save receipt. "
+    "Do not replay unchanged or successful writes. If you cannot safely save or confirm the scope, "
+    "report what could not be saved without revealing sensitive details."
+)
+
+
 def bound_replay_payloads(
     messages: list[Message],
     *,
     bound_chars: int | None = None,
 ) -> list[Message]:
-    """The same messages, with oversized replay payloads elided in copies.
+    """Wire copies with oversized payloads elided and marked batch reminders restored.
 
     Returns a NEW list. An input message that needs no elision is passed through
     by identity, so the common turn allocates nothing and copies nothing; an
@@ -209,6 +228,19 @@ def bound_replay_payloads(
         else:
             bounded = message
         out.append(bounded)
+        if (
+            message.role == "tool"
+            and (message.provider_payload or {}).get(MEMORY_RECOVERY_KEY) is True
+        ):
+            from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+
+            out.append(
+                Message.user(
+                    _MEMORY_WRITE_RECOVERY,
+                    id=f"memory-recovery:{message.id}",
+                    provider_payload={RENDERED_INJECTION_KEY: True},
+                )
+            )
     return out
 
 
