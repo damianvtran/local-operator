@@ -697,6 +697,16 @@ class ChatGPTAdapter:
                 stack.callback(os.close, fd)
             yield fd
 
+    def probe(self) -> SourceInfo:
+        # Probe names only. Access errors are unknown, not presence or absence.
+        # Never expose an absolute config path in Settings.
+        try:
+            with self._open_inbox() as inbox:
+                found = any(_ARCHIVE.fullmatch(name) for name in os.listdir(inbox))
+        except FileNotFoundError:
+            found = False
+        return SourceInfo("chatgpt", "ChatGPT", Path(*_INBOX), found)
+
     def detect(self) -> SourceInfo:
         return self.scan(snapshot_ids=set()).info
 
