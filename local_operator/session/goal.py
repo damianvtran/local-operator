@@ -16,6 +16,7 @@ cache prefix while keeping the newest goal authoritative.
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -243,6 +244,36 @@ GOAL_RECORD_OWNER_REFUSAL = (
     "the goal record belongs to the session's owner — "
     "/goal --clear, --done, --dismiss and --history run there"
 )
+
+
+def goal_edit_result(session: Any, args: str) -> Any:
+    """The desktop's private command, shared by terminal and detached owners.
+
+    Keep this out of the slash vocabulary: an older owner treats unknown
+    arguments to /goal as a new objective and submits them as a user turn.
+    Neither request text nor a consumable action belongs in this receipt.
+    """
+    from local_operator.session.frontend_state import SlashResult
+
+    try:
+        payload = json.loads(args)
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict) or payload.keys() != {"expected_revision", "text"}:
+        return SlashResult(kind="error", data={"code": "goal_invalid"})
+    revision, text = payload["expected_revision"], payload["text"]
+    if not isinstance(revision, str) or not isinstance(text, str):
+        return SlashResult(kind="error", data={"code": "goal_invalid"})
+    edit = getattr(session, "edit_goal", None)
+    if not callable(edit):
+        return SlashResult(kind="error", data={"code": "goal_edit_unavailable"})
+    try:
+        applied = edit(text, expected_revision=revision)
+    except ValueError:
+        return SlashResult(kind="error", data={"code": "goal_invalid"})
+    if not applied:
+        return SlashResult(kind="error", data={"code": "goal_changed"})
+    return SlashResult(data={"type": "goal_edited"})
 
 
 def goal_report(text: str, status: str) -> str:
@@ -717,6 +748,38 @@ class GoalState:
         self.token = _new_id()
         self.judge = GoalJudgeState(state="waiting")
         return stored
+
+    def edit(self, text: str, *, expected_revision: str) -> bool:
+        """Compare at execution, not admission: another viewer or judge may win.
+
+        Unlike ``arm``, a correction keeps the start time and settles nothing.
+        Retire both the old verdict and any in-flight judgement or queued
+        continuation about the old wording, even if a later edit restores it.
+        """
+        from local_operator.slash_commands import unknown_flag_refusal
+
+        if (
+            not self.text
+            or self.status != "active"
+            or not self.token
+            or self.token != expected_revision
+        ):
+            return False
+        cleaned = text.strip()
+        if (
+            not cleaned
+            or len(cleaned) > MAX_GOAL_CHARS
+            or goal_flag_form(cleaned)
+            or unknown_flag_refusal("goal", cleaned)
+        ):
+            raise ValueError("goal_invalid")
+        # JSON permits unpaired surrogates that cannot be journalled as UTF-8.
+        cleaned.encode("utf-8")
+        if cleaned != self.text:
+            self.text = cleaned
+            self.token = _new_id()
+            self.judge = GoalJudgeState(state="waiting")
+        return True
 
     def mark_done(self, reason: str = "") -> GoalHistoryEntry | None:
         """Settle the active goal as DONE: strike it, and record it.

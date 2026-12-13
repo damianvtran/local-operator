@@ -10637,6 +10637,13 @@ class ServingSessionHandle(SessionHandle):
             return await self._mcp_slash(session, args, SlashResult, locality)
         if command == "model":
             return await self._model_slash(session, args, SlashResult)
+        if command == "goal-edit":
+            from local_operator.session.goal import goal_edit_result
+
+            result = goal_edit_result(session, args)
+            if result.kind != "error":
+                self._notify()
+            return result
         if command == "goal":
             return self._goal_slash(session, args, SlashResult)
         if command == "rename":

@@ -1555,7 +1555,7 @@ class Prompt(Input):
 
 class Command(Input):
     request_id: RequestID
-    command: str = Field(pattern=r"^/?[A-Za-z]+$", max_length=64)
+    command: str = Field(pattern=r"^(?:/?[A-Za-z]+|goal-edit)$", max_length=64)
     args: str = Field(default="", max_length=200_000)
     images: list[Image] = Field(default_factory=list, max_length=8)
     #: Capability marker, not authority (team-bridge-egress.md: "bridge_ack"): set by a desktop
@@ -5796,7 +5796,12 @@ async def command(session_id: str, body: Command, request: Request):
     before the receipt is claimed, so a refused command leaves no receipt row for
     the client's retry against the successor to trip over.
     """
-    spec = slash_command_for("/" + body.command.removeprefix("/"))
+    # The private edit verb inherits /goal's authorization, sealed-session
+    # guard and receipt journal, but is never a slash suggestion or /goal arg.
+    editing_goal = body.command == "goal-edit"
+    if editing_goal and (body.images or body.bridge_ack):
+        raise HTTPException(422, {"code": "goal_invalid"})
+    spec = slash_command_for("/goal" if editing_goal else "/" + body.command.removeprefix("/"))
     if spec is None or not spec.desktop_destination:
         raise HTTPException(422, _wd.unknown_command().envelope())
     if spec.name == "credential" and body.args:
@@ -5988,6 +5993,15 @@ async def command(session_id: str, body: Command, request: Request):
             pending_watch = _schedule_bridge_refresh_watch(bridge)
             if pending_watch is not None:
                 await pending_watch
+            if editing_goal:
+                # Fail closed on an old or unexpected owner reply. In particular,
+                # no edit may reach the native fallback or prompt admission below.
+                reply_data = await bridge.remote.route_shared_slash(body.command, body.args)
+                edit_result = SlashResult.model_validate(reply_data or {})
+                if edit_result.kind != "error" and edit_result.data.get("type") != "goal_edited":
+                    edit_result = SlashResult(kind="error", data={"code": "goal_edit_unavailable"})
+                _bump_list_epoch(pool)
+                return {"command": body.command, "result": edit_result.model_dump(mode="json")}
             # THE THIRD DOOR, AND THE ONE THAT ALREADY BOUNDS ON THIS SIDE:
             # ``decode_images`` IS the owner's ingest (``image_blocks``), so the
             # blocks sent here are the bytes the owner journals — whether the

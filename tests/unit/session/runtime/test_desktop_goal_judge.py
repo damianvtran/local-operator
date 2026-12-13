@@ -16,6 +16,7 @@ assert is WHICH of them fires and not what a turn does.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -715,3 +716,96 @@ async def test_due_waiting_record_recovers_through_real_owner_and_fork(tmp_path)
         assert session.history_view()[0]["reason"] == "All the work is done"
     finally:
         await handle.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", [JUDGE_ACHIEVED, JUDGE_CONTINUE])
+async def test_goal_edit_retires_held_verdict_without_replacing_or_submitting(tmp_path, verdict):
+    from local_operator.resume import read_goal_record, read_session_attachment
+
+    directory = tmp_path / "syntheticgoal"
+    stream = JudgeStream([verdict])
+    stream.judge_gate = asyncio.Event()
+    session = make_owner_session(directory, stream)
+    assert session.frontend_state.goal_edit_revision is None
+    session.arm_goal("Prior objective")
+    session.arm_goal("Ship it")
+    before = read_goal_record(directory)
+    assert before
+    prior = session.history_view()
+    revision = session.frontend_state.goal_edit_revision
+    assert revision == session.goal_token and revision
+    handle = make_handle(session)
+    try:
+        await handle.prompt("Ship it", command_id="synthetic-user-turn", wait_complete=True)
+        await asyncio.wait_for(stream.judge_started.wait(), 2)
+        old_context = (revision, session.goal_turn_serial)
+        assert handle._goal_prompt_current(old_context)
+        edit = json.dumps({"text": "  Ship it\nafter tests  ", "expected_revision": revision})
+        result = await handle.run_slash_authoritative("goal-edit", edit, None)
+        assert result["data"] == {"type": "goal_edited"}
+        assert session.frontend_state.goal == "Ship it\nafter tests"
+        assert session.frontend_state.goal_edit_revision == session.goal_token != revision
+        assert not handle._goal_prompt_current(old_context)
+        stream.judge_gate.set()
+        driver = handle._goal_judge_driver()
+        assert driver is not None
+        await driver.settle(timeout=2)
+        assert stream.turn_calls == 1 and _user_rows(session) == ["Ship it"]
+        assert session.goal_judge_state.state == "waiting"
+        assert session.goal_judge_state.verdict == ""
+        assert session.history_view() == prior
+        after = read_goal_record(directory)
+        attachment = read_session_attachment(directory)
+        assert after and attachment
+        assert after["created_at"] == before["created_at"]
+        assert after["goal"] == attachment.goal == session.goal
+        assert after["token"] == session.goal_token
+        stale = await handle.run_slash_authoritative("goal-edit", edit, None)
+        assert stale["data"] == {"code": "goal_changed"}
+    finally:
+        stream.judge_gate.set()
+        await handle.dispose()
+        await session.dispose()
+
+    restored = make_owner_session(directory, JudgeStream([]))
+    try:
+        assert restored.goal == "Ship it\nafter tests"
+        assert restored.frontend_state.goal_edit_revision == after["token"]
+        assert restored.history_view() == prior
+        restored.mark_goal_done()
+        assert restored.frontend_state.goal_edit_revision is None
+        assert not restored.edit_goal("overwrite", expected_revision=after["token"])
+    finally:
+        await restored.dispose()
+
+
+@pytest.mark.asyncio
+async def test_goal_edit_rejects_same_text_rearm_invalid_objectives_and_cleared_slots(tmp_path):
+    session = make_owner_session(tmp_path / "syntheticgoal", JudgeStream([]))
+    session.arm_goal("check")
+    revision = session.goal_token
+    session.arm_goal("check")
+    handle = make_handle(session)
+    try:
+        assert not session.edit_goal("overwrite", expected_revision=revision)
+        revision = session.goal_token
+        assert session.edit_goal(" check ", expected_revision=revision)
+        prior = session.history_view()
+        for value in [" ", "--stop", "Delete", "--done", "history", "a" * 2001, 12, "\ud800"]:
+            raw = json.dumps({"text": value, "expected_revision": revision})
+            refusal = await handle.run_slash_authoritative("goal-edit", raw, None)
+            assert refusal["data"] == {"code": "goal_invalid"}
+        for raw in ["not JSON", "null", "{}", "[]"]:
+            refusal = await handle.run_slash_authoritative("goal-edit", raw, None)
+            assert refusal["data"] == {"code": "goal_invalid"}
+        assert session.goal == "check" and session.goal_token == revision
+        assert session.history_view() == prior
+        assert session.edit_goal("--clear the backlog", expected_revision=revision)
+        revision = session.goal_token
+        session.delete_goal()
+        assert not session.edit_goal("resurrect", expected_revision=revision)
+        assert not session.goal and not _user_rows(session)
+    finally:
+        await handle.dispose()
+        await session.dispose()
