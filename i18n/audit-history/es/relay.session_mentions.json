@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "relay.session_mentions",
-  "history_sha256": "e32ce32e433a7427afd2072ba4bfbb69a787ce7bba0bbbbd02f226ac0466737e",
+  "history_sha256": "e56253bcdeefdc97d031f5e631c503ed0a8a9d51c7e37bf36826ea84ad7e88fc",
   "entries": [
     {
       "locale": "es",
@@ -37,6 +37,44 @@
         "style_guide_sha256": "4a6f6270f028e5f5fbca7156a8f5099077f92585db94c14653482e9b188248a6"
       },
       "note": "Translator-only receipt for relay.session_mentions (6 keys, neutral Spanish, tu imperative 'Selecciona', infinitive action labels 'Copiar'/'Abrir', 'ID de sesión', 'sesión actual', 'En {device}'). All 6 values within maxCells (rich.cells.cell_len); placeholders {id}/{name}/{status}/{device} preserved in source order; NFC clean, no Cf controls. Independent i18n-auditor pass required before shipping."
+    },
+    {
+      "locale": "es",
+      "namespace": "relay.session_mentions",
+      "source_sha256": "2d99fa5f628c73d603f54ce74ad37f686bd8c60df075fd419596e612aa359e4b",
+      "context_sha256": "b6801d7a742f08e55105485ce0453e65eb496536c50d0691c8b668c2eae9d754",
+      "target_sha256": "00d84657d088f535b13a5238dcb61302ce7ea65da88910cd0f83e7814ba59bbe",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation 5a8311fa-60e5-4ab0-92b6-439b8289dda5; did not author English source at eb43a00875c1)",
+        "model": null,
+        "date": "2026-12-13",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "Gemini 4 Neon",
+        "date": "2026-12-13",
+        "session": "93d9f16c-8337-4384-a3d0-52fb56b7d527",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "head": "6ac513bc9bd1993e27ed725da8d59ae7bf89aaa2",
+      "keys_reviewed": [
+        "relay.session_mentions.copy_id_label",
+        "relay.session_mentions.open_hint",
+        "relay.session_mentions.pill_label",
+        "relay.session_mentions.pill_label_current",
+        "relay.session_mentions.pill_label_unknown",
+        "relay.session_mentions.remote_device"
+      ],
+      "references": {
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "4a6f6270f028e5f5fbca7156a8f5099077f92585db94c14653482e9b188248a6"
+      },
+      "note": "Independent audit passed (6/6 keys, 0 BLOCKER/MAJOR): neutral Spanish, tu imperative 'Selecciona', infinitive labels 'Copiar'/'Abrir', glossary 'sesión', placeholders & maxCells clean."
     }
   ]
 }
