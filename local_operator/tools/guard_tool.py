@@ -125,7 +125,8 @@ _TIER_TAGS = {
     "LOW": "LOW",
 }
 _SECRET_DETAIL_KEYS = frozenset(
-    {"webhook_url", "secret", "signing_secret", "token", "api_key", "password"}
+    # The optional high-comparison proof belongs to the server/Console only.
+    {"webhook_url", "secret", "signing_secret", "token", "api_key", "password", "cost_high_ref"}
 )
 _NOTIFICATION_RULE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$")
 _NOTIFICATION_RULE_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
@@ -184,8 +185,8 @@ _FORBIDDEN_TEXT_CODEPOINTS: frozenset[int] = frozenset(
     {0x061C, 0x200E, 0x200F, 0xFEFF} | set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
 )
 
-# Closed 25-code advisory catalog mirrored from agent-server guard_advisories.go:
-# 15 org-scope codes (6 Q1 security + 9 Q3 org diagnostics) + 10 member-scope codes.
+# Closed 29-code advisory catalog mirrored from agent-server internal/guard/advisory_state.go:
+# 17 org-scope codes (6 Q1 security + 11 Q3 org diagnostics) + 12 member-scope codes.
 ORG_ADVISORY_CODES: tuple[str, ...] = (
     # Q1 Security (6)
     "credential_exposure_detected",
@@ -194,7 +195,7 @@ ORG_ADVISORY_CODES: tuple[str, ...] = (
     "outdated_harness_security_rules",
     "high_guardrail_block_friction",
     "guardrail_evaluation_errors",
-    # Q3 Org Diagnostics (9)
+    # Q3 Org Diagnostics (11)
     "org_credential_exposures",
     "org_guardrails_weakened",
     "org_unhealthy_mcp_servers",
@@ -204,6 +205,8 @@ ORG_ADVISORY_CODES: tuple[str, ...] = (
     "org_low_cache_hit_rate",
     "org_cache_breaking_detected",
     "org_high_p95_latency",
+    "org_api_spend_spike",
+    "org_subscription_usage_surge",
 )
 MEMBER_ADVISORY_CODES: tuple[str, ...] = (
     "guardrails_disabled",
@@ -216,9 +219,17 @@ MEMBER_ADVISORY_CODES: tuple[str, ...] = (
     "low_cache_hit_rate",
     "cache_breaking_detected",
     "high_p95_latency",
+    "api_spend_spike",
+    "subscription_usage_surge",
 )
 _ORG_ADVISORY_CODE_SET: frozenset[str] = frozenset(ORG_ADVISORY_CODES)
 _MEMBER_ADVISORY_CODE_SET: frozenset[str] = frozenset(MEMBER_ADVISORY_CODES)
+_COST_ADVISORY_CODES = (
+    "api_spend_spike",
+    "org_api_spend_spike",
+    "subscription_usage_surge",
+    "org_subscription_usage_surge",
+)
 
 AdvisoryCodeLiteral = Literal[
     "credential_exposure_detected",
@@ -236,6 +247,8 @@ AdvisoryCodeLiteral = Literal[
     "org_low_cache_hit_rate",
     "org_cache_breaking_detected",
     "org_high_p95_latency",
+    "org_api_spend_spike",
+    "org_subscription_usage_surge",
     "guardrails_disabled",
     "credential_exposure_reported",
     "guardrails_critical_override",
@@ -246,6 +259,8 @@ AdvisoryCodeLiteral = Literal[
     "low_cache_hit_rate",
     "cache_breaking_detected",
     "high_p95_latency",
+    "api_spend_spike",
+    "subscription_usage_surge",
 ]
 AdvisoryStatusLiteral = Literal["active", "acknowledged", "addressed", "dismissed"]
 AdvisoryScopeLiteral = Literal["me", "org", "member"]
@@ -824,7 +839,41 @@ def _pick_tenant(requested: str | None, candidates: list[tuple[str, str]]) -> tu
     return f"several Guard orgs; pass tenant= one of: {names}."
 
 
-def _project_advisory_handoff(value: Any) -> dict[str, str] | None:
+def _utc_today() -> _dt.date:
+    return _dt.datetime.now(_dt.UTC).date()
+
+
+def _matches_cost_window(read: GuardParams, hint: GuardParams) -> bool:
+    """Mirror the server's inclusive day selection, not just containment in it."""
+
+    if not hint.from_day or not hint.to_day:
+        return False
+    today = _utc_today()
+    selected_end = _dt.date.fromisoformat(read.to_day) if read.to_day else today
+    start = _dt.date.fromisoformat(hint.from_day)
+    end = _dt.date.fromisoformat(hint.to_day)
+    # The default start is resolved *before* clipping unfinished UTC days.
+    # Guard accepts up to 180 days and needs five prior days plus the observation.
+    if read.from_day:
+        if hint.from_day != read.from_day:
+            return False
+    elif (selected_end - start).days != 7:
+        return False
+    return (
+        end == min(selected_end, today - _dt.timedelta(days=1))
+        and (end - start).days >= 5
+        and (selected_end - start).days < 180
+    )
+
+
+def _project_advisory_handoff(
+    value: Any,
+    *,
+    code: Any,
+    tenant: str | None,
+    read: GuardParams | None,
+    member: Any,
+) -> dict[str, str] | None:
     """Translate the server's Console/MCP hint into native Guard read context, not a call."""
 
     if not isinstance(value, Mapping):
@@ -832,37 +881,115 @@ def _project_advisory_handoff(value: Any) -> dict[str, str] | None:
     path = value.get("console_path")
     if not isinstance(path, str):
         return None
-    read = {
+    route = {
         "/dashboard/guard/me": ("me", "my_insights"),
         "/dashboard/guard": ("org", "diagnostics"),
         "/dashboard/guard/security": ("org", "security_events"),
         "/dashboard/guard/traces": ("org", "traces"),
     }.get(path)
-    if read is None:
+    if route is None or not isinstance(code, str):
         return None
-    scope, action = read
-    handoff = {"scope": scope, "action": action, "console_path": path}
-    args = value.get("mcp_args")
-    if scope == "org" and isinstance(args, Mapping):
-        account = args.get("account_id")
-        event_type = args.get("event_type")
+    scope, action = route
+    args = value.get("mcp_args", {})
+    if not isinstance(args, Mapping) or args.get("scope", scope) != scope:
+        return None
+    if read is not None and (read.action == "my_insights") != (scope == "me"):
+        return None
+
+    # The authorized native read, never an MCP tool name or a server-provided
+    # tenant, establishes the boundary. A different selection is not a fallback.
+    selectors = {"action": action}
+    if "tenant_id" in args or code in _COST_ADVISORY_CODES:
         if (
-            action in ("diagnostics", "traces")
-            and isinstance(account, str)
-            and _ACCOUNT_ID_RE.fullmatch(account)
+            not tenant
+            or args.get("tenant_id", tenant) != tenant
+            or not _ACCOUNT_ID_RE.fullmatch(tenant)
         ):
-            handoff["scope"] = "member"
-            handoff["account_id"] = account
-        if action == "security_events" and event_type in (
-            "credential_exposure",
-            "guardrail_block",
-            "guardrail_error",
-        ):
-            handoff["event_type"] = event_type
-    return handoff
+            return None
+        selectors["tenant"] = tenant
+    if "from" in args or "to" in args:
+        if "from" not in args or "to" not in args:
+            return None
+        selectors.update(from_day=args["from"], to_day=args["to"])
+    if action in ("diagnostics", "traces"):
+        for key in ("account_id", "harness", "team"):
+            if key in args:
+                selectors[key] = args[key]
+        if "account_id" in selectors:
+            scope = "member"
+    elif action == "security_events" and args.get("event_type") in (
+        "credential_exposure",
+        "guardrail_block",
+        "guardrail_error",
+    ):
+        selectors["event_type"] = args["event_type"]
+    elif action == "my_insights" and "workflow_class" in args:
+        selectors["workflow_class"] = args["workflow_class"]
+
+    if code in _COST_ADVISORY_CODES:
+        if read is None or read.action != action or action not in ("my_insights", "diagnostics"):
+            return None
+        if action == "my_insights":
+            if (
+                member is not None
+                or code in _ORG_ADVISORY_CODE_SET
+                or any(key in args for key in ("account_id", "harness", "team"))
+            ):
+                return None
+            # MCP omits this personal filter. Only the native read may supply it.
+            if "workflow_class" in args and args["workflow_class"] != read.workflow_class:
+                return None
+            if read.workflow_class:
+                selectors["workflow_class"] = read.workflow_class
+        else:
+            if "workflow_class" in args or selectors.get("harness") != read.harness:
+                return None
+            account = selectors.get("account_id")
+            if code in _ORG_ADVISORY_CODE_SET:
+                # Filtering an aggregate to an account doesn't change its triage scope.
+                if member is not None or account != read.account_id:
+                    return None
+                scope = "org"
+            elif not account or account != member or read.account_id not in (None, account):
+                return None
+
+    # Require an exact round trip through the native grammar, including real,
+    # ordered calendar days. Never repair a malformed filter into a broader read.
+    try:
+        native = GuardParams.model_validate(selectors)
+    except ValidationError:
+        return None
+    if native.model_dump(exclude_none=True) != selectors:
+        return None
+    if read is not None and code in _COST_ADVISORY_CODES:
+        if not _matches_cost_window(read, native):
+            return None
+        if action == "diagnostics" and native.team != read.team:
+            # Both labels passed the ASCII team grammar. The service resolves a
+            # lowercased, space-collapsed key but returns the team's display name.
+            if not native.team or not read.team:
+                return None
+            if native.team.lower().split() != read.team.lower().split():
+                return None
+            selectors["team"] = read.team
+    elif read is not None and (
+        (read.from_day and native.from_day and native.from_day < read.from_day)
+        or (read.to_day and native.to_day and native.to_day > read.to_day)
+    ):
+        return None
+    return {"scope": scope, **selectors, "console_path": path}
 
 
-def _sanitize_data(value: Any, *, depth: int = 0, text_cap: int = _TEXT_CAP) -> Any:
+def _sanitize_data(
+    value: Any,
+    *,
+    depth: int = 0,
+    text_cap: int = _TEXT_CAP,
+    tenant: str | None = None,
+    read: GuardParams | None = None,
+    member: Any = None,
+    member_rows: bool = False,
+) -> Any:
     """Recursively sanitize untrusted server values before placing them in tool details."""
 
     # Depth 10 preserves advisories[].analysis.dimensions[].items[].<field> (depth 8)
@@ -876,23 +1003,46 @@ def _sanitize_data(value: Any, *, depth: int = 0, text_cap: int = _TEXT_CAP) -> 
     if isinstance(value, (bool, int)) or value is None:
         return value
     if isinstance(value, Mapping):
-        return {
-            _safe_text(k, cap=64): (
-                _project_advisory_handoff(v)
-                if k == "agent" and "code" in value and "severity" in value
-                else _sanitize_data(
-                    v,
-                    depth=depth + 1,
-                    text_cap=(
-                        _MAX_ADVISORY_NOTE_LEN if str(k).strip().lower() == "note" else _TEXT_CAP
-                    ),
-                )
+        clean: dict[str, Any] = {}
+        for k, v in list(value.items())[:_MAX_DETAIL_ITEMS]:
+            key = _safe_text(k, cap=64)
+            if key.lower() in _SECRET_DETAIL_KEYS:
+                continue
+            # Even malformed advisories must not fall through to generic
+            # sanitization and carry raw MCP arguments into tool details.
+            if key == "agent":
+                if "severity" in value:
+                    clean[key] = _project_advisory_handoff(
+                        v, code=value.get("code"), tenant=tenant, read=read, member=member
+                    )
+                continue
+            clean[key] = _sanitize_data(
+                v,
+                depth=depth + 1,
+                text_cap=_MAX_ADVISORY_NOTE_LEN if key.lower() == "note" else _TEXT_CAP,
+                tenant=tenant,
+                read=read,
+                member=member if key in ("advisories", "handled_advisories") else None,
+                member_rows=depth == 0 and key == "members",
             )
-            for k, v in list(value.items())[:_MAX_DETAIL_ITEMS]
-            if str(k).strip().lower() not in _SECRET_DETAIL_KEYS
-        }
+        return clean
     if isinstance(value, list):
-        return [_sanitize_data(v, depth=depth + 1) for v in value[:_MAX_DETAIL_ITEMS]]
+        return [
+            _sanitize_data(
+                v,
+                depth=depth + 1,
+                tenant=tenant,
+                read=read,
+                # Only a diagnostics member row can supply an unselected account.
+                # A row missing its ID isn't an aggregate (None), either.
+                member=(
+                    (v.get("account_id") or "")
+                    if member_rows and isinstance(v, Mapping)
+                    else member
+                ),
+            )
+            for v in value[:_MAX_DETAIL_ITEMS]
+        ]
     return _safe_text(value, cap=text_cap)
 
 
@@ -1248,23 +1398,37 @@ def _format_advisory_actionability(item: Mapping[str, Any], indent: str) -> list
 
 def _format_advisory_handoff(item: Mapping[str, Any], *, compact: bool = False) -> str:
     handoff = item.get("agent")
-    if isinstance(handoff, Mapping):
-        # A malformed advisory can fall through generic sanitization. Only
-        # render a canonical, allowlisted native read, never raw agent fields.
-        if handoff != _project_advisory_handoff(
-            {"console_path": handoff.get("console_path"), "mcp_args": handoff}
-        ):
-            return ""
-        if compact:
-            # Keep the projected native read arguments when explanatory scope
-            # and Console context would displace selectors on a crowded page.
-            bits = _quoted_fields(handoff, "action", "account_id", "event_type")
-            return "Read hint: " + ", ".join(bits) if bits else ""
-        bits = _quoted_fields(
-            handoff, "scope", "action", "account_id", "event_type", "console_path"
+    if isinstance(handoff, Mapping) and handoff.get("action") in (
+        "my_insights",
+        "diagnostics",
+        "traces",
+        "security_events",
+    ):
+        # Sanitization projects every agent object. Scope and Console path
+        # explain the hint, but neither is an argument to a native read.
+        keys = (
+            "action",
+            "account_id",
+            "event_type",
+            "tenant",
+            "from_day",
+            "to_day",
+            "harness",
+            "team",
+            "workflow_class",
         )
+        # Quote the validated selectors verbatim. The generic evidence formatter
+        # folds whitespace, changing team labels in text-only transcript replay.
+        if not compact:
+            keys = ("scope", *keys, "console_path")
+        bits = [
+            f"{key}={json.dumps(value)}"
+            for key in keys
+            if isinstance(value := handoff.get(key), str)
+        ]
         if bits:
-            return "Guard read handoff (reference only): " + ", ".join(bits)
+            label = "Read hint: " if compact else "Guard read handoff (reference only): "
+            return label + ", ".join(bits)
     return ""
 
 
@@ -1785,6 +1949,11 @@ def _format_advisory_state_update(org_name: str, data: Mapping[str, Any]) -> str
     if source_raw in _ADVISORY_SOURCES:
         meta.append(f"source={source_raw}")
     lines.append("Metadata: " + ", ".join(meta))
+    if status_raw == "acknowledged" and code_raw in ("api_spend_spike", "org_api_spend_spike"):
+        lines.append(
+            "Guard acknowledged this without pinning the comparison. A high spend alert may "
+            "resurface as the selected dates move."
+        )
     note = _safe_text(data.get("note") or "", cap=_MAX_ADVISORY_NOTE_LEN)
     if note:
         lines.append(f"Note (server-supplied): {json.dumps(note, ensure_ascii=False)}")
@@ -1798,15 +1967,28 @@ class _InsightBudget:
         self.free = free
 
     def take(self, target: list[str], row: str) -> bool:
-        if len(row) + 1 > self.free:
+        # Model and harness labels can include non-ASCII text. Count wire
+        # bytes so the evidence and its selectors fit together even then.
+        size = len(row.encode()) + 1
+        if size > self.free:
             return False
         target.append(row)
-        self.free -= len(row) + 1
+        self.free -= size
         return True
 
 
 def _compact_advisory(item: Mapping[str, Any]) -> list[str]:
     lines: list[str] = []
+    if item.get("code") in _COST_ADVISORY_CODES:
+        # The generic playbook does not contain the funding unit, observed
+        # amount vs baseline, or the checks suggested by this comparison.
+        if detail := _quoted_fields(item, "detail"):
+            lines.append("    Comparison (server-supplied): " + detail[0])
+        if checks := _quoted_fields(item, "recommended_action"):
+            lines.append("    Checks (reference only): " + checks[0])
+        analysis = item.get("analysis")
+        if isinstance(analysis, Mapping) and (driver := _quoted_fields(analysis, "summary")):
+            lines.append("    Analysis (server-supplied): " + driver[0])
     factors = item.get("leading_factors")
     if isinstance(factors, list) and factors and isinstance(factor := factors[0], Mapping):
         bits = _factor_fields(factor, compact=True)
@@ -1814,7 +1996,8 @@ def _compact_advisory(item: Mapping[str, Any]) -> list[str]:
             lines.append("    Leading factor (server-supplied): " + ", ".join(bits))
     playbook = item.get("remediation")
     summary = _quoted_fields(playbook, "summary") if isinstance(playbook, Mapping) else []
-    summary = summary or _quoted_fields(item, "recommended_action")
+    if not summary and item.get("code") not in _COST_ADVISORY_CODES:
+        summary = _quoted_fields(item, "recommended_action")
     if not summary and isinstance(playbook, Mapping):
         steps = playbook.get("steps")
         if isinstance(steps, list) and steps and isinstance(steps[0], Mapping):
@@ -1897,7 +2080,7 @@ class _InsightRows:
         before = _showing(shown, self.supplied)
         after = _showing(shown + 1, self.supplied)
         # The new row replaces the prior notice, keeping its newline.
-        cost = len(row) - len(before) + (len(after) + 1 if after else 0)
+        cost = len(row.encode()) - len(before) + (len(after) + 1 if after else 0)
         if cost <= budget.free:
             self.shown.append(row)
             budget.free -= cost
@@ -1921,7 +2104,7 @@ def _format_insight_view(
     if events:
         full_lines.extend(events.render(events.rows))
     full = "\n".join([*full_lines, *advisories])
-    if len(full) <= TOOL_OUTPUT_LIMIT_CHARS:
+    if len(full.encode()) <= TOOL_OUTPUT_LIMIT_CHARS:
         return full
 
     narrow = "Narrow with from_day/to_day or review Guard in Console."
@@ -2411,7 +2594,7 @@ def _format_diagnostics(
     full = "\n".join(
         [*lines, counts(len(members)), *chain.from_iterable(full_members), *org_advisories]
     )
-    if len(full) <= budget:
+    if len(full.encode()) <= budget:
         return full
 
     # Reserve room for truthful, independent row and detail omission notices.
@@ -2454,7 +2637,7 @@ def _format_diagnostics(
     if (
         has_next_page
         or returned > len(members)
-        or sum(len(row) + 1 for row in member_headings) > space.free
+        or sum(len(row.encode()) + 1 for row in member_headings) > space.free
     ):
         take(row_hints, narrow)
 
@@ -2472,10 +2655,6 @@ def _format_diagnostics(
             subjects.append((heading, [], advisories(m)))
             if section:
                 detail_groups.append([f"Member {i + 1} detail:", *section])
-    for i, heading in displayed_members:
-        if stats := _format_diagnostic_member_stats(members[i], compact=True):
-            take_detail(heading, f"  Stats: {stats}")
-
     org_rows: list[str] = []
     if (org_items := advisories(data)) and take(org_rows, "Org advisories (server-supplied):"):
         subjects.insert(0, (org_rows, [], org_items))
@@ -2485,7 +2664,10 @@ def _format_diagnostics(
     # Preserve discovery before spending space on rich evidence. Show code,
     # title, severity and state rather than repeating the category label, and
     # take one header per subject per pass so no noisy subject owns the page.
-    discovered: list[tuple[list[str], Mapping[str, Any]]] = []
+    critical: list[tuple[list[str], Mapping[str, Any]]] = []
+    high_cost: list[tuple[list[str], Mapping[str, Any]]] = []
+    other_cost: list[tuple[list[str], Mapping[str, Any]]] = []
+    remaining: list[tuple[list[str], Mapping[str, Any]]] = []
     for layer in zip_longest(*(items for _, _, items in subjects)):
         for (_, groups, _), entry in zip(subjects, layer, strict=True):
             if entry is None:
@@ -2497,15 +2679,34 @@ def _format_diagnostics(
             rows: list[str] = []
             if take(rows, header):
                 groups.append(rows)
-                discovered.append((rows, item))
+                severity = _safe_text(item.get("severity"), cap=16).lower()
+                if severity == "critical":
+                    critical.append((rows, item))
+                elif item.get("code") in _COST_ADVISORY_CODES:
+                    (high_cost if severity == "high" else other_cost).append((rows, item))
+                else:
+                    remaining.append((rows, item))
+
+    # Charge critical findings and scoped comparisons before optional stats.
+    # This only changes admission order; each block stays under its own subject.
+    for rows, item in chain(critical, high_cost, other_cost):
+        if hint := _format_advisory_handoff(item, compact=True):
+            take_detail(rows, "    " + hint)
+        for row in _compact_advisory(item):
+            take_detail(rows, row)
+
+    for i, heading in displayed_members:
+        if stats := _format_diagnostic_member_stats(members[i], compact=True):
+            take_detail(heading, f"  Stats: {stats}")
+
     handoff_indent = "    "
-    handoffs = [_format_advisory_handoff(item) for _, item in discovered]
-    actions = [(rows, _compact_advisory(item)) for rows, item in discovered]
+    handoffs = [_format_advisory_handoff(item) for _, item in remaining]
+    actions = [_compact_advisory(item) for _, item in remaining]
     # Drop explanatory handoff context before it crowds out actionability.
-    hint_size = sum(len(hint) + len(handoff_indent) + 1 for hint in handoffs if hint)
-    if hint_size + sum(len(row) + 1 for _, block in actions for row in block) > space.free:
-        handoffs = [_format_advisory_handoff(item, compact=True) for _, item in discovered]
-    for (rows, _), handoff in zip(discovered, handoffs, strict=True):
+    hint_size = sum(len(hint.encode()) + len(handoff_indent) + 1 for hint in handoffs if hint)
+    if hint_size + sum(len(row.encode()) + 1 for block in actions for row in block) > space.free:
+        handoffs = [_format_advisory_handoff(item, compact=True) for _, item in remaining]
+    for (rows, _), handoff in zip(remaining, handoffs, strict=True):
         if handoff:
             take(rows, handoff_indent + handoff)
 
@@ -2518,7 +2719,7 @@ def _format_diagnostics(
         for row in breakdowns[i][1]:
             take_detail(heading, row)
     take_detail(lead, summary_line)
-    for rows, block in actions:
+    for (rows, _), block in zip(remaining, actions, strict=True):
         for row in block:
             take(rows, row)
 
@@ -2830,6 +3031,7 @@ def _call_insights_api(
     caller: Any,
     formatter: Any,
     projector: Any = None,
+    read: GuardParams | None = None,
     has_extended_security_filters: bool = False,
 ) -> ToolResult:
     from local_operator.tools.builtin import _error, _text
@@ -2909,14 +3111,18 @@ def _call_insights_api(
             err_msg,
             details={"action": action, "tenant": tenant, "code": code},
         )
-    if not isinstance(raw, Mapping):
+    if not isinstance(raw, Mapping) or (
+        read is not None and raw.get("tenant_id", tenant) != tenant
+    ):
         return _error(
             tool_call_id,
             TOOL_NAME,
             f"Radient returned an invalid Guard {action} response.",
             details={"action": action, "tenant": tenant, "code": "guard_insights_invalid"},
         )
-    sanitized = projector(raw) if projector is not None else _sanitize_data(raw)
+    sanitized = (
+        projector(raw) if projector is not None else _sanitize_data(raw, tenant=tenant, read=read)
+    )
     return _text(
         tool_call_id,
         TOOL_NAME,
@@ -2992,6 +3198,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                     limit=params.limit,
                 ),
                 formatter=_format_security_events,
+                read=params,
                 has_extended_security_filters=bool(params.harness or params.team or params.model),
             )
 
@@ -3045,6 +3252,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                     team=params.team,
                 ),
                 formatter=_format_diagnostics,
+                read=params,
             )
 
         # traces
@@ -3108,6 +3316,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                 workflow_class=params.workflow_class,
             ),
             formatter=_format_my_insights,
+            read=params,
         )
 
     if params.action == "advisory_history":
