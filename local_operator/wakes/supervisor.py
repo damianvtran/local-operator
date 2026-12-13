@@ -1349,16 +1349,28 @@ def wedged_runtime(config_dir: Path, session_id: str) -> tuple[int, float] | Non
     return None
 
 
+def _monitor_still_due(config_dir: Path, session_id: str, now_ms: int) -> bool:
+    """Recheck one session's current index and counters before a monitor boot."""
+    from local_operator.monitors import store as monitor_store
+
+    entry = monitor_store.read_entry(config_dir, session_id)
+    if entry is None or monitor_store.is_held(entry):
+        return False
+    rows = monitor_store.effective_rows(config_dir, session_id, entry, include_health=False)
+    return any(due <= now_ms for due, _ in _armed_monitor_dues({"monitors": rows}, now_ms))
+
+
 async def _engage_one(
     config_dir: Path,
     session_id: str,
     cwd: str,
     due_ms: int,
-    moment: int,
+    now_ms: int | None,
     semaphore: asyncio.Semaphore,
     *,
     on_outcome: Callable[[str], None] | None = None,
     schedule_id: str = "",
+    probe_first: bool = False,
 ) -> bool:
     """Engage one due session. Returns whether a runtime was started.
 
@@ -1384,12 +1396,28 @@ async def _engage_one(
     """
     outcome: Callable[[str], None] = on_outcome or (lambda _reason: None)
     is_goal = schedule_id == "goal"
-    ledger = not (is_goal or schedule_id.startswith("monitor:"))
+    is_monitor = schedule_id.startswith("monitor:")
+    ledger = not (is_goal or is_monitor)
     from local_operator.session.runtime.launch import WakeErrand, engage_runtime
 
-    overdue_s = (moment - due_ms) / 1000.0
+    def decision_ms() -> int:
+        # The due scan admits work; its snapshot does not say how late work is
+        # once it reaches a decision. Only an explicit diagnostic clock freezes it.
+        return int(time.time() * 1000) if now_ms is None else now_ms
+
+    def seconds_overdue() -> float:
+        return (decision_ms() - due_ms) / 1000.0
+
     async with semaphore:
+        if is_monitor and probe_first:
+            # Quiet work returns its slot. Nonquiet and handled probe failures
+            # keep it through the same ownership checks and engage, rather than
+            # sending an already-owed check to the tail behind fresh probes.
+            if await _parked_monitors_quiet(config_dir, session_id, cwd):
+                outcome("live")  # The checks advanced; clear monitor backoff.
+                return False
         if await _has_live_runtime(config_dir, session_id):
+            overdue_s = seconds_overdue()
             # The no-live-record rule: that session fires its own wakes.
             #
             # INFO with the overdue figure, not debug: a growing overdue
@@ -1453,7 +1481,7 @@ async def _engage_one(
                     "ghost: skipping %s — its wake is %.1fs overdue but the session has "
                     "no transcript on disk; the index entry can never be engaged",
                     session_id,
-                    overdue_s,
+                    seconds_overdue(),
                 )
             outcome("ghost")
             return False
@@ -1485,7 +1513,7 @@ async def _engage_one(
                     session_id,
                     pid,
                     age_s,
-                    overdue_s,
+                    seconds_overdue(),
                     pid,
                     pid,
                 )
@@ -1498,12 +1526,20 @@ async def _engage_one(
             # this task was waiting for a slot or probing the previous owner.
             if not permits_wake(config_dir / "sessions" / session_id, due_ms):
                 return False
+        if is_monitor and not await asyncio.to_thread(
+            _monitor_still_due, config_dir, session_id, decision_ms()
+        ):
+            # Stop/cancel or a concurrent check can invalidate the scan and
+            # verdict. The probe covers the whole session, not just the first
+            # due row named in the log; another watch can still need the boot.
+            return False
         # Only the conditions we just cleared: reaching here means the session
         # is no longer skipped for a live/ghost/wedged/stale reason (nor
         # live-stalled, the live skip's escalated form). Whether the engage
         # SUCCEEDS is decided below, and its own throttle key must survive this
         # pass — see `_SkipLog.forget`.
         _skip_log.forget(session_id, "live", "live-stalled", "ghost", "wedged", "stale")
+        overdue_s = seconds_overdue()
         logger.info(
             "engaging %s: %s due %d, %.1fs overdue (deadline %.0fs)",
             session_id,
@@ -2299,7 +2335,8 @@ class _Sweeper:
     same occurrence never is.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, now_ms: int | None = None) -> None:
+        self._now_ms = now_ms
         self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_ENGAGES)
         self._in_flight: dict[tuple[str, int], asyncio.Task[bool]] = {}
         #: Cumulative count of engagements that reported a started runtime.
@@ -2396,27 +2433,16 @@ class _Sweeper:
                 _note_trigger_attempt(config_dir, session_id, reason=reason)
 
             try:
-                if is_monitor and probe_first:
-                    # Inside the try so the in-flight key is popped by the
-                    # ``finally`` below on every path, quiet or not.
-                    async with self._semaphore:
-                        quiet = await _parked_monitors_quiet(config_dir, session_id, cwd)
-                    if quiet:
-                        # The checks ran and advanced; nothing to engage. Clears
-                        # any backoff the same way a hosted session does.
-                        _monitor_backoff.note(session_id, "live", now_ms=moment)
-                        return False
                 started = await _engage_one(
                     config_dir,
                     session_id,
                     cwd,
                     due_ms,
-                    moment,
+                    self._now_ms,
                     self._semaphore,
                     on_outcome=_outcome,
-                    # Only a monitor row passes it, so a wake engagement's call
-                    # is exactly what it was before the monitors pass existed.
-                    **({"schedule_id": schedule_id} if is_monitor or is_goal else {}),
+                    schedule_id=schedule_id,
+                    probe_first=probe_first,
                 )
             except asyncio.CancelledError:
                 # Shutdown, not a failure: `shutdown()` cancels in-flight work
@@ -2760,7 +2786,8 @@ async def fire_due_wakes(config_dir: Path, *, now_ms: int | None = None) -> int:
     """Start a runtime for every cold session whose wake is due. Returns count.
 
     One pass, awaited to completion — this is the ``--once`` / diagnostic
-    form and the seam the unit tests drive. The serve loop does NOT use it;
+    form and the seam the unit tests drive. An explicit ``now_ms`` is frozen
+    for due selection and engagement decisions. The serve loop does NOT use it;
     it drives a :class:`_Sweeper` directly so a slow engagement cannot hold
     the loop (see that class for why).
     """
@@ -2768,7 +2795,7 @@ async def fire_due_wakes(config_dir: Path, *, now_ms: int | None = None) -> int:
     index, deliveries, spooled, pending_triggers, monitors = await asyncio.to_thread(
         _load_and_reconcile_state, config_dir
     )
-    sweeper = _Sweeper()
+    sweeper = _Sweeper(now_ms=now_ms)
     try:
         sweeper.sweep(
             config_dir,
