@@ -74,11 +74,17 @@ writing no operand or supplying another operand that remains in the argument lis
   Keep the creator's existing detached-scratch policy separate from recovery
   delegated to a child: a child can prove recovery for an idle ancestor's
   exact registered, detached checkout under the primary repo's `.worktrees/`
-  only with unstaged tracked deletions (` D `) of files actually absent, no
-  other edits or unverified payload, and HEAD verified on origin. A known
-  cache name (such as `.next` or `.pnpm-store`) alone does not verify its
-  contents. Lineage proves who created the checkout, not permission to
-  remove it while that creator or any in-tree holder is active.
+  only with unstaged tracked deletions (` D `) of files actually absent,
+  no other edits, and HEAD verified on origin. The only allowed ignored entry
+  is the verified shared `node_modules` symlink: it points to the primary
+  repo's dependency directory, both lockfiles match the committed version,
+  and removing the link leaves that directory intact. Ignored regular files
+  remain held, even under a metadata or cache name such as `.DS_Store`,
+  `__pycache__`, `.ruff_cache`, `.next` or `.pnpm-store`. Git must confirm the
+  `files` ref backend and permit checking for pending operations; an unknown
+  or unsupported backend (including `reftable`) holds. Lineage proves who
+  created the checkout, not permission to remove it while that creator or any
+  in-tree holder is active.
 - **When tracked deletions remain:** plain Git refuses a dirty
   checkout even with approval. Status does not prove what caused the deletions.
   Do not ask, reissue the refused call, add force to it, or switch tools. After

@@ -8,9 +8,9 @@ no forge calls, live session records or installed guard state are involved.
 from __future__ import annotations
 
 import os
-import py_compile
 import shlex
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +37,7 @@ CHILD = "bb0000000002"
 SIBLING = "bb0000000003"
 OUTSIDER = "bb0000000004"
 DESCENDANT = "bb0000000005"
+_DELETED = ("gone.txt", *(f"gone-{i}.txt" for i in range(2, 7)))
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -68,30 +69,34 @@ class Fixture:
     def command(self, path: Path, *options: str) -> list[str]:
         return ["git", "-C", str(self.repo), "worktree", "remove", *options, "--", str(path)]
 
-    def record(self, cwd: Path, argv: list[str], creator: str) -> list[str]:
-        pending = prov.plan_creations(shlex.join(argv), cwd=str(cwd), env=self.env)
-        assert pending is not None
-        subprocess.run(argv, cwd=cwd, check=True, capture_output=True, timeout=10)
-        return prov.commit_creations(
-            pending,
-            session_id=creator,
-            ancestors=prov.subagent_ancestors(creator),
-            env=self.env,
-            scratchpad=None,
-        )
-
-    def make(self, creator: str = PARENT, *, recorded: bool = True) -> Path:
+    def make(
+        self, creator: str = PARENT, *, recorded: bool = True, shared_dependencies: bool = False
+    ) -> Path:
         path = self.repo / ".worktrees" / "fixture"
         argv = ["worktree", "add", "-q", "--detach", str(path), self.head]
+        pending = prov.plan_creations(shlex.join(["git", *argv]), cwd=str(self.repo), env=self.env)
+        _git(self.repo, *argv)
+        if shared_dependencies:
+            _write(self.repo / "node_modules/retained.txt")
+            # Record the root after the link exists, so Linux's fallback root
+            # stamp is not changed by fixture setup after the creation receipt.
+            (path / "node_modules").symlink_to("../../node_modules", target_is_directory=True)
         if recorded:
-            assert str(path) in self.record(self.repo, ["git", *argv], creator)
-        else:
-            _git(self.repo, *argv)
+            assert pending is not None
+            assert str(path) in prov.commit_creations(
+                pending,
+                session_id=creator,
+                ancestors=prov.subagent_ancestors(creator),
+                env=self.env,
+                scratchpad=None,
+            )
         return path
 
 
 @pytest.fixture
-def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fixture:
+def case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Fixture:
     home = tmp_path.resolve() / "home"
     state = home / "state"
     for sid in (PARENT, CHILD, SIBLING, OUTSIDER, DESCENDANT):
@@ -115,12 +120,15 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fixture:
     monkeypatch.setattr(registry, "scan", scan)
     origin, repo = home / "origin.git", home / "repo"
     _git(home, "init", "-q", "--bare", "-b", "main", str(origin))
-    _git(home, "init", "-q", "-b", "main", str(repo))
+    ref_format = ("--ref-format=reftable",) if getattr(request, "param", None) == "reftable" else ()
+    _git(home, "init", "-q", "-b", "main", *ref_format, str(repo))
     (repo / ".gitignore").write_text(
-        ".worktrees/\n.next/\n.pnpm-store/\n.DS_Store\nlocal-ignored/\n__pycache__/\n"
+        ".worktrees/\n.next/\n.pnpm-store/\n.DS_Store\nlocal-ignored/\n"
+        "__pycache__/\n.ruff_cache/\nnode_modules\n"
     )
+    (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (repo / "app").mkdir()
-    for name in ("gone.txt", "keep.txt"):
+    for name in (*_DELETED, "keep.txt"):
         (repo / "app" / name).write_text("committed data\n")
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "base")
@@ -133,13 +141,14 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fixture:
     return Fixture(home, repo, origin, head, running)
 
 
-def _deletions_only(tree: Path, *, generated: bool = False) -> None:
+def _deletions_only(tree: Path) -> None:
     # Nested paths exercise the actual creation receipt unchanged on Linux,
     # where touching a root entry changes the stamp used by the strict scan.
-    (tree / "app/gone.txt").unlink()
-    if generated:
-        (tree / "app/.DS_Store").write_bytes(b"synthetic Finder metadata\n")
-    assert _git(tree, "status", "--porcelain", "--untracked-files=all") == " D app/gone.txt\n"
+    for name in _DELETED:
+        (tree / "app" / name).unlink()
+    assert _git(tree, "status", "--porcelain", "--untracked-files=all").splitlines() == sorted(
+        f" D app/{name}" for name in _DELETED
+    )
 
 
 async def _unexpected_judge(_system: str, _prompt: str) -> str:
@@ -169,10 +178,19 @@ def _force_preview(case: Fixture, tree: Path, sid: str = CHILD) -> PreviewReport
 
 
 @pytest.mark.asyncio
-async def test_child_recovers_idle_actual_ancestor(case: Fixture) -> None:
-    tree = case.make()
-    _deletions_only(tree, generated=True)
-    py_compile.compile(__file__, cfile=str(tree / "app/__pycache__/generated.pyc"), doraise=True)
+@pytest.mark.parametrize(
+    "shared_dependencies", [False, True], ids=["no-ignored-data", "shared-link"]
+)
+async def test_child_recovers_idle_actual_ancestor(
+    case: Fixture, shared_dependencies: bool
+) -> None:
+    tree = case.make(shared_dependencies=shared_dependencies)
+    _deletions_only(tree)
+    assert _git(tree, "rev-parse", "--show-ref-format") == "files\n"
+    ignored = _git(tree, "status", "--porcelain", "--ignored").splitlines()
+    assert [row for row in ignored if row.startswith("!! ")] == (
+        ["!! node_modules"] if shared_dependencies else []
+    )
     assert prov.worktree_creators(str(tree)) == {PARENT}
     record = prov.owned_record(str(tree), CHILD)
     assert record is not None and (record.path, record.creator, record.relation) == (
@@ -192,6 +210,10 @@ async def test_child_recovers_idle_actual_ancestor(case: Fixture) -> None:
     subprocess.run(argv, cwd=case.home, check=True, capture_output=True, timeout=10)
     assert not tree.exists() and str(tree) not in _git(case.repo, "worktree", "list", "--porcelain")
     _git(case.origin, "merge-base", "--is-ancestor", case.head, "HEAD")
+    if shared_dependencies:
+        assert (
+            case.repo / "node_modules/retained.txt"
+        ).read_text() == "hand-written fixture data\n"
 
 
 @pytest.mark.asyncio
@@ -200,9 +222,7 @@ async def test_plain_deletions_hold_is_guidance_not_authority(case: Fixture, exa
     tree = case.make()
     _deletions_only(tree)
     argv = case.command(tree)
-    # Git's behaviour is verified on the synthetic fixture BEFORE Guard's hold.
-    plain = subprocess.run(argv, cwd=case.home, capture_output=True, text=True, timeout=10)
-    assert plain.returncode != 0 and "modified or untracked files" in plain.stderr
+    # A held command is only previewed and checked, never executed.
     command = shlex.join(argv) if exact else shlex.join(argv[:-1]) + ' "$CHECKOUT"'
     context = replace(case.context(), env={**case.env, "CHECKOUT": str(tree)})
     args = {"command": command}
@@ -220,6 +240,103 @@ async def test_plain_deletions_hold_is_guidance_not_authority(case: Fixture, exa
 def _write(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("hand-written fixture data\n")
+
+
+async def _assert_force_held(case: Fixture, tree: Path, reason: str) -> None:
+    report = _force_preview(case, tree)
+    assert report.builtin_effect == BUILTIN_HOLD_CLEANUP, report.render()
+    assert reason in report.builtin_targets, report.render()
+    args = {"command": shlex.join(case.command(tree, "--force"))}
+    outcome = await _check(args, case.context())
+    assert outcome.blocked and reason in outcome.text, outcome.text
+    assert tree.is_dir() and str(tree) in _git(case.repo, "worktree", "list", "--porcelain")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "relative_path", ["app/.DS_Store", "app/__pycache__/fixture.pyc", "app/.ruff_cache/0.17.6/42"]
+)
+async def test_ignored_file_contents_hold_delegated_cleanup(
+    case: Fixture, relative_path: str
+) -> None:
+    tree = case.make()
+    _deletions_only(tree)
+    _write(tree / relative_path)
+    if relative_path.startswith("app/.ruff_cache/"):
+        (tree / "app/.ruff_cache/CACHEDIR.TAG").write_bytes(prov._CACHEDIR_TAG_SIGNATURE + b"\n")
+    await _assert_force_held(case, tree, "preservation check failed")
+    assert (tree / relative_path).read_text() == "hand-written fixture data\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["reftable"], indirect=True)
+async def test_unsupported_real_ref_backend_holds(case: Fixture) -> None:
+    tree = case.make()
+    _deletions_only(tree)
+    assert _git(tree, "rev-parse", "--show-ref-format") == "reftable\n"
+    await _assert_force_held(case, tree, "could not verify the checkout")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        (0, "--show-ref-format\n", ""),
+        (0, "unknown-format\n", ""),
+        (128, "", "fatal: unreadable repo"),
+        (0, "files\n", "warning: unreadable config"),
+    ],
+    ids=["unavailable", "unknown-option", "unknown-format", "read-error", "warning"],
+)
+async def test_backend_must_be_affirmatively_verified(
+    case: Fixture, monkeypatch: pytest.MonkeyPatch, reply: tuple[int, str, str] | None
+) -> None:
+    tree = case.make()
+    _deletions_only(tree)
+    git_proc = prov._git_proc
+
+    def probe(
+        args: Sequence[str], cwd: str, **kwargs: float
+    ) -> subprocess.CompletedProcess[str] | None:
+        if list(args) == ["rev-parse", "--show-ref-format"]:
+            return None if reply is None else subprocess.CompletedProcess(args, *reply)
+        return git_proc(args, cwd, **kwargs)
+
+    monkeypatch.setattr(prov, "_git_proc", probe)
+    await _assert_force_held(case, tree, "could not verify the checkout")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [0, 1, 129], ids=["ref-exists", "lookup-error", "unsupported"])
+async def test_operation_ref_lookup_must_prove_absence(
+    case: Fixture, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    tree = case.make()
+    _deletions_only(tree)
+    git_proc = prov._git_proc
+
+    def probe(
+        args: Sequence[str], cwd: str, **kwargs: float
+    ) -> subprocess.CompletedProcess[str] | None:
+        if list(args) == ["show-ref", "--exists", "REVERT_HEAD"]:
+            return subprocess.CompletedProcess(args, code, "", "")
+        return git_proc(args, cwd, **kwargs)
+
+    monkeypatch.setattr(prov, "_git_proc", probe)
+    await _assert_force_held(
+        case, tree, "Git operation is pending" if code == 0 else "could not verify the checkout"
+    )
+
+
+@pytest.mark.asyncio
+async def test_pending_git_bisect_holds(case: Fixture) -> None:
+    tree = case.make()
+    _git(tree, "bisect", "start")
+    admin = Path(_git(tree, "rev-parse", "--absolute-git-dir").strip())
+    assert (admin / "BISECT_LOG").is_file()
+    _deletions_only(tree)
+    await _assert_force_held(case, tree, "Git operation is pending")
 
 
 @pytest.mark.parametrize("mixed", ["edited-file", "other-hold", "critical"])
@@ -389,7 +506,7 @@ def test_requires_exact_ancestor_creation(case: Fixture, creator: str | None) ->
             creator=PARENT,
             command="mkdir .worktrees",
         )
-    _deletions_only(tree, generated=True)
+    _deletions_only(tree)
     report = _force_preview(case, tree)
     assert report.builtin_effect != BUILTIN_PASS, report.render()
 
@@ -412,13 +529,16 @@ def test_live_origin_must_preserve_head(case: Fixture, missing: bool) -> None:
     assert "origin" in report.builtin_targets
 
 
-@pytest.mark.parametrize("change", ["ignored-payload", "foreign-ledger", "live-creator", "lock"])
+@pytest.mark.parametrize(
+    "change", ["ignored-payload", "foreign-ledger", "live-creator", "lock", "operation", "backend"]
+)
 def test_settlement_rechecks_changed_evidence(
     case: Fixture, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    tree = case.make()
-    _deletions_only(tree, generated=True)
+    tree = case.make(shared_dependencies=change == "ignored-payload")
+    _deletions_only(tree)
     pushed = prov.pushed_worktree_head
+    git_proc = prov._git_proc
     observed = False
 
     def after_origin(path: str, head: str, ref: str | None) -> bool:
@@ -427,24 +547,32 @@ def test_settlement_rechecks_changed_evidence(
         assert pushed(path, head, ref)
         observed = True
         if change == "ignored-payload":
-            # Already had ignored entries: the status bookkeeping boolean is
-            # unchanged. Only rechecking the witness itself detects the risk.
-            (tree / "app/.DS_Store").unlink()
-            _write(tree / "app/.DS_Store/notes.txt")
+            # The ignored status row is unchanged; only a fresh witness check
+            # detects that the primary checkout no longer has the same lockfile.
+            _write(case.repo / "pnpm-lock.yaml")
         elif change == "foreign-ledger":
-            added = tree / "app/.DS_Store"  # same verified regular file on disk
             assert prov.write_records(
-                [(str(added), "write")],
+                [(str(tree / "app/keep.txt"), "write")],
                 owners=[OUTSIDER],
                 creator=OUTSIDER,
-                command="write metadata",
+                command="write an existing file",
             )
         elif change == "live-creator":
             case.running[PARENT] = case.home
-        else:
+        elif change == "lock":
             _git(case.repo, "worktree", "lock", str(tree))
+        elif change == "operation":
+            _git(tree, "bisect", "start")
         return True
 
+    def probe(
+        args: Sequence[str], cwd: str, **kwargs: float
+    ) -> subprocess.CompletedProcess[str] | None:
+        if change == "backend" and observed and list(args) == ["rev-parse", "--show-ref-format"]:
+            return None
+        return git_proc(args, cwd, **kwargs)
+
+    monkeypatch.setattr(prov, "_git_proc", probe)
     monkeypatch.setattr(prov, "pushed_worktree_head", after_origin)
     report = _force_preview(case, tree)
     assert observed and report.builtin_effect == BUILTIN_HOLD_CLEANUP, report.render()
@@ -488,7 +616,7 @@ def test_exact_direct_invocation_only(
     case: Fixture, monkeypatch: pytest.MonkeyPatch, form: str
 ) -> None:
     tree = case.make()
-    _deletions_only(tree, generated=True)
+    _deletions_only(tree)
     read_status = prov._strict_cleanup_status
 
     def only_legacy_status(path: str, *, fresh: bool = False) -> str | None:

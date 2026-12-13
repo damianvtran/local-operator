@@ -2502,7 +2502,7 @@ def worktree_state(
     removal with separate commit-preservation proof. It accepts deletions of
     tracked files and independently verified disposable links, not ignored file data.
     ``delegated_deletions`` narrows that route to absent, unstaged deletions
-    and independently verified ignored entries. No family cwd exemption applies.
+    and a verified shared dependency link. No family cwd exemption applies.
 
     ``own``: the caller proved (creation ledger) that this session or its
     subagent created the tree. Then IGNORED entries never make it dirty —
@@ -2592,7 +2592,17 @@ def worktree_state(
         if state != "deletions-only":
             return state  # no new clearance; keep the old clean policy
         # A paused detached Git operation may have a clean index but valuable
-        # per-worktree state. Single force must not discard it or any lock.
+        # per-worktree state. The filesystem markers below are not a complete
+        # proof for other ref backends (e.g. reftable). Require an affirmative
+        # answer from Git, not an unset config key or an echoed unknown option.
+        ref_format = _git_proc(["rev-parse", "--show-ref-format"], real)
+        if (
+            ref_format is None
+            or ref_format.returncode != 0
+            or ref_format.stdout != "files\n"
+            or ref_format.stderr
+        ):
+            return "unknown"
         for name in (
             "locked",
             "index.lock",
@@ -2603,7 +2613,11 @@ def worktree_state(
             "CHERRY_PICK_HEAD",
             "MERGE_HEAD",
             "REVERT_HEAD",
+            "REBASE_HEAD",
+            "AUTO_MERGE",
+            "MERGE_AUTOSTASH",
             "BISECT_START",
+            "BISECT_LOG",
         ):
             try:
                 os.lstat(os.path.join(git_dir, name))
@@ -2614,6 +2628,15 @@ def worktree_state(
             return (
                 "locked" if name == "locked" or name.endswith(".lock") else "Git operation pending"
             )
+        # Git itself checks these refs for a paused cherry-pick/revert. Use
+        # its exact lookup, not rev-parse --verify, which conflates a missing
+        # ref with a failed resolution. Only the documented absent code passes.
+        for ref in ("CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            lookup = _git_proc(["show-ref", "--exists", ref], real)
+            if lookup is None or lookup.returncode not in (0, 2):
+                return "unknown"
+            if lookup.returncode == 0:
+                return "Git operation pending"
         # Every cwd holder counts; refresh even on a prior miss.
         return (
             "busy" if _live_cwd_inside(real, hidden_blocks=True, fresh=True) is not False else state
@@ -3679,24 +3702,10 @@ def plain_cleanup_ignored_preserved(real: str) -> bool | None:
 
 
 def _delegated_ignored_witness(real: str, entry: str) -> bool:
-    """Only independently recognizable ignored output, not the own-tree waiver."""
-    parts = entry.split(os.sep)
-    if any(_is_sensitive_ignored_name(part) for part in parts):
-        return False
-    # A cache basename or Git ignore rule (e.g. .next, .pnpm-store) cannot
-    # prove what wrote the bytes. Leave those without a witness to the creator.
-    if _finder_metadata_file(real, entry) or _shared_dependencies_link(real, entry):
-        return True
-    name = parts[-1]
-    physical = os.path.join(real, entry)
-    # Use only existing witnesses that constrain every member, not caches
-    # whose documented layouts may contain user-named files/directories.
-    return (
-        name in {"__pycache__", ".ruff_cache"}
-        and _verified_cache_root(real, entry)
-        and _tool_shaped_cache(physical, name)
-        and _no_sensitive_below(physical)
-    )
+    """Only unlink a verified dependency link; its referent is retained."""
+    # File names, cache tags and cache layouts do not identify every file's
+    # contents. The legacy creator waiver does not transfer to a child.
+    return _shared_dependencies_link(real, entry)
 
 
 def _interrupted_cleanup_state(
