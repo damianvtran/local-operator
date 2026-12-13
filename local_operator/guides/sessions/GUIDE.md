@@ -33,6 +33,9 @@ Address a session with exactly one of `session` (exact id), `target`
 (name/cwd substring), or `pid` — the same resolver `send` uses, so an
 ambiguous target comes back with the candidate rows rather than a guess.
 
+Cite a session inline in prose as `[Build fix](session://a1b2c3d4e5f6)` using
+its `session_id` from `sessions(op='list')` (never a `task` `job_id`).
+
 ### Spawn inputs
 
 | field | what it does |

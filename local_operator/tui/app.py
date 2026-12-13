@@ -31498,6 +31498,28 @@ class OperatorApp(App[None]):
         """
         self._reveal_ask(ask_id)
 
+    def action_open_session_mention(self, session_id: str) -> None:
+        """Open a session cited inline via ``[Name](session://<id>)``.
+
+        Routes through :meth:`_select_sidebar_session` — the single safe switch
+        seam that suspends rather than denies pending gates, preserves any live
+        turn in the outgoing session, handles remote/mesh sessions via
+        :meth:`_open_session_or_refuse`, and leaves the current conversation
+        untouched if ``session_id`` does not exist.
+        """
+        from local_operator.session.mentions import SESSION_ID_RE
+
+        if not isinstance(session_id, str) or SESSION_ID_RE.fullmatch(session_id) is None:
+            return
+        if self.screen is not self.screen_stack[0]:
+            return
+        if self._session is not None and self._session.session_id == session_id:
+            self._system_notice("already viewing this session", "info")
+            return
+        if getattr(self, "_sidebar_navigation", None) is None:
+            return
+        self._select_sidebar_session(session_id)
+
     def _sync_ask_prose_marks(self) -> None:
         """Hand every assistant block the asks its prose may cite (§3).
 

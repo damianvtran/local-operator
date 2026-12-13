@@ -19795,6 +19795,8 @@ def _sessions_reference_body() -> str:
         # Moved here from the tool description (context diet): the steer path
         # is a different tool, and this reference is where a caller looks.
         "Steering a session mid-turn is `send` with now=True, not this tool.",
+        "Cite a session inline as `[Build fix](session://a1b2c3d4e5f6)` using"
+        " `session_id` from `sessions(op='list')` (not a `task` `job_id`).",
         "",
     ]
     for op in _SESSIONS_OP_ORDER:

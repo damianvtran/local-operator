@@ -967,6 +967,12 @@ export interface SessionSummary {
 	last_user_at?: number | null;
 	/** Latest outcome; only unseen non-streaming outcomes affect list priority. */
 	completion_kind?: string;
+	/** Mesh locality fields published on remote rows (`mobile/mesh.py`). */
+	locality?: "local" | "remote";
+	owner_device?: string;
+	owner_device_name?: string;
+	reachable?: boolean;
+	unreachable_reason?: string;
 }
 
 export interface SlashCommand {

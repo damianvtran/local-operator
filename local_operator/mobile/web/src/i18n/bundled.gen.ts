@@ -563,6 +563,16 @@ export const BUNDLED_OWNED: Readonly<Record<string, Readonly<Record<string,
       "relay.session.tags.sheet_title": "tags",
     },
   },
+  "relay.session_mentions": {
+    "en": {
+      "relay.session_mentions.copy_id_label": "Copy session id {id}",
+      "relay.session_mentions.open_hint": "Select to open session",
+      "relay.session_mentions.pill_label": "Open session {name} ({status})",
+      "relay.session_mentions.pill_label_current": "{name} (current session)",
+      "relay.session_mentions.pill_label_unknown": "Open session {name}",
+      "relay.session_mentions.remote_device": "On {device}",
+    },
+  },
   "relay.shell": {
     "en": {
       "relay.shell.list.connecting": "connecting\u2026",
@@ -736,11 +746,4 @@ export const BUNDLED_OWNED: Readonly<Record<string, Readonly<Record<string,
  * rather than mixing two languages under one page tag. */
 export const BUNDLED_CHUNKS: Readonly<Record<string, () => Promise<
  { readonly BUNDLED_LOCALE: typeof BUNDLED_OWNED }>>> = {
-  "es": () => import("./bundled.es.gen"),
-  "fr": () => import("./bundled.fr.gen"),
-  "hi": () => import("./bundled.hi.gen"),
-  "ru": () => import("./bundled.ru.gen"),
-  "ur": () => import("./bundled.ur.gen"),
-  "vi": () => import("./bundled.vi.gen"),
-  "zh-CN": () => import("./bundled.zh-CN.gen"),
 };

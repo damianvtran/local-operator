@@ -276,3 +276,10 @@ def test_condensed_wording_keeps_the_rules_it_leaned_on(queued: str) -> None:
 def test_hand_written_app_files_point_at_their_guide(queued: str) -> None:
     # Bold lead-in like every neighbouring Working-principles bullet.
     assert "- **Hand-writing an app's file format?** Read `guide://app-files` first." in queued
+
+
+def test_inline_session_mention_syntax_pinned_in_sessions_arm(queued: str) -> None:
+    """Models need the inline mention schema before citing another session."""
+    assert "cite [Name](session://<id>)." in queued
+    without_sessions = _flat({**_FULL, "has_sessions": False})
+    assert "session://<id>" not in without_sessions

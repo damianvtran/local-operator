@@ -241,6 +241,10 @@ OWNED_SPA_NAMESPACES = (
     # folded "Other (n)" slice and the screen-reader position. Its own
     # namespace for the frozen-bytes reason above.
     "relay.chart",
+    # Inline session mentions (`[Name](session://<id>)`): accessible pill labels,
+    # remote-device attribution, id copy label, and fallback open hint in the
+    # hover card. Its own namespace for the frozen-bytes reason above.
+    "relay.session_mentions",
 )
 
 # WHY A COMMENT HEADER, NOT A MODULE DOCSTRING (2026-11-15): the header is for
