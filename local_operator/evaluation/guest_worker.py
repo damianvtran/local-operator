@@ -88,8 +88,10 @@ from local_operator.evaluation.desktop_mcp import (
 )
 from local_operator.evaluation.receipts import CappedAllowance
 from local_operator.harness.completion_gate import (
+    build_warm_audit_tool_nudge_prompt,
     build_warm_completion_audit_prompt,
     detect_self_reported_caveats,
+    should_run_warm_audit_tool_nudge,
     should_run_warm_completion_audit,
 )
 from local_operator.harness.request_admission import (
@@ -393,6 +395,7 @@ class GuestWorkerConfig(BaseModel):
     verifier_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_only_on_caveats: bool = False
+    warm_audit_require_tool_check: bool = True
     warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
     warm_audit_clean_max_requests: int = Field(default=10, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
@@ -505,11 +508,15 @@ class GuestWorkerConfig(BaseModel):
             return None
         return stripped
 
-    @field_validator("warm_audit_only_on_caveats", mode="before")
+    @field_validator(
+        "warm_audit_only_on_caveats",
+        "warm_audit_require_tool_check",
+        mode="before",
+    )
     @classmethod
     def _require_strict_bool(cls, value: Any) -> Any:
         if not isinstance(value, bool):
-            raise ValueError("warm_audit_only_on_caveats must be a bool")
+            raise ValueError("value must be a bool")
         return value
 
     @field_validator(
@@ -879,8 +886,11 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             "ambiguous or missing required information."
         )
     ask_guidance = (
-        f" If a requirement is genuinely ambiguous or missing key details, call `{ask_tool}` "
-        "to clarify instead of guessing."
+        f" In this session, `{ask_tool}` is your active user-clarification channel "
+        "(superseding any generic note about no `ask` tool): if a requirement is "
+        "genuinely ambiguous, missing key details, or hits a real constraint trade-off "
+        f"(such as an unavailable option or unguaranteed preference), call `{ask_tool}` "
+        "to clarify instead of guessing or abandoning the task incomplete."
         if config.ask_dir
         else ""
     )
@@ -2042,6 +2052,8 @@ async def run_guest_worker(
     warm_audit_triggered = False
     warm_audit_rounds_completed = 0
     warm_audit_caveats_detected: list[str] = []
+    warm_audit_tool_nudge_triggered = False
+    warm_audit_tool_calls = 0
     final_text = ""
     last_agent_end: AgentEndEvent | None = None
     compaction_after_error = False
@@ -2480,6 +2492,11 @@ async def run_guest_worker(
                 has_visual_surface = any(
                     name.startswith(f"mcp__{DESKTOP_SERVER_NAME}_") for name in tool_surface
                 )
+                ask_tool_name = (
+                    create_mcp_tool_name(DESKTOP_SERVER_NAME, ASK_USER_TOOL)
+                    if config.ask_dir
+                    else None
+                )
                 while (
                     config.warm_audit_rounds > 0
                     and config.verifier_rounds == 0
@@ -2508,6 +2525,7 @@ async def run_guest_worker(
                     audit_prompt = build_warm_completion_audit_prompt(
                         caveat_signals=caveat_signals,
                         has_visual_surface=has_visual_surface,
+                        ask_tool=ask_tool_name,
                     )
                     warm_audit_triggered = True
                     tool_calls_before_audit = executed_tool_calls
@@ -2539,8 +2557,60 @@ async def run_guest_worker(
                     finally:
                         if audit_uninstall is not None:
                             audit_uninstall()
+                    round_exhausted = audit_budget.exhausted
+                    # Deterministic tool-verification enforcement: if Round 1
+                    # rubber-stamped from memory with zero tool calls (and no
+                    # caveat-triggered Round 2 is already guaranteed to follow),
+                    # issue at most one tiny warm-cache nudge requiring one direct
+                    # tool check of the saved/live state.
+                    if (
+                        warm_audit_rounds_completed == 0
+                        and not round_exhausted
+                        and not wall_fired
+                        and (admission is None or admission.stop is None)
+                        and _turn_ended_cleanly(last_agent_end)
+                    ):
+                        has_next_caveat_round = bool(detect_self_reported_caveats(final_text)) and (
+                            warm_audit_rounds_completed + 1 < config.warm_audit_rounds
+                        )
+                        if not has_next_caveat_round:
+                            nudge_ok, _nudge_reason = should_run_warm_audit_tool_nudge(
+                                require_tool_check=config.warm_audit_require_tool_check,
+                                audit_tool_calls=executed_tool_calls - tool_calls_before_audit,
+                                already_nudged=warm_audit_tool_nudge_triggered,
+                                remaining_wall_s=max(0.0, deadline - time.monotonic()),
+                                remaining_usd=(
+                                    admission.remaining_usd() if admission is not None else None
+                                ),
+                                aborted=wall_fired,
+                            )
+                            if nudge_ok:
+                                warm_audit_tool_nudge_triggered = True
+                                nudge_prompt = build_warm_audit_tool_nudge_prompt(
+                                    has_visual_surface=has_visual_surface,
+                                )
+                                nudge_budget = ScopedRequestBudget(
+                                    round_request_cap,
+                                    scope="verifier-repair",
+                                )
+                                nudge_uninstall: Callable[[], None] | None = None
+                                if hasattr(session, "install_scoped_request_budget"):
+                                    nudge_uninstall = session.install_scoped_request_budget(
+                                        nudge_budget
+                                    )
+                                try:
+                                    await _prompt_with_recovery(
+                                        nudge_prompt,
+                                        repair_budget=nudge_budget,
+                                    )
+                                finally:
+                                    if nudge_uninstall is not None:
+                                        nudge_uninstall()
+                                if nudge_budget.exhausted:
+                                    round_exhausted = True
+                    warm_audit_tool_calls += max(0, executed_tool_calls - tool_calls_before_audit)
                     warm_audit_rounds_completed += 1
-                    if audit_budget.exhausted:
+                    if round_exhausted:
                         warm_audit_stopped_at_budget = True
                         break
                     # Fast-exit when the audit turn verified clean with zero tool
@@ -2867,6 +2937,8 @@ async def run_guest_worker(
                 "warm_audit_triggered": warm_audit_triggered,
                 "warm_audit_rounds_completed": warm_audit_rounds_completed,
                 "warm_audit_caveats_detected": warm_audit_caveats_detected,
+                "warm_audit_tool_nudge_triggered": warm_audit_tool_nudge_triggered,
+                "warm_audit_tool_calls": warm_audit_tool_calls,
                 "final_screen": final_screen_rel,
                 "events_file": events_file,
                 "artifact_errors": artifact_errors,
@@ -2949,6 +3021,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Override config.warm_audit_only_on_caveats (default False): when enabled, "
             "skip warm audits on clean drafts and trigger only when the draft admits "
             "a genuine unresolved defect or unverified deliverable."
+        ),
+    )
+    parser.add_argument(
+        "--warm-audit-require-tool-check",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override config.warm_audit_require_tool_check (default True): when enabled, "
+            "issue at most one warm-cache follow-up nudge if Round 1 exits with zero tool "
+            "calls instead of inspecting actual saved/live state."
         ),
     )
     return parser
@@ -3083,6 +3165,8 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         updates["warm_audit_clean_max_requests"] = int(args.warm_audit_clean_max_requests)
     if args.warm_audit_only_on_caveats is not None:
         updates["warm_audit_only_on_caveats"] = bool(args.warm_audit_only_on_caveats)
+    if args.warm_audit_require_tool_check is not None:
+        updates["warm_audit_require_tool_check"] = bool(args.warm_audit_require_tool_check)
     if updates:
         try:
             config = GuestWorkerConfig.model_validate({**config.model_dump(), **updates})

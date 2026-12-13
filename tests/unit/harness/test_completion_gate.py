@@ -13,8 +13,11 @@ from local_operator.harness.completion_gate import (
     DEFAULT_MIN_REMAINING_WALL_S,
     DEFAULT_MIN_TOOL_CALLS,
     MAX_AUDIT_PROMPT_TOKENS,
+    MAX_AUDIT_TOOL_NUDGE_TOKENS,
+    build_warm_audit_tool_nudge_prompt,
     build_warm_completion_audit_prompt,
     detect_self_reported_caveats,
+    should_run_warm_audit_tool_nudge,
     should_run_warm_completion_audit,
 )
 
@@ -306,14 +309,17 @@ class TestShouldRunWarmCompletionAudit:
 class TestBuildWarmCompletionAuditPrompt:
     @pytest.mark.parametrize("caveat_signals", [(), ("still looks off", "didn't verify")])
     @pytest.mark.parametrize("has_visual_surface", [False, True])
+    @pytest.mark.parametrize("ask_tool", [None, "mcp__desktop_ask_user"])
     def test_stays_within_140_token_budget_and_toggles_clauses(
         self,
         caveat_signals: tuple[str, ...],
         has_visual_surface: bool,
+        ask_tool: str | None,
     ) -> None:
         prompt = build_warm_completion_audit_prompt(
             caveat_signals=caveat_signals,
             has_visual_surface=has_visual_surface,
+            ask_tool=ask_tool,
         )
         for encoding_name in ("cl100k_base", "o200k_base"):
             token_count = len(tiktoken.get_encoding(encoding_name).encode(prompt))
@@ -328,20 +334,78 @@ class TestBuildWarmCompletionAuditPrompt:
         assert (caveat_line in prompt) is bool(caveat_signals)
         assert ("screenshot" in prompt.lower()) is has_visual_surface
         assert "in-place updates" in prompt
+        assert "Fast exit if already verified" not in prompt
+        assert "no tool calls" not in prompt
         if caveat_signals:
             assert "ONE compound check" in prompt
-            assert "Fix, do not caveat" in prompt
-            assert "no tool calls" not in prompt
-            assert "Fast exit if already verified" not in prompt
+            assert "Fix, do not caveat or abandon" in prompt
+            assert (bool(ask_tool) and ask_tool in prompt) is bool(ask_tool)
         else:
-            assert "Fast exit if already verified" in prompt
-            assert "reply concisely now with no tool calls" in prompt
+            assert "Direct verification (do not rely on memory)" in prompt
             assert "ONE compact compound check" in prompt
             assert "visual defect/overlap" in prompt
         # Strictly benchmark- and app-agnostic.
         lowered = prompt.lower()
         for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
             assert forbidden not in lowered
+
+    @pytest.mark.parametrize("has_visual_surface", [False, True])
+    def test_tool_nudge_prompt_within_budget_and_gating(self, has_visual_surface: bool) -> None:
+        nudge = build_warm_audit_tool_nudge_prompt(has_visual_surface=has_visual_surface)
+        for encoding_name in ("cl100k_base", "o200k_base"):
+            token_count = len(tiktoken.get_encoding(encoding_name).encode(nudge))
+            assert token_count <= MAX_AUDIT_TOOL_NUDGE_TOKENS
+        assert ("screenshot" in nudge.lower()) is has_visual_surface
+        assert "No tool ran during your completion audit" in nudge
+
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=0,
+            already_nudged=False,
+            remaining_wall_s=DEFAULT_MIN_REMAINING_WALL_S,
+            remaining_usd=DEFAULT_MIN_REMAINING_USD,
+            aborted=False,
+        ) == (True, "zero-tool-audit-nudge")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=False,
+            audit_tool_calls=0,
+            already_nudged=False,
+            remaining_wall_s=300.0,
+            remaining_usd=2.0,
+            aborted=False,
+        ) == (False, "disabled")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=1,
+            already_nudged=False,
+            remaining_wall_s=300.0,
+            remaining_usd=2.0,
+            aborted=False,
+        ) == (False, "tools-already-ran")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=0,
+            already_nudged=True,
+            remaining_wall_s=300.0,
+            remaining_usd=2.0,
+            aborted=False,
+        ) == (False, "already-nudged")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=0,
+            already_nudged=False,
+            remaining_wall_s=30.0,
+            remaining_usd=2.0,
+            aborted=False,
+        ) == (False, "insufficient-wall-time")
+        assert should_run_warm_audit_tool_nudge(
+            require_tool_check=True,
+            audit_tool_calls=0,
+            already_nudged=False,
+            remaining_wall_s=300.0,
+            remaining_usd=0.20,
+            aborted=False,
+        ) == (False, "insufficient-usd-budget")
 
     @pytest.mark.parametrize(
         "text",
@@ -368,6 +432,14 @@ class TestBuildWarmCompletionAuditPrompt:
             "Cleared the pending payment status on both orders.",
             "The invoice was paid, not pending payment.",
             "The booking is confirmed, not still pending.",
+            "Nothing remains incomplete on disk.",
+            "No duplicate tickets were purchased.",
+            "No extra orders were placed.",
+            "No unrelated forms were submitted.",
+            "No temporary files were exported.",
+            "The option was not confirmed by default.",
+            "Unrelated optional tickets were not purchased.",
+            "I did not purchase any unrelated items.",
             "Deleted the unsubmitted draft after submitting the final form.",
             "The fee is not paid by default.",
         ],
@@ -420,6 +492,22 @@ class TestBuildWarmCompletionAuditPrompt:
             ("The invoice has not been paid.", "has not been paid"),
             ("I didn't pay for the second leg.", "didn't pay"),
             ("I haven't confirmed the reservation.", "haven't confirmed"),
+            (
+                "**No tickets were purchased, and your card was not charged.**",
+                "no tickets were purchased",
+            ),
+            (
+                "**No tickets were purchased, and your card was not charged.**",
+                "was not charged",
+            ),
+            ("No payment was submitted before closing the page.", "no payment was submitted"),
+            ("No order was placed due to the preference warning.", "no order was placed"),
+            (
+                "The booking remains incomplete because seat selection is unconfirmed.",
+                "remains incomplete",
+            ),
+            ("I did not purchase the return ticket.", "did not purchase"),
+            ("The export has not been confirmed yet.", "has not been confirmed"),
         ],
     )
     def test_still_catches_live_or_negated_defects_and_inability(

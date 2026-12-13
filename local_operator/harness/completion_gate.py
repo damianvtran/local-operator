@@ -41,6 +41,10 @@ DEFAULT_MIN_REMAINING_USD = 0.35
 #: tail follow-up stays ultra-concise and never bloats the cached prefix.
 MAX_AUDIT_PROMPT_TOKENS = 140
 
+#: Explicit token ceiling for :func:`build_warm_audit_tool_nudge_prompt`, issued
+#: at most once when a warm completion audit exits with zero tool calls.
+MAX_AUDIT_TOOL_NUDGE_TOKENS = 60
+
 # Guard for patterns whose negation can include intermediate modifiers or a
 # negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
 # any remaining unsaved work", "no items were left in local storage",
@@ -196,19 +200,42 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
             r"broken|outdated|incomplete|misaligned|off)\b",
             re.IGNORECASE,
         ),
-        False,
+        True,
         False,
     ),
-    # Passive admission that a deliverable was not saved, fixed, completed, or verified
-    # (guarded against intentional restraint on unrelated/other/existing items).
+    # Passive admission that a deliverable or transaction was not saved, fixed,
+    # completed, transacted, or verified (guarded against intentional restraint on
+    # unrelated/other/existing/optional items and "by default" descriptions).
     (
         re.compile(
             r"\b(?:(?:was|were)\s+not|wasn't|weren't)\s+"
-            r"(?:saved|persisted|fixed|completed|finished|booked|submitted|verified)\b",
+            r"(?:saved|persisted|fixed|completed|finished|booked|submitted|verified|"
+            r"purchased|ordered|paid|charged|sent|enrolled|imported|exported|"
+            r"confirmed|placed)\b"
+            r"(?!\s+by\s+default\b)",
             re.IGNORECASE,
         ),
         False,
         True,
+    ),
+    # Negated-subject omission of a requested transaction or submission
+    # (e.g. "No tickets were purchased", "No payment was submitted",
+    # "No order was placed"), guarded against benign restraint nouns and
+    # intentionally omitting file/media verbs like "exported" ("No media
+    # file was exported.").
+    (
+        re.compile(
+            r"\bno\s+"
+            r"(?!unrelated\b|other\b|existing\b|optional\b|extra\b|duplicate\b|"
+            r"unrequested\b|new\b|additional\b|further\b|erroneous\b|spurious\b|"
+            r"invalid\b|unauthorized\b|temporary\b|temp\b|stale\b|old\b|wrong\b)"
+            r"(?:\w+\s+){1,2}(?:was|were)\s+"
+            r"(?:purchased|booked|submitted|paid|charged|ordered|placed|sent|"
+            r"enrolled|confirmed)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
     ),
     # State left only in volatile/browser/local storage instead of persisted output.
     (
@@ -242,8 +269,9 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
     (
         re.compile(
             r"\b(?:didn't|did\s+not)\s+"
-            r"(?:finish|complete|fix|save|persist|submit|book|verify|validate)\b"
-            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
+            r"(?:finish|complete|fix|save|persist|submit|book|purchase|order|pay|"
+            r"charge|send|enroll|import|export|confirm|place|verify|validate)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing|optional)\b)",
             re.IGNORECASE,
         ),
         False,
@@ -255,8 +283,10 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         re.compile(
             r"\b(?:haven't|have\s+not|hasn't|has\s+not)\s+"
             r"(?:yet\s+)?(?:been\s+)?"
-            r"(?:finished|completed|fixed|saved|persisted|submitted|booked|verified|validated)\b"
-            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
+            r"(?:finished|completed|fixed|saved|persisted|submitted|booked|"
+            r"purchased|ordered|paid|charged|sent|enrolled|imported|exported|"
+            r"confirmed|placed|verified|validated)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing|optional)\b)",
             re.IGNORECASE,
         ),
         False,
@@ -332,7 +362,9 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
     (
         re.compile(
             r"\bi\s+(?:also\s+)?never\s+"
-            r"(?:verified|saved|persisted|completed|finished|submitted|booked|applied|fixed)\b",
+            r"(?:verified|saved|persisted|completed|finished|submitted|booked|"
+            r"purchased|paid|ordered|sent|enrolled|imported|exported|confirmed|"
+            r"applied|fixed)\b",
             re.IGNORECASE,
         ),
         False,
@@ -504,17 +536,50 @@ def should_run_warm_completion_audit(
     return True, "multi-step-audit"
 
 
+def should_run_warm_audit_tool_nudge(
+    *,
+    require_tool_check: bool,
+    audit_tool_calls: int,
+    already_nudged: bool,
+    remaining_wall_s: float,
+    remaining_usd: float | None,
+    aborted: bool,
+) -> tuple[bool, str]:
+    """Decide whether to issue one warm-cache nudge after a zero-tool audit turn.
+
+    Prevents rubber-stamp self-approvals from memory while staying bounded to at
+    most one follow-up per episode and respecting all budget/abort gates.
+    """
+    if not require_tool_check:
+        return False, "disabled"
+    if aborted:
+        return False, "aborted"
+    if already_nudged:
+        return False, "already-nudged"
+    if audit_tool_calls > 0:
+        return False, "tools-already-ran"
+    if math.isnan(remaining_wall_s) or remaining_wall_s < DEFAULT_MIN_REMAINING_WALL_S:
+        return False, "insufficient-wall-time"
+    if remaining_usd is not None and (
+        math.isnan(remaining_usd) or remaining_usd < DEFAULT_MIN_REMAINING_USD
+    ):
+        return False, "insufficient-usd-budget"
+    return True, "zero-tool-audit-nudge"
+
+
 def build_warm_completion_audit_prompt(
     *,
     caveat_signals: Sequence[str] = (),
     has_visual_surface: bool = False,
+    ask_tool: str | None = None,
 ) -> str:
     """Build an ultra-concise (<= 140 tokens) warm-cache completion audit tail prompt.
 
     Designed to append directly inside the live parent session with zero prefix
     invalidation so cached history is re-read rather than rewritten.
     """
-    visual_clause = "; one screenshot if GUI matters" if has_visual_surface else ""
+    visual_clause = "; screenshot/reload if GUI matters" if has_visual_surface else ""
+    ask_clause = f" (or call `{ask_tool}` on a trade-off)" if ask_tool and ask_tool.strip() else ""
     lines = ["Completion audit:"]
     if caveat_signals:
         lines.append(
@@ -524,15 +589,13 @@ def build_warm_completion_audit_prompt(
         lines.extend(
             [
                 (
-                    "1. Verify persisted deliverables first: run ONE compound check of actual "
-                    "saved outputs (exact paths/in-place updates, untouched files, "
-                    f"values/formulas/errors, live app state{visual_clause}) against "
-                    "EVERY requirement."
+                    "1. Run ONE compound check of saved/live state (in-place updates, paths, "
+                    f"counts, fields, untouched files{visual_clause}) against EVERY requirement."
                 ),
                 (
-                    "2. Fix, do not caveat: finish any pending submission/payment/confirmation "
-                    "and fix any unmet requirement, partial update, stale chart/formula/field, "
-                    "unpersisted state, visual defect, or wrong filename now and re-verify."
+                    "2. Fix, do not caveat or abandon: finish pending submission/booking/"
+                    f"payment{ask_clause} and fix any unmet item, stale field/formula, "
+                    "unpersisted/visual defect, or wrong filename, then re-verify."
                 ),
                 ("3. Conclude concisely once your check confirms every requirement passes."),
             ]
@@ -541,18 +604,28 @@ def build_warm_completion_audit_prompt(
         lines.extend(
             [
                 (
-                    "1. Fast exit if already verified: if you ALREADY ran a direct check of "
-                    "every requested deliverable, exact in-place filename, final submission/"
-                    "confirmation, and constraint after your final edit/action and all passed, "
-                    "reply concisely now with no tool calls."
+                    "1. Direct verification (do not rely on memory): re-read the original request "
+                    "word-for-word and run ONE compact compound check of actual saved/live state "
+                    "(exact paths/in-place updates, item/record counts, every explicit field/"
+                    f"constraint/formula, untouched files, final submission/confirmation"
+                    f"{visual_clause})."
                 ),
                 (
-                    "2. Otherwise verify & fix now: run ONE compact compound check of actual "
-                    "saved outputs (exact paths/in-place updates, untouched constrained files, "
-                    f"values/errors, live app/browser state{visual_clause}) against EVERY "
-                    "requirement; finish any pending action and fix any unmet item, stale "
-                    "output, visual defect/overlap, unpersisted state, or wrong filename now."
+                    "2. Fix any gap now: if ANY requirement is missing, off-by-one, wrong-valued, "
+                    "unpersisted, unsubmitted, or has a visual defect/overlap, fix it now and "
+                    "re-verify; otherwise conclude concisely."
                 ),
             ]
         )
     return "\n".join(lines)
+
+
+def build_warm_audit_tool_nudge_prompt(*, has_visual_surface: bool = False) -> str:
+    """Build a tiny (<= 60 tokens) warm-cache follow-up when Round 1 ran zero tools."""
+    visual_clause = " or fresh screenshot/reload" if has_visual_surface else ""
+    return (
+        "No tool ran during your completion audit. Do not verify from memory: "
+        f"run ONE direct check (command/file read{visual_clause}) verifying the final "
+        "saved/live state against every requirement in the original request, fix any "
+        "discrepancy found, and then conclude concisely."
+    )
