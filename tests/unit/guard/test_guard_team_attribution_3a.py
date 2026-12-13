@@ -237,8 +237,7 @@ def _snapshot(path: Path) -> dict[str, Any]:
 
 def _stores(root: Path) -> dict[str, dict[str, Any]]:
     return {
-        name: _snapshot(root / "guard" / name)
-        for name in ("consent.sqlite3", "work_scope.sqlite3")
+        name: _snapshot(root / "guard" / name) for name in ("consent.sqlite3", "work_scope.sqlite3")
     }
 
 
@@ -605,10 +604,7 @@ def test_team_name_grammar_vectors_match_the_server_grammar(candidate: str, vali
 # The set the producer treats as a security event: warn/block (warn is an ask, not a new enum)
 # or any guard_error. Everything else is a normal allow/pass and may never look a name up.
 _CLASSIFIABLE = {
-    (o, r)
-    for o in OUTCOMES
-    for r in RULE_CLASSES
-    if o in ("block", "warn") or r == "guard_error"
+    (o, r) for o in OUTCOMES for r in RULE_CLASSES if o in ("block", "warn") or r == "guard_error"
 }
 
 
@@ -1222,7 +1218,8 @@ def test_a_stale_signature_is_replaced_not_sent_after_a_revision_or_scope_change
             conn.close()
 
     up = Parked(
-        dest.root, transport_factory=lambda: (Spy(capability=True), ACCOUNT),
+        dest.root,
+        transport_factory=lambda: (Spy(capability=True), ACCOUNT),
         key_store=FileKeyStore(dest.keys),
     )
     report = up.flush_destination(ACCOUNT, ORG_A, dest.install_id)
