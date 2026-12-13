@@ -361,6 +361,15 @@ class TestBuildWarmCompletionAuditPrompt:
             "No errors remain. I fixed the remaining issues.",
             "There is no pending payment left on the account.",
             "Unrelated optional forms were not submitted.",
+            "I have not submitted unrelated forms.",
+            "I have not booked other flights.",
+            "The status changed from pending payment to paid.",
+            "The enrollment is no longer pending payment.",
+            "Cleared the pending payment status on both orders.",
+            "The invoice was paid, not pending payment.",
+            "The booking is confirmed, not still pending.",
+            "Deleted the unsubmitted draft after submitting the final form.",
+            "The fee is not paid by default.",
         ],
     )
     def test_ignores_volitional_closure_and_resolved_issue_mentions(self, text: str) -> None:
@@ -407,6 +416,10 @@ class TestBuildWarmCompletionAuditPrompt:
             ("Both orders remain in pending payment status.", "pending payment"),
             ("The final enrollment form is still unsubmitted.", "unsubmitted"),
             ("The booking is still pending confirmation.", "still pending"),
+            ("The booking wasn't paid at checkout.", "wasn't paid"),
+            ("The invoice has not been paid.", "has not been paid"),
+            ("I didn't pay for the second leg.", "didn't pay"),
+            ("I haven't confirmed the reservation.", "haven't confirmed"),
         ],
     )
     def test_still_catches_live_or_negated_defects_and_inability(

@@ -102,6 +102,20 @@ _RESOLVED_SUFFIX_DISQUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Guards for resolved/transition/contrastive mentions of pending or unsubmitted
+# states (e.g. "changed from pending payment to paid", "no longer pending
+# payment", "cleared the pending payment status", "paid, not pending payment",
+# "deleted the unsubmitted draft").
+_RESOLVED_PENDING_PREFIX_RE = re.compile(
+    r"(?:\bno\s+longer\s+"
+    r"|(?:,|;)\s+not\s+"
+    r"|\b(?:from|out\s+of)\s+(?:the\s+)?"
+    r"|\b(?:cleared|resolved|paid|settled|removed|deleted|completed|finished|"
+    r"updated|replaced|cancelled|canceled)\s+"
+    r"(?:(?:all|every)(?:\s+of)?\s+|(?:any|the|those|these|its|their)\s+){0,2})$",
+    re.IGNORECASE,
+)
+
 # High-precision, domain-agnostic patterns identifying places where an agent's
 # draft completion summary admits an unresolved fixable defect, unpersisted
 # state, partial completion, or failure to verify. Benign scope-restraint
@@ -325,11 +339,24 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
     ),
     # Uncompleted final transactions/submissions left pending or unconfirmed
-    # (guarded against negations like "no pending payment" or restraint subjects).
+    # (guarded against negations, restraint/default clauses, and post-completion
+    # transition/contrast/resolved summaries).
     (
         re.compile(
-            r"\b(?:pending\s+payment|still\s+pending|unsubmitted|"
-            r"not\s+(?:submitted|confirmed|booked|enrolled|paid))\b",
+            r"\b(?:pending\s+payment|still\s+pending|unsubmitted)\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+    ),
+    (
+        re.compile(
+            r"\b(?:(?:wasn't|isn't|aren't|haven't|hasn't|didn't)\s+(?:yet\s+)?"
+            r"(?:submitted|confirmed|booked|enrolled|paid|pay|confirm|book|enroll|submit)"
+            r"|(?:(?:has|have|is|are|was|were)\s+)?not\s+(?:yet\s+)?(?:been\s+)?"
+            r"(?:submitted|confirmed|booked|enrolled|paid))\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing|optional)\b)"
+            r"(?!\s+by\s+default\b)",
             re.IGNORECASE,
         ),
         True,
@@ -386,6 +413,10 @@ def detect_self_reported_caveats(text: str) -> list[str]:
                 continue
             phrase = match.group(0).strip().lower()
             if not phrase:
+                continue
+            if phrase in {"pending payment", "still pending", "unsubmitted"} and (
+                _RESOLVED_PENDING_PREFIX_RE.search(prefix) is not None
+            ):
                 continue
             # Ignore resolved/removed issue summaries ('All remaining issues were
             # fixed') while preserving negated, partial, conditional, or live
@@ -494,8 +525,8 @@ def build_warm_completion_audit_prompt(
             [
                 (
                     "1. Verify persisted deliverables first: run ONE compound check of actual "
-                    "saved outputs (exact paths/in-place updates, untouched constrained files, "
-                    f"values/formulas/errors, live app/browser state{visual_clause}) against "
+                    "saved outputs (exact paths/in-place updates, untouched files, "
+                    f"values/formulas/errors, live app state{visual_clause}) against "
                     "EVERY requirement."
                 ),
                 (

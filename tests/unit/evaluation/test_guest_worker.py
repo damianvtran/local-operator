@@ -4117,7 +4117,11 @@ class TestMatchedEvaluationHooks:
             delay: float, callback: Callable[..., Any], *args: Any, **kwargs: Any
         ) -> asyncio.TimerHandle:
             handle = orig_call_later(delay, callback, *args, **kwargs)
-            if getattr(callback, "__name__", "") in {"_on_wall", "_on_wrapup_steer"}:
+            if getattr(callback, "__name__", "") in {
+                "_on_wall",
+                "_on_convergence_steer",
+                "_on_wrapup_steer",
+            }:
                 created_handles.append(handle)
             return handle
 
@@ -4143,7 +4147,7 @@ class TestMatchedEvaluationHooks:
             del spec, roots, mode
             yield fake
 
-        cfg = _base_config(tmp_path / "cancel_init_shot", wall_s=600.0, verifier_rounds=0)
+        cfg = _base_config(tmp_path / "cancel_init_shot", wall_s=1800.0, verifier_rounds=0)
         task = asyncio.create_task(
             run_guest_worker(
                 cfg,
@@ -4158,7 +4162,7 @@ class TestMatchedEvaluationHooks:
                     break
                 await asyncio.sleep(0.01)
             assert in_screenshot.is_set()
-            assert len(created_handles) == 2
+            assert len(created_handles) == 3
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -5321,12 +5325,7 @@ class TestMatchedEvaluationHooks:
     async def test_convergence_steer_fires_before_wrapup_steer_on_long_episodes(
         self, tmp_path: Path
     ) -> None:
-        steers: list[str] = []
-
         class SlowSteerFake(FakeSession):
-            def steer(self, text: str, **_kwargs: Any) -> None:
-                steers.append(text)
-
             async def prompt(
                 self,
                 text: str,
@@ -5335,7 +5334,9 @@ class TestMatchedEvaluationHooks:
             ) -> None:
                 del text, images
                 self._is_streaming = True
-                await asyncio.sleep(0.18)
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while len(self.steers) < 2 and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.01)
                 self._is_streaming = False
                 msg = Message(
                     role="assistant", content=[TextContent(text="Done.")], stop_reason="stop"
@@ -5352,7 +5353,7 @@ class TestMatchedEvaluationHooks:
 
         cfg = _base_config(
             tmp_path / "convergence_steer",
-            wall_s=0.30,
+            wall_s=1.5,
             verifier_rounds=0,
             warm_audit_rounds=0,
         )
@@ -5360,15 +5361,15 @@ class TestMatchedEvaluationHooks:
             cfg,
             session_opener=opener,
             capture_screen_fn=lambda: b"",
-            convergence_steer_lead_s=0.25,
-            min_wall_for_convergence_steer_s=0.20,
-            wrapup_steer_lead_s=0.18,
-            min_wall_for_wrapup_steer_s=0.20,
+            convergence_steer_lead_s=1.25,
+            min_wall_for_convergence_steer_s=1.0,
+            wrapup_steer_lead_s=1.10,
+            min_wall_for_wrapup_steer_s=1.0,
         )
         assert outcome["status"] == "completed"
-        assert len(steers) == 2
-        assert "Time check" in steers[0]
-        assert "Approaching time limit" in steers[1]
+        assert len(fake.steers) == 2
+        assert "Time check" in fake.steers[0][0]
+        assert "Approaching time limit" in fake.steers[1][0]
 
     def test_kickoff_prompt_includes_ask_guidance_only_when_ask_dir_configured(
         self, tmp_path: Path

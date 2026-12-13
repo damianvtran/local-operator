@@ -2742,6 +2742,9 @@ async def run_guest_worker(
         finally:
             # Unconditionally cancel timers even if cancellation or an error
             # struck before the inner prompt try-block (e.g. initial screenshot).
+            if convergence_timer is not None:
+                convergence_timer.cancel()
+                convergence_timer = None
             if wrapup_timer is not None:
                 wrapup_timer.cancel()
                 wrapup_timer = None
