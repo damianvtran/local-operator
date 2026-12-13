@@ -388,6 +388,16 @@ class TestCuratedCatalog:
             "courtlistener",
             "harvey",
             "zoho-crm",
+            "salesforce",
+            "fireflies",
+            "miro",
+            "docusign",
+            "plaid",
+            "webflow",
+            "pagerduty",
+            "snowflake",
+            "databricks",
+            "amplitude",
         ):
             assert get_curated_plugin(expected_id) is not None, f"missing {expected_id}"
 
@@ -395,6 +405,20 @@ class TestCuratedCatalog:
         assert paypal is not None and paypal.mcp is not None
         assert paypal.mcp.transport == "sse"
         assert paypal.mcp.oauth is True
+
+        for provider_setup_id in (
+            "salesforce",
+            "docusign",
+            "plaid",
+            "pagerduty",
+            "snowflake",
+            "databricks",
+        ):
+            plugin = get_curated_plugin(provider_setup_id)
+            assert plugin is not None and plugin.mcp is not None
+            assert plugin.auth_mode == "provider_setup"
+            assert plugin.mcp.oauth is False
+            assert plugin.docs_url and plugin.docs_url.startswith("https://")
 
     def test_search_curated_catalog_filters_and_ranks(self) -> None:
         featured = search_curated_catalog(featured=True)
@@ -414,6 +438,15 @@ class TestCuratedCatalog:
         outlook_hits = search_curated_catalog(query="outlook")
         assert any(p.id == "microsoft-365" for p in outlook_hits)
 
+        teams_hits = search_curated_catalog(query="teams")
+        assert any(p.id == "microsoft-365" for p in teams_hits)
+        ms_teams_hits = search_curated_catalog(query="microsoft teams")
+        assert any(p.id == "microsoft-365" for p in ms_teams_hits)
+        ms = get_curated_plugin("microsoft-365")
+        assert ms is not None
+        assert {"teams", "microsoft teams"}.issubset(ms.tags)
+        assert {"teams", "microsoft teams"}.issubset(ms.routing_objects)
+
     def test_match_server_to_catalog_by_host_package_and_name(self) -> None:
         linear = match_server_to_catalog(url="https://mcp.linear.app/mcp")
         assert linear is not None and linear.id == "linear"
@@ -427,6 +460,14 @@ class TestCuratedCatalog:
         assert gw is not None and gw.id == "google-workspace"
         ms = match_server_to_catalog(name="microsoft_365")
         assert ms is not None and ms.id == "microsoft-365"
+        miro = match_server_to_catalog(url="https://mcp.miro.com/")
+        assert miro is not None and miro.id == "miro"
+        sf = match_server_to_catalog(
+            url="https://org-acct.snowflakecomputing.com/api/v2/databases/d/schemas/s/mcp-servers/m"
+        )
+        assert sf is not None and sf.id == "snowflake"
+        dbx = match_server_to_catalog(url="https://ws.cloud.databricks.com/api/2.0/mcp/sql")
+        assert dbx is not None and dbx.id == "databricks"
         assert match_server_to_catalog(name="totally-unknown-xyz") is None
 
     def test_gitlab_matches_its_mcp_endpoint_not_the_public_site(self) -> None:

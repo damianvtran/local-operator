@@ -83,7 +83,9 @@
         "calendar",
         "onedrive",
         "sharepoint",
-        "office"
+        "office",
+        "teams",
+        "microsoft teams"
       ],
       "icon": "microsoft-365",
       "accent": "#0078D4",
@@ -111,7 +113,9 @@
         "email",
         "calendar",
         "meeting",
-        "meetings"
+        "meetings",
+        "teams",
+        "microsoft teams"
       ],
       "match_hosts": [
         "graph.microsoft.com"
@@ -300,7 +304,7 @@
       "version": "1.0.0",
       "publisher": "Asana",
       "homepage": "https://asana.com",
-      "docs_url": null,
+      "docs_url": "https://developers.asana.com/docs/mcp-server",
       "verified": "official",
       "category": "productivity",
       "featured": false,
@@ -351,7 +355,7 @@
       "version": "1.0.0",
       "publisher": "Atlassian",
       "homepage": "https://trello.com",
-      "docs_url": null,
+      "docs_url": "https://developer.atlassian.com/cloud/trello/",
       "verified": "official",
       "category": "productivity",
       "featured": false,
@@ -402,7 +406,7 @@
       "version": "1.0.0",
       "publisher": "ClickUp",
       "homepage": "https://clickup.com",
-      "docs_url": null,
+      "docs_url": "https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server",
       "verified": "official",
       "category": "productivity",
       "featured": false,
@@ -453,7 +457,7 @@
       "version": "1.0.0",
       "publisher": "monday.com",
       "homepage": "https://monday.com",
-      "docs_url": null,
+      "docs_url": "https://developer.monday.com/",
       "verified": "official",
       "category": "productivity",
       "featured": false,
@@ -502,7 +506,7 @@
       "version": "1.0.0",
       "publisher": "Airtable",
       "homepage": "https://airtable.com",
-      "docs_url": null,
+      "docs_url": "https://airtable.com/developers/web/api/introduction",
       "verified": "official",
       "category": "productivity",
       "featured": false,
@@ -554,7 +558,7 @@
       "version": "1.0.0",
       "publisher": "Granola",
       "homepage": "https://www.granola.ai",
-      "docs_url": null,
+      "docs_url": "https://docs.granola.ai/help-center/sharing/integrations/mcp",
       "verified": "official",
       "category": "productivity",
       "featured": false,
@@ -596,6 +600,58 @@
     },
     {
       "schema_version": 1,
+      "id": "fireflies",
+      "name": "Fireflies.ai",
+      "tagline": "Search meeting transcripts, summaries, speakers, and action items in Fireflies.ai.",
+      "description": "Search meeting transcripts, summaries, speakers, and action items in Fireflies.ai.",
+      "version": "1.0.0",
+      "publisher": "Fireflies.ai",
+      "homepage": "https://fireflies.ai",
+      "docs_url": "https://docs.fireflies.ai/mcp-tools/overview",
+      "verified": "official",
+      "category": "productivity",
+      "featured": false,
+      "tags": [
+        "meetings",
+        "transcripts",
+        "notes",
+        "summaries",
+        "recordings"
+      ],
+      "icon": "fireflies",
+      "accent": "#6E41E2",
+      "kind": "mcp",
+      "auth_mode": "mcp_oauth",
+      "builtin": null,
+      "mcp": {
+        "server_name": "fireflies",
+        "transport": "http",
+        "url": "https://api.fireflies.ai/mcp",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": true,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Meeting transcripts, recordings, summaries, and action items.",
+      "routing_objects": [
+        "fireflies",
+        "transcript",
+        "transcripts",
+        "recording",
+        "meetings"
+      ],
+      "match_hosts": [
+        "api.fireflies.ai"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
       "id": "dropbox",
       "name": "Dropbox",
       "tagline": "Search, read, and organize files and shared folders in Dropbox.",
@@ -603,7 +659,7 @@
       "version": "1.0.0",
       "publisher": "Dropbox",
       "homepage": "https://www.dropbox.com",
-      "docs_url": null,
+      "docs_url": "https://www.dropbox.com/developers",
       "verified": "official",
       "category": "productivity",
       "featured": false,
@@ -652,7 +708,7 @@
       "version": "1.0.0",
       "publisher": "Box",
       "homepage": "https://www.box.com",
-      "docs_url": null,
+      "docs_url": "https://developer.box.com/guides/box-mcp",
       "verified": "official",
       "category": "productivity",
       "featured": false,
@@ -731,6 +787,59 @@
       "routing_objects": [],
       "match_hosts": [
         "mcp.pandadoc.com"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "docusign",
+      "name": "DocuSign",
+      "tagline": "Manage DocuSign agreements, envelopes, templates, and e-signature workflows.",
+      "description": "Manage DocuSign agreements, envelopes, templates, and e-signature workflows.",
+      "version": "1.0.0",
+      "publisher": "DocuSign",
+      "homepage": "https://www.docusign.com",
+      "docs_url": "https://developers.docusign.com/docs/",
+      "verified": "official",
+      "category": "productivity",
+      "featured": false,
+      "tags": [
+        "esignature",
+        "agreements",
+        "contracts",
+        "envelopes",
+        "documents"
+      ],
+      "icon": "docusign",
+      "accent": "#4C00FF",
+      "kind": "mcp",
+      "auth_mode": "provider_setup",
+      "builtin": null,
+      "mcp": {
+        "server_name": "docusign",
+        "transport": "http",
+        "url": "https://mcp.docusign.com/mcp",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": false,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Agreements, envelopes, templates, and e-signature status.",
+      "routing_objects": [
+        "docusign",
+        "envelope",
+        "envelopes",
+        "agreement",
+        "signature"
+      ],
+      "match_hosts": [
+        "mcp.docusign.com",
+        "mcp-d.docusign.com"
       ],
       "match_packages": [],
       "source_format": "local-operator"
@@ -1069,7 +1178,7 @@
       "version": "1.0.0",
       "publisher": "Intercom",
       "homepage": "https://www.intercom.com",
-      "docs_url": null,
+      "docs_url": "https://developers.intercom.com/docs/guides/mcp",
       "verified": "official",
       "category": "communication",
       "featured": false,
@@ -1120,7 +1229,7 @@
       "version": "1.0.0",
       "publisher": "Zoom",
       "homepage": "https://zoom.us",
-      "docs_url": null,
+      "docs_url": "https://developers.zoom.us/docs/mcp/",
       "verified": "official",
       "category": "communication",
       "featured": false,
@@ -1407,7 +1516,7 @@
       "version": "1.0.0",
       "publisher": "Datadog",
       "homepage": "https://www.datadoghq.com",
-      "docs_url": null,
+      "docs_url": "https://docs.datadoghq.com/mcp_server/",
       "verified": "official",
       "category": "developer",
       "featured": true,
@@ -1675,7 +1784,7 @@
       "version": "1.0.0",
       "publisher": "Grafana Labs",
       "homepage": "https://grafana.com",
-      "docs_url": null,
+      "docs_url": "https://grafana.com/docs/grafana-cloud/",
       "verified": "official",
       "category": "developer",
       "featured": false,
@@ -1809,6 +1918,62 @@
         "mcp.incident.io"
       ],
       "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "pagerduty",
+      "name": "PagerDuty",
+      "tagline": "Manage PagerDuty incidents, on-call schedules, escalation policies, and services.",
+      "description": "Manage PagerDuty incidents, on-call schedules, escalation policies, and services.",
+      "version": "1.0.0",
+      "publisher": "PagerDuty",
+      "homepage": "https://www.pagerduty.com",
+      "docs_url": "https://docs.pagerduty.com/ai-automation/advance/pagerduty-mcp-server",
+      "verified": "official",
+      "category": "developer",
+      "featured": false,
+      "tags": [
+        "incidents",
+        "on-call",
+        "alerts",
+        "sre",
+        "operations"
+      ],
+      "icon": "pagerduty",
+      "accent": "#06AC38",
+      "kind": "mcp",
+      "auth_mode": "provider_setup",
+      "builtin": null,
+      "mcp": {
+        "server_name": "pagerduty",
+        "transport": "http",
+        "url": "https://mcp.pagerduty.com/mcp",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": false,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "On-call schedules, incidents, services, and escalation policies.",
+      "routing_objects": [
+        "pagerduty",
+        "on-call",
+        "oncall",
+        "incident",
+        "incidents",
+        "escalation"
+      ],
+      "match_hosts": [
+        "mcp.pagerduty.com",
+        "mcp.eu.pagerduty.com"
+      ],
+      "match_packages": [
+        "pagerduty-mcp"
+      ],
       "source_format": "local-operator"
     },
     {
@@ -2590,7 +2755,7 @@
       "version": "1.0.0",
       "publisher": "Cloudflare",
       "homepage": "https://www.cloudflare.com",
-      "docs_url": null,
+      "docs_url": "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
       "verified": "official",
       "category": "cloud_hosting",
       "featured": true,
@@ -2692,7 +2857,7 @@
       "version": "1.0.0",
       "publisher": "Netlify",
       "homepage": "https://www.netlify.com",
-      "docs_url": null,
+      "docs_url": "https://docs.netlify.com/build/build-with-ai/agent-setup-guides/agent-setup-overview/#mcp-server-support",
       "verified": "official",
       "category": "cloud_hosting",
       "featured": false,
@@ -2739,7 +2904,7 @@
       "version": "1.0.0",
       "publisher": "Wix",
       "homepage": "https://www.wix.com",
-      "docs_url": null,
+      "docs_url": "https://dev.wix.com/docs/build-apps",
       "verified": "official",
       "category": "cloud_hosting",
       "featured": false,
@@ -2773,6 +2938,59 @@
         "mcp.wix.com"
       ],
       "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "webflow",
+      "name": "Webflow",
+      "tagline": "Manage Webflow sites, CMS collections, pages, and publishing workflows.",
+      "description": "Manage Webflow sites, CMS collections, pages, and publishing workflows.",
+      "version": "1.0.0",
+      "publisher": "Webflow",
+      "homepage": "https://webflow.com",
+      "docs_url": "https://developers.webflow.com/mcp/reference/overview",
+      "verified": "official",
+      "category": "cloud_hosting",
+      "featured": false,
+      "tags": [
+        "cms",
+        "websites",
+        "hosting",
+        "pages",
+        "publishing"
+      ],
+      "icon": "webflow",
+      "accent": "#146EF5",
+      "kind": "mcp",
+      "auth_mode": "mcp_oauth",
+      "builtin": null,
+      "mcp": {
+        "server_name": "webflow",
+        "transport": "http",
+        "url": "https://mcp.webflow.com/mcp",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": true,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Webflow sites, CMS collections, items, and site publishing.",
+      "routing_objects": [
+        "webflow",
+        "cms",
+        "site",
+        "sites"
+      ],
+      "match_hosts": [
+        "mcp.webflow.com"
+      ],
+      "match_packages": [
+        "webflow-mcp-server"
+      ],
       "source_format": "local-operator"
     },
     {
@@ -2928,7 +3146,7 @@
       "version": "1.0.0",
       "publisher": "Canva",
       "homepage": "https://www.canva.com",
-      "docs_url": null,
+      "docs_url": "https://www.canva.dev/docs/apps/mcp/",
       "verified": "official",
       "category": "design_media",
       "featured": true,
@@ -2967,6 +3185,58 @@
       ],
       "match_hosts": [
         "mcp.canva.com"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "miro",
+      "name": "Miro",
+      "tagline": "Inspect and collaborate on Miro boards, diagrams, sticky notes, and frames.",
+      "description": "Inspect and collaborate on Miro boards, diagrams, sticky notes, and frames.",
+      "version": "1.0.0",
+      "publisher": "Miro",
+      "homepage": "https://miro.com",
+      "docs_url": "https://developers.miro.com/docs/miro-mcp",
+      "verified": "official",
+      "category": "design_media",
+      "featured": false,
+      "tags": [
+        "whiteboard",
+        "diagrams",
+        "boards",
+        "collaboration",
+        "design"
+      ],
+      "icon": "miro",
+      "accent": "#FFD02F",
+      "kind": "mcp",
+      "auth_mode": "mcp_oauth",
+      "builtin": null,
+      "mcp": {
+        "server_name": "miro",
+        "transport": "http",
+        "url": "https://mcp.miro.com/",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": true,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Collaborative whiteboards, diagrams, sticky notes, and frames.",
+      "routing_objects": [
+        "miro",
+        "whiteboard",
+        "diagram",
+        "diagrams",
+        "board"
+      ],
+      "match_hosts": [
+        "mcp.miro.com"
       ],
       "match_packages": [],
       "source_format": "local-operator"
@@ -3270,6 +3540,61 @@
     },
     {
       "schema_version": 1,
+      "id": "salesforce",
+      "name": "Salesforce",
+      "tagline": "Search and update Salesforce CRM accounts, opportunities, contacts, and cases.",
+      "description": "Search and update Salesforce CRM accounts, opportunities, contacts, and cases.",
+      "version": "1.0.0",
+      "publisher": "Salesforce",
+      "homepage": "https://www.salesforce.com",
+      "docs_url": "https://developer.salesforce.com/docs/atlas.en-us.agentforce_development.meta/agentforce_development/mcp_servers_standard.htm",
+      "verified": "official",
+      "category": "crm_commerce",
+      "featured": false,
+      "tags": [
+        "crm",
+        "sales",
+        "accounts",
+        "opportunities",
+        "leads",
+        "cases"
+      ],
+      "icon": "salesforce",
+      "accent": "#00A1E0",
+      "kind": "mcp",
+      "auth_mode": "provider_setup",
+      "builtin": null,
+      "mcp": {
+        "server_name": "salesforce",
+        "transport": "http",
+        "url": "https://api.salesforce.com/platform",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": false,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Salesforce CRM accounts, opportunities, leads, contacts, and support cases.",
+      "routing_objects": [
+        "salesforce",
+        "opportunity",
+        "opportunities",
+        "lead",
+        "leads",
+        "crm",
+        "account"
+      ],
+      "match_hosts": [
+        "api.salesforce.com"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
       "id": "stripe",
       "name": "Stripe",
       "tagline": "Inspect customers, invoices, subscriptions, payments, and Stripe docs.",
@@ -3334,7 +3659,7 @@
       "version": "1.0.0",
       "publisher": "Shopify",
       "homepage": "https://www.shopify.com",
-      "docs_url": null,
+      "docs_url": "https://shopify.dev/docs/api/ai-toolkit",
       "verified": "official",
       "category": "crm_commerce",
       "featured": false,
@@ -3386,7 +3711,7 @@
       "version": "1.0.0",
       "publisher": "PayPal",
       "homepage": "https://www.paypal.com",
-      "docs_url": null,
+      "docs_url": "https://developer.paypal.com/ai-tools/mcp-server",
       "verified": "official",
       "category": "crm_commerce",
       "featured": false,
@@ -3436,7 +3761,7 @@
       "version": "1.0.0",
       "publisher": "Square",
       "homepage": "https://squareup.com",
-      "docs_url": null,
+      "docs_url": "https://developer.squareup.com/docs/mcp",
       "verified": "official",
       "category": "crm_commerce",
       "featured": false,
@@ -3469,6 +3794,56 @@
       "routing_objects": [],
       "match_hosts": [
         "mcp.squareup.com"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "plaid",
+      "name": "Plaid",
+      "tagline": "Inspect Plaid developer integrations, API diagnostics, webhooks, and Link telemetry.",
+      "description": "Inspect Plaid developer integrations, API diagnostics, webhooks, and Link telemetry.",
+      "version": "1.0.0",
+      "publisher": "Plaid",
+      "homepage": "https://plaid.com",
+      "docs_url": "https://plaid.com/docs/resources/mcp/",
+      "verified": "official",
+      "category": "crm_commerce",
+      "featured": false,
+      "tags": [
+        "fintech",
+        "banking",
+        "payments",
+        "finance",
+        "api"
+      ],
+      "icon": "plaid",
+      "accent": "#111111",
+      "kind": "mcp",
+      "auth_mode": "provider_setup",
+      "builtin": null,
+      "mcp": {
+        "server_name": "plaid",
+        "transport": "sse",
+        "url": "https://api.dashboard.plaid.com/mcp/sse",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": false,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Plaid financial API diagnostics, Link events, and dashboard telemetry.",
+      "routing_objects": [
+        "plaid",
+        "banking",
+        "fintech"
+      ],
+      "match_hosts": [
+        "api.dashboard.plaid.com"
       ],
       "match_packages": [],
       "source_format": "local-operator"
@@ -3706,6 +4081,59 @@
       ],
       "match_hosts": [
         "mcp.posthog.com"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "amplitude",
+      "name": "Amplitude",
+      "tagline": "Query Amplitude charts, cohorts, funnels, retention, and product experiments.",
+      "description": "Query Amplitude charts, cohorts, funnels, retention, and product experiments.",
+      "version": "1.0.0",
+      "publisher": "Amplitude",
+      "homepage": "https://amplitude.com",
+      "docs_url": "https://amplitude.com/docs/amplitude-ai/amplitude-mcp",
+      "verified": "official",
+      "category": "data_analytics",
+      "featured": false,
+      "tags": [
+        "analytics",
+        "product",
+        "cohorts",
+        "funnels",
+        "experiments"
+      ],
+      "icon": "amplitude",
+      "accent": "#1E61F0",
+      "kind": "mcp",
+      "auth_mode": "mcp_oauth",
+      "builtin": null,
+      "mcp": {
+        "server_name": "amplitude",
+        "transport": "http",
+        "url": "https://mcp.amplitude.com/mcp",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": true,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Product analytics charts, cohorts, funnels, retention, and experiments.",
+      "routing_objects": [
+        "amplitude",
+        "cohort",
+        "cohorts",
+        "retention",
+        "funnel",
+        "analytics"
+      ],
+      "match_hosts": [
+        "mcp.amplitude.com"
       ],
       "match_packages": [],
       "source_format": "local-operator"
@@ -3967,6 +4395,130 @@
       "match_hosts": [
         "*.cloud.looker.com",
         "*.looker.com"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "snowflake",
+      "name": "Snowflake",
+      "tagline": "Query Snowflake Cortex Agents, data warehouses, and managed account MCP servers.",
+      "description": "Query Snowflake Cortex Agents, data warehouses, and managed account MCP servers.",
+      "version": "1.0.0",
+      "publisher": "Snowflake",
+      "homepage": "https://www.snowflake.com",
+      "docs_url": "https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp",
+      "verified": "official",
+      "category": "data_analytics",
+      "featured": false,
+      "tags": [
+        "sql",
+        "warehouse",
+        "data",
+        "analytics",
+        "cortex"
+      ],
+      "icon": "snowflake",
+      "accent": "#29B5E8",
+      "kind": "mcp",
+      "auth_mode": "provider_setup",
+      "builtin": null,
+      "mcp": {
+        "server_name": "snowflake",
+        "transport": "http",
+        "url": "${SNOWFLAKE_MCP_URL}",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": false,
+        "config_fields": [
+          {
+            "key": "SNOWFLAKE_MCP_URL",
+            "label": "Snowflake MCP Endpoint URL",
+            "kind": "url",
+            "required": true,
+            "placeholder": "https://org-account.snowflakecomputing.com/api/v2/databases/db/schemas/schema/mcp-servers/server",
+            "target": "url_template",
+            "description": "Your Snowflake account managed MCP server endpoint URL."
+          }
+        ]
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Cloud data warehouse queries, Cortex Agents, and Snowflake datasets.",
+      "routing_objects": [
+        "snowflake",
+        "warehouse",
+        "cortex",
+        "sql"
+      ],
+      "match_hosts": [
+        "*.snowflakecomputing.com"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "databricks",
+      "name": "Databricks",
+      "tagline": "Query Databricks Genie spaces, Unity Catalog tables, and workspace MCP servers.",
+      "description": "Query Databricks Genie spaces, Unity Catalog tables, and workspace MCP servers.",
+      "version": "1.0.0",
+      "publisher": "Databricks",
+      "homepage": "https://www.databricks.com",
+      "docs_url": "https://docs.databricks.com/aws/en/agents/mcp-tools",
+      "verified": "official",
+      "category": "data_analytics",
+      "featured": false,
+      "tags": [
+        "lakehouse",
+        "sql",
+        "analytics",
+        "unity-catalog",
+        "genie"
+      ],
+      "icon": "databricks",
+      "accent": "#FF3621",
+      "kind": "mcp",
+      "auth_mode": "provider_setup",
+      "builtin": null,
+      "mcp": {
+        "server_name": "databricks",
+        "transport": "http",
+        "url": "${DATABRICKS_MCP_URL}",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": false,
+        "config_fields": [
+          {
+            "key": "DATABRICKS_MCP_URL",
+            "label": "Databricks MCP Endpoint URL",
+            "kind": "url",
+            "required": true,
+            "placeholder": "https://workspace.cloud.databricks.com/api/2.0/mcp/sql",
+            "target": "url_template",
+            "description": "Your Databricks workspace managed MCP server endpoint URL."
+          }
+        ]
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": "Databricks lakehouse SQL, Genie spaces, and Unity Catalog assets.",
+      "routing_objects": [
+        "databricks",
+        "lakehouse",
+        "genie",
+        "unity-catalog"
+      ],
+      "match_hosts": [
+        "*.cloud.databricks.com",
+        "*.azuredatabricks.net",
+        "*.gcp.databricks.com"
       ],
       "match_packages": [],
       "source_format": "local-operator"
@@ -5017,7 +5569,7 @@
       "version": "1.0.0",
       "publisher": "Zapier",
       "homepage": "https://zapier.com",
-      "docs_url": null,
+      "docs_url": "https://zapier.com/mcp",
       "verified": "official",
       "category": "automation",
       "featured": true,
