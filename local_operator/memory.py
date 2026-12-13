@@ -1500,14 +1500,16 @@ def is_eviction_tombstone(op: dict[str, Any]) -> bool:
     )
 
 
-def _is_gc_eligible_tombstone(op: dict[str, Any], now: float, local_dirs: set[str]) -> bool:
-    """Whether ``op`` is an aged session capture tombstone safe to drop in ``compact()``.
+def _is_gc_eligible_tombstone(op: dict[str, Any], now: float) -> bool:
+    """Whether ``op`` is an aged capture-lifecycle tombstone safe to drop in ``compact()``.
 
-    CRDT safety invariant: ONLY 1-parent session tombstones older than
-    ``TOMBSTONE_GC_AGE_S`` (30d > 2 * CAPTURE_TTL_S) for automatic capture entities
-    (64-hex entity_id). Global/team/agent tombstones, deliberate stated-fact UUID
-    tombstones, move tombstones (2 parents), promoted tombstones (>=2 parents), and
-    deliberate forgets on captures in live local sessions are NEVER eligible.
+    CRDT safety invariant: ONLY self-proving single-parent session capture-
+    lifecycle tombstones (``is_expiry_tombstone``, ``is_session_deleted_tombstone``,
+    or ``is_eviction_tombstone``) aged at least ``TOMBSTONE_GC_AGE_S``
+    (30d > 2 * CAPTURE_TTL_S). Deliberate UUID forgets (including forgets on
+    edited captures or promoted 64-hex session entities), move tombstones
+    (2 parents), promoted tombstones (>=2 parents), and global/team/agent
+    tombstones are NEVER eligible.
     """
     if (
         op.get("scope") != "session"
@@ -1518,14 +1520,12 @@ def _is_gc_eligible_tombstone(op: dict[str, Any], now: float, local_dirs: set[st
     hlc = op.get("hlc")
     if not isinstance(hlc, list) or not hlc or hlc[0] > (now - TOMBSTONE_GC_AGE_S) * 1000.0:
         return False
-    if is_expiry_tombstone(op) or is_session_deleted_tombstone(op) or is_eviction_tombstone(op):
-        return True
-    # Legacy session-deleted UUID tombstones on sha64 capture entities: eligible
-    # ONLY once the session directory is gone locally (a deliberate human forget
-    # on a capture in a live session is never GC'd).
-    return bool(_SHA64_RE.match(str(op.get("entity_id") or ""))) and (
-        op.get("owner_key") not in local_dirs
-    )
+    return is_expiry_tombstone(op) or is_session_deleted_tombstone(op) or is_eviction_tombstone(op)
+
+
+def _expiry_successor(op: dict[str, Any]) -> str:
+    """Chained re-capture entity id linked from an expiry tombstone (``memory_capture.persist``)."""
+    return hashlib.sha256(f"{op['entity_id']}|{op['op_id']}".encode()).hexdigest()
 
 
 def _id() -> str:
@@ -3092,23 +3092,15 @@ class MemoryStore:
         pinned = self._pins(db)
         keep = set(pinned)
         now = time.time()
-        # Resolve local session directories once per unique owner carrying a
-        # session tombstone so legacy session-deleted UUID tombstones on capture
-        # entities are GC'd only when their session directory is gone locally.
-        session_tomb_owners = {
-            op["owner_key"]
-            for op in by_op.values()
-            if op["scope"] == "session" and op["kind"] == "tombstone"
-        }
-        local_dirs: set[str] = set()
-        for owner in session_tomb_owners:
-            directory = self._session_directory(owner, db)
-            if directory is not None and directory.is_dir():
-                local_dirs.add(owner)
+        # Only aged self-proving capture-lifecycle tombstones are GC-eligible, and an
+        # expiry tombstone whose chained re-capture successor (``sha256(entity|op_id)``)
+        # still exists in ``by_entity`` is kept so ``persist()`` continues following the
+        # chain instead of resurrecting text at the base entity id.
         gc_eligible = {
             op_id
             for op_id, operation in by_op.items()
-            if _is_gc_eligible_tombstone(operation, now, local_dirs)
+            if _is_gc_eligible_tombstone(operation, now)
+            and not (is_expiry_tombstone(operation) and _expiry_successor(operation) in by_entity)
         }
         # `_heads` is per entity (a cross-entity parent does not make an op a
         # non-head), so the child graph is built per entity too.
@@ -3147,6 +3139,7 @@ class MemoryStore:
         superseded = sum(1 for op_id in victims if entity_of[op_id] not in dead)
         tombstones = sum(1 for op_id in keep if by_op[op_id]["kind"] == "tombstone")
         dropped_tombstones = sum(1 for op_id in victims if by_op[op_id]["kind"] == "tombstone")
+        under_forgotten = len(victims) - superseded - dropped_tombstones
         edges = db.execute("SELECT op_id, parent FROM causal_edges").fetchall()
         surviving_edges = sum(1 for child, parent in edges if child in keep and parent in keep)
         pages, page_size, free = self._journal_pages(db)
@@ -3181,7 +3174,7 @@ class MemoryStore:
             },
             "dropped": {
                 "superseded": superseded,
-                "under_forgotten": len(victims) - superseded,
+                "under_forgotten": under_forgotten,
                 "tombstones": dropped_tombstones,
                 "payload_bytes": dropped_bytes,
             },

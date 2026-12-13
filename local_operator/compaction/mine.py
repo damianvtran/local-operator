@@ -455,9 +455,10 @@ def mine_carry(text: str) -> Carry:
             in_carry = True
             continue
         if line.startswith("```"):
-            # A one-line inline triple-backtick snippet opens and closes on the
-            # same line, so it must not leave ``fenced`` latched across later text.
-            if not (len(line) > 3 and line.endswith("```")):
+            # Lines of 3+ backticks alone are always fence delimiters (including
+            # 4+-backtick closing fences). A single-line inline snippet containing
+            # non-backtick text between triple backticks does not latch ``fenced``.
+            if set(line) == {"`"} or not (len(line) > 3 and line.endswith("```")):
                 fenced = not fenced
             continue
         # Identifiers: one bounded scan per line. The scan examines at most

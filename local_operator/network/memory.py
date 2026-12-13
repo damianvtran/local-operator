@@ -6,9 +6,12 @@ scope expansion from losing old rows behind an already-advanced global vector.
 Skipped sequence numbers disclose neither content nor owner IDs. Tombstone proofs
 travel before redacted historical puts, so forgetting is order independent.
 
-Tombstones are never garbage-collected in v1: the hard owner cap refuses writes
-instead of discarding deletion/conflict history. Hence no unsafe offline GC
-horizon exists; an arbitrarily old active member can still catch up incrementally.
+Deliberate, move, and global/team/agent tombstones are never garbage-collected:
+the hard owner cap refuses writes instead of discarding deletion/conflict history.
+Unreviewed compaction captures and their automatic lifecycle tombstones stay
+local-only (emitted as content-free skips in :func:`batch`), and aged (>30d)
+capture-lifecycle tombstones are reclaimed by journal compaction while expired
+unreviewed captures are dropped on ingress in ``apply_ops`` (zero resurrection).
 """
 
 from __future__ import annotations
@@ -561,6 +564,26 @@ def _safe_ref(value: Any) -> str:
         return "invalid-operation-id"
 
 
+_LEGACY_QUOTA_MESSAGE = (
+    "This peer runs an older build enforcing legacy wire-token quotas; "
+    "run lop-update on that device."
+)
+
+
+def _is_legacy_token_quota_refusal(link: Any, code: str, message: str) -> bool:
+    """True when a peer lacking ``memory-quota-v2`` refused on legacy wire-token quota.
+
+    Narrowed to ``" tokens "`` so history-op and tombstone cap refusals on an
+    older peer still surface as ``bad_memory`` with their real cause/remedy.
+    """
+    return (
+        wire.MEMORY_QUOTA_V2 not in link.capabilities
+        and code == "bad_memory"
+        and "Memory quota reached:" in message
+        and " tokens " in message
+    )
+
+
 def _peer_code(value: Any, fallback: str) -> str:
     allowed = {
         "policy",
@@ -735,6 +758,17 @@ def _push_to_peer(server: Any, device_id: str) -> dict[str, Any]:
             if isinstance(answer, dict) and (
                 answer.get("op") == "error" or answer.get("ok") is False
             ):
+                code = _peer_code(answer.get("code"), "refused")
+                message = _peer_message(answer.get("message"))
+                if _is_legacy_token_quota_refusal(link, code, message):
+                    _save_legacy_pending(memory, device_id, remaining, False)
+                    return {
+                        "ok": False,
+                        "code": "peer_too_old",
+                        "message": _LEGACY_QUOTA_MESSAGE,
+                        "batches": batches,
+                        "pending": _owed({"ids": remaining, "overflow": False}),
+                    }
                 # The peer REFUSED this redelivery. Whatever the reason, retrying the
                 # same ops would refuse again and block every later push, so this
                 # chunk is dropped from the owed list and the peer is re-baselined
@@ -745,8 +779,8 @@ def _push_to_peer(server: Any, device_id: str) -> dict[str, Any]:
                 _save_legacy_pending(memory, device_id, remaining, True)
                 return {
                     "ok": False,
-                    "code": _peer_code(answer.get("code"), "refused"),
-                    "message": _peer_message(answer.get("message")),
+                    "code": code,
+                    "message": message,
                     "batches": batches,
                     # Same shape as every other receipt from this phase, so the
                     # owed state survives into `lop memory status --json`.
@@ -815,18 +849,11 @@ def _push_to_peer(server: Any, device_id: str) -> dict[str, Any]:
                 else "push_failed"
             )
             message = _peer_message(answer.get("message")) if isinstance(answer, dict) else ""
-            if (
-                wire.MEMORY_QUOTA_V2 not in link.capabilities
-                and code == "bad_memory"
-                and "Memory quota reached:" in message
-            ):
+            if _is_legacy_token_quota_refusal(link, code, message):
                 return {
                     "ok": False,
                     "code": "peer_too_old",
-                    "message": (
-                        "This peer runs an older build enforcing legacy wire-token quotas; "
-                        "run lop-update on that device."
-                    ),
+                    "message": _LEGACY_QUOTA_MESSAGE,
                     "batches": batches,
                 }
             if code == "bad_memory":

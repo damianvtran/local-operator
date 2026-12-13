@@ -76,6 +76,13 @@ CAPTURE_TTL_S = 14 * 86400
 #: ~5x faster than the 14-day live-session TTL.
 ORPHAN_CAPTURE_TTL_S = 3 * 86400
 
+#: Grace period past ``expires_at`` (14d -> 28d total age) after which a non-origin
+#: peer that does not hold the session directory expires a pre-existing replicated
+#: unreviewed capture locally. Preserves the day-15 non-racing hold so the owning
+#: host still expires first while ensuring historical replicated captures drain
+#: even though ``network.memory.batch`` keeps capture-lifecycle tombstones local.
+FOREIGN_CAPTURE_GRACE_S = CAPTURE_TTL_S
+
 #: Minimum spacing between two passes, measured from the later of the newest
 #: ``journal_prune`` row (an operator pass counts) and this module's stamp file.
 #: The stamp is what stops a below-threshold store being re-probed every tick.
@@ -384,7 +391,14 @@ def _expirable(store: Any, db: sqlite3.Connection, now: float) -> list[tuple[str
         if any(op["kind"] == "tombstone" for op in ops) or len(heads) != 1:
             continue
         if heads[0]["origin_device"] != origin:
-            if not normal_expired or not local[owner]:
+            if not local[owner]:
+                # Non-origin peer without the session dir: hold off through the
+                # normal deadline so the owning host expires first, then expire
+                # locally once ``FOREIGN_CAPTURE_GRACE_S`` (14d past expires_at,
+                # 28d total) elapses because capture tombstones stay local-only.
+                if deadline is None or deadline + FOREIGN_CAPTURE_GRACE_S > now:
+                    continue
+            elif not normal_expired:
                 continue
         out.append((entity, owner, op_id))
         if len(out) >= EXPIRE_LIMIT:

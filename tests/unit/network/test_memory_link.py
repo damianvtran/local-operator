@@ -1113,6 +1113,59 @@ def test_legacy_peer_quota_refusal_rewrites_to_peer_too_old(tmp_path, monkeypatc
     assert control["code"] == "bad_memory"
     assert control["message"] == quota_refusal
 
+    # MINOR 1: non-token quota refusals (history ops, tombstones) on an older peer
+    # stay ``bad_memory`` rather than rewriting to ``peer_too_old``.
+    for non_token_refusal in (
+        "Memory quota reached: global bank has 20,001/20,000 history operations. "
+        "Nothing was stored.",
+        "Memory quota reached: session bank 25ee8675 has 5,001/5,000 tombstones. "
+        "Nothing was stored.",
+    ):
+        ops_link = _StubMemoryLink(
+            [
+                {
+                    "op": "ack",
+                    "req": 1,
+                    "detail": {"v": 1, "generation": 0, "scopes": ["global"], "vector": {}},
+                },
+                {"op": "error", "req": 1, "code": "bad_memory", "message": non_token_refusal},
+            ]
+        )
+        ops_link.capabilities = (wire.MEMORY_SYNC_V1, wire.MEMORY_ITEM_512)
+        _stub_memory_sync(server, ops_link, monkeypatch)
+        non_token = memory.push_to_peer(server, device)
+        assert non_token["ok"] is False
+        assert non_token["code"] == "bad_memory"
+        assert non_token["message"] == non_token_refusal
+
+    # Legacy token-quota refusal during redeliver also rewrites to peer_too_old
+    # without collapsing the owed list into overflow.
+    with store.connection() as db:
+        op_id = db.execute("SELECT op_id FROM ops LIMIT 1").fetchone()[0]
+    memory._save_legacy_pending(store, device, [op_id], False)
+    redeliver_link = _StubMemoryLink(
+        [
+            {
+                "op": "ack",
+                "req": 1,
+                "detail": {
+                    "v": 1,
+                    "generation": 0,
+                    "scopes": ["global"],
+                    "vector": {"device-a": 1},
+                },
+            },
+            {"op": "error", "req": 1, "code": "bad_memory", "message": quota_refusal},
+        ]
+    )
+    redeliver_link.capabilities = (wire.MEMORY_SYNC_V1, wire.MEMORY_ITEM_512)
+    _stub_memory_sync(server, redeliver_link, monkeypatch)
+    redeliver_res = memory.push_to_peer(server, device)
+    assert redeliver_res["ok"] is False
+    assert redeliver_res["code"] == "peer_too_old"
+    assert redeliver_res["pending"] == 1
+    assert memory.legacy_pending(store, device) == {"ids": [op_id], "overflow": False}
+
 
 def test_batch_keeps_unreviewed_captures_and_capture_tombstones_local_only(devices, monkeypatch):
     """Refinement A: unreviewed captures and capture-lifecycle tombstones emit

@@ -978,3 +978,27 @@ def test_probe_triggers_tombstones_only_for_aged_session_tombstones(
     aged_reading = mm.probe(tmp_path, now=now + TOMBSTONE_GC_AGE_S + 60)
     assert aged_reading["aged_tombstones"] == 3
     assert "tombstones" in aged_reading["triggers"]
+
+
+def test_foreign_origin_capture_holds_at_day_15_then_expires_after_grace(tmp_path: Path) -> None:
+    """BLOCKER 2: pre-existing replicated captures on a non-origin peer without the
+    session dir hold at day 15 (no racing) and expire locally once FOREIGN_CAPTURE_GRACE_S
+    (14d past expires_at -> 28d total) has elapsed."""
+    from local_operator.network import memory as net
+
+    host_a, host_b, day15 = _two_hosts(tmp_path, b_has_session_dir=False)
+    born = day15 - 15 * DAY
+    # Host A expires at day 15; network batch skips its expiry tombstone (local-only).
+    assert mm.run_pass(tmp_path / "a", now=day15)["expired"] == 1
+    payload = net.batch(host_a, {}, list(net.SCOPES), {"device-a"})
+    assert payload["ops"] == [] and payload["proofs"] == []
+
+    # Host B (non-origin, no session dir) still holds at day 15.
+    assert mm.run_pass(tmp_path / "b", now=day15)["expired"] == 0
+    assert "Standing goal of the long lane" in _facts(tmp_path / "b")
+
+    # At day 29 (past 14d TTL + 14d FOREIGN_CAPTURE_GRACE_S), Host B expires it locally.
+    day29 = born + 29 * DAY
+    assert mm.run_pass(tmp_path / "b", now=day29)["expired"] == 1
+    assert _facts(tmp_path / "b") == {}
+    assert host_b.recall_summary()["live"] == 0

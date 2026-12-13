@@ -779,6 +779,25 @@ def test_mine_filters_first_person_tool_narration_but_keeps_commitments():
     ]
 
 
+def test_mine_closes_four_backtick_fences_cleanly():
+    """MINOR 2: a 4+-backtick closing fence toggles fenced back to False."""
+    block = (
+        "[User]\n"
+        "````markdown\n"
+        "inside a four-backtick fence must not be mined\n"
+        "````\n"
+        "please preserve this ask right after the four-backtick fence\n"
+        "[Assistant]\n"
+        "````python\n"
+        "we decided inside a four-backtick fence\n"
+        "````\n"
+        "we decided to keep the rollback plan after the fence\n"
+    )
+    carry = mine_carry(block)
+    assert carry.asks == ["please preserve this ask right after the four-backtick fence"]
+    assert carry.decisions == ["we decided to keep the rollback plan after the fence"]
+
+
 def test_last_role_header_stops_at_an_oldest_history_drop_marker():
     """Text past a drop marker belongs to an unknown speaker (PR #3750, Q1).
 

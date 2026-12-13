@@ -375,7 +375,7 @@ def carry_rows(
 
     SELECTION (QA round 2, Q7). The carry is cumulative: every pass re-offers every
     ask and decision earlier passes already mined. Taking it oldest-first meant the
-    12 slots went to the same earliest asks on every pass (they dedup into rows the
+    slots went to the same earliest asks on every pass (they dedup into rows the
     store already holds), so 18 of 25 operator turns on a real transcript were
     never captured and no decision ever got a slot. Instead:
 
@@ -385,13 +385,9 @@ def carry_rows(
       restamped by the carry, so under ``CAPTURE_SESSION_TOKENS`` pressure an
       ask the carry keeps restating can be among the first evicted — acceptable
       because the carry itself still retains it verbatim (review round 3, m3);
-    - decisions get up to a QUARTER of ``limit`` before asks fill the rest, and
-      slots one kind cannot use flow to the other, so asks cannot starve
-      decisions. Measured on the live ``Session.compact_now()`` + ``finish`` path
-      over a real transcript (6 passes, 25 operator turns, 2 of them never on a
-      dropped page): a third covered 19 turns, a quarter 21 with 12 decisions.
-      Raising ``limit`` to 16 reached the 23-turn ceiling but adds a third more
-      captured rows per pass, which is the volume this budget exists to bound.
+    - decisions get up to a THIRD of ``limit`` (``limit // 3``, i.e. 2 decisions +
+      4 asks at the default ``limit=6``) before asks fill the rest, and slots one
+      kind cannot use flow to the other, so asks cannot starve decisions.
 
     Returns :class:`CaptureRows` so an admission refusal (the debris rule above
     all: a mis-attributed tool call is exactly what an old carry holds) is
@@ -754,8 +750,11 @@ _CARRY_MD_TABLE_SEP_RE = re.compile(r"^\|?[\s:-]+\|[\s|:-]+$")
 _CARRY_MD_HEADING_RE = re.compile(r"^#{1,6}\s")
 _CARRY_GUIDE_URI_RE = re.compile(r"\bguide://[a-z0-9_-]+\b", re.IGNORECASE)
 _CARRY_FILLER_RE = re.compile(
-    r"^(?:ok(?:ay)?|sure|thanks|thank you|sounds good|go ahead|looks good|"
-    r"yes|no|yep|nope|please do|let'?s do (?:it|that))\b",
+    r"^(?:ok(?:ay)?|sure|thanks|thank you|sounds good|go ahead|looks good|lgtm|"
+    r"yes|no|yep|nope|please do|let'?s do (?:it|that)|got it|makes sense|"
+    r"great|awesome|cool|perfect|sgtm)"
+    r"(?:[\s,!.]+(?:please|thanks|thank you|go ahead|sounds good|looks good)){0,3}"
+    r"[\s!.]*\Z",
     re.IGNORECASE,
 )
 _CARRY_QUESTION_RE = re.compile(
@@ -805,7 +804,7 @@ def _debris(body: str, *, floor: bool) -> bool:
         or _CARRY_GUIDE_URI_RE.search(stripped)
     ):
         return True
-    if len(stripped) < 80 and _CARRY_FILLER_RE.match(stripped):
+    if len(stripped) < 80 and not _LOCATOR.search(stripped) and _CARRY_FILLER_RE.match(stripped):
         return True
     if (
         stripped.endswith("?")

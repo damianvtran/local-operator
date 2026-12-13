@@ -502,8 +502,10 @@ def test_carry_debris_rejects_tables_headings_guides_filler_and_modal_questions(
         "- Asks: | --- | --- |\n"
         "- Asks: ## Rollout Plan Overview\n"
         "- Asks: read guide://delivery before opening the pull request\n"
-        "- Asks: Sounds good, go ahead with the deploy!\n"
-        "- Asks: Thanks, looks great to me.\n"
+        "- Asks: Okay, sounds good!\n"
+        "- Asks: Thanks!\n"
+        "- Asks: Sure, go ahead.\n"
+        "- Asks: Thank you, sounds good, go ahead, please!\n"
         "- Asks: Can you run this and I'll log in in the popup?\n"
         "- Asks: Can you check src/billing/release.py and confirm the rollback plan "
         "before we merge?\n"
@@ -514,10 +516,31 @@ def test_carry_debris_rejects_tables_headings_guides_filler_and_modal_questions(
         "Keep the staged rollout plan for the Friday launch",
         "Can you check src/billing/release.py and confirm the rollback plan before we merge?",
     ]
-    assert rows.skipped == 7
+    assert rows.skipped == 9
     # Curated summary sections (floor=False) are not subject to carry filler rules.
     summary = extract("", "## Key Decisions\n- Sounds good, go ahead with the staged deploy")
     assert [row["body"] for row in summary] == ["Sounds good, go ahead with the staged deploy"]
+
+
+def test_carry_filler_keeps_substantive_directives_starting_with_ack_words():
+    """MAJOR 2: right-anchored filler drops pure pleasantries while preserving
+    substantive directives that open with No/Yes/Okay/Sure."""
+    directives = [
+        "No, never touch src/billing/release.py or the legacy migration script until Friday",
+        "Yes, keep GLOBAL_TOKENS at 24000 for PR 1",
+        "Okay, do not deploy to prod without Damian's sign-off",
+        "Sure, switch the staging listener port to 8443 before rollout",
+    ]
+    carry = "".join(f"- Asks: {line}\n" for line in directives)
+    rows = carry_rows(carry)
+    assert [row["body"] for row in rows] == list(reversed(directives))
+    assert rows.skipped == 0
+    # Short directives also never match the right-anchored filler regex.
+    for short_directive in (
+        "No, never touch src/billing/release.py until Friday",
+        "Sure, switch staging port to 8443",
+    ):
+        assert memory_capture._CARRY_FILLER_RE.match(short_directive) is None
 
 
 # --- B5 recall telemetry ---------------------------------------------------
