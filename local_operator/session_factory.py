@@ -216,6 +216,9 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.session.session",
     "local_operator.session.tail_anchor",
     "local_operator.skills.discovery",
+    # Cold goal reconciliation reads the attachment before first paint. Its
+    # skill manifest parser has only stdlib imports and no import-time I/O.
+    "local_operator.skills.manifest",
     "local_operator.teams",
     "local_operator.tools.registry",
 )
@@ -1075,6 +1078,7 @@ def _make_request_approval(
             # card must reach a person (``never_auto_approved``), so it takes
             # the interactive path — a y/N on a tty, a typed refusal without.
             from local_operator.harness.approval import (
+                MUSIC_UPLOAD_GATE,
                 ask_approval,
                 never_auto_approved,
             )
@@ -1096,6 +1100,10 @@ def _make_request_approval(
                 or (implicit_local_scope is not None and sensitive_reference)
                 or never_auto_approved(tool_name)
             ):
+                # A restricted implicit Auto grant cannot fall back to an
+                # interactive upload question, even with a tty attached.
+                if tool_name == MUSIC_UPLOAD_GATE:
+                    return False
                 return await ask_approval(
                     _make_request_approval(False),
                     tool_name,
@@ -1131,12 +1139,19 @@ def _make_request_approval(
         from local_operator.harness.approval import (
             COMMUNITY_POST_GATE,
             CREDENTIAL_DELETE_GATE,
+            MUSIC_UPLOAD_GATE,
             VAULT_SHARE_GATE,
         )
 
         stdin_is_tty = sys.stdin is not None and sys.stdin.isatty()
         if not stdin_is_tty:
-            if tool_name != CREDENTIAL_DELETE_GATE:
+            if tool_name == MUSIC_UPLOAD_GATE:
+                # An unattended Ask run cannot review the measured clip.
+                from local_operator.i18n.keys import wire_music_upload
+                from local_operator.i18n.messages import render_resolved
+
+                print(render_resolved(wire_music_upload.not_sent()), file=sys.stderr)
+            elif tool_name != CREDENTIAL_DELETE_GATE:
                 # The credential tool reports this refusal itself; --yolo is
                 # never a remedy for a one-time deletion decision.
                 print(
@@ -1176,9 +1191,14 @@ def _make_request_approval(
                 tool_name,
             )
             return False
-        if tool_name in (COMMUNITY_POST_GATE, CREDENTIAL_DELETE_GATE, VAULT_SHARE_GATE):
-            # This card is approved for its EXACT fields, so the one-line
-            # prompt below cannot carry it:
+        if tool_name in (
+            COMMUNITY_POST_GATE,
+            CREDENTIAL_DELETE_GATE,
+            MUSIC_UPLOAD_GATE,
+            VAULT_SHARE_GATE,
+        ):
+            # These cards are approved for their exact fields, so the one-line
+            # prompt below cannot carry them:
             # ``sanitize_prompt_line`` flattens and cuts at 500 characters with
             # no marker, and a ``y`` would then approve fields the person never
             # saw (review R2-1 for community posts, S-3 for Vault share
@@ -1200,6 +1220,9 @@ def _make_request_approval(
                 question = "Publish the community post shown above in full? [y/N] "
             elif tool_name == VAULT_SHARE_GATE:
                 question = "Share this secret to Radient Vault as shown above? [y/N] "
+            elif tool_name == MUSIC_UPLOAD_GATE:
+                # The localized consent card itself asks the complete question.
+                question = "[y/N] "
             else:
                 from local_operator.secrets.approval_copy import delete_confirmation
 
@@ -3236,6 +3259,7 @@ _TOOL_ROSTER_NAMES: tuple[str, ...] = (
     "generate_music",
     "modify_music",
     "music_status",
+    "upload_music_reference",
 )
 
 #: One tool row's description bound — the same scannable-row precedent the

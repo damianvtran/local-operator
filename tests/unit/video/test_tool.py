@@ -62,8 +62,8 @@ class _FakeScheduler:
     def __init__(self) -> None:
         self.schedules: list[Any] = []
 
-    async def update(self, rows: list[Any]) -> None:
-        self.schedules = rows
+    async def update(self, schedules: list[Any]) -> None:
+        self.schedules = schedules
 
 
 def _resolution(*, radient: bool = True, fal: bool = True) -> video_cascade.VideoRouteResolution:
@@ -211,7 +211,8 @@ async def test_execute_generate_video_submits_and_reports(
     assert details["provider"] == "radient"
     assert details["cancel_hint"] == "jobs op='cancel', job_id='job-1'"
     assert details["cancel_support"] == "queued_only"
-    assert details["estimated_cost_usd"] == pytest.approx(1.6)
+    # An unpinned compatible live default can be audio-on Veo, $0.40/s.
+    assert details["estimated_cost_usd"] == pytest.approx(3.2)
     assert jobs.registered and jobs.registered[0]["type"] == "video"
     assert "8s" in jobs.registered[0]["label"] and "Radient" in jobs.registered[0]["label"]
     # The registered record went to the transcript door; the wake was armed.
@@ -264,7 +265,7 @@ def test_approval_describer_names_duration_and_estimate(
     )
     assert "Generate an 8s video" in text
     assert "Radient" in text
-    assert "$1.60 at 720p" in text
+    assert "$3.20 at 720p" in text
     assert "paid provider call" in text
     # A v2v request is described as one (and priced from the FAL table).
     monkeypatch.setattr(video_tool, "_preferred_video_route", lambda mode: "fal")
@@ -565,3 +566,144 @@ async def test_write_settle_carries_the_provider_ref_forward(tmp_path: Path) -> 
     assert journal and journal[0]["provider_ref"] == {"request_id": "r"}
     assert journal[0]["state"] == "failed"
     assert journal[0]["outcome_note"] == "boom"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["stop", "dispose", "lost", "unauthorized"])
+async def test_cold_observer_stop_or_retry_retains_identity(monkeypatch, tmp_path, action):
+    from local_operator.clients._http import APIError
+    from local_operator.harness.jobs import AsyncJobManager
+    from local_operator.session.transcript import Transcript
+    from local_operator.video import jobs as video_jobs
+    from local_operator.video.rungs import VideoPollOutcome
+
+    manager, scheduler = AsyncJobManager(), _FakeScheduler()
+    t = Transcript(tmp_path / "cold")
+    cancelled = []
+    polls = []
+
+    async def journal(record):
+        await t.append_custom(video_records.VIDEO_JOB_CUSTOM_TYPE, record)
+
+    async def poll(*, handle, **kwargs):
+        polls.append("GET")
+        handle.provider, handle.request_id = "radient", "paid"
+        if len(polls) == 1:
+            return VideoPollOutcome(state="running")
+        if len(polls) == 2:
+            raise APIError("auth expired", status_code=401)
+        return VideoPollOutcome(state="failed", detail="terminal")
+
+    async def resume(**kwargs):
+        if action == "lost":
+            raise OSError("lost")
+        raise APIError("auth expired", status_code=401)
+
+    async def cancel(handle):
+        cancelled.append(handle.request_id)
+        return "cancelled"
+
+    await journal(
+        video_records.build_record(
+            job_id="orig", state="running", provider="radient", provider_ref={"request_id": "paid"}
+        )
+    )
+    monkeypatch.setattr(video_tool, "poll_video_once", poll)
+    monkeypatch.setattr(video_jobs, "resume_video_observation", resume)
+    monkeypatch.setattr(video_jobs, "best_effort_cancel", cancel)
+    ctx = ToolContext(
+        jobs=manager,
+        session_dir=str(t.directory),
+        journal_video_job=journal,
+        wake_scheduler=scheduler,
+    )
+
+    async def status(job):
+        receipt = await video_tool.execute_video_status("c", {"job_id": job}, None, None, ctx)
+        assert receipt.details is not None
+        return receipt.details
+
+    try:
+        watcher = (await status("orig"))["watcher_job_id"]
+        if action == "stop":
+            assert await manager.cancel(watcher)
+            assert cancelled == ["paid"] and not scheduler.schedules
+            assert (await status(watcher))["state"] == "cancelled"
+        elif action == "dispose":
+            await manager.dispose()
+            assert not cancelled and len(scheduler.schedules) == 1
+        else:
+            await manager.settled_event(watcher).wait()
+            assert not cancelled and len(scheduler.schedules) == 1
+            scheduler.schedules.clear()  # one-shot wake fired
+            assert (await status(watcher))["state"] == "running"
+            assert len(scheduler.schedules) == 1
+            assert (await status(watcher))["state"] == "failed"
+            assert not scheduler.schedules
+            assert (await status(watcher))["state"] == "failed" and len(polls) == 3
+    finally:
+        await manager.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["dispose", "prestart", "journal_failure"])
+async def test_real_manager_orders_start_and_preserves_accepted_video(monkeypatch, action):
+    import asyncio
+
+    from local_operator.harness.jobs import AsyncJobManager
+    from local_operator.video import jobs as video_jobs
+
+    manager, scheduler = AsyncJobManager(), _FakeScheduler()
+    entered, rows, cancelled = asyncio.Event(), [], []
+
+    async def resolve(*args):
+        return _resolution()
+
+    async def journal(record):
+        if record["state"] == "registered" and action != "prestart":
+            await asyncio.sleep(0)
+            if action == "journal_failure":
+                raise OSError("out of space")
+        rows.append(record)
+
+    async def cascade(**kwargs):
+        handle = kwargs["handle"]
+        handle.provider, handle.request_id = "radient", "paid-id"
+        await kwargs["on_accept"](handle)
+        kwargs["emit"]("working", {"stage": "in_progress"})
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def cancel(handle):
+        cancelled.append(handle.request_id)
+        return "cancelled"
+
+    monkeypatch.setattr(video_tool, "resolve_video_route", resolve)
+    monkeypatch.setattr(video_jobs, "run_video_cascade", cascade)
+    monkeypatch.setattr(video_jobs, "best_effort_cancel", cancel)
+    ctx = ToolContext(jobs=manager, journal_video_job=journal, wake_scheduler=scheduler)
+    try:
+        result = await video_tool.execute_generate_video(
+            "c", {"prompt": "paper kite"}, None, None, ctx
+        )
+        if action == "journal_failure":
+            assert result.is_error and not entered.is_set() and not scheduler.schedules
+            return
+        assert result.details is not None
+        job_id = result.details["job_id"]
+        if action == "prestart":
+            await manager.cancel(job_id)
+            assert (
+                rows[-1]["state"] == "cancelled"
+                and not scheduler.schedules
+                and not entered.is_set()
+            )
+        else:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            await manager.dispose()
+            assert not cancelled and scheduler.schedules
+            assert [r["state"] for r in rows] == ["registered", "running"]
+            job = manager.get(job_id)
+            assert job and job.latest_details and job.latest_details["video"]["job"] == job_id
+    finally:
+        await manager.dispose()

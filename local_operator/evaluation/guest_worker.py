@@ -88,8 +88,10 @@ from local_operator.evaluation.desktop_mcp import (
 )
 from local_operator.evaluation.receipts import CappedAllowance
 from local_operator.harness.completion_gate import (
+    build_warm_audit_tool_nudge_prompt,
     build_warm_completion_audit_prompt,
     detect_self_reported_caveats,
+    should_run_warm_audit_tool_nudge,
     should_run_warm_completion_audit,
 )
 from local_operator.harness.request_admission import (
@@ -194,11 +196,20 @@ WALL_ABORT_GRACE_S = 30.0
 #: or X11 display never stalls a wall-timeout exit past host kill thresholds.
 TEARDOWN_STEP_TIMEOUT_S = 20.0
 
-#: Soft wrap-up steering lead time (seconds before ``wall_s``) and minimum wall
-#: budget required to arm it.
+#: Soft wrap-up steering lead times (seconds before ``wall_s``) and minimum wall
+#: budgets required to arm them. The convergence nudge fires earlier on long
+#: episodes so multi-minute search/optimization loops converge and render/save
+#: deliverables well before the final 3-minute flush steer.
+CONVERGENCE_STEER_LEAD_S = 600.0
+MIN_WALL_FOR_CONVERGENCE_STEER_S = 1200.0
 WRAPUP_STEER_LEAD_S = 180.0
 MIN_WALL_FOR_WRAPUP_STEER_S = 300.0
 
+_CONVERGENCE_STEER_PROMPT = (
+    "Time check (~10 min left): stop open-ended search or parameter-tuning loops "
+    "now, finalize and render/save every deliverable to its exact target path, "
+    "and verify all requirements on the saved state."
+)
 _WRAPUP_STEER_PROMPT = (
     "Approaching time limit (~3 min left): immediately save/flush all open "
     "deliverables to disk, verify persisted state, and conclude cleanly."
@@ -384,8 +395,9 @@ class GuestWorkerConfig(BaseModel):
     verifier_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_only_on_caveats: bool = False
-    warm_audit_max_requests: int = Field(default=6, ge=1, le=24)
-    warm_audit_clean_max_requests: int = Field(default=4, ge=1, le=24)
+    warm_audit_require_tool_check: bool = True
+    warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
+    warm_audit_clean_max_requests: int = Field(default=10, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
     verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
@@ -496,11 +508,15 @@ class GuestWorkerConfig(BaseModel):
             return None
         return stripped
 
-    @field_validator("warm_audit_only_on_caveats", mode="before")
+    @field_validator(
+        "warm_audit_only_on_caveats",
+        "warm_audit_require_tool_check",
+        mode="before",
+    )
     @classmethod
     def _require_strict_bool(cls, value: Any) -> Any:
         if not isinstance(value, bool):
-            raise ValueError("warm_audit_only_on_caveats must be a bool")
+            raise ValueError("value must be a bool")
         return value
 
     @field_validator(
@@ -869,6 +885,15 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             f"- `{ask_tool}`: ask the user a clarifying question when the request is "
             "ambiguous or missing required information."
         )
+    ask_guidance = (
+        f" In this session, `{ask_tool}` is your active user-clarification channel "
+        "(superseding any generic note about no `ask` tool): if a requirement is "
+        "genuinely ambiguous, missing key details, or hits a real constraint trade-off "
+        f"(such as an unavailable option or unguaranteed preference), call `{ask_tool}` "
+        "to clarify instead of guessing or abandoning the task incomplete."
+        if config.ask_dir
+        else ""
+    )
     lines.extend(
         [
             (
@@ -876,16 +901,20 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "`read`, `edit`) whenever they are faster and more reliable than GUI driving, "
                 "and use the desktop tools whenever GUI state or visual interaction is needed. "
                 "Combine independent shell/Python checks into one call (or persistent `eval`), "
-                "inspect multiple frames/pages via a single labeled contact-sheet grid + one "
-                "`read` rather than one-image-per-turn loops, and batch predictable GUI action "
-                "sequences in one call (avoid standalone screenshot-only turns). When layout "
-                "or spatial adjacency matters, verify it directly on the rendered view or "
-                "element coordinates rather than inferring it from raw IDs. Treat the task "
-                "below as explicit user authorization for every action it requests (including "
-                "submitting forms, confirming bookings/purchases, or updating/replacing target "
-                "files in this desktop environment). Keep scripts and printed outputs concise, "
-                "and verify every requirement on the final saved state before giving your "
-                "final answer."
+                "inspect multiple frames/slides/pages by stitching them into one labeled "
+                "contact-sheet grid (e.g. 3x3 or 4x3) + one `read` rather than multi-turn "
+                "single-image `read` loops, and batch predictable GUI action sequences in one "
+                "call (avoid standalone screenshot-only turns). Avoid multi-minute brute-force "
+                "tuning loops: converge early on a clean solution, update existing target "
+                "files in place at their exact requested paths unless a new filename is asked "
+                "for, and leave constrained files untouched. When layout or spatial adjacency "
+                "matters, verify it directly on the rendered view or element coordinates "
+                "rather than inferring it from raw IDs. Treat the task below as explicit user "
+                "authorization for every action it requests (including submitting forms, "
+                "confirming bookings/purchases, or updating/replacing target files in this "
+                f"desktop environment).{ask_guidance} Keep scripts and printed outputs "
+                "concise, and verify every requirement on the final saved state before giving "
+                "your final answer."
             ),
         ]
     )
@@ -1960,6 +1989,8 @@ async def run_guest_worker(
     teardown_timeout_s: float = TEARDOWN_STEP_TIMEOUT_S,
     wrapup_steer_lead_s: float = WRAPUP_STEER_LEAD_S,
     min_wall_for_wrapup_steer_s: float = MIN_WALL_FOR_WRAPUP_STEER_S,
+    convergence_steer_lead_s: float = CONVERGENCE_STEER_LEAD_S,
+    min_wall_for_convergence_steer_s: float = MIN_WALL_FOR_CONVERGENCE_STEER_S,
 ) -> dict[str, Any]:
     """Run one desktop task episode through ``sdk.open_session`` and write artifacts.
 
@@ -2021,6 +2052,8 @@ async def run_guest_worker(
     warm_audit_triggered = False
     warm_audit_rounds_completed = 0
     warm_audit_caveats_detected: list[str] = []
+    warm_audit_tool_nudge_triggered = False
+    warm_audit_tool_calls = 0
     final_text = ""
     last_agent_end: AgentEndEvent | None = None
     compaction_after_error = False
@@ -2076,6 +2109,7 @@ async def run_guest_worker(
         admission_uninstall: Callable[[], None] | None = None
         event_unsubscribe: Callable[[], None] | None = None
         wall_timer: asyncio.TimerHandle | None = None
+        convergence_timer: asyncio.TimerHandle | None = None
         wrapup_timer: asyncio.TimerHandle | None = None
 
         session: Any = await context.__aenter__()
@@ -2179,7 +2213,7 @@ async def run_guest_worker(
             wall_event = asyncio.Event()
             in_active_prompt = False
 
-            def _on_wrapup_steer() -> None:
+            def _inject_steer(prompt_text: str) -> None:
                 # Only steer a currently active, streaming turn; calling
                 # Session.steer on an idle session (e.g. right as a turn
                 # finishes) would spawn a new turn during teardown.
@@ -2193,15 +2227,21 @@ async def run_guest_worker(
                 try:
                     try:
                         session.steer(
-                            _WRAPUP_STEER_PROMPT,
+                            prompt_text,
                             harness_injected=True,
                             owner_typed=False,
                             delivery="queue",
                         )
                     except TypeError:
-                        session.steer(_WRAPUP_STEER_PROMPT)
-                except Exception:  # noqa: BLE001 — best-effort soft wrap-up nudge
+                        session.steer(prompt_text)
+                except Exception:  # noqa: BLE001 — best-effort soft steer nudge
                     pass
+
+            def _on_convergence_steer() -> None:
+                _inject_steer(_CONVERGENCE_STEER_PROMPT)
+
+            def _on_wrapup_steer() -> None:
+                _inject_steer(_WRAPUP_STEER_PROMPT)
 
             def _on_wall() -> None:
                 nonlocal wall_fired
@@ -2216,6 +2256,15 @@ async def run_guest_worker(
             loop = asyncio.get_running_loop()
             remaining_initial = max(0.0, deadline - time.monotonic())
             wall_timer = loop.call_later(remaining_initial, _on_wall)
+            if (
+                float(config.wall_s) >= min_wall_for_convergence_steer_s
+                and 0.0 <= convergence_steer_lead_s < float(config.wall_s)
+                and convergence_steer_lead_s > wrapup_steer_lead_s
+            ):
+                convergence_delay = max(
+                    0.0, (deadline - convergence_steer_lead_s) - time.monotonic()
+                )
+                convergence_timer = loop.call_later(convergence_delay, _on_convergence_steer)
             if float(
                 config.wall_s
             ) >= min_wall_for_wrapup_steer_s and 0.0 <= wrapup_steer_lead_s < float(config.wall_s):
@@ -2443,6 +2492,11 @@ async def run_guest_worker(
                 has_visual_surface = any(
                     name.startswith(f"mcp__{DESKTOP_SERVER_NAME}_") for name in tool_surface
                 )
+                ask_tool_name = (
+                    create_mcp_tool_name(DESKTOP_SERVER_NAME, ASK_USER_TOOL)
+                    if config.ask_dir
+                    else None
+                )
                 while (
                     config.warm_audit_rounds > 0
                     and config.verifier_rounds == 0
@@ -2471,6 +2525,7 @@ async def run_guest_worker(
                     audit_prompt = build_warm_completion_audit_prompt(
                         caveat_signals=caveat_signals,
                         has_visual_surface=has_visual_surface,
+                        ask_tool=ask_tool_name,
                     )
                     warm_audit_triggered = True
                     tool_calls_before_audit = executed_tool_calls
@@ -2494,16 +2549,84 @@ async def run_guest_worker(
                     audit_uninstall: Callable[[], None] | None = None
                     if hasattr(session, "install_scoped_request_budget"):
                         audit_uninstall = session.install_scoped_request_budget(audit_budget)
+                    round_exhausted = False
                     try:
-                        await _prompt_with_recovery(
-                            audit_prompt,
-                            repair_budget=audit_budget,
-                        )
+                        try:
+                            await _prompt_with_recovery(
+                                audit_prompt,
+                                repair_budget=audit_budget,
+                            )
+                        finally:
+                            if audit_uninstall is not None:
+                                audit_uninstall()
+                                audit_uninstall = None
+                        round_exhausted = audit_budget.exhausted
+                        # Deterministic tool-verification enforcement: if no tool
+                        # ran across the warm audit so far (and no caveat-triggered
+                        # next round is already guaranteed to follow), issue at most
+                        # one tiny warm-cache nudge budgeted strictly from
+                        # ``audit_budget.remaining`` (>= 2 requests: 1 tool check +
+                        # 1 reply). Installing a fresh ScopedRequestBudget sized to
+                        # ``remaining`` avoids the cap>=3 reserve-handoff gate
+                        # blocking the nudge's tool call when ``remaining == 2``
+                        # while keeping total round+nudge requests <= round_request_cap.
+                        if (
+                            not round_exhausted
+                            and not wall_fired
+                            and (admission is None or admission.stop is None)
+                            and _turn_ended_cleanly(last_agent_end)
+                        ):
+                            has_next_caveat_round = bool(
+                                detect_self_reported_caveats(final_text)
+                            ) and (warm_audit_rounds_completed + 1 < config.warm_audit_rounds)
+                            if not has_next_caveat_round:
+                                cumulative_audit_tools = warm_audit_tool_calls + max(
+                                    0, executed_tool_calls - tool_calls_before_audit
+                                )
+                                remaining_audit_reqs = audit_budget.remaining
+                                nudge_ok, _nudge_reason = should_run_warm_audit_tool_nudge(
+                                    require_tool_check=config.warm_audit_require_tool_check,
+                                    audit_tool_calls=cumulative_audit_tools,
+                                    already_nudged=warm_audit_tool_nudge_triggered,
+                                    remaining_wall_s=max(0.0, deadline - time.monotonic()),
+                                    remaining_usd=(
+                                        admission.remaining_usd() if admission is not None else None
+                                    ),
+                                    aborted=wall_fired,
+                                    remaining_requests=remaining_audit_reqs,
+                                )
+                                if nudge_ok:
+                                    warm_audit_tool_nudge_triggered = True
+                                    nudge_prompt = build_warm_audit_tool_nudge_prompt(
+                                        has_visual_surface=has_visual_surface,
+                                    )
+                                    nudge_budget = ScopedRequestBudget(
+                                        remaining_audit_reqs,
+                                        scope="verifier-repair",
+                                    )
+                                    nudge_uninstall: Callable[[], None] | None = None
+                                    if hasattr(session, "install_scoped_request_budget"):
+                                        nudge_uninstall = session.install_scoped_request_budget(
+                                            nudge_budget
+                                        )
+                                    try:
+                                        await _prompt_with_recovery(
+                                            nudge_prompt,
+                                            repair_budget=nudge_budget,
+                                        )
+                                    finally:
+                                        if nudge_uninstall is not None:
+                                            nudge_uninstall()
+                                    if nudge_budget.exhausted:
+                                        round_exhausted = True
                     finally:
+                        warm_audit_tool_calls += max(
+                            0, executed_tool_calls - tool_calls_before_audit
+                        )
                         if audit_uninstall is not None:
                             audit_uninstall()
                     warm_audit_rounds_completed += 1
-                    if audit_budget.exhausted:
+                    if round_exhausted:
                         warm_audit_stopped_at_budget = True
                         break
                     # Fast-exit when the audit turn verified clean with zero tool
@@ -2682,6 +2805,9 @@ async def run_guest_worker(
                 terminal_reason = refusal.reason
                 status = "budget_cap"
             finally:
+                if convergence_timer is not None:
+                    convergence_timer.cancel()
+                    convergence_timer = None
                 if wrapup_timer is not None:
                     wrapup_timer.cancel()
                     wrapup_timer = None
@@ -2702,6 +2828,9 @@ async def run_guest_worker(
         finally:
             # Unconditionally cancel timers even if cancellation or an error
             # struck before the inner prompt try-block (e.g. initial screenshot).
+            if convergence_timer is not None:
+                convergence_timer.cancel()
+                convergence_timer = None
             if wrapup_timer is not None:
                 wrapup_timer.cancel()
                 wrapup_timer = None
@@ -2824,6 +2953,8 @@ async def run_guest_worker(
                 "warm_audit_triggered": warm_audit_triggered,
                 "warm_audit_rounds_completed": warm_audit_rounds_completed,
                 "warm_audit_caveats_detected": warm_audit_caveats_detected,
+                "warm_audit_tool_nudge_triggered": warm_audit_tool_nudge_triggered,
+                "warm_audit_tool_calls": warm_audit_tool_calls,
                 "final_screen": final_screen_rel,
                 "events_file": events_file,
                 "artifact_errors": artifact_errors,
@@ -2893,7 +3024,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Override config.warm_audit_clean_max_requests (1..24; default 4). "
+            "Override config.warm_audit_clean_max_requests (1..24; default 10). "
             "Caps clean-draft warm audit rounds while caveat-driven rounds keep "
             "config.warm_audit_max_requests."
         ),
@@ -2906,6 +3037,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Override config.warm_audit_only_on_caveats (default False): when enabled, "
             "skip warm audits on clean drafts and trigger only when the draft admits "
             "a genuine unresolved defect or unverified deliverable."
+        ),
+    )
+    parser.add_argument(
+        "--warm-audit-require-tool-check",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override config.warm_audit_require_tool_check (default True): when enabled, "
+            "issue at most one warm-cache follow-up nudge if Round 1 exits with zero tool "
+            "calls instead of inspecting actual saved/live state."
         ),
     )
     return parser
@@ -3040,6 +3181,8 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         updates["warm_audit_clean_max_requests"] = int(args.warm_audit_clean_max_requests)
     if args.warm_audit_only_on_caveats is not None:
         updates["warm_audit_only_on_caveats"] = bool(args.warm_audit_only_on_caveats)
+    if args.warm_audit_require_tool_check is not None:
+        updates["warm_audit_require_tool_check"] = bool(args.warm_audit_require_tool_check)
     if updates:
         try:
             config = GuestWorkerConfig.model_validate({**config.model_dump(), **updates})

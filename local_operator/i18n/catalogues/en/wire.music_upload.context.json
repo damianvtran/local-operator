@@ -1,0 +1,12 @@
+{
+  "wire.music_upload.consent": {
+    "role": "question",
+    "tone": "neutral",
+    "note": "One-time personal confirmation before audio leaves the device. source is a local file label or attachment, duration is measured seconds (possibly fractional), amount and half are formatted USD prices, digest is the exact clip hash, and version is an opaque tariff version. Preserve Radient and ElevenLabs, storage, rights affirmation, full fee, half fee on copyright rejection, and separate generation fee. No fixed width."
+  },
+  "wire.music_upload.not_sent": {
+    "role": "status",
+    "tone": "neutral",
+    "note": "Approval was denied or unavailable, so no audio left this device and no upload charge was incurred. No fixed width."
+  }
+}

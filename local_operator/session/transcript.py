@@ -109,6 +109,7 @@ from local_operator.supplements.contract import SUPPLEMENT_CUSTOM_TYPE
 
 if TYPE_CHECKING:
     from local_operator.session.history_window import _DisplayWindowCache
+    from local_operator.session.side_conversations import SideSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +281,9 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         # ``video.records.VIDEO_JOB_CUSTOM_TYPE`` by a unit test (the
         # ``stt.sidecar`` drift rule: this module does not import the writer).
         "video_job_v1",
+        # Music observation and upload receipts likewise never mark a session active.
+        "music_job_v1",
+        "music_reference_v1",
         # The audio lane's post-cancel settlement record (``local_operator.
         # audiogen.settle``): a job that refused a mid-flight cancel finishes
         # minutes later, so the row lands while the user is away. Bookkeeping
@@ -3251,12 +3255,15 @@ def read_latest_custom_entry(
     return None
 
 
-def read_entry_by_id(directory: str | Path, entry_id: str) -> TranscriptEntry | None:
+def read_entry_by_id(
+    directory: str | Path, entry_id: str, *, read_only: bool = False
+) -> TranscriptEntry | None:
     """The NEWEST row carrying ``entry_id`` as its transcript entry id, or ``None``.
 
     The by-ID sibling of :func:`read_latest_custom_entry`, with the same two
     guarantees: it NEVER creates the directory (a pure read of another
-    session's journal leaves nothing behind), and it answers with the same
+    session's journal leaves nothing behind; pass ``read_only`` to also
+    forbid restoring a compressed journal in place), and it answers with the same
     parse semantics the walk uses — a malformed line is skipped individually
     and an absent journal answers ``None``.
 
@@ -3277,9 +3284,9 @@ def read_entry_by_id(directory: str | Path, entry_id: str) -> TranscriptEntry | 
     encoded = json.dumps(entry_id)
     if encoded != f'"{entry_id}"':
         # An escaped spelling cannot be searched for by bytes; the walk answers.
-        return _walk_entry_by_id(directory, entry_id)
+        return _walk_entry_by_id(directory, entry_id, read_only=read_only)
     needle = b'{"id":' + encoded.encode("utf-8")
-    path = _resolved_transcript_path(directory)
+    path = _resolved_transcript_path(directory, read_only=read_only)
     if path is None:
         return None
     try:
@@ -3305,13 +3312,15 @@ def read_entry_by_id(directory: str | Path, entry_id: str) -> TranscriptEntry | 
                         return located[1]
                 index = buf.rfind(needle, 0, index)
             position = start
-    return _walk_entry_by_id(directory, entry_id)
+    return _walk_entry_by_id(directory, entry_id, read_only=read_only)
 
 
-def _walk_entry_by_id(directory: str | Path, entry_id: str) -> TranscriptEntry | None:
+def _walk_entry_by_id(
+    directory: str | Path, entry_id: str, *, read_only: bool = False
+) -> TranscriptEntry | None:
     """Parse-walk fallback for :func:`read_entry_by_id` (re-serialized rows)."""
 
-    path = _resolved_transcript_path(directory)
+    path = _resolved_transcript_path(directory, read_only=read_only)
     if path is None:
         return None
     with path.open("rb") as handle:
@@ -5158,6 +5167,7 @@ class Transcript:
         *,
         message: str = "",
         is_compacting: Callable[[], bool] = lambda: False,
+        side: SideSnapshot | None = None,
         through_entry_id: str | None = None,
     ) -> tuple[str, bool, str | None]:
         """Copy a committed transcript without racing append or file compaction.
@@ -5307,13 +5317,14 @@ class Transcript:
                         and row.type == ENTRY_CUSTOM
                         and row.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
                     )
+                landed = paired[-1].id if paired else None
                 fork_id = fork_session(
                     self.directory.parent.parent,
                     self.directory.name,
                     message=message,
                     exclude_entry_ids=frozenset(excluded),
+                    side=replace(side, cut_entry_id=landed) if side is not None else None,
                 )
-                landed = paired[-1].id if paired else None
                 return fork_id, bool(excluded), landed
 
             worker = asyncio.create_task(asyncio.to_thread(copy_snapshot))

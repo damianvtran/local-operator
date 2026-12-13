@@ -35,6 +35,24 @@
     "role": "fallback label",
     "tone": "plain, terse"
   },
+  "tui.session_sidebar.section.unread": {
+    "maxCells": 29,
+    "note": "Conversations with an unread human reply, an explicit notification, or unanswered questions. Not the broad activity count.",
+    "role": "section heading",
+    "tone": "plain, terse"
+  },
+  "tui.session_sidebar.section.running": {
+    "maxCells": 29,
+    "note": "Conversations with work in progress or a blocking decision, not merely open conversations.",
+    "role": "section heading",
+    "tone": "plain, terse"
+  },
+  "tui.session_sidebar.section.week": {
+    "maxCells": 29,
+    "note": "The five local calendar days before yesterday, after Today and Yesterday.",
+    "role": "section heading",
+    "tone": "plain, terse"
+  },
   "tui.session_sidebar.section.active": {
     "maxCells": 29,
     "note": "Heading over sessions that are currently running/open. The sidebar's content width is 29 cells by default (30-cell panel minus its border) and grows to 43 on a wide terminal; anything longer is cropped with an ellipsis, so keep it short.",

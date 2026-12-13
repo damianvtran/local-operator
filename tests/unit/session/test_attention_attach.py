@@ -101,6 +101,21 @@ async def test_a_followers_acknowledgement_answers_with_the_state_its_owner_publ
         assert (
             follower.frontend_state.attention.get("unseen") is False
         ), "the follower's projection never caught up; the next poll would re-send the receipt"
+
+        # Same authenticated socket, but only the retained outcome was visible.
+        direct = str(uuid.uuid4())
+        store.publish(identity, direct, "rendered", "complete", human_at_ms=900)
+        store.publish(identity, str(uuid.uuid4()), "unseen-wake", "complete")
+        with pytest.raises(ValueError, match="unknown receipt target"):
+            await server._dispatch(
+                "acknowledge_attention",
+                {"op": "acknowledge_attention", "completion_token": direct, "target": True},
+            )
+        assert store.state(identity)["revision"] == [3, 1]
+        state = await follower.acknowledge_attention(direct, human=True)
+        assert state["unseen"] and state["revision"] == [3, 2]
+        assert state["human_unread"] is None
+        assert "human_unread_supported" not in state
     finally:
         await follower.dispose()
         server.close()

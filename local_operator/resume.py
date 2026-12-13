@@ -32,7 +32,11 @@ from local_operator.atomic_files import atomic_write_text
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
 # every listing reader below: a compressed transcript is still a transcript, and
 # a plain-name probe or open would report it as absent or empty.
-from local_operator.notification_claims import NoticeClaim, RemoteTeamRestore
+from local_operator.notification_claims import (
+    NoticeClaim,
+    RemoteTeamRestore,
+    ReplyClaim,
+)
 from local_operator.procstate import is_zombie, pid_liveness, process_sample
 from local_operator.session import compression
 
@@ -2689,6 +2693,8 @@ def _scan_sessions_with_unlisted(
     # keeps the file bounded by the live store rather than by every session
     # that has ever existed.
     seen: set[str] = set()
+    from local_operator.session.side_conversations import is_side
+
     with scan:
         for entry in _scanned_entries(scan):
             previous = cached.get(entry.name)
@@ -2888,6 +2894,10 @@ def _scan_sessions_with_unlisted(
             activity = session_activity_path(entry.path)
             if activity is None:
                 unlisted_names.append(entry.name)
+                continue
+            # Check AFTER finding activity: a concurrent snapshot writes its
+            # marker first. Never let an unpromoted fork enter search or ranks.
+            if is_side(entry.path):
                 continue
             rows.append((entry.name, activity, origin, is_archived, is_temporary))
     merged = {
@@ -3281,6 +3291,7 @@ class SessionRow(NamedTuple):
     #: issuing-hop evidence, this is the row's binding state. Appended last and
     #: defaulted, the file's rule.
     team_attached: bool | None = None
+    remote_reply: ReplyClaim | None = None
 
     @property
     def is_remote(self) -> bool:
@@ -3549,6 +3560,15 @@ PEER_REASON_WORDS: dict[str, str] = {
     ),
     "peer_identity_mismatch": (
         "a different device answered at its address; the stored address is stale or redirected"
+    ),
+    "stepup_required": (
+        "this tunnel requires confirming it is you with a step-up code in the desktop app"
+    ),
+    "tunnel_billing_required": (
+        "this account is not eligible for tunnel billing so a tunnel grant could not be issued"
+    ),
+    "tunnel_grant_failed": (
+        "a tunnel grant could not be obtained before dialling this tunnel endpoint"
     ),
 }
 
@@ -3939,6 +3959,16 @@ DOCTOR_DETAIL_WORDS: dict[str, str] = {
     "peer_identity_mismatch": (
         "a different device answered at this address; nothing was sent to it, and this "
         "device now dials this address only after any other address the member has"
+    ),
+    "stepup_required": (
+        "this tunnel address was not dialled because it requires a step-up code in the desktop app"
+    ),
+    "tunnel_billing_required": (
+        "this account is not eligible for tunnel billing so no tunnel grant "
+        "can be issued for this address"
+    ),
+    "tunnel_grant_failed": (
+        "this tunnel address was not dialled because a tunnel grant could not be obtained"
     ),
 }
 

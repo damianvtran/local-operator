@@ -54,5 +54,6 @@
   "relay.transcript.tool_group.past_edits": "{count, plural, one {Edited # file} other {Edited # files}}",
   "relay.transcript.tool_group.past_web": "{count, plural, one {Searched the web} other {Ran # web searches}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, one {Ran # search} other {Ran # searches}}",
-  "relay.transcript.tool_group.past_tasks": "{count, plural, one {Ran # task} other {Ran # tasks}}"
+  "relay.transcript.tool_group.past_tasks": "{count, plural, one {Ran # task} other {Ran # tasks}}",
+  "relay.transcript.checklist_failed": "Couldn’t update this checklist. Try again."
 }

@@ -10534,7 +10534,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CRUDResponse_VaultOnboardingResult_"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CRUDResponse_VaultOnboardingResult_"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CRUDResponse_VaultGuidedOnboardingResult_"
+                    }
+                  ],
+                  "title": "Response Desktop Vault Onboarding V1 Desktop Vault Onboarding Get"
                 }
               }
             },
@@ -10559,6 +10567,16 @@
           "422": {
             "description": "Invalid or ambiguous query"
           },
+          "429": {
+            "description": "Guided discovery rate limited",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "502": {
             "description": "Could not verify Radient identity and memberships"
           }
@@ -10580,6 +10598,16 @@
             "schema": {
               "type": "string",
               "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "description": "Omit for v1 discovery; guided returns a display-only v2 snapshot.",
+            "schema": {
+              "type": "string",
+              "const": "guided"
             }
           }
         ]
@@ -25037,6 +25065,102 @@
           "name"
         ],
         "title": "VaultOnboardingWorkspace"
+      },
+      "VaultGuidedOnboardingResult": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "const": 2,
+            "title": "Version"
+          },
+          "account_id": {
+            "type": "string",
+            "title": "Account Id"
+          },
+          "workspaces": {
+            "items": {
+              "$ref": "#/components/schemas/VaultOnboardingWorkspace"
+            },
+            "type": "array",
+            "title": "Workspaces"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "select_workspace",
+              "paused",
+              "unavailable",
+              "guided_readiness"
+            ],
+            "title": "State"
+          },
+          "setup": {
+            "type": "string",
+            "const": "unavailable",
+            "title": "Setup"
+          },
+          "guided_admissible": {
+            "type": "boolean",
+            "title": "Guided Admissible"
+          },
+          "starts_enabled": {
+            "type": "boolean",
+            "title": "Starts Enabled"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "version",
+          "account_id",
+          "workspaces",
+          "tenant_id",
+          "state",
+          "setup",
+          "guided_admissible",
+          "starts_enabled"
+        ],
+        "title": "VaultGuidedOnboardingResult",
+        "description": "Display-only snapshot. Neither flag authorizes setup, device trust or access."
+      },
+      "CRUDResponse_VaultGuidedOnboardingResult_": {
+        "properties": {
+          "status": {
+            "type": "integer",
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VaultGuidedOnboardingResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "message"
+        ],
+        "title": "CRUDResponse[VaultGuidedOnboardingResult]"
       }
     }
   },

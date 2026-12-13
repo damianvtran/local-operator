@@ -54,5 +54,6 @@
   "relay.transcript.tool_group.past_edits": "{count, plural, one {Editó # archivo} many {Editó # de archivos} other {Editó # archivos}}",
   "relay.transcript.tool_group.past_web": "{count, plural, one {Buscó en la web} many {Hizo # de búsquedas web} other {Hizo # búsquedas web}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, one {Hizo # búsqueda} many {Hizo # de búsquedas} other {Hizo # búsquedas}}",
-  "relay.transcript.tool_group.past_tasks": "{count, plural, one {Ejecutó # tarea} many {Ejecutó # de tareas} other {Ejecutó # tareas}}"
+  "relay.transcript.tool_group.past_tasks": "{count, plural, one {Ejecutó # tarea} many {Ejecutó # de tareas} other {Ejecutó # tareas}}",
+  "relay.transcript.checklist_failed": "No se pudo actualizar esta lista de tareas. Inténtalo de nuevo."
 }

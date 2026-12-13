@@ -6308,6 +6308,10 @@ async def _construct_child_session(
         # stay confined (:func:`_readonly_shell_root`'s sticky arm).
         child._readonly_shell = True
     if target is not None:
+        # A team selector runs its resolved manager. Only a plain ``task``
+        # launch is anonymous, even when it inherits a team from its parent.
+        if target.is_team_launch or target.role != "task":
+            child._subagent_role = target.role
         # Stamped facts, beside the denial and for the same reason: they are
         # properties of the LINEAGE that the child's own role cannot express,
         # and its grandchildren resolve their team and depth off them

@@ -309,6 +309,7 @@ def _settled_record(payload: dict[str, Any], outcome: SettleOutcome) -> Any:
         unit=outcome.unit or str(payload.get("unit") or ""),
         amount_micro=usd_to_micro(outcome.cost_usd) if outcome.cost_usd is not None else None,
         billing_basis=basis,
+        funding="usage_based" if payload.get("provider") == "radient" else None,
         cost_source=source,
         price_version=price_version,
         status="ok" if outcome.error_type == "" else "failed",

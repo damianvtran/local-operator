@@ -262,7 +262,10 @@ def test_a_completion_published_after_the_render_is_never_cleared(
     write, so a newer result survives a stale receipt."""
     cfg, daemon = _fixture(tmp_path, monkeypatch, "aaaaaaaaaaaa", "bbbbbbbbbbbb")
     client = _logged_in(daemon)
-    rendered_a = _publish("aaaaaaaaaaaa")
+    rendered_a = str(uuid.uuid4())
+    AttentionStore().publish(
+        "session/aaaaaaaaaaaa", rendered_a, "result", "complete", human_at_ms=100
+    )
     rendered_b = _publish("bbbbbbbbbbbb")
     newer_a = _publish("aaaaaaaaaaaa")  # lands AFTER a phone rendered rendered_a
 
@@ -380,3 +383,156 @@ def test_a_cleared_batch_nudges_the_worker_once_per_conversation(
     _publish("aaaaaaaaaaaa")
     assert _seen_many(client, _items(client)).status_code == 200
     assert len(recorder.nudged) == 2
+
+
+def test_displaced_provisional_failure_has_its_own_notice_not_a_retry(tmp_path):
+    from local_operator.mobile.daemon import _projection_frame
+    from local_operator.mobile.types import SessionProjection, TranscriptEntry
+    from local_operator.session.attention import provisional_anchor
+
+    store = AttentionStore(tmp_path / "attention.db")
+    token = str(uuid.uuid4())
+    anchor = provisional_anchor(token)
+    store.publish("session/s", token, anchor, "error", human_at_ms=100)
+    store.publish("session/s", str(uuid.uuid4()), "wake", "complete")
+    projection = SessionProjection(session_id="s", pid=123, attention=store.state("session/s"))
+    projection.stop_reason = "completed"
+    projection.streaming = True
+    assert not _projection_frame(projection)["transcript"]
+    projection.streaming = False
+    frame = _projection_frame(projection)
+    [notice] = frame["transcript"]
+    assert notice["id"] == anchor and notice["text"] == "Earlier · turn failed"
+    assert notice["kind"] == "notice" and notice["details"]["severity"] == "error"
+    assert notice["final"] and notice["text_complete"]
+    assert frame["stop_reason"] == "completed" and not frame["cut_off"]
+    assert frame["attention"]["anchor_id"] == "wake" and not frame["pending"]
+    assert not projection.transcript
+    projection.transcript = [TranscriptEntry(id=anchor, kind="notice", text="Existing failure")]
+    [existing] = _projection_frame(projection)["transcript"]
+    assert existing["text"] == "Existing failure"
+    # Never turn an offscreen message into synthetic evidence of a read.
+    projection.transcript = []
+    store.publish("session/s", str(uuid.uuid4()), "real-message", "error", human_at_ms=200)
+    store.publish("session/s", str(uuid.uuid4()), "wake-2", "complete")
+    projection.attention = store.state("session/s")
+    assert not _projection_frame(projection)["transcript"]
+
+
+def test_native_request_contributes_to_inbox_not_conversation(tmp_path, monkeypatch):
+    from local_operator.asks import store as asks
+
+    sid = "aaaaaaaaaaaa"
+    cfg, daemon = _fixture(tmp_path, monkeypatch, sid)
+    client = _logged_in(daemon)
+    bridge = {
+        "ask_id": "bridge",
+        "created_at": 900,
+        "status": "open",
+        "questions": [{"question": "Ready?", "question_id": "q", "bridge": {"kind": "bridge"}}],
+    }
+    asks.write_entry(cfg, sid, cwd="/project", asks=[bridge])
+    payload = client.get("/api/sessions").json()
+    [row] = payload["sessions"]
+    assert "asks_open" not in row and "ask_opened_at_ms" not in row
+    assert payload["notifications"]["waiting_count"] == 1
+    ordinary = {
+        **bridge,
+        "ask_id": "ordinary",
+        "created_at": 500,
+        "questions": [{"question": "Ready?", "question_id": "other"}],
+    }
+    asks.write_entry(cfg, sid, cwd="/project", asks=[bridge, ordinary])
+    payload = client.get("/api/sessions").json()
+    [row] = payload["sessions"]
+    assert row["asks_open"] == 1 and row["ask_opened_at_ms"] == 500
+    assert payload["notifications"]["waiting_count"] == 2
+    assert payload["notifications"]["waiting_unread_count"] == 2
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_retained_reply_requires_explicit_observed_target(tmp_path, monkeypatch, bulk):
+    from local_operator.asks import store as asks
+    from local_operator.mobile.daemon import _projection_frame
+    from local_operator.mobile.types import SessionProjection
+    from local_operator.notifications.store import NotificationStore
+
+    sid = "aaaaaaaaaaaa"
+    cfg, daemon = _fixture(tmp_path, monkeypatch, sid)
+    client = _logged_in(daemon)
+    identity = f"session/{sid}"
+    store = AttentionStore()
+    token = str(uuid.uuid4())
+    store.publish(identity, token, "answer", "complete", human_at_ms=1234)
+    ambient = _publish(sid)
+    asks.write_entry(
+        cfg,
+        sid,
+        cwd="/project",
+        asks=[
+            {
+                "ask_id": f"ask{n}",
+                "created_at": 900 + n,
+                "status": "open",
+                "questions": [{"question": "Ready?"}],
+            }
+            for n in range(2)
+        ],
+    )
+    NotificationStore(cfg).notify(sid, title="Please check", priority="low")
+    before = store.state(identity)
+    payload = client.get("/api/sessions").json()
+    assert payload["capabilities"]["human_unread"] == 1
+    [row] = payload["sessions"]
+    assert row["human_unread"] == before["human_unread"]
+    assert row["human_unread"]["completion_token"] == token and row["unseen"]
+    assert row["agent_unread_at_ms"] > 0 and row["ask_opened_at_ms"] > 0
+    assert row["asks_open"] == 2 and not row["running"]
+    projection = SessionProjection(session_id=sid, pid=123, attention=before)
+    assert _projection_frame(projection)["attention"]["human_unread_supported"] is True
+    assert "human_unread_supported" not in projection.attention
+
+    def post(observed, **extra):
+        data = {"completion_token": observed, **extra}
+        if bulk:
+            return client.post(SEEN_MANY, json={"items": [{"session_id": sid, **data}]})
+        return client.post(f"/api/sessions/{sid}/seen", json=data)
+
+    for invalid in (True, None, "all"):
+        assert post(token, target=invalid).status_code == 422
+    if bulk:
+        assert (
+            client.post(
+                SEEN_MANY, json={"target": "human_unread", "items": _items(client)}
+            ).status_code
+            == 422
+        )
+    for observed, kwargs in (
+        (token, {}),
+        (token, {"human": True}),
+        (ambient, {"target": "human_unread"}),
+    ):
+        response = post(observed, **kwargs)
+        if bulk:
+            assert response.json()["superseded"] == [sid]
+        else:
+            assert response.status_code == 409
+        assert store.state(identity) == before
+
+    response = post(token, target="human_unread")
+    assert response.status_code == 200
+    read = response.json()["read"][0] if bulk else response.json()["attention"]
+    assert read["revision"] == [2, 1] and read["human_unread"] is None and read["unseen"]
+    assert _unread(client)["count"] == 1
+    after = client.get("/api/sessions").json()
+    [row] = after["sessions"]
+    assert row["human_unread"] is None and row["asks_open"] == 2
+    assert row["completion_revision"] == [2, 1]
+    assert row["agent_unread_at_ms"] and after["notifications"] == payload["notifications"]
+    newer = store.publish(identity, str(uuid.uuid4()), "new", "error", human_at_ms=1600)
+    response = post(token, target="human_unread")
+    if bulk:
+        assert response.json()["superseded"] == [sid]
+    else:
+        assert response.status_code == 409
+    assert store.state(identity) == newer

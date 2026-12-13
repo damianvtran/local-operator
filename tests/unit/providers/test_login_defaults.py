@@ -84,7 +84,7 @@ def test_apply_login_defaults_leaves_existing_hosting_untouched(
         # default model of its own, which is what made the first version of the
         # repair leave the dead model in place beside the new hosting.
         ("xai-oauth", "xai", "grok-4.7"),
-        ("openai-device", "openai", "gpt-6.2-sol"),
+        ("openai-device", "openai", "gpt-6.3-astra"),
         ("zai-oauth", "zai", "glm-5.4"),
         # No default model even after alias resolution: the stale model must be
         # CLEARED, not kept. An empty model_name is a recoverable setup state
@@ -256,6 +256,7 @@ def test_resolve_hosting_model_falls_back_to_default_model(
     ("hosting", "credential", "expected"),
     [
         ("openai", None, "gpt-6.2-sol"),
+        ("openai", {}, "gpt-6.3-astra"),
         ("google", None, "gemini-4-neon"),
         ("google-vertex", None, "gemini-2.5-flash"),
         ("google-vertex", {"location": "global"}, "gemini-4-neon"),
@@ -295,6 +296,12 @@ def test_omitted_model_uses_the_local_inference_route(
     assert resolve_hosting_model(None, args, manager) == (hosting, expected)
     assert bootstrap_pair(manager, None, None, None) == (hosting, expected)
     assert configured_model_pair(tmp_path) == (hosting, expected)
+    if hosting == "openai":
+        from local_operator.session.cold_model import configured_base_model
+
+        assert configured_base_model(tmp_path).reasoning_effort == (
+            "high" if credential is not None else None
+        )
     if credential is None:
         assert not db_path.exists()  # merely selecting a default is not a credential write
 
@@ -632,7 +639,7 @@ def test_the_route_decides_the_kimi_spelling() -> None:
 
     assert plan_login_defaults("kimi", "", None).model_name == "k3.1-pro"
     assert plan_login_defaults("kimi", "", None, oauth=False).model_name == "kimi-k3.1-pro"
-    # Every other OAuth flavour serves the API-key id.
+    # Some OAuth flavours still serve the API-key id.
     assert plan_login_defaults("xai-oauth", "", None).model_name == "grok-4.7"
     assert plan_login_defaults("zai-oauth", "", None).model_name == "glm-5.4"
     assert plan_login_defaults("anthropic", "", None).model_name == "claude-opus-5-5"
@@ -910,20 +917,21 @@ def test_the_stranded_receipt_fits_a_row_at_100_columns() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_openai_subscription_login_picks_sol() -> None:
-    """Codex browser/device sign-in and API keys use the same GPT-6.2 Sol id."""
+def test_the_openai_subscription_login_picks_astra() -> None:
+    """Only Codex browser/device sign-in recommends Astra, despite shared storage."""
     from local_operator.model.defaults import suggested_model_for
     from local_operator.providers.login_defaults import plan_login_defaults
 
     suggested = suggested_model_for("openai", oauth=True)
-    assert suggested is not None and suggested.id == "gpt-6.2-sol"
+    assert suggested == ("gpt-6.3-astra", "GPT-6.3 Astra")
     for flavour in ("openai", "openai-device"):
         plan = plan_login_defaults(flavour, "", "", oauth=None, accessible={"openai"})
         assert plan.hosting == "openai"
-        assert plan.model_name == "gpt-6.2-sol", flavour
+        assert (plan.model_name, plan.model_label) == suggested, flavour
 
-    # The API-key arm agrees: one account, one latest id, whichever door the
-    # credential came through (`store_credentials_as` puts both under `openai`).
+    # An existing model remains a choice, even if it was the old recommendation.
+    assert plan_login_defaults("openai", "openai", "gpt-6.2-sol").model_name is None
+
     api_key_plan = plan_login_defaults("openai-api-key", "", "", oauth=None, accessible={"openai"})
     assert api_key_plan.model_name == "gpt-6.2-sol"
 

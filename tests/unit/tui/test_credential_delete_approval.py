@@ -22,7 +22,7 @@ from tests.unit.tui.test_community_post_card import _settle
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["session", "stored"])
-@pytest.mark.parametrize("gesture", ["y", "enter", "click"])
+@pytest.mark.parametrize("gesture", ["y", "enter", "click", "composer", "host", "picker"])
 async def test_clipped_credential_is_disclosed_before_allow_can_remove_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, gesture: str
 ) -> None:
@@ -65,6 +65,12 @@ async def test_clipped_credential_is_disclosed_before_allow_can_remove_it(
                     region = card._body.region
                     row = card._line_rows.index(0)
                     await pilot.click(offset=(region.x + 2, region.y + row))
+                elif gesture == "composer":
+                    card.answer_from_key("y")
+                elif gesture == "host":
+                    card.resolve(True)
+                elif gesture == "picker":
+                    card.answer_current(["Allow"])
                 else:
                     await pilot.press(gesture)
 
@@ -155,3 +161,41 @@ async def test_end_key_cannot_skip_the_middle_of_a_credential_name() -> None:
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
     assert variables.credential_names() == [other]
+
+
+@pytest.mark.asyncio
+async def test_withdrawing_credential_approval_closes_its_detail_without_removing_it() -> None:
+    name = "WITHDRAW_CREDENTIAL_" + "X" * 260 + "_TARGET"
+    variables = VariableStore()
+    variables.store_credential(name, "disposable session value")
+    session = GatedSession()
+    app = OperatorApp(lambda: _factory(session))
+
+    async with app.run_test(size=(72, 20)) as pilot:
+        await _boot(pilot, app)
+        pending = asyncio.create_task(
+            execute_secret(
+                "withdraw-delete",
+                {"op": "delete", "scope": "session", "name": name},
+                context=ToolContext(variables=variables, person_approval=_gate(session)),
+            )
+        )
+        try:
+            await _wait_prompt(pilot, app)
+            await pilot.press("y")
+            await _settle(pilot)
+            assert isinstance(app.screen, ApprovalDetailScreen) and not pending.done()
+
+            # Same teardown as a withdrawn foreground approval. A modal owned
+            # by the previous gate must not sit over the resumed conversation.
+            app._deny_queued_approvals()
+            result = await asyncio.wait_for(pending, 3)
+            await _settle(pilot)
+            assert result.is_error and "nothing was removed" in result.text
+            assert not isinstance(app.screen, ApprovalDetailScreen)
+            assert not app.query(ApprovalPrompt)
+            assert variables.credential_names() == [name]
+        finally:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)

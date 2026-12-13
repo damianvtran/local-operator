@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "relay.chrome",
-  "history_sha256": "df0df5980ed07d62f6a60ce2542c5afff0a9f0489941f51b9644c7269334e7f0",
+  "history_sha256": "ca3980756f42babe8c92be86377481f796787d7db1e775abae40313d36fc00a4",
   "entries": [
     {
       "locale": "zh-CN",
@@ -53,6 +53,34 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 10555fc5b4ec44a909ca3d9ddb7624c5eceedc3350599282428bbeeba5f55982 and target a0923604d290ecfa6797eb55ddec8f79709e5fcde817e550d3e8b907330990a8 recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/zh-CN/relay.chrome/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "relay.chrome",
+      "source_sha256": "1c1d5debe7eb298a3037ddc6d1b020f5d768b3b3055188ab5f7bfeeaaa91d7d0",
+      "translator": {
+        "agent": "i18n-translator (lopdev translation pass)",
+        "session": "46c0f52d2299",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-12"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "session": "7ddc6c79066c",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Round 1: 5 new labels, 103 keys at parity. No translation findings. Evidence: i18n/audits/evidence/zh-CN/relay.chrome/attention-sections-7ddc6c79066c/record.json",
+      "evidence": "i18n/audits/evidence/zh-CN/relay.chrome/attention-sections-7ddc6c79066c/record.json",
+      "target_sha256": "aeb58f0a00ec8de22c7dfb33f90c9917fd0e06e7145fd9e5adc0cabb6b2aaa37",
+      "context_sha256": "9135f526ca677b392a2acfc1b2b2b34669e2457cfe8100b0bf4d404bab2288b7"
     }
   ]
 }

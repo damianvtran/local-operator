@@ -87,6 +87,7 @@ from local_operator.session.approval_policy import (
 #: a second literal here is how they would come apart (§1.2). ``placement`` is
 #: stdlib-only, so this keeps the module's no-beyond-stdlib import discipline.
 from local_operator.session.placement import MESH_STAMP_NAME
+from local_operator.session.side_conversations import SideSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +265,7 @@ def fork_session(
     *,
     message: str = "",
     exclude_entry_ids: frozenset[str] = frozenset(),
+    side: SideSnapshot | None = None,
 ) -> str:
     """Clone ``parent_id``'s conversation into a fresh session. Returns its id.
 
@@ -323,6 +325,16 @@ def fork_session(
         # A fork inherits journal bytes, never its parent's creation identity.
         from local_operator.session.creation import ensure_session_created_at
 
+        if side is not None:
+            # Unlike best-effort fork hints this is an authority boundary. It
+            # must land before the first discoverable file, or no fork at all.
+            from local_operator.session.side_conversations import mark
+
+            try:
+                mark(fork_dir, parent_id, side)
+            except BaseException:
+                _discard_failed_fork(fork_dir)
+                raise
         ensure_session_created_at(fork_dir, time.time())
     except OSError as exc:
         raise ForkError(f"cannot create the fork's session directory: {exc}") from exc
@@ -383,7 +395,11 @@ def fork_session(
                             outgoing.write(line)
             else:
                 shutil.copyfile(source, fork_dir / name)
-    except OSError as exc:
+    except (OSError, ForkError) as exc:
+        if side is not None:
+            _discard_failed_fork(fork_dir)
+        if isinstance(exc, ForkError):
+            raise
         raise ForkError(f"cannot copy the conversation into the fork: {exc}") from exc
 
     # While the claim is still held, and BEFORE the goal judge is rewritten or
@@ -464,7 +480,27 @@ def fork_session(
     # Truncating to whole seconds would make a title the parent wrote earlier in
     # the same second look like it was written after the fork, and the branch
     # would silently wear its parent's name.
-    mark_session_origin(fork_dir, ORIGIN_FORK, parent=parent_id, forked_at=time.time())
+    if side is None:
+        mark_session_origin(fork_dir, ORIGIN_FORK, parent=parent_id, forked_at=time.time())
+    else:
+        # Origin is best effort for ordinary forks, but the side history
+        # uses it as the ready witness. Never acknowledge an orphan.
+        from local_operator.session.side_conversations import inherited_rows
+
+        try:
+            boundary = inherited_rows(fork_dir)
+            mark_session_origin(
+                fork_dir,
+                ORIGIN_FORK,
+                parent=parent_id,
+                forked_at=time.time(),
+                first_child_seq=boundary,
+            )
+            if first_child_seq(fork_dir) != boundary:
+                raise ForkError("could not persist side conversation origin")
+        except BaseException:
+            _discard_failed_fork(fork_dir)
+            raise
     return new_id
 
 
@@ -951,6 +987,13 @@ def _origin_payload(session_dir: Path) -> dict[str, object] | None:
     if not isinstance(payload, dict) or payload.get("origin") != ORIGIN_FORK:
         return None
     return payload
+
+
+def first_child_seq(session_dir: Path) -> int | None:
+    """The side fork's origin is also the ready witness used by its history."""
+    payload = _origin_payload(session_dir)
+    seq = payload.get("first_child_seq") if payload is not None else None
+    return seq if type(seq) is int and seq >= 0 else None
 
 
 def fork_parent(session_dir: Path) -> str:

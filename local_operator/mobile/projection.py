@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Any, cast
 
+from local_operator.ansi import sanitize_prompt_line
 from local_operator.compaction.cutpoint import is_preserved_replay
 from local_operator.compaction.marker import (
     COMPACTION_MARKER_TYPE,
@@ -48,7 +49,11 @@ from local_operator.harness.hub_receipts import (
 # ``job_result`` is declared beside the job manager that writes it, not with the
 # harness markers above — imported from its own home so this fold cannot drift
 # from the type the writer stamps on the row.
-from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE, model_fallback_badge
+from local_operator.harness.jobs import (
+    JOB_RESULT_MESSAGE_TYPE,
+    JOB_RESULT_STATUSES,
+    model_fallback_badge,
+)
 from local_operator.harness.message_types import (
     ASK_RESPONSE_MESSAGE_TYPE as ASK_RESPONSE_CUSTOM_TYPE,
 )
@@ -725,6 +730,28 @@ _NOTICE_CHARS = 400
 def _compact(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _job_result_notice(text: str, source: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Project only the display facts the producer stamped, never parse the preview."""
+    details: dict[str, Any] = {}
+    status = source.get("job_status")
+    if isinstance(status, str) and status in JOB_RESULT_STATUSES:
+        details["job_status"] = status
+        label = source.get("label")
+        if isinstance(label, str):
+            safe_label = sanitize_prompt_line(label, limit=_NOTICE_CHARS)
+            if safe_label:
+                details["label"] = safe_label
+    if source.get("media_result") is True:
+        details["media_result"] = True
+    # Reserve room for the existing held marker before the preview cap.
+    held = held_delivery_notice(source, report_budget=_NOTICE_CHARS)
+    if held is not None:
+        text, details["severity"] = held
+        # The wire can cap text again; the warning suffix alone cannot mark a hold.
+        details["job_held"] = True
+    return text, details
 
 
 def _compact_multiline(text: str, limit: int) -> str:
@@ -1818,7 +1845,7 @@ def cap_projection_frame(
        it. Tiers 3-4 shrink TEXT, so none of them can touch the field that
        scales with roster WIDTH.
     3. Transcript rows lose their ``details`` expand payload (args/output/
-       diff). The collapsed row still renders; expanding an old row is the
+       diff), not the bounded job-result display facts. Expanding an old row is the
        one gesture that can re-fetch from /history. The derived-graph test is
        asked again here: after a spend, shedding the graph may now be enough on
        its own, and it is still cheaper than a whole row.
@@ -2038,9 +2065,18 @@ def cap_projection_frame(
         if fits():
             return data, True
 
-    # Tier 3: drop the expand payload of every transcript row.
+    # Tier 3: drop expand payloads. A job's bounded display facts still decide
+    # grouping and held styling, so losing them here could change the verdict.
     for entry in data.get("transcript") or []:
-        entry["details"] = {}
+        entry["details"] = (
+            {
+                key: value
+                for key, value in (entry.get("details") or {}).items()
+                if key in ("job_status", "label", "media_result", "job_held", "severity")
+            }
+            if entry.get("custom_type") == JOB_RESULT_MESSAGE_TYPE
+            else {}
+        )
     dirty.add("transcript")
     if fits():
         return data, True
@@ -2656,37 +2692,21 @@ def fold_messages_to_entries(
                 )
                 continue
             if message.custom_type == JOB_RESULT_MESSAGE_TYPE:
-                # A child's report that was HELD for a later turn, and the tier
-                # the shared decision gives it (review round 2 MINOR-B, D9, U8).
-                #
-                # This arm is why ``held_delivery_notice`` can honestly say the
-                # two surfaces agree: Round 1 added the TUI branch alone, and on
-                # the phone a held row and a delivered one painted as identical
-                # ``notice``s — the exact U6 defect, on the surface where by
-                # Round 1's own U2 reasoning this row is load-bearing rather than
-                # a duplicate of the assistant's answer.
-                #
-                # A DELIVERED row keeps the generic fallback below, which is the
-                # phone's existing behaviour and not this change's business; only
-                # the held row takes the shared decision.
-                # ``report_budget`` is this fold's own 400-character cap, handed
-                # to the shared decision so the MARKER keeps its room (design round
-                # 3, D15): capping the composed string instead cut the sentence
-                # away on any realistic report, and at 400+ characters the held row
-                # and its delivered twin folded byte-identical.
-                held = held_delivery_notice(message.details or {}, report_budget=_NOTICE_CHARS)
-                if held is not None:
-                    text, severity = held
+                # A result is journaled even for live delivery. This fold serves
+                # both the live history tail and replay, so both use the producer's
+                # verdict, never the notice preview (its cap can cut the verdict).
+                text, details = _job_result_notice(_message_text(message), message.details or {})
+                if text:
                     _emit(
                         TranscriptEntry(
                             id=message.id,
                             kind="notice",
                             text=_compact(text, _NOTICE_CHARS),
-                            details={"severity": severity},
+                            details=details,
                             custom_type=message.custom_type,
                         )
                     )
-                    continue
+                continue
             text = _message_text(message)
             if message.custom_type == "team_bridge_message" and text:
                 # View projection only: the stored row keeps the model envelope
@@ -3120,6 +3140,23 @@ def is_internal_projected_notice(kind: Any, custom_type: Any, details: Any) -> b
     )
 
 
+_EPHEMERAL_NESTED_TOOL_CALL_RE = re.compile(r"^(.+):([0-9a-f]{32})\Z")
+
+
+def _outer_eval_call_id(tool_call_id: str) -> str | None:
+    """Return the outer call id for a live nested ``eval`` sub-call id.
+
+    ``harness/loop.py`` emits live ``tool_execution_start``/``_end`` events for
+    nested ``eval`` ``tool()`` invocations under ``f"{outer_id}:{uuid.uuid4().hex}"``
+    (32 lowercase hex chars). Those sub-calls never persist to
+    ``transcript.jsonl`` as ordinary tool rows, so the mobile live projection
+    shows them only while the outer call is running and retires them once the
+    outer call or turn settles.
+    """
+    match = _EPHEMERAL_NESTED_TOOL_CALL_RE.match(tool_call_id)
+    return match.group(1) if match else None
+
+
 class ProjectionFold:
     """Incremental fold of one session's events into a SessionProjection."""
 
@@ -3157,6 +3194,14 @@ class ProjectionFold:
         self._tool_rows: dict[str, str] = {}
         self._tool_started_at: dict[str, float] = {}
         self._tool_args: dict[str, dict[str, Any]] = {}
+        # outer tool_call_id -> active ephemeral nested eval sub-call ids
+        # currently minted in ``projection.transcript``. Retired when the outer
+        # call settles/drops or the turn ends so live matches durable replay.
+        self._ephemeral_nested_calls: dict[str, set[str]] = {}
+        # Running tool_call_id -> entry id of its transient
+        # ``attention="user_action"`` waiting notice. Retired on tool end/drop
+        # and on ``AgentEndEvent``; never persisted to durable history.
+        self._tool_action_notice_ids: dict[str, str] = {}
         # The streaming assistant row, if one is open.
         self._open_message_id: str | None = None
         #: The open REASONING row's id, tracked explicitly for the same reason
@@ -3313,6 +3358,8 @@ class ProjectionFold:
         # message that was really delivered.
         self._open_message_id = None
         self._pending_user_echoes.clear()
+        self._ephemeral_nested_calls.clear()
+        self._tool_action_notice_ids.clear()
         self._pending_invocation_start = False
         self._idle_invocation_receipt_pending = False
         self._idle_user_opener_pending = False
@@ -3531,6 +3578,12 @@ class ProjectionFold:
         if isinstance(event, AgentStartEvent):
             p.streaming = True
             self._streaming_ended = False
+            # Mirror Desktop #2318 and ``AgentEndEvent``: if a prior turn never
+            # delivered ``AgentEndEvent`` before the next run starts, clear any
+            # lingering turn-scoped waiting notices and ephemeral nested eval
+            # sub-calls so they cannot bleed into the new turn.
+            self._retire_all_tool_action_notices()
+            self._retire_all_ephemeral_nested_calls()
             if self._idle_invocation_receipt_pending or self._idle_user_opener_pending:
                 # Either an idle wake/peer/monitor/job receipt already claimed
                 # ``invocation_start=True`` or an idle user prompt already opened
@@ -3575,6 +3628,13 @@ class ProjectionFold:
             # which phase owns it, and this one is over).
             self._close_reasoning_row()
             self._close_open_message()
+            # Retire transient turn-scoped live rows (waiting notices and
+            # ephemeral nested eval sub-calls) and mark any remaining live tool
+            # rows interrupted so an aborted/cut-off turn never leaves pulsing
+            # cards or ghost nested rows after streaming stops.
+            self._retire_all_tool_action_notices()
+            self._retire_all_ephemeral_nested_calls()
+            self._retire_abandoned_tool_rows()
             if event.error:
                 self._append(
                     TranscriptEntry(
@@ -3874,6 +3934,11 @@ class ProjectionFold:
                     if key in live_details:
                         row.details[key] = live_details[key]
         elif isinstance(event, ToolExecutionEndEvent):
+            # A settling call's waiting instruction no longer holds, and any
+            # ephemeral nested ``eval`` sub-calls it spawned retire with it so
+            # live counts and tail rows match durable replay.
+            self._retire_tool_action_notice(event.tool_call_id)
+            self._retire_ephemeral_nested_calls(event.tool_call_id)
             if is_ask_gate_divert_details(event.result.details):
                 # THE DIVERT SETTLES NOTHING (design docs/design/ask-gate.md
                 # §3): the result carries the gate's hidden marker, so no row
@@ -3986,25 +4051,49 @@ class ProjectionFold:
                 tool_name=row.tool_name,
             )
         elif isinstance(event, NoticeEvent):
-            # ``kind`` rides into ``details`` as the phone's ``severity``. This
-            # fold is the phone's ONLY view of a LIVE notice, `NoticeRow` reads
-            # the glyph and the ink from that field alone, and dropping it drew
-            # every live warning as the quiet ``·`` in ``text-ink-dim`` -- the
-            # tier this surface's own test file calls "a receipt nobody has to
-            # read" -- while the SAME event, replayed after a reconnect, took
-            # the branch below and rendered amber ``!``. One event, two inks,
-            # decided by whether the client attached before or after it
-            # (design round 1, D1; measured, replay ``{'severity': 'warning'}``
-            # against live ``{}``). The three kinds map 1:1 onto the phone's
-            # ``info|warning|error``.
-            self._append(
-                TranscriptEntry(
-                    id=f"nt-{time.time_ns()}",
+            if event.attention == "user_action":
+                call_id = (event.tool_call_id or "").strip()
+                text = _compact(event.text, 400)
+                # Mirror ``frontend_state.py`` and Desktop #2318: keep a
+                # transient waiting instruction ONLY while the exact tool call
+                # is running, replacing any prior waiting notice for that call.
+                # Stale or unlinked notices are dropped so they never linger in
+                # settled transcripts.
+                if not call_id or not text or not self._is_running_tool_call(call_id):
+                    return
+                self._retire_tool_action_notice(call_id)
+                entry = TranscriptEntry(
+                    id=f"nt-action-{call_id}",
                     kind="notice",
-                    text=_compact(event.text, 400),
-                    details={"severity": event.kind},
+                    text=text,
+                    details={
+                        "severity": event.kind,
+                        "attention": "user_action",
+                        "tool_call_id": call_id,
+                    },
                 )
-            )
+                self._append(entry)
+                self._tool_action_notice_ids[call_id] = entry.id
+            else:
+                # ``kind`` rides into ``details`` as the phone's ``severity``. This
+                # fold is the phone's ONLY view of a LIVE notice, `NoticeRow` reads
+                # the glyph and the ink from that field alone, and dropping it drew
+                # every live warning as the quiet ``·`` in ``text-ink-dim`` -- the
+                # tier this surface's own test file calls "a receipt nobody has to
+                # read" -- while the SAME event, replayed after a reconnect, took
+                # the branch below and rendered amber ``!``. One event, two inks,
+                # decided by whether the client attached before or after it
+                # (design round 1, D1; measured, replay ``{'severity': 'warning'}``
+                # against live ``{}``). The three kinds map 1:1 onto the phone's
+                # ``info|warning|error``.
+                self._append(
+                    TranscriptEntry(
+                        id=f"nt-{time.time_ns()}",
+                        kind="notice",
+                        text=_compact(event.text, 400),
+                        details={"severity": event.kind},
+                    )
+                )
         elif isinstance(event, SteeringDeliveredEvent):
             p.queued_count = max(0, p.queued_count - event.count)
         elif isinstance(event, SubagentStartEvent):
@@ -4213,6 +4302,9 @@ class ProjectionFold:
             # The card/envelope the model reads is not the row's human text; the
             # history fold builds the same line, so live and replay agree.
             text = _bridge_receipt_line(display_details)
+        elif custom_type == JOB_RESULT_MESSAGE_TYPE:
+            text, result_details = _job_result_notice(text, display_details or {})
+            details.update(result_details)
         if custom_type:
             details["custom_kind"] = _compact(custom_type, _NOTICE_CHARS)
         entry = TranscriptEntry(
@@ -5082,14 +5174,29 @@ class ProjectionFold:
         self._pending_queue.append(pending)
         self._sync_pending()
 
-    def pop_pending(self, request_id: str) -> None:
-        """Remove a settled (or timed-out) request by id and re-front the rest.
+    def pop_pending(self, request_id: str) -> bool:
+        """Remove a settled request by id; return False if already withdrawn.
 
         Identified by id, not position: concurrent gates settle in whatever
         order the user answers or a timeout fires, which is not the order they
         were enqueued."""
-        self._pending_queue = [req for req in self._pending_queue if req.request_id != request_id]
-        self._sync_pending()
+        return bool(self.pop_pending_matching(lambda req: req.request_id == request_id))
+
+    def pop_pending_matching(
+        self, matches: Callable[[PendingRequest], bool]
+    ) -> list[PendingRequest]:
+        """Withdraw even hidden matches in one repaint, preserving the rest in FIFO order."""
+        removed: list[PendingRequest] = []
+        remaining: list[PendingRequest] = []
+        for req in self._pending_queue:
+            if matches(req):
+                removed.append(req)
+            else:
+                remaining.append(req)
+        if removed:
+            self._pending_queue = remaining
+            self._sync_pending()
+        return removed
 
     def latch_pending(self, notice: str) -> bool:
         """Re-stamp every queued APPROVAL as a Team Bridge latched card, in place.
@@ -5465,7 +5572,71 @@ class ProjectionFold:
             )
             self._append(row)
             self._tool_rows[tool_call_id] = row.id
+            outer_id = _outer_eval_call_id(tool_call_id)
+            if outer_id is not None:
+                self._ephemeral_nested_calls.setdefault(outer_id, set()).add(tool_call_id)
         return row
+
+    def _is_running_tool_call(self, tool_call_id: str) -> bool:
+        """Whether ``tool_call_id`` currently owns an in-flight ``running`` row."""
+        entry_id = self._tool_rows.get(tool_call_id)
+        row = self._find(entry_id) if entry_id else None
+        return row is not None and row.kind == "tool" and row.tool_state == "running"
+
+    def _retire_tool_action_notice(self, tool_call_id: str) -> None:
+        """Remove any transient ``attention="user_action"`` notice for ``tool_call_id``."""
+        entry_id = self._tool_action_notice_ids.pop(tool_call_id, None)
+        if entry_id:
+            self.projection.transcript = [
+                row for row in self.projection.transcript if row.id != entry_id
+            ]
+
+    def _retire_all_tool_action_notices(self) -> None:
+        """Remove every active ``attention="user_action"`` waiting notice."""
+        if not self._tool_action_notice_ids:
+            return
+        drop_ids = set(self._tool_action_notice_ids.values())
+        self._tool_action_notice_ids.clear()
+        self.projection.transcript = [
+            row for row in self.projection.transcript if row.id not in drop_ids
+        ]
+
+    def _retire_ephemeral_nested_calls(self, outer_call_id: str) -> None:
+        """Drop all tracked live nested ``eval`` sub-call rows for ``outer_call_id``."""
+        nested_ids = self._ephemeral_nested_calls.pop(outer_call_id, None)
+        if not nested_ids:
+            return
+        for nested_id in tuple(nested_ids):
+            self._drop_tool_row(nested_id)
+
+    def _retire_all_ephemeral_nested_calls(self) -> None:
+        """Drop every remaining tracked live nested ``eval`` sub-call row."""
+        if not self._ephemeral_nested_calls:
+            return
+        nested_ids = [
+            nested_id
+            for children in self._ephemeral_nested_calls.values()
+            for nested_id in children
+        ]
+        self._ephemeral_nested_calls.clear()
+        for nested_id in nested_ids:
+            self._drop_tool_row(nested_id)
+
+    def _retire_abandoned_tool_rows(self) -> None:
+        """Mark any still-live tool rows interrupted once a turn ends.
+
+        An aborted or cut-off turn can emit ``AgentEndEvent`` without a
+        ``ToolExecutionEndEvent`` for calls still composing, queued, or running.
+        Settling them to ``interrupted`` matches ``fold_messages_to_entries``
+        replay and keeps the mobile condense plan from staying live after
+        streaming ends, while keeping ``_tool_args`` intact so a late real
+        ``ToolExecutionEndEvent`` can still record the true outcome.
+        """
+        for row in self.projection.transcript:
+            if row.kind == "tool" and row.tool_state in ("composing", "queued", "running"):
+                row.tool_state = "interrupted"
+                if row.tool_call_id:
+                    self._tool_started_at.pop(row.tool_call_id, None)
 
     def _drop_tool_row(self, tool_call_id: str) -> None:
         """Remove a call's row and correlation state (the ask gate's drop).
@@ -5478,6 +5649,15 @@ class ProjectionFold:
         with the start/duration/args bookkeeping its end arm would otherwise
         read.
         """
+        self._retire_tool_action_notice(tool_call_id)
+        self._retire_ephemeral_nested_calls(tool_call_id)
+        outer_id = _outer_eval_call_id(tool_call_id)
+        if outer_id is not None:
+            siblings = self._ephemeral_nested_calls.get(outer_id)
+            if siblings is not None:
+                siblings.discard(tool_call_id)
+                if not siblings:
+                    self._ephemeral_nested_calls.pop(outer_id, None)
         self._tool_args.pop(tool_call_id, None)
         self._tool_started_at.pop(tool_call_id, None)
         entry_id = self._tool_rows.pop(tool_call_id, None)

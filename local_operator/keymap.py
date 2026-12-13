@@ -729,6 +729,8 @@ FIXED_APP_KEYS: Mapping[str, str] = MappingProxyType(
         "ctrl+pageup": "Scroll aside back",
         "ctrl+pagedown": "Scroll aside forward",
         "ctrl+r": "Copy the aside",
+        # Match the actual terminal marks in the soft-conflict message.
+        "alt+l": "○ → ✓",
         "ctrl+home": "Transcript top",
         "ctrl+end": "Transcript end",
         # The mnemonic alternates on the SAME fixed bindings

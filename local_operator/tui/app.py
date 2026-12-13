@@ -102,6 +102,7 @@ from local_operator.harness.approval import (
     AUTO_MODE_EFFECT,
     LOOSENING_KEPT_BY_ASK_NOTICE,
     LOOSENING_REFUSED_NOTICE,
+    MUSIC_UPLOAD_GATE,
     REARM_KEPT_BY_AUTO_NOTICE,
     loosening_is_authorised,
 )
@@ -5152,6 +5153,9 @@ class OperatorApp(App[None]):
         # consumes Esc (and stops the event) only while it has a list open, and
         # every other time the key arrives here.
         Binding("escape", "stop", "Stop", show=False),
+        # Tab completes a draft and Shift+Tab changes effort. A bubbling
+        # non-printable key reaches tasks without taking either editor gesture.
+        Binding("alt+l", "focus_checklist", "○ → ✓", show=False),
         # Cycle reasoning effort, the gesture omp uses for the same setting.
         #
         # `priority=True` is REQUIRED here, and for the opposite reason Esc must
@@ -6988,6 +6992,8 @@ class OperatorApp(App[None]):
         self._startup_cleanup_timer: Timer | None = None
         self._sidebar_refresh_generation = 0
         self._sidebar_refresh_pending = False
+        self._sidebar_pin_writes = 0
+        self._sidebar_pin_epoch = 0
         #: `/tags on` state, read by `_apply_sidebar_settings` from the TUI-local
         #: store and handed to the sidebar. Off is the shipped flat list.
         self._tag_groups = False
@@ -12226,12 +12232,15 @@ class OperatorApp(App[None]):
         def collect() -> tuple[
             list[CatalogEntry],
             tuple[bool, tuple[tuple[str, str], ...], dict[str, str]],
+            list[str],
+            tuple[dict[str, int], dict[str, int], dict[str, int]] | None,
         ]:
             from local_operator.paths import config_dir
             from local_operator.tui.session_catalog import load_catalog
             from local_operator.tui.sidebar_pins import read_pins
 
             root = config_dir()
+            pins = read_pins(root)
             # Sectioning needs both, so a closed-list switch traverses the
             # same ranking an open one shows. The population count does NOT
             # belong here: this runs with the list closed, so there is no
@@ -12242,7 +12251,8 @@ class OperatorApp(App[None]):
                 # Temporary chats live in the sidebar's own `Temporary · N`
                 # group (``_unpinned_rank`` files them at rank -1).
                 include_temporary=True,
-                pinned_hidden_ids=tuple(read_pins(root)),
+                pinned_hidden_ids=tuple(pins),
+                pinned_off_page=pins,
             )
             # `/tags on` is persisted, so a shortcut pressed while the drawer
             # is shut must still traverse the grouped order the next open will
@@ -12259,10 +12269,11 @@ class OperatorApp(App[None]):
             else:
                 categories, primaries = (), {}
             tag_groups = (enabled, categories, primaries)
-            return entries, tag_groups
+            attention, _ = self._sidebar_attention(root)
+            return entries, tag_groups, pins, attention
 
         try:
-            entries, tag_groups = await asyncio.to_thread(collect)
+            entries, tag_groups, pins, attention = await asyncio.to_thread(collect)
         except Exception:
             logger.debug("sidebar switch catalog load failed", exc_info=True)
             return
@@ -12277,14 +12288,19 @@ class OperatorApp(App[None]):
         # shows the order the switch just traversed rather than the stale one.
         self._session_sidebar.set_current(str(getattr(self._session, "session_id", "")))
         self._session_sidebar.set_tag_groups(*tag_groups)
+        self._session_sidebar.set_pins(pins)
+        if attention is not None:
+            self._adopt_sidebar_attention(attention)
         self._session_sidebar.set_entries(entries)
         self._switch_session_from(self._session_sidebar.entries, delta)
 
     def action_toggle_pin(self) -> None:
         """Pin or unpin the row under the pointer, else the sidebar's cursor.
 
-        Hover WINS over the cursor: hover exists only while the pointer is
-        physically resting on a row, which is an unambiguous statement of
+        On the first press hover WINS over the cursor. A repeated chord stays
+        on that session across its own reorder (see `pin_chord_target`).
+        Hover exists only while the pointer is physically resting on a row,
+        which is an unambiguous statement of
         which session is meant. The cursor persists invisibly when the sidebar
         is unfocused, so honouring it under a pointer that is elsewhere would
         pin a row the user is not looking at.
@@ -12300,7 +12316,7 @@ class OperatorApp(App[None]):
             # here if nothing focused claimed it, and the composer's draft and
             # caret are untouched.
             return
-        target = sidebar.hovered_id or (sidebar.cursor_id if sidebar.has_focus else "")
+        target = sidebar.pin_chord_target()
         if not target:
             return
         self._toggle_pin(target)
@@ -12318,6 +12334,9 @@ class OperatorApp(App[None]):
         sidebar = self._session_sidebar
 
         async def pin() -> None:
+            # Repeats can overlap. Count only workers that actually start, so
+            # cancelling a queued worker can't leave pin polling disabled.
+            self._sidebar_pin_writes += 1
             try:
                 from local_operator.paths import config_dir
                 from local_operator.tui.sidebar_pins import read_pins, toggle_pin
@@ -12336,7 +12355,7 @@ class OperatorApp(App[None]):
                 # not do I/O.
                 await asyncio.to_thread(toggle_pin, root, target)
                 pins = await asyncio.to_thread(read_pins, root)
-                sidebar.set_pins(pins)
+                sidebar.set_pins(pins, toggled_id=target)
             except Exception as error:  # noqa: BLE001 — reported, not swallowed
                 # A refused write used to vanish into a debug log, which read
                 # as a missed click once pinning became a pointer action: the
@@ -12346,6 +12365,9 @@ class OperatorApp(App[None]):
                 # catalogue loads.
                 logger.debug("sidebar pin toggle failed", exc_info=True)
                 self._system_notice(f"Could not save the pin: {error}", "warning")
+            finally:
+                self._sidebar_pin_writes -= 1
+                self._sidebar_pin_epoch += 1
 
         self.run_worker(pin(), group="sidebar-pin")
 
@@ -12554,6 +12576,7 @@ class OperatorApp(App[None]):
             return
         self._sidebar_refresh_generation += 1
         generation = self._sidebar_refresh_generation
+        pin_epoch = self._sidebar_pin_epoch
         self._sidebar_refresh_pending = True
 
         def collect() -> tuple[
@@ -12562,7 +12585,7 @@ class OperatorApp(App[None]):
             int | None,
             tuple[SessionRow, ...],
             tuple[UnansweredPeer, ...],
-            dict[str, int],
+            tuple[dict[str, int], dict[str, int], dict[str, int]] | None,
             tuple[bool, tuple[tuple[str, str], ...], dict[str, str]],
             dict[str, int] | None,
         ]:
@@ -12583,6 +12606,7 @@ class OperatorApp(App[None]):
                 # group (``_unpinned_rank`` files them at rank -1).
                 include_temporary=True,
                 pinned_hidden_ids=tuple(pins),
+                pinned_off_page=pins,
             )
             # THE PEER TIER (``mesh-ui.md`` §1.3, review round 4 MINOR 3): the
             # sessions other devices hold, appended to this device's own
@@ -12628,8 +12652,7 @@ class OperatorApp(App[None]):
             # all — `index_asks` has no cross-session cap and its own comment
             # says a cap belongs before it "ever feeds a frame"; the fleet list
             # fetches them once, off-thread, when that scope is opened (D2).
-            ask_marks: dict[str, int] = {}
-            from local_operator.asks import policy
+            attention = None
 
             # THE INBOX FIGURE rides the same slow cadence and the same worker
             # hop (notifications design §11): an indexed COUNT plus the open
@@ -12637,9 +12660,7 @@ class OperatorApp(App[None]):
             # tick", which is not zero.
             inbox_counts: dict[str, int] | None = None
             if self._ask_index_poll % ASK_INDEX_POLL_EVERY == 0:
-                if policy.enabled():
-                    ask_marks, _ask_total = self._read_fleet_asks()
-                inbox_counts = self._read_inbox_counts(root)
+                attention, inbox_counts = self._sidebar_attention(root)
             self._ask_index_poll += 1
             # The tally is NOT carried out of here: A4 derives the total by
             # SUMMING the marks at paint time, and the current session's live
@@ -12668,7 +12689,7 @@ class OperatorApp(App[None]):
                 total,
                 peer_rows,
                 unanswered,
-                ask_marks,
+                attention,
                 tag_groups,
                 inbox_counts,
             )
@@ -12681,7 +12702,7 @@ class OperatorApp(App[None]):
                     total,
                     peer_rows,
                     unanswered,
-                    ask_marks,
+                    attention,
                     tag_groups,
                     inbox_counts,
                 ) = await asyncio.to_thread(collect)
@@ -12698,16 +12719,19 @@ class OperatorApp(App[None]):
                 # reorder under the pointer on the next tick. The mode is the
                 # one this collect ran under, never a later flip.
                 self._session_sidebar.set_tag_groups(*tag_groups)
+                # Only the pin worker knows which chord caused a reorder. A poll
+                # can see its write before UI delivery, or deliver an older read
+                # after it. Skip just the pins if a write is active or finished
+                # during this poll; the next uncontested poll owns external edits.
+                if not self._sidebar_pin_writes and pin_epoch == self._sidebar_pin_epoch:
+                    self._session_sidebar.set_pins(pins)
+                if attention is not None:
+                    self._adopt_sidebar_attention(attention)
                 self._session_sidebar.set_entries(entries)
-                self._session_sidebar.set_pins(pins)
                 if total is not None:
                     self._session_sidebar.set_subagent_total(total)
-                # THE FLEET ASK TALLY, from the same throttled read that fed the
-                # subagent population above. The marks go through the app's own
-                # painter so the CURRENT session's live wire count is unioned in
-                # (A3) rather than being overwritten by an index that lags it.
-                self._ask_marks = dict(ask_marks)
-                self._paint_sidebar_asks()
+                # A skipped index tick is NOT a zero: keep marks until the next
+                # successful read, rather than moving asks out every other poll.
                 if inbox_counts is not None:
                     self._paint_notifications_total(inbox_counts)
                 self._prewarm_sidebar(list(self._session_sidebar.visible_entries))
@@ -13991,10 +14015,11 @@ class OperatorApp(App[None]):
             # A new canonical result may paint before the one-second receipt
             # poll. Let its first real input witness B rather than stale A;
             # on_event still checks committed geometry before granting evidence.
+            observed = attention.get("human_unread") or attention
             self._attention_rendered_receipt = (
                 self._session,
-                str(attention["completion_token"]),
-                str(attention.get("anchor_id") or ""),
+                str(observed.get("completion_token") or ""),
+                str(observed.get("anchor_id") or ""),
             )
         cost = getattr(state, "cumulative_cost", None)
         knowledge = getattr(
@@ -27310,6 +27335,7 @@ class OperatorApp(App[None]):
         and something lost it, and only the pair covers "the composer went dark
         because the usage panel lit up".
         """
+        self._session_sidebar.reset_pin_chord()
         if (
             not self._swapping_session
             and bool(self.screen_stack)
@@ -27327,6 +27353,7 @@ class OperatorApp(App[None]):
         self._sync_composer_focus()
 
     def on_descendant_blur(self, event: DescendantBlur) -> None:
+        self._session_sidebar.reset_pin_chord()
         self._sync_composer_focus()
 
     def route_key_to_live_prompt(self, event) -> bool:  # type: ignore[no-untyped-def]
@@ -28999,12 +29026,22 @@ class OperatorApp(App[None]):
         # the CARD (fail-closed), so a card whose raiser passed no flag is
         # still person-only.
         latched = bool(bridge_latched) or self._source_bridge_latched(source)
-        if session_grant_covers(
-            self._draft_grant(source, local_foreground=_local_foreground),
-            title=tool_name,
-            sensitive_reference=sensitive_reference,
-        ):
-            return True
+
+        def inline_decision() -> bool | None:
+            if session_grant_covers(
+                self._draft_grant(source, local_foreground=_local_foreground),
+                title=tool_name,
+                sensitive_reference=sensitive_reference,
+            ):
+                return True
+            # Auto without foreground authority is not Ask. Do not substitute
+            # a card (or a mobile notification) for a missing grant.
+            if tool_name == MUSIC_UPLOAD_GATE and _draft_auto_applies(source):
+                return False
+            return None
+
+        if (decision := inline_decision()) is not None:
+            return decision
         # ADOPT THE CARD THE REVEAL ALREADY MOUNTED FOR THIS GATE, if there is
         # one. It is not a competing prompt — it IS this gate's card, built by
         # the same constructor with the same binding and the same question
@@ -29045,12 +29082,8 @@ class OperatorApp(App[None]):
             # The queued asker's waking re-check: the same grant rule as the
             # front of this method, so an approve-all set while it waited
             # answers it exactly as it would answer a fresh call.
-            if session_grant_covers(
-                self._draft_grant(source, local_foreground=_local_foreground),
-                title=tool_name,
-                sensitive_reference=sensitive_reference,
-            ):
-                return True
+            if (decision := inline_decision()) is not None:
+                return decision
         # The prompt is a transcript block, and the subagent page hides the
         # transcript — mounted behind it the question was invisible while
         # still taking focus, so the page's own ↑↓ stopped working and the
@@ -29131,6 +29164,7 @@ class OperatorApp(App[None]):
             # after every answered approval.
             if self._approval is prompt:
                 self._approval = None
+            prompt.dismiss_detail_view()
             self._unmount_prompt(prompt)
             self._refresh_tool_fold()
             if self._is_current(source):
@@ -29155,9 +29189,9 @@ class OperatorApp(App[None]):
             # `#transcript`), and a receipt is a nice-to-have on that path while
             # the future underneath it is not: raising here would propagate out
             # of the approval gate and fail the tool call itself.
-            if self._is_current(source) and prompt.answered:
+            if self._is_current(source) and prompt.answer is not None:
                 try:
-                    block = ApprovalBlock.receipt(tool_name, description, prompt.answer or "n")
+                    block = ApprovalBlock.receipt(tool_name, description, prompt.answer)
                     self._append_block(block)
                     # RETAINED AFTER IT SETTLES, WITH THE GATE IT SPEAKS FOR. An
                     # approval receipt is appended on the KEYPRESS, and whether
@@ -29866,23 +29900,31 @@ class OperatorApp(App[None]):
             logger.debug("could not set the picker ask total", exc_info=True)
 
     @staticmethod
-    def _read_inbox_counts(root: Any) -> dict[str, int] | None:
-        """The inbox's badge figures, or None when the store cannot be read.
+    def _sidebar_attention(
+        root: Any,
+    ) -> tuple[tuple[dict[str, int], dict[str, int], dict[str, int]] | None, dict[str, int] | None]:
+        """One ask index read for heading membership, row clocks and badge."""
+        from local_operator.asks import policy
+        from local_operator.notifications import items as inbox
 
-        ``notifications.items.counts`` is the ONE reader every surface badges
-        from, so the footer, the desktop pill and the relay block always agree.
-        A store that has never been written is not created by this read: an
-        absent ``notifications.db`` is zero updates, and the open-ask half
-        still counts. A failure answers None so a broken store paints nothing
-        rather than a ``0`` the footer cannot substantiate.
-        """
         try:
-            from local_operator.notifications import items as inbox
+            asks = inbox.open_asks(root)
+            counts = inbox.counts(root, asks=asks)
+        except Exception:  # noqa: BLE001 — a missing store is not a cleared badge
+            logger.debug("could not load sidebar inbox", exc_info=True)
+            return None, None
+        try:
+            return inbox.session_attention(root, asks if policy.enabled() else ()), counts
+        except Exception:  # noqa: BLE001 — keep the independent badge
+            logger.debug("could not load sidebar notification clocks", exc_info=True)
+            return None, counts
 
-            return inbox.counts(root)
-        except Exception:  # noqa: BLE001 — absence is not emptiness
-            logger.debug("could not read the inbox counts", exc_info=True)
-            return None
+    def _adopt_sidebar_attention(
+        self, facts: tuple[dict[str, int], dict[str, int], dict[str, int]]
+    ) -> None:
+        self._ask_marks, opened, notified = facts
+        self._session_sidebar.set_attention_times(opened, notified)
+        self._paint_sidebar_asks()
 
     def _read_fleet_asks(self) -> tuple[dict[str, int], int]:
         """``(per-session outstanding counts, fleet total)`` from the index.
@@ -32370,6 +32412,27 @@ class OperatorApp(App[None]):
                 and scope == "global"
                 and (self._approvals_default_implicit if implicit is None else implicit)
             )
+        # Only the local owner can settle a parked upload. An attached band
+        # mirrors the runtime; it is not permission to reply to its gate.
+        card = self._approval
+        source = self._interaction
+        if (
+            _draft_auto_applies(source)
+            and isinstance(card, ApprovalPrompt)
+            and card.tool_name == MUSIC_UPLOAD_GATE
+            and card.source_binding
+            == (source.token, self._sidebar_gate_identity(source), source.gate_view_generation)
+        ):
+            card.finish_upload_in_auto(
+                not self._source_approvals_are_denied(source, source.turn.epoch)
+                and not requires_person(
+                    MUSIC_UPLOAD_GATE,
+                    bridge_latched=card.bridge_latched or self._source_bridge_latched(source),
+                )
+                and session_grant_covers(
+                    self._draft_grant(source, local_foreground=None), title=MUSIC_UPLOAD_GATE
+                )
+            )
         if self._status is not None:
             # The band reports the mode, which IS the effect: since #3928 the
             # Team Bridge latch suspends no grant, so there is no fold here.
@@ -34242,6 +34305,14 @@ class OperatorApp(App[None]):
         return True
 
     def _completion_anchor_visible(self, anchor: str) -> bool:
+        return self._completion_anchor_visibility(anchor) is True
+
+    def _completion_anchor_visibility(self, anchor: str) -> bool | None:
+        """None only if the displayed transcript lacks this anchor altogether.
+
+        Distinguish a missing failure notice from an offscreen or hidden one
+        during the existing hit test, without another walk of mounted blocks.
+        """
         from local_operator.tui.widgets.transcript import TranscriptBlock
 
         if (
@@ -34256,14 +34327,18 @@ class OperatorApp(App[None]):
         if not transcript.display or not transcript.is_near_bottom():
             return False
         viewport = transcript.content_region
+        found = False
         for block in transcript.query(TranscriptBlock):
-            if block.completion_anchor_id == anchor and block.display:
+            if block.completion_anchor_id == anchor:
+                found = True
+                if not block.display:
+                    continue
                 end = block.region.bottom - 1
                 if not (viewport.y <= end < viewport.bottom and block.region.width > 0):
                     return False
                 top, _ = self.screen.get_widget_at(block.region.x + block.region.width // 2, end)
                 return top is block or block in top.ancestors
-        return False
+        return False if found else None
 
     def _background_completion_identity(self, session_id: str) -> str:
         """The attention-store key for another session's directory.
@@ -35352,14 +35427,21 @@ class OperatorApp(App[None]):
                     else None
                 )
                 self._attention_input_catalogue = {
-                    entry.id: (entry.completion_token, entry.anchor_id, self._attention_input_at)
+                    entry.id: (
+                        entry.human_token or entry.completion_token,
+                        entry.human_anchor if entry.human_token else entry.anchor_id,
+                        self._attention_input_at,
+                    )
                     for entry in self._session_sidebar.visible_entries
-                    if entry.unseen and entry.completion_token and entry.anchor_id
+                    if entry.unseen and (entry.human_token or entry.completion_token)
                 }
         await super().on_event(event)
 
     async def _poll_completion_attention(self) -> None:
-        from local_operator.harness.rows import completion_notice
+        from local_operator.harness.rows import (
+            completion_notice,
+            retained_failure_notice,
+        )
         from local_operator.tui.attention import (
             focus_is_measurable,
             terminal_is_foreground,
@@ -35375,6 +35457,11 @@ class OperatorApp(App[None]):
         # ``high`` items, and in-view receipts for this session's notify cards.
         self._notify_inbox_items()
         self._receipt_inbox_items_in_view()
+        # Presentation-only writes leave the journal and model stream alone.
+        # Share the one-second attention tick; never poll from each row.
+        view = getattr(self, "_transcript", None)
+        if view is not None and view.checklists is not None and view.display:
+            view.checklists.poll()
         if getattr(self, "_attention_poll_pending", False):
             return
         session = self._session
@@ -35444,14 +35531,42 @@ class OperatorApp(App[None]):
                     block.completion_anchor_id = anchor
                     self._append_block(block)
                     return  # Let the committed frame paint before measuring it.
+            # Null is a settled human lane, not permission to auto-read the
+            # later automation notice. Only legacy owners omit the field.
+            reply = state.get("human_unread")
+            if "human_unread" in state and not reply:
+                return
+            retained = bool(reply and reply.get("completion_token") != token)
+            if retained:
+                revision = state.get("revision")
+                if not (
+                    isinstance(revision, list)
+                    and len(revision) == 2
+                    and type(reply.get("sequence")) is int
+                    and revision[1] < reply["sequence"] < revision[0]
+                    and state.get("conversation_id")
+                ):
+                    return
+                token, anchor = reply.get("completion_token"), reply.get("anchor_id")
             if (
                 not state.get("unseen")
                 or not token
                 or not anchor
                 or getattr(session, "is_streaming", False)
-                or not self._completion_anchor_visible(anchor)
             ):
                 return
+            visible = self._completion_anchor_visibility(anchor)
+            if not visible:
+                if visible is None and retained:
+                    # Only the displaced failure's own identity can stand in
+                    # for it, never the current turn's interrupt or retry.
+                    historical = retained_failure_notice(state)
+                    if historical is not None:
+                        earlier_anchor, label = historical
+                        block = NoticeBlock(label, "error")
+                        block.completion_anchor_id = earlier_anchor
+                        self._append_block(block)
+                return  # Visibility can be measured only after paint.
             # Input may witness only this already-rendered result. Retain the
             # exact identity before the focus gate so the next real input can
             # acknowledge it without licensing a later completion.
@@ -35502,13 +35617,31 @@ class OperatorApp(App[None]):
                 and self._completion_anchor_visible(anchor)
             ):
                 current = await cast(Any, refresh)()
+                target = current.get("human_unread", current)
                 if (
-                    self._session is session
-                    and current.get("completion_token") == token
+                    target
+                    and self._session is session
+                    and current.get("unseen")
+                    and current.get("conversation_id") == state.get("conversation_id")
+                    and target.get("completion_token") == token
+                    and target.get("anchor_id") == anchor
+                    and (not retained or target.get("sequence") == reply.get("sequence"))
                     and self._attention_focus_evidenced(session, token, anchor)
                     and not getattr(session, "is_streaming", False)
                     and self._completion_anchor_visible(anchor)
                 ):
+                    if retained:
+                        settled = await cast(Any, acknowledge)(token, human=True)
+                        # The broad head can and should remain unread. A stale
+                        # follower projection is inconclusive; the next poll
+                        # always reconciles with the owner, never a local latch.
+                        from local_operator.tui.attention import (
+                            retained_receipt_settled,
+                        )
+
+                        if not retained_receipt_settled(current, settled):
+                            logger.debug("retained completion receipt not yet confirmed")
+                        return
                     settled = await cast(Any, acknowledge)(token)
                     # VERIFY, never assume — and never invent a verdict the
                     # transport cannot support. A resolved acknowledgement is not
@@ -46502,6 +46635,22 @@ class OperatorApp(App[None]):
             if block_type == "agent_list":
                 self._append_block(self._agent_listing_block(data.get("items") or []))
                 return
+            if block_type in ("side_snapshot", "side_promoted"):
+                import re
+
+                # Only promotion makes a Canvas fork resumable. Never turn a
+                # malformed receipt into a command: fork.new_session_id mints
+                # exactly twelve lowercase hex digits.
+                side_id = data.get("session_id")
+                if not isinstance(side_id, str) or not re.fullmatch(r"[0-9a-f]{12}", side_id):
+                    self._notice(f"/btw · {_te_projects(_pc.send_session(short='?'))}", "warning")
+                elif block_type == "side_snapshot":
+                    saved = _te_projects_edit(_pe.saved())
+                    self._notice(f"/btw · Canvas · {saved} · {side_id}", "info")
+                else:
+                    label = _te_projects(_pc.send_session(short=side_id))
+                    self._notice(f"/btw → {label} · /resume {side_id}", "info")
+                return
             if block_type == "forked":
                 # The OWNER did the fork, so the viewer cannot narrate it the way
                 # the local path does (no snapshot worker ran here). What the
@@ -49524,6 +49673,22 @@ class OperatorApp(App[None]):
         spec = _model_spec(self._session)
         return tuple(getattr(spec, "reasoning_efforts", ()) or ())
 
+    def _reassert_effort(self, spec: Any, wanted: str) -> None:
+        """An unchanged rung normally isn't a new switch-following preference.
+
+        Two decisions can leave it unchanged: replacing a different choice
+        clamped to this rung, or explicitly adopting a subscription-only seed
+        so it will travel if the credential or serving model changes.
+        """
+        from local_operator.harness.types import ModelSpec
+        from local_operator.model.configure import at_subscription_effort_default
+
+        held = getattr(self._session, "chosen_effort", None)
+        if held != wanted and (
+            held or (isinstance(spec, ModelSpec) and at_subscription_effort_default(spec))
+        ):
+            self._apply_effort(wanted)
+
     def _apply_effort(self, level: str | None, *, remember: bool = True) -> bool:
         """Put ``level`` on the session's spec and repaint the band.
 
@@ -50150,16 +50315,7 @@ class OperatorApp(App[None]):
             # out in full, so the shorter form still points at the state it means.
             # Kept word for word in `_effort_slash_result`, or a phone and a
             # terminal answer one command two ways.
-            # Typing the level the band already shows is a NO-OP unless a
-            # DIFFERENT level is held: a narrow route can clamp a real choice
-            # (say `max`) onto the level on the band, and the user typing that
-            # level is how they replace it. With nothing held, arming the
-            # switch-following preference here would leak it across an
-            # unrelated later `/model` — exactly the B2 leak this branch's
-            # neighbour pins (see `_pending_effort_override`).
-            held = getattr(session, "chosen_effort", None)
-            if held and held != wanted:
-                self._apply_effort(wanted)
+            self._reassert_effort(spec, wanted)
             self._system_notice(
                 f"reasoning effort: already {wanted} — /effort auto restores the default"
             )
@@ -51361,6 +51517,12 @@ class OperatorApp(App[None]):
         # rather than raising a receipt for it, so this needs no notice of its
         # own; a warning row per stray press would be drawn behind the card.
         self._put_on_clipboard(panel.copy_text())
+
+    def action_focus_checklist(self) -> None:
+        if not self._focus_is_claimed():
+            tasks = self._transcript_view().checklists
+            if tasks:
+                tasks.focus_task()
 
     def action_transcript_home(self) -> None:
         """``ctrl+home`` — take the transcript to its oldest row (UX1, U2).
@@ -62028,6 +62190,12 @@ class OperatorApp(App[None]):
         command = primary_slash_name(command)
         if command == "context":
             return self._context_slash_result(SlashResult)
+        if command.startswith("goal-"):
+            # Desktop can be attached to a terminal-owned session, too. Never
+            # mutate a viewer facade or offer these verbs in the slash picker.
+            from local_operator.session.goal import goal_control_result
+
+            return goal_control_result(self._goal_record(), command, args)
         if command == "goal":
             return self._goal_slash_result(args, SlashResult)
         if command == "rename":
@@ -62612,12 +62780,7 @@ class OperatorApp(App[None]):
         if wanted == current:
             # Word for word the sibling site above, including its cell budget: the
             # two surfaces exist so one command gets one answer whatever renders it.
-            # Same conditional as the sibling: only a DIFFERENT held choice is
-            # replaced; with nothing held this is a true no-op and must not arm
-            # a switch-following preference (review round 1, M3 / B2).
-            held = getattr(session, "chosen_effort", None)
-            if held and held != wanted:
-                self._apply_effort(wanted)
+            self._reassert_effort(spec, wanted)
             return SlashResult(
                 kind="notice",
                 text=f"reasoning effort: already {wanted} — /effort auto restores the default",

@@ -129,6 +129,19 @@ async def _client(app: FastAPI) -> AsyncIterator[AsyncClient]:
         yield client
 
 
+async def test_side_snapshot_never_uses_or_accepts_an_ordinary_fork(tmp_path: Path) -> None:
+    # A release-skewed owner can return a legacy result. It must neither
+    # receive /fork nor cause this request to admit a prompt into that id.
+    remote = FakeRemote()
+    async with _client(_app(tmp_path, remote)) as client:
+        response = await client.post(
+            "/v1/desktop/sessions/s1/side-conversations", json={"request_id": REQUEST_ID}
+        )
+    assert response.status_code == 409
+    assert remote.slashes == [("desktop_side_snapshot", "")]
+    assert remote.admitted == []
+
+
 async def test_a_named_cut_point_rides_the_args_and_keeps_the_response_shape(
     tmp_path: Path,
 ) -> None:

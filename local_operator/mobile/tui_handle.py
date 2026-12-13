@@ -171,6 +171,10 @@ def _decode_attachments(images: list[dict[str, str]] | None) -> dict[int, Any]:
 
 
 class TuiSessionHandle(SessionHandle):
+    # Both prompt and steer use the serving owner's reference-aware decoder.
+    # RuntimeServer gates advertisement on the actual handle, not its kind.
+    supports_image_refs: bool = True
+
     def __init__(self, app: "OperatorApp") -> None:
         self._app = app
         session = app._session
@@ -249,13 +253,17 @@ class TuiSessionHandle(SessionHandle):
         # waiting for it (see ``_detach_stop_hop``).
         self._stop_hop_task: asyncio.Task[Any] | None = None
 
-    def _session(self) -> Any:
-        """The app's current session. A property method (not cached) because
-        /new, /resume and /reload REPLACE the session object — the phone must
-        follow the rebind."""
+    def _session(self, *, target_session_id: str | None = None) -> Any:
+        """Read the app's current session. /new, /resume and /reload replace it.
+
+        A pinned photo must not follow that swap: check on the app loop after
+        resolving the images and before touching even the reservation ledger.
+        """
         session = self._app._session
         if session is None:
             raise RuntimeError("session is still starting")
+        if target_session_id is not None and session.session_id != target_session_id:
+            raise ValueError("session_mismatch")
         return session
 
     async def call_on_session(self, fn: Callable[[Any], Any]) -> Any:
@@ -536,8 +544,14 @@ class TuiSessionHandle(SessionHandle):
         self._projection.attention = state
         return state
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
-        state = await self._on_app(lambda: self._session().acknowledge_attention(token))
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
+        state = await self._on_app(
+            lambda: (
+                self._session().acknowledge_attention(token, human=True)
+                if human
+                else self._session().acknowledge_attention(token)
+            )
+        )
         self._projection.attention = state
         return state
 
@@ -641,6 +655,7 @@ class TuiSessionHandle(SessionHandle):
         *,
         input_surface: str = "",
         inline_ui: bool = False,
+        target_session_id: str | None = None,
     ) -> str:
         # ``delivery`` is the busy-send mode (``steer``/``queue``/``both``).
         # An IDLE prompt opens its own turn and the mode is ignored there.
@@ -660,7 +675,7 @@ class TuiSessionHandle(SessionHandle):
         image_blocks = await _image_blocks_async(images)
 
         def begin_prompt() -> tuple[asyncio.AbstractEventLoop, asyncio.Future[None], Any] | None:
-            session = self._session()
+            session = self._session(target_session_id=target_session_id)
             if not self._command_reservations.reserve(command_id, kind="prompt"):
                 return None
             owner_loop = asyncio.get_running_loop()
@@ -720,13 +735,14 @@ class TuiSessionHandle(SessionHandle):
         *,
         input_surface: str = "",
         inline_ui: bool = False,
+        target_session_id: str | None = None,
     ) -> str:
         if not command_id:
             raise ValueError("command_id is required")
         image_blocks = await _image_blocks_async(images)
 
         def do_steer() -> bool:
-            session = self._session()
+            session = self._session(target_session_id=target_session_id)
             if not self._command_reservations.reserve(command_id, kind="steer"):
                 return False
             try:

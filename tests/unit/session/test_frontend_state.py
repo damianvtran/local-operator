@@ -1983,6 +1983,75 @@ def test_the_seed_row_cap_still_holds_when_every_row_is_stamped() -> None:
     )
 
 
+def test_mid_message_sync_owns_all_plain_deltas_at_its_cut() -> None:
+    store = FrontendStateStore(_state(streaming=True))
+    session = _live_session()
+    message = Message.assistant("")
+    store.observe_event(session, MessageStartEvent(message=message))
+    for text in ("Go ", "go ", "go ", "🚀"):
+        store.observe_event(session, MessageUpdateEvent(message=message, delta=text))
+    cut = store.subscribe(lambda _: None).sync
+    # Serialization can lag subscription. A later append belongs only to the
+    # event feed on this cut, and to the next cut's snapshot.
+    store.observe_event(session, MessageUpdateEvent(message=message, delta="!"))
+    # Append-only terminal consumers still get the original incremental beat.
+    assert sync_wire_payload(cut)["snapshot"]["live_events"][-1]["delta"] == "🚀"
+    for sync, expected in (
+        (cut, "Go go go 🚀"),
+        (store.subscribe(lambda _: None).sync, "Go go go 🚀!"),
+    ):
+        events = sync_wire_payload(sync, desktop=True)["snapshot"]["live_events"]
+        assert [e["type"] for e in events] == ["message_start", "message_update"]
+        assert events[-1]["message"]["id"] == message.id
+        assert events[-1]["message"]["content"] == [{"type": "text", "text": expected}]
+        assert events[-1]["delta"] == ""
+
+
+def test_oversize_desktop_seed_stays_attachable_without_claiming_a_complete_prefix() -> None:
+    store = FrontendStateStore(_state(streaming=True))
+    message = Message.assistant()
+    store._fold_live_event(MessageStartEvent(message=message))
+    for delta in ("🚀" * 90_000, "tail"):
+        store._fold_live_event(MessageUpdateEvent(message=message, delta=delta))
+    payload = sync_wire_payload(store.subscribe(lambda _: None).sync, desktop=True)
+    assert len(json.dumps({"op": "frontend_sync", "data": payload}).encode()) + 1 <= 1 << 20
+    update = payload["snapshot"]["live_events"][-1]
+    assert not update["message"]["content"]
+    assert update["delta"] == "tail"
+
+
+def test_projected_desktop_seed_replaces_instead_of_reappending_and_resets() -> None:
+    store = FrontendStateStore(_state(streaming=True))
+    message = Message.assistant()
+    store._fold_live_event(MessageStartEvent(message=message))
+    message._inline_ui_source_version = 1
+    for delta in ("Before.\n\n", "```lop-ui\n", "{hidden so far"):
+        store._fold_live_event(MessageUpdateEvent(message=message, delta=delta))
+    cut = store.subscribe(lambda _: None).sync
+    store._fold_live_event(AgentEndEvent(messages=[]))
+    payload = sync_wire_payload(cut, desktop=True, inline_ui_capable=True)
+    update = payload["snapshot"]["live_events"][-1]
+    assert update["message"]["content"] == [{"type": "text", "text": "Before.\n\n\n"}]
+    assert update["inline_ui"]["messages"][message.id]["text"] == "Before.\n\n\n"
+    assert update["delta"] == ""
+    assert "hidden" not in str(payload)
+    assert not store.live_events_copy()
+
+
+def test_explicit_seed_clear_does_not_restore_a_previous_extent() -> None:
+    store = FrontendStateStore(_state(streaming=True))
+    message = Message.assistant()
+    store._fold_live_event(MessageStartEvent(message=message))
+    store._fold_live_event(MessageUpdateEvent(message=message, delta="obsolete"))
+    store.mutate(live_events=[])
+    # A late orphan must not borrow authority or text from the cleared seed.
+    store._fold_live_event(MessageUpdateEvent(message=message, delta="orphan"))
+    payload = sync_wire_payload(store.subscribe(lambda _: None).sync, desktop=True)
+    update = payload["snapshot"]["live_events"][-1]
+    assert not update["message"]["content"]
+    assert update["delta"] == "orphan"
+
+
 def test_the_phase_fold_restarts_only_when_the_kind_of_work_changes() -> None:
     """The band's zero, folded from the events that BEGIN a phase.
 

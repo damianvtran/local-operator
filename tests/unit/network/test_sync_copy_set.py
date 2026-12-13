@@ -339,6 +339,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "with a session: a moved or forked session carries only the rebind marker in "
         "its binding and is denied managed work until its own checked bind (#5060 R6).",
     ),
+    "local_operator/network/pool_drain.py": (
+        2,
+        "``FLUSHED_DIRNAME`` ('pool-flushed') and ``FLUSHED_NAME`` ('flushed.json') name "
+        "this device's own drain bookkeeping under <config>/network/pool-flushed/<id>/, "
+        "never an entry of a session directory. The marker records what ANOTHER device "
+        "has pulled from this one, so travelling with the session would carry a peer's "
+        "claim about a copy this device is not the holder of.",
+    ),
     "local_operator/team_bridge/responders/pinned_credentials.py": (
         2,
         "``RESPONDER_ROLE_NAME`` ('radient-responder-readonly') is an IAM role name and "
@@ -444,6 +452,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "(mobile/install.py); neither is inside a session directory. ``PROBE_ID_PREFIX`` "
         "('lop-probe-') is an ``x-request-id`` value prefix marking the package's own "
         "loopback probe, not a path. None is a session entry to copy or exclude.",
+    ),
+    "local_operator/tunnels/stepup.py": (
+        1,
+        "``GRANT_COOKIE_NAME`` ('__Host-radient-grant') is the HTTP Cookie header name "
+        "carrying the short-lived tunnel grant JWT on ``wss://`` dials, never a path or "
+        "session-directory entry.",
     ),
     "local_operator/network/credentials/refresh.py": (
         2,

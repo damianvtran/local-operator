@@ -138,7 +138,7 @@ from local_operator.server.utils.store_failures import (
     sqlite_store_failure,
     store_failure,
 )
-from local_operator.session import open_trace, transcript_index
+from local_operator.session import checklist, compression, open_trace, transcript_index
 from local_operator.session.attached import RuntimeUnresponsiveError
 from local_operator.session.attention import (
     BULK_RECEIPT_SESSION_ID_PATTERN,
@@ -170,6 +170,7 @@ from local_operator.session.frontend_state import (
     SlashResult,
     sync_wire_payload,
 )
+from local_operator.session.goal import GOAL_CONTROL_RECEIPTS, goal_control_payload
 from local_operator.session.index_prewarm import start_session_warm
 from local_operator.session.inline_ui import inline_ui_opt_in
 from local_operator.session.remote_open import PeerSessionUnresolved
@@ -752,6 +753,7 @@ class Seen(Input):
     # A durable completion UUID is the only admission: timestamps or a caller's
     # runtime epoch could accidentally acknowledge a later, unseen outcome.
     completion_token: RequestID
+    human: StrictBool = False
 
 
 class Notified(Input):
@@ -1554,7 +1556,9 @@ class Prompt(Input):
 
 class Command(Input):
     request_id: RequestID
-    command: str = Field(pattern=r"^/?[A-Za-z]+$", max_length=64)
+    command: str = Field(
+        pattern=r"^(?:/?[A-Za-z]+|goal-(?:edit|start|stop|finish|dismiss))$", max_length=64
+    )
     args: str = Field(default="", max_length=200_000)
     images: list[Image] = Field(default_factory=list, max_length=8)
     #: Capability marker, not authority (team-bridge-egress.md: "bridge_ack"): set by a desktop
@@ -1924,7 +1928,9 @@ async def _remote_lifecycle(
     )
 
 
-async def _remote_receipt(request: Request, session_id: str, token: str) -> dict[str, Any] | None:
+async def _remote_receipt(
+    request: Request, session_id: str, token: str, *, human: bool = False
+) -> dict[str, Any] | None:
     """Clear a read receipt on the OWNER when the row is a peer's, else ``None``.
 
     ``None`` means "this device's session", and the caller keeps its existing cold
@@ -1955,7 +1961,7 @@ async def _remote_receipt(request: Request, session_id: str, token: str) -> dict
         return None
     device_id, device_name = owner
     result = await asyncio.to_thread(
-        receipt_on_owner, host_root, session_id, token=token, peer=device_id
+        receipt_on_owner, host_root, session_id, token=token, peer=device_id, human=human
     )
     if result.get("ok"):
         state = result.get("state")
@@ -5793,7 +5799,12 @@ async def command(session_id: str, body: Command, request: Request):
     before the receipt is claimed, so a refused command leaves no receipt row for
     the client's retry against the successor to trip over.
     """
-    spec = slash_command_for("/" + body.command.removeprefix("/"))
+    # These private verbs inherit /goal's authorization, sealed-session guard
+    # and receipt journal. Never send their arguments to a prose slash command.
+    goal_receipt = GOAL_CONTROL_RECEIPTS.get(body.command)
+    if goal_receipt and (body.images or body.bridge_ack):
+        raise HTTPException(422, {"code": "goal_invalid"})
+    spec = slash_command_for("/goal" if goal_receipt else "/" + body.command.removeprefix("/"))
     if spec is None or not spec.desktop_destination:
         raise HTTPException(422, _wd.unknown_command().envelope())
     if spec.name == "credential" and body.args:
@@ -6022,9 +6033,29 @@ async def command(session_id: str, body: Command, request: Request):
                 )
             else:
                 outcome = await bridge.remote.route_shared_slash(
-                    spec.name, body.args, images=slash_images
+                    body.command if goal_receipt else spec.name, body.args, images=slash_images
                 )
-            if outcome is None or outcome.get("kind") == "noop":
+            if goal_receipt:
+                # An older owner may return a noop, or a different receipt. No
+                # native fallback and no submit unless the exact Start succeeded.
+                control = SlashResult.model_validate(outcome or {})
+                payload = goal_control_payload(body.command, body.args)
+                if control.kind != "error" and (
+                    control.kind != "notice"
+                    or control.style != "info"
+                    or control.data.get("type") != goal_receipt
+                    or payload is None
+                    or (
+                        body.command == "goal-start"
+                        and (control.data.get("request"), control.data.get("stored"))
+                        != (payload[1], payload[1])
+                    )
+                ):
+                    control = SlashResult(kind="error", data={"code": "goal_edit_unavailable"})
+                if control.kind == "error" or body.command != "goal-start":
+                    _bump_list_epoch(pool)
+                    return {"command": body.command, "result": control.model_dump(mode="json")}
+            elif outcome is None or outcome.get("kind") == "noop":
                 return {"command": spec.name, "result": native_action(spec, session_id, body.args)}
             outcome = SlashResult.model_validate(outcome)
             result = outcome.model_dump(mode="json")
@@ -6092,7 +6123,7 @@ async def command(session_id: str, body: Command, request: Request):
                     "duplicate": admission.duplicate,
                 }
             _bump_list_epoch(pool)
-            return {"command": spec.name, "result": result}
+            return {"command": body.command if goal_receipt else spec.name, "result": result}
 
         receipt_outcome = await receipts(request).run(receipt_key, body.model_dump(), execute)
         if receipt_outcome.get("__generation_moved__"):
@@ -6803,14 +6834,20 @@ async def seen(session_id: str, body: Seen, request: Request):
         # A PEER'S ROW IS CLEARED ON THE OWNER — the operator-reported defect this
         # branch exists for (see ``_remote_receipt``) — and the local cold path
         # below stays byte-identical for local ids.
-        forwarded = await _remote_receipt(request, session_id, body.completion_token)
+        forwarded = await _remote_receipt(
+            request, session_id, body.completion_token, human=body.human
+        )
         if forwarded is not None:
             _bump_list_epoch(host(request))
             return reply(forwarded)
-        return reply(await host(request).acknowledge_attention(session_id, body.completion_token))
+        return reply(
+            await host(request).acknowledge_attention(
+                session_id, body.completion_token, human=body.human
+            )
+        )
 
 
-class SeenItem(Input):
+class SeenItem(Seen):
     """One completion the caller RENDERED, named by session id and token.
 
     Both halves are identity, not content: the id selects a session (the
@@ -6822,7 +6859,6 @@ class SeenItem(Input):
     """
 
     session_id: Annotated[str, Field(pattern=BULK_RECEIPT_SESSION_ID_PATTERN)]
-    completion_token: RequestID
 
 
 class SeenMany(Input):
@@ -6868,7 +6904,7 @@ async def seen_many(body: SeenMany, request: Request):
     # are false about it (see ``receipts_refusal``).
     async with errors(request, receipts_refusal):
         result = await host(request).acknowledge_attention_many(
-            [(item.session_id, item.completion_token) for item in body.items]
+            [(item.session_id, item.completion_token, item.human) for item in body.items]
         )
         return CRUDResponse(status=200, message="Completion receipts marked read.", result=result)
 
@@ -6912,6 +6948,43 @@ async def replace_tags(body: TagRegistry, request: Request):
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+
+
+async def _checklist_target(request: Request, session_id: str) -> pathlib.Path:
+    # No bridge: viewing/ticking an old list must not start a turn or wake a
+    # runtime. In particular a peer's row cannot fall back to a local file.
+    kind, directory = await host(request).files_target(session_id)
+    if kind == "peer":
+        raise HTTPException(409, {"code": "session_is_remote"})
+    if directory is None:
+        raise KeyError(session_id)
+    return directory
+
+
+@router.get(
+    "/v1/desktop/sessions/{session_id}/checklist", response_model=CRUDResponse[checklist.State]
+)
+async def session_checklist(session_id: str, request: Request):
+    async with errors(request):
+        directory = await _checklist_target(request, session_id)
+        try:
+            return reply(await asyncio.to_thread(checklist.read, directory))
+        except OSError:
+            raise HTTPException(503, {"code": "checklist_unavailable"}) from None
+
+
+@router.put(
+    "/v1/desktop/sessions/{session_id}/checklist", response_model=CRUDResponse[checklist.State]
+)
+async def change_checklist(session_id: str, body: checklist.Change, request: Request):
+    async with errors(request):
+        directory = await _checklist_target(request, session_id)
+        try:
+            return reply(await asyncio.to_thread(checklist.update, directory, body))
+        except checklist.Conflict:
+            raise HTTPException(409, {"code": "checklist_conflict"}) from None
+        except (OSError, compression.ArchiveError):
+            raise HTTPException(503, {"code": "checklist_unavailable"}) from None
 
 
 @router.put("/v1/desktop/sessions/{session_id}/tags", response_model=CRUDResponse[dict[str, Any]])

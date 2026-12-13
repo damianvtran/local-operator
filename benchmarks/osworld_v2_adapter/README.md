@@ -629,6 +629,84 @@ protocol. Upstream has no official wall-clock cap. The local five-hour
 `--max-wall-s` watchdog is operational only, and any run truncated by it is
 non-comparable to an uncapped benchmark score.
 
+## Before any new EC2 run
+
+**Adopt in fresh builds only.** Stop dispatch on old images; this does not
+retrofit controllers or change in-flight episodes. Rebuild the adapter wheel
+and host together, refresh the selector/digest as above, and retain old pinned
+workers for rescue. For **native OSWorld-V2** (not the adapter's sealed
+DesktopEnv), stage from `3d778a3c9a34a079316f70df023b166700445792`:
+
+```sh
+# From this directory. Output must not exist; source is read-only.
+python scripts/stage_aws_manager.py "$UPSTREAM/desktop_env/providers/aws/manager.py" "$OVERLAY"
+```
+
+Bake **all three** output files into `desktop_env/providers/aws/` in the new
+image. Verify imported `manager.py`, `provider.py` and `_lop_fleet.py` hashes
+against the overlay and record them with the run. Staging pins the manager
+and sibling provider SHA-256; it does not patch a running interpreter. Start a
+fresh guest per episode. Native setup retries can replace their own guest once
+per predecessor ID, retaining the episode tag. Each replacement reserves another
+full lease **before** terminating the old guest. Allow for these in the budget;
+a refusal is an infrastructure failure, not a score. Close normally on error.
+Export `ENABLE_TTL=true` and an existing `AWS_SCHEDULER_ROLE_ARN` **before**
+import. Verify tagging permissions on instances and volumes, `iam:PassRole`,
+and a Scheduler role allowed to terminate native guests by `osworld:run` and
+`osworld:episode`, **not** the adapter-only `lop:adapter` filter. Native lease
+creation errors now reach upstream's terminate-on-error handler.
+
+**One ledger per authorized run.** Before starting workers, choose public IDs
+(alphanumeric first, then letters, digits or `_.:-`), an absolute path on a
+durable, private controller-local disk outside all workspaces, and positive
+whole instance-hours. Example for one 18,000 s watchdog + 900 s slack, rounded
+up; this is not a default. From this directory, initialize **once**:
+
+```sh
+export OSWORLD_RUN_ID=matched-A OSWORLD_INSTANCE_HOURS=6
+export OSWORLD_FLEET_LEDGER="$RUN_DIR/fleet.sqlite"
+# Baseline: OSWORLD_GP3_TRIAL_MIBPS must be unset.
+python src/lop_osworld_v2_adapter/fleet.py
+```
+
+Give **every** worker the same three values and file, including both arms,
+restarts and retries. Use stable, globally unique episode IDs (arm/task/repeat,
+not worker PID). Native controllers must set `OSWORLD_EPISODE_ID` separately
+in each episode process before allocation. Both adapter arms **require** an
+explicit `--episode-id` for fleet inputs. Reuse it on retries; change the repeat
+number only for a new, separately budgeted episode. Reply accepts `--infra`
+as below. Managed session owners **refuse** inline infra: use
+`--infra-ref NAME=STORE_REF` for every input, including run, ledger, hours and
+any trial value. With `--infra-ref OSWORLD_RUN_ID=…`, keep the episode ID
+independent of the run ID: Reply rejects a redaction collision before allocation
+because the episode ID appears in action evidence. The run ID still goes into
+public tags and metadata; never use a secret as a run ID.
+
+Missing, inconsistent or duplicate admission fails closed. After read-only
+checks, a SQLite transaction charges the **full effective lease** before
+each single-instance request
+(native default 300 min). Budget for the sum across episodes, not peak workers.
+No refunds, including early teardown and ambiguous failures. Inspect
+`SELECT episode, replaces, seconds FROM leases` and reconcile tags, schedules and root
+volumes before authorizing more work. Never reset, copy or move a live ledger.
+
+This is a launch allowance, not a billing meter, account limit or distributed
+lock. Independent ledgers, old builds and other controllers are not covered;
+do not split a run across them or use network filesystems. A lost response or
+crash before scheduling can still leave a guest: audit both resource types by
+`osworld:run` (the adapter audit alone excludes native guests). Keep normal
+cleanup and TTL. Roll back by stopping new dispatch and draining/rescuing with
+the matching builds; restore the prior image offline, not for unguarded launches.
+
+**Matched trial only:** for a separate labelled run set
+`OSWORLD_GP3_TRIAL_MIBPS=250` (125–999) at init and on all native workers;
+also pass `--infra OSWORLD_GP3_TRIAL_MIBPS=250` for adapter episodes. It is
+recorded on both resources and in adapter metadata. Otherwise gp3 remains
+1,000 MiB/s; keep 4,000 IOPS, size, instance type, tasks, model, timing,
+concurrency and scoring fixed. Compare paired scores, setup/episode latency,
+timeouts, guest failures, actual instance-hours and EBS cost per completion.
+Keep trials out of official results; revert by omitting the knob on a new run.
+
 ## Running one episode
 
 `scripts/run_episode.py` runs ONE episode end to end — real spawned worker,
@@ -644,13 +722,16 @@ credential store's file (`~/.local-operator/credentials.env`, or
 `--config-dir`) — the store resolver deliberately does NOT fall back to the
 process environment, so a name absent from the file is missing even if the
 shell happens to export it.
-Both the AWS pair and the model client come from that same store, so a paid
-episode needs no environment variables at all:
+Both the AWS pair and the model client come from that same store. Use the
+initialized fleet values above (non-secret) and a stable episode ID:
 
 ```sh
 python ~/local-operator/scripts/run_episode.py \
     --selector ~/worktrees/osworld/workspaces/0.1.1/selector.json \
-    --task-id task_001 \
+    --task-id task_001 --episode-id arm-task-001-1 \
+    --infra "OSWORLD_RUN_ID=$OSWORLD_RUN_ID" \
+    --infra "OSWORLD_INSTANCE_HOURS=$OSWORLD_INSTANCE_HOURS" \
+    --infra "OSWORLD_FLEET_LEDGER=$OSWORLD_FLEET_LEDGER" \
     --route openrouter/google/gemini-3.8-flash \
     --run-root ~/worktrees/osworld/runs/$(date +%Y%m%d-%H%M%S) \
     --infra AWS_REGION=us-east-1 \
@@ -704,7 +785,9 @@ the pinned upstream for any method that reaches `run_instances`/
 
 If the parent dies mid-episode, `<rescue root>/<episode-id>/rescue.json`
 names the episode's refs (for `run_episode.py` the rescue root is
-`<run-root>/rescue`). Sweep them all:
+`<run-root>/rescue`). A pending descriptor blocks another launch in that
+slot. Do not delete it or change the episode ID to bypass the refusal. After
+confirming no parent is still running in that root, sweep the inbox:
 
 ```sh
 python ~/local-operator/scripts/osworld_rescue_sweep.py --rescue-root <run-root>/rescue
@@ -770,8 +853,9 @@ the verified inputs root and sweep again.
 ## Leak audit (operator command)
 
 Every instance and volume this adapter creates carries `lop:adapter=osworld-v2`
-and every lease is a schedule named `lop-ttl-<episode>`, so one read-only
-script is a complete inventory:
+and every lease uses the `lop-ttl-` prefix. Guarded leases use `lop-ttl-.<uuid>`
+and the `lop:lease` tag so a duplicate's descriptor cannot clean up the winner.
+An orphan schedule can have an unknown episode. Run the read-only inventory:
 
 ```sh
 python ~/local-operator/scripts/osworld_tag_audit.py --region us-east-1
@@ -842,9 +926,9 @@ it must print `[]`.**
 - **The judge is refused, not wired.** Judged tasks fail preflight without the
   judge credential; running them through the judge with a receipt, and wiring
   `LLMUserSimulator` as the user responder, is a later PR.
-- **The TTL lease is not yet derived from the wall budget.** The budget lives
-  in the runner's `BudgetAuthorization` and is not on the adapter wire; the
-  lease is `OSWORLD_TTL_SECONDS` or the 7200 s default.
+- **TTL depends on the launcher.** `run_episode.py` supplies the wall budget
+  plus 900 s unless explicitly overridden. Without `OSWORLD_TTL_SECONDS` on
+  the wire the adapter itself defaults to 7200 s.
 
 ## Out of scope (permanently)
 

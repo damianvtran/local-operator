@@ -756,6 +756,14 @@ def stamp_rows_for_viewer(
             row["attention_unknown"] = True
         else:
             state = states.get(f"session/{session_id}") or {}
+            # The origin's sidebar can read a reply even after a later quiet
+            # turn. Do not route it as a banner, expose ambient anchors, or
+            # extend this to notice-only viewers or agent-created children.
+            if "human_unread" in state and not notice_origin(row["origin"])[1]:
+                row["reply_attention"] = {
+                    "revision": state["revision"],
+                    "human_unread": state["human_unread"],
+                }
         token = state.get("completion_token")
         # ``notify`` False is the completion's own "do not tell anyone" (§14 of
         # the attention contract): honoured here exactly as the local legs do.

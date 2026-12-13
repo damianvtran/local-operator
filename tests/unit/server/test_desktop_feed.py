@@ -721,6 +721,35 @@ def test_a_bulk_acknowledgement_publishes_one_attention_frame_per_changed_sessio
     assert _notified(frames) == [], "clearing a receipt announced something"
 
 
+def test_side_feed_membership_follows_promotion_even_with_warm_origin_cache(tmp_path):
+    from local_operator.session.side_conversations import SideSnapshot, mark, promote
+
+    parent, child = "7" * 12, "8" * 12
+    _session(tmp_path, parent)
+    directory = _session(tmp_path, child)
+    mark(directory, parent, SideSnapshot(require_approval=False))
+    mark_session_origin(directory, "fork")
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+    _queued(subscription)
+    _publish(tmp_path, parent)
+    _publish(tmp_path, child)
+    _tick(feed)
+    frames = _queued(subscription)
+    assert any(f.get("session_id") == parent and f["type"] == "notification" for f in frames)
+    assert not [f for f in frames if f.get("session_id") == child]
+    assert not feed._user_session(child)
+    assert promote(directory)
+    assert feed._user_session(child)
+    _publish(tmp_path, child, anchor="a2")
+    _tick(feed)
+    assert any(
+        f.get("session_id") == child and f["type"] == "notification" for f in _queued(subscription)
+    )
+    asyncio.run(feed.close())
+
+
 def test_a_subagent_child_is_never_announced(tmp_path):
     """A machine's delegated run is not a conversation to banner about."""
     root = tmp_path

@@ -57,7 +57,7 @@ Use the `task` tool when the current job contains an independent, well-bounded s
 
 ### Per-run model overrides
 
-Use `task(label="design", prompt="…", agent="designer", model="inherit")` to
+Use `task(display_name="Check upload flow", prompt="…", agent="designer", model="inherit")` to
 keep the role but bypass its model pin. Batch items accept the same `model`.
 Omission keeps existing role/tier defaults; it is **not** explicit inheritance.
 Leave unused optional fields absent. `effort` changes the model tier; reasoning changes only with the effort the operator configured on that tier.
@@ -143,7 +143,7 @@ it — and where the tool is absent, the CLI fallback is `lop exec --workstream
 `agent` names the ROLE a subagent runs as. A role supplies standing guidance and may restrict the child's tools, so the delegating prompt carries the TASK and the role carries how that kind of work is done well.
 
 ```
-task(label="review-135", prompt="Review PR #135 ...", agent="reviewer")
+task(display_name="Review PR #135", prompt="Review PR #135 ...", agent="reviewer")
 ```
 
 Roles resolve from the operator's registry first, then from packaged starters (`reviewer`, `coder`, `architect`, `manager`, `designer`, `scout`, `ux-reviewer`, `tui-designer`, `copy-reviewer`). `designer` is the consolidated Design + UX role (covering both visual craft and live interaction flows in one pass); `ux-reviewer`, `tui-designer`, and `copy-reviewer` remain focused specialist starters when a narrow pass is needed. An unknown name is not an error: it launches an ordinary full child.

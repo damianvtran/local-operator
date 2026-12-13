@@ -84,14 +84,14 @@ describe("Temporary · N group", () => {
 		render(<SessionListScreen />);
 		const headings = sectionHeadings();
 		expect(headings[0]).toContain("Temporary · 2");
-		expect(headings.slice(1)).toEqual(["Pinned", "Active"]);
+		expect(headings.slice(1)).toEqual(["Pinned", "Older"]);
 		const toggle = screen.getByRole("button", { name: /Temporary · 2/ });
 		expect(toggle.getAttribute("aria-expanded")).toBe("false");
 		expect(screen.queryByText("Regex question")).toBeNull();
 		expect(screen.queryByText("Held chat")).toBeNull();
 		expect(screen.getByText("Kept chat")).toBeTruthy();
 		// Previous held only a temporary row, so it has no heading at all.
-		expect(headings).not.toContain("Previous");
+		expect(headings).not.toContain("Running");
 	});
 
 	it("opens on tap and shows the countdown or the hold reason", () => {
@@ -122,7 +122,7 @@ describe("Temporary · N group", () => {
 	it("fails closed without the capability: no group, rows where the daemon ranked them", () => {
 		caps = { features: {} };
 		render(<SessionListScreen />);
-		expect(sectionHeadings()).toEqual(["Pinned", "Active", "Previous"]);
+		expect(sectionHeadings()).toEqual(["Pinned", "Older"]);
 		expect(document.querySelector('[data-section="temporary"]')).toBeNull();
 		expect(document.querySelector("[data-temporary-label]")).toBeNull();
 		expect(screen.getByText("Regex question")).toBeTruthy();

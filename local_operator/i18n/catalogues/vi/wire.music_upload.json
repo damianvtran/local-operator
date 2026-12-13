@@ -1,0 +1,4 @@
+{
+  "wire.music_upload.consent": "Tải “{source}” ({duration} giây) lên ElevenLabs qua Radient? ElevenLabs lưu trữ âm thanh và kiểm tra bản quyền. Phí tải lên là {amount}. Nếu ElevenLabs từ chối bản ghi vì lý do bản quyền, bạn vẫn phải trả một nửa phí tải lên ({half}). Phí tạo nhạc được tính riêng.\n\nKhi phê duyệt, bạn xác nhận mình có quyền gửi bản ghi âm này.\nSHA-256: {digest}\nPhiên bản bảng giá: {version}",
+  "wire.music_upload.not_sent": "Bạn cần phê duyệt lượt tải lên này. Không có âm thanh nào được gửi đi và bạn không bị tính phí tải lên."
+}

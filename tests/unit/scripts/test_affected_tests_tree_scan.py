@@ -699,7 +699,23 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `guided.hwm.parent.glob(f".{trust.HWM_NAME}.*.tmp")` to check temp-file cleanup.
 #: `guided.hwm.parent` is `tmp_path / "config" / "vault"` via the `config_dir`
 #: fixture, not product code.
-_UNSEEN_WALKS = 439
+#: 439 -> 441 after #5179 (280c579e8b95): tests/unit/session/test_memory_privacy.py
+#: checks the transcript under `tmp_path/sessions/feedback-session` (433) and
+#: `.local-operator/memory` under `isolate_environment`'s temporary HOME (565).
+#: 441 -> 442 after #5183 (fba71cba4864): tests/unit/harness_import/test_discovery.py:244
+#: calls `os.listdir` in `_denied` to verify directory permissions only on mock
+#: stores under `tmp_path/home` or import inboxes under `tmp_path/config`.
+#: 442 -> 446 after #5185 (4b70c228963e): tests/unit/harness_import/test_grokbot.py
+#: reads imported session files (320,381) or checks for no targets (398,674).
+#: All four walks stay under the `isolated` fixture's `tmp_path/config/sessions`.
+#: 446 -> 448 after #5194 (d7b3289344e8, 2026-12-13):
+#: tests/unit/guardrails/test_delete_review_context.py's
+#: `test_exported_paths_and_pipeline_flags_keep_one_fixed_program` (347) and
+#: `test_second_output_cannot_restore_generic_approval` (518) use `iterdir()`
+#: to check that the scratchpad is empty. The `ctx` fixture sets
+#: `LOCAL_OPERATOR_SCRATCHPAD` to a synthetic directory under `tmp_path/home`,
+#: so neither call scans product files.
+_UNSEEN_WALKS = 448
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

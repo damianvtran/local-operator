@@ -3254,6 +3254,8 @@ class SessionPickerScreen(ModalScreen[str | None]):
     #:   REMOTE row for the inbox forwarder
     #:   (`notifications/remote_attention`). No picker pixel paints them; the
     #:   same move-when-rendered rule applies.
+    #: * `remote_reply` is the Desktop sidebar's retained human reply claim;
+    #:   this picker neither paints nor orders by reply attention.
     #: * `pending_queued` / `remote_asks_unknown` qualify a remote row's
     #:   `pending` and its forwarded asks for the park detector and the ask
     #:   settle (PR #3934); `pending` itself is the painted fact.
@@ -3279,6 +3281,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
         "remote_attention",
         "remote_notices",
         "remote_attention_unknown",
+        "remote_reply",
         "temporary",
         "pending_queued",
         "remote_asks_unknown",

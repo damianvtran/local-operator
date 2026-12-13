@@ -208,11 +208,16 @@ export type MessageParams = {
   "relay.chrome.list.search_label": undefined;
   "relay.chrome.list.search_open": undefined;
   "relay.chrome.list.section.active": undefined;
+  "relay.chrome.list.section.older": undefined;
   "relay.chrome.list.section.pinned": undefined;
   "relay.chrome.list.section.previous": undefined;
+  "relay.chrome.list.section.running": undefined;
+  "relay.chrome.list.section.unread": undefined;
+  "relay.chrome.list.section.week": undefined;
   "relay.chrome.list.starting": undefined;
   "relay.chrome.model.effort": undefined;
   "relay.chrome.row.actions": { "name": string };
+  "relay.chrome.row.error": undefined;
   "relay.chrome.row.mark_read": undefined;
   "relay.chrome.row.more": undefined;
   "relay.chrome.row.open": undefined;
@@ -592,6 +597,7 @@ export type MessageParams = {
   "relay.transcript.bridge.signed_out": undefined;
   "relay.transcript.bridge.thread_reply": undefined;
   "relay.transcript.bridge.unavailable": undefined;
+  "relay.transcript.checklist_failed": undefined;
   "relay.transcript.composer.queued": { "count": number };
   "relay.transcript.fold.failed_label": undefined;
   "relay.transcript.fold.more": { "count": number };
@@ -861,6 +867,7 @@ export type MessageParams = {
   "wire.errors.desktop.session_temporary": { "session_id": string };
   "wire.errors.desktop.session_temporary_deleted": undefined;
   "wire.errors.desktop.settings_intent_generation_moved": undefined;
+  "wire.errors.desktop.side_conversation_unavailable": undefined;
   "wire.errors.desktop.skill_alias_occupied": undefined;
   "wire.errors.desktop.skill_local_changes_unpublished": undefined;
   "wire.errors.desktop.skill_not_editable": undefined;
@@ -1062,6 +1069,12 @@ export type MessageParams = {
   "wire.harness_import_detail.chatgpt_unsupported_content": undefined;
   "wire.harness_import_detail.claude_missing": { "path": string };
   "wire.harness_import_detail.codex_missing": { "path": string };
+  "wire.harness_import_detail.grokbot_counts": { "replay": number; "history": number; "omitted": number };
+  "wire.harness_import_detail.grokbot_incomplete": undefined;
+  "wire.harness_import_detail.grokbot_invalid": undefined;
+  "wire.harness_import_detail.grokbot_no_chat": undefined;
+  "wire.harness_import_detail.grokbot_snapshot": undefined;
+  "wire.harness_import_detail.grokbot_version": undefined;
   "wire.harness_import_detail.omp_missing": undefined;
   "wire.host_speed.retire_below_tps.help": undefined;
   "wire.host_speed.retire_below_tps.label": undefined;
@@ -1183,6 +1196,8 @@ export type MessageParams = {
   "wire.music.progress": { "completed": string; "total": string };
   "wire.music.ready": { "job": string };
   "wire.music.started": { "job": string };
+  "wire.music_upload.consent": { "source": string; "duration": string; "amount": string; "half": string; "digest": string; "version": string };
+  "wire.music_upload.not_sent": undefined;
   "wire.notification_sound.cli.add.help": undefined;
   "wire.notification_sound.cli.add.keep_loudness.help": undefined;
   "wire.notification_sound.cli.add.name.help": undefined;
@@ -1331,6 +1346,7 @@ export type MessageParams = {
   "wire.remote_compute.finished_failed": { "run_id": string };
   "wire.remote_compute.finished_succeeded": { "run_id": string };
   "wire.remote_compute.finished_unknown": { "run_id": string };
+  "wire.remote_compute.hosting_radient_only": { "hosting": string };
   "wire.remote_compute.interrupted": { "run_id": string };
   "wire.remote_compute.invalid_request": undefined;
   "wire.remote_compute.key_empty": undefined;

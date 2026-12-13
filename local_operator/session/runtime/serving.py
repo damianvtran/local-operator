@@ -64,6 +64,7 @@ from local_operator.harness.approval import (
 from local_operator.harness.approval import (
     LOOSENING_REFUSED_NOTICE as _LOOSENING_REFUSED_NOTICE,
 )
+from local_operator.harness.approval import MUSIC_UPLOAD_GATE
 from local_operator.harness.approval import (
     REARM_KEPT_BY_AUTO_NOTICE as _REARM_KEPT_BY_AUTO_NOTICE,
 )
@@ -868,8 +869,12 @@ def _file_admission_for(
 INPUT_SURFACE_SENDER_KEY = "input_surface"
 
 
-def _owner_sender(owner_typed: bool, input_surface: str | None = None) -> dict[str, Any]:
+def _owner_sender(
+    owner_typed: bool, input_surface: str | None = None, *, machine_input: bool = False
+) -> dict[str, Any]:
     sender: dict[str, Any] = {} if owner_typed else {REMOTE_ORIGIN_SENDER_KEY: True}
+    if machine_input:
+        sender["machine_input"] = True
     sender[INPUT_SURFACE_SENDER_KEY] = input_surface if input_surface is not None else "tui"
     return sender
 
@@ -932,6 +937,7 @@ class _PromptCommand:
     input_surface: str | None = None
     # Only the in-memory warm prompt carries this negotiation, not the spool.
     inline_ui: bool = False
+    machine_input: bool = False
 
     def __iter__(self):  # type: ignore[no-untyped-def]
         # Tuple compatibility for older diagnostics that inspect the queue.
@@ -1929,10 +1935,17 @@ class ServingSessionHandle(SessionHandle):
                 session_grant_covers,
             )
 
+            upload = tool_name == MUSIC_UPLOAD_GATE
+            if upload and self._gates_closed_for_exit:
+                return False
             if session_grant_covers(
                 self._approval_grant(), title=tool_name, sensitive_reference=sensitive_reference
             ):
                 return True
+            if upload and self._auto_approve:
+                # The implicit grant didn't cover this turn. No substitute
+                # card, inbox item or notification on any attached surface.
+                return False
             latched = bool(bridge_latched) or self._session_bridge_latched()
             if self._gates_closed_for_exit:
                 # Leaving on a signal: nobody will be asked before the exit, and
@@ -1988,9 +2001,11 @@ class ServingSessionHandle(SessionHandle):
                 return False
             finally:
                 self._pending_futures.pop(request_id, None)
-                self._fold.pop_pending(request_id)
-                self._notify()
-                self._announce_settled()
+                # An Auto switch may already have withdrawn this card. Its
+                # delayed cleanup must not erase a surviving sibling's claim.
+                if self._fold.pop_pending(request_id):
+                    self._notify()
+                    self._announce_settled()
                 await self._clear_gate_item("approval", request_id)
                 self._active_gate_items.pop(request_id, None)
 
@@ -2468,11 +2483,8 @@ class ServingSessionHandle(SessionHandle):
 
         Two further limits, unchanged. ``--yolo`` (``_approval_pinned``)
         outranks the key entirely — an explicit flag on this run is narrower
-        and newer than a default in a file — and a prompt already PARKED
-        (``_pending_futures``) is left alone: the gate reads ``_auto_approve``
-        when a decision is made, so a card on screen keeps waiting for the
-        human, never auto-answered on a loosening and never auto-denied on a
-        tightening.
+        and newer than a default in a file — and parked prompts stay parked
+        except for the mode-bound music upload review (see `_settle_auto_uploads`).
 
         The receipt goes out as a :class:`NoticeEvent` from THIS process, the
         one that owns the gate, so every attached viewer and the phone see
@@ -4423,8 +4435,12 @@ class ServingSessionHandle(SessionHandle):
         return state
 
     @_on_session_loop
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
-        state = await self._session.acknowledge_attention(token)
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
+        state = (
+            await self._session.acknowledge_attention(token, human=True)
+            if human
+            else await self._session.acknowledge_attention(token)
+        )
         self._projection.attention = state
         return state
 
@@ -4846,6 +4862,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> str:
         """Admit one ordinary prompt; the receipt is its durable append.
 
@@ -5107,7 +5124,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -5163,7 +5180,9 @@ class ServingSessionHandle(SessionHandle):
                         text,
                         mode="mailbox",
                         wake=True,
-                        sender=_owner_sender(owner_typed, input_surface),
+                        sender=_owner_sender(
+                            owner_typed, input_surface, machine_input=machine_input
+                        ),
                         inline_ui=inline_ui,
                         source=SOURCE_USER,
                         command_id=command_id,
@@ -5200,6 +5219,7 @@ class ServingSessionHandle(SessionHandle):
                     files=files,
                     harness_injected=harness_injected,
                     owner_typed=owner_typed,
+                    machine_input=machine_input,
                     delivery=delivery,
                     mesh_origin=mesh_origin,
                     _file_admission=_file_admission,
@@ -5271,6 +5291,7 @@ class ServingSessionHandle(SessionHandle):
             audio=audio_blocks_decoded,
             documents=document_blocks_decoded,
             owner_typed=owner_typed,
+            machine_input=machine_input,
             mesh_origin=dict(mesh_origin) if mesh_origin is not None else None,
             _file_capture=file_capture,
             input_surface=input_surface,
@@ -5796,6 +5817,10 @@ class ServingSessionHandle(SessionHandle):
                 command_id=str(uuid.uuid4()),
                 wait_complete=True,
                 owner_typed=owner_typed,
+                # Only this exec entry point receives the agent-shell bit
+                # from exec_session.submit. Elsewhere a non-owner prompt can
+                # be a person on a phone or peer, including in this runtime.
+                machine_input=not owner_typed,
                 # Headless exec runs in the owner's own process: a local admission.
                 _file_admission=_file_admission_for("local", (), "prompt"),
             )
@@ -6335,6 +6360,8 @@ class ServingSessionHandle(SessionHandle):
                         fields["_file_capture"] = command._file_capture
                     if "owner_typed" in parameters and not command.owner_typed:
                         fields["owner_typed"] = False
+                    if "machine_input" in parameters and command.machine_input:
+                        fields["machine_input"] = True
                     if "mesh_origin" in parameters and command.mesh_origin is not None:
                         fields["mesh_origin"] = command.mesh_origin
                     if "input_surface" in parameters and command.input_surface is not None:
@@ -6453,6 +6480,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> str:
         # ``owner_typed``: see ``prompt`` — False for a remote connection's steer.
         # ``mesh_origin``: see ``prompt`` — the receiver-minted stamp, carried to
@@ -6527,6 +6555,7 @@ class ServingSessionHandle(SessionHandle):
                     carries_attachments=carries_attachments,
                     harness_injected=harness_injected,
                     owner_typed=owner_typed,
+                    machine_input=machine_input,
                     delivery=delivery,
                     mesh_origin=mesh_origin,
                     _file_admission=_file_admission,
@@ -6625,6 +6654,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> tuple[str, bool]:
         """The admission half of :meth:`steer`, once its blocks are decoded.
 
@@ -6666,7 +6696,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -6712,7 +6742,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -6762,6 +6792,8 @@ class ServingSessionHandle(SessionHandle):
             fields["harness_injected"] = harness_injected
         if "owner_typed" in parameters and not owner_typed:
             fields["owner_typed"] = False
+        if "machine_input" in parameters and machine_input:
+            fields["machine_input"] = True
         # The busy-send delivery mode: probed like the fields above, so a
         # session that predates the keyword never receives it. Added only
         # when the wire carried one, so a legacy steer stays byte-identical.
@@ -9096,11 +9128,13 @@ class ServingSessionHandle(SessionHandle):
         except Exception:  # noqa: BLE001 — a toast must never affect the gate
             logger.debug("detached notification failed", exc_info=True)
 
-    def _announce_settled(self) -> None:
-        """Clear the waiting-for-a-person state once the gate resolves."""
-        # Cleared FIRST and unconditionally: the question is no longer owed,
-        # so a later detach must not resurrect a toast for it (B2).
-        self._parked_announcement = None
+    def _announce_settled(self, remaining: PendingRequest | None = None) -> None:
+        """Retire the resolved gate's claim without sending another toast."""
+        # Update FIRST so a detach cannot replay the retired upload. The
+        # phone card's detail is empty for asks, including secret questions.
+        self._parked_announcement = (
+            (remaining.kind, remaining.title, remaining.detail) if remaining else None
+        )
         server = self._registrant
         setter = getattr(server, "set_record_pending", None)
         if not callable(setter):
@@ -9109,7 +9143,9 @@ class ServingSessionHandle(SessionHandle):
             # An open QUEUED ask still owes the operator an answer after the
             # gate settles: hand the claim back to it rather than clearing a
             # fact that is still true (``_sync_queued_ask_pending``).
-            if getattr(self, "_queued_asks_open", False):
+            if remaining is not None:
+                setter(remaining.kind)
+            elif getattr(self, "_queued_asks_open", False):
                 setter("ask", queued=True)
             else:
                 setter(None)
@@ -9617,11 +9653,13 @@ class ServingSessionHandle(SessionHandle):
                 # privacy gate belongs on the publication boundary where every
                 # other notification fact is decided.
                 payload["session_name"] = self._notifiable_session_name()
-            store.mutate(pending_gate=payload)
+            # One state update: a viewer folding deltas must never see Auto
+            # alongside the previous Ask-only card, even for a single frame.
+            self._publish_approval_mode(pending_gate=payload)
         except Exception:  # noqa: BLE001 — a card is never worth failing a gate
             logger.debug("could not publish the pending gate", exc_info=True)
 
-    def _publish_approval_mode(self) -> None:
+    def _publish_approval_mode(self, **changes: Any) -> None:
         """Mirror the live gate onto ``FrontendSessionState.approval_mode``.
 
         The desktop's ``/approvals`` picker and composer chip cannot read the
@@ -9636,9 +9674,12 @@ class ServingSessionHandle(SessionHandle):
         try:
             store = getattr(self._session, "_frontend_state_store", None)
             live = getattr(self, "_auto_approve", None)
-            if store is None or live is None:
+            if store is None:
                 return
-            store.mutate(approval_mode="auto" if live else "ask")
+            if live is not None:
+                changes["approval_mode"] = "auto" if live else "ask"
+            if changes:
+                store.mutate(**changes)
         except Exception:  # noqa: BLE001 — advisory mirror; the gate stands
             logger.debug("could not publish the approval mode", exc_info=True)
 
@@ -10459,6 +10500,52 @@ class ServingSessionHandle(SessionHandle):
                     complete_fn=complete_fn,
                 ),
             )
+        if command in {"desktop_side_snapshot", "desktop_side_promote"}:
+            # A distinct internal verb is essential: an older owner ignores
+            # unknown /fork payload keys and would produce a normal session.
+            from local_operator.fork import ForkError, first_child_seq
+            from local_operator.session import temporary
+            from local_operator.session.side_conversations import (
+                SideSnapshot,
+                can_snapshot,
+            )
+
+            root = _fork_store(session)
+            if (
+                locality != "local"
+                or temporary.is_marked(root, session.session_id)
+                or not can_snapshot(root / "sessions" / session.session_id)
+            ):
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            if command == "desktop_side_promote":
+                if not session.promote_side_conversation():
+                    return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+                return SlashResult(
+                    kind="block",
+                    data={
+                        "type": "side_promoted",
+                        "session_id": session.session_id,
+                    },
+                )
+            try:
+                snapshot = await session.fork_snapshot(
+                    side=SideSnapshot(require_approval=not self._approval_grant().auto)
+                )
+            except (ForkError, OSError):
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            boundary = first_child_seq(root / "sessions" / snapshot["fork_id"])
+            if boundary is None:
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            return SlashResult(
+                kind="block",
+                data={
+                    "type": "side_snapshot",
+                    "first_child_seq": boundary,
+                    "session_id": snapshot["fork_id"],
+                    "parent_id": session.session_id,
+                    "cut_entry_id": snapshot["cut_entry_id"],
+                },
+            )
         if command == "fork":
             from local_operator.fork import fork_session
             from local_operator.session.errors import ForkRefused
@@ -10568,6 +10655,13 @@ class ServingSessionHandle(SessionHandle):
             return await self._mcp_slash(session, args, SlashResult, locality)
         if command == "model":
             return await self._model_slash(session, args, SlashResult)
+        if command.startswith("goal-"):
+            from local_operator.session.goal import goal_control_result
+
+            result = goal_control_result(session, command, args)
+            if result.kind != "error":
+                self._notify()
+            return result
         if command == "goal":
             return self._goal_slash(session, args, SlashResult)
         if command == "rename":
@@ -13646,9 +13740,46 @@ class ServingSessionHandle(SessionHandle):
 
     # -- internals ----------------------------------------------------------------
 
+    def _settle_auto_uploads(self) -> None:
+        """Retire all now-Auto uploads before projecting to any viewer.
+
+        Only the gate owner can do this. Reserve the same request id that a
+        reply or stop would consume; a settled denial must never turn into a
+        send. A bridge-latched *pending* card still requires a person, so
+        withdraw it without sending, rather than leave an Auto question up.
+        """
+        from local_operator.harness.bridge_egress import (
+            requires_person,
+            session_grant_covers,
+        )
+
+        # A parent and its children share this queue. A stop/answer can also
+        # have reserved an id whose gate hasn't reached its finally yet: drop
+        # that stale card with the batch, but never replace its decision.
+        cards = self._fold.pop_pending_matching(
+            lambda card: card.kind == "approval" and card.title == MUSIC_UPLOAD_GATE
+        )
+        for card in cards:
+            future = self._pending_futures.pop(card.request_id, None)
+            if future is None or future.done():
+                continue
+            allowed = (
+                not self._gates_closed_for_exit
+                and not requires_person(
+                    card.title, bridge_latched=card.bridge_latched or self._session_bridge_latched()
+                )
+                and session_grant_covers(self._approval_grant(), title=card.title)
+            )
+            self._loop.call_soon_threadsafe(_resolve_gate_future, future, allowed)
+        if cards:
+            # A legacy mirrored ask isn't a blocking wait, even when fronted.
+            remaining = self._projection.pending if self._projection.pending_count else None
+            self._announce_settled(remaining)
+
     def _notify(self) -> None:
+        if self._auto_approve and self._projection.pending_count:
+            self._settle_auto_uploads()
         self._publish_busy()
-        self._publish_approval_mode()
         # Published HERE rather than beside each push/pop: `_notify` already
         # follows every gate mutation, so one seam keeps the phone's fold and
         # the full TUI's `pending_gate` in step and a future gate cannot

@@ -123,6 +123,7 @@ def build_real_tool_context(cwd: str) -> ToolContext:
         jobs=_stub_for(_types.JobManagerProtocol),
         # Music submission requires durable identity before any paid request.
         journal_music_job=_journal_music_job,
+        journal_music_reference=_journal_music_job,
         browser=_stub_for(_types.BrowserSurfaceProtocol, surface_id="stub"),
         subagent_comms=_UntypedStub(),
         agent_registry=_UntypedStub(),

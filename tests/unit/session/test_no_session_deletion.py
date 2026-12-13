@@ -1283,6 +1283,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Removes only its own named temporary file after a failed atomic replacement",
     ),
+    (
+        "local_operator/session/side_conversations.py::promote",
+        "<path>.replace",
+        "lstat-confirmed regular side-conversation.json FILE -> promoted-side-conversation.json "
+        "FILE in that same session; a file cannot replace a directory",
+    ),
     # -- the temporary-chat mark: one FILE inside the session's own directory ---
     # The receiver is ``<sessions>/<id>/temporary.json`` and the source is this
     # call's own mkstemp FILE in the same directory; neither can be a directory.
@@ -5766,6 +5772,8 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/transcript_index.py::write_index",  # tmp -> index FILE
         "local_operator/session/transcript_index.py::_publish_store",  # tmp -> snapshot FILE
         "local_operator/session/archived.py::_write_archived",  # tmp -> archive index FILE
+        # side-conversation.json regular FILE -> promoted-side-conversation.json FILE
+        "local_operator/session/side_conversations.py::promote",
         "local_operator/session/temporary.py::_write_mark_file",  # tmp -> temporary.json FILE
         "local_operator/session/session.py::_replace_roster_sidecar",  # tmp -> roster FILE
         # tmp -> runtime-stall-<pid>.deadline FILE. Both paths are log_dir() + an int

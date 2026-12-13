@@ -3515,8 +3515,9 @@ class TestMatchedEvaluationHooks:
         )
         assert cfg_defaults.warm_audit_rounds == 1
         assert cfg_defaults.warm_audit_only_on_caveats is False
-        assert cfg_defaults.warm_audit_max_requests == 6
-        assert cfg_defaults.warm_audit_clean_max_requests == 4
+        assert cfg_defaults.warm_audit_require_tool_check is True
+        assert cfg_defaults.warm_audit_max_requests == 14
+        assert cfg_defaults.warm_audit_clean_max_requests == 10
 
         for bad_rounds in (-1, 3, True, False):
             with pytest.raises(ValidationError):
@@ -3524,6 +3525,9 @@ class TestMatchedEvaluationHooks:
         for bad_only_caveats in (1, 0, "true", "false"):
             with pytest.raises(ValidationError):
                 _base_config(tmp_path, warm_audit_only_on_caveats=bad_only_caveats)
+        for bad_req_tool in (1, 0, "true", "false"):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, warm_audit_require_tool_check=bad_req_tool)
         for bad_max_req in (0, -1, 25, True, False):
             with pytest.raises(ValidationError):
                 _base_config(tmp_path, warm_audit_max_requests=bad_max_req)
@@ -3554,6 +3558,18 @@ class TestMatchedEvaluationHooks:
         assert (
             parser.parse_args(["--config", "c.json", "--warm-audit-rounds", "2"]).warm_audit_rounds
             == 2
+        )
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--no-warm-audit-require-tool-check"]
+            ).warm_audit_require_tool_check
+            is False
+        )
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--warm-audit-require-tool-check"]
+            ).warm_audit_require_tool_check
+            is True
         )
         assert (
             parser.parse_args(
@@ -3611,6 +3627,7 @@ class TestMatchedEvaluationHooks:
                     "--warm-audit-clean-max-requests",
                     "3",
                     "--warm-audit-only-on-caveats",
+                    "--no-warm-audit-require-tool-check",
                 ]
             )
             == 0
@@ -3620,8 +3637,9 @@ class TestMatchedEvaluationHooks:
             main(["--config", str(cfg_default_path), "--warm-audit-clean-max-requests", "99"]) == 2
         )
         assert [c.warm_audit_rounds for c in seen_configs] == [1, 0, 0, 2]
-        assert [c.warm_audit_clean_max_requests for c in seen_configs] == [4, 4, 4, 3]
+        assert [c.warm_audit_clean_max_requests for c in seen_configs] == [10, 10, 10, 3]
         assert [c.warm_audit_only_on_caveats for c in seen_configs] == [False, False, False, True]
+        assert [c.warm_audit_require_tool_check for c in seen_configs] == [True, True, True, False]
 
     @pytest.mark.asyncio
     async def test_warm_completion_audit_runs_in_same_session_with_caveats(
@@ -3660,6 +3678,17 @@ class TestMatchedEvaluationHooks:
                 observed_budgets.append(len(sess._scoped_budgets))
                 assert len(sess._scoped_budgets) == 1
                 assert sess._scoped_budgets[0].max_requests == 7
+                sess.emit_event(
+                    ToolExecutionEndEvent(
+                        tool_call_id="tc-audit-1",
+                        tool_name="bash",
+                        result=ToolResult(
+                            tool_call_id="tc-audit-1",
+                            tool_name="bash",
+                            content=[TextContent(text="verified")],
+                        ),
+                    )
+                )
                 msg = Message(
                     role="assistant",
                     content=[
@@ -3713,6 +3742,8 @@ class TestMatchedEvaluationHooks:
         assert outcome["warm_audit_triggered"] is True
         assert outcome["warm_audit_rounds_completed"] == 1
         assert outcome["warm_audit_caveats_detected"] == ["still looks off", "didn't verify"]
+        assert outcome["warm_audit_tool_nudge_triggered"] is False
+        assert outcome["warm_audit_tool_calls"] == 1
         assert outcome["final_text"] == "Fixed the chart alignment and verified the persisted file."
 
     @pytest.mark.asyncio
@@ -4117,7 +4148,11 @@ class TestMatchedEvaluationHooks:
             delay: float, callback: Callable[..., Any], *args: Any, **kwargs: Any
         ) -> asyncio.TimerHandle:
             handle = orig_call_later(delay, callback, *args, **kwargs)
-            if getattr(callback, "__name__", "") in {"_on_wall", "_on_wrapup_steer"}:
+            if getattr(callback, "__name__", "") in {
+                "_on_wall",
+                "_on_convergence_steer",
+                "_on_wrapup_steer",
+            }:
                 created_handles.append(handle)
             return handle
 
@@ -4143,7 +4178,7 @@ class TestMatchedEvaluationHooks:
             del spec, roots, mode
             yield fake
 
-        cfg = _base_config(tmp_path / "cancel_init_shot", wall_s=600.0, verifier_rounds=0)
+        cfg = _base_config(tmp_path / "cancel_init_shot", wall_s=1800.0, verifier_rounds=0)
         task = asyncio.create_task(
             run_guest_worker(
                 cfg,
@@ -4158,7 +4193,7 @@ class TestMatchedEvaluationHooks:
                     break
                 await asyncio.sleep(0.01)
             assert in_screenshot.is_set()
-            assert len(created_handles) == 2
+            assert len(created_handles) == 3
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -4511,6 +4546,18 @@ class TestMatchedEvaluationHooks:
                 sess.emit_event(MessageEndEvent(message=msg))
                 sess.emit_event(AgentEndEvent(messages=[msg]))
             else:
+                sess.emit_event(
+                    ToolExecutionEndEvent(
+                        tool_call_id="tc-r2-fix",
+                        tool_name="bash",
+                        result=ToolResult(
+                            tool_call_id="tc-r2-fix",
+                            tool_name="bash",
+                            content=[TextContent(text="ok")],
+                        ),
+                        is_error=False,
+                    )
+                )
                 msg = Message(
                     role="assistant",
                     content=[TextContent(text="Fixed Slide 3 and re-verified everything.")],
@@ -4562,6 +4609,7 @@ class TestMatchedEvaluationHooks:
                 verifier_rounds=0,
                 warm_audit_rounds=1,
                 warm_audit_only_on_caveats=False,
+                warm_audit_require_tool_check=False,
                 warm_audit_max_requests=3,
                 warm_audit_clean_max_requests=6,
                 wall_s=600.0,
@@ -5316,3 +5364,473 @@ class TestMatchedEvaluationHooks:
         assert calls == [("sdk", False)]
         assert outcome["status"] == "failed"
         assert "internal prompt bug" in str(outcome.get("error", ""))
+
+    @pytest.mark.asyncio
+    async def test_convergence_steer_fires_before_wrapup_steer_on_long_episodes(
+        self, tmp_path: Path
+    ) -> None:
+        class SlowSteerFake(FakeSession):
+            async def prompt(
+                self,
+                text: str,
+                images: Sequence[ImageContent] | None = None,
+                **_kwargs: Any,
+            ) -> None:
+                del text, images
+                self._is_streaming = True
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while len(self.steers) < 2 and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.01)
+                self._is_streaming = False
+                msg = Message(
+                    role="assistant", content=[TextContent(text="Done.")], stop_reason="stop"
+                )
+                self.emit_event(MessageEndEvent(message=msg))
+                self.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = SlowSteerFake(on_prompt=lambda *_a, **_k: None)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "convergence_steer",
+            wall_s=1.5,
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: b"",
+            convergence_steer_lead_s=1.25,
+            min_wall_for_convergence_steer_s=1.0,
+            wrapup_steer_lead_s=1.10,
+            min_wall_for_wrapup_steer_s=1.0,
+        )
+        assert outcome["status"] == "completed"
+        assert len(fake.steers) == 2
+        assert "Time check" in fake.steers[0][0]
+        assert "Approaching time limit" in fake.steers[1][0]
+
+    def test_kickoff_prompt_includes_ask_guidance_only_when_ask_dir_configured(
+        self, tmp_path: Path
+    ) -> None:
+        without_ask = build_kickoff_prompt(_base_config(tmp_path / "no_ask"))
+        with_ask = build_kickoff_prompt(
+            _base_config(tmp_path / "with_ask", ask_dir=str(tmp_path / "ask_dir"))
+        )
+        assert "clarify instead of guessing" not in without_ask
+        assert "clarify instead of guessing" in with_ask
+        assert "active user-clarification channel" in with_ask
+        assert "abandoning the task incomplete" in with_ask
+        assert "contact-sheet grid" in without_ask
+        assert "in place" in without_ask
+
+    @pytest.mark.asyncio
+    async def test_warm_audit_tool_nudge_fires_once_when_round1_skips_tools(
+        self, tmp_path: Path
+    ) -> None:
+        """If Round 1 rubber-stamps from memory with 0 tool calls, the harness issues
+        exactly one warm-cache tool-check nudge; if Round 1 calls tools, no nudge fires."""
+
+        def _make_handler(*, run_tool_on_turn: int) -> Callable[..., None]:
+            def _on_prompt(
+                sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+            ) -> None:
+                del text, images
+                turn = len(sess.prompts)
+                if turn == 1:
+                    for idx in range(4):
+                        sess.emit_event(
+                            ToolExecutionEndEvent(
+                                tool_call_id=f"tc-init-{idx}",
+                                tool_name="bash",
+                                result=ToolResult(
+                                    tool_call_id=f"tc-init-{idx}",
+                                    tool_name="bash",
+                                    content=[TextContent(text="ok")],
+                                ),
+                            )
+                        )
+                    reply = "Done with all edits."
+                elif turn == run_tool_on_turn:
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"tc-verify-{turn}",
+                            tool_name="bash",
+                            result=ToolResult(
+                                tool_call_id=f"tc-verify-{turn}",
+                                tool_name="bash",
+                                content=[TextContent(text="verified ok")],
+                            ),
+                        )
+                    )
+                    reply = "Verified directly via command; every requirement passes."
+                else:
+                    reply = "Audit passed."
+                sess.emit_request(
+                    RequestFinalObservation(
+                        request_id=f"req-{turn}",
+                        usage=Usage(input_tokens=300, output_tokens=50, usd_cost=0.01),
+                        usage_reported=True,
+                    )
+                )
+                msg = Message(
+                    role="assistant", content=[TextContent(text=reply)], stop_reason="stop"
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+
+            return _on_prompt
+
+        # Case 1: Round 1 (turn 2) skips tools -> nudge fires (turn 3) and runs 1 tool.
+        fake_nudge = FakeSession(on_prompt=_make_handler(run_tool_on_turn=3))
+
+        @asynccontextmanager
+        async def opener_nudge(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_nudge
+
+        out_nudge = await run_guest_worker(
+            _base_config(
+                tmp_path / "nudge_fires",
+                verifier_rounds=0,
+                warm_audit_rounds=1,
+                warm_audit_require_tool_check=True,
+                wall_s=600.0,
+                max_usd=2.0,
+            ),
+            session_opener=opener_nudge,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert len(fake_nudge.prompts) == 3
+        assert "No tool ran during your completion audit" in fake_nudge.prompts[2][0]
+        assert out_nudge["warm_audit_triggered"] is True
+        assert out_nudge["warm_audit_rounds_completed"] == 1
+        assert out_nudge["warm_audit_tool_nudge_triggered"] is True
+        assert out_nudge["warm_audit_tool_calls"] == 1
+
+        # Case 2: Round 1 (turn 2) calls a tool -> no nudge fires (only 2 prompts).
+        fake_no_nudge = FakeSession(on_prompt=_make_handler(run_tool_on_turn=2))
+
+        @asynccontextmanager
+        async def opener_no_nudge(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_no_nudge
+
+        out_no_nudge = await run_guest_worker(
+            _base_config(
+                tmp_path / "nudge_skipped",
+                verifier_rounds=0,
+                warm_audit_rounds=1,
+                warm_audit_require_tool_check=True,
+                wall_s=600.0,
+                max_usd=2.0,
+            ),
+            session_opener=opener_no_nudge,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert len(fake_no_nudge.prompts) == 2
+        assert out_no_nudge["warm_audit_tool_nudge_triggered"] is False
+        assert out_no_nudge["warm_audit_tool_calls"] == 1
+
+        # Case 3: Even if the model ignores the nudge too, nudge fires AT MOST once.
+        fake_once = FakeSession(on_prompt=_make_handler(run_tool_on_turn=99))
+
+        @asynccontextmanager
+        async def opener_once(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_once
+
+        out_once = await run_guest_worker(
+            _base_config(
+                tmp_path / "nudge_at_most_once",
+                verifier_rounds=0,
+                warm_audit_rounds=2,
+                warm_audit_require_tool_check=True,
+                wall_s=600.0,
+                max_usd=2.0,
+            ),
+            session_opener=opener_once,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert len(fake_once.prompts) == 3
+        assert out_once["warm_audit_tool_nudge_triggered"] is True
+        assert out_once["warm_audit_tool_calls"] == 0
+        assert out_once["warm_audit_rounds_completed"] == 1
+
+        # Case 4: warm_audit_rounds=2 where Round 1 emits a caveat with 0 tools and
+        # Round 2 replies clean with 0 tools -> nudge STILL fires on Round 2 so
+        # warm_audit_require_tool_check=True cannot be bypassed by a 2-round caveat path.
+        def _two_round_zero_tool(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            turn = len(sess.prompts)
+            if turn == 1:
+                for idx in range(4):
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"tc-2r-{idx}",
+                            tool_name="bash",
+                            result=ToolResult(
+                                tool_call_id=f"tc-2r-{idx}",
+                                tool_name="bash",
+                                content=[TextContent(text="ok")],
+                            ),
+                        )
+                    )
+                reply = "Initial pass complete."
+            elif turn == 2:
+                reply = "Checked summary, though Slide 3's totals were not saved."
+            elif turn == 3:
+                reply = "Slide 3 is now saved and verified."
+            else:
+                sess.emit_event(
+                    ToolExecutionEndEvent(
+                        tool_call_id="tc-2r-nudge",
+                        tool_name="bash",
+                        result=ToolResult(
+                            tool_call_id="tc-2r-nudge",
+                            tool_name="bash",
+                            content=[TextContent(text="verified")],
+                        ),
+                    )
+                )
+                reply = "Directly verified Slide 3 on disk."
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id=f"req-2r-{turn}",
+                    usage=Usage(input_tokens=300, output_tokens=50, usd_cost=0.01),
+                    usage_reported=True,
+                )
+            )
+            msg = Message(role="assistant", content=[TextContent(text=reply)], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake_2r = FakeSession(on_prompt=_two_round_zero_tool)
+
+        @asynccontextmanager
+        async def opener_2r(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_2r
+
+        out_2r = await run_guest_worker(
+            _base_config(
+                tmp_path / "nudge_round2",
+                verifier_rounds=0,
+                warm_audit_rounds=2,
+                warm_audit_require_tool_check=True,
+                wall_s=600.0,
+                max_usd=2.0,
+            ),
+            session_opener=opener_2r,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert len(fake_2r.prompts) == 4
+        assert "No tool ran during your completion audit" in fake_2r.prompts[3][0]
+        assert out_2r["warm_audit_rounds_completed"] == 2
+        assert out_2r["warm_audit_tool_nudge_triggered"] is True
+        assert out_2r["warm_audit_tool_calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_warm_audit_nudge_shares_round_budget_on_real_session_and_counts_tools_on_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real Session + ForkableBudgetStream:
+        1) Zero-tool Round 1 + nudge share a single ScopedRequestBudget(round_request_cap)
+           and skip the nudge when remaining < 2 (cap=2 -> 1 used, 1 remaining -> skip).
+        2) With cap=3, Round 1 (1 req) + nudge (tool call + reply = 2 reqs) stays <= 3.
+        3) Mid-audit RequestAdmissionRefused still preserves warm_audit_tool_calls."""
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "nudge_real_cfg"))
+
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+
+        async def _run_case(
+            name: str, *, clean_cap: int, max_usd: float | None = None
+        ) -> tuple[dict[str, Any], int, list[str]]:
+            call_num = {"n": 0}
+            executed_tool_ids: list[str] = []
+
+            async def tracking_read(tool_call_id, args, signal=None, on_update=None, context=None):
+                del args, signal, on_update, context
+                executed_tool_ids.append(tool_call_id)
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name="read",
+                    content=[TextContent(text="ok")],
+                )
+
+            case_read_tool = AgentTool(name="read", description="read", execute=tracking_read)
+
+            def respond(request: ChatRequest) -> list[Any]:
+                del request
+                call_num["n"] += 1
+                if call_num["n"] == 1:
+                    return [
+                        StreamToolCallDelta(
+                            index=idx,
+                            id=f"init-{idx}",
+                            name="read",
+                            argument_delta=json.dumps({"path": str(tmp_path / f"f{idx}.txt")}),
+                        )
+                        for idx in range(3)
+                    ] + [StreamEndEvent(stop_reason="toolUse")]
+                if call_num["n"] == 2:
+                    return [
+                        StreamTextDelta(delta="Completed all requested changes."),
+                        StreamEndEvent(stop_reason="stop"),
+                    ]
+                if call_num["n"] == 3:
+                    # Round 1 rubber-stamps with 0 tool calls.
+                    return [
+                        StreamTextDelta(delta="Audit passed."),
+                        StreamEndEvent(stop_reason="stop"),
+                    ]
+                if call_num["n"] == 4:
+                    # Nudge triggers 1 direct verification tool call.
+                    return [
+                        StreamToolCallDelta(
+                            index=0,
+                            id="nudge-read-1",
+                            name="read",
+                            argument_delta=json.dumps({"path": str(tmp_path / "verify.txt")}),
+                        ),
+                        StreamEndEvent(stop_reason="toolUse"),
+                    ]
+                return [
+                    StreamTextDelta(delta="Verified directly from disk."),
+                    StreamEndEvent(stop_reason="stop"),
+                ]
+
+            stream = ForkableBudgetStream(respond)
+            real_session = Session(
+                model=model,
+                stream_fn=stream,
+                tools=[case_read_tool],
+                transcript=Transcript(tmp_path / f"sess_{name}"),
+                cwd=str(tmp_path),
+                system_blocks_provider=lambda: ["stable", "env"],
+            )
+
+            @asynccontextmanager
+            async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+                del spec, roots, mode
+                try:
+                    yield real_session
+                finally:
+                    await real_session.dispose()
+
+            cfg = _base_config(
+                tmp_path / f"run_{name}",
+                verifier_rounds=0,
+                warm_audit_rounds=1,
+                warm_audit_clean_max_requests=clean_cap,
+                warm_audit_max_requests=max(clean_cap, 6),
+                warm_audit_require_tool_check=True,
+                wall_s=600.0,
+                max_usd=max_usd,
+            )
+            outcome = await run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(64, 64),
+            )
+            return outcome, len(stream.requests), executed_tool_ids
+
+        # cap=2: Round 1 uses 1 req -> only 1 remaining (< 2) -> nudge skipped cleanly.
+        out_cap2, reqs_cap2, exec_cap2 = await _run_case("cap2", clean_cap=2)
+        assert reqs_cap2 == 3  # 2 initial + 1 audit
+        assert exec_cap2 == ["init-0", "init-1", "init-2"]
+        assert out_cap2["warm_audit_tool_nudge_triggered"] is False
+        assert out_cap2["warm_audit_tool_calls"] == 0
+
+        # cap=3: Round 1 uses 1 req -> 2 remaining (>= 2) -> nudge installs
+        # ScopedRequestBudget(2) so nudge-read-1 ACTUALLY executes and finishes
+        # within total 3 audit requests (strictly <= round_request_cap=3).
+        out_cap3, reqs_cap3, exec_cap3 = await _run_case("cap3", clean_cap=3)
+        assert reqs_cap3 == 5  # 2 initial + 1 audit + 2 nudge (within cap=3!)
+        assert exec_cap3 == ["init-0", "init-1", "init-2", "nudge-read-1"]
+        assert out_cap3["warm_audit_tool_nudge_triggered"] is True
+        assert out_cap3["warm_audit_tool_calls"] == 1
+        assert out_cap3["status"] == "completed"
+
+        # Mid-audit RequestAdmissionRefused preserves executed warm_audit_tool_calls.
+        def _refuse_mid_audit(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            turn = len(sess.prompts)
+            if turn == 1:
+                for idx in range(3):
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"tc-ref-{idx}",
+                            tool_name="bash",
+                            result=ToolResult(
+                                tool_call_id=f"tc-ref-{idx}",
+                                tool_name="bash",
+                                content=[TextContent(text="ok")],
+                            ),
+                        )
+                    )
+                msg = Message(
+                    role="assistant", content=[TextContent(text="Done.")], stop_reason="stop"
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+            else:
+                for idx in range(2):
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"tc-aud-ref-{idx}",
+                            tool_name="bash",
+                            result=ToolResult(
+                                tool_call_id=f"tc-aud-ref-{idx}",
+                                tool_name="bash",
+                                content=[TextContent(text="ok")],
+                            ),
+                        )
+                    )
+                raise RequestAdmissionRefused("spend cap reached mid-audit")
+
+        fake_ref = FakeSession(on_prompt=_refuse_mid_audit)
+
+        @asynccontextmanager
+        async def opener_ref(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_ref
+
+        out_ref = await run_guest_worker(
+            _base_config(
+                tmp_path / "mid_audit_refused",
+                verifier_rounds=0,
+                warm_audit_rounds=1,
+                wall_s=600.0,
+            ),
+            session_opener=opener_ref,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert out_ref["warm_audit_tool_calls"] == 2

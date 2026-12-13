@@ -935,16 +935,6 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the local hub_sync eligibility token, compared by update_policy's consent carve-out",
     ),
-    # ``session.py`` joins this scan set only because slice B's account-change
-    # notice import spells ``local_operator.network`` (the credential binding).
-    # The read below is the session's OWN attention marker's field, re-published
-    # into the attention store — a ``str()`` coercion on its way into a store
-    # write, never rendered here, and not a mesh value at all.
-    (
-        "local_operator/session/session.py",
-        "Session._republish_journalled_outcome",
-        "reason",
-    ): (1, "the attention marker's own field, written to the store, never rendered"),
     # Idle compaction's decline journal: ``planned.reason`` is the session's OWN
     # compaction refusal token (a ``CompactionOutcome`` from ``_plan_compaction``),
     # prefixed ``refused:`` into the ``why`` of a COMPACTION_IDLE_DECLINED_TYPE

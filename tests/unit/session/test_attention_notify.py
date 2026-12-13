@@ -105,6 +105,10 @@ async def test_a_user_turn_notifies_and_the_value_rides_the_end_and_the_row(
         assert state["unseen"] is True
         assert state["notify"] is True
         assert session._run_triggers == {"user"}
+        human = state["human_unread"]
+        assert human["anchor_id"] == state["anchor_id"]
+        assert human["completion_token"] == state["completion_token"]
+        assert human["at_ms"] > 0
         ends = _ends(events)
         assert len(ends) == 1, "exactly one end per prompt — the ONE value rides it"
         assert ends[0].notify is True
@@ -272,6 +276,7 @@ async def test_routine_internal_completion_policy(
             )
         await session._prompt_messages(messages)
         state = await session.refresh_attention()
+        assert bool(state["human_unread"]) is (outcome == "mixed_user")
         expected = outcome != "complete"
         assert state["kind"] == ("error" if outcome == "error" else "complete")
         assert state["notify"] is expected
@@ -308,6 +313,7 @@ async def test_a_quiet_wake_turn_is_silent_on_the_event_and_the_row(
         state = await session.refresh_attention()
         assert state["kind"] == "complete"
         assert state["notify"] is False
+        assert state["human_unread"] is None
         assert session._run_triggers == {"wake_prompt"}
         assert (
             session._run_input_types == set()
@@ -570,6 +576,9 @@ async def test_explicit_notify_then_no_reply_has_no_completion_fallback(tmp_path
         assert session._attention_outcome is None
         items, _ = NotificationStore(session._config_dir).list_items()
         assert len(items) == 1 and items[0]["key"] == "build"
+        assert NotificationStore(session._config_dir).session_facts()[1] == {
+            session.session_id: items[0]["updated_at"]
+        }
         assert session._attention.get("completion_token") is None
     finally:
         await session.dispose()
@@ -1085,6 +1094,7 @@ async def test_a_peer_message_answered_with_text_stays_quiet(tmp_path: Path) -> 
         assert state["kind"] == "complete"
         assert state["notify"] is False, "the one value every notifier reads"
         assert state["unseen"] is True, "the unread mark stays: read, not announced"
+        assert state["human_unread"] is None
     finally:
         await session.dispose()
 

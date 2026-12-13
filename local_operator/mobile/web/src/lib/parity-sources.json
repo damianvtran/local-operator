@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "cd8d455a6877d6a3a06d9d986c0ca3a418cbbab8",
-		"revisionNote": "Pinned to Desktop #2311 (cd8d455a6877) after the legacy MCP history paging fix; portable decisions are unchanged.",
-		"sha256": "1bcaa382a0417ff805b397e55538e63a1c393bce4439b51162ca3ea4507ed211",
-		"sourceHash": "4902f1adcf188d24bf6c0f6dcba532ccddea140d7c4a08ddad40d65c804e745f"
+		"revision": "f9bc4c87983990df02e4fcf28f336334acdade93",
+		"revisionNote": "Pinned to Desktop #2347 (f9bc4c879839) after reconciling #2318 user_action waiting notice visibility/retirement, #2337 abandoned live tool retirement, #2340/#5140 internal runtime notice filtering, and #2347 ephemeral nested eval sub-call retirement & relay ordering.",
+		"sha256": "ce72e1c1278d40569e2cf28fd2f4d788b501bb26bf2fe12d989d00c3ed388b0b",
+		"sourceHash": "266b3123969e852f3082692691d23bcc297d5940a5774361d1d838c6964e70f5"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

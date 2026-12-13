@@ -25,7 +25,8 @@ import { Disclosure } from "./ui/disclosure";
 import { CONTENT_RESIZED_EVENT } from "../lib/content-resized";
 import { MESSAGE_PRESSED_EVENT } from "../lib/message-fold";
 import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follow";
-import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
+import { getHistory, getSubagentHistory, sessionChecklist, type TranscriptPage } from "../api";
+import { ChecklistContext, createChecklist } from "../checklist";
 import { messageRuntime } from "../store";
 import { cn } from "../lib/cn";
 import { isPrivateAskQuestion } from "../lib/asks";
@@ -42,7 +43,11 @@ import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
 import type { TranscriptEntry } from "../types";
 import {
 	bridgeReceiptSenderOf,
+	certifiedPeerCycleMemberIds,
 	cleanReceiptSender,
+	isEphemeralNestedEvalTool,
+	isTransientLiveEntry,
+	outerEvalCallId,
 	peerPrimaryNameOf,
 	peerSenderNameOf,
 	positivePidLabel,
@@ -468,7 +473,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   report). */
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
-					<AssistantContent text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
+					<AssistantContent messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
 				</div>
 			);
 		case "tool": {
@@ -1029,6 +1034,7 @@ export function Transcript({
 	   never arrives over SSE — it is paged in from the transcript on disk as
 	   the user scrolls up. */
 	const [older, setOlder] = useState<TranscriptEntry[]>([]);
+	const checklist = useMemo(() => jobId ? null : createChecklist(change => sessionChecklist(pid, change)), [pid, jobId]);
 	// A held overlay belongs to the actual row snapshot, not just its id.
 	// A current live row lacking an overlay must not inherit one from a page,
 	// while a settled row scrolling out of the live tail may keep its last view.
@@ -1042,7 +1048,19 @@ export function Transcript({
 	const retained = useRef<{ scrollKey: string; rows: TranscriptEntry[] } | null>(null);
 	const heldLive = useMemo(() => {
 		const prior = retained.current?.scrollKey === scrollKey ? retained.current.rows : [];
-		const next = new Map(prior.map((entry) => [rowKey(entry), entry]));
+		const certifiedPeerIds = certifiedPeerCycleMemberIds([...prior, ...entries]);
+		const liveKeys = new Set(entries.map((entry) => rowKey(entry)));
+		const next = new Map<string, TranscriptEntry>();
+		// Never resurrect transient live-only rows (`attention="user_action"`
+		// notices or ephemeral nested `eval` sub-calls) once the daemon retires
+		// them from `entries`; while still present in `entries`, preserve their
+		// `prior` Map slot so they stay in chronological order ahead of
+		// subsequent rows (e.g. a mid-run steer or parallel tool call).
+		for (const entry of prior) {
+			const key = rowKey(entry);
+			if (isTransientLiveEntry(entry, certifiedPeerIds) && !liveKeys.has(key)) continue;
+			next.set(key, entry);
+		}
 		for (const entry of entries) next.set(rowKey(entry), entry);
 		return [...next.values()].slice(-2000);
 	}, [entries, scrollKey]);
@@ -1223,11 +1241,48 @@ export function Transcript({
 	const merged = useMemo(() => {
 		/* One ordered list upserted by live/replay-stable row identity. Keep
 		   rows that slide out of the wire frame and all explicit history pages;
-		   trimming either creates a hole or pins the cursor to the same page. */
+		   trimming either creates a hole or pins the cursor to the same page.
+		   Guard against older pre-#5154 daemons that never retired ephemeral
+		   nested `eval` sub-calls: drop any ephemeral nested row (including
+		   stuck `running`/`composing`/`queued` or multi-level nested rows) once
+		   any ancestor outer `eval` call has settled, while preserving
+		   certified `peer_cycle` children. */
+		const certifiedPeerIds = certifiedPeerCycleMemberIds([
+			...older,
+			...heldLive,
+			...entries,
+		]);
+		const settledToolIds = new Set<string>();
+		for (const list of [older, heldLive, entries]) {
+			for (const entry of list) {
+				if (
+					entry.kind === "tool" &&
+					entry.tool_call_id &&
+					entry.tool_state !== "running" &&
+					entry.tool_state !== "composing" &&
+					entry.tool_state !== "queued"
+				) {
+					settledToolIds.add(entry.tool_call_id);
+				}
+			}
+		}
+		const isSettledEphemeralNested = (entry: TranscriptEntry): boolean => {
+			if (!isEphemeralNestedEvalTool(entry, certifiedPeerIds)) return false;
+			let outer = outerEvalCallId(entry.tool_call_id);
+			while (outer !== null) {
+				if (settledToolIds.has(outer)) return true;
+				outer = outerEvalCallId(outer);
+			}
+			return false;
+		};
 		const heldMap = new Map<string, TranscriptEntry>();
 		for (const entry of older) heldMap.set(rowKey(entry), entry);
-		for (const entry of heldLive) heldMap.set(rowKey(entry), entry);
-		for (const entry of pinnedOpener ? entries.slice(1) : entries) heldMap.set(rowKey(entry), entry);
+		for (const entry of heldLive) {
+			if (!isSettledEphemeralNested(entry)) heldMap.set(rowKey(entry), entry);
+		}
+		for (const entry of pinnedOpener ? entries.slice(1) : entries) {
+			if (!isSettledEphemeralNested(entry)) heldMap.set(rowKey(entry), entry);
+		}
 		if (detachedOpener) heldMap.delete(rowKey(detachedOpener));
 		return [...heldMap.values()];
 	}, [older, heldLive, pinnedOpener, entries, detachedOpener]);
@@ -1863,7 +1918,7 @@ export function Transcript({
 		sessionStorage.setItem(`lo-mobile-scroll:${scrollKey}`, String(el.scrollTop));
 	};
 
-	return (<>
+	return (<ChecklistContext.Provider value={checklist}>
 		{/* THE CHIP'S BOX. The scroller is the only child that scrolls; this
 		   wrapper adds no padding and no gap, so the transcript's geometry is
 		   exactly what it was, and the chip floats over the scroller's own
@@ -1985,5 +2040,5 @@ export function Transcript({
 			{jumpChip ? <JumpToLatest onJump={jumpToLatest} /> : null}
 		</div>
 		{renderAfterScroller?.(condensed.hasActiveToolGroup)}
-	</>);
+	</ChecklistContext.Provider>);
 }

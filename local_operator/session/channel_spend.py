@@ -84,6 +84,9 @@ BASIS_SUBSCRIPTION = "subscription_api_equivalent"
 BASIS_ESTIMATED = "estimated"
 BASIS_NOT_TRACKED = "not_tracked"
 BASIS_VALUES = frozenset({BASIS_BILLED, BASIS_SUBSCRIPTION, BASIS_ESTIMATED, BASIS_NOT_TRACKED})
+# Only these finer-grained funding sources need additional evidence. All
+# other amounts are already identified by their basis, including legacy rows.
+BILLED_SOURCES = ("api_key", "usage_based", "extra_credits")
 
 #: What each basis MEANS, published on the wire through the ``vocabulary``
 #: section so every surface prints one set of words and no UI carries its own
@@ -543,6 +546,9 @@ class ChannelSpendRecord:
     #: presumption needs a word (a failed-unbilled job, a cancel awaiting
     #: settlement).
     detail: str = ""
+    # Payer can differ from provider (a Radient receipt names the upstream
+    # vendor) and price source (a BYOK call can have only a local estimate).
+    funding: str | None = None
 
     def __post_init__(self) -> None:
         """Normalise the label that describes an ABSENT amount.
@@ -609,6 +615,8 @@ class ChannelSpendRecord:
             "price_version": self.price_version,
             "status": self.status,
         }
+        if self.funding:
+            details["funding"] = self.funding
         if self.parent_session_id:
             details["parent_session_id"] = self.parent_session_id
         if self.quote_micro is not None:
@@ -703,6 +711,7 @@ class ChannelSpendRecord:
             request_id=str(details.get("request_id", "") or ""),
             usage_record_id=str(details.get("usage_record_id", "") or ""),
             detail=str(details.get("detail", "") or ""),
+            funding=details.get("funding") if isinstance(details.get("funding"), str) else None,
         )
 
 
@@ -793,6 +802,38 @@ class ChildrenSnapshot:
     #: the block may not present their spend as fully accounted (review m4/Q9).
     reason: str = ""
     by_basis: Mapping[str, int] | None = None
+    funding: Mapping[str, int] | None = None
+
+
+def _add_funding(split: dict[str, int], funding: Any, billed: int) -> None:
+    """Refine only this contributor's billed amount, never a neighbour's.
+
+    An inconsistent checkpoint can't assign another call's money to a key or
+    credits. Leave the bill unspecified instead of guessing which part to keep.
+    """
+    if not isinstance(funding, Mapping):
+        return
+    amounts = {key: funding.get(key, 0) for key in BILLED_SOURCES}
+    if any(type(v) is not int or v < 0 for v in amounts.values()) or sum(amounts.values()) > billed:
+        return
+    for key, value in amounts.items():
+        if value:
+            split[key] = split.get(key, 0) + value
+            split[BASIS_BILLED] -= value
+
+
+def _channel_funding(record: ChannelSpendRecord, split: dict[str, int]) -> None:
+    """Move a tool amount out of its generic basis only with route evidence."""
+    basis = record.billing_basis
+    if basis not in (BASIS_BILLED, BASIS_ESTIMATED) or not record.amount_micro:
+        return
+    if basis == BASIS_ESTIMATED and record.cost_source == COST_SOURCE_SERVER:
+        return  # An unsettled platform quote isn't a charge.
+    source = record.funding
+    if source not in (*BILLED_SOURCES, "subscription"):
+        return
+    split[basis] -= record.amount_micro
+    split[source] = split.get(source, 0) + record.amount_micro
 
 
 def _child_basis_micro(children: ChildrenSnapshot) -> dict[str, int]:
@@ -1673,6 +1714,9 @@ def combine(
         # number is (design §5.1).
         "not_tracked_calls": 0,
     }
+    # Keep deltas against the basis totals here: a priced tool can have a
+    # known payer even when the actual dollar amount is only an estimate.
+    funding = {BASIS_BILLED: 0, BASIS_ESTIMATED: 0}
     record_not_tracked_micro = 0
     for record in records:
         if record.status == STATUS_FAILED and record.amount_micro is None:
@@ -1697,6 +1741,7 @@ def combine(
             record_not_tracked_micro += int(record.amount_micro)
             continue
         by_basis[record.billing_basis] += int(record.amount_micro)
+        _channel_funding(record, funding)
     # Inference money with a RECORDED basis attributes to its buckets (PR-3):
     # ``SessionSpend`` accrues a basis per call and folds it into each
     # by-identity entry's ``bases: {basis: micro}``. Everything else — an entry
@@ -1715,6 +1760,8 @@ def combine(
                 continue
             if name in (BASIS_BILLED, BASIS_SUBSCRIPTION, BASIS_ESTIMATED):
                 by_basis[name] += value
+                if name == BASIS_BILLED:
+                    _add_funding(funding, entry.get("funding"), value)
             else:
                 # The foreign-basis rule the channel arm keeps (R3-5): a
                 # stated amount whose basis is off-vocabulary lands in
@@ -1726,6 +1773,7 @@ def combine(
     )
 
     child_bases = _child_basis_micro(children)
+    _add_funding(funding, children.funding, child_bases[BASIS_BILLED])
     for record in child_records:
         if record.amount_micro is not None:
             basis = (
@@ -1734,9 +1782,23 @@ def combine(
                 else NOT_TRACKED_MICRO
             )
             child_bases[basis] += int(record.amount_micro)
+            _channel_funding(record, funding)
     for basis, micro in child_bases.items():
         by_basis[basis] += micro
 
+    # Apply deltas to the four monetary buckets. Counts are never money.
+    # Reject corrupt legacy splits as a
+    # whole instead of silently assigning a negative remainder to a source.
+    funding.update(
+        {
+            BASIS_BILLED: by_basis[BASIS_BILLED] + funding[BASIS_BILLED],
+            "subscription": by_basis[BASIS_SUBSCRIPTION] + funding.get("subscription", 0),
+            BASIS_ESTIMATED: by_basis[BASIS_ESTIMATED] + funding[BASIS_ESTIMATED],
+            BASIS_NOT_TRACKED: by_basis[NOT_TRACKED_MICRO],
+        }
+    )
+    if min(funding.values()) < 0 or sum(funding.values()) != total_micro:
+        funding = {BASIS_NOT_TRACKED: max(0, total_micro)}
     rows = _inference_rows(inference) + _channel_rows(records)
     breakdown = _breakdown_sections(
         records,
@@ -1752,6 +1814,7 @@ def combine(
         "total_micro": int(total_micro),
         "knowledge": knowledge,
         "by_basis": by_basis,
+        "by_funding": {key: value for key, value in funding.items() if value},
         "rows": rows,
         "children": {
             "total_micro": int(children_total_micro),
@@ -1768,6 +1831,16 @@ def combine(
         "breakdown": breakdown,
         "vocabulary": _vocabulary_section(rows, breakdown),
     }
+    # A subtotal, NOT a new source of spend. This bounded partition already
+    # contains each parent's and child's tools once, excludes failed unbilled
+    # work and always keeps inference out of its overflow bucket.
+    tools = [entry for entry in breakdown["by_source"] if entry["id"] != CHANNEL_INFERENCE]
+    if tools:
+        amount = _sum_stated([entry["amount_micro"] for entry in tools])
+        payload["tools"] = {
+            "amount_micro": amount,
+            "knowledge": _entry_rung(amount, *(entry["knowledge"] for entry in tools)),
+        }
     # ADDITIVE on the v1 wire, and present ONLY when unfoled voice records
     # exist: the golden fixture (and every session without voice) keeps the
     # exact key set it always had, while a session that HAS them can state why
@@ -1803,7 +1876,8 @@ def web_search_record(
     channel: str,
     provider: str,
     usd: float | None,
-    server_billed: bool = False,
+    funding: str | None = None,
+    server_basis: str | None = None,
     usage_record_id: str = "",
 ) -> ChannelSpendRecord:
     """One search/read record from the search ledger's own estimate (design §4.1).
@@ -1814,28 +1888,16 @@ def web_search_record(
     change. ``usd is None`` (an unpriced search) stays ``amount=None``, never
     0: an unpriced operation is not a free one.
 
-    ``server_billed`` is the one exception to "estimated": a search whose
-    SERVER sent the charge (a Radient search's ``cost`` object) is a bill, not
-    a client-table guess, so it is recorded ``billed``/``server_reported`` with
-    no client ``price_version`` and with the server's ``usage_record_id``, which
-    is the only handle that ties the row to Radient's own usage ledger (PR
-    #4553 review round 1, R1-1). The image/audio tools record their Radient
-    bills the same way (``image_billing_provenance``/``audio_billing_provenance``).
+    ``server_basis`` distinguishes a server amount (including an unsettled
+    quote) from the local tariff. Preserve the server's ledger handle either
+    way, but only a settled bill proves the platform charged that amount.
     """
-    if server_billed:
-        return ChannelSpendRecord(
-            record_id=new_record_id(channel),
-            ts_ms=now_ms(),
-            channel=channel,
-            provider=provider,
-            units=1,
-            unit="searches" if channel == "search" else "reads",
-            amount_micro=usd_to_micro(usd),
-            billing_basis=BASIS_BILLED,
-            cost_source=COST_SOURCE_SERVER,
-            status=STATUS_OK,
-            usage_record_id=usage_record_id,
-        )
+    reported = server_basis is not None
+    basis = (normalise_basis(server_basis) or BASIS_NOT_TRACKED) if reported else BASIS_ESTIMATED
+    if reported and basis != BASIS_BILLED:
+        funding = None
+    elif provider == "radient":
+        funding = "usage_based"
     return ChannelSpendRecord(
         record_id=new_record_id(channel),
         ts_ms=now_ms(),
@@ -1844,9 +1906,11 @@ def web_search_record(
         units=1,
         unit="searches" if channel == "search" else "reads",
         amount_micro=usd_to_micro(usd),
-        billing_basis=BASIS_ESTIMATED,
-        cost_source=COST_SOURCE_CATALOGUE,
-        price_version=SEARCH_PRICE_VERSION,
+        billing_basis=basis,
+        cost_source=COST_SOURCE_SERVER if reported else COST_SOURCE_CATALOGUE,
+        price_version="" if reported else SEARCH_PRICE_VERSION,
+        usage_record_id=usage_record_id if reported else "",
+        funding=funding,
         status=STATUS_OK,
     )
 
@@ -1857,7 +1921,8 @@ def emit_web_spend(
     channel: str,
     provider: str,
     usd: float | None,
-    server_billed: bool = False,
+    funding: str | None = None,
+    server_basis: str | None = None,
     usage_record_id: str = "",
 ) -> None:
     """Build and hand over ONE search/read record, best-effort.
@@ -1865,7 +1930,7 @@ def emit_web_spend(
     Called by the two web tools with the callback off their ``ToolContext``;
     ``None`` is the documented "this host does not track channels" value and
     skips QUIETLY. Never raises: a lost spend row must not fail a search.
-    ``server_billed``/``usage_record_id`` pass through to ``web_search_record``.
+    ``server_basis``/``usage_record_id`` pass through to ``web_search_record``.
     """
     if not callable(callback):
         return
@@ -1875,7 +1940,8 @@ def emit_web_spend(
                 channel=channel,
                 provider=provider,
                 usd=usd,
-                server_billed=server_billed,
+                funding=funding,
+                server_basis=server_basis,
                 usage_record_id=usage_record_id,
             )
         )

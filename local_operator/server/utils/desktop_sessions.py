@@ -103,6 +103,7 @@ from local_operator.session.attachments import ATTACHMENTS_DIRNAME, AttachmentSt
 from local_operator.session.attention import (
     BULK_RECEIPT_SESSION_ID_RE,
     AttentionStore,
+    ReceiptTarget,
     acknowledge_session_receipt,
 )
 from local_operator.session.catalog import (
@@ -712,7 +713,9 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
             sequence=state.sequence,
             snapshot=state,
             live_cursor=state.history_cursor,
-        )
+        ),
+        desktop=True,
+        inline_ui_capable=True,
     )
     snapshot = payload.get("snapshot")
     if isinstance(snapshot, dict):
@@ -4640,6 +4643,14 @@ class DesktopSessionBridge:
             or not state.get("unseen")
             or state.get("kind") not in BRIDGE_NOTIFIABLE_KINDS
             or not state.get("notify", True)
+        ):
+            return
+        # Keep child attention/approval frames on its own stream, but don't
+        # offer a banner that opens a canvas-only fork as a sidebar session.
+        from local_operator.session.side_conversations import is_side
+
+        if self.remote_row is None and await asyncio.to_thread(
+            is_side, self.root / "sessions" / self.session_id
         ):
             return
         # OFF THE LOOP, like every neighbouring store read in this method's poll
@@ -10605,7 +10616,9 @@ class DesktopSessions:
             self.bump_list_epoch()
         return moved, deferred
 
-    async def acknowledge_attention(self, session_id: str, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(
+        self, session_id: str, token: str, *, human: bool = False
+    ) -> dict[str, Any]:
         """A read receipt never admits work, binds a viewer, or starts a runtime.
 
         Validate the same durable user-session namespace as the bridge, but do
@@ -10619,7 +10632,7 @@ class DesktopSessions:
         """
 
         def acknowledge() -> dict[str, Any]:
-            return acknowledge_session_receipt(self.root, session_id, token)
+            return acknowledge_session_receipt(self.root, session_id, token, human=human)
 
         result = await run_interactive(self._executors, acknowledge)
         self.bump_list_epoch()
@@ -10896,7 +10909,7 @@ class DesktopSessions:
             logger.exception("desktop pool could not drop the deleted session %s", session_id)
         return result
 
-    async def acknowledge_attention_many(self, items: Sequence[tuple[str, str]]) -> dict[str, Any]:
+    async def acknowledge_attention_many(self, items: Sequence[ReceiptTarget]) -> dict[str, Any]:
         """Clear the unread completion marks a CLIENT enumerated, in one write.
 
         The machine-wide sibling of :meth:`acknowledge_attention`, and cold for
@@ -10907,10 +10920,11 @@ class DesktopSessions:
         conversations the user would have to open one by one.
 
         NOT a sweep, and the distinction is the whole safety story. The caller
-        sends the completions it actually RENDERED, each ``(session_id,
-        token)``; the store's own compare (:meth:`AttentionStore.
-        acknowledge_many`) runs inside the write transaction against each
-        item's CURRENT token, so a completion published after the client's
+        sends the completions it actually RENDERED. Each (session_id, token)
+        may opt in to the retained human reply with a third element, True.
+        The store's compare (:meth:`AttentionStore.acknowledge_many`) runs
+        inside the write transaction against each item's CURRENT target,
+        so a completion published after the client's
         render is not in the batch and stays unread. There is deliberately no
         "mark everything read" form: that would advance watermarks by the
         daemon's MAX(sequence) and silently clear results nobody saw.
@@ -10953,7 +10967,7 @@ class DesktopSessions:
             # in.
             outcomes: list[tuple[str, dict[str, Any] | None]] = [("unknown", None) for _ in items]
             batched: list[int] = []
-            for index, (session_id, token) in enumerate(items):
+            for index, (session_id, _token, *_) in enumerate(items):
                 if not BULK_RECEIPT_SESSION_ID_RE.fullmatch(session_id):
                     continue
                 path = self.root / "sessions" / session_id
@@ -10961,12 +10975,15 @@ class DesktopSessions:
                     continue
                 batched.append(index)
             verdicts = store.acknowledge_many(
-                [(f"session/{items[index][0]}", items[index][1]) for index in batched]
+                [
+                    (f"session/{item[0]}", item[1], len(item) == 3 and item[2] is True)
+                    for item in (items[index] for index in batched)
+                ]
             )
             for index, verdict in zip(batched, verdicts):
                 outcomes[index] = (verdict["status"], verdict["state"])
             result: dict[str, Any] = {"read": [], "superseded": [], "unknown": []}
-            for (session_id, _token), (status, state) in zip(items, outcomes):
+            for (session_id, _token, *_), (status, state) in zip(items, outcomes):
                 if status == "read":
                     result["read"].append(state)
                 else:

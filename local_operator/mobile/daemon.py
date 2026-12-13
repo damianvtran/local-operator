@@ -126,9 +126,11 @@ from local_operator.mobile.types import (
     CHILD_OPS,
     PROJECTION_TRANSCRIPT_LIMIT,
     PROTOCOL_VERSION,
+    ImageRefsUnsupported,
     SessionProjection,
     SessionRecord,
     SubagentRow,
+    has_image_refs,
 )
 from local_operator.network.types import MeshRefusal
 from local_operator.session.creation import session_created_at
@@ -152,6 +154,7 @@ from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_UNSUPPORTED,
     BUSY_DELIVERY_CAPABILITY,
     BUSY_DELIVERY_UNSUPPORTED,
+    IMAGE_REFS_CAPABILITY,
 )
 from local_operator.session.store_failures import store_failure
 from local_operator.tui.sidebar_pins import PINS_FILE, read_pins, set_pin
@@ -762,8 +765,8 @@ def _rank_row(
     attention: dict[str, Any],
     pending_kind: str,
     provisional: bool = False,
-) -> tuple[tuple[int, int, float, str], bool]:
-    """``(rank, active)`` for one merged summary, taken from the SHARED home.
+) -> tuple[tuple[int, int, float, str], bool, bool]:
+    """``(rank, active, running)`` for one merged summary, taken from the SHARED home.
 
     WHY THIS EXISTS AT ALL — the jitter it removes. The phone used to sort on a
     key it derived here, out of whatever the merge happened to hold, while the
@@ -855,6 +858,15 @@ def _rank_row(
         # rather than left in the idle band for a poll.
         pending = "approval" if pending_kind == "approval" else "answer"
 
+    # A legacy queued question mirror is not a gate. Prefer the explicit
+    # owner bit; the live projection may reach us before the registry update.
+    queued = bool(entry and getattr(entry.record, "pending_queued", False))
+    if entry is not None and entry.projection is not None:
+        p = entry.projection
+        if p.pending_count or pending_kind == "approval":
+            queued = False
+        elif pending_kind == "ask" and p.asks_open is not None:
+            queued = True
     shared = SessionRow(
         session_id,
         mtime,
@@ -862,9 +874,10 @@ def _rank_row(
         created_at=created_at,
         live_state=live_state,
         pending=pending,
+        pending_queued=queued,
     )
     built = entry_for(shared, attention)
-    return built.rank, built.active
+    return built.rank, built.active, built.for_sidebar().running
 
 
 def _advertisable_counts(entry: SessionEntry | None) -> tuple[int | None, int | None]:
@@ -1878,6 +1891,7 @@ class SessionTable:
                 degraded = bool(entry.degraded)
             counts = _advertisable_counts(entry)
             p = entry.projection if entry else None
+            opened = _open_ask_time(p)
             row = durable.get(session_id)
             identity = self._durable_identities.get(session_id) or _DurableIdentity()
             live_model = p.model_label if p else (entry.record.model_label if entry else "")
@@ -1904,7 +1918,8 @@ class SessionTable:
                 or (float(getattr(entry.record, "started_at", 0.0) or 0.0) if entry else 0.0)
             )
             mtime = row.mtime if row else entry.record.started_at if entry else 0
-            rank, is_active = _rank_row(
+            background = _advertisable_background(entry)
+            rank, is_active, running = _rank_row(
                 session_id,
                 entry=entry,
                 row=row,
@@ -2003,7 +2018,10 @@ class SessionTable:
                     "subagents_queued": counts[1],
                     # The orthogonal Running fact and the two counts the pair
                     # above does not carry; see ``_advertisable_background``.
-                    **_advertisable_background(entry),
+                    **background,
+                    "running": bool(
+                        running or background["background_work"] or (p and p.streaming)
+                    ),
                     "ended": ended,
                     "degraded": degraded,
                     # WHO opened this conversation, when an agent did — the
@@ -2056,6 +2074,14 @@ class SessionTable:
                         self._last_user_times.get(session_id) if entry is not None else None
                     ),
                     "completion_kind": attention.get("kind") or "",
+                    "human_unread": attention.get("human_unread"),
+                    # Bind explicit broad reads to the rendered head even when
+                    # the row had no human token. A later badge is not a view.
+                    **(
+                        {"completion_revision": attention["revision"]}
+                        if attention.get("unseen") and "revision" in attention
+                        else {}
+                    ),
                     # Shared completion receipts, not transcript activity or
                     # heartbeat freshness, decide whether an outcome is unread.
                     "unseen": self._is_unseen(session_id, row, entry),
@@ -2076,6 +2102,7 @@ class SessionTable:
                     # the APPROVAL signals, and an ask is a question the agent
                     # can keep working through rather than a run held hostage.
                     "asks_open": (p.asks_open if p is not None else None),
+                    **({"ask_opened_at_ms": opened} if opened else {}),
                 }
             )
         # THE SHARED RANK, straight from ``_rank_row`` — not a key re-derived
@@ -3341,7 +3368,7 @@ def _lapsed_window(config_dir: Path) -> int:
     return lapsed_visible_ms(config_dir, poll_now=True)
 
 
-def _notifications_block() -> dict[str, Any] | None:
+def _notifications_block(sessions: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """The list payload's ``notifications`` block: the inbox badge, one read.
 
     A SIBLING of ``unread`` on the list payload, for that block's own reason: a
@@ -3359,19 +3386,41 @@ def _notifications_block() -> dict[str, Any] | None:
     ``waiting_count`` is every pending ask, and a second implementation of that
     split is a second thing that can disagree with the reel.
     """
-    from local_operator.notifications.items import counts as inbox_counts
+    from local_operator.notifications import items as inbox
     from local_operator.paths import config_dir
 
     try:
-        return dict(inbox_counts(config_dir()))
+        root = config_dir()
+        asks = inbox.open_asks(root)
+        block = dict(inbox.counts(root, asks=asks))
+        if sessions is not None:
+            # Enrich the frame's copies, not the cached list or badge aggregate.
+            # A lost notification decoration cannot suppress a valid badge.
+            try:
+                counts, opened, notified = inbox.session_attention(root, asks)
+                for row in sessions:
+                    if row.get("locality") == "remote":
+                        continue
+                    sid = row["session_id"]
+                    if sid in notified:
+                        row["agent_unread_at_ms"] = notified[sid]
+                    if sid in counts and row.get("asks_open") is None:
+                        # A cold conversation can still own a durable ask. Live
+                        # counts (including zero) are authoritative when present.
+                        row["asks_open"] = counts[sid]
+                    if sid in opened and row.get("asks_open"):
+                        row["ask_opened_at_ms"] = max(row.get("ask_opened_at_ms", 0), opened[sid])
+            except Exception:  # noqa: BLE001 -- return the independent badge
+                logger.debug("relay: sidebar attention unavailable", exc_info=True)
+        return block
     except Exception:  # noqa: BLE001 -- absent means unknown, never zero
         logger.debug("relay: notifications block unavailable", exc_info=True)
         return None
 
 
-def _notifications_frame() -> dict[str, dict[str, Any]]:
+def _notifications_frame(sessions: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
     """The frame's inbox key, present only when the store could be read."""
-    block = _notifications_block()
+    block = _notifications_block(sessions)
     return {} if block is None else {"notifications": block}
 
 
@@ -3436,6 +3485,24 @@ class _CapabilityCarrier(Protocol):
     capabilities: list[str]
 
 
+def _prepare_continuation_frame(record: _CapabilityCarrier, frame: dict[str, Any]) -> None:
+    """Apply the same capability gates at photo preflight and final socket write."""
+    # Refuse, never strip: neither a caption alone nor an urgent steer is equivalent.
+    if has_image_refs(frame.get("images")) and IMAGE_REFS_CAPABILITY not in record.capabilities:
+        raise ImageRefsUnsupported()
+    if (
+        (delivery := frame.get("delivery"))
+        and delivery != "steer"
+        and BUSY_DELIVERY_CAPABILITY not in record.capabilities
+    ):
+        raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
+    # Unlike content and delivery, metadata is additive. Only the selected
+    # owner can accept a viewer declaration on a negotiated connection.
+    _strip_unsupported_annotation(record, frame)
+    if frame.get("inline_ui") is not True or INLINE_UI_V1 not in record.capabilities:
+        frame.pop("inline_ui", None)
+
+
 def _strip_unsupported_annotation(record: _CapabilityCarrier, frame: dict[str, Any]) -> None:
     """Drop the input-mode annotation for an owner that cannot store it.
 
@@ -3456,6 +3523,13 @@ def _strip_unsupported_annotation(record: _CapabilityCarrier, frame: dict[str, A
     frame.pop("input_path", None)
 
 
+def _open_ask_time(projection: SessionProjection | None) -> int:
+    """The newest open question may precede the next fleet-index write."""
+    if not projection or not projection.asks_open:
+        return 0
+    return max((ask.created_at for ask in projection.asks or () if ask.status == "open"), default=0)
+
+
 def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
     """Compact signature of every field ``_merge_summaries`` reads from ``entry``.
 
@@ -3467,6 +3541,11 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
     rec = entry.record
     counts = _advertisable_counts(entry)
     bg = tuple(sorted(_advertisable_background(entry).items()))
+    work = (
+        getattr(rec, "busy", False),
+        getattr(rec, "pending", None),
+        getattr(rec, "pending_queued", False),
+    )
     if p is None:
         return (
             entry.ended,
@@ -3478,6 +3557,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
             str(getattr(rec, "updating", "") or ""),
             counts,
             bg,
+            work,
             None,
         )
     todos_open = sum(
@@ -3493,6 +3573,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
         str(getattr(rec, "updating", "") or ""),
         counts,
         bg,
+        work,
         p.conversation_name,
         p.cwd,
         p.model_label,
@@ -3502,6 +3583,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
         p.pending.kind if p.pending else "",
         p.pending_count,
         p.asks_open,
+        _open_ask_time(p),
         bool(p.asks),
         p.ended,
         p.degraded,
@@ -3885,7 +3967,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     whole. Degradation is tiered and lossless for the collapsed view (see
     ``cap_projection_frame``); the retained projection object is untouched.
     """
-    from local_operator.harness.rows import completion_notice
+    from local_operator.harness.rows import completion_notice, retained_failure_notice
     from local_operator.mobile.projection import (
         cap_projection_frame,
         is_internal_projected_notice,
@@ -3905,17 +3987,32 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     # A relay can attach to a runtime that folded its window before this rule
     # existed. Put the same display filter on its way out, before frame budgeting
     # and SSE digesting, without changing the retained upstream projection.
-    visible = [
-        row
-        for row in projection.transcript
-        if not is_internal_projected_notice(row.kind, row.custom_type, row.details)
-    ]
-    if len(visible) != len(projection.transcript):
+    historical = None if projection.streaming else retained_failure_notice(projection.attention)
+    visible = []
+    for row in projection.transcript:
+        if is_internal_projected_notice(row.kind, row.custom_type, row.details):
+            continue
+        visible.append(row)
+        # Deduplicate on the existing frame pass. A live row with this identity
+        # already represents the failure; never search durable history for it.
+        if historical is not None and row.id == historical[0]:
+            historical = None
+    if historical is not None:
+        earlier_anchor, label = historical
+        visible.append(
+            TranscriptEntry(
+                id=earlier_anchor, kind="notice", text=label, details={"severity": "error"}
+            )
+        )
+    if historical is not None or len(visible) != len(projection.transcript):
         projection = copy.copy(projection)
         projection.transcript = visible
     data, degraded = cap_projection_frame(projection)
     attention = projection.attention
-    data["attention"] = attention
+    # A projection can be the first frame of a deep link. Older relays already
+    # passed through human_unread without supporting a retained-token receipt;
+    # advertise that distinction here, never on the shared attach projection.
+    data["attention"] = {**attention, "human_unread_supported": True} if attention else attention
     # A CUT-OFF'S END REACHES THE PHONE HERE OR NOWHERE. ``ProjectionFold``
     # learns ``stop_reason``/``cut_off`` from a folded ``AgentEndEvent``, and a
     # runtime that dies mid-turn never emits one — the follower's socket simply
@@ -4242,8 +4339,17 @@ def _is_turn_in_flight(exc: BaseException) -> bool:
     )
 
 
+def _check_photo_owner(daemon: "MobileDaemon", entry: SessionEntry, fields: dict[str, Any]) -> None:
+    # A TUI's PID and socket survive /new and /resume. Neither a rebound
+    # entry nor a replacement generation may inherit an in-flight upload.
+    if has_image_refs(fields.get("images")):
+        session_id = fields["session_id"]
+        if entry.writer is None or _entry_for_session(daemon, session_id) is not entry:
+            raise KeyError(session_id)
+
+
 async def _deliver_continuation(
-    daemon: "MobileDaemon", pid: int, op: str, body: dict[str, Any]
+    daemon: "MobileDaemon", entry: SessionEntry, op: str, body: dict[str, Any]
 ) -> tuple[dict[str, Any], str]:
     """Deliver a live prompt/steer, steering a prompt that meets a running turn.
 
@@ -4271,6 +4377,10 @@ async def _deliver_continuation(
     already starts a turn). An owner that predates the field ignores it and
     keeps its old wait, which is the pre-change behaviour, not a regression.
     """
+    # Check after publication and again after a busy refusal, before even
+    # negotiating capabilities (a different owner must not invite inline retry).
+    _check_photo_owner(daemon, entry, body)
+    pid = entry.record.pid
     if op != "prompt":
         return await daemon.request(pid, op, **body), op
     try:
@@ -4278,6 +4388,7 @@ async def _deliver_continuation(
     except RuntimeError as exc:
         if not _is_turn_in_flight(exc):
             raise
+    _check_photo_owner(daemon, entry, body)
     return await daemon.request(pid, "steer", **body), "steer"
 
 
@@ -6915,21 +7026,6 @@ class MobileDaemon:
 
         frame: dict[str, Any] = {"op": op, "req": req, **fields}
         if (
-            op in ("prompt", "steer")
-            and (delivery := frame.get("delivery"))
-            and delivery not in ("steer", "")
-            and BUSY_DELIVERY_CAPABILITY not in entry.record.capabilities
-        ):
-            # REFUSE, NEVER STRIP — the relay's half of the gate the attach
-            # client enforces on its own connections (``AttachClient.
-            # _delivery_fields``). A ``queue``/``both`` mode is a promise
-            # about WHEN the owner's running tool may be cancelled; an owner
-            # without ``busy-delivery-v1`` would silently drop the key and
-            # deliver an urgent steer the user explicitly did not ask for.
-            # Raised before a future is registered, as a ``ValueError`` the
-            # HTTP layer already renders as a 422 carrying this sentence.
-            raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
-        if (
             op == "ask_respond"
             and frame.get("images")
             and ASK_ATTACHMENTS_CAPABILITY not in entry.record.capabilities
@@ -6943,21 +7039,10 @@ class MobileDaemon:
             # already renders as a 422 carrying this sentence.
             raise ValueError(ASK_ATTACHMENTS_UNSUPPORTED)
         if op in ("prompt", "steer"):
-            # THE STRIP-GATE (mobile STT — see _strip_unsupported_annotation): the
-            # phone sends its provenance, the relay forwards it only to an owner
-            # that advertised the capability. Placed here, in the relay's own
-            # hand-written writer, beside where the operator signature is attached
-            # — the same seam, because this is the one place a phone-shaped frame
-            # becomes a control frame.
-            _strip_unsupported_annotation(entry.record, frame)
-        # The declaration is per send and is not authority. Only the selected
-        # owner can accept it, on a connection that negotiated this capability.
-        # A busy prompt and its same-id steer fallback keep the same declaration.
-        if (
-            op not in ("prompt", "steer")
-            or frame.get("inline_ui") is not True
-            or INLINE_UI_V1 not in entry.record.capabilities
-        ):
+            # Recheck at send time, including the same-id busy fallback: the
+            # owner may have changed since the phone's upload preflight.
+            _prepare_continuation_frame(entry.record, frame)
+        else:
             frame.pop("inline_ui", None)
         proof = _operator_request_proof(entry, op, fields)
         if proof is not None:
@@ -6975,6 +7060,8 @@ class MobileDaemon:
         if handshake is not None:
             frame["operator_handshake"] = handshake
         frame = await fit_request_frame(frame)
+        if op in ("prompt", "steer"):
+            _check_photo_owner(self, entry, frame)
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending_reqs[(pid, req)] = future
         try:
@@ -8035,6 +8122,7 @@ def build_app(daemon: MobileDaemon):
                 await _cleanup_stream(getattr(self.body_iterator, "aclose", None))
                 await _cleanup_stream(self._release)
 
+    from local_operator.mobile import image_uploads
     from local_operator.mobile.remote_sessions import RemoteSessionError, RemoteViews
     from local_operator.mobile.remote_sessions import (
         admit_command as admit_remote_command,
@@ -8052,6 +8140,8 @@ def build_app(daemon: MobileDaemon):
     )
     from local_operator.paths import config_dir as _relay_config_dir
 
+    # Hold retry receipts for the same interval as a cold mobile wake.
+    uploads = image_uploads.ImageUploads(PROMPT_WAKE_DEADLINE_S)
     relay_root = _relay_config_dir()
     remote_views = RemoteViews()
 
@@ -8402,6 +8492,8 @@ def build_app(daemon: MobileDaemon):
         return response
 
     async def logout(request: Request) -> Response:
+        if authed(request) and cross_origin_mutation(request) is None:
+            await uploads.logout(request, daemon.password or "")
         response = RedirectResponse("/login", status_code=303)
         response.delete_cookie(COOKIE_NAME)
         # Drafts and uncertain command bodies are private authenticated state.
@@ -8508,7 +8600,7 @@ def build_app(daemon: MobileDaemon):
 
         # A copy: ``summaries()`` hands out the cache, and the appends below are
         # this request's answer, not the table's state.
-        sessions = list(await daemon.table.summaries())
+        sessions = [dict(row) for row in await daemon.table.summaries()]
         # TEMPORARY CHATS only for a client that asked (``include_temporary``,
         # gated on ``features.temporary_chats``): both transports take the flag,
         # for the reason ``include_peers`` does — the home screen reads the SSE
@@ -8528,9 +8620,13 @@ def build_app(daemon: MobileDaemon):
                 # refuses a remote id with 404 rather than needing a flag.
                 row["tags"] = []
                 row["primary"] = None
-            sessions.extend(peers)
+            sessions.extend(dict(row) for row in peers)
+        pin_order = {sid: i for i, sid in enumerate(daemon.table.pins)}
+        for row in sessions:
+            if row.get("pinned") and row["session_id"] in pin_order:
+                row["pin_order"] = pin_order[row["session_id"]]
         notifications_frame, feature_flags = await asyncio.to_thread(
-            lambda: (_notifications_frame(), _feature_flags())
+            lambda: (_notifications_frame(sessions), _feature_flags())
         )
         return {
             "sessions": sessions,
@@ -8552,6 +8648,7 @@ def build_app(daemon: MobileDaemon):
                 # Sourced from core's feature registry (`notifications_seen`), so
                 # the phone keys on ONE fact rather than a relay-side literal.
                 "features": feature_flags,
+                "human_unread": 1,
                 "i18n": {"catalogues": 1},
                 "stt": await stt_availability(),
                 # A RELAY capability, like ``i18n``: it says this build actually
@@ -8562,6 +8659,7 @@ def build_app(daemon: MobileDaemon):
                 # contract, not this app's routing table (see the i18n note
                 # above), and the two must not be conflated.
                 "session_tags": {"available": True},
+                "image_uploads": dict(image_uploads.CAPABILITY),
                 # Rollout requires the complete remote baseline. Partial backend
                 # builds explicitly declare their operations; old phones ignore
                 # this object, new ones do not mistake local support for mesh.
@@ -9556,9 +9654,13 @@ def build_app(daemon: MobileDaemon):
         # not need; what IS checked is the value's shape and whether it names a
         # device of this computer (see ``known_device_id``).
         device_id = body.get("device_id") if isinstance(body, dict) else None
+        if "target" in body and body["target"] != "human_unread":
+            return JSONResponse({"error": "unknown receipt target"}, status_code=422)
+        # Unadvertised, legacy `human: true` was ignored. Preserve that refusal:
+        # only the new discriminator allows a read below the broad head.
         try:
             state = await asyncio.to_thread(
-                AttentionStore().acknowledge, f"session/{session_id}", token
+                AttentionStore().acknowledge, f"session/{session_id}", token, human="target" in body
             )
         except SupersededCompletionToken:
             # A REAL token that a newer completion has replaced. Its own 409
@@ -9662,6 +9764,8 @@ def build_app(daemon: MobileDaemon):
             body = await request.json()
         except (ValueError, UnicodeDecodeError):
             return JSONResponse({"error": "items is required; update the client"}, status_code=422)
+        if isinstance(body, dict) and "target" in body:
+            return JSONResponse({"error": "receipt target belongs on each item"}, status_code=422)
         items = body.get("items") if isinstance(body, dict) else None
         if not isinstance(items, list) or not items:
             return JSONResponse(
@@ -9677,7 +9781,7 @@ def build_app(daemon: MobileDaemon):
         # copy cannot drift (``local_operator.session.attention``'s own note).
         from local_operator.session.attention import _SESSION_ID_RE
 
-        receipts: list[tuple[str, str]] = []
+        receipts: list[tuple[str, str, bool]] = []
         for item in items:
             session_id = item.get("session_id") if isinstance(item, dict) else None
             token = item.get("completion_token") if isinstance(item, dict) else None
@@ -9698,7 +9802,9 @@ def build_app(daemon: MobileDaemon):
                     },
                     status_code=422,
                 )
-            receipts.append((session_id, token))
+            if "target" in item and item["target"] != "human_unread":
+                return JSONResponse({"error": "unknown receipt target"}, status_code=422)
+            receipts.append((session_id, token, "target" in item))
         # The known-session check runs in the worker with the write: it stats
         # the durable directory, and the single route's own contract is the bar
         # (a live generation OR a durable user conversation; everything else is
@@ -9713,17 +9819,17 @@ def build_app(daemon: MobileDaemon):
                 ("unknown", None) for _ in receipts
             ]
             batched: list[int] = []
-            for index, (session_id, _token) in enumerate(receipts):
+            for index, (session_id, _, _) in enumerate(receipts):
                 if session_id not in entry_ids and _durable_user_session_dir(session_id) is None:
                     continue
                 batched.append(index)
             verdicts = store.acknowledge_many(
-                [(f"session/{receipts[index][0]}", receipts[index][1]) for index in batched]
+                [(f"session/{receipts[i][0]}", receipts[i][1], receipts[i][2]) for i in batched]
             )
             for index, verdict in zip(batched, verdicts):
                 outcomes[index] = (verdict["status"], verdict["state"])
             result: dict[str, Any] = {"read": [], "superseded": [], "unknown": []}
-            for (session_id, _token), (status, state) in zip(receipts, outcomes):
+            for (session_id, _, _), (status, state) in zip(receipts, outcomes):
                 if status == "read":
                     result["read"].append(state)
                 else:
@@ -9918,6 +10024,37 @@ def build_app(daemon: MobileDaemon):
             }
 
         return _etag_json_response(request, await asyncio.to_thread(read))
+
+    async def api_checklist(request: Request) -> Response:
+        """Read or replace one item without mutating the live projection or its ETag."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.session import checklist, compression
+
+        sid = str(request.path_params["session_id"])
+        directory = (
+            await asyncio.to_thread(_durable_user_session_dir, sid)
+            if re.fullmatch(r"[a-f0-9]{12}", sid)
+            else None
+        )
+        if directory is None:
+            return JSONResponse({"error": "unknown session"}, status_code=404)
+        try:
+            if request.method == "PUT":
+                change = checklist.Change.model_validate(await request.json())
+                state = await asyncio.to_thread(checklist.update, directory, change)
+            else:
+                state = await asyncio.to_thread(checklist.read, directory)
+        except ValueError:
+            return JSONResponse({"error": "invalid_checklist"}, status_code=422)
+        except KeyError:
+            return JSONResponse({"error": "unknown_message"}, status_code=404)
+        except checklist.Conflict:
+            return JSONResponse({"error": "checklist_conflict"}, status_code=409)
+        except (OSError, compression.ArchiveError):
+            return JSONResponse({"error": "checklist_unavailable"}, status_code=503)
+        return JSONResponse(state.model_dump(), headers={"Cache-Control": "no-store"})
 
     async def api_session_tags(request: Request) -> Response:
         """``PUT /api/sessions/{session_id}/tags`` -- set ONE conversation's tags.
@@ -11091,17 +11228,47 @@ def build_app(daemon: MobileDaemon):
             headers["Content-Disposition"] = "attachment"
         return Response(content=data, media_type=mime, headers=headers)
 
-    async def api_command(request: Request) -> Response:
-        """The one mutation endpoint: {op, ...} → control frame. Keeping
-        mutations on one route mirrors the registrant's dispatch and keeps
-        the auth gate in one place."""
+    async def api_image_chunk(request: Request) -> Response:
         denied = gate(request)
         if denied is not None:
             return denied
         session_id = str(request.path_params["session_id"])
+        if (
+            _entry_for_session(daemon, session_id) is None
+            and await asyncio.to_thread(_durable_user_session_dir, session_id) is None
+        ):
+            return JSONResponse({"error": "session not connected"}, status_code=409)
+        if request.headers.get("content-type", "").lower() != "application/octet-stream":
+            return JSONResponse({"error": "invalid_image_chunk"}, status_code=415)
         try:
-            body = await request.json()
-        except ValueError:
+            await uploads.chunk(request, daemon.password or "")
+        except OverflowError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=413)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return JSONResponse({"ok": True})
+
+    async def api_image_command(request: Request) -> Response:
+        # An old relay must refuse this route, never accept a bare caption.
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        return await _command(request, binary=True)
+
+    async def api_command(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        return await _command(request, binary=False)
+
+    async def _command(request: Request, *, binary: bool) -> Response:
+        """Shared mutation endpoint: {op, ...} → control frame."""
+        session_id = str(request.path_params["session_id"])
+        try:
+            body = await image_uploads.command_body(request) if binary else await request.json()
+        except OverflowError:
+            return JSONResponse({"error": "image_command_too_large"}, status_code=413)
+        except (ValueError, RecursionError):
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
         if not isinstance(body, dict):
             return JSONResponse({"error": "request body must be an object"}, status_code=400)
@@ -11114,11 +11281,24 @@ def build_app(daemon: MobileDaemon):
         # sends one learns nothing about the field's shape — and so the
         # endpoint's error surface is unchanged for every ordinary request.
         body.pop("operator_cap", None)
+        # Neither HTTP dialect is a general-purpose attachment lookup. Only
+        # successful, scoped uploads below can introduce runtime image refs.
+        if has_image_refs(body.get("images")) or (not binary and "image_uploads" in body):
+            return JSONResponse({"error": "invalid_image_uploads"}, status_code=422)
+        if binary:
+            if (
+                body.get("op") not in ("prompt", "steer")
+                or body.pop("session_id", session_id) != session_id
+                or not body.keys() <= image_uploads.COMMAND_FIELDS
+            ):
+                return JSONResponse({"error": "invalid_image_command"}, status_code=422)
         # Remote commands go to the resolved owner before any local continuation
         # admission. In particular an unresolved mesh id can NEVER enter spawn.
         try:
             owner_row = await remote_row(session_id)
             if owner_row is not None:
+                if binary:
+                    return JSONResponse({"error": "remote_unsupported"}, status_code=409)
                 remote_op = body.pop("op", None)
                 # Mesh has not negotiated the phone's widget egress contract.
                 body.pop("inline_ui", None)
@@ -11144,6 +11324,69 @@ def build_app(daemon: MobileDaemon):
                 return JSONResponse(answer)
         except (RemoteSessionError, MeshRefusal) as exc:
             return remote_failure(exc, command=True)
+        return await _local_command(session_id, body, request if binary else None)
+
+    async def _resolve_photo(
+        upload: Request | None,
+        session_id: str,
+        entry: SessionEntry | None,
+        op: str,
+        body: dict[str, Any],
+        expand_skills: bool,
+    ) -> image_uploads.ResolvedUpload | None:
+        """Substitute scoped refs only after the local admission gates pass."""
+        if upload is None:
+            return None
+        if op == "steer" and entry is None:
+            raise KeyError(session_id)
+        from local_operator.mobile.types import validate_control_frame
+
+        resolved = await uploads.resolve(
+            upload,
+            daemon.password or "",
+            {"op": op, "expand_skills": expand_skills, **body},
+        )
+        body["images"] = resolved.images
+        body.pop("image_uploads")
+        # Bind the digest frame to the HTTP route, never a body field or the
+        # mutable record returned by discovery. Keep it out of the upload hash.
+        body["session_id"] = session_id
+        validate_control_frame({"op": op, **body})
+        return resolved
+
+    async def _preflight_photo(
+        session_id: str, op: str, body: dict[str, Any]
+    ) -> SessionEntry | None:
+        """Fit the digest frame against the owner still live after skill expansion."""
+        from local_operator.mobile.attach_client import fit_request_frame
+
+        entry = _entry_for_session(daemon, session_id)
+        if entry is None:
+            if op == "steer":
+                raise KeyError(session_id)
+            # The winner is unknown until engage. At minimum, the mandatory
+            # fields of the cold errand must fit the socket.
+            frame = {
+                "op": op,
+                "req": 1,
+                "session_id": session_id,
+                "command_id": body["command_id"],
+                "text": body["text"],
+                "images": body["images"],
+            }
+        else:
+            if entry.writer is None:
+                raise KeyError(session_id)
+            frame = {"op": op, "req": entry._req_seq + 1, **body}
+            if op == "prompt":
+                frame["wait_for_turn"] = False
+            _prepare_continuation_frame(entry.record, frame)
+        await fit_request_frame(frame)
+        return entry
+
+    async def _local_command(
+        session_id: str, body: dict[str, Any], upload: Request | None
+    ) -> Response:
         # ...AND THE SIGNATURE FIELDS ARE ADMITTED (stage D, revision 2 §2.4,
         # §4.2). This is the NARROWING the earlier revision's comment marked as
         # its own reversal point, and the direction is the whole design: the
@@ -11231,7 +11474,8 @@ def build_app(daemon: MobileDaemon):
                 and await asyncio.to_thread(_durable_user_session_dir, session_id) is None
             ):
                 raise KeyError(session_id)
-            validate_control_frame({"op": op, "session_id": session_id, **body})
+            if upload is None:
+                validate_control_frame({"op": op, "session_id": session_id, **body})
             if op not in (
                 "child_status",
                 "interrupt",
@@ -11254,6 +11498,7 @@ def build_app(daemon: MobileDaemon):
                         },
                         status_code=409,
                     )
+            resolved = await _resolve_photo(upload, session_id, entry, op, body, expand_skills)
             if op in CHILD_OPS:
                 # THE OPERATOR→SUBAGENT FAMILY rides this route as its OWN ops
                 # (docs/SUBAGENT_COMPOSER.md §3.7), never as a ``job_id`` on
@@ -11328,6 +11573,8 @@ def build_app(daemon: MobileDaemon):
                         "attached": list(expansion.attached),
                         "skipped": [skipped.name for skipped in expansion.skipped],
                     }
+            if resolved is not None:
+                entry = await _preflight_photo(session_id, op, body)
             # ONE import for BOTH engage branches below: the prompt wake and the
             # queued-ask cold answer each need the resolved root, and two
             # function-local imports of the same name in one scope is an F811.
@@ -11348,6 +11595,9 @@ def build_app(daemon: MobileDaemon):
                 command = ContinuationCommand.from_json(
                     {**body, "session_id": session_id, "images": body.get("images", [])}
                 )
+
+                if resolved is not None:
+                    await uploads.publish(resolved)
 
                 async def _deliver_prompt(on_constructing: Callable[[], None]) -> str:
                     # ADR 0009: a phone prompt that wakes a cold conversation
@@ -11535,7 +11785,9 @@ def build_app(daemon: MobileDaemon):
                 return JSONResponse({"ok": True, "detail": detail})
             if entry is None:
                 raise KeyError(session_id)
-            reply, delivered_as = await _deliver_continuation(daemon, entry.record.pid, op, body)
+            if resolved is not None:
+                await uploads.publish(resolved)
+            reply, delivered_as = await _deliver_continuation(daemon, entry, op, body)
         except KeyError:
             return JSONResponse({"error": "session not connected"}, status_code=409)
         except TimeoutError:
@@ -11555,18 +11807,18 @@ def build_app(daemon: MobileDaemon):
             # every client that exists today; `code` is additive and carries the
             # category alone, which is the same rule the module boundary states for
             # frames: an enumerated token, never prose this side composed.
-            body: dict[str, Any] = {"error": str(exc)}
+            error_body: dict[str, Any] = {"error": str(exc)}
             code = getattr(exc, "code", "")
             if isinstance(code, str) and code:
-                body["code"] = code
+                error_body["code"] = code
             # The child-op family's one extra fact (§3.3): a settled child's
             # refusal says whether a ``resume: true`` resend would land.
             if code in ("child_not_live",) and hasattr(exc, "resumable"):
-                body["resumable"] = bool(getattr(exc, "resumable", False))
+                error_body["resumable"] = bool(getattr(exc, "resumable", False))
             status = 404 if code in ("unknown_job", "foreign_job") else 422
             if code == "child_not_live":
                 status = 409
-            return JSONResponse(body, status_code=status)
+            return JSONResponse(error_body, status_code=status)
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         if op == "slash_result" and reply.get("op") == "result":
@@ -14484,6 +14736,7 @@ def build_app(daemon: MobileDaemon):
         # Read-only catalogue + per-conversation desired-state assignment; see
         # the handlers for why creation/rename does not exist on this surface.
         Route("/api/tags", api_tags),
+        Route("/api/sessions/{session_id:str}/checklist", api_checklist, methods=["GET", "PUT"]),
         Route("/api/sessions/{session_id:str}/tags", api_session_tags, methods=["PUT"]),
         Route("/api/sessions/{session_id:str}/agents/{job_id:str}", api_subagent_detail),
         Route(
@@ -14537,6 +14790,8 @@ def build_app(daemon: MobileDaemon):
             api_session_supplement_file,
         ),
         Route("/api/sessions/{session_id:str}/command", api_command, methods=["POST"]),
+        Route("/api/sessions/{session_id:str}/image-chunk", api_image_chunk, methods=["POST"]),
+        Route("/api/sessions/{session_id:str}/image-command", api_image_command, methods=["POST"]),
         Route(
             "/api/sessions/{session_id:str}/operator/challenge",
             api_operator_challenge,

@@ -148,10 +148,24 @@ from local_operator.evaluation.runner.secrets import (
 )
 from local_operator.evaluation.runner.step_budget import enforced_position
 
-# Cleanup kinds are a closed vocabulary in ``lifecycle.CleanupAction``. A worker
-# session is the one resource the parent always knows exists before the adapter
-# has described anything, which is what makes the provisional plan expressible.
-_PROVISIONAL_CLEANUP_ACTION = "close-session"
+
+def _provisional_cleanup_plan(episode_id: str, cleanup_timeout: float) -> CleanupPlan:
+    # Only this worker session exists before prepare. Give it its own ref so
+    # a swept provisional plan and a retry's claim cannot have identical IDs:
+    # a late prepare reply must not promote the retry's descriptor.
+    return CleanupPlan(
+        episode_id=episode_id,
+        actions=(
+            CleanupAction(
+                action_id="close-session",
+                kind="close_session",
+                resource_ref=f"session-{uuid.uuid4().hex}",
+                timeout_ms=int(cleanup_timeout * 1000),
+                max_attempts=2,
+            ),
+        ),
+    )
+
 
 #: How many rescue workers ONE episode may launch in total (the first
 #: attempt plus one retry). Refusing a third launch is deliberate: every
@@ -214,6 +228,11 @@ DISCLOSED_INFRA_METADATA_KEYS: Mapping[str, str] = MappingProxyType(
         # makes a run whose operator asked for different guest hardware
         # identifiable from its bundle alone.
         "AWS_ROOT_VOLUME_SIZE": "aws_root_volume_size_override",
+        # Refuse old adapter builds that would silently ignore admission or
+        # trial hardware. The controller-local ledger path is not public copy.
+        "OSWORLD_RUN_ID": "osworld_run_id",
+        "OSWORLD_INSTANCE_HOURS": "osworld_instance_hours",
+        "OSWORLD_GP3_TRIAL_MIBPS": "osworld_gp3_trial_mibps",
         # Network policy changes comparability too: older adapters must refuse
         # this request rather than seal a disabled-policy claim while enabling it.
         "OSWORLD_ENABLE_PROXY": "osworld_enable_proxy_override",
@@ -945,18 +964,7 @@ class EpisodeRunner:
         # author unaided: close this worker's session. That is sound precisely
         # because ``prepare`` is declarative -- if it creates nothing, the
         # provisional plan covers everything that could exist at this instant.
-        provisional = CleanupPlan(
-            episode_id=self._spec.episode_id,
-            actions=(
-                CleanupAction(
-                    action_id=_PROVISIONAL_CLEANUP_ACTION,
-                    kind="close_session",
-                    resource_ref=self._spec.episode_id,
-                    timeout_ms=int(self._config.cleanup_timeout * 1000),
-                    max_attempts=2,
-                ),
-            ),
-        )
+        provisional = _provisional_cleanup_plan(self._spec.episode_id, self._config.cleanup_timeout)
         self._persist_descriptor(handshake, provisional)
 
         result = await session.prepare(
@@ -976,10 +984,12 @@ class EpisodeRunner:
         # now: from here on a crashed parent can rescue every resource the
         # adapter is about to create.
         self._cleanup_plan = result.cleanup_plan
-        self._persist_descriptor(handshake, result.cleanup_plan)
+        self._persist_descriptor(handshake, result.cleanup_plan, previous=self._descriptor)
         return handshake
 
-    def _persist_descriptor(self, handshake: Handshake, plan: CleanupPlan) -> None:
+    def _persist_descriptor(
+        self, handshake: Handshake, plan: CleanupPlan, *, previous: RescueDescriptor | None = None
+    ) -> None:
         descriptor = RescueDescriptor(
             # Tracked from the constant rather than restated: a literal here
             # silently disagrees with the models on the next protocol bump, and
@@ -993,7 +1003,7 @@ class EpisodeRunner:
             infra_values=self._spec.infra_values,
             artifact_root=str(self._config.artifact_root),
         )
-        persist_rescue(self._config.rescue_root, descriptor)
+        persist_rescue(self._config.rescue_root, descriptor, previous=previous)
         self._descriptor = descriptor
         session = self._session
         if session is not None:
@@ -2692,7 +2702,7 @@ class EpisodeRunner:
         if self._descriptor is None:
             return
         try:
-            discard_rescue(self._config.rescue_root)
+            discard_rescue(self._config.rescue_root, self._descriptor)
         except OSError:
             # A descriptor that could not be unlinked is re-rescued by the next
             # sweep (``instance-absent``) -- harmless, and strictly better than

@@ -57,13 +57,17 @@ from local_operator.guardrails.classify import (
     link_entry,
 )
 from local_operator.guardrails.judge import (
+    FORWARDED_HELPER_SYSTEM_PROMPT,
     GUARDRAILS_JUDGE_TIMEOUT_DEFAULT,
+    MAX_DELETE_COMMAND_CHARS,
+    ORDINARY_HELPER_SYSTEM_PROMPT,
     POLICY_WRITE_SYSTEM_PROMPT,
     JudgeBrief,
     JudgeCall,
     run_judge,
 )
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
+from local_operator.guardrails.resolve import CallReview, ordinary_forwarder
 from local_operator.guardrails.rules import Rule, call_text, load_rules
 
 logger = logging.getLogger(__name__)
@@ -115,6 +119,23 @@ def mask_credential_paths(text: str, masks: list[tuple[re.Pattern[str], str]]) -
     for pattern, label in masks:
         text = pattern.sub(lambda _m, lab=label: lab, text)
     return text
+
+
+def _output_redactor(env: Mapping[str, str]) -> Callable[[str], str]:
+    """Share per-call masking with preview, including non-path credential values."""
+    from local_operator.redaction_shapes import scrub_values
+    from local_operator.secrets.runtime import scrub
+    from local_operator.tools.shell_env import is_credential_shaped
+
+    values = [value for name, value in env.items() if is_credential_shaped(name)]
+    masks = credential_path_masks(env)
+
+    def redact(text: str) -> str:
+        # Paths first: the value scrubber would otherwise mask only the exact
+        # value and leave a resolved spelling or tail of it behind.
+        return scrub_values(scrub(mask_credential_paths(text, masks)), values)
+
+    return redact
 
 
 def _safe_text(text: str) -> str:
@@ -379,8 +400,20 @@ REFUSAL_SCOPE = (
 )
 
 
-def _targets_text(verdict: Verdict) -> str:
-    flagged = verdict.flagged_targets or verdict.targets
+def _targets_text(verdict: Verdict, *, redact: Callable[[str], str] = _safe_text) -> str:
+    flagged = verdict.flagged_targets
+    if not flagged and builtin_branch(verdict, critical_override=False) == BUILTIN_JUDGE:
+        # The resolver can raise the whole call to HIGH (e.g. an indirect
+        # function call) even when every concrete path ranked LOW. Preserve
+        # the reason, not an innocent path. Non-judge branches (e.g. vanished
+        # operands) retain their resolved rows. Scrub before folding/clipping:
+        # a function name may contain a secret spanning the journal limit.
+        reasons = verdict.reasons[:6]
+        detail = "; ".join(" ".join(redact(r).split()) for r in reasons)
+        if len(detail) > 500 or len(verdict.reasons) > len(reasons):
+            detail = detail[:500] + " …"
+        return f"call-level review: {detail}" if detail else "an unresolvable target"
+    flagged = flagged or verdict.targets
     parts = [f"{t.shown or t.path} ({t.reason})" for t in flagged[:6]]
     if len(flagged) > 6:
         parts.append(f"… and {len(flagged) - 6} more")
@@ -681,6 +714,21 @@ def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
     if verdict.vanished_delete_operands:
         return BUILTIN_REFUSE_VANISHED
     return BUILTIN_JUDGE
+
+
+def incomplete_delete_review(
+    command: str, targets: str, *, redact: Callable[[str], str] = _safe_text
+) -> str:
+    """Only for bash calls that actually need the dangerous-delete judge."""
+    # A prefix (or a masked span) may hide the very effect under review. No
+    # ALLOW, even with a valid citation, can establish what was left out.
+    if len(command) > MAX_DELETE_COMMAND_CHARS:
+        reason = f"the bash command exceeds the {MAX_DELETE_COMMAND_CHARS}-character review limit"
+    elif redact(command) != command:
+        reason = "redaction prevents review of the complete bash command"
+    else:
+        return ""
+    return review_text(DANGEROUS_DELETE_RULE, reason, targets)
 
 
 def _vanished_delete_text() -> str:
@@ -2274,7 +2322,9 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
     prot = _protected(ctx.env, ctx.scratchpad, ctx.session_id)
     stop = tuple(sorted({*prot.homes, *prot.state_roots, *prot.install_roots, "/"}))
     paths: list[str] = []
-    unverifiable: list[str] = []
+    # A file citation cannot settle an additional unverified external effect.
+    # Keep mixed calls off both the ledger fast path and the history fork.
+    unverifiable: list[str] = [r for r in verdict.reasons if r is CallReview.FORWARDED_HELPER]
     truly_unverifiable: list[str] = []
     # Concrete, resolved, non-glob ``touch`` paths (e.g. a descendant pad dir
     # handed to an unverified interpreter): kept in ``unverifiable`` so they
@@ -2850,6 +2900,36 @@ def eval_cwd_refusal() -> GuardOutcome:
     )
 
 
+def _forwarded_only(verdict: Verdict, ctx: CallContext) -> bool:
+    """No file authority: at most one new LOW output in our own scratchpad."""
+    if (
+        len(verdict.reasons) != 1
+        or verdict.reasons[0] is not CallReview.FORWARDED_HELPER
+        or verdict.risk is not Risk.HIGH
+        or ctx.eval_delete_paths
+    ):
+        return False
+    if not verdict.targets:
+        return True
+    if len(verdict.targets) != 1 or verdict.flagged_targets or not ctx.scratchpad:
+        return False
+    target = verdict.targets[0].target
+    path = target.raw_path
+    pad = _safe_realpath(ctx.scratchpad)
+    return bool(
+        target.op == "overwrite"
+        and target.program == ">"
+        and path
+        and not (
+            target.opaque or target.pattern or target.empty or target.dotdot or target.unpinned
+        )
+        and pad
+        and os.path.normpath(path).startswith(ctx.scratchpad.rstrip("/") + "/")
+        and (_safe_realpath(path) or "").startswith(pad + "/")
+        and not os.path.lexists(path)
+    )
+
+
 async def _decide_delete(
     command: str,
     verdict: Verdict,
@@ -2985,7 +3065,12 @@ async def _decide_delete(
             risk=risk_name,
             destructive=True,
         )
-    if branch == BUILTIN_JUDGE and ctx.ephemeral_sandbox_deletes and risk is not Risk.CRITICAL:
+    if (
+        branch == BUILTIN_JUDGE
+        and ctx.ephemeral_sandbox_deletes
+        and risk is not Risk.CRITICAL
+        and not any(r is CallReview.FORWARDED_HELPER for r in verdict.reasons)
+    ):
         # Host-designated disposable sandbox with no interactive approval/ask
         # surface: every deterministic gate above (CRITICAL, credential,
         # policy-write, vanished operands, cleanup-hold/freshness, lapsed ask)
@@ -3006,30 +3091,71 @@ async def _decide_delete(
             destructive=True,
             warnings=list(verdict.warnings),
         )
-    eligible = _scope_eligible(case, verdict, ctx) if forked_judge else {}
+    if tool_name == "bash" and (refusal := incomplete_delete_review(command, targets)):
+        _journal(DANGEROUS_DELETE_RULE, risk_name, "block", 0.0, targets, "incomplete review")
+        return GuardOutcome(
+            blocked=True, text=refusal, rule=DANGEROUS_DELETE_RULE, risk=risk_name, destructive=True
+        )
+    from local_operator.guardrails import provenance as prov
+
+    forwarded = tool_name == "bash" and _forwarded_only(verdict, ctx)
+    ordinary = forwarded and not verdict.targets and ordinary_forwarder(command)
+    selection = (
+        prov.forwarded_selection(ctx.session_id, case.operator.response_id) if forwarded else None
+    )
+    eligible = _scope_eligible(case, verdict, ctx) if forked_judge and not forwarded else {}
+    operator_words = case.operator_words
+    question = rule.question if rule else ""
+    system = ""
+    direct = ""
+    if forwarded:
+        system = ORDINARY_HELPER_SYSTEM_PROMPT if ordinary else FORWARDED_HELPER_SYSTEM_PROMPT
+        # Exactly one source can decide this review. Older rows neither lend
+        # authority to a missing/vetoed pick nor consume its completeness budget.
+        operator_words = ()
+        if selection is not None:
+            label = f"operator, answer to ask {selection.ask_id} (non-file review only)"
+            operator_words = ((label, selection.text),)
+        elif ordinary and not case.operator.response_id:
+            direct = case.operator.latest_direct
+            if direct:
+                operator_words = (("operator, direct", direct),)
+        question = (
+            "The sole redirect is a new LOW output in this session's own scratchpad."
+            if verdict.targets
+            else "No file output was ranked."
+        )
     result = await run_judge(
         JudgeBrief(
             tool=tool_name,
             call_text=command,
+            complete_bash=tool_name == "bash",
             flagged=targets,
-            policy=rule.body if rule else "",
-            question=rule.question if rule else "",
+            # The built-in deletion policy and the agent's intent may both be
+            # clipped. Neither is evidence for this complete non-file review.
+            policy=rule.body if rule and not forwarded else "",
+            question=question,
+            system=system,
             # Never ``ctx.user_request``: the trusted words are already in
             # ``case.operator_words`` (``operator_of``). In a subagent the
             # latest user row is the DELEGATING agent's brief, and passing it
             # let ``render_brief`` show it as the operator's own words (field
             # incident: child feac6b2db7a4, a parent's resume quoting a
             # remote-answered ask turned into an ALLOW).
-            intent=ctx.intent,
-            operator_words=case.operator_words,
+            intent="" if forwarded else ctx.intent,
+            operator_words=operator_words,
             excluded=case.excluded,
             target_facts=(
-                *case.facts,
-                "Scoped cleanup eligibility (fresh clean/idle/no-open-PR; "
-                "owner inventory complete): "
-                f"{sorted(eligible)!r}",
+                ()
+                if forwarded
+                else (
+                    *case.facts,
+                    "Scoped cleanup eligibility (fresh clean/idle/no-open-PR; "
+                    "owner inventory complete): "
+                    f"{sorted(eligible)!r}",
+                )
             ),
-            evidence=case.evidence.describe(),
+            evidence=() if forwarded else case.evidence.describe(),
         ),
         # The fork reads the session's history, injected text included, so it
         # only judges calls whose every target can be VERIFIED against what it
@@ -3043,6 +3169,37 @@ async def _decide_delete(
         # Neither a judge nor a stale answer can waive a new holder, unknown
         # safety state, revision or contrary ask during its deliberation.
         reason = "worktree cleanup safety or approval could not be verified"
+    elif result.allowed and forwarded:
+        # Never fall through to generic path verification: there may be zero
+        # paths to verify, even for a multi-step operation on a real target.
+        if (
+            ordinary
+            and direct
+            and result.answer == "ALLOW operator"
+            and _safe_text(direct) == direct
+        ):
+            basis = "ordinary helper action covered by the operator"
+        elif (
+            selection is not None
+            and _safe_text(selection.text) == selection.text
+            and prov.forwarded_selection(ctx.session_id, selection.ask_id) == selection
+            and _forwarded_only(verdict, ctx)
+        ):
+            if not ordinary and result.answer == f"ISOLATED-TEST ask={selection.ask_id}":
+                basis = f"isolated test action verified against ask {selection.ask_id}"
+            elif (
+                ordinary
+                and result.answer == f"ORDINARY-LOCAL ask={selection.ask_id}"
+                and prov.verified_ask(ctx.session_id, selection.ask_id) is not None
+            ):
+                basis = f"ordinary helper action covered by ask {selection.ask_id}"
+        if not basis:
+            reason = "the forwarded effects lack a matching verified operator decision"
+    elif result.allowed and any(r is CallReview.FORWARDED_HELPER for r in verdict.reasons):
+        # Mixed calls retain file review, but even a verified file citation
+        # cannot also cover an out-of-scope forwarded operation. In particular,
+        # a second LOW output must not restore the generic ALLOW path.
+        reason = "separate the forwarded action from other effects so each can be verified"
     elif result.allowed:
         # The judge's ALLOW is a CLAIM; the checkpoint verifies what it cited
         # (see ``guardrails/evidence.py``). A forked judge read the whole
@@ -3098,6 +3255,7 @@ async def _decide_delete(
             targets,
             # A verification failure after an ALLOW is a real refusal.
             no_verdict=result.no_verdict and reason == result.reason,
+            paths=bool(verdict.flagged_targets),
             worktree=worktree_flagged(verdict),
         ),
         rule=DANGEROUS_DELETE_RULE,
@@ -3238,17 +3396,7 @@ async def check_tool_call(
     logging exception message text, command args, or paths that might contain
     sensitive data (only exception type, rule/tool name, and code location).
     """
-    from local_operator.redaction_shapes import scrub_values
-    from local_operator.secrets.runtime import scrub
-    from local_operator.tools.shell_env import is_credential_shaped
-
-    values = [value for name, value in ctx.env.items() if is_credential_shaped(name)]
-    masks = credential_path_masks(ctx.env)
-
-    def redact(text: str) -> str:
-        # Paths first: the value scrubber would otherwise mask only the exact
-        # value and leave a resolved spelling or tail of it behind.
-        return scrub_values(scrub(mask_credential_paths(text, masks)), values)
+    redact = _output_redactor(ctx.env)
 
     def private(call: JudgeCall) -> JudgeCall:
         async def private_judge(system: str, prompt: str) -> str:

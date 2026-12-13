@@ -1,0 +1,4 @@
+{
+  "wire.music_upload.consent": "¿Subir “{source}” ({duration} s) a ElevenLabs a través de Radient? ElevenLabs almacena el audio y comprueba si infringe derechos de autor. La subida cuesta {amount}. Si ElevenLabs rechaza la grabación por motivos de derechos de autor, se te cobrará igualmente la mitad de la tarifa de subida ({half}). Generar música tiene un coste adicional.\n\nAl aprobar la subida, confirmas que tienes los derechos necesarios para enviar esta grabación.\nSHA-256: {digest}\nVersión de la tarifa: {version}",
+  "wire.music_upload.not_sent": "Esta subida requiere tu aprobación. No se envió ningún audio ni se te cobró nada."
+}

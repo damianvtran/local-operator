@@ -813,6 +813,16 @@ _MESSAGE_PHASE: dict[type, int] = {
     MessageEndEvent: 3,
 }
 
+# Only these raw events advance the desktop's live-message seed. They share
+# the lifetime of the socket that supplied the seed, unlike history and notices.
+_DESKTOP_LIVE_EVENTS = (
+    MessageStartEvent,
+    MessageUpdateEvent,
+    MessageEndEvent,
+    AgentStartEvent,
+    AgentEndEvent,
+)
+
 
 def _inline_attachment_references(value: Any, store: AttachmentStore) -> tuple[Any, int]:
     """Copy ``value`` with every attachment reference inlined, or ``value`` itself.
@@ -2434,6 +2444,7 @@ class AttachedSession:
                 # Children can persist a roster before the parent's first transcript
                 # row. Absence of that file must not hide independently durable spend.
                 state = await self._restore_cold_details(state)
+                state = await asyncio.to_thread(self._cold_goal, state)
             with trace.phase("install_prepare") if trace else contextlib.nullcontext():
                 # THE INSTALL'S STATE-SIZED WORK, PAID OFF THE CALLER'S LOOP. The
                 # desktop opens cold facades on the ONE serving event loop, and on
@@ -2607,6 +2618,31 @@ class AttachedSession:
         except Exception:  # noqa: BLE001 — unreadable evidence is no authority
             return ""
 
+    def _cold_goal(self, state: FrontendSessionState) -> FrontendSessionState:
+        """A no-turn correction can be newer than the last transcript checkpoint.
+
+        Follow Session._restore_goal_record: attachment text wins, the record
+        supplies the lifecycle. Neither file nor a checkpoint is a live owner.
+        """
+        from local_operator.resume import read_goal_record, read_session_attachment
+        from local_operator.session.goal import GoalState, goal_status_for
+
+        directory = self._config_dir / "sessions" / self._session_id
+        update: dict[str, Any] = {"goal_edit_revision": None, "goal_control_revision": None}
+        attachment = read_session_attachment(directory)
+        payload = read_goal_record(directory)
+        if payload is not None or (attachment and attachment.goal):
+            record = GoalState.from_payload(payload)
+            text = (attachment.goal if attachment else "") or record.text
+            update.update(
+                goal=text,
+                goal_status=goal_status_for(text, record.status),
+                goal_judge=record.judge.to_wire() if text else None,
+                goal_history=record.history_view(),
+                goal_history_truncated=False,
+            )
+        return state.model_copy(update=update)
+
     async def _restore_cold_details(self, state: FrontendSessionState) -> FrontendSessionState:
         """Fold the durable turn-end checkpoint over synthesised cold state.
 
@@ -2707,7 +2743,8 @@ class AttachedSession:
                 "conversation_title_user_set": durable.conversation_title_user_set,
                 "conversation_title_forked": durable.conversation_title_forked,
                 "goal": durable.goal,
-                # The judged-goal record rides the SAME checkpoint as the text
+                # Fallback when no sidecars remain (see _cold_goal). The
+                # judged-goal record rides the SAME checkpoint as the text
                 # above, and it has to be folded by name for the same reason
                 # everything else here is: this dict is an explicit whitelist
                 # over ``durable``, so a field left out is a field the cold
@@ -6387,6 +6424,19 @@ class AttachedSession:
         # The rejected dial's buffered suffix belongs to its refused epoch.
         # connect, initial binding and recovery all share this discard boundary.
         self._pending_frontend_updates = None
+        if self._surface == "desktop" and self._pending_observer_ids:
+            # A retry seeds the whole message from a different socket. Its
+            # suffix cannot include undelivered beats from this rejected dial.
+            # Keep already-observed backlog and independent journal work.
+            kept: list[AgentEvent[Any]] = []
+            for event in self._buffered_events:
+                if id(event) in self._pending_observer_ids and isinstance(
+                    event, _DESKTOP_LIVE_EVENTS
+                ):
+                    self._pending_observer_ids.discard(id(event))
+                else:
+                    kept.append(event)
+            self._buffered_events = kept
         if client is None:
             return
         # ``abandon`` rather than ``close``: this closure is ours, not the
@@ -7613,7 +7663,15 @@ class AttachedSession:
                     # what a later failure invalidates is the installed state,
                     # not the fact that the owner answered.
                     self._note_wire_answer()
-                    self._install_frontend(frontend.snapshot, publish=True)
+                    state = frontend.snapshot
+                    continuous = self._surface == "desktop" and self._frontend_store is not None
+                    if continuous and self._frontend_store is not None:
+                        # This is a read on the SAME socket. Its event lane never
+                        # stopped: an update buffered during the RPC may also
+                        # be in that RPC's snapshot. Keep the lane's own cut
+                        # and replay its suffix once, not both representations.
+                        state = self._frontend_store.continue_live_message(state)
+                    self._install_frontend(state, publish=True)
                     await self._load_frontend_history(frontend)
                     self._display_invalidated = (
                         self._read_state_field("history_generation")
@@ -7625,7 +7683,7 @@ class AttachedSession:
                     # spawning a second task — this is the burst bound.
                     if self._frontend_resync_pending:
                         self._display_invalidated = True
-                    self._finish_sync()
+                    self._finish_sync(continuous=continuous)
                 except BaseException:
                     # Hand the consumed debt back. ORed rather than assigned: a
                     # degraded frame that landed during the capture has already
@@ -7641,6 +7699,7 @@ class AttachedSession:
                     pending, self._pending_frontend_updates = self._pending_frontend_updates, None
                     for update in pending or ():
                         self._on_frontend_update(update.model_dump(mode="json"))
+                    self._fold_pending_desktop_messages()
                     self._ready_for_events = True
                     self._drain_buffered_events()
                     raise
@@ -8192,7 +8251,7 @@ class AttachedSession:
         # open and will be re-seeded by ``_finish_sync``.
         self._live_message_phase = {}
 
-    def _finish_sync(self) -> None:
+    def _finish_sync(self, *, continuous: bool = False) -> None:
         """Install the canonical in-flight seed before post-sync events.
 
         The seed shares the snapshot boundary with every other frontend field,
@@ -8215,6 +8274,8 @@ class AttachedSession:
         if self._frontend_store is None:
             raise RuntimeError("frontend state has not synchronized")
         for data in self._frontend_store.live_events_copy():
+            if continuous and data.get("type") in {"message_start", "message_update"}:
+                continue
             event = deserialize_event(data)
             if self._is_duplicate(event):
                 # Already painted is not the same as durable. Rebuild source
@@ -8236,7 +8297,7 @@ class AttachedSession:
         # without deep-cloning ``FrontendSessionState`` (which held the event
         # loop ~270 ms on a 2,000-job session). Nothing awaits between them, so
         # both resolve against the same installed snapshot.
-        if self._read_state_field("streaming") and not same_live_turn:
+        if self._read_state_field("streaming") and not same_live_turn and not continuous:
             seeded.insert(0, AgentStartEvent(generation=self._read_state_field("generation")))
         # Durable-before-live is the transcript's paint invariant. On
         # reconnect the buffer's head can hold the gap's HistoryDeltaEvent
@@ -8249,6 +8310,10 @@ class AttachedSession:
             self._buffered_events[insert_at], HistoryDeltaEvent
         ):
             insert_at += 1
+        # The snapshot is already installed. Only the raw suffix waiting for
+        # this bind advances its live text; replaying the synthetic start or
+        # feeding the owner's update back in would reset or double the seed.
+        self._fold_pending_desktop_messages()
         self._buffered_events[insert_at:insert_at] = seeded
         self._pending_observer_ids.update(map(id, seeded))
         self._ready_for_events = True
@@ -8922,6 +8987,19 @@ class AttachedSession:
             self._wire_attachments = store
         return store
 
+    def _fold_pending_desktop_messages(self) -> None:
+        if self._surface == "desktop":
+            for event in self._buffered_events:
+                if id(event) in self._pending_observer_ids:
+                    self._fold_desktop_message(event)
+
+    def _fold_desktop_message(self, event: AgentEvent[Any]) -> None:
+        # Existing viewers still consume the original raw event. Keep the
+        # facade's silent seed current for a second viewer joining *this*
+        # connection; no new canonical sequence or subscriber notification.
+        if self._frontend_store is not None and isinstance(event, _DESKTOP_LIVE_EVENTS):
+            self._frontend_store._fold_live_event(event)
+
     def _on_wire_event(self, data: dict[str, Any]) -> None:
         # Resolution runs FIRST, on the raw dict and ahead of validation: an
         # unresolved reference parses (the key is deliberately not a field) into
@@ -8957,6 +9035,8 @@ class AttachedSession:
         elif isinstance(event, AgentEndEvent):
             self._streaming = False
         self._track(event)
+        if self._surface == "desktop" and self._ready_for_events:
+            self._fold_desktop_message(event)
         self._emit_or_buffer(event)
 
     def _filter_known_messages(self) -> None:
@@ -11883,7 +11963,7 @@ class AttachedSession:
             raise RuntimeError("frontend state has not synchronized")
         return self._frontend_store.attention_copy()
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
         # Capture this binding; a takeover cannot redirect an old render callback.
         client = self._client
         if client is None or not client.connected or self._recovering:
@@ -11894,9 +11974,12 @@ class AttachedSession:
         # comes to look lost (agent review round 1, R4). An owner older than the
         # field sends none, so fall back to the projection -- where the caller
         # must stay inconclusive rather than report a verdict it cannot support.
-        return await client.acknowledge_attention_state(token) or dict(
-            self.frontend_state.attention
+        state = (
+            await client.acknowledge_attention_state(token, human=True)
+            if human
+            else await client.acknowledge_attention_state(token)
         )
+        return state or dict(self.frontend_state.attention)
 
     async def fork_snapshot(self, message: str = "") -> dict[str, Any]:
         """The owner serializes the copy; a viewer never raw-copies a live store."""

@@ -329,7 +329,9 @@ def build_mapped_session(
         stats["skipped"] += 1
 
     mapped.rows = [emission.row for emission in emissions]
-    if mapped.active_leaf_source_id is None:
+    # A Grok Bot replica is a bounded array, not a branch. Its last visible
+    # chat message is not evidence of a leaf (or even of the latest turn).
+    if mapped.active_leaf_source_id is None and source != "grokbot":
         mapped.active_leaf_source_id = next(
             (
                 emission.event.source_event_id

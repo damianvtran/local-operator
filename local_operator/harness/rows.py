@@ -1011,8 +1011,8 @@ def assistant_row_text(text: str) -> str:
     """What a surface paints for a ``role="assistant"`` message, or ``""``.
 
     The counterpart to :func:`user_row_text`, and it exists for the same
-    reason: THE HOSTS DO NOT AGREE on what they hand in. The TUI strips a
-    message's text at the top of its replay loop and tests the stripped
+    reason: historically the hosts disagreed on what they handed in. The
+    TUI stripped a message at the top of replay and tested the stripped
     value, so a whitespace-only turn produces NO block there. The phone
     tested ``message.text`` verbatim, and ``"   "`` is truthy — so the same
     history produced an extra EMPTY assistant row on the phone, ~8px of
@@ -1022,11 +1022,19 @@ def assistant_row_text(text: str) -> str:
     produce the same rows" is worth something; "the same rows plus one blank
     one" is a divergence with a smaller pixel budget, not an agreement.
 
-    Returning the stripped text rather than a bare truthiness verdict also
-    settles the content half: both surfaces paint the same bytes, so a
-    padded message cannot render one row indented and the other not.
+    Preserve Markdown's leading code indentation on both surfaces. Stripping
+    it would promote an example into a list item only on replay. Ordinary
+    padding and whitespace-only turns retain their historical treatment.
     """
-    return text.strip()
+    body = text.rstrip()
+    if not body or body[0] not in " \t\r\n":
+        return body
+    # Blank lines are padding; columns on the first content line are syntax.
+    body = re.sub(r"\A(?:[ \t]*(?:\r\n?|\n))+", "", body)
+    # Even one space before a list marker sets its children's content column.
+    if re.match(r"(?: {4}| {0,3}\t| {1,3}(?:[-*+]|[0-9]{1,9}[.)])[ \t])", body):
+        return body
+    return body.lstrip()
 
 
 def gate_waited_text(details: Mapping[str, Any] | None) -> str:
@@ -1842,6 +1850,39 @@ def compaction_refused_notice(details: dict[str, Any]) -> tuple[str, NoticeSever
     text = str(details.get("detail") or "compaction did not run").strip()
     severity: NoticeSeverity = "error" if text.startswith("compaction failed") else "warning"
     return text, severity
+
+
+def retained_failure_notice(state: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Return the original anchor and historical label for a displaced failure.
+
+    A provisional failure has no message to mount on a cold open. Never
+    manufacture visibility for a genuine message outside the rendered window,
+    or borrow the newer head's cause, stop state or retry affordance.
+    """
+    reply = state.get("human_unread")
+    if not state.get("unseen") or not isinstance(reply, Mapping) or reply.get("kind") != "error":
+        return None
+    from local_operator.session.attention import provisional_anchor
+
+    token = reply.get("completion_token")
+    revision = state.get("revision")
+    sequence = reply.get("sequence")
+    if not (
+        isinstance(token, str)
+        and token
+        and state.get("completion_token")
+        and token != state["completion_token"]
+        and reply.get("anchor_id") == provisional_anchor(token)
+        and reply["anchor_id"] != state.get("anchor_id")
+        and isinstance(revision, list)
+        and len(revision) == 2
+        and all(type(n) is int for n in (*revision, sequence))
+        and 0 <= revision[1] < sequence < revision[0]
+    ):
+        return None
+    from local_operator.harness.notice_copy import earlier_failure_text
+
+    return reply["anchor_id"], earlier_failure_text()
 
 
 def completion_notice(kind: str, reason: str = "") -> tuple[str, NoticeSeverity]:

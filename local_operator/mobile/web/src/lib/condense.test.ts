@@ -616,7 +616,7 @@ const WIRE: Record<string, WireToken> = {
 	Bi: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "team_bridge_message" }),
 	X: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "monitor_prompt" }),
 	Q: (id) =>
-		wireEntry({ id, kind: "notice", text: "t", custom_type: "session_model_switch" }),
+		wireEntry({ id, kind: "notice", text: "t", custom_type: "session_mcp_recovery" }),
 	I: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "session_incident" }),
 	M: (id) =>
 		wireEntry({ id, kind: "notice", text: "n", details: { severity: "error" }, terminal: true }),
@@ -626,19 +626,74 @@ const WIRE: Record<string, WireToken> = {
 };
 
 it("keeps only genuine dialogue and notices in older relay frames and history", () => {
-	const marker = "session_mcp_unavailable";
 	const text = "[session warning] MCP server 'fixture' is unavailable";
 	const rows = [
-		wireEntry({ id: "typed", kind: "notice", custom_type: marker, text }),
+		wireEntry({ id: "typed-mcp", kind: "notice", custom_type: "session_mcp_unavailable", text }),
+		wireEntry({ id: "typed-switch", kind: "notice", custom_type: "session_model_switch", text: "[model switch] switched" }),
+		wireEntry({ id: "typed-team", kind: "notice", custom_type: "team_rederivation_notice", text: "[team] rederived" }),
 		wireEntry({ id: "quote", kind: "user", text }),
-		wireEntry({ id: "legacy", kind: "notice", details: { custom_kind: marker }, text, invocation_start: true }),
+		wireEntry({ id: "legacy-mcp", kind: "notice", details: { custom_kind: "session_mcp_unavailable" }, text, invocation_start: true }),
+		wireEntry({ id: "legacy-switch", kind: "notice", details: { custom_kind: "session_model_switch" }, text: "switched", invocation_start: true }),
+		wireEntry({ id: "legacy-team", kind: "notice", details: { custom_kind: "team_rederivation_notice" }, text: "rederived", invocation_start: true }),
+		wireEntry({ id: "recovery", kind: "notice", custom_type: "session_mcp_recovery", text: "[mcp recovery] fixture online" }),
 		wireEntry({ id: "incident", kind: "notice", custom_type: "session_incident", text }),
 		wireEntry({ id: "untyped", kind: "notice", text }),
 	];
 	const records = toCondenseRecords(rows);
-	expect(records.map((r) => r.id)).toEqual(["quote", "incident", "untyped"]);
+	expect(records.map((r) => r.id)).toEqual(["quote", "recovery", "incident", "untyped"]);
 	expect(records[1]?.invocationStart).toBeUndefined();
-	expect(composeCondensedEntries(rows, { live: false }).entries).toHaveLength(3);
+	expect(composeCondensedEntries(rows, { live: false }).entries).toHaveLength(4);
+});
+
+it("pins nonterminal attention=user_action notices outside collapsed tool groups and internal episodes", () => {
+	const actionNotice = wireEntry({
+		id: "nt-action-c2",
+		kind: "notice",
+		text: "Finish sign-in in the browser window to continue.",
+		details: { severity: "info", attention: "user_action", tool_call_id: " c2 " },
+	});
+	const terminalAction = wireEntry({
+		id: "nt-terminal",
+		kind: "notice",
+		text: "Stopped",
+		terminal: true,
+		details: { severity: "info", attention: "user_action", tool_call_id: "c2" },
+	});
+	const blankCallAction = wireEntry({
+		id: "nt-blank-call",
+		kind: "notice",
+		text: "Waiting",
+		details: { severity: "info", attention: "user_action", tool_call_id: "   " },
+	});
+	const plainNotice = wireEntry({
+		id: "nt-plain",
+		kind: "notice",
+		text: "Regular info",
+		details: { severity: "info" },
+	});
+
+	const mapped = toCondenseRecords([actionNotice, terminalAction, blankCallAction, plainNotice]);
+	expect(mapped[0]).toMatchObject({ kind: "notice", id: "nt-action-c2", userAction: { tool_call_id: "c2" } });
+	expect(staysVisibleWhileCollapsed(mapped[0])).toBe(true);
+	expect("userAction" in mapped[1]).toBe(false);
+	expect("userAction" in mapped[2]).toBe(false);
+	expect(staysVisibleWhileCollapsed(mapped[2])).toBe(false);
+	expect("userAction" in mapped[3]).toBe(false);
+	expect(staysVisibleWhileCollapsed(mapped[3])).toBe(false);
+
+	// Inside a live turn with tools (and inside a wake receipt episode), the
+	// user_action waiting instruction stays pinned as a top-level visible row.
+	const liveRows = [
+		wireEntry({ id: "w0", kind: "notice", text: "Scheduled check", custom_type: "wake_prompt" }),
+		wireTool("read", { id: "c1" }),
+		wireTool("bash", { id: "c2", tool_state: "running" }),
+		actionNotice,
+	];
+	const view = composeCondensedEntries(liveRows, { live: true, activeTurn: true });
+	const topLevelIds = view.entries
+		.filter((item): item is Extract<typeof item, { kind: "row" }> => item.kind === "row")
+		.map((item) => item.entry.id);
+	expect(topLevelIds).toContain("nt-action-c2");
 });
 
 /** The wire rows for one token line, through the mapper. */

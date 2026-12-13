@@ -102,6 +102,10 @@ export interface TranscriptEntryDetails {
 	   to read, and tinting those would spend the loudest ink in the palette
 	   on routine chrome. */
 	severity?: "info" | "warning" | "error";
+	/** Nonterminal handoff notice requiring operator action while a tool runs. */
+	attention?: "user_action";
+	/** Linked running tool call id for a transient `attention: "user_action"` notice. */
+	tool_call_id?: string;
 	/* A wake delivery, which the TUI gives its own affordance. Carried so
 	   the phone can tell a wake receipt from an arbitrary notice rather
 	   than flattening both into the same grey line. */
@@ -427,7 +431,18 @@ export interface PendingRequest {
 	approval_global_mode?: ApprovalMode | "";
 }
 
+export interface HumanUnread {
+	sequence: number;
+	completion_token: string;
+	anchor_id: string;
+	kind: NonNullable<CompletionAttention["kind"]>;
+	at_ms: number;
+}
+
 export interface CompletionAttention {
+	human_unread?: HumanUnread | null;
+	/** A pass-through human_unread alone is not a receipt capability. */
+	human_unread_supported?: boolean;
 	conversation_id: string;
 	completion_token: string | null;
 	anchor_id: string | null;
@@ -822,6 +837,13 @@ export interface SessionSummary {
 	    theirs always agree. Additive and defaulted: an older daemon omits it, and
 	    a reader must treat absence as `false`. */
 	pinned?: boolean;
+	pin_order?: number;
+	running?: boolean;
+	/** The peer attests to a queued question, not a gate or a count. */
+	pending_queued?: boolean;
+	/** Local broad receipt clock as rendered, absent on older relays. */
+	completion_revision?: [number, number];
+	background_work?: boolean;
 	conversation_name: string;
 	/** Live value, else the journal's record for a session with no attached
 	    runtime; `""` only when neither knows. */
@@ -840,6 +862,10 @@ export interface SessionSummary {
 	    POST /api/sessions/{id}/seen when the session is opened. Older daemons
 	    omit the field entirely, so readers must treat absence as false. */
 	unseen?: boolean;
+	/** Independent of broad unread. Absent on older relays, null if read. */
+	human_unread?: HumanUnread | null;
+	agent_unread_at_ms?: number;
+	ask_opened_at_ms?: number;
 	pending_kind: "approval" | "ask" | "" | null;
 	/** Outstanding queued asks on this row (design §4/§5.0), from the runtime's
 	    own count. ABSENT, never 0, while the runtime does not publish asks —
@@ -1062,6 +1088,7 @@ export interface SttCapability {
     Only `stt` is read by this build; `features` is the lifted feature-flag
     dict and stays `unknown` here so a reader cannot invent its keys. */
 export interface Capabilities {
+	human_unread?: number;
 	features?: Record<string, unknown>;
 	/** Separate routing capability: core features.i18n alone does not mean the
 	    relay app serves catalogues. Consumers must require both bits. */

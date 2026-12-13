@@ -1383,7 +1383,7 @@ def _omit_unset_usage_stamp(data: dict[str, Any]) -> dict[str, Any]:
     invisibly, until the attach frame crosses its 1 MiB socket line limit again
     (review round 1, MINOR 2).
     """
-    for field in ("at_ms", "billing_basis", "openai_service_tier", "account_ref"):
+    for field in ("at_ms", "billing_basis", "funding", "openai_service_tier", "account_ref"):
         if data.get(field) is None:
             data.pop(field, None)
     if not data.get("openai_long_context"):
@@ -1455,6 +1455,10 @@ class Usage(BaseModel):
     # Durable per-call credential provenance: a provider can serve both plan and
     # API-key traffic, so consumers cannot reconstruct this from its id later.
     billing_basis: str | None = None
+    # A finer distinction *within* a billing basis, not another price or a
+    # credit balance. Never infer the funding of historical bills from today's
+    # credentials. Absent on legacy calls and when no finer source is known.
+    funding: str | None = None
     # Opaque, non-secret id of the ACCOUNT that served this call (see
     # ``providers.account_ref``). Same legacy/unknown-means-omitted rule as
     # ``billing_basis``; never an email, org name, or raw IdP id.
@@ -2853,9 +2857,9 @@ class ToolContext(BaseModel):
     # rather than directly, which is what picks the one this host wrote.
     request_approval: ApprovalGate | None = None
     #: The session's BASE approval gate, present even under ``--yolo`` (where
-    #: ``request_approval`` is ``None`` because yolo skips the tool gate). Only
-    #: for a person-only card a tool raises itself
-    #: (``harness.approval.never_auto_approved``: the community post): every
+    #: ``request_approval`` is ``None`` because yolo skips the tool gate).
+    #: Used by tools that decide after preflight (music upload follows host
+    #: mode) and by person-only cards (e.g. the community post): every
     #: base gate routes those to a person or refuses (the TUI card, desktop
     #: serving, the yolo/tty gate, SDK ``auto()``), so handing it over lets the
     #: owner at the keyboard answer instead of the run refusing outright.
@@ -3068,6 +3072,8 @@ class ToolContext(BaseModel):
     # Music journals before paid submit so an interrupted HTTP response can be
     # replayed under the SAME idempotency key, never another purchase.
     journal_music_job: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    # A separate namespace: upload recovery may only GET, never replay its POST.
+    journal_music_reference: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     # A lifecycle predicate, not a turn snapshot: teardown stops observation
     # without authorizing upstream cancellation or discarding purchased audio.
     session_disposed: Callable[[], bool] | None = Field(default=None, exclude=True)
@@ -3435,6 +3441,10 @@ class AgentEvent(BaseModel, Generic[EventTypeT]):
     model_config = ConfigDict(extra="allow")
 
     type: EventTypeT
+
+    # Owner-local only. Relay callbacks can lag the canonical fold across a
+    # desktop bind. This position never enters the journal or wire schema.
+    _live_ordinal: int = PrivateAttr(default=0)
 
 
 class AgentStartEvent(AgentEvent[Literal["agent_start"]]):

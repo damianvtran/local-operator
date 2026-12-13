@@ -2170,6 +2170,11 @@ class NotificationStore:
         return self._read(body, (0, 0, 0, {}), "counts_and_ref_states")
 
     def session_counts(self, *, through_seq: int | None = None) -> dict[str, dict[str, int]]:
+        return self.session_facts(through_seq=through_seq)[0]
+
+    def session_facts(
+        self, *, through_seq: int | None = None
+    ) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
         """Per session: undismissed notify rows and their badge-unread subset, ONE query.
 
         WHY: the app's "Dismiss all from this conversation" header and confirm
@@ -2187,25 +2192,33 @@ class NotificationStore:
         asks are not rows here and are never counted: the reel never dismisses
         one (§2.3).
         """
+        # A notify item (even low priority) is an explicit human callout, not
+        # a completion. Use the same ownership rules as the tool budget, plus
+        # forwarded notify rows, but never a forwarded ask or parked gate.
+        agent_sql, params = self._exclude_system_keys_sql()
         sql = (
             "SELECT session_id, COUNT(*), "
             "COALESCE(SUM(CASE WHEN read_rev < revision AND priority != 'low' "
-            "THEN 1 ELSE 0 END), 0) "
-            "FROM items WHERE dismissed_at IS NULL"
+            "THEN 1 ELSE 0 END), 0), "
+            f"MAX(CASE WHEN read_rev < revision AND (({agent_sql}) OR "
+            "(key GLOB 'remote-notice:*:*:*' AND key NOT GLOB 'remote-notice:*:*:remote-ask:*')) "
+            "THEN updated_at END) FROM items WHERE dismissed_at IS NULL"
         )
-        params: list[Any] = []
         if through_seq is not None:
             sql += " AND seq <= ?"
             params.append(through_seq)
         sql += " GROUP BY session_id"
 
-        def body(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
-            return {
-                str(sid): {"undismissed": int(total), "unread": int(unread)}
-                for sid, total, unread in conn.execute(sql, params)
-            }
+        def body(conn: sqlite3.Connection) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
+            counts = {}
+            agent_unread = {}
+            for sid, total, unread, latest in conn.execute(sql, params):
+                counts[str(sid)] = {"undismissed": int(total), "unread": int(unread)}
+                if latest is not None:
+                    agent_unread[str(sid)] = int(latest)
+            return counts, agent_unread
 
-        return self._read(body, {}, "session_counts")
+        return self._read(body, ({}, {}), "session_counts")
 
     def ref_states(self, refs: Sequence[str]) -> dict[str, dict[str, Any]]:
         """Reel-side read marks for refs this store does not own (open asks)."""

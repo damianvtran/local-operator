@@ -144,6 +144,7 @@ class RadientCost:
             session_id=session_id,
             parent_session_id=parent_session_id,
             status=status,
+            funding="usage_based",
             **self.spend_kwargs(),
         )
 
@@ -329,6 +330,7 @@ def channel_record_from_cost(
         unit=(cost.unit if cost is not None and cost.unit else unit),
         amount_micro=cost.amount_micro if cost is not None else None,
         billing_basis=cost.basis if cost is not None else BASIS_NOT_TRACKED,
+        funding="usage_based" if cost is not None else None,
         cost_source=(
             "server_reported" if cost is not None and cost.amount_micro is not None else "none"
         ),

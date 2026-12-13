@@ -10,8 +10,8 @@ is PINNED at the top, the post text SCROLLS beneath it, and the keys line is
 pinned at the bottom — the header can never be scrolled away from the text it
 describes.
 
-THE RULE IT FEEDS. The legacy post view reports that the reader reached the
-end. For a credential, every wrapped row must have been visible: jumping to
+THE RULE IT FEEDS. Post and music-upload views report that the reader reached
+the end. For a credential, every wrapped row must have been visible: jumping to
 End must not hide an identifier's distinguishing middle. A body that fits
 counts on its first frame. ``ApprovalPrompt`` opens this screen instead of
 allowing an unread target. The screen itself never answers the gate: Allow
@@ -89,6 +89,9 @@ class ApprovalDetailScreen(ModalScreen[bool]):
                 self._scroll = scroll
                 yield Static(Text(self._body), id="post-view-body")
             self._hint = Static(self._hint_text(), id="post-view-hint")
+            if not self._header:
+                # A narrow screen must still show how to return to the decision.
+                self._hint.styles.height = "auto"
             yield self._hint
 
     def on_mount(self) -> None:
@@ -150,8 +153,10 @@ class ApprovalDetailScreen(ModalScreen[bool]):
 class CommunityPostScreen(ApprovalDetailScreen):
     """Keep the post's audience and authorship visible while reading its body."""
 
-    def __init__(self, card: str) -> None:
-        header, body = split_card(card)
+    def __init__(self, card: str, *, scroll_all: bool = False) -> None:
+        # Upload terms have no post delimiter. Pinning them as a header would
+        # leave an empty scroll body that wrongly appears read on the first frame.
+        header, body = ([], card.splitlines()) if scroll_all else split_card(card)
         super().__init__("\n".join(body), header="\n".join(header), require_all_rows=False)
 
 
