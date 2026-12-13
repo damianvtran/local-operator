@@ -745,7 +745,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # action and documents member/admin scopes on ``advisory_code``/``status``/
     # ``scope``/``limit`` (728 -> 791; deferred tool, well within the 8 KiB soft
     # cap; no other entry moved).
-    "guard": 791,
+    # Guard cost diagnostics: the two new personal codes in the canonical
+    # member schema move the isolated renderer from 791 to 802 tokens.
+    "guard": 802,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
