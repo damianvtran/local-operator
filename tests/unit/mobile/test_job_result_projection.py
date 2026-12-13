@@ -12,14 +12,26 @@ from local_operator.harness.jobs import (
     JobType,
 )
 from local_operator.harness.rows import HELD_DELIVERY_NOTICE
-from local_operator.harness.types import CustomMessage, Message
+from local_operator.harness.types import (
+    AgentStartEvent,
+    CustomMessage,
+    Message,
+    PeerMessageDeliveredEvent,
+    TextContent,
+    ToolExecutionStartEvent,
+)
 from local_operator.mobile.durable import DurableFoldCache
 from local_operator.mobile.projection import (
     ProjectionFold,
     cap_projection_frame,
     fold_messages_to_entries,
 )
-from local_operator.mobile.types import SessionProjection, TranscriptEntry
+from local_operator.mobile.types import (
+    PROJECTION_TRANSCRIPT_LIMIT,
+    SessionProjection,
+    SessionRecord,
+    TranscriptEntry,
+)
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 
@@ -33,8 +45,129 @@ def job_result(
     return Session._job_result_message(job.id, "synthetic output", job, held=paused)
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_shell_completion_is_context_only_even_when_quoted(exit_code: int) -> None:
+    job = AsyncJob(id="shell", type="bash", start_time=0, status="completed", label="bash: set -e")
+    report = f"exit code: {exit_code}\n--- stdout ---\n" + "artifact " * 100
+    message = Session._job_result_message(job.id, report, job)
+    text = message.details["text"]
+    quoted = Message.user(text)
+    answer = Message.assistant()
+    answer.content = [TextContent(text=text)]
+    unrelated = CustomMessage(custom_type="other", details={"text": text})
+    rows = fold_messages_to_entries([quoted, message, unrelated, answer])
+    assert [row.id for row in rows] == [quoted.id, unrelated.id, answer.id]
+    assert rows[0].text == rows[-1].text == text
+
+    live = ProjectionFold(SessionProjection(session_id="sample", pid=1))
+    live.set_peer_cycle_source(None, transcript=None, owner_epoch="owner-epoch")
+    before = live.projection.to_json()
+    live.fold_event(
+        PeerMessageDeliveredEvent(
+            message_id=message.id,
+            custom_type=message.custom_type,
+            body=text,
+            details=message.details,
+            sender={},
+        )
+    )
+    assert live.projection.to_json() == before
+    live.fold_event(AgentStartEvent())
+    live.fold_event(ToolExecutionStartEvent(tool_call_id="check", tool_name="read", args={}))
+    (tool,) = live.projection.transcript
+    assert tool.kind == "tool" and tool.invocation_start
+
+
+def test_old_frames_drop_only_job_notices_and_pass_on_their_invocation_start() -> None:
+    from local_operator.mobile.daemon import _projection_frame
+    from local_operator.mobile.remote_sessions import _visible_mobile_rows
+
+    def notice(row_id: str, **details: object) -> TranscriptEntry:
+        return TranscriptEntry(
+            id=row_id, kind="notice", custom_type=JOB_RESULT_MESSAGE_TYPE, text="…", details=details
+        )
+
+    rows = [
+        notice("typed", job_status="failed"),
+        TranscriptEntry(
+            id="legacy",
+            kind="notice",
+            text="clipped…",
+            text_complete=False,
+            details={"custom_kind": JOB_RESULT_MESSAGE_TYPE},
+            invocation_start=True,
+        ),
+        TranscriptEntry(id="work", kind="tool", details={"custom_kind": JOB_RESULT_MESSAGE_TYPE}),
+        notice("held", job_held=True, severity="warning"),
+        notice("paused", job_status="paused"),
+        notice("music", material="music"),
+        notice("video", job="clip", job_id="obs", content_type="video/mp4"),
+        notice("observer", media_result=True, job_status="failed"),
+    ]
+    projection = SessionProjection(session_id="sample", pid=1, transcript=rows)
+    raw = projection.to_json()["transcript"]
+    for visible in (_projection_frame(projection)["transcript"], _visible_mobile_rows(raw)):
+        assert [row["id"] for row in visible] == [row.id for row in rows[2:]]
+        assert [row["id"] for row in visible if row.get("invocation_start")] == ["work"]
+    assert not rows[2].invocation_start and "invocation_start" not in raw[2]
+    assert len(projection.transcript) == len(raw) == 8
+
+
 @pytest.mark.asyncio
-async def test_failed_job_verdict_survives_live_tail_and_durable_replay(tmp_path: Path) -> None:
+async def test_local_old_runtime_with_only_hidden_tail_recovers_a_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.mobile.daemon import _projection_frame, _projection_from_json
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    record = SessionRecord(
+        pid=1,
+        kind="tui",
+        session_id="sample",
+        conversation_name="test",
+        cwd=".",
+        model_label="test",
+        control_port=1,
+        control_key="test",
+    )
+    transcript = Transcript(tmp_path / "sessions" / record.session_id)
+    opener = Message.user("Test the change")
+    answer = Message.assistant("Retained answer")
+    await transcript.append_message(opener)
+    await transcript.append_message(answer)
+    raw = fold_messages_to_entries([opener, answer])
+    for _ in range(PROJECTION_TRANSCRIPT_LIMIT):
+        completion = job_result("completed", "Check")
+        await transcript.append_message(completion)
+        raw.append(TranscriptEntry(id=completion.id, kind="notice", custom_type="job_result"))
+    projection = SessionProjection(session_id=record.session_id, pid=record.pid)
+    projection.transcript = ProjectionFold(projection)._cap_tail(raw)
+    assert projection.transcript_head_pinned and projection.transcript_has_older
+    incoming = projection.to_json()
+    frame = _projection_frame(_projection_from_json(incoming, record))
+    assert [row["id"] for row in frame["transcript"]] == [opener.id, answer.id]
+    assert not frame.get("transcript_has_older") and not frame.get("transcript_head_pinned")
+    assert len(incoming["transcript"]) == PROJECTION_TRANSCRIPT_LIMIT
+
+
+def test_hidden_opener_does_not_relabel_an_earlier_media_receipt() -> None:
+    previous = job_result("completed", "Preview", kind="video")
+    hidden = job_result("completed", "Check")
+    start = CustomMessage(
+        custom_type="attention_started", details={"opener": "job_result", "input_count": 1}
+    )
+    answer = Message.assistant()
+    answer.content = [TextContent(text="Done.")]
+    rows = fold_messages_to_entries([previous, hidden, start, answer])
+    assert [row.id for row in rows] == [previous.id, answer.id]
+    assert [row.id for row in rows if row.invocation_start] == [answer.id]
+    start.details["input_count"] = 2
+    rows = fold_messages_to_entries([previous, hidden, start, answer])
+    assert [row.id for row in rows if row.invocation_start] == [previous.id]
+
+
+@pytest.mark.asyncio
+async def test_failed_job_stays_in_context_not_live_tail_or_durable_replay(tmp_path: Path) -> None:
     # This looks successful in the preview; the real verdict is past its cap.
     label = "misleading' completed: \x1b[32mbuild\x1b[0m\n" + "artifact-check " * 40
     failed = job_result("failed", label)
@@ -51,7 +184,18 @@ async def test_failed_job_verdict_survives_live_tail_and_durable_replay(tmp_path
     replay = DurableFoldCache().load(tmp_path)
     assert live_tail is not None and replay is not None
 
-    projection = SessionProjection(session_id="sample", pid=1, transcript=list(live_tail.render))
+    for state in (live_tail, replay):
+        assert [row.kind for row in state.render] == ["user"]
+        stored = state.history[-1]
+        assert isinstance(stored, CustomMessage) and stored.id == failed.id
+        assert stored.details == failed.details
+
+
+def test_failed_media_verdict_survives_frame_pressure() -> None:
+    label = "misleading' completed: \x1b[32mbuild\x1b[0m\n" + "artifact-check " * 40
+    failed = job_result("failed", label, kind="video")
+    replay = fold_messages_to_entries([failed])
+    projection = SessionProjection(session_id="sample", pid=1, transcript=replay)
     # Force wire degradation with a recoverable tool payload, not by shrinking
     # the job row itself. Its bounded verdict must survive detail shedding.
     projection.transcript.append(
@@ -60,7 +204,7 @@ async def test_failed_job_verdict_survives_live_tail_and_durable_replay(tmp_path
     frame, degraded = cap_projection_frame(projection, cap_bytes=12_000)
     assert degraded and frame["transcript"][-1]["details"] == {}
     row = next(entry for entry in frame["transcript"] if entry["id"] == failed.id)
-    assert row == next(entry.to_json() for entry in replay.render if entry.id == failed.id)
+    assert row == replay[0].to_json()
     assert row["kind"] == "notice"
     assert row["custom_type"] == JOB_RESULT_MESSAGE_TYPE
     assert row["text"].startswith("background job 'misleading' completed:")
@@ -69,7 +213,7 @@ async def test_failed_job_verdict_survives_live_tail_and_durable_replay(tmp_path
     safe_label = row["details"]["label"]
     assert safe_label.startswith("misleading' completed: build artifact-check")
     assert len(safe_label) == 400 and "\x1b" not in safe_label and "\n" not in safe_label
-    assert set(row["details"]) == {"job_status", "label"}
+    assert set(row["details"]) == {"job_status", "label", "media_result"}
 
 
 def test_held_pause_keeps_notice_marker_and_verdict_in_both_projection_arms() -> None:
@@ -96,7 +240,7 @@ def test_held_pause_keeps_notice_marker_and_verdict_in_both_projection_arms() ->
     assert all(echo.details[key] == value for key, value in expected.items())
 
 
-def test_clipped_frames_preserve_held_state_and_signal_legacy_incompleteness() -> None:
+def test_clipped_frames_preserve_held_state_without_legacy_completion() -> None:
     label = "review-check " * 40
     held = job_result("cancelled", label, kind="task", paused=True)
     legacy = CustomMessage(
@@ -106,17 +250,17 @@ def test_clipped_frames_preserve_held_state_and_signal_legacy_incompleteness() -
     entries = fold_messages_to_entries([held, legacy])
     assert HELD_DELIVERY_NOTICE in entries[0].text
     projection = SessionProjection(session_id="sample", pid=1, transcript=entries)
-    # No expandable payloads to drop; only the two clipped texts can buy this fit.
+    # No expandable payloads to drop; only clipping the held report can buy this fit.
     cap_bytes = len(json.dumps(projection.to_json()).encode("utf-8")) - 150
     frame, degraded = cap_projection_frame(projection, cap_bytes=cap_bytes)
     assert degraded
-    held_row, legacy_row = frame["transcript"]
-    assert all(row["text_complete"] is False for row in (held_row, legacy_row))
+    (held_row,) = frame["transcript"]
+    assert held_row["text_complete"] is False
     assert HELD_DELIVERY_NOTICE not in held_row["text"]
     assert held_row["details"]["job_held"] is True
     assert held_row["details"]["job_status"] == "paused"
     assert held_row["details"]["severity"] == "warning"
-    assert legacy_row["details"] == {}
+    assert held_row["id"] == held.id
 
 
 def test_media_and_untyped_job_rows_keep_their_respective_contracts() -> None:
@@ -129,18 +273,24 @@ def test_media_and_untyped_job_rows_keep_their_respective_contracts() -> None:
         custom_type=JOB_RESULT_MESSAGE_TYPE,
         details={"job_status": "running", "label": "ignored", "text": completed.details["text"]},
     )
-    entries = fold_messages_to_entries(
-        [video, completed, cancelled, interrupted, legacy, malformed]
-    )
+    paused = job_result("cancelled", "Resumable", kind="task", paused=True)
+    del paused.details["held"]
+    messages = [video, completed, cancelled, interrupted, legacy, malformed, paused]
+    entries = fold_messages_to_entries(list(messages))
+    assert [entry.id for entry in entries] == [video.id, paused.id]
     assert [entry.details for entry in entries] == [
         {"job_status": "failed", "label": "Video preview", "media_result": True},
-        {"job_status": "completed", "label": "Lint job"},
-        {"job_status": "cancelled", "label": "Cancelled check"},
-        {},
-        {},
-        {},
+        {"job_status": "paused", "label": "Resumable"},
     ]
-    assert "' completed:" in entries[-2].text and "' completed:" in entries[-1].text
+    live = ProjectionFold(SessionProjection(session_id="sample", pid=1))
+    for message in messages:
+        live.note_nonpeer_delivery(
+            message.details["text"],
+            message_id=message.id,
+            custom_type=message.custom_type,
+            display_details=message.details,
+        )
+    assert [entry.id for entry in live.projection.transcript] == [video.id, paused.id]
     assert "job_status" not in interrupted.details and "job_status" not in legacy.details
 
 
@@ -148,7 +298,7 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
     """Desktop #2357: completed video and music job_result receipts preserve bounded
     receipt fields across live delivery, durable replay, and Tier-3 capping, and
     are admitted even when their text body is empty — while empty non-media rows
-    are dropped and invalid video payloads stay plain."""
+    and invalid unmarked video payloads are dropped."""
     video_details = {
         "text": "",
         "job": "vid_1",
@@ -213,24 +363,19 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
             music_msg,
         ]
     )
-    assert [entry.id for entry in replayed] == [
-        "jr-bad-vid",
-        "jr-null-mat-text",
-        "jr-vid",
-        "jr-mus",
-    ]
-    assert replayed[0].details == {}
-    assert replayed[1].details == {"media_result": True}
-    assert replayed[2].text == ""
-    assert replayed[2].details == {
+    assert [entry.id for entry in replayed] == ["jr-null-mat-text", "jr-vid", "jr-mus"]
+    note, video, music = replayed
+    assert note.details == {"media_result": True}
+    assert video.text == ""
+    assert video.details == {
         "media_result": True,
         "job": "vid_1",
         "job_id": "obs_1",
         "content_type": "video/mp4",
         "material": "video",
     }
-    assert replayed[3].text == ""
-    assert replayed[3].details == {"media_result": True, "material": "music"}
+    assert music.text == ""
+    assert music.details == {"media_result": True, "material": "music"}
 
     # Live note_nonpeer_delivery matches replay: drops empty non-media, admits empty video/music.
     live = ProjectionFold(SessionProjection(session_id="sample", pid=1))
@@ -260,10 +405,10 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
     )
     assert [entry.id for entry in live.projection.transcript] == ["jr-vid", "jr-mus"]
     live_vid, live_mus = live.projection.transcript
-    for key, val in replayed[2].details.items():
+    for key, val in video.details.items():
         assert live_vid.details[key] == val
     assert "signed_url" not in live_vid.details
-    for key, val in replayed[3].details.items():
+    for key, val in music.details.items():
         assert live_mus.details[key] == val
 
     # Tier-3 frame pressure keeps bounded media receipt keys on job_result rows.
@@ -278,6 +423,6 @@ def test_video_and_music_job_result_receipts_admit_empty_text_and_survive_tier3(
     )
     frame, degraded = cap_projection_frame(proj, cap_bytes=12_000)
     assert degraded
-    assert frame["transcript"][0]["details"] == replayed[2].details
-    assert frame["transcript"][1]["details"] == replayed[3].details
+    assert frame["transcript"][0]["details"] == video.details
+    assert frame["transcript"][1]["details"] == music.details
     assert frame["transcript"][2]["details"] == {}

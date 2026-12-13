@@ -145,8 +145,9 @@ def _older_owner_rows(marker: str = _MARKER) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("journal", [False, True])
 @pytest.mark.parametrize("receipt_bound", [False, True])
+@pytest.mark.parametrize("marker", [_MARKER, "job_result"])
 def test_http_peer_history_crosses_hidden_pages_with_owner_auth(
-    tmp_path, monkeypatch, journal, receipt_bound
+    tmp_path, monkeypatch, journal, receipt_bound, marker
 ):
     from local_operator.network import relay, store
     from local_operator.notification_claims import (
@@ -171,7 +172,7 @@ def test_http_peer_history_crosses_hidden_pages_with_owner_auth(
         )
     record = object()
     monkeypatch.setattr(store, "find_own_relay", lambda _root: record)
-    rows = _older_owner_rows()
+    rows = _older_owner_rows(marker)
     calls = []
     fault = None
 
@@ -252,7 +253,7 @@ def test_http_peer_history_crosses_hidden_pages_with_owner_auth(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query", [b"", b"tail=20&delta=1&have="])
-@pytest.mark.parametrize("marker", [_MARKER, "session_model_switch"])
+@pytest.mark.parametrize("marker", [_MARKER, "session_model_switch", "job_result"])
 async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypatch, query, marker):
     import json
     from types import SimpleNamespace

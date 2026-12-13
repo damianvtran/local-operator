@@ -3885,8 +3885,41 @@ def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> Sessio
     """The daemon's rebuild seam: the shared wire-types rebuild, plus the
     opening-user-message pin (a DAEMON-side repair for older sessions — see
     :func:`_pin_opening_user_message`), which no other consumer wants."""
+    from local_operator.mobile.projection import (
+        has_hidden_job_result,
+        visible_projected_rows,
+    )
     from local_operator.mobile.types import _projection_from_json as _rebuild
 
+    # A pre-upgrade runtime can fill its entire capped tail with job reports.
+    # A pinned opener alone cannot page into that gap. Use the same raw cursor
+    # and budget as an older mesh owner, here on the local dial's worker thread
+    # (never read the journal on the event loop or for a forwarded session).
+    rows = data.get("transcript")
+    if (
+        data.get("transcript_has_older")
+        and data.get("session_id") == record.session_id
+        and isinstance(rows, list)
+        and has_hidden_job_result(rows)
+    ):
+        from local_operator.mobile.remote_sessions import (
+            _legacy_seed_anchor,
+            _splice_seed_history,
+        )
+
+        visible = visible_projected_rows(rows)
+        anchor = _legacy_seed_anchor(rows, visible, head_pinned=data.get("transcript_head_pinned"))
+        if anchor is not None:
+            page, more = _history_page(
+                record.session_id, anchor.before, anchor.limit, durable_only=False
+            )
+            if page:
+                data = _splice_seed_history(
+                    {**data, "transcript": visible},
+                    _history_response(page, more),
+                    pinned=anchor.pinned,
+                    limit=anchor.limit,
+                )
     projection = _rebuild(data, record)
     _pin_opening_user_message(projection, record)
     return projection
@@ -4009,7 +4042,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     from local_operator.harness.rows import completion_notice, retained_failure_notice
     from local_operator.mobile.projection import (
         cap_projection_frame,
-        is_internal_projected_notice,
+        visible_projected_rows,
     )
     from local_operator.mobile.types import TranscriptEntry, advance_received_age
 
@@ -4027,15 +4060,9 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     # existed. Put the same display filter on its way out, before frame budgeting
     # and SSE digesting, without changing the retained upstream projection.
     historical = None if projection.streaming else retained_failure_notice(projection.attention)
-    visible = []
-    for row in projection.transcript:
-        if is_internal_projected_notice(row.kind, row.custom_type, row.details):
-            continue
-        visible.append(row)
-        # Deduplicate on the existing frame pass. A live row with this identity
-        # already represents the failure; never search durable history for it.
-        if historical is not None and row.id == historical[0]:
-            historical = None
+    visible = visible_projected_rows(projection.transcript)
+    if historical is not None and any(row.id == historical[0] for row in visible):
+        historical = None
     if historical is not None:
         earlier_anchor, label = historical
         visible.append(

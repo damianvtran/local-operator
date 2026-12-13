@@ -440,16 +440,9 @@ async def async_mesh_read(
 
 
 def _visible_mobile_rows(rows: list[Any]) -> list[Any]:
-    from local_operator.mobile.projection import is_internal_projected_notice
+    from local_operator.mobile.projection import visible_projected_rows
 
-    return [
-        row
-        for row in rows
-        if not isinstance(row, dict)
-        or not is_internal_projected_notice(
-            row.get("kind"), row.get("custom_type"), row.get("details")
-        )
-    ]
+    return visible_projected_rows(rows)
 
 
 class _UnprovenSeedCursor(Exception):

@@ -30,6 +30,7 @@ import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from local_operator.ansi import sanitize_prompt_line
@@ -837,6 +838,31 @@ def _is_video_receipt_details(source: Any) -> bool:
 
 def _has_media_job_result_receipt(source: Mapping[str, Any] | None) -> bool:
     return _is_music_receipt_details(source) or _is_video_receipt_details(source)
+
+
+def _is_internal_job_result(details: Any, *, projected: bool = False) -> bool:
+    """Job reports are agent context on mobile, not chat. Never parse the preview.
+
+    Media deliveries (even failed observers) and actionable holds/pauses still
+    belong on screen. An older runtime may already have projected a hold into a
+    warning or validated a music receipt and discarded the track list.
+    """
+    if not isinstance(details, Mapping):
+        return True
+    return not (
+        details.get("held") is True
+        or details.get("job_status") == "paused"
+        or details.get("media_result") is True
+        or _has_media_job_result_receipt(details)
+        or (
+            projected
+            and (
+                details.get("job_held") is True
+                or details.get("severity") == "warning"
+                or details.get("material") == "music"
+            )
+        )
+    )
 
 
 def _video_status_result_details(raw: Any) -> dict[str, Any] | None:
@@ -2543,27 +2569,23 @@ def _is_mobile_invocation_start_candidate(entry: TranscriptEntry) -> bool:
 
 
 def _stamp_preceding_mobile_job_result(
-    entries: list[TranscriptEntry], *, max_back: int = 1
+    entries: list[TranscriptEntry], inputs: Sequence[AgentMessage]
 ) -> bool:
-    """Stamp the earliest contiguous preceding ``job_result`` notice (bounded by ``max_back``)."""
-    limit = max(1, max_back)
+    """Count raw inputs, not rows: a hidden result must not claim an older receipt."""
     idx = len(entries) - 1
-    target: int | None = None
-    steps = 0
-    while idx >= 0 and steps < limit:
-        row = entries[idx]
-        if (
-            row.kind != "notice"
-            or (row.custom_type or str(row.details.get("custom_kind") or "")) != "job_result"
-            or row.invocation_start
-        ):
+    target: TranscriptEntry | None = None
+    for message in reversed(inputs):
+        if not isinstance(message, CustomMessage) or message.custom_type != JOB_RESULT_MESSAGE_TYPE:
             break
-        target = idx
+        if idx < 0 or entries[idx].id != message.id:
+            continue  # No visible receipt for this input.
+        if entries[idx].invocation_start:
+            break
+        target = entries[idx]
         idx -= 1
-        steps += 1
     if target is None:
         return False
-    entries[target].invocation_start = True
+    target.invocation_start = True
     return True
 
 
@@ -2647,7 +2669,7 @@ def fold_messages_to_entries(
             pending_invocation_start = False
         entries.append(row)
 
-    for message in history:
+    for index, message in enumerate(history):
         if is_preserved_replay(message):
             # A COMPACTION'S CARRIED COPY, not a transcript row (operator report
             # 2026-11-23). The newest marker's ``preserved_user_turns`` — and the
@@ -2688,7 +2710,7 @@ def fold_messages_to_entries(
                     else 1
                 )
                 if opener == "job_result" and _stamp_preceding_mobile_job_result(
-                    entries, max_back=count
+                    entries, history[max(0, index - count) : index]
                 ):
                     pending_invocation_start = False
                 else:
@@ -2926,10 +2948,11 @@ def fold_messages_to_entries(
                 )
                 continue
             if message.custom_type == JOB_RESULT_MESSAGE_TYPE:
-                # A result is journaled even for live delivery. This fold serves
-                # both the live history tail and replay, so both use the producer's
-                # verdict, never the notice preview (its cap can cut the verdict).
+                # Do this AFTER arming any journal invocation boundary: the
+                # first visible work row inherits the hidden opener's stamp.
                 source = message.details or {}
+                if _is_internal_job_result(source):
+                    continue
                 text, details = _job_result_notice(_message_text(message), source)
                 if text.strip() or _has_media_job_result_receipt(source):
                     _emit(
@@ -3372,11 +3395,78 @@ def bind_owner_identity(
     return cast(Callable[[], None], subscribe(on_update, internal=True))
 
 
+def _projected_notice_type(kind: Any, custom_type: Any, details: Any) -> str | None:
+    if kind != "notice":
+        return None
+    if not custom_type and isinstance(details, dict):
+        custom_type = details.get("custom_kind")
+    return custom_type if isinstance(custom_type, str) else None
+
+
 def is_internal_projected_notice(kind: Any, custom_type: Any, details: Any) -> bool:
     """Recognize an internal notice on both current and legacy relay frames."""
-    return kind == "notice" and is_internal_transcript_notice(
-        custom_type or (details.get("custom_kind") if isinstance(details, dict) else None)
+    notice = _projected_notice_type(kind, custom_type, details)
+    if notice == JOB_RESULT_MESSAGE_TYPE:
+        return _is_internal_job_result(details, projected=True)
+    return notice is not None and is_internal_transcript_notice(notice)
+
+
+def has_hidden_job_result(rows: Sequence[Any]) -> bool:
+    """Only pre-upgrade windows with suppressed reports need local cursor repair."""
+    return any(
+        isinstance(row, dict)
+        and _projected_notice_type(row.get("kind"), row.get("custom_type"), row.get("details"))
+        == JOB_RESULT_MESSAGE_TYPE
+        and _is_internal_job_result(row.get("details"), projected=True)
+        for row in rows
     )
+
+
+def visible_projected_rows(rows: Sequence[Any]) -> list[Any]:
+    """Filter old runtime entries and serialized owner pages before budgeting.
+
+    Unlike bookkeeping, a hidden job report can open an invocation. Carry its
+    boundary to visible work just as the journal fold does, without changing
+    the upstream frame other viewers still hold.
+    """
+    visible = []
+    pending = False
+    for row in rows:
+        fields = vars(row) if isinstance(row, TranscriptEntry) else row
+        if not isinstance(fields, dict):
+            visible.append(row)
+            continue
+        kind, details = fields.get("kind"), fields.get("details")
+        custom_type = fields.get("custom_type")
+        if is_internal_projected_notice(kind, custom_type, details):
+            if (
+                fields.get("invocation_start") is True
+                and _projected_notice_type(kind, custom_type, details) == JOB_RESULT_MESSAGE_TYPE
+            ):
+                pending = True
+            continue
+        if pending:
+            # Only interpret fields used by the invocation rules. Preserve all
+            # unknown wire fields on the forwarded row across version skew.
+            entry = TranscriptEntry(
+                id="",
+                kind=fields.get("kind", "notice"),
+                custom_type=custom_type or "",
+                details=details if isinstance(details, dict) else {},
+                text=str(fields.get("text") or ""),
+                terminal=fields.get("terminal") is True,
+            )
+            if _is_mobile_invocation_user_clear(entry):
+                pending = False
+            elif _is_mobile_invocation_start_candidate(entry):
+                row = (
+                    replace(row, invocation_start=True)
+                    if isinstance(row, TranscriptEntry)
+                    else {**fields, "invocation_start": True}
+                )
+                pending = False
+        visible.append(row)
+    return visible
 
 
 _EPHEMERAL_NESTED_TOOL_CALL_RE = re.compile(r"^(.+):([0-9a-f]{32})\Z")
@@ -3752,7 +3842,12 @@ class ProjectionFold:
         # Typed context metadata is invisible, including to the peer grouping
         # state machine. In particular it must not reset a pending peer cycle.
         if isinstance(event, PeerMessageDeliveredEvent) and (
-            event.custom_type == "session_state" or is_internal_transcript_notice(event.custom_type)
+            event.custom_type == "session_state"
+            or is_internal_transcript_notice(event.custom_type)
+            or (
+                event.custom_type == JOB_RESULT_MESSAGE_TYPE
+                and _is_internal_job_result(event.details)
+            )
         ):
             return
         self._fold_event(event)
@@ -4517,6 +4612,7 @@ class ProjectionFold:
         if (
             custom_type == "session_state"
             or is_internal_transcript_notice(custom_type)
+            or (custom_type == JOB_RESULT_MESSAGE_TYPE and _is_internal_job_result(display_details))
             or cross_session_hidden()
         ):
             return

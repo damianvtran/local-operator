@@ -4988,9 +4988,9 @@ def test_a_held_child_report_and_a_delivered_one_do_not_read_alike_on_the_phone(
         entries = fold_messages_to_entries(
             [row("qa-r2", report, held=True), row("rev-r6", report, held=False)]
         )
-        held, delivered = entries
+        (held,) = entries
 
-        assert held.kind == "notice" and delivered.kind == "notice"
+        assert held.kind == "notice" and held.details["job_held"] is True
         assert (
             held.details.get("severity") == "warning"
         ), f"the held row takes the tier the shared decision gives it (len={length})"
@@ -5000,11 +5000,8 @@ def test_a_held_child_report_and_a_delivered_one_do_not_read_alike_on_the_phone(
             f"the arrival sentence was cut away at {length} characters of report: "
             f"{held.text[-120:]!r}"
         )
-        # ...and therefore the two rows are never byte-identical.
-        assert (
-            held.text != delivered.text
-        ), f"a held row must never fold identical to a delivered one (len={length})"
-        assert marker not in delivered.text
+        # Only the actionable held warning survives; the delivered twin is context.
+        assert "qa-r2" in held.text and "rev-r6" not in held.text
 
 
 def test_set_spend_context_assigns_every_field_and_never_skips_a_none() -> None:
