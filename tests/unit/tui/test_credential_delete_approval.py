@@ -17,7 +17,10 @@ from local_operator.i18n import catalogues
 from local_operator.mobile.attach_client import AttachClient
 from local_operator.paths import CONFIG_DIR_ENV
 from local_operator.secrets.access import open_store
-from local_operator.session.errors import ApprovalDetailReviewRequired, OperatorAuthorityRequired
+from local_operator.session.errors import (
+    ApprovalDetailReviewRequired,
+    OperatorAuthorityRequired,
+)
 from local_operator.tools.secret_tool import execute_secret
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.approval import ApprovalPrompt
@@ -167,9 +170,10 @@ async def test_attached_approval_acknowledges_only_the_settled_gate(
             with pytest.raises(ApprovalDetailReviewRequired) as refusal:
                 await owner.approval_answer(request_id, True)
             namespace = "wire.errors.approval"
-            assert str(refusal.value) == catalogues.load_catalogue(locale, namespace)[
-                f"{namespace}.review_in_terminal"
-            ]
+            assert (
+                str(refusal.value)
+                == catalogues.load_catalogue(locale, namespace)[f"{namespace}.review_in_terminal"]
+            )
             await _settle(pilot)
             assert session.frontend_state.pending_gate == parked
             view = app.screen
