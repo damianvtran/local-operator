@@ -26,6 +26,7 @@ from local_operator.server.routes.desktop_sessions import (
     receipts,
     reply,
 )
+from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
 from local_operator.session.errors import (
     LEGACY_ASIDE_ADOPT_BUSY,
     AsideAdoptRefused,
@@ -493,34 +494,35 @@ async def _side_operation(
     body: SideRequest,
     request: Request,
     *,
+    bridge: DesktopSessionBridge,
     operation: Literal["snapshot", "promote"],
 ):
-    async with errors(request), host(request).session(session_id) as bridge:
+    # Each endpoint owns its bridge lease so the retirement inventory can
+    # verify every route that must refuse before claiming a receipt.
+    async def execute():
+        if getattr(bridge, "remote_row", None) is not None:
+            raise HTTPException(409, _wd.side_conversation_unavailable().envelope())
+        assert bridge.remote is not None
+        await bridge.remote.bind_runtime()
+        result = await bridge.remote.route_shared_slash("desktop_side_" + operation, "")
+        data = result.get("data") if isinstance(result, dict) else None
+        expected = "side_snapshot" if operation == "snapshot" else "side_promoted"
+        if (
+            not isinstance(data, dict)
+            or data.get("type") != expected
+            or not data.get("session_id")
+            or (operation == "snapshot" and data.get("parent_id") != session_id)
+            or (operation == "snapshot" and data["session_id"] == session_id)
+            or (operation == "promote" and data["session_id"] != session_id)
+        ):
+            raise HTTPException(409, _wd.side_conversation_unavailable().envelope())
+        return {"data": data}
 
-        async def execute():
-            if getattr(bridge, "remote_row", None) is not None:
-                raise HTTPException(409, _wd.side_conversation_unavailable().envelope())
-            assert bridge.remote is not None
-            await bridge.remote.bind_runtime()
-            result = await bridge.remote.route_shared_slash("desktop_side_" + operation, "")
-            data = result.get("data") if isinstance(result, dict) else None
-            expected = "side_snapshot" if operation == "snapshot" else "side_promoted"
-            if (
-                not isinstance(data, dict)
-                or data.get("type") != expected
-                or not data.get("session_id")
-                or (operation == "snapshot" and data.get("parent_id") != session_id)
-                or (operation == "snapshot" and data["session_id"] == session_id)
-                or (operation == "promote" and data["session_id"] != session_id)
-            ):
-                raise HTTPException(409, _wd.side_conversation_unavailable().envelope())
-            return {"data": data}
-
-        return reply(
-            await receipts(request).run(
-                f"{session_id}:side:{operation}:{body.request_id}", body.model_dump(), execute
-            )
+    return reply(
+        await receipts(request).run(
+            f"{session_id}:side:{operation}:{body.request_id}", body.model_dump(), execute
         )
+    )
 
 
 @router.post(
@@ -529,7 +531,8 @@ async def _side_operation(
 async def create_side_conversation(session_id: str, body: SideRequest, request: Request):
     # Admission stays on the child's existing /messages route. A failed first
     # send is retryable there, never by forking a second child.
-    return await _side_operation(session_id, body, request, operation="snapshot")
+    async with errors(request), host(request).session(session_id) as bridge:
+        return await _side_operation(session_id, body, request, bridge=bridge, operation="snapshot")
 
 
 @router.post(
@@ -537,7 +540,8 @@ async def create_side_conversation(session_id: str, body: SideRequest, request: 
     response_model=CRUDResponse[Result],
 )
 async def promote_side_conversation(session_id: str, body: SideRequest, request: Request):
-    return await _side_operation(session_id, body, request, operation="promote")
+    async with errors(request), host(request).session(session_id) as bridge:
+        return await _side_operation(session_id, body, request, bridge=bridge, operation="promote")
 
 
 @router.post("/v1/desktop/sessions/{session_id}/fork", response_model=CRUDResponse[Result])
