@@ -13,18 +13,27 @@ import json
 import math
 import os
 import re
+import stat
+import threading
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Final, NoReturn
 
 from local_operator.harness_import import store
-from local_operator.harness_import.sources.base import UnsupportedBody, parse_ts
+from local_operator.harness_import.sources.base import (
+    UnsupportedBody,
+    decode_cursor,
+    encode_cursor,
+    matches_query,
+    parse_ts,
+)
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
     Availability,
     MemoryRecord,
+    SessionPage,
     SourceEvent,
     SourceInfo,
     SourceSession,
@@ -98,6 +107,66 @@ def _validate_json_strings(value: object) -> None:
             _validate_json_strings(item)
 
 
+def _parse_step_line(raw: bytes, line: int, seen: set[int]) -> _Step | None:
+    if len(raw) > store.MAX_LINE_BYTES:
+        raise UnsupportedBody(f"antigravity_transcript_exceeds_import_cap: line {line}")
+    if not raw.strip():
+        return None
+    try:
+        record = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=_invalid_json_constant,
+            parse_float=_finite_json_float,
+        )
+        # Strict UTF-8 rejects raw surrogates; json.loads can only emit an
+        # unpaired UTF-16 surrogate when the raw bytes contain a \ud/\uD escape.
+        if b"\\ud" in raw or b"\\uD" in raw:
+            _validate_json_strings(record)
+    except (ValueError, RecursionError) as exc:
+        raise UnsupportedBody(f"antigravity_malformed_json: line {line}") from exc
+    if not isinstance(record, dict):
+        raise UnsupportedBody(f"antigravity_unsupported_record: line {line}")
+    index, kind = record.get("step_index"), record.get("type")
+    if (
+        type(index) is not int
+        or index < 0
+        or not isinstance(kind, str)
+        or kind not in _RECORD_SOURCE
+        or record.get("source") != _RECORD_SOURCE[kind]
+    ):
+        raise UnsupportedBody(f"antigravity_unsupported_record: line {line}")
+    if index in seen:
+        raise UnsupportedBody(f"antigravity_duplicate_step_index: line {line}")
+    seen.add(index)
+    created, content, status, error, thinking = (
+        record.get(field, "") for field in ("created_at", "content", "status", "error", "thinking")
+    )
+    calls, media = record.get("tool_calls", []), record.get("media", [])
+    if (
+        not all(isinstance(value, str) for value in (created, content, status, error, thinking))
+        or not isinstance(media, list)
+        or not isinstance(calls, list)
+        or (calls and kind != "PLANNER_RESPONSE")
+        or any(
+            not isinstance(call, dict)
+            or not isinstance(call.get("name"), str)
+            or not call["name"].strip()
+            or not isinstance(call.get("args"), dict)
+            for call in calls
+        )
+    ):
+        raise UnsupportedBody(f"antigravity_unsupported_record_fields: line {line}")
+    ts = parse_ts(created)
+    if created and (not ts or not math.isfinite(ts)):
+        raise UnsupportedBody(f"antigravity_invalid_created_at: line {line}")
+    if kind == "USER_INPUT":
+        request = _user_text(content)
+        if request is None:
+            raise UnsupportedBody(f"antigravity_ambiguous_user_envelope: line {line}")
+        content = request
+    return _Step(index, kind, ts, content, status, error, thinking, calls, bool(media))
+
+
 def _steps(handle: BinaryIO, *, observe: Callable[[bytes], None] | None = None) -> Iterator[_Step]:
     """Validate and decode only the journal, with the shared source byte bounds."""
     if os.fstat(handle.fileno()).st_size > store.MAX_SOURCE_BYTES:
@@ -110,59 +179,9 @@ def _steps(handle: BinaryIO, *, observe: Callable[[bytes], None] | None = None) 
             raise UnsupportedBody(f"antigravity_transcript_exceeds_import_cap: line {line}")
         if observe is not None:
             observe(raw)
-        if not raw.strip():
-            continue
-        try:
-            record = json.loads(
-                raw.decode("utf-8"),
-                parse_constant=_invalid_json_constant,
-                parse_float=_finite_json_float,
-            )
-            _validate_json_strings(record)
-        except (ValueError, RecursionError) as exc:
-            raise UnsupportedBody(f"antigravity_malformed_json: line {line}") from exc
-        if not isinstance(record, dict):
-            raise UnsupportedBody(f"antigravity_unsupported_record: line {line}")
-        index, kind = record.get("step_index"), record.get("type")
-        if (
-            type(index) is not int
-            or index < 0
-            or not isinstance(kind, str)
-            or kind not in _RECORD_SOURCE
-            or record.get("source") != _RECORD_SOURCE[kind]
-        ):
-            raise UnsupportedBody(f"antigravity_unsupported_record: line {line}")
-        if index in seen:
-            raise UnsupportedBody(f"antigravity_duplicate_step_index: line {line}")
-        seen.add(index)
-        created, content, status, error, thinking = (
-            record.get(field, "")
-            for field in ("created_at", "content", "status", "error", "thinking")
-        )
-        calls, media = record.get("tool_calls", []), record.get("media", [])
-        if (
-            not all(isinstance(value, str) for value in (created, content, status, error, thinking))
-            or not isinstance(media, list)
-            or not isinstance(calls, list)
-            or (calls and kind != "PLANNER_RESPONSE")
-            or any(
-                not isinstance(call, dict)
-                or not isinstance(call.get("name"), str)
-                or not call["name"].strip()
-                or not isinstance(call.get("args"), dict)
-                for call in calls
-            )
-        ):
-            raise UnsupportedBody(f"antigravity_unsupported_record_fields: line {line}")
-        ts = parse_ts(created)
-        if created and (not ts or not math.isfinite(ts)):
-            raise UnsupportedBody(f"antigravity_invalid_created_at: line {line}")
-        if kind == "USER_INPUT":
-            request = _user_text(content)
-            if request is None:
-                raise UnsupportedBody(f"antigravity_ambiguous_user_envelope: line {line}")
-            content = request
-        yield _Step(index, kind, ts, content, status, error, thinking, calls, bool(media))
+        step = _parse_step_line(raw, line, seen)
+        if step is not None:
+            yield step
     if not seen:
         raise UnsupportedBody("antigravity_empty_transcript")
 
@@ -255,6 +274,173 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
     return session
 
 
+def _verify_cached_transcript(brain: int, name: str, expected: tuple[int, ...]) -> bool:
+    """Confirm no component was swapped to a link and the journal stat is unchanged."""
+    try:
+        s1 = os.stat(f"{name}/{_LOG_DIR[0]}", dir_fd=brain, follow_symlinks=False)
+        if not stat.S_ISDIR(s1.st_mode):
+            return False
+        s2 = os.stat(f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}", dir_fd=brain, follow_symlinks=False)
+        if not stat.S_ISDIR(s2.st_mode):
+            return False
+        s3 = os.stat(
+            f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}/{_FILENAME}",
+            dir_fd=brain,
+            follow_symlinks=False,
+        )
+        return stat.S_ISREG(s3.st_mode) and _journal_state(s3) == expected
+    except OSError:
+        return False
+
+
+def _meta_bytes(key: tuple[str, str], meta: dict[str, Any]) -> int:
+    title = meta.get("title") or ""
+    warnings = meta.get("warnings") or ()
+    return (
+        len(key[0])
+        + len(key[1])
+        + len(str(title).encode("utf-8", errors="ignore"))
+        + sum(len(str(w)) for w in warnings)
+        + 128
+    )
+
+
+def _apply_browse_meta(session: SourceSession, meta: dict[str, Any]) -> SourceSession:
+    session.title = meta["title"]
+    session.created_ts = meta["created_ts"]
+    session.updated_ts = meta["updated_ts"]
+    session.message_count = meta["message_count"]
+    session.availability = meta["availability"]
+    session.warnings = list(meta["warnings"])
+    return session
+
+
+def _browse_session_from_file(
+    brain: int, name: str, session: SourceSession, status: store.BrowseStatus | None
+) -> tuple[SourceSession | None, tuple[tuple[int, ...], dict[str, Any]] | None]:
+    """Bounded head/tail browse inspection; exact counts for files <= 96 KiB."""
+    head_bytes = 65_536
+    tail_bytes = 32_768
+    extra_title_cap = 262_144
+    stamp: tuple[int, ...] | None = None
+    try:
+        with store.open_source_file(brain, name, *_LOG_DIR, name=_FILENAME) as handle:
+            info = os.fstat(handle.fileno())
+            stamp = _journal_state(info)
+            if info.st_size > store.MAX_SOURCE_BYTES:
+                raise UnsupportedBody("antigravity_transcript_exceeds_import_cap")
+            if info.st_size == 0:
+                raise UnsupportedBody("antigravity_empty_transcript")
+            head_lines, tail_lines, covered = store.read_head_tail_lines(
+                handle, file_size=info.st_size, head_bytes=head_bytes, tail_bytes=tail_bytes
+            )
+            seen: set[int] = set()
+            title_index: int | None = None
+            messages = 0
+            newest = 0.0
+            has_media = False
+            has_provenance = False
+            line_no = 0
+
+            def consume(lines: Sequence[bytes]) -> None:
+                nonlocal line_no, title_index, messages, newest, has_media, has_provenance
+                for raw in lines:
+                    line_no += 1
+                    step = _parse_step_line(raw, line_no, seen)
+                    if step is None:
+                        continue
+                    if step.ts:
+                        session.created_ts = min(session.created_ts or step.ts, step.ts)
+                        newest = max(newest, step.ts)
+                    has_media |= step.has_media
+                    has_provenance |= step.kind in _SYSTEM_STEPS
+                    if _is_message(step):
+                        messages += 1
+                        if step.kind == "USER_INPUT" and (
+                            title_index is None or step.index < title_index
+                        ):
+                            session.title = step.content
+                            title_index = step.index
+
+            consume(head_lines)
+            if not covered and title_index is None and len(head_lines) <= 2:
+                # Only peek past head_bytes when a massive leading SYSTEM_MESSAGE
+                # filled the 64 KiB head window before line-2 USER_INPUT could fit.
+                head_end = sum(len(raw) for raw in head_lines)
+                limit_end = min(extra_title_cap, info.st_size - tail_bytes)
+                if head_end < limit_end:
+                    handle.seek(head_end)
+                    extra = handle.read(limit_end - head_end)
+                    last_nl = extra.rfind(b"\n")
+                    if last_nl >= 0:
+                        for raw in extra[: last_nl + 1].splitlines(keepends=True)[:4]:
+                            line_no += 1
+                            step = _parse_step_line(raw, line_no, seen)
+                            if step is None:
+                                continue
+                            if step.ts:
+                                session.created_ts = min(session.created_ts or step.ts, step.ts)
+                                newest = max(newest, step.ts)
+                            has_media |= step.has_media
+                            has_provenance |= step.kind in _SYSTEM_STEPS
+                            if _is_message(step):
+                                messages += 1
+                                if step.kind == "USER_INPUT" and (
+                                    title_index is None or step.index < title_index
+                                ):
+                                    session.title = step.content
+                                    title_index = step.index
+                                    break
+            if not covered:
+                consume(tail_lines)
+            if not seen:
+                raise UnsupportedBody("antigravity_empty_transcript")
+            if _journal_state(os.fstat(handle.fileno())) != stamp:
+                raise UnsupportedBody("antigravity_transcript_changed_during_read")
+            session.updated_ts = newest or info.st_mtime
+            session.message_count = messages if covered else None
+            if has_media:
+                session.warnings.append("antigravity_media_omitted")
+            if covered and not messages and not has_provenance:
+                session.availability = "metadata_only"
+                session.warnings.append("antigravity_no_importable_events")
+    except FileNotFoundError:
+        session.availability = "metadata_only"
+        session.warnings.append("antigravity_transcript_missing")
+        return session, None
+    except PermissionError:
+        session.availability = "unsupported"
+        session.warnings.append("antigravity_transcript_unreadable")
+        if status is not None:
+            status.complete = False
+        return session, None
+    except UnsupportedBody as exc:
+        session.availability = "unsupported"
+        session.created_ts = 0.0
+        session.updated_ts = 0.0
+        session.title = None
+        session.message_count = None
+        session.warnings = [str(exc)]
+        if str(exc) == "antigravity_transcript_changed_during_read":
+            if status is not None:
+                status.complete = False
+            return session, None
+    except OSError:
+        # Symlink (ELOOP), FIFO, or non-regular file: skip without poisoning complete.
+        return None, None
+    if stamp is None:
+        return session, None
+    meta = {
+        "title": session.title,
+        "created_ts": session.created_ts,
+        "updated_ts": session.updated_ts,
+        "message_count": session.message_count,
+        "availability": session.availability,
+        "warnings": list(session.warnings),
+    }
+    return session, (stamp, meta)
+
+
 def _result_failed(step: _Step, name: str) -> bool:
     if step.status == "ERROR" or step.error:
         return True
@@ -273,6 +459,263 @@ def _result_failed(step: _Step, name: str) -> bool:
 class AntigravityAdapter:
     source = _SOURCE
     label = "Antigravity"
+
+    def __init__(self) -> None:
+        self._browse_lock = threading.Lock()
+        self._browse_cache: dict[tuple[str, str], tuple[tuple[int, ...], dict[str, Any]]] = {}
+        self._browse_cache_bytes = 0
+
+    def _cache_get(
+        self, key: tuple[str, str], stamp: tuple[int, ...] | None
+    ) -> dict[str, Any] | None:
+        if stamp is None:
+            return None
+        with self._browse_lock:
+            entry = self._browse_cache.get(key)
+            if entry is not None and entry[0] == stamp:
+                return entry[1]
+        return None
+
+    def _cache_evict(self, key: tuple[str, str]) -> None:
+        with self._browse_lock:
+            old = self._browse_cache.pop(key, None)
+            if old is not None:
+                self._browse_cache_bytes = max(
+                    0, self._browse_cache_bytes - _meta_bytes(key, old[1])
+                )
+
+    def _cache_put(
+        self, key: tuple[str, str], stamp: tuple[int, ...], meta: dict[str, Any]
+    ) -> None:
+        size = _meta_bytes(key, meta)
+        if size > store.MAX_LINE_BYTES:
+            return
+        with self._browse_lock:
+            old = self._browse_cache.pop(key, None)
+            if old is not None:
+                self._browse_cache_bytes = max(
+                    0, self._browse_cache_bytes - _meta_bytes(key, old[1])
+                )
+            while self._browse_cache and self._browse_cache_bytes + size > store.MAX_LINE_BYTES:
+                evicted_key = next(iter(self._browse_cache))
+                evicted_val = self._browse_cache.pop(evicted_key)
+                self._browse_cache_bytes = max(
+                    0, self._browse_cache_bytes - _meta_bytes(evicted_key, evicted_val[1])
+                )
+            self._browse_cache[key] = (stamp, meta)
+            self._browse_cache_bytes += size
+
+    def _materialize_browse(
+        self,
+        brain: int,
+        variant: str,
+        name: str,
+        path: Path,
+        stat_stamp: tuple[int, ...] | None,
+        status: store.BrowseStatus | None,
+    ) -> SourceSession | None:
+        key = (variant, name)
+        session = SourceSession(_SOURCE, f"{variant}:{name}", path)
+        cached = self._cache_get(key, stat_stamp)
+        if cached is not None and stat_stamp is not None:
+            if _verify_cached_transcript(brain, name, stat_stamp):
+                return _apply_browse_meta(session, cached)
+            self._cache_evict(key)
+        found, cacheable = _browse_session_from_file(brain, name, session, status)
+        if cacheable is not None:
+            self._cache_put(key, cacheable[0], cacheable[1])
+        return found
+
+    def browse_page(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        query: str | None = None,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+    ) -> SessionPage:
+        del include_subagents
+        cursor_key: tuple[int, str] | None = None
+        if cursor is not None:
+            ck, cid = decode_cursor(cursor)
+            cursor_key = (-ck, cid)
+        needle = (query or "").strip().lower()
+        status = status or store.BrowseStatus()
+        home = Path.home()
+        if os.scandir not in os.supports_fd:
+            status.complete = False
+            return SessionPage([], complete=False)
+
+        candidates: list[tuple[int, str, str, str, tuple[int, ...] | None]] = []
+        with ExitStack() as stack:
+            brain_fds: dict[str, int] = {}
+            for variant, product in _ROOTS.items():
+                components = (".gemini", product, "brain")
+                try:
+                    brain = stack.enter_context(store.open_source_directory(home, *components))
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    status.complete = False
+                    continue
+                brain_fds[variant] = brain
+                try:
+                    with os.scandir(brain) as entries:
+                        for entry in entries:
+                            name = entry.name
+                            if not _CONVERSATION_ID.fullmatch(name):
+                                continue
+                            try:
+                                if not entry.is_dir(follow_symlinks=False):
+                                    continue
+                            except OSError:
+                                status.complete = False
+                                continue
+                            rel_transcript = f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}/{_FILENAME}"
+                            stat_stamp: tuple[int, ...] | None = None
+                            try:
+                                st = os.stat(rel_transcript, dir_fd=brain, follow_symlinks=False)
+                            except (FileNotFoundError, NotADirectoryError, PermissionError):
+                                try:
+                                    rank_key = entry.stat(follow_symlinks=False).st_mtime_ns
+                                except OSError:
+                                    rank_key = 0
+                            except OSError:
+                                continue
+                            else:
+                                if not stat.S_ISREG(st.st_mode):
+                                    continue
+                                rank_key = st.st_mtime_ns
+                                stat_stamp = _journal_state(st)
+                            candidates.append(
+                                (rank_key, f"{variant}:{name}", variant, name, stat_stamp)
+                            )
+                except OSError:
+                    status.complete = False
+
+            candidates.sort(key=lambda item: (-item[0], item[1]))
+            matched: list[tuple[int, str, SourceSession]] = []
+            need = limit + 1 if limit is not None else None
+            for rank_key, source_id, variant, name, stat_stamp in candidates:
+                if cursor_key is not None and (-rank_key, source_id) <= cursor_key:
+                    continue
+                product = _ROOTS[variant]
+                path = home.joinpath(".gemini", product, "brain", name, *_LOG_DIR, _FILENAME)
+                found = self._materialize_browse(
+                    brain_fds[variant], variant, name, path, stat_stamp, status
+                )
+                if found is None:
+                    continue
+                if needle and not matches_query(found, needle):
+                    continue
+                matched.append((rank_key, source_id, found))
+                if need is not None and len(matched) >= need:
+                    break
+
+        has_more = False
+        next_cursor: str | None = None
+        if limit is not None and len(matched) > limit:
+            has_more = True
+            page_items = matched[:limit]
+            next_cursor = encode_cursor(page_items[-1][0], page_items[-1][1])
+        else:
+            page_items = matched
+
+        page_sessions = [row for _, _, row in page_items]
+        total_count = (
+            len(page_sessions) if (not needle and cursor is None and not has_more) else None
+        )
+        return SessionPage(
+            sessions=page_sessions,
+            complete=status.complete,
+            has_more=has_more,
+            next_cursor=next_cursor,
+            total_count=total_count,
+        )
+
+    def resolve_sessions(
+        self,
+        session_ids: Sequence[str],
+        *,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+        full_validation: bool = True,
+    ) -> list[SourceSession]:
+        del include_subagents
+        by_variant: dict[str, list[str]] = {}
+        for sid in dict.fromkeys(session_ids):
+            variant, sep, name = sid.partition(":")
+            if sep and variant in _ROOTS and _CONVERSATION_ID.fullmatch(name):
+                by_variant.setdefault(variant, []).append(name)
+        if not by_variant:
+            return []
+        home = Path.home()
+        rows: list[SourceSession] = []
+        with ExitStack() as stack:
+            for variant, names in by_variant.items():
+                product = _ROOTS[variant]
+                components = (".gemini", product, "brain")
+                try:
+                    brain = stack.enter_context(store.open_source_directory(home, *components))
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    if status is not None:
+                        status.complete = False
+                    continue
+                for name in names:
+                    try:
+                        dir_stat = os.stat(name, dir_fd=brain, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        if status is not None:
+                            status.complete = False
+                        continue
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(dir_stat.st_mode):
+                        continue
+                    path = home.joinpath(*components, name, *_LOG_DIR, _FILENAME)
+                    if full_validation:
+                        session = SourceSession(_SOURCE, f"{variant}:{name}", path)
+                        found = _session_from_file(brain, name, session)
+                        if found is not None:
+                            rows.append(found)
+                            if (
+                                status is not None
+                                and found.availability == "unsupported"
+                                and any(
+                                    w
+                                    in (
+                                        "antigravity_transcript_unreadable",
+                                        "antigravity_transcript_changed_during_read",
+                                    )
+                                    for w in found.warnings
+                                )
+                            ):
+                                status.complete = False
+                    else:
+                        rel_transcript = f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}/{_FILENAME}"
+                        stat_stamp: tuple[int, ...] | None = None
+                        try:
+                            st = os.stat(rel_transcript, dir_fd=brain, follow_symlinks=False)
+                        except (FileNotFoundError, NotADirectoryError, PermissionError):
+                            stat_stamp = None
+                        except OSError:
+                            continue
+                        else:
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
+                            stat_stamp = _journal_state(st)
+                        found = self._materialize_browse(
+                            brain, variant, name, path, stat_stamp, status
+                        )
+                        if found is not None:
+                            rows.append(found)
+        rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
+        return rows
 
     def probe(self) -> SourceInfo:
         detected, _ = self._discover(presence_only=True)

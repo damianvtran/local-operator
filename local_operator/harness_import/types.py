@@ -224,6 +224,17 @@ def display_sessions(sessions: list[SourceSession]) -> list[dict[str, Any]]:
 
 
 @dataclass(slots=True)
+class SessionPage:
+    """One paginated slice of browse sessions for a single source."""
+
+    sessions: list[SourceSession]
+    complete: bool = True
+    has_more: bool = False
+    next_cursor: str | None = None
+    total_count: int | None = None
+
+
+@dataclass(slots=True)
 class CompactionInfo:
     """Source compaction, mapped to lop's compaction payload by ``mapping``.
 

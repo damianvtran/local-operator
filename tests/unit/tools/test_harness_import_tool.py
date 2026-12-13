@@ -237,8 +237,8 @@ async def test_session_pages_reach_every_id_in_a_large_inventory(import_home, mo
         for i in reversed(range(1207))
     ]
 
-    async def inventory(_service, source, *, include_subagents=False):
-        assert source == SOURCE and include_subagents
+    async def inventory(_service, source, *, include_subagents=False, browse=False):
+        assert source == SOURCE and include_subagents and browse
         return list(rows)
 
     monkeypatch.setattr(HarnessImportService, "list_sessions", inventory)

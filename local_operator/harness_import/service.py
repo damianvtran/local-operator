@@ -40,10 +40,12 @@ from local_operator.harness_import.sources.antigravity import AntigravityAdapter
 from local_operator.harness_import.sources.base import (
     SnapshotSourceAdapter,
     SourceAdapter,
+    paginate_sessions,
 )
+from local_operator.harness_import.sources.chatgpt import ChatGPTAdapter
 from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.codex import CodexAdapter
-from local_operator.harness_import.sources.grokbot import snapshot_label
+from local_operator.harness_import.sources.grokbot import GrokBotAdapter, snapshot_label
 from local_operator.harness_import.sources.omp import PiFamilyAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
@@ -55,6 +57,7 @@ from local_operator.harness_import.types import (
     ImportResult,
     ImportWarning,
     MemoryRecord,
+    SessionPage,
     SessionResult,
     SnapshotIdentity,
     SourceInfo,
@@ -92,6 +95,46 @@ def normalise_title(text: str | None) -> str:
 def target_session_id(source: str, source_id: str) -> str:
     payload = f"lop-harness-import/v1\0{source}\0{source_id}"
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
+def _is_unpatched(adapter: SourceAdapter, method_name: str, base_cls: type) -> bool:
+    return method_name not in adapter.__dict__ and getattr(
+        type(adapter), method_name, None
+    ) is getattr(base_cls, method_name, None)
+
+
+def _source_info_from_sessions(
+    adapter: SourceAdapter,
+    sessions: Sequence[SourceSession],
+    *,
+    has_warnings: bool = False,
+) -> SourceInfo:
+    try:
+        info = adapter.probe()
+    except OSError:
+        info = SourceInfo(
+            source=adapter.source,  # type: ignore[arg-type]
+            label=getattr(adapter, "label", adapter.source),
+            root=None,
+            detected=bool(sessions or has_warnings),
+        )
+    if sessions or has_warnings:
+        info.detected = True
+    info.session_count = len(sessions)
+    found = {row.availability for row in sessions}
+    if "full" in found:
+        info.availability = "full"
+    elif "metadata_only" in found:
+        info.availability = "metadata_only"
+    elif found:
+        info.availability = "unsupported"
+    elif isinstance(adapter, AntigravityAdapter) or (
+        isinstance(adapter, ChatGPTAdapter) and not has_warnings
+    ):
+        info.availability = "full"
+    else:
+        info.availability = "unsupported"
+    return info
 
 
 class HarnessImportService:
@@ -150,6 +193,69 @@ class HarnessImportService:
         # Preserve the ordinary listing policy for all other adapters.
         return await self.list_sessions(source), []
 
+    async def browse_page(
+        self,
+        source: str,
+        *,
+        include_subagents: bool = False,
+        limit: int | None = None,
+        cursor: str | None = None,
+        query: str | None = None,
+    ) -> SessionPage:
+        """Return one paginated slice of browse sessions for ``source``."""
+        adapter = self.adapters.get(source)
+        if adapter is None:
+            raise ValueError(f"unknown import source: {source}")
+        status = store.BrowseStatus()
+        browse_fn = getattr(adapter, "browse_page", None)
+        if browse_fn is not None:
+            return await asyncio.to_thread(
+                browse_fn,
+                limit=limit,
+                cursor=cursor,
+                query=query,
+                include_subagents=include_subagents,
+                status=status,
+            )
+        sessions = await self.list_sessions(
+            source, include_subagents=include_subagents, browse=False, status=status
+        )
+        return paginate_sessions(
+            sessions,
+            limit=limit,
+            cursor=cursor,
+            query=query,
+            complete=status.complete,
+            total_if_unfiltered=len(sessions),
+        )
+
+    async def resolve_sessions(
+        self,
+        source: str,
+        session_ids: Sequence[str],
+        *,
+        include_subagents: bool = False,
+        full_validation: bool = False,
+    ) -> tuple[list[SourceSession], bool]:
+        """Resolve an explicit set of session IDs in O(K) where supported."""
+        adapter = self.adapters.get(source)
+        if adapter is None:
+            raise ValueError(f"unknown import source: {source}")
+        status = store.BrowseStatus()
+        resolve_fn = getattr(adapter, "resolve_sessions", None)
+        if resolve_fn is not None:
+            rows = await asyncio.to_thread(
+                resolve_fn,
+                session_ids,
+                include_subagents=include_subagents,
+                status=status,
+                full_validation=full_validation,
+            )
+            return rows, status.complete
+        page = await self.browse_page(source, include_subagents=include_subagents, limit=None)
+        wanted = set(session_ids)
+        return [s for s in page.sessions if s.source_id in wanted], page.complete
+
     async def list_sessions(
         self,
         source: str,
@@ -161,10 +267,11 @@ class HarnessImportService:
         adapter = self.adapters.get(source)
         if adapter is None:
             raise ValueError(f"unknown import source: {source}")
-        if browse and isinstance(adapter, ClaudeAdapter):
-            return await asyncio.to_thread(
-                adapter.browse_sessions, include_subagents=include_subagents, status=status
-            )
+        if browse:
+            page = await self.browse_page(source, include_subagents=include_subagents, limit=None)
+            if status is not None and not page.complete:
+                status.complete = False
+            return page.sessions
         if isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
             # Only archive-level failures mean records/shards could not be
@@ -201,30 +308,69 @@ class HarnessImportService:
             if adapter is None:
                 continue
             if isinstance(adapter, SnapshotSourceAdapter):
-                # Previews need identities but not event bodies. A job can ask
-                # its adapter to prepare only the approved IDs for later reads.
-                snapshot_ids = (
-                    set() if discovered is not None else (None if request.all else set(wanted))
-                )
-                scan = adapter.scan(snapshot_ids=snapshot_ids)
-                sessions = [
-                    session
-                    for session in scan.sessions
-                    if request.include_subagents or session.kind != "subagent"
-                ]
-                # A snapshot scan inventories every row. Only report per-session
-                # counts for the final selection; retain archive-wide diagnostics.
-                for warning in scan.warnings:
-                    if name == "grokbot" and warning.session_id:
-                        scoped_warnings.append(warning)
-                    else:
-                        warnings.append(warning)
-                if discovered is not None:
-                    discovered[name] = scan.info
+                if (
+                    not request.all
+                    and wanted
+                    and isinstance(adapter, (ChatGPTAdapter, GrokBotAdapter))
+                    and _is_unpatched(adapter, "scan", type(adapter))
+                ):
+                    resolve_warnings: list[ImportWarning] = []
+                    sessions = adapter.resolve_sessions(
+                        wanted,
+                        include_subagents=request.include_subagents,
+                        full_validation=True,
+                        warnings_out=resolve_warnings,
+                    )
+                    for warning in resolve_warnings:
+                        if name == "grokbot" and warning.session_id:
+                            scoped_warnings.append(warning)
+                        else:
+                            warnings.append(warning)
+                    if discovered is not None:
+                        discovered[name] = _source_info_from_sessions(
+                            adapter, sessions, has_warnings=bool(resolve_warnings)
+                        )
+                else:
+                    # Previews need identities but not event bodies. A job can ask
+                    # its adapter to prepare only the approved IDs for later reads.
+                    snapshot_ids = (
+                        set() if discovered is not None else (None if request.all else set(wanted))
+                    )
+                    scan = adapter.scan(snapshot_ids=snapshot_ids)
+                    sessions = [
+                        session
+                        for session in scan.sessions
+                        if request.include_subagents or session.kind != "subagent"
+                    ]
+                    # A snapshot scan inventories every row. Only report per-session
+                    # counts for the final selection; retain archive-wide diagnostics.
+                    for warning in scan.warnings:
+                        if name == "grokbot" and warning.session_id:
+                            scoped_warnings.append(warning)
+                        else:
+                            warnings.append(warning)
+                    if discovered is not None:
+                        discovered[name] = scan.info
             else:
-                sessions = adapter.list_sessions(include_subagents=request.include_subagents)
+                base_cls: type = (
+                    PiFamilyAdapter if isinstance(adapter, PiFamilyAdapter) else type(adapter)
+                )
+                resolve_fn = getattr(adapter, "resolve_sessions", None)
+                if (
+                    not request.all
+                    and wanted
+                    and resolve_fn is not None
+                    and _is_unpatched(adapter, "list_sessions", base_cls)
+                ):
+                    sessions = resolve_fn(
+                        wanted,
+                        include_subagents=request.include_subagents,
+                        full_validation=True,
+                    )
+                else:
+                    sessions = adapter.list_sessions(include_subagents=request.include_subagents)
                 if discovered is not None:
-                    discovered[name] = adapter.detect()
+                    discovered[name] = _source_info_from_sessions(adapter, sessions)
             if not request.all:
                 # An explicit selection may have become stale since preview.
                 # Missing IDs are outcomes to report, never a fallback to all.

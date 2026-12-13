@@ -288,6 +288,65 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [value for _, value in iter_jsonl(path)]
 
 
+def read_head_tail_lines(
+    handle: BinaryIO,
+    *,
+    file_size: int,
+    head_bytes: int = 65_536,
+    tail_bytes: int = 32_768,
+) -> tuple[list[bytes], list[bytes], bool]:
+    """Read complete head and tail lines from a seekable binary handle.
+
+    Returns ``(head_lines, tail_lines, covered_entire_file)``. Small files
+    (``file_size <= head_bytes + tail_bytes``) are read once in full so callers
+    can run exact counts without duplicate I/O. Larger files read only bounded
+    head and tail slices, dropping partial boundary lines so every returned
+    line is complete (apart from an intentionally truncated final EOF line or
+    an oversized line 1 capped at ``MAX_LINE_BYTES + 1``).
+    """
+    if file_size <= 0:
+        return [], [], True
+    if file_size <= head_bytes + tail_bytes:
+        raw = handle.read(file_size + 1)
+        if not raw:
+            return [], [], True
+        return raw.splitlines(keepends=True), [], True
+
+    head = handle.read(head_bytes)
+    head_lines: list[bytes]
+    if not head:
+        head_lines = []
+    elif b"\n" not in head:
+        # Line 1 exceeds head_bytes; extend bounded up to MAX_LINE_BYTES + 1
+        # so large leading headers/messages still parse and oversized lines are
+        # caught without unbounded reads.
+        if len(head) > MAX_LINE_BYTES:
+            head_lines = [head]
+        else:
+            remaining = MAX_LINE_BYTES - len(head) + 1
+            extra = handle.readline(remaining)
+            head_lines = [head + extra]
+    else:
+        last_nl = head.rfind(b"\n")
+        head_lines = head[: last_nl + 1].splitlines(keepends=True)
+
+    tail_start = max(0, file_size - tail_bytes)
+    handle.seek(tail_start)
+    tail = handle.read(tail_bytes + 1)
+    tail_lines: list[bytes]
+    if not tail:
+        tail_lines = []
+    else:
+        first_nl = tail.find(b"\n")
+        if first_nl < 0:
+            tail_lines = []
+        else:
+            after = tail[first_nl + 1 :]
+            tail_lines = after.splitlines(keepends=True) if after else []
+
+    return head_lines, tail_lines, False
+
+
 def stable_session_id(source: str, source_id: str, *, suffix: str = "") -> str:
     """Deterministic target id; ``suffix`` marks a copy of a changed source."""
     payload = f"lop-harness-import/v1\0{source}\0{source_id}{suffix}"

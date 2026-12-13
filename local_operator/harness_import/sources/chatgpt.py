@@ -15,9 +15,10 @@ import json
 import os
 import re
 import stat
+import threading
 from collections.abc import Iterator, Sequence, Set
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -26,13 +27,16 @@ from local_operator.harness_import import store
 from local_operator.harness_import.sources.base import (
     ArchiveScan,
     UnsupportedBody,
+    decode_cursor,
     json_object,
+    paginate_sessions,
     parse_ts,
 )
 from local_operator.harness_import.types import (
     ImportDiagnostic,
     ImportWarning,
     MemoryRecord,
+    SessionPage,
     SourceEvent,
     SourceInfo,
     SourceSession,
@@ -677,12 +681,212 @@ def _conversation(
     return session
 
 
+def _copy_session(row: SourceSession) -> SourceSession:
+    return replace(row, warnings=list(row.warnings))
+
+
+def _scan_bytes(scan: ArchiveScan) -> int:
+    return sum(
+        len(row.source_id)
+        + len(str(row.title or "").encode("utf-8", errors="ignore"))
+        + sum(len(str(w)) for w in row.warnings)
+        + 256
+        for row in scan.sessions
+    )
+
+
 class ChatGPTAdapter:
     source = "chatgpt"
 
     def __init__(self, config: Path):
         self._config = config.absolute()
         self.root = self._config.joinpath(*_INBOX)
+        self._browse_lock = threading.Lock()
+        self._browse_cache: tuple[tuple[tuple[str, _ArchiveStamp], ...], ArchiveScan] | None = None
+
+    def _scan_is_patched(self) -> bool:
+        return "scan" in self.__dict__ or type(self).scan is not ChatGPTAdapter.scan
+
+    def _inbox_stamps(self) -> tuple[tuple[str, _ArchiveStamp], ...] | None:
+        try:
+            with self._open_inbox() as inbox:
+                stamps: list[tuple[str, _ArchiveStamp]] = []
+                for name in sorted(os.listdir(inbox)):
+                    if not _ARCHIVE.fullmatch(name):
+                        continue
+                    stamps.append((name, _archive_stamp(inbox, name)))
+                return tuple(stamps)
+        except FileNotFoundError:
+            return ()
+        except (OSError, UnsupportedBody):
+            return None
+
+    def _cached_scan(self) -> ArchiveScan:
+        if self._scan_is_patched():
+            return self.scan(snapshot_ids=set())
+        stamps = self._inbox_stamps()
+        if stamps is not None:
+            with self._browse_lock:
+                cached = self._browse_cache
+                if cached is not None and cached[0] == stamps:
+                    return ArchiveScan(
+                        replace(cached[1].info),
+                        [_copy_session(s) for s in cached[1].sessions],
+                        list(cached[1].warnings),
+                    )
+        result = self.scan(snapshot_ids=set())
+        if stamps is not None and _scan_bytes(result) <= store.MAX_LINE_BYTES:
+            stored = ArchiveScan(
+                replace(result.info),
+                [_copy_session(s) for s in result.sessions],
+                list(result.warnings),
+            )
+            with self._browse_lock:
+                self._browse_cache = (stamps, stored)
+        return result
+
+    def browse_page(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        query: str | None = None,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+    ) -> SessionPage:
+        if cursor is not None:
+            decode_cursor(cursor)
+        scan = self._cached_scan()
+        complete = not any(not w.session_id for w in scan.warnings)
+        if status is not None and not complete:
+            status.complete = False
+        sessions = (
+            scan.sessions
+            if include_subagents
+            else [s for s in scan.sessions if s.kind != "subagent"]
+        )
+        return paginate_sessions(
+            sessions,
+            limit=limit,
+            cursor=cursor,
+            query=query,
+            complete=complete,
+            total_if_unfiltered=len(sessions),
+        )
+
+    def resolve_sessions(
+        self,
+        session_ids: Sequence[str],
+        *,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+        full_validation: bool = True,
+        warnings_out: list[ImportWarning] | None = None,
+    ) -> list[SourceSession]:
+        wanted = set(session_ids)
+        if not wanted:
+            return []
+        if self._scan_is_patched():
+            scan = self.scan(snapshot_ids=wanted if full_validation else set())
+            if status is not None and any(not w.session_id for w in scan.warnings):
+                status.complete = False
+            if warnings_out is not None:
+                warnings_out.extend(scan.warnings)
+            return [
+                s
+                for s in scan.sessions
+                if s.source_id in wanted and (include_subagents or s.kind != "subagent")
+            ]
+
+        if not full_validation:
+            scan = self._cached_scan()
+            if status is not None and any(not w.session_id for w in scan.warnings):
+                status.complete = False
+            if warnings_out is not None:
+                warnings_out.extend(scan.warnings)
+            return [
+                s
+                for s in scan.sessions
+                if s.source_id in wanted and (include_subagents or s.kind != "subagent")
+            ]
+
+        # full_validation=True: if browse cache stamps still match, seek directly
+        # to the K verified byte ranges instead of reparsing whole archive shards.
+        stamps = self._inbox_stamps()
+        cached_scan: ArchiveScan | None = None
+        if stamps is not None:
+            with self._browse_lock:
+                if self._browse_cache is not None and self._browse_cache[0] == stamps:
+                    cached_scan = self._browse_cache[1]
+        if cached_scan is not None:
+            matching: list[_ChatGPTSession] = [
+                s
+                for s in cached_scan.sessions
+                if isinstance(s, _ChatGPTSession)
+                and s.source_id in wanted
+                and (include_subagents or s.kind != "subagent")
+            ]
+            by_shard: dict[str, list[_ChatGPTSession]] = {}
+            for row in matching:
+                by_shard.setdefault(row.path.name, []).append(row)
+            resolved: list[SourceSession] = []
+            try:
+                with self._open_inbox() as inbox:
+                    for shard_name, shard_rows in by_shard.items():
+                        expected_stamp = shard_rows[0].archive_stamp
+                        if expected_stamp is None:
+                            raise UnsupportedBody("missing archive stamp")
+                        with _open_archive(inbox, shard_name, expected_stamp) as (handle, stamp):
+                            for row in shard_rows:
+                                if (
+                                    row.archive_stamp != stamp
+                                    or not 0 < row.record_length <= store.MAX_LINE_BYTES
+                                    or not 0 < row.record_offset <= stamp.size - row.record_length
+                                ):
+                                    raise UnsupportedBody("invalid cached range")
+                                handle.seek(row.record_offset)
+                                body = handle.read(row.record_length)
+                                if len(body) != row.record_length:
+                                    raise UnsupportedBody("truncated range")
+                                digest = hashlib.sha256(body).hexdigest()
+                                if digest != row.snapshot_digest:
+                                    raise UnsupportedBody("digest changed")
+                                raw = json_object(_decode_record(body))
+                                if _source_id(raw) != row.source_id:
+                                    raise UnsupportedBody("source_id changed")
+                                fresh = _conversation(
+                                    raw,
+                                    row.source_id,
+                                    row.path,
+                                    stamp,
+                                    row.record_offset,
+                                    row.record_length,
+                                    digest,
+                                    fingerprint=True,
+                                )
+                                for warning in row.warnings:
+                                    if warning not in fresh.warnings:
+                                        fresh.warnings.append(warning)
+                                resolved.append(fresh)
+                if status is not None and any(not w.session_id for w in cached_scan.warnings):
+                    status.complete = False
+                if warnings_out is not None:
+                    warnings_out.extend(cached_scan.warnings)
+                resolved.sort(key=lambda row: (-row.updated_ts, row.source_id))
+                return resolved
+            except (OSError, UnsupportedBody):
+                pass
+
+        scan = self.scan(snapshot_ids=wanted)
+        if status is not None and any(not w.session_id for w in scan.warnings):
+            status.complete = False
+        if warnings_out is not None:
+            warnings_out.extend(scan.warnings)
+        return [
+            s
+            for s in scan.sessions
+            if s.source_id in wanted and (include_subagents or s.kind != "subagent")
+        ]
 
     @contextmanager
     def _open_inbox(self) -> Iterator[int]:

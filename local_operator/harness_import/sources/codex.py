@@ -24,7 +24,9 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
+import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,20 +36,28 @@ from local_operator.harness_import import store
 from local_operator.harness_import.sources.base import (
     SourceAdapter,
     UnsupportedBody,
+    browse_label,
+    decode_cursor,
+    encode_cursor,
     json_list,
     json_object,
     parse_ts,
+    session_rank_key_ns,
 )
 from local_operator.harness_import.types import (
     Availability,
     CompactionInfo,
     MemoryRecord,
+    SessionPage,
     SourceEvent,
     SourceInfo,
     SourceSession,
 )
 
 MAX_RECORDS = 200_000
+_UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_META_SCAN_LINES = 64
+_SQLITE_IN_CHUNK = 500
 #: Explicit thread columns only: never ``SELECT *`` from a foreign schema.
 THREAD_COLUMNS = (
     "id",
@@ -73,21 +83,66 @@ def _database(root: Path) -> Path:
     return root / "state_5.sqlite"
 
 
-def _archived_body(root: Path, source_id: str) -> Path | None:
+def _archived_index(root: Path) -> tuple[dict[str, Path], list[Path]]:
+    """Walk ``archived_sessions`` once so thread lookups stay O(1) instead of O(N*M)."""
     archived = root / "archived_sessions"
     if not archived.is_dir():
+        return {}, []
+    files: list[Path] = []
+    for directory, _dirs, names in os.walk(archived):
+        parent = Path(directory)
+        for name in names:
+            if name.endswith((".jsonl", ".zst")):
+                candidate = parent / name
+                if candidate.is_file():
+                    files.append(candidate)
+    files.sort()
+    by_key: dict[str, Path] = {}
+    for path in files:
+        name = path.name
+        for match in _UUID_RE.findall(name):
+            by_key.setdefault(match.lower(), path)
+        stem = path.stem
+        by_key.setdefault(stem.lower(), path)
+        if stem.endswith(".jsonl"):
+            by_key.setdefault(stem[:-6].lower(), path)
+    return by_key, files
+
+
+def _archived_body_indexed(
+    index: tuple[dict[str, Path], list[Path]], source_id: str
+) -> Path | None:
+    by_key, files = index
+    if not files:
         return None
-    for path in sorted(archived.rglob(f"*{source_id}*")):
-        if path.suffix in (".jsonl", ".zst") and path.is_file():
+    direct = by_key.get(source_id.lower())
+    if direct is not None:
+        return direct
+    if _UUID_RE.fullmatch(source_id):
+        return None
+    for path in files:
+        if source_id in path.name:
             return path
     return None
 
 
-def _resolve_body(root: Path, rollout: str | None, source_id: str) -> Path | None:
+def _archived_body(root: Path, source_id: str) -> Path | None:
+    return _archived_body_indexed(_archived_index(root), source_id)
+
+
+def _resolve_body(
+    root: Path,
+    rollout: str | None,
+    source_id: str,
+    *,
+    archived_index: tuple[dict[str, Path], list[Path]] | None = None,
+) -> Path | None:
     if rollout:
         path = Path(rollout).expanduser()
         if path.exists():
             return path
+    if archived_index is not None:
+        return _archived_body_indexed(archived_index, source_id)
     return _archived_body(root, source_id)
 
 
@@ -135,7 +190,12 @@ def _source_id_from_body(path: Path) -> str:
     """
     try:
         with _text_handle(path) as handle:
-            for line in handle:
+            for _ in range(_META_SCAN_LINES):
+                line = handle.readline(store.MAX_LINE_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > store.MAX_LINE_BYTES:
+                    continue
                 try:
                     record = json.loads(line)
                 except ValueError:
@@ -286,6 +346,67 @@ def _worst_availability(rows: list[SourceSession]) -> Availability:
     return "unsupported"
 
 
+def _file_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _db_stamp(database: Path) -> tuple[tuple[int, ...] | None, ...]:
+    return (
+        _file_stamp(database),
+        _file_stamp(Path(str(database) + "-wal")),
+        _file_stamp(Path(str(database) + "-shm")),
+    )
+
+
+def _thread_to_session(
+    root: Path,
+    thread: dict[str, Any],
+    reason: str,
+    archived_index_fn: Any,
+) -> SourceSession:
+    source_id = str(thread.get("id") or "")
+    rollout = thread.get("rollout_path")
+    body: Path | None = None
+    if rollout:
+        candidate = Path(rollout).expanduser()
+        if candidate.exists():
+            body = candidate
+    if body is None:
+        body = _archived_body_indexed(archived_index_fn(), source_id)
+    availability: Availability = "full"
+    warning = ""
+    if body is None:
+        availability = "metadata_only"
+        warning = "rollout body unavailable; index metadata only"
+    elif body.stat().st_size > store.MAX_SOURCE_BYTES:
+        # Compressed size is enough for the guard: a .zst over the cap
+        # is refused BEFORE decompression (the decompressed stream is
+        # bounded again while reading).
+        availability = "unsupported"
+        warning = f"rollout exceeds the {store.MAX_SOURCE_BYTES} byte import cap"
+    elif body.suffix == ".zst" and _zstd_decoder() is None:
+        availability = "unsupported"
+        warning = _ZSTD_UNAVAILABLE
+    return SourceSession(
+        source="codex",
+        source_id=source_id,
+        path=body or Path(rollout or root),
+        title=str(thread.get("title") or "") or None,
+        cwd=str(thread.get("cwd") or "") or None,
+        created_ts=parse_ts(thread.get("created_at")),
+        updated_ts=parse_ts(thread.get("updated_at")),
+        message_count=0,
+        compaction_count=0,
+        availability=availability,
+        warnings=[item for item in (warning, reason) if item],
+        model=str(thread.get("model") or "") or None,
+    )
+
+
 class CodexAdapter(SourceAdapter):
     source = "codex"
     label = "Codex"
@@ -293,6 +414,12 @@ class CodexAdapter(SourceAdapter):
     def __init__(self, config: Path | None = None):
         self.config = Path(config) if config is not None else None
         self._thread_warning = ""
+        self._browse_lock = threading.Lock()
+        self._threads_cache: (
+            tuple[Path, tuple[tuple[int, ...] | None, ...], list[dict[str, Any]], str] | None
+        ) = None
+        self._unindexed_cache: dict[Path, tuple[tuple[int, ...], str, int, float]] = {}
+        self._unindexed_cache_bytes = 0
 
     def probe(self) -> SourceInfo:
         root = resolve_root()
@@ -324,7 +451,10 @@ class CodexAdapter(SourceAdapter):
         return info
 
     def _threads(
-        self, status: store.BrowseStatus | None = None
+        self,
+        status: store.BrowseStatus | None = None,
+        *,
+        only_ids: Sequence[str] | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
         self._thread_warning = ""
         root = resolve_root()
@@ -343,11 +473,23 @@ class CodexAdapter(SourceAdapter):
                             status.complete = False
                         self._thread_warning = "threads table missing"
                         return [], self._thread_warning
-                    rows = db.execute(
-                        "SELECT "
-                        + ",".join(THREAD_COLUMNS)
-                        + " FROM threads ORDER BY updated_at DESC"
-                    ).fetchall()
+                    cols = ",".join(THREAD_COLUMNS)
+                    if only_ids is None:
+                        rows = db.execute(
+                            f"SELECT {cols} FROM threads ORDER BY updated_at DESC"
+                        ).fetchall()
+                    else:
+                        rows = []
+                        unique_ids = list(dict.fromkeys(only_ids))
+                        for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK):
+                            chunk = unique_ids[start : start + _SQLITE_IN_CHUNK]
+                            placeholders = ",".join("?" for _ in chunk)
+                            rows.extend(
+                                db.execute(
+                                    f"SELECT {cols} FROM threads WHERE id IN ({placeholders})",
+                                    chunk,
+                                ).fetchall()
+                            )
                 finally:
                     db.close()
         except (sqlite3.Error, OSError) as exc:
@@ -358,108 +500,367 @@ class CodexAdapter(SourceAdapter):
         self._thread_warning = ""
         return [dict(zip(THREAD_COLUMNS, row, strict=False)) for row in rows], ""
 
+    def _threads_cached(
+        self, status: store.BrowseStatus | None = None
+    ) -> tuple[list[dict[str, Any]], str]:
+        root = resolve_root()
+        database = _database(root)
+        if self.config is None:
+            return [], "thread index unavailable"
+        try:
+            stamp = _db_stamp(database)
+        except OSError as exc:
+            if status is not None:
+                status.complete = False
+            self._thread_warning = f"thread index unreadable ({type(exc).__name__})"
+            return [], self._thread_warning
+        if stamp[0] is None:
+            return [], "thread index unavailable"
+        with self._browse_lock:
+            cached = self._threads_cache
+            if cached is not None and cached[0] == database and cached[1] == stamp:
+                self._thread_warning = cached[3]
+                if cached[3] and status is not None:
+                    status.complete = False
+                return cached[2], cached[3]
+        threads, reason = self._threads(status)
+        if not reason:
+            approx_bytes = sum(
+                len(str(t.get("title") or ""))
+                + len(str(t.get("rollout_path") or ""))
+                + len(str(t.get("cwd") or ""))
+                + 256
+                for t in threads
+            )
+            if approx_bytes <= store.MAX_LINE_BYTES:
+                with self._browse_lock:
+                    self._threads_cache = (database, stamp, threads, reason)
+        return threads, reason
+
+    def _cached_unindexed_id(
+        self, path: Path, stamp: tuple[int, ...], size: int, mtime: float, *, use_cache: bool
+    ) -> str:
+        if use_cache:
+            with self._browse_lock:
+                entry = self._unindexed_cache.get(path)
+                if entry is not None and entry[0] == stamp:
+                    return entry[1]
+        source_id = _source_id_from_body(path)
+        if use_cache:
+            entry_bytes = len(bytes(path)) + len(source_id) + 128
+            if entry_bytes <= store.MAX_LINE_BYTES:
+                with self._browse_lock:
+                    old = self._unindexed_cache.pop(path, None)
+                    if old is not None:
+                        self._unindexed_cache_bytes = max(
+                            0,
+                            self._unindexed_cache_bytes - (len(bytes(path)) + len(old[1]) + 128),
+                        )
+                    while (
+                        self._unindexed_cache
+                        and self._unindexed_cache_bytes + entry_bytes > store.MAX_LINE_BYTES
+                    ):
+                        evicted = next(iter(self._unindexed_cache))
+                        evicted_val = self._unindexed_cache.pop(evicted)
+                        self._unindexed_cache_bytes = max(
+                            0,
+                            self._unindexed_cache_bytes
+                            - (len(bytes(evicted)) + len(evicted_val[1]) + 128),
+                        )
+                    self._unindexed_cache[path] = (stamp, source_id, size, mtime)
+                    self._unindexed_cache_bytes += entry_bytes
+        return source_id
+
+    def _unindexed_sessions(
+        self,
+        root: Path,
+        indexed_ids: set[str],
+        indexed_rollout_paths: set[Path],
+        status: store.BrowseStatus | None,
+        *,
+        use_cache: bool,
+        only_ids: set[str] | None = None,
+    ) -> list[SourceSession]:
+        sessions_root = root / "sessions"
+        out: list[SourceSession] = []
+        seen_ids = set(indexed_ids)
+        if not (status is not None or sessions_root.is_dir()):
+            return out
+        candidates = (
+            (p for p in status.files(sessions_root) if p.match("rollout-*.jsonl*"))
+            if status is not None
+            else sessions_root.rglob("rollout-*.jsonl*")
+        )
+        for path in sorted(candidates):
+            if not store.is_confined(sessions_root, path):
+                continue
+            try:
+                st = path.stat()
+            except OSError as exc:
+                if status is not None:
+                    status.complete = False
+                key = f"unreadable:{path.name}"
+                if key not in seen_ids and (only_ids is None or key in only_ids):
+                    seen_ids.add(key)
+                    out.append(
+                        SourceSession(
+                            source="codex",
+                            source_id=key,
+                            path=path,
+                            availability="unsupported",
+                            warnings=[f"rollout unreadable: {type(exc).__name__}"],
+                        )
+                    )
+                continue
+            if st.st_size > store.MAX_SOURCE_BYTES:
+                key = f"unreadable:{path.name}"
+                if key not in seen_ids and (only_ids is None or key in only_ids):
+                    seen_ids.add(key)
+                    out.append(
+                        SourceSession(
+                            source="codex",
+                            source_id=key,
+                            path=path,
+                            availability="unsupported",
+                            warnings=[
+                                f"rollout exceeds the {store.MAX_SOURCE_BYTES} byte import cap"
+                            ],
+                        )
+                    )
+                continue
+            if path in indexed_rollout_paths:
+                continue
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            try:
+                source_id = self._cached_unindexed_id(
+                    path, stamp, st.st_size, st.st_mtime, use_cache=use_cache
+                )
+            except (UnsupportedBody, OSError, TypeError, ValueError) as exc:
+                if status is not None:
+                    status.complete = False
+                key = f"unreadable:{path.name}"
+                if key not in seen_ids and (only_ids is None or key in only_ids):
+                    seen_ids.add(key)
+                    out.append(
+                        SourceSession(
+                            source="codex",
+                            source_id=key,
+                            path=path,
+                            availability="unsupported",
+                            warnings=[f"rollout unreadable: {type(exc).__name__}"],
+                        )
+                    )
+                continue
+            if not source_id:
+                if status is not None:
+                    status.complete = False
+                key = f"unreadable:{path.name}"
+                if key not in seen_ids and (only_ids is None or key in only_ids):
+                    seen_ids.add(key)
+                    out.append(
+                        SourceSession(
+                            source="codex",
+                            source_id=key,
+                            path=path,
+                            availability="unsupported",
+                            warnings=["rollout unreadable or missing session_meta"],
+                        )
+                    )
+                continue
+            if source_id in seen_ids:
+                continue
+            seen_ids.add(source_id)
+            if only_ids is not None and source_id not in only_ids:
+                continue
+            out.append(
+                SourceSession(
+                    source="codex",
+                    source_id=source_id,
+                    path=path,
+                    title=None,
+                    created_ts=st.st_mtime,
+                    updated_ts=st.st_mtime,
+                    availability="full",
+                    warnings=[],
+                )
+            )
+        return out
+
+    def browse_page(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        query: str | None = None,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+    ) -> SessionPage:
+        del include_subagents
+        cursor_key: tuple[int, str] | None = None
+        if cursor is not None:
+            ck, cid = decode_cursor(cursor)
+            cursor_key = (-ck, cid)
+        needle = (query or "").strip().lower()
+        status = status or store.BrowseStatus()
+        root = resolve_root()
+        threads, reason = self._threads_cached(status)
+
+        candidates: list[tuple[int, str, str | None, dict[str, Any] | SourceSession]] = []
+        indexed_ids: set[str] = set()
+        indexed_rollout_paths: set[Path] = set()
+        for thread in threads:
+            source_id = str(thread.get("id") or "")
+            if not source_id or source_id in indexed_ids:
+                continue
+            indexed_ids.add(source_id)
+            rollout = thread.get("rollout_path")
+            if isinstance(rollout, str) and rollout:
+                indexed_rollout_paths.add(Path(rollout).expanduser())
+            updated_ts = parse_ts(thread.get("updated_at"))
+            title = str(thread.get("title") or "") or None
+            candidates.append((session_rank_key_ns(updated_ts), source_id, title, thread))
+
+        for unindexed in self._unindexed_sessions(
+            root, indexed_ids, indexed_rollout_paths, status, use_cache=True
+        ):
+            candidates.append(
+                (
+                    session_rank_key_ns(unindexed.updated_ts),
+                    unindexed.source_id,
+                    unindexed.title,
+                    unindexed,
+                )
+            )
+
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        total_unfiltered = len(candidates)
+
+        # Filter by cursor and query BEFORE resolving body paths on disk.
+        selected: list[tuple[int, str, dict[str, Any] | SourceSession]] = []
+        need = limit + 1 if limit is not None else None
+        for rank_key_ns, source_id, title, item in candidates:
+            if cursor_key is not None and (-rank_key_ns, source_id) <= cursor_key:
+                continue
+            if needle and needle not in browse_label(title, source_id).lower():
+                continue
+            selected.append((rank_key_ns, source_id, item))
+            if need is not None and len(selected) >= need:
+                break
+
+        has_more = False
+        next_cursor: str | None = None
+        if limit is not None and len(selected) > limit:
+            has_more = True
+            page_items = selected[:limit]
+            next_cursor = encode_cursor(page_items[-1][0], page_items[-1][1])
+        else:
+            page_items = selected
+
+        archived_cache: list[tuple[dict[str, Path], list[Path]]] = []
+
+        def get_archived_index() -> tuple[dict[str, Path], list[Path]]:
+            if not archived_cache:
+                archived_cache.append(_archived_index(root))
+            return archived_cache[0]
+
+        page_sessions: list[SourceSession] = []
+        for _rank_key_ns, _source_id, item in page_items:
+            if isinstance(item, SourceSession):
+                page_sessions.append(item)
+            else:
+                page_sessions.append(_thread_to_session(root, item, reason, get_archived_index))
+
+        return SessionPage(
+            sessions=page_sessions,
+            complete=status.complete,
+            has_more=has_more,
+            next_cursor=next_cursor,
+            total_count=total_unfiltered if not needle else None,
+        )
+
+    def resolve_sessions(
+        self,
+        session_ids: Sequence[str],
+        *,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+        full_validation: bool = True,
+    ) -> list[SourceSession]:
+        del include_subagents
+        wanted_list = list(dict.fromkeys(session_ids))
+        if not wanted_list:
+            return []
+        wanted = set(wanted_list)
+        root = resolve_root()
+        if full_validation:
+            threads, reason = self._threads(status, only_ids=wanted_list)
+        else:
+            all_threads, reason = self._threads_cached(status)
+            threads = [t for t in all_threads if str(t.get("id") or "") in wanted]
+
+        archived_cache: list[tuple[dict[str, Path], list[Path]]] = []
+
+        def get_archived_index() -> tuple[dict[str, Path], list[Path]]:
+            if not archived_cache:
+                archived_cache.append(_archived_index(root))
+            return archived_cache[0]
+
+        rows: dict[str, SourceSession] = {}
+        indexed_rollout_paths: set[Path] = set()
+        for thread in threads:
+            source_id = str(thread.get("id") or "")
+            if not source_id or source_id in rows:
+                continue
+            rollout = thread.get("rollout_path")
+            if isinstance(rollout, str) and rollout:
+                indexed_rollout_paths.add(Path(rollout).expanduser())
+            rows[source_id] = _thread_to_session(root, thread, reason, get_archived_index)
+
+        missing = wanted - set(rows)
+        if missing:
+            for unindexed in self._unindexed_sessions(
+                root,
+                set(rows),
+                indexed_rollout_paths,
+                status,
+                use_cache=not full_validation,
+                only_ids=missing,
+            ):
+                rows.setdefault(unindexed.source_id, unindexed)
+
+        result = list(rows.values())
+        result.sort(key=lambda row: (-row.updated_ts, row.source_id))
+        return result
+
     def list_sessions(
         self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
     ) -> list[SourceSession]:
         del include_subagents  # Codex has no child-transcript files here
         root = resolve_root()
         threads, reason = self._threads(status)
+        archived_cache: list[tuple[dict[str, Path], list[Path]]] = []
+
+        def get_archived_index() -> tuple[dict[str, Path], list[Path]]:
+            if not archived_cache:
+                archived_cache.append(_archived_index(root))
+            return archived_cache[0]
+
         rows: dict[str, SourceSession] = {}
+        indexed_rollout_paths: set[Path] = set()
         for thread in threads:
             source_id = str(thread.get("id") or "")
             if not source_id:
                 continue
-            body = _resolve_body(root, thread.get("rollout_path"), source_id)
-            availability: Availability = "full"
-            warning = ""
-            if body is None:
-                availability = "metadata_only"
-                warning = "rollout body unavailable; index metadata only"
-            elif body.stat().st_size > store.MAX_SOURCE_BYTES:
-                # Compressed size is enough for the guard: a .zst over the cap
-                # is refused BEFORE decompression (the decompressed stream is
-                # bounded again while reading).
-                availability = "unsupported"
-                warning = f"rollout exceeds the {store.MAX_SOURCE_BYTES} byte import cap"
-            elif body.suffix == ".zst" and _zstd_decoder() is None:
-                availability = "unsupported"
-                warning = _ZSTD_UNAVAILABLE
-            rows[source_id] = SourceSession(
-                source="codex",
-                source_id=source_id,
-                path=body or Path(thread.get("rollout_path") or root),
-                title=str(thread.get("title") or "") or None,
-                cwd=str(thread.get("cwd") or "") or None,
-                created_ts=parse_ts(thread.get("created_at")),
-                updated_ts=parse_ts(thread.get("updated_at")),
-                message_count=0,
-                compaction_count=0,
-                availability=availability,
-                warnings=[item for item in (warning, reason) if item],
-                model=str(thread.get("model") or "") or None,
-            )
-        # Rollout files not indexed by threads must still be listable.
-        sessions_root = root / "sessions"
-        if status is not None or sessions_root.is_dir():
-            candidates = (
-                (p for p in status.files(sessions_root) if p.match("rollout-*.jsonl*"))
-                if status is not None
-                else sessions_root.rglob("rollout-*.jsonl*")
-            )
-            for path in sorted(candidates):
-                if not store.is_confined(sessions_root, path):
-                    continue
-                if path.stat().st_size > store.MAX_SOURCE_BYTES:
-                    key = f"unreadable:{path.name}"
-                    rows[key] = SourceSession(
-                        source="codex",
-                        source_id=key,
-                        path=path,
-                        availability="unsupported",
-                        warnings=[f"rollout exceeds the {store.MAX_SOURCE_BYTES} byte import cap"],
-                    )
-                    continue
-                try:
-                    source_id = _source_id_from_body(path)
-                except (UnsupportedBody, OSError, TypeError, ValueError) as exc:
-                    source_id = f"unreadable:{path.name}"
-                    if source_id in rows:
-                        continue
-                    rows[source_id] = SourceSession(
-                        source="codex",
-                        source_id=source_id,
-                        path=path,
-                        availability="unsupported",
-                        warnings=[f"rollout unreadable: {type(exc).__name__}"],
-                    )
-                    continue
-                if not source_id:
-                    key = f"unreadable:{path.name}"
-                    rows[key] = SourceSession(
-                        source="codex",
-                        source_id=key,
-                        path=path,
-                        availability="unsupported",
-                        warnings=["rollout unreadable or missing session_meta"],
-                    )
-                    continue
-                if source_id in rows:
-                    continue
-                availability: Availability = "full"
-                warnings: list[str] = []
-                if path.stat().st_size > store.MAX_SOURCE_BYTES:
-                    availability = "unsupported"
-                    warnings.append("rollout exceeds the import size cap")
-                rows[source_id] = SourceSession(
-                    source="codex",
-                    source_id=source_id,
-                    path=path,
-                    title=None,
-                    created_ts=path.stat().st_mtime,
-                    updated_ts=path.stat().st_mtime,
-                    availability=availability,
-                    warnings=warnings,
-                )
+            rollout = thread.get("rollout_path")
+            if isinstance(rollout, str) and rollout:
+                indexed_rollout_paths.add(Path(rollout).expanduser())
+            rows[source_id] = _thread_to_session(root, thread, reason, get_archived_index)
+
+        for unindexed in self._unindexed_sessions(
+            root, set(rows), indexed_rollout_paths, status, use_cache=False
+        ):
+            rows.setdefault(unindexed.source_id, unindexed)
+
         result = list(rows.values())
         result.sort(key=lambda row: row.updated_ts, reverse=True)
         if status is not None and any(row.availability == "unsupported" for row in result):

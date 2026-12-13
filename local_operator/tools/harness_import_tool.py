@@ -452,7 +452,7 @@ async def execute_harness_import(
         if unknown := _unknown_source(service, [params.source]):
             return _error(tool_call_id, TOOL_NAME, unknown)
         sessions = await service.list_sessions(
-            params.source, include_subagents=params.include_subagents
+            params.source, include_subagents=params.include_subagents, browse=True
         )
         # Tie-break equal source timestamps so a static inventory pages in a
         # stable order, including when an adapter walks the filesystem anew.
