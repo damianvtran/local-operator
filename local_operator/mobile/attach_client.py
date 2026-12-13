@@ -2345,11 +2345,14 @@ class AttachClient:
             op in ("prompt", "steer")
             and has_image_refs(fields.get("images"))
             and self._origin == "mobile"
-            and not self._image_refs_supported
         ):
             # A cold mobile wake may have discovered an old serving process.
             # Sending refs to it risks an acknowledged caption without photos.
-            raise ImageRefsUnsupported()
+            if not self._image_refs_supported:
+                raise ImageRefsUnsupported()
+            # A TUI can rebind after the welcome. Carry the original dial
+            # target through admission, including any busy-to-steer retry.
+            fields["session_id"] = self._session_id
         fields = self._strip_unsupported_annotation(fields)
         if (
             op not in ("prompt", "steer")

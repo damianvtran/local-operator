@@ -10,10 +10,11 @@ import json
 import os
 import random
 import time
-from collections.abc import AsyncIterator
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlencode
 
 import httpx
@@ -23,7 +24,7 @@ from starlette.testclient import TestClient
 
 from local_operator.mobile.daemon import MobileDaemon, SessionEntry, build_app
 from local_operator.mobile.types import SessionRecord, validate_control_frame
-from local_operator.session.attachments import AttachmentStore
+from local_operator.session.attachments import AttachmentRef, AttachmentStore
 from local_operator.session.inline_ui_text import INLINE_UI_V1
 from local_operator.session.runtime.server import image_blocks
 from local_operator.session.runtime.types import (
@@ -31,6 +32,12 @@ from local_operator.session.runtime.types import (
     IMAGE_REFS_CAPABILITY,
 )
 from local_operator.tunnels.gateway import MAX_BODY_BYTES
+
+if TYPE_CHECKING:
+    from local_operator.harness.types import ChatRequest, StreamEvent
+    from local_operator.session.runtime.server import RuntimeServer, SessionHandle
+    from local_operator.session.session import Session
+    from local_operator.tui.app import OperatorApp
 
 SESSION = "photo-test"
 COMMAND = "12345678-1234-4678-9234-567812345678"
@@ -159,13 +166,15 @@ def test_binary_photo_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         assert ack.json() == {"ok": True, "detail": "accepted", "delivered_as": "prompt"}
         (frame,) = frames
         assert frame["text"] == "" and frame["inline_ui"] is True
+        assert frame["session_id"] == sid
         assert "operator_cap" not in frame and "image_uploads" not in frame
         (block,) = image_blocks(frame["images"])
         assert block.digest and AttachmentStore().get_bytes(block.digest) == (raw, "image/jpeg")
 
 
 def test_advertised_only_behind_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    # Lazy imports (notably session.attention) retain the function across tests.
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     with TestClient(build_app(MobileDaemon(port=0, password=PASSWORD))) as client:
         assert _chunk(client, b"not an image").status_code == 401
         assert client.post(f"/api/sessions/{SESSION}/image-command", json={}).status_code == 401
@@ -264,50 +273,49 @@ async def test_verified_tunnel_chunks_span_cookie_rotation(
         assert len(frames) == 1 and image_blocks(frames[0]["images"])[0].digest
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["daemon", "tui"])
-async def test_photo_continuations_through_current_owners(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: Literal["daemon", "tui"]
-) -> None:
-    from local_operator.analytics import recorder
-    from local_operator.harness.types import ChatRequest, ImageContent, StreamEvent
+class _PhotoApp:
+    """Only the Textual thread hop is simulated; use real sessions and transcripts."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.loop = asyncio.get_running_loop()
+        self.requests: list[ChatRequest] = []
+        self.before_callback: Callable[[], None] | None = None
+        self._session = self.new_session(SESSION)
+
+    def new_session(self, sid: str) -> Session:
+        from tests.e2e.harness import build_session, text_turn
+
+        async def stream(request: ChatRequest, _signal: Any = None) -> AsyncIterator[StreamEvent]:
+            if request.purpose == "turn":
+                self.requests.append(request)
+            for event in text_turn("Seen"):
+                yield event
+
+        return build_session(self.root / "sessions" / sid, stream, cwd=self.root)
+
+    def call_from_thread(self, callback: Any) -> None:
+        async def run() -> None:
+            if self.before_callback is not None:
+                before, self.before_callback = self.before_callback, None
+                before()
+            callback()
+
+        asyncio.run_coroutine_threadsafe(run(), self.loop).result(timeout=5)
+
+
+@asynccontextmanager
+async def _connected_owner(
+    handle: SessionHandle, kind: Literal["daemon", "tui"]
+) -> AsyncIterator[tuple[httpx.AsyncClient, MobileDaemon, RuntimeServer]]:
     from local_operator.mobile.daemon import _dial
-    from local_operator.mobile.tui_handle import TuiSessionHandle
     from local_operator.session.runtime.server import RuntimeServer
-    from local_operator.session.runtime.serving import ServingSessionHandle
-    from tests.e2e.harness import build_session, text_turn
 
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
-    analytics = recorder.AnalyticsRecorder()
-    monkeypatch.setattr(recorder, "_recorder", analytics)
-    requests: list[ChatRequest] = []
-
-    async def stream(request: ChatRequest, _signal: Any = None) -> AsyncIterator[StreamEvent]:
-        if request.purpose == "turn":
-            requests.append(request)
-        for event in text_turn("Seen"):
-            yield event
-
-    session = build_session(tmp_path / "sessions" / SESSION, stream, cwd=tmp_path)
-    loop = asyncio.get_running_loop()
-
-    class App:
-        # Only the Textual thread hop is simulated. Let the actual handles
-        # negotiate, resolve references and hydrate provider-visible images.
-        _session = session
-
-        def call_from_thread(self, callback: Any) -> None:
-            async def run() -> None:
-                callback()
-
-            asyncio.run_coroutine_threadsafe(run(), loop).result(timeout=5)
-
-    serving = ServingSessionHandle(session, loop, cwd=str(tmp_path)) if kind == "daemon" else None
-    handle = serving if serving is not None else TuiSessionHandle(App())  # type: ignore[arg-type]
     server = RuntimeServer(handle, kind=kind)
     await server.start_in_process()
     daemon = MobileDaemon(port=0, password=PASSWORD, dial_registrants=False)
-    entry = SessionEntry(server.record)
+    # Discovery reads a snapshot, not the publisher's mutable record.
+    entry = SessionEntry(replace(server.record))
     daemon.table.entries[entry.record.pid] = entry
     dial = asyncio.create_task(_dial(daemon, entry))
     try:
@@ -319,6 +327,45 @@ async def test_photo_continuations_through_current_owners(
         ):
             await entry.ready.wait()
             await client.post("/login", data={"password": PASSWORD})
+            yield client, daemon, server
+    finally:
+        dial.cancel()
+        with suppress(asyncio.CancelledError):
+            await dial
+        await asyncio.gather(*daemon._scan_side_tasks)
+        await server.aclose()
+
+
+@pytest.fixture
+def photo_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    from local_operator.analytics import recorder
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    analytics = recorder.AnalyticsRecorder()
+    monkeypatch.setattr(recorder, "_recorder", analytics)
+    try:
+        yield tmp_path
+    finally:
+        analytics.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["daemon", "tui"])
+async def test_photo_continuations_through_current_owners(
+    photo_config: Path, kind: Literal["daemon", "tui"]
+) -> None:
+    from local_operator.harness.types import ImageContent
+    from local_operator.mobile.tui_handle import TuiSessionHandle
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    app = _PhotoApp(photo_config)
+    session = app._session
+    serving = (
+        ServingSessionHandle(session, app.loop, cwd=str(photo_config)) if kind == "daemon" else None
+    )
+    handle = serving if serving is not None else TuiSessionHandle(cast("OperatorApp", app))
+    try:
+        async with _connected_owner(handle, kind) as (client, _, server):
             for index, op in enumerate(("prompt", "steer")):
                 command = COMMAND[:-1] + str(index)
                 raw = _photo(seed=index)
@@ -329,21 +376,86 @@ async def test_photo_continuations_through_current_owners(
                 assert IMAGE_REFS_CAPABILITY in server.record.capabilities
                 assert response.json()["delivered_as"] == op
                 await session.wait_turn_settled(mark)
-                assert len(requests) == index + 1
+                assert session.has_admitted_command(command)
+                assert len(app.requests) == index + 1
                 (image,) = [
-                    b for b in requests[-1].messages[-1].content if isinstance(b, ImageContent)
+                    b for b in app.requests[-1].messages[-1].content if isinstance(b, ImageContent)
                 ]
                 assert base64.b64decode(image.data) == raw
     finally:
-        dial.cancel()
-        with suppress(asyncio.CancelledError):
-            await dial
-        await server.aclose()
         if serving is not None:
             await serving.dispose()
         else:
             await session.dispose()
-        analytics.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["prompt", "steer"])
+@pytest.mark.parametrize("phase", ["publish", "admit"])
+async def test_photo_cannot_follow_a_tui_rebind(
+    photo_config: Path, monkeypatch: pytest.MonkeyPatch, op: str, phase: str
+) -> None:
+    from local_operator.mobile import tui_handle
+
+    app = _PhotoApp(photo_config)
+    original = app._session
+    other = app.new_session("photo-other")
+    handle = tui_handle.TuiSessionHandle(cast("OperatorApp", app))
+    try:
+        async with _connected_owner(handle, "tui") as (client, daemon, server):
+            entry = daemon.table.entries[server.record.pid]
+            put = AttachmentStore.put_bytes
+            resolve = tui_handle._image_blocks_async
+            reached_owner = False
+
+            def rebind() -> None:
+                app._session = other
+                handle.rebind()
+                assert entry.record.session_id == original.session_id
+
+            async def rebind_and_scan() -> None:
+                rebind()
+                server._republish_identity()
+                await daemon._scan_once()
+                assert entry.record.session_id == other.session_id
+
+            def put_during_rebind(
+                store: AttachmentStore, raw: bytes, mime_type: str
+            ) -> AttachmentRef | None:
+                # The publication worker is held until the relay observes B
+                # under the same PID, entry and socket as A.
+                asyncio.run_coroutine_threadsafe(rebind_and_scan(), app.loop).result(timeout=5)
+                return put(store, raw, mime_type)
+
+            async def resolve_before_hop(images: Any) -> Any:
+                nonlocal reached_owner
+                reached_owner = True
+                blocks = await resolve(images)
+                if phase == "admit":
+                    # The relay still sees A; swap inside the Textual hop,
+                    # too late for a check on the runtime's socket loop.
+                    app.before_callback = rebind
+                return blocks
+
+            if phase == "publish":
+                monkeypatch.setattr(AttachmentStore, "put_bytes", put_during_rebind)
+            monkeypatch.setattr(tui_handle, "_image_blocks_async", resolve_before_hop)
+            raw = _photo()
+            assert (await _chunk(client, raw)).status_code == 200
+            response = await _send(client, [raw], op=op)
+            assert app._session is other
+            assert response.status_code == (409 if phase == "publish" else 422), response.text
+            if phase == "admit":
+                assert "session_mismatch" in response.json()["error"]
+            assert "code" not in response.json()
+            assert reached_owner == (phase == "admit")
+            assert not handle._command_reservations.holds(COMMAND)
+            assert not original.has_admitted_command(COMMAND)
+            assert not other.has_admitted_command(COMMAND)
+            assert not app.requests
+    finally:
+        await original.dispose()
+        await other.dispose()
 
 
 @pytest.mark.parametrize("capable", [True, False])
@@ -365,8 +477,10 @@ def test_cold_prompt_through_real_runtime_socket(
     class Owner(FakeHandle):
         supports_image_refs = capable
 
-        async def prompt(self, text, images=None, command_id=None, inline_ui=False):
-            calls.append((text, image_blocks(images), command_id, inline_ui))
+        async def prompt(
+            self, text, images=None, command_id=None, inline_ui=False, target_session_id=None
+        ):
+            calls.append((text, image_blocks(images), command_id, inline_ui, target_session_id))
             return "prompt sent"
 
     def unexpected_spawn(*args: Any, **kwargs: Any) -> None:
@@ -393,11 +507,44 @@ def test_cold_prompt_through_real_runtime_socket(
                 assert calls == []
                 return
             assert response.status_code == 200, response.text
-            ((text, blocks, command_id, inline_ui),) = calls
-            assert text == "" and command_id == COMMAND and inline_ui
+            ((text, blocks, command_id, inline_ui, target),) = calls
+            assert text == "" and command_id == COMMAND and inline_ui and target == SESSION
             assert AttachmentStore().get_bytes(blocks[0].digest) == (raw, "image/jpeg")
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("change", ["rebind", "replace"])
+def test_busy_photo_fallback_requires_the_original_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password=PASSWORD)
+    frames = _live(daemon, tmp_path, busy=True)
+    entry = daemon.table.entries[4242]
+    assert entry.writer is not None
+    write = entry.writer.write
+
+    def busy_then_swap(payload: bytes) -> None:
+        write(payload)
+        if change == "rebind":
+            entry.record.session_id = "another-session"
+            entry.record.capabilities.clear()
+        else:
+            # Even a replacement claiming the same PID and session is not
+            # the generation that refused the prompt.
+            replacement = SessionEntry(replace(entry.record))
+            replacement.writer = entry.writer
+            daemon.table.entries[4242] = replacement
+
+    monkeypatch.setattr(entry.writer, "write", busy_then_swap)
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": PASSWORD})
+        raw = _photo()
+        assert _chunk(client, raw).status_code == 200
+        response = _send(client, [raw])
+        assert response.status_code == 409 and "code" not in response.json()
+        assert [frame["op"] for frame in frames] == ["prompt"]
 
 
 def test_busy_large_photos_single_ingest_ordered_retry(
@@ -440,7 +587,9 @@ def test_busy_large_photos_single_ingest_ordered_retry(
         assert originals == [one, two]
         assert [frame["op"] for frame in frames] == ["prompt", "steer", "prompt"]
         assert all(
-            frame["command_id"] == COMMAND and frame["images"] == frames[0]["images"]
+            frame["command_id"] == COMMAND
+            and frame["session_id"] == SESSION
+            and frame["images"] == frames[0]["images"]
             for frame in frames
         )
         assert all(set(image) == {"digest"} for image in frames[0]["images"])
@@ -518,6 +667,8 @@ def test_no_cross_scope_or_client_supplied_refs(
             assert _send(client, [raw]).status_code == 422
             del client.headers[name]
         fake = [{"digest": hashlib.sha256(raw).hexdigest()[:32]}]
+        assert _send(client, [raw], session_id="someone-else").status_code == 422
+        assert _send(client, [raw], target_session_id="someone-else").status_code == 422
         assert _send(client, [raw], images=fake).status_code == 422
         assert _send(client, [raw], files=fake).status_code == 422
         assert _send(client, [raw], op="child_input").status_code == 422
@@ -574,6 +725,7 @@ def test_known_legacy_owner_allows_same_id_inline_retry_only_before_dispatch(
         assert retry.status_code == 200, retry.text
         (frame,) = frames
         assert frame["command_id"] == COMMAND and frame["images"] == inline
+        assert "session_id" not in frame
 
 
 @pytest.mark.parametrize(
