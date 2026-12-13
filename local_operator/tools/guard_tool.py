@@ -63,9 +63,10 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
+from functools import partial
 from itertools import chain, zip_longest
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from pydantic import (
     BaseModel,
@@ -679,6 +680,7 @@ _TEXT_CAP = 240
 _MAX_DISPLAY_ROWS = 25
 _MAX_ADVISORY_HISTORY_ROWS = 50
 _MAX_DETAIL_ITEMS = 100
+_MAX_USAGE_DAYS = 180  # agent-server query.MaxDays, inclusive of both endpoints.
 
 
 def _safe_text(value: Any, *, cap: int = _TEXT_CAP) -> str:
@@ -862,7 +864,7 @@ def _matches_cost_window(read: GuardParams, hint: GuardParams) -> bool:
     return (
         end == min(selected_end, today - _dt.timedelta(days=1))
         and (end - start).days >= 5
-        and (selected_end - start).days < 180
+        and (selected_end - start).days < _MAX_USAGE_DAYS
     )
 
 
@@ -1202,44 +1204,86 @@ def _row_count(value: Any) -> str:
     return str(count) if count is not None else "n/a"
 
 
-def _unpriced_count(row: Mapping[str, Any], total_key: str) -> int | None:
+def _all_nonlocal(summary: Mapping[str, Any], total: int) -> bool:
+    if "local_sessions" in summary:
+        return _session_count(summary["local_sessions"]) == 0
+    # GuardUsageSummary can omit local_sessions. Only the complete, mutually
+    # exclusive set of non-local buckets can independently account for the scan.
+    nonlocal_total = 0
+    for key in (
+        "billed_sessions",
+        "subscription_sessions",
+        "mixed_sessions",
+        "unattributed_sessions",
+    ):
+        sessions = _session_count(summary.get(key))
+        if sessions is None:
+            return False
+        nonlocal_total += sessions
+    return nonlocal_total == total
+
+
+def _price_counts(row: Mapping[str, Any], total_key: str) -> tuple[int, int] | None:
     total = _session_count(row.get(total_key))
-    local = _session_count(row.get("local_sessions", 0))
+    local = _session_count(row.get("local_sessions", 0))  # Lower bound, not proof of absence.
     count = _session_count(row.get("unpriced_sessions"))
     if total is None or local is None or count is None or count > total - local:
         return None
-    if count == total - local and (_finite_number(row.get("estimated_usd_cost")) or 0) > 0:
+    estimate = _finite_number(row.get("estimated_usd_cost"))
+    if count == total - local and (estimate or 0) > 0:
         return None  # No session left to contribute the reported amount.
-    return count
+    if (
+        total_key == "total_sessions"
+        and count == 0
+        and estimate == 0
+        and (_session_count(row.get("total_tokens")) or 0) > 0
+        and _all_nonlocal(row, total)
+    ):
+        return None  # At least one token-bearing session must be unpriced.
+    return total, count
+
+
+class _DailyPrices(NamedTuple):
+    reported: bool
+    counts: tuple[int, int] | None
+
+
+def _daily_prices(days: Any) -> _DailyPrices:
+    """Reduce the bounded wire series to typed totals; never retain raw buckets."""
+    if not isinstance(days, list):
+        return _DailyPrices(False, None)
+    reported = any(
+        isinstance(day, Mapping) and "unpriced_sessions" in day for day in days[:_MAX_USAGE_DAYS]
+    )
+    if len(days) > _MAX_USAGE_DAYS:
+        return _DailyPrices(reported, None)
+    sessions = unpriced = 0
+    for day in days:
+        counts = _price_counts(day, "sessions") if isinstance(day, Mapping) else None
+        if counts is None:
+            return _DailyPrices(reported, None)
+        sessions += counts[0]
+        unpriced += counts[1]
+    return _DailyPrices(reported, (sessions, unpriced))
 
 
 class _UsagePrices:
     """Price coverage applies to scanned sessions, independently of scan completeness."""
 
-    def __init__(self, data: Mapping[str, Any]) -> None:
+    def __init__(self, data: Mapping[str, Any], daily: _DailyPrices | None = None) -> None:
         summary = data.get("summary")
         self.summary: Mapping[str, Any] = summary if isinstance(summary, Mapping) else {}
-        days = data.get("timeseries")
+        if daily is None and "timeseries" in data:
+            daily = _daily_prices(data["timeseries"])
         self.reported = "unpriced_sessions" in self.summary or (
-            isinstance(days, list)
-            and any(isinstance(day, Mapping) and "unpriced_sessions" in day for day in days)
+            daily is not None and daily.reported
         )
-        self.unpriced = _unpriced_count(self.summary, "total_sessions")
-        # Personal reads have no days. When usage does supply them, a mixed
-        # schema or inconsistent sum cannot vouch for the aggregate either.
-        if self.unpriced is not None and "timeseries" in data:
-            if not isinstance(days, list):
-                self.unpriced = None
-                return
-            daily = 0
-            for day in days:
-                count = _unpriced_count(day, "sessions") if isinstance(day, Mapping) else None
-                if count is None:
-                    self.unpriced = None
-                    return
-                daily += count
-            if daily != self.unpriced:
-                self.unpriced = None
+        counts = _price_counts(self.summary, "total_sessions")
+        # Personal reads have no days. If present, days must account for both
+        # the denominator and the unpriced subset of the same filtered scan.
+        if daily is not None and daily.counts != counts:
+            counts = None
+        self.unpriced = counts[1] if counts is not None else None
 
     def summary_parts(self) -> list[str]:
         if not self.reported and "estimated_usd_cost" not in self.summary:
@@ -2454,10 +2498,12 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
     return _format_insight_view(data, lines, *breakdowns, events=result)
 
 
-def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
+def _format_usage_adoption(
+    org_name: str, data: Mapping[str, Any], *, daily: _DailyPrices | None = None
+) -> str:
     lines = [f"Guard usage & adoption for {_org_label(org_name)}:"]
     lines.extend(_format_coverage(data, label="Scan coverage"))
-    prices = _UsagePrices(data)
+    prices = _UsagePrices(data, daily)
     window_from = _safe_text(data.get("from") or "", cap=32)
     window_to = _safe_text(data.get("to") or "", cap=32)
     if window_from or window_to:
@@ -3218,6 +3264,10 @@ def _call_insights_api(
             f"Radient returned an invalid Guard {action} response.",
             details={"action": action, "tenant": tenant, "code": "guard_insights_invalid"},
         )
+    # The detail cap is shorter than a valid usage window. Only pass checked
+    # totals across it; the formatter and tool details still get sanitized rows.
+    if action == "usage_adoption" and "timeseries" in raw:
+        formatter = partial(formatter, daily=_daily_prices(raw["timeseries"]))
     sanitized = (
         projector(raw) if projector is not None else _sanitize_data(raw, tenant=tenant, read=read)
     )
