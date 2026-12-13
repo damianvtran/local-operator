@@ -14964,6 +14964,101 @@ async def test_f10_repeats_until_the_user_retargets_or_the_row_leaves(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("overlap", ["poll-first", "pin-first", "pin-first-move"])
+async def test_f10_repeat_across_catalog_poll(tmp_path, monkeypatch, overlap) -> None:
+    """Neither a stale nor a premature pin snapshot may steal the next chord."""
+    import threading
+
+    from local_operator.tui import session_catalog, sidebar_pins
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    # The poll adds a row AFTER the pointer, so only the pin can move its target.
+    ids = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "zulu")
+    _seed_session_dirs(tmp_path, ids)
+    rows = _pin_entries(ids)
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await await_session_boot(app)
+        sidebar = await _open_quiesced_sidebar(pilot, app, rows[:-1])
+
+        async def drain(group: str) -> None:
+            await app.workers.wait_for_complete(w for w in app.workers if w.group == group)
+            await pilot.pause()
+
+        await drain("sidebar-catalog")
+        sidebar.focus()
+        await pilot.pause()
+        y = next(
+            i
+            for i, line in enumerate(sidebar.render().plain.splitlines())
+            if "Session zeta" in line
+        )
+        await pilot.hover(sidebar, offset=(8, y))
+        assert sidebar.hovered_id == "zeta"
+
+        entered, release = threading.Event(), threading.Event()
+        toggle = sidebar_pins.toggle_pin
+
+        def hold_delivery() -> None:
+            entered.set()
+            assert release.wait(30)
+
+        def load(*args, **kwargs):
+            # The poll read its pin snapshot just before loading these rows.
+            if overlap == "poll-first":
+                hold_delivery()
+            return rows
+
+        def write(root, target):
+            result = toggle(root, target)
+            if overlap != "poll-first":
+                hold_delivery()  # Visible on disk, not yet delivered by the pin worker.
+            return result
+
+        monkeypatch.setattr(session_catalog, "load_catalog", load)
+        with patch.object(sidebar_pins, "toggle_pin", write):
+            try:
+                if overlap == "poll-first":
+                    app._refresh_sidebar()
+                    assert await asyncio.to_thread(entered.wait, 30)
+                    await pilot.press("f10")
+                    await drain("sidebar-pin")
+                else:
+                    await pilot.press("f10")
+                    assert await asyncio.to_thread(entered.wait, 30)
+                    app._refresh_sidebar()
+                    await drain("sidebar-catalog")
+                    assert sidebar._pins == (), "the pin worker still owns this reorder"
+                    if overlap == "pin-first-move":
+                        await pilot.hover(sidebar, offset=(9, y))
+                assert sidebar_pins.read_pins(tmp_path) == ["zeta"]
+            finally:
+                release.set()
+            await drain("sidebar-catalog" if overlap == "poll-first" else "sidebar-pin")
+
+        assert "Session zulu" in sidebar.render().plain, "the rest of the poll must land"
+        assert sidebar._pins == ("zeta",), "a stale snapshot must not roll back the pin"
+        app._refresh_sidebar()  # Verify the repeat after a subsequent fresh poll, too.
+        await drain("sidebar-catalog")
+        assert sidebar._pins == ("zeta",)
+        under = sidebar._entry_at(y)
+        assert under is not None and under.id != "zeta"
+        assert sidebar.hovered_id == under.id
+        assert sidebar.has_focus and sidebar.cursor_id == "alpha"
+        await pilot.press("f10" if overlap == "poll-first" else "ctrl+k")
+        await drain("sidebar-pin")
+        expected = [under.id, "zeta"] if overlap == "pin-first-move" else []
+        assert sidebar_pins.read_pins(tmp_path) == expected
+        assert sidebar._pins == tuple(expected)
+
+        # A later external change still owns its own fresh snapshot.
+        toggle(tmp_path, "gamma")
+        app._refresh_sidebar()
+        await drain("sidebar-catalog")
+        assert sidebar._pins == ("gamma", *expected)
+
+
+@pytest.mark.asyncio
 async def test_clicking_the_pin_cell_toggles_the_pin_and_never_opens_the_row(
     tmp_path, monkeypatch
 ) -> None:

@@ -6989,6 +6989,8 @@ class OperatorApp(App[None]):
         self._startup_cleanup_timer: Timer | None = None
         self._sidebar_refresh_generation = 0
         self._sidebar_refresh_pending = False
+        self._sidebar_pin_writes = 0
+        self._sidebar_pin_epoch = 0
         #: `/tags on` state, read by `_apply_sidebar_settings` from the TUI-local
         #: store and handed to the sidebar. Off is the shipped flat list.
         self._tag_groups = False
@@ -12329,6 +12331,9 @@ class OperatorApp(App[None]):
         sidebar = self._session_sidebar
 
         async def pin() -> None:
+            # Repeats can overlap. Count only workers that actually start, so
+            # cancelling a queued worker can't leave pin polling disabled.
+            self._sidebar_pin_writes += 1
             try:
                 from local_operator.paths import config_dir
                 from local_operator.tui.sidebar_pins import read_pins, toggle_pin
@@ -12357,6 +12362,9 @@ class OperatorApp(App[None]):
                 # catalogue loads.
                 logger.debug("sidebar pin toggle failed", exc_info=True)
                 self._system_notice(f"Could not save the pin: {error}", "warning")
+            finally:
+                self._sidebar_pin_writes -= 1
+                self._sidebar_pin_epoch += 1
 
         self.run_worker(pin(), group="sidebar-pin")
 
@@ -12565,6 +12573,7 @@ class OperatorApp(App[None]):
             return
         self._sidebar_refresh_generation += 1
         generation = self._sidebar_refresh_generation
+        pin_epoch = self._sidebar_pin_epoch
         self._sidebar_refresh_pending = True
 
         def collect() -> tuple[
@@ -12707,7 +12716,12 @@ class OperatorApp(App[None]):
                 # reorder under the pointer on the next tick. The mode is the
                 # one this collect ran under, never a later flip.
                 self._session_sidebar.set_tag_groups(*tag_groups)
-                self._session_sidebar.set_pins(pins)
+                # Only the pin worker knows which chord caused a reorder. A poll
+                # can see its write before UI delivery, or deliver an older read
+                # after it. Skip just the pins if a write is active or finished
+                # during this poll; the next uncontested poll owns external edits.
+                if not self._sidebar_pin_writes and pin_epoch == self._sidebar_pin_epoch:
+                    self._session_sidebar.set_pins(pins)
                 if attention is not None:
                     self._adopt_sidebar_attention(attention)
                 self._session_sidebar.set_entries(entries)
