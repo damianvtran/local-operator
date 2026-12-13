@@ -30,6 +30,7 @@ from local_operator.harness_import import store
 from local_operator.harness_import.memory import MAX_MEMORY_RECORDS
 from local_operator.harness_import.sources.base import (
     SourceAdapter,
+    cursor_tie_breaker,
     decode_cursor,
     encode_cursor,
     json_object,
@@ -429,6 +430,24 @@ def _safe_component(name: str) -> bool:
     return name not in ("", ".", "..") and not any(c in name for c in ("/", "\\", "\0"))
 
 
+def _peek_session_id(path: Path) -> str | None:
+    """Read only the leading lines of ``path`` to discover its embedded ``sessionId``."""
+    with path.open("rb") as handle:
+        head = handle.read(65_536)
+    for raw in head.splitlines()[:64]:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            sid = record.get("sessionId")
+            if isinstance(sid, str) and sid:
+                return sid
+    return None
+
+
 class ClaudeAdapter(SourceAdapter):
     source = "claude"
     label = "Claude Code"
@@ -436,22 +455,43 @@ class ClaudeAdapter(SourceAdapter):
     def __init__(self) -> None:
         self._browse_lock = threading.Lock()
         self._index: dict[Path, tuple[tuple[int, ...], bytes]] = {}
+        self._index_bytes = 0
+        self._sid_cache: dict[Path, tuple[tuple[int, ...], str | None]] = {}
+        self._sid_cache_bytes = 0
         self._history_cache: tuple[Path, tuple[int, ...], dict[str, dict[str, Any]]] | None = None
-
-    def _index_size(self) -> int:
-        return sum(len(payload) + len(bytes(path)) for path, (_, payload) in self._index.items())
 
     def _index_put(self, path: Path, stamp: tuple[int, ...], payload: bytes) -> None:
         entry_size = len(payload) + len(bytes(path))
         if entry_size > store.MAX_LINE_BYTES:
             return
-        self._index.pop(path, None)
-        current_bytes = self._index_size()
-        while self._index and current_bytes + entry_size > store.MAX_LINE_BYTES:
+        old = self._index.pop(path, None)
+        if old is not None:
+            self._index_bytes = max(0, self._index_bytes - (len(old[1]) + len(bytes(path))))
+        while self._index and self._index_bytes + entry_size > store.MAX_LINE_BYTES:
             evicted = next(iter(self._index))
             _, old_payload = self._index.pop(evicted)
-            current_bytes -= len(old_payload) + len(bytes(evicted))
+            self._index_bytes = max(0, self._index_bytes - (len(old_payload) + len(bytes(evicted))))
         self._index[path] = (stamp, payload)
+        self._index_bytes += entry_size
+
+    def _sid_cache_put(self, path: Path, stamp: tuple[int, ...], sid: str | None) -> None:
+        limit = store.MAX_LINE_BYTES // 4
+        entry_size = len(bytes(path)) + len(sid or "") + 64
+        if entry_size > limit:
+            return
+        old = self._sid_cache.pop(path, None)
+        if old is not None:
+            self._sid_cache_bytes = max(
+                0, self._sid_cache_bytes - (len(bytes(path)) + len(old[1] or "") + 64)
+            )
+        while self._sid_cache and self._sid_cache_bytes + entry_size > limit:
+            evicted = next(iter(self._sid_cache))
+            _, old_sid = self._sid_cache.pop(evicted)
+            self._sid_cache_bytes = max(
+                0, self._sid_cache_bytes - (len(bytes(evicted)) + len(old_sid or "") + 64)
+            )
+        self._sid_cache[path] = (stamp, sid)
+        self._sid_cache_bytes += entry_size
 
     def _cached_history(
         self, root: Path, status: store.BrowseStatus | None = None
@@ -471,9 +511,9 @@ class ClaudeAdapter(SourceAdapter):
             self._history_cache = None
             return {}
         except OSError:
-            if not store.source_exists(history) or not store.is_confined(root, history):
-                return {}
             try:
+                if not store.source_exists(history) or not store.is_confined(root, history):
+                    return {}
                 stamp = _stamp(history.stat())
             except OSError:
                 if status is None:
@@ -544,10 +584,12 @@ class ClaudeAdapter(SourceAdapter):
                         break
                     if _stamp(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) == before:
                         payload = json.dumps(result).encode()
-                        budget -= len(payload) + len(bytes(path))
+                        entry_size = len(payload) + len(bytes(path))
+                        budget -= entry_size
                         if budget < 0:
                             break
                         self._index[path] = (before, payload)
+                        self._index_bytes += entry_size
                 except (ValueError, OSError, OverflowError):
                     continue
         finally:
@@ -574,7 +616,18 @@ class ClaudeAdapter(SourceAdapter):
             root = resolve_root()
             files = _browse_files_with_stats(root, status, self._index)
             # Evict deleted files and replaced symlinks immediately.
-            self._index = {p: v for p, v in self._index.items() if p in files}
+            stale_index = [p for p in self._index if p not in files]
+            for stale in stale_index:
+                _, old_payload = self._index.pop(stale)
+                self._index_bytes = max(
+                    0, self._index_bytes - (len(old_payload) + len(bytes(stale)))
+                )
+            stale_sids = [p for p in self._sid_cache if p not in files]
+            for stale in stale_sids:
+                _, old_sid = self._sid_cache.pop(stale)
+                self._sid_cache_bytes = max(
+                    0, self._sid_cache_bytes - (len(bytes(stale)) + len(old_sid or "") + 64)
+                )
 
             def indexed(path: Path) -> dict[str, Any]:
                 hit_stamp, _ = files[path]
@@ -651,26 +704,77 @@ class ClaudeAdapter(SourceAdapter):
                 current["model"] = current["model"] or scan["model"]
 
             history_rows = self._cached_history(root, status)
-            project_stems = {p.stem for p in project_files}
+            stem_counts: dict[str, int] = {}
+            for p in project_files:
+                stem_counts[p.stem] = stem_counts.get(p.stem, 0) + 1
+            need_sid_reconcile = any(sid not in stem_counts for sid in history_rows) or any(
+                sid not in stem_counts for sid in job_groups
+            )
 
-            candidates: list[tuple[int, str, str, Any]] = []
+            def group_key_for(path: Path) -> str:
+                hit_stamp, _ = files[path]
+                saved = self._index.get(path)
+                if hit_stamp is not None and saved is not None and saved[0] == hit_stamp:
+                    try:
+                        sid = json.loads(saved[1]).get("session_id")
+                        if isinstance(sid, str) and sid:
+                            return sid
+                    except ValueError:
+                        pass
+                if need_sid_reconcile or stem_counts.get(path.stem, 0) > 1:
+                    try:
+                        stamp = hit_stamp or _stamp(path.stat())
+                    except OSError:
+                        return path.stem
+                    cached_sid = self._sid_cache.get(path)
+                    if cached_sid is not None and cached_sid[0] == stamp:
+                        return cached_sid[1] or path.stem
+                    try:
+                        peeked = _peek_session_id(path)
+                    except OSError:
+                        return path.stem
+                    self._sid_cache_put(path, stamp, peeked)
+                    if peeked:
+                        return peeked
+                return path.stem
+
+            project_groups: dict[str, list[Path]] = {}
             for path in project_files:
-                _, mtime_ns = files[path]
-                jg = job_groups.get(path.stem)
+                project_groups.setdefault(group_key_for(path), []).append(path)
+
+            known_project_keys = set(project_groups)
+            candidates: list[tuple[int, str, str, Any]] = []
+            for group_key, group_paths in project_groups.items():
+                mtime_ns = max(files[p][1] for p in group_paths)
+                jg = job_groups.get(group_key)
                 if jg is not None:
                     mtime_ns = max(mtime_ns, jg["mtime_ns"])
-                candidates.append((mtime_ns, path.relative_to(root).as_posix(), "project", path))
+                candidates.append(
+                    (
+                        mtime_ns,
+                        cursor_tie_breaker(f"project:{group_key}"),
+                        "project_group",
+                        group_paths,
+                    )
+                )
             for sid, jg in job_groups.items():
-                if sid not in project_stems:
-                    candidates.append((jg["mtime_ns"], f"job:{sid}", "job", (sid, jg)))
-            for mtime_ns, cid, row in unreadable_jobs:
-                candidates.append((mtime_ns, cid, "unreadable", row))
+                if sid not in known_project_keys:
+                    candidates.append(
+                        (jg["mtime_ns"], cursor_tie_breaker(f"job:{sid}"), "job", (sid, jg))
+                    )
+            for mtime_ns, rel_cid, row in unreadable_jobs:
+                candidates.append((mtime_ns, cursor_tie_breaker(rel_cid), "unreadable", row))
             history_path = root / "history.jsonl"
             for sid, entry in history_rows.items():
-                if sid in project_stems or sid in job_groups:
+                if sid in known_project_keys or sid in job_groups:
                     continue
                 candidates.append(
-                    (session_rank_key_ns(entry["ts"]), f"history:{sid}", "history", (sid, entry))
+                    (
+                        session_rank_key_ns(entry["ts"]),
+                        cursor_tie_breaker(f"history:{sid}"),
+                        "history",
+                        (sid, entry),
+                    )
                 )
 
             candidates.sort(key=lambda item: (-item[0], item[1]))
@@ -681,23 +785,25 @@ class ClaudeAdapter(SourceAdapter):
             for rank_key_ns, cid, kind, payload in candidates:
                 if cursor_key is not None and (-rank_key_ns, cid) <= cursor_key:
                     continue
-                row: SourceSession | None = None
+                emitted_rows: list[SourceSession] = []
                 if kind == "unreadable":
-                    row = payload
+                    emitted_rows.append(payload)
                 elif kind == "history":
                     sid, entry = payload
                     if sid in seen_sids:
                         continue
                     seen_sids.add(sid)
-                    row = SourceSession(
-                        source="claude",
-                        source_id=sid,
-                        path=history_path,
-                        title=entry["title"],
-                        created_ts=entry["ts"],
-                        updated_ts=entry["ts"],
-                        availability="metadata_only",
-                        warnings=["conversation body unavailable; prompt history only"],
+                    emitted_rows.append(
+                        SourceSession(
+                            source="claude",
+                            source_id=sid,
+                            path=history_path,
+                            title=entry["title"],
+                            created_ts=entry["ts"],
+                            updated_ts=entry["ts"],
+                            availability="metadata_only",
+                            warnings=["conversation body unavailable; prompt history only"],
+                        )
                     )
                 elif kind == "job":
                     sid, jg = payload
@@ -709,35 +815,64 @@ class ClaudeAdapter(SourceAdapter):
                     job = jg["job"]
                     primary = alternates[0] if alternates else root
                     title = scan["titles"].get("custom") or scan["titles"].get("ai")
-                    row = ClaudeSession(
-                        source="claude",
-                        source_id=sid,
-                        path=primary,
-                        project_claims=frozenset(),
-                        alternate_paths=[p for p in alternates if p != primary],
-                        fork_parent_source_id=job.get("forkParentSessionId"),
-                        title=title,
-                        cwd=scan["cwd"] or job.get("cwd"),
-                        created_ts=scan["created"] or parse_ts(job.get("createdAt")),
-                        updated_ts=scan["updated"] or parse_ts(job.get("updatedAt")),
-                        message_count=scan["messages"],
-                        compaction_count=scan["compactions"],
-                        availability="full",
-                        model=scan["model"],
+                    emitted_rows.append(
+                        ClaudeSession(
+                            source="claude",
+                            source_id=sid,
+                            path=primary,
+                            project_claims=frozenset(),
+                            alternate_paths=[p for p in alternates if p != primary],
+                            fork_parent_source_id=job.get("forkParentSessionId"),
+                            title=title,
+                            cwd=scan["cwd"] or job.get("cwd"),
+                            created_ts=scan["created"] or parse_ts(job.get("createdAt")),
+                            updated_ts=scan["updated"] or parse_ts(job.get("updatedAt")),
+                            message_count=scan["messages"],
+                            compaction_count=scan["compactions"],
+                            availability="full",
+                            model=scan["model"],
+                        )
                     )
                 else:
-                    path = payload
-                    try:
-                        scan = indexed(path)
-                    except (OSError, ValueError) as exc:
-                        status.complete = False
-                        row = _unreadable(path, exc)
-                    else:
+                    group_paths: list[Path] = payload
+                    local_groups: dict[str, dict[str, Any]] = {}
+                    for path in group_paths:
+                        try:
+                            scan = indexed(path)
+                        except (OSError, ValueError) as exc:
+                            status.complete = False
+                            emitted_rows.append(_unreadable(path, exc))
+                            continue
                         sid = scan.get("session_id")
                         if not sid or sid in seen_sids:
                             continue
+                        lg = local_groups.setdefault(
+                            sid,
+                            {
+                                "canonical": path,
+                                "project_claims": set(),
+                                "scan": {**scan, "titles": dict(scan["titles"])},
+                            },
+                        )
+                        lg["canonical"] = path
+                        if comp := project_component(root, path, sid):
+                            lg["project_claims"].add(comp)
+                        current = lg["scan"]
+                        current["created"] = min(
+                            filter(None, [current["created"], scan["created"]]), default=0.0
+                        )
+                        current["updated"] = max(current["updated"], scan["updated"])
+                        current["messages"] = _merge_message_counts(
+                            current["messages"], scan["messages"]
+                        )
+                        current["compactions"] = max(current["compactions"], scan["compactions"])
+                        current["titles"] = {**scan["titles"], **current["titles"]}
+                        current["cwd"] = current["cwd"] or scan["cwd"]
+                        current["model"] = current["model"] or scan["model"]
+                    for sid, lg in local_groups.items():
                         seen_sids.add(sid)
-                        merged = {**scan, "titles": dict(scan["titles"])}
+                        merged = lg["scan"]
+                        canonical = lg["canonical"]
                         alternates: list[Path] = []
                         job: dict[str, Any] = {}
                         jg = job_groups.get(sid)
@@ -756,37 +891,35 @@ class ClaudeAdapter(SourceAdapter):
                             merged["titles"] = {**jscan["titles"], **merged["titles"]}
                             merged["cwd"] = merged["cwd"] or jscan["cwd"]
                             merged["model"] = merged["model"] or jscan["model"]
-                        claims = set()
-                        if comp := project_component(root, path, sid):
-                            claims.add(comp)
                         title = merged["titles"].get("custom") or merged["titles"].get("ai")
-                        row = ClaudeSession(
-                            source="claude",
-                            source_id=sid,
-                            path=path,
-                            project_claims=frozenset(claims),
-                            alternate_paths=alternates,
-                            fork_parent_source_id=job.get("forkParentSessionId"),
-                            title=title,
-                            cwd=merged["cwd"] or job.get("cwd"),
-                            created_ts=merged["created"] or parse_ts(job.get("createdAt")),
-                            updated_ts=merged["updated"] or parse_ts(job.get("updatedAt")),
-                            message_count=merged["messages"],
-                            compaction_count=merged["compactions"],
-                            availability="full",
-                            model=merged["model"],
+                        emitted_rows.append(
+                            ClaudeSession(
+                                source="claude",
+                                source_id=sid,
+                                path=canonical,
+                                project_claims=frozenset(lg["project_claims"]),
+                                alternate_paths=alternates,
+                                fork_parent_source_id=job.get("forkParentSessionId"),
+                                title=title,
+                                cwd=merged["cwd"] or job.get("cwd"),
+                                created_ts=merged["created"] or parse_ts(job.get("createdAt")),
+                                updated_ts=merged["updated"] or parse_ts(job.get("updatedAt")),
+                                message_count=merged["messages"],
+                                compaction_count=merged["compactions"],
+                                availability="full",
+                                model=merged["model"],
+                            )
                         )
 
-                if row is None:
-                    continue
-                if include_subagents:
-                    row.warnings.append(
-                        "Claude sidechain/subagent inclusion is not supported; "
-                        "sidechain records were skipped"
-                    )
-                if needle and not matches_query(row, needle):
-                    continue
-                matched.append((rank_key_ns, cid, row))
+                for row in emitted_rows:
+                    if include_subagents:
+                        row.warnings.append(
+                            "Claude sidechain/subagent inclusion is not supported; "
+                            "sidechain records were skipped"
+                        )
+                    if needle and not matches_query(row, needle):
+                        continue
+                    matched.append((rank_key_ns, cid, row))
                 if need is not None and len(matched) >= need:
                     break
 
@@ -840,14 +973,29 @@ class ClaudeAdapter(SourceAdapter):
         candidate_paths: list[Path] = []
         seen_paths: set[Path] = set()
 
+        def dir_accessible(path: Path) -> bool:
+            try:
+                return path.is_dir()
+            except OSError:
+                if status is not None:
+                    status.complete = False
+                return False
+
         def add_candidate(path: Path, base: Path) -> None:
-            if path not in seen_paths and store.is_confined(base, path) and path.is_file():
-                seen_paths.add(path)
-                candidate_paths.append(path)
+            if path in seen_paths:
+                return
+            try:
+                if store.is_confined(base, path) and path.is_file():
+                    seen_paths.add(path)
+                    candidate_paths.append(path)
+            except OSError:
+                if status is not None:
+                    status.complete = False
 
         # 1. Direct project paths across all project subdirs (preserves project_claims).
         safe_wanted = [sid for sid in wanted if _safe_component(sid)]
-        if projects.is_dir():
+        projects_ok = dir_accessible(projects)
+        if projects_ok:
             try:
                 with os.scandir(projects) as entries:
                     for entry in entries:
@@ -861,7 +1009,14 @@ class ClaudeAdapter(SourceAdapter):
                         proj_dir = projects / entry.name
                         for sid in safe_wanted:
                             target = proj_dir / f"{sid}.jsonl"
-                            if target.exists():
+                            try:
+                                exists = target.exists()
+                            except OSError:
+                                if status is not None:
+                                    status.complete = False
+                                # Keep checking remaining readable sibling project dirs.
+                                break
+                            if exists:
                                 add_candidate(target, projects)
             except OSError:
                 if status is not None:
@@ -879,7 +1034,7 @@ class ClaudeAdapter(SourceAdapter):
                     add_candidate(path, base)
 
         # 3. Job copies (typically few; attach alternate_paths & forkParentSessionId).
-        if jobs.is_dir():
+        if dir_accessible(jobs):
             try:
                 for path in sorted(jobs.glob("*/tmp/*.jsonl")):
                     add_candidate(path, jobs)
@@ -907,9 +1062,10 @@ class ClaudeAdapter(SourceAdapter):
                     self._index_put(path, before, json.dumps(result).encode())
             return result
 
-        def build_from_paths(paths: Iterable[Path]) -> tuple[list[SourceSession], set[str]]:
-            groups: dict[str, dict[str, Any]] = {}
-            unreadable_rows: list[SourceSession] = []
+        groups: dict[str, dict[str, Any]] = {}
+        unreadable_rows: list[SourceSession] = []
+
+        def merge_paths(paths: Iterable[Path]) -> None:
             for path in paths:
                 try:
                     scan = scan_one(path)
@@ -952,53 +1108,60 @@ class ClaudeAdapter(SourceAdapter):
                 current["cwd"] = current["cwd"] or scan["cwd"]
                 current["model"] = current["model"] or scan["model"]
 
-            out: list[SourceSession] = list(unreadable_rows)
-            for sid, group in groups.items():
-                scan = group["scan"]
-                canonical = group["canonical"]
-                alternates = group["alternates"]
-                job = group["job"]
-                title = scan["titles"].get("custom") or scan["titles"].get("ai")
-                primary = canonical or (alternates[0] if alternates else root)
-                other_paths = [p for p in alternates if p != primary]
-                out.append(
-                    ClaudeSession(
-                        source="claude",
-                        source_id=sid,
-                        path=primary,
-                        project_claims=frozenset(group["project_claims"]),
-                        alternate_paths=other_paths,
-                        fork_parent_source_id=job.get("forkParentSessionId"),
-                        title=title,
-                        cwd=scan["cwd"] or job.get("cwd"),
-                        created_ts=scan["created"] or parse_ts(job.get("createdAt")),
-                        updated_ts=scan["updated"] or parse_ts(job.get("updatedAt")),
-                        message_count=scan["messages"],
-                        compaction_count=scan["compactions"],
-                        availability="full",
-                        model=scan["model"],
-                    )
-                )
-            return out, set(groups) | {r.source_id for r in unreadable_rows}
-
-        rows, found_ids = build_from_paths(candidate_paths)
+        merge_paths(candidate_paths)
+        found_ids = set(groups) | {r.source_id for r in unreadable_rows}
         missing = wanted - found_ids
-        if missing and projects.is_dir():
-            # Fallback only for IDs not found at projects/*/{sid}.jsonl (e.g.
-            # nested subagent paths or files whose filename != embedded sessionId).
+        jobs_only = {sid for sid, g in groups.items() if g["canonical"] is None}
+        if (missing or jobs_only) and projects_ok:
+            # Fallback for IDs not found at projects/*/{sid}.jsonl (nested subagent
+            # paths, files whose filename != embedded sessionId, or job-only matches
+            # that may still have a canonical project copy).
             extra_paths: list[Path] = []
             try:
-                for path in sorted(projects.rglob("*.jsonl")):
+                walker = (
+                    (p for p in status.files(projects) if p.name.endswith(".jsonl"))
+                    if status is not None
+                    else projects.rglob("*.jsonl")
+                )
+                for path in sorted(walker):
                     if path not in seen_paths and store.is_confined(projects, path):
+                        seen_paths.add(path)
                         extra_paths.append(path)
             except OSError:
                 if status is not None:
                     status.complete = False
             if extra_paths:
-                extra_rows, extra_found = build_from_paths(extra_paths)
-                rows.extend(extra_rows)
-                found_ids |= extra_found
+                merge_paths(extra_paths)
+                found_ids = set(groups) | {r.source_id for r in unreadable_rows}
                 missing = wanted - found_ids
+
+        rows: list[SourceSession] = list(unreadable_rows)
+        for sid, group in groups.items():
+            scan = group["scan"]
+            canonical = group["canonical"]
+            alternates = group["alternates"]
+            job = group["job"]
+            title = scan["titles"].get("custom") or scan["titles"].get("ai")
+            primary = canonical or (alternates[0] if alternates else root)
+            other_paths = [p for p in alternates if p != primary]
+            rows.append(
+                ClaudeSession(
+                    source="claude",
+                    source_id=sid,
+                    path=primary,
+                    project_claims=frozenset(group["project_claims"]),
+                    alternate_paths=other_paths,
+                    fork_parent_source_id=job.get("forkParentSessionId"),
+                    title=title,
+                    cwd=scan["cwd"] or job.get("cwd"),
+                    created_ts=scan["created"] or parse_ts(job.get("createdAt")),
+                    updated_ts=scan["updated"] or parse_ts(job.get("updatedAt")),
+                    message_count=scan["messages"],
+                    compaction_count=scan["compactions"],
+                    availability="full",
+                    model=scan["model"],
+                )
+            )
 
         if missing:
             try:

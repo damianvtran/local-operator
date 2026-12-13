@@ -37,6 +37,7 @@ from local_operator.harness_import.sources.base import (
     SourceAdapter,
     UnsupportedBody,
     browse_label,
+    cursor_tie_breaker,
     decode_cursor,
     encode_cursor,
     json_list,
@@ -455,6 +456,7 @@ class CodexAdapter(SourceAdapter):
         status: store.BrowseStatus | None = None,
         *,
         only_ids: Sequence[str] | None = None,
+        all_index_out: tuple[set[str], set[Path]] | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
         self._thread_warning = ""
         root = resolve_root()
@@ -490,6 +492,18 @@ class CodexAdapter(SourceAdapter):
                                     chunk,
                                 ).fetchall()
                             )
+                        if all_index_out is not None and len({r[0] for r in rows}) < len(
+                            unique_ids
+                        ):
+                            # Some requested IDs were not in SQLite; collect all
+                            # indexed IDs + rollout paths from this same snapshot
+                            # so unindexed fallback skips every indexed rollout.
+                            all_ids, all_paths = all_index_out
+                            for tid, rpath in db.execute("SELECT id, rollout_path FROM threads"):
+                                if isinstance(tid, str) and tid:
+                                    all_ids.add(tid)
+                                if isinstance(rpath, str) and rpath:
+                                    all_paths.add(Path(os.path.normpath(os.path.expanduser(rpath))))
                 finally:
                     db.close()
         except (sqlite3.Error, OSError) as exc:
@@ -628,7 +642,7 @@ class CodexAdapter(SourceAdapter):
                         )
                     )
                 continue
-            if path in indexed_rollout_paths:
+            if Path(os.path.normpath(str(path))) in indexed_rollout_paths:
                 continue
             stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             try:
@@ -705,7 +719,7 @@ class CodexAdapter(SourceAdapter):
         root = resolve_root()
         threads, reason = self._threads_cached(status)
 
-        candidates: list[tuple[int, str, str | None, dict[str, Any] | SourceSession]] = []
+        candidates: list[tuple[int, str, str, str | None, dict[str, Any] | SourceSession]] = []
         indexed_ids: set[str] = set()
         indexed_rollout_paths: set[Path] = set()
         for thread in threads:
@@ -715,10 +729,18 @@ class CodexAdapter(SourceAdapter):
             indexed_ids.add(source_id)
             rollout = thread.get("rollout_path")
             if isinstance(rollout, str) and rollout:
-                indexed_rollout_paths.add(Path(rollout).expanduser())
+                indexed_rollout_paths.add(Path(os.path.normpath(os.path.expanduser(rollout))))
             updated_ts = parse_ts(thread.get("updated_at"))
             title = str(thread.get("title") or "") or None
-            candidates.append((session_rank_key_ns(updated_ts), source_id, title, thread))
+            candidates.append(
+                (
+                    session_rank_key_ns(updated_ts),
+                    cursor_tie_breaker(source_id),
+                    source_id,
+                    title,
+                    thread,
+                )
+            )
 
         for unindexed in self._unindexed_sessions(
             root, indexed_ids, indexed_rollout_paths, status, use_cache=True
@@ -726,6 +748,7 @@ class CodexAdapter(SourceAdapter):
             candidates.append(
                 (
                     session_rank_key_ns(unindexed.updated_ts),
+                    cursor_tie_breaker(unindexed.source_id),
                     unindexed.source_id,
                     unindexed.title,
                     unindexed,
@@ -738,12 +761,12 @@ class CodexAdapter(SourceAdapter):
         # Filter by cursor and query BEFORE resolving body paths on disk.
         selected: list[tuple[int, str, dict[str, Any] | SourceSession]] = []
         need = limit + 1 if limit is not None else None
-        for rank_key_ns, source_id, title, item in candidates:
-            if cursor_key is not None and (-rank_key_ns, source_id) <= cursor_key:
+        for rank_key_ns, cid, source_id, title, item in candidates:
+            if cursor_key is not None and (-rank_key_ns, cid) <= cursor_key:
                 continue
             if needle and needle not in browse_label(title, source_id).lower():
                 continue
-            selected.append((rank_key_ns, source_id, item))
+            selected.append((rank_key_ns, cid, item))
             if need is not None and len(selected) >= need:
                 break
 
@@ -792,11 +815,26 @@ class CodexAdapter(SourceAdapter):
             return []
         wanted = set(wanted_list)
         root = resolve_root()
+        all_indexed_ids: set[str] = set()
+        all_indexed_rollout_paths: set[Path] = set()
         if full_validation:
-            threads, reason = self._threads(status, only_ids=wanted_list)
+            threads, reason = self._threads(
+                status,
+                only_ids=wanted_list,
+                all_index_out=(all_indexed_ids, all_indexed_rollout_paths),
+            )
         else:
             all_threads, reason = self._threads_cached(status)
-            threads = [t for t in all_threads if str(t.get("id") or "") in wanted]
+            threads = []
+            for t in all_threads:
+                tid = str(t.get("id") or "")
+                if tid:
+                    all_indexed_ids.add(tid)
+                rpath = t.get("rollout_path")
+                if isinstance(rpath, str) and rpath:
+                    all_indexed_rollout_paths.add(Path(os.path.normpath(os.path.expanduser(rpath))))
+                if tid in wanted:
+                    threads.append(t)
 
         archived_cache: list[tuple[dict[str, Path], list[Path]]] = []
 
@@ -806,22 +844,22 @@ class CodexAdapter(SourceAdapter):
             return archived_cache[0]
 
         rows: dict[str, SourceSession] = {}
-        indexed_rollout_paths: set[Path] = set()
         for thread in threads:
             source_id = str(thread.get("id") or "")
             if not source_id or source_id in rows:
                 continue
+            all_indexed_ids.add(source_id)
             rollout = thread.get("rollout_path")
             if isinstance(rollout, str) and rollout:
-                indexed_rollout_paths.add(Path(rollout).expanduser())
+                all_indexed_rollout_paths.add(Path(os.path.normpath(os.path.expanduser(rollout))))
             rows[source_id] = _thread_to_session(root, thread, reason, get_archived_index)
 
         missing = wanted - set(rows)
         if missing:
             for unindexed in self._unindexed_sessions(
                 root,
-                set(rows),
-                indexed_rollout_paths,
+                all_indexed_ids | set(rows),
+                all_indexed_rollout_paths,
                 status,
                 use_cache=not full_validation,
                 only_ids=missing,

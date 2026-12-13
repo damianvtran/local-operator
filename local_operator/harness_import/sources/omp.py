@@ -31,6 +31,7 @@ from local_operator.harness.types import ImageContent
 from local_operator.harness_import import store
 from local_operator.harness_import.mapping import MAX_IMAGE_BYTES
 from local_operator.harness_import.sources.base import (
+    cursor_tie_breaker,
     decode_cursor,
     encode_cursor,
     json_list,
@@ -727,7 +728,11 @@ class PiFamilyAdapter:
         candidates = self._scan_browse_candidates(
             sessions_dir, pi=pi, include_subagents=include_subagents, status=status
         )
-        candidates.sort(key=lambda item: (-item[0], item[1]))
+        ranked_candidates = [
+            (mtime_ns, cursor_tie_breaker(rel_posix), rel_parts, path, stamp)
+            for mtime_ns, rel_posix, rel_parts, path, stamp in candidates
+        ]
+        ranked_candidates.sort(key=lambda item: (-item[0], item[1]))
 
         with self._browse_lock:
             known_ids = {
@@ -739,10 +744,10 @@ class PiFamilyAdapter:
         matched: list[tuple[int, str, SourceSession]] = []
         fork_refs: list[tuple[SourceSession, str]] = []
         need = limit + 1 if limit is not None else None
-        for mtime_ns, rel_posix, rel_parts, path, stamp in candidates:
+        for mtime_ns, cid, rel_parts, path, stamp in ranked_candidates:
             if not rel_parts:
                 continue
-            if cursor_key is not None and (-mtime_ns, rel_posix) <= cursor_key:
+            if cursor_key is not None and (-mtime_ns, cid) <= cursor_key:
                 continue
             parent_parts, filename = rel_parts[:-1], rel_parts[-1]
             prefer_pi = shared and len(rel_parts) == 2
@@ -819,7 +824,7 @@ class PiFamilyAdapter:
 
             if needle and not matches_query(row, needle):
                 continue
-            matched.append((mtime_ns, rel_posix, row))
+            matched.append((mtime_ns, cid, row))
             if need is not None and len(matched) >= need:
                 break
 

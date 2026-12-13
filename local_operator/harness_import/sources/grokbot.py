@@ -29,6 +29,7 @@ from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.sources.base import (
     ArchiveScan,
     UnsupportedBody,
+    cursor_tie_breaker,
     decode_cursor,
     encode_cursor,
     json_object,
@@ -434,6 +435,10 @@ def _snapshot(document: dict[str, Any]) -> tuple[list[_Entry], bool, dict[str, A
     return entries, incomplete, hints
 
 
+def _unreadable_diagnostic(file: str) -> ImportDiagnostic:
+    return ImportDiagnostic.from_message(partial(_copy.chatgpt_archive_unreadable, file=file))
+
+
 def _cache_bytes(name: str, row: _Replica, warnings: Sequence[ImportWarning]) -> int:
     return (
         len(name)
@@ -447,6 +452,7 @@ def _cache_bytes(name: str, row: _Replica, warnings: Sequence[ImportWarning]) ->
 
 class GrokBotAdapter:
     source = "grokbot"
+    label = _LABEL
 
     def __init__(self, config: Path):
         self.config = config
@@ -569,7 +575,7 @@ class GrokBotAdapter:
             with self._directory() as (directory, _detail):
                 parent = os.fstat(directory)
                 dir_id = (parent.st_dev, parent.st_ino)
-                candidates: list[tuple[int, str, str]] = []
+                candidates: list[tuple[int, str, str, str]] = []
                 for name in sorted(os.listdir(directory)):
                     sid = _identity(name)
                     if sid is None:
@@ -579,18 +585,18 @@ class GrokBotAdapter:
                         rank_key = meta.st_mtime_ns
                     except OSError:
                         rank_key = 0
-                    candidates.append((rank_key, sid, name))
+                    candidates.append((rank_key, cursor_tie_breaker(sid), sid, name))
                 candidates.sort(key=lambda item: (-item[0], item[1]))
                 total_unfiltered = len(candidates)
 
                 need = limit + 1 if limit is not None else None
-                for rank_key, sid, name in candidates:
-                    if cursor_key is not None and (-rank_key, sid) <= cursor_key:
+                for rank_key, cid, sid, name in candidates:
+                    if cursor_key is not None and (-rank_key, cid) <= cursor_key:
                         continue
                     row, _ = self._inspect_one(directory, dir_id, name, sid, full_validation=False)
                     if needle and not matches_query(row, needle):
                         continue
-                    matched.append((rank_key, sid, row))
+                    matched.append((rank_key, cid, row))
                     if need is not None and len(matched) >= need:
                         break
         except FileNotFoundError:
@@ -662,10 +668,11 @@ class GrokBotAdapter:
             if status is not None:
                 status.complete = False
             if warnings_out is not None:
-                message = ImportDiagnostic.from_message(
-                    partial(_copy.chatgpt_archive_unreadable, file=_LABEL)
+                warnings_out.append(
+                    ImportWarning(
+                        self.source, "", "grokbot_unreadable", _unreadable_diagnostic(_LABEL)
+                    )
                 )
-                warnings_out.append(ImportWarning(self.source, "", "grokbot_unreadable", message))
             return []
         rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
         return rows
@@ -747,10 +754,9 @@ class GrokBotAdapter:
         except FileNotFoundError:
             pass
         except OSError:
-            message = ImportDiagnostic.from_message(
-                partial(_copy.chatgpt_archive_unreadable, file=_LABEL)
+            warnings.append(
+                ImportWarning(self.source, "", "grokbot_unreadable", _unreadable_diagnostic(_LABEL))
             )
-            warnings.append(ImportWarning(self.source, "", "grokbot_unreadable", message))
         sessions.sort(key=lambda row: (-row.updated_ts, row.source_id))
         info = SourceInfo(
             "grokbot",
@@ -794,7 +800,7 @@ class GrokBotAdapter:
         except OSError:
             report(
                 "grokbot_unreadable",
-                diagnostic(partial(_copy.chatgpt_archive_unreadable, file=snapshot_label(sid))),
+                _unreadable_diagnostic(snapshot_label(sid)),
             )
             return
         except OverflowError:

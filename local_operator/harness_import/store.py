@@ -307,7 +307,7 @@ def read_head_tail_lines(
     if file_size <= 0:
         return [], [], True
     if file_size <= head_bytes + tail_bytes:
-        raw = handle.read(file_size + 1)
+        raw = handle.read(file_size)
         if not raw:
             return [], [], True
         return raw.splitlines(keepends=True), [], True

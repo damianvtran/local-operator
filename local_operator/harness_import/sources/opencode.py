@@ -284,6 +284,7 @@ def _cache_entry_bytes(name: str, entry: SourceSession | str) -> int:
 
 class OpenCodeAdapter:
     source = "opencode"
+    label = "OpenCode"
 
     def __init__(self, config: Path):
         self.config = Path(config)

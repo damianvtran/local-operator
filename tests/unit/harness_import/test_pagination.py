@@ -24,6 +24,7 @@ from local_operator.harness_import.sources import (
     codex,
     grokbot,
     omp,
+    pi,
 )
 from local_operator.harness_import.sources.base import (
     InvalidCursorError,
@@ -31,7 +32,8 @@ from local_operator.harness_import.sources.base import (
     decode_cursor,
     encode_cursor,
 )
-from local_operator.harness_import.types import ImportRequest
+from local_operator.harness_import.sources.claude_project_memory import ClaudeSession
+from local_operator.harness_import.types import ImportRequest, SourceSession
 from local_operator.server.routes import desktop_imports
 
 BASE = "/v1/desktop/imports"
@@ -411,11 +413,38 @@ def test_browse_label_matches_desktop_semantics():
     assert browse_label(None, "sid-3") == "sid-3"
 
 
-# -- 2. Multi-page newest-first traversal across all 7+ adapters ------------
+def _write_pi_session(
+    home: Path,
+    sid: str,
+    title: str,
+    *,
+    mtime_ns: int,
+    ts: str = "2026-06-01T00:00:00Z",
+) -> Path:
+    base = home / ".pi" / "agent" / "sessions" / "--pi-work--"
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / f"2026-06-01_{sid}.jsonl"
+    records = [
+        {"type": "session", "version": 3, "id": sid, "timestamp": ts, "cwd": "/pi/work"},
+        {"type": "session_info", "id": "info1", "name": title, "timestamp": ts},
+        {
+            "type": "message",
+            "id": "m1",
+            "parentId": "info1",
+            "timestamp": ts,
+            "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        },
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+    return path
+
+
+# -- 2. Multi-page newest-first traversal across all 8 adapters -------------
 
 
 @pytest.mark.parametrize(
-    "source", ["antigravity", "codex", "omp", "claude", "chatgpt", "opencode", "grokbot"]
+    "source", ["antigravity", "codex", "omp", "pi", "claude", "chatgpt", "opencode", "grokbot"]
 )
 def test_paginated_newest_first_traversal_and_no_trailing_empty_page(desktop_client, source):
     client, _app, home, config = desktop_client
@@ -441,6 +470,15 @@ def test_paginated_newest_first_traversal_and_no_trailing_empty_page(desktop_cli
                 home,
                 f"omp-{i:02d}",
                 f"\ue000OMP Chat {i:02d}",
+                mtime_ns=(1_700_000_000 + i * 60) * 1_000_000_000,
+                ts=f"2026-06-01T00:{i:02d}:00Z",
+            )
+    elif source == "pi":
+        for i in range(total):
+            _write_pi_session(
+                home,
+                f"pi-{i:02d}",
+                f"Pi Chat {i:02d}",
                 mtime_ns=(1_700_000_000 + i * 60) * 1_000_000_000,
                 ts=f"2026-06-01T00:{i:02d}:00Z",
             )
@@ -928,3 +966,368 @@ async def test_large_files_defer_message_counts_on_browse_and_validate_on_previe
         ImportRequest(sources=["claude"], session_ids={"claude": ["claude-big"]})
     )
     assert claude_prev.total_messages > 50
+
+
+# -- 10. Wave 1 remediation regression tests --------------------------------
+
+
+def test_claude_unreadable_root_and_sibling_subdir_return_200_incomplete(desktop_client):
+    client, _app, home, _config = desktop_client
+    _write_claude_session(home, "cl-ok", "OK Session", mtime_ns=1_700_000_000 * 1_000_000_000)
+    (home / ".claude" / "history.jsonl").write_text(
+        json.dumps({"sessionId": "hist-only", "display": "History", "timestamp": 1700000000})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # chmod 000 ~/.claude must return HTTP 200 with complete=False (never 500).
+    with _denied(home / ".claude"):
+        unpag = client.get(f"{BASE}/sessions", params={"source": "claude"})
+        assert unpag.status_code == 200, unpag.text
+        assert unpag.json()["result"]["complete"] is False
+        assert unpag.json()["result"]["sessions"] == []
+
+        pag = client.get(f"{BASE}/sessions", params={"source": "claude", "limit": 5})
+        assert pag.status_code == 200, pag.text
+        assert pag.json()["result"]["complete"] is False
+        assert pag.json()["result"]["sessions"] == []
+
+        chk = client.post(
+            f"{BASE}/sessions/check",
+            json={"source": "claude", "session_ids": ["cl-ok"]},
+        )
+        assert chk.status_code == 200, chk.text
+        assert chk.json()["result"]["complete"] is False
+        assert chk.json()["result"]["sessions"] == []
+
+    # One unreadable project subdir must mark complete=False without hiding readable siblings.
+    denied_proj = home / ".claude" / "projects" / "aaa_denied_proj"
+    denied_proj.mkdir(parents=True)
+    with _denied(denied_proj):
+        chk_sib = client.post(
+            f"{BASE}/sessions/check",
+            json={"source": "claude", "session_ids": ["cl-ok"]},
+        )
+        assert chk_sib.status_code == 200, chk_sib.text
+        body = chk_sib.json()["result"]
+        assert body["complete"] is False
+        assert [r["source_id"] for r in body["sessions"]] == ["cl-ok"]
+
+
+def test_claude_multi_project_pagination_dedupes_and_merges_claims_and_titles(desktop_client):
+    client, _app, home, _config = desktop_client
+    base = home / ".claude" / "projects"
+    # Create 4 sessions where cl-multi lives in two project directories;
+    # proj-alpha has no title and proj-beta supplies custom-title.
+    for proj, title, mtime in (
+        ("proj-alpha", None, 1_700_000_300),
+        ("proj-beta", "Title from proj-beta", 1_700_000_100),
+    ):
+        d = base / proj
+        d.mkdir(parents=True, exist_ok=True)
+        recs = [
+            {
+                "sessionId": "cl-multi",
+                "uuid": f"u-{proj}",
+                "type": "user",
+                "timestamp": "2026-06-01T00:00:00Z",
+                "message": {"role": "user", "content": "hello"},
+            }
+        ]
+        if title:
+            recs.append(
+                {
+                    "sessionId": "cl-multi",
+                    "type": "custom-title",
+                    "customTitle": title,
+                    "timestamp": "2026-06-01T00:01:00Z",
+                }
+            )
+        p = d / "cl-multi.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        os.utime(p, ns=(mtime * 1_000_000_000, mtime * 1_000_000_000))
+
+    for i, mtime in ((1, 1_700_000_400), (2, 1_700_000_200), (3, 1_700_000_050)):
+        _write_claude_session(home, f"cl-other-{i}", f"Other {i}", mtime_ns=mtime * 1_000_000_000)
+
+    # Walk paginated with limit=2: zero cross-page duplicates and merged title!
+    seen: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        params: dict[str, Any] = {"source": "claude", "limit": 2}
+        if cursor is not None:
+            params["cursor"] = cursor
+        res = client.get(f"{BASE}/sessions", params=params).json()["result"]
+        seen.extend(res["sessions"])
+        if not res["has_more"]:
+            break
+        cursor = res["next_cursor"]
+
+    ids = [r["source_id"] for r in seen]
+    assert len(ids) == 4 and len(set(ids)) == 4
+    multi_row = next(r for r in seen if r["source_id"] == "cl-multi")
+    assert multi_row["title"] == "Title from proj-beta"
+
+    # Direct adapter check confirms both project_claims survived pagination.
+    adapter = claude.ClaudeAdapter()
+    page = adapter.browse_page(limit=50)
+    multi = next(s for s in page.sessions if s.source_id == "cl-multi")
+    assert isinstance(multi, ClaudeSession)
+    assert multi.project_claims == frozenset({"proj-alpha", "proj-beta"})
+    assert multi.title == "Title from proj-beta"
+
+
+def test_claude_mismatched_stem_not_shadowed_by_history_and_job_merges_project(desktop_client):
+    client, _app, home, _config = desktop_client
+    bad_dir = home / ".claude" / "projects" / "bad"
+    bad_dir.mkdir(parents=True)
+    misnamed = bad_dir / "wrong-id.jsonl"
+    misnamed.write_text(
+        json.dumps(
+            {
+                "sessionId": "sid-shadow",
+                "uuid": "u1",
+                "type": "user",
+                "timestamp": "2026-06-01T00:00:00Z",
+                "message": {"role": "user", "content": "full body"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(misnamed, ns=(1_700_000_100 * 1_000_000_000, 1_700_000_100 * 1_000_000_000))
+    _write_claude_session(home, "cl-newer", "Newer", mtime_ns=1_700_000_200 * 1_000_000_000)
+    _write_claude_session(home, "cl-older", "Older", mtime_ns=1_700_000_050 * 1_000_000_000)
+
+    # history.jsonl has a NEWER timestamp for sid-shadow AND a truly body-less entry.
+    (home / ".claude" / "history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "sessionId": "sid-shadow",
+                        "display": "Shadow History Title",
+                        "timestamp": 1_700_000_500,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "sessionId": "sid-hist-only",
+                        "display": "Real History Only",
+                        "timestamp": 1_700_000_010,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Single page: full transcript wins, never downgraded to metadata_only.
+    single = client.get(f"{BASE}/sessions", params={"source": "claude", "limit": 50}).json()[
+        "result"
+    ]["sessions"]
+    by_id = {r["source_id"]: r for r in single}
+    assert by_id["sid-shadow"]["availability"] == "full"
+    assert by_id["sid-hist-only"]["availability"] == "metadata_only"
+    assert len(single) == 4
+
+    # Paginated (limit=2): zero cross-page duplicates and sid-shadow stays full.
+    paged: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        params: dict[str, Any] = {"source": "claude", "limit": 2}
+        if cursor is not None:
+            params["cursor"] = cursor
+        res = client.get(f"{BASE}/sessions", params=params).json()["result"]
+        paged.extend(res["sessions"])
+        if not res["has_more"]:
+            break
+        cursor = res["next_cursor"]
+    assert len(paged) == 4 and len({r["source_id"] for r in paged}) == 4
+    assert next(r for r in paged if r["source_id"] == "sid-shadow")["availability"] == "full"
+
+    # Also verify MINOR-2: when jobs/ ALSO has a copy of sid-shadow, resolve_sessions
+    # still locates the misnamed project file as canonical and attaches job as alternate.
+    job_tmp = home / ".claude" / "jobs" / "job-1" / "tmp"
+    job_tmp.mkdir(parents=True)
+    job_copy = job_tmp / "copy.jsonl"
+    job_copy.write_bytes(misnamed.read_bytes())
+    resolved = claude.ClaudeAdapter().resolve_sessions(["sid-shadow"], full_validation=True)
+    assert len(resolved) == 1
+    assert resolved[0].path == misnamed
+    assert resolved[0].alternate_paths == [job_copy]
+
+
+def test_long_omp_nested_subagent_cursor_stays_within_512_chars(desktop_client):
+    client, _app, home, _config = desktop_client
+    slug = "--" + "a" * 180 + "--"
+    artifact = "subagent_" + "b" * 150
+    base = home / ".omp" / "agent" / "sessions" / slug / artifact
+    base.mkdir(parents=True)
+    for idx in range(2):
+        fname = f"2026-06-01_{'c' * 80}_{idx}.jsonl"
+        p = base / fname
+        p.write_text(
+            json.dumps(
+                {"type": "session", "id": f"long-{idx}", "timestamp": "2026-06-01T00:00:00Z"}
+            )
+            + "\n"
+            + json.dumps({"type": "title", "title": f"Long {idx}", "source": "user"})
+            + "\n",
+            encoding="utf-8",
+        )
+        mtime = (1_700_000_000 + idx * 100) * 1_000_000_000
+        os.utime(p, ns=(mtime, mtime))
+
+    p1_resp = client.get(
+        f"{BASE}/sessions", params={"source": "omp", "limit": 1, "include_subagents": "true"}
+    )
+    assert p1_resp.status_code == 200
+    p1 = p1_resp.json()["result"]
+    assert p1["has_more"] is True and isinstance(p1["next_cursor"], str)
+    assert len(p1["next_cursor"]) <= 512
+    assert slug not in p1["next_cursor"]
+
+    p2_resp = client.get(
+        f"{BASE}/sessions",
+        params={
+            "source": "omp",
+            "limit": 1,
+            "include_subagents": "true",
+            "cursor": p1["next_cursor"],
+        },
+    )
+    assert p2_resp.status_code == 200, p2_resp.text
+    p2 = p2_resp.json()["result"]
+    assert len(p2["sessions"]) == 1 and p2["has_more"] is False
+    assert {p1["sessions"][0]["source_id"], p2["sessions"][0]["source_id"]} == {
+        "long-0",
+        "long-1",
+    }
+
+
+def test_codex_resolve_sessions_with_stale_id_skips_indexed_rollouts(isolated, monkeypatch):
+    home, config = isolated
+    sessions_dir = home / ".codex" / "sessions" / "2026" / "06" / "01"
+    sessions_dir.mkdir(parents=True)
+    db_rows: list[tuple[str, str, int, str]] = []
+    for i in range(20):
+        sid = f"codex-{i:02d}"
+        rollout = sessions_dir / f"rollout-2026-{i:02d}.jsonl"
+        # Deliberately omit session_meta on one indexed rollout to prove it is never
+        # re-scanned as an unindexed file or allowed to falsely flip complete=False.
+        if i == 5:
+            rollout.write_text(json.dumps({"type": "turn_context", "payload": {}}) + "\n")
+        else:
+            rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid}}) + "\n")
+        db_rows.append((sid, str(rollout), 1_700_000_000 + i * 10, f"Codex {i:02d}"))
+    _write_codex_db(home, db_rows)
+
+    calls: list[Path] = []
+    real_read_id = codex._source_id_from_body
+
+    def counted_read_id(path: Path) -> str:
+        calls.append(path)
+        return real_read_id(path)
+
+    monkeypatch.setattr(codex, "_source_id_from_body", counted_read_id)
+    adapter = codex.CodexAdapter(config)
+
+    for full_val in (False, True):
+        calls.clear()
+        status = store.BrowseStatus()
+        found = adapter.resolve_sessions(
+            ["codex-00", "stale-deleted-id"], status=status, full_validation=full_val
+        )
+        assert [r.source_id for r in found] == ["codex-00"]
+        assert status.complete is True
+        assert calls == []
+
+
+def test_antigravity_verify_cached_transcript_catches_dir_swap_and_live_append(
+    isolated, monkeypatch
+):
+    home, _config = isolated
+    uid = "cccccccc-0000-4000-8000-000000000001"
+    transcript = _write_ag_session(home, uid, "Original", mtime_ns=1_700_000_000 * 1_000_000_000)
+    stamp = antigravity._journal_state(transcript.stat())
+    with store.open_source_directory(home, ".gemini", "antigravity", "brain") as brain:
+        assert antigravity._verify_cached_transcript(brain, uid, stamp) is True
+        uuid_dir = transcript.parents[2]
+        moved = home / "moved-conv-dir"
+        uuid_dir.rename(moved)
+        uuid_dir.symlink_to(moved, target_is_directory=True)
+        # MINOR-5: _verify_cached_transcript directly rejects a symlinked conversation dir.
+        assert antigravity._verify_cached_transcript(brain, uid, stamp) is False
+
+    # MINOR-1: concurrent append during small-file browse reports changed_during_read + incomplete.
+    uid2 = "cccccccc-0000-4000-8000-000000000002"
+    t2 = _write_ag_session(home, uid2, "Live", mtime_ns=1_700_000_000 * 1_000_000_000)
+    real_parse = antigravity._parse_step_line
+
+    def mutate_then_malformed(raw: bytes, line: int, seen: set[int]):
+        with t2.open("ab") as out:
+            out.write(b'{"partial":')
+        raise antigravity.UnsupportedBody("antigravity_malformed_json: line 1")
+
+    monkeypatch.setattr(antigravity, "_parse_step_line", mutate_then_malformed)
+    status = store.BrowseStatus()
+    with store.open_source_directory(home, ".gemini", "antigravity", "brain") as brain:
+        sess, cacheable = antigravity._browse_session_from_file(
+            brain, uid2, SourceSession("antigravity", f"app:{uid2}", t2), status
+        )
+    monkeypatch.setattr(antigravity, "_parse_step_line", real_parse)
+    assert sess is not None
+    assert sess.availability == "unsupported"
+    assert sess.warnings == ["antigravity_transcript_changed_during_read"]
+    assert status.complete is False
+    assert cacheable is None
+
+
+def test_shared_pi_omp_store_disambiguates_on_browse_page_and_resolve(isolated, monkeypatch):
+    home, _config = isolated
+    shared_agent = home / ".pi" / "agent"
+    proj = shared_agent / "sessions" / "--shared--"
+    proj.mkdir(parents=True)
+    # Pi v3 header-first file
+    pi_file = proj / "pi-v3.jsonl"
+    pi_file.write_text(
+        json.dumps(
+            {
+                "type": "session",
+                "version": 3,
+                "id": "shared-pi",
+                "timestamp": "2026-06-01T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # omp title-slot-first file
+    omp_file = proj / "omp-title.jsonl"
+    omp_file.write_text(
+        json.dumps({"type": "title", "title": "Shared OMP", "source": "user"})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "session",
+                "version": 3,
+                "id": "shared-omp",
+                "timestamp": "2026-06-01T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(shared_agent))
+    pi_adapter = pi.PiAdapter()
+    omp_adapter = omp.OmpAdapter()
+    assert [s.source_id for s in pi_adapter.browse_page(limit=10).sessions] == ["shared-pi"]
+    assert [s.source_id for s in omp_adapter.browse_page(limit=10).sessions] == ["shared-omp"]
+    assert [s.source_id for s in pi_adapter.resolve_sessions(["shared-pi", "shared-omp"])] == [
+        "shared-pi"
+    ]
+    assert [s.source_id for s in omp_adapter.resolve_sessions(["shared-pi", "shared-omp"])] == [
+        "shared-omp"
+    ]

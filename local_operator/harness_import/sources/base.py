@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import re
 import unicodedata
@@ -122,6 +123,16 @@ class InvalidCursorError(ValueError):
     """Raised when a pagination cursor token is malformed or unsupported."""
 
 
+def cursor_tie_breaker(candidate_id: str) -> str:
+    """Fixed-width deterministic tie-breaker (64 hex chars) for cursor sorting and encoding.
+
+    Guarantees every encoded cursor stays well below the 512-char wire cap
+    regardless of source ID or nested relative path length, and avoids leaking
+    raw relative filesystem paths inside opaque cursor tokens.
+    """
+    return hashlib.sha256(candidate_id.encode("utf-8")).hexdigest()
+
+
 def encode_cursor(rank_key_ns: int, candidate_id: str) -> str:
     """Encode an opaque newest-first pagination cursor."""
     payload = json.dumps(
@@ -202,7 +213,10 @@ def paginate_sessions(
     needle = (query or "").strip().lower()
 
     ranked = sorted(
-        ((session_rank_key_ns(row.updated_ts), row.source_id, row) for row in sessions),
+        (
+            (session_rank_key_ns(row.updated_ts), cursor_tie_breaker(row.source_id), row)
+            for row in sessions
+        ),
         key=lambda item: (-item[0], item[1]),
     )
 

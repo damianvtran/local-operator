@@ -697,6 +697,7 @@ def _scan_bytes(scan: ArchiveScan) -> int:
 
 class ChatGPTAdapter:
     source = "chatgpt"
+    label = "ChatGPT"
 
     def __init__(self, config: Path):
         self._config = config.absolute()

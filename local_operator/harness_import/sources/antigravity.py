@@ -24,6 +24,7 @@ from typing import Any, BinaryIO, Final, NoReturn
 from local_operator.harness_import import store
 from local_operator.harness_import.sources.base import (
     UnsupportedBody,
+    cursor_tie_breaker,
     decode_cursor,
     encode_cursor,
     matches_query,
@@ -275,8 +276,11 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
 
 
 def _verify_cached_transcript(brain: int, name: str, expected: tuple[int, ...]) -> bool:
-    """Confirm no component was swapped to a link and the journal stat is unchanged."""
+    """Confirm no component (including ``name``) was swapped to a link and stat matches."""
     try:
+        s0 = os.stat(name, dir_fd=brain, follow_symlinks=False)
+        if not stat.S_ISDIR(s0.st_mode):
+            return False
         s1 = os.stat(f"{name}/{_LOG_DIR[0]}", dir_fd=brain, follow_symlinks=False)
         if not stat.S_ISDIR(s1.st_mode):
             return False
@@ -362,39 +366,46 @@ def _browse_session_from_file(
                             session.title = step.content
                             title_index = step.index
 
-            consume(head_lines)
-            if not covered and title_index is None and len(head_lines) <= 2:
-                # Only peek past head_bytes when a massive leading SYSTEM_MESSAGE
-                # filled the 64 KiB head window before line-2 USER_INPUT could fit.
-                head_end = sum(len(raw) for raw in head_lines)
-                limit_end = min(extra_title_cap, info.st_size - tail_bytes)
-                if head_end < limit_end:
-                    handle.seek(head_end)
-                    extra = handle.read(limit_end - head_end)
-                    last_nl = extra.rfind(b"\n")
-                    if last_nl >= 0:
-                        for raw in extra[: last_nl + 1].splitlines(keepends=True)[:4]:
-                            line_no += 1
-                            step = _parse_step_line(raw, line_no, seen)
-                            if step is None:
-                                continue
-                            if step.ts:
-                                session.created_ts = min(session.created_ts or step.ts, step.ts)
-                                newest = max(newest, step.ts)
-                            has_media |= step.has_media
-                            has_provenance |= step.kind in _SYSTEM_STEPS
-                            if _is_message(step):
-                                messages += 1
-                                if step.kind == "USER_INPUT" and (
-                                    title_index is None or step.index < title_index
-                                ):
-                                    session.title = step.content
-                                    title_index = step.index
-                                    break
-            if not covered:
-                consume(tail_lines)
-            if not seen:
-                raise UnsupportedBody("antigravity_empty_transcript")
+            try:
+                consume(head_lines)
+                if not covered and title_index is None and len(head_lines) <= 2:
+                    # Only peek past head_bytes when a massive leading SYSTEM_MESSAGE
+                    # filled the 64 KiB head window before line-2 USER_INPUT could fit.
+                    head_end = sum(len(raw) for raw in head_lines)
+                    limit_end = min(extra_title_cap, info.st_size - tail_bytes)
+                    if head_end < limit_end:
+                        handle.seek(head_end)
+                        extra = handle.read(limit_end - head_end)
+                        last_nl = extra.rfind(b"\n")
+                        if last_nl >= 0:
+                            for raw in extra[: last_nl + 1].splitlines(keepends=True)[:4]:
+                                line_no += 1
+                                step = _parse_step_line(raw, line_no, seen)
+                                if step is None:
+                                    continue
+                                if step.ts:
+                                    session.created_ts = min(session.created_ts or step.ts, step.ts)
+                                    newest = max(newest, step.ts)
+                                has_media |= step.has_media
+                                has_provenance |= step.kind in _SYSTEM_STEPS
+                                if _is_message(step):
+                                    messages += 1
+                                    if step.kind == "USER_INPUT" and (
+                                        title_index is None or step.index < title_index
+                                    ):
+                                        session.title = step.content
+                                        title_index = step.index
+                                        break
+                if not covered:
+                    consume(tail_lines)
+                if not seen:
+                    raise UnsupportedBody("antigravity_empty_transcript")
+            except UnsupportedBody:
+                # Re-check inode state before reporting malformed/empty so a live
+                # writer appending concurrently reports changed_during_read + incomplete.
+                if _journal_state(os.fstat(handle.fileno())) != stamp:
+                    raise UnsupportedBody("antigravity_transcript_changed_during_read") from None
+                raise
             if _journal_state(os.fstat(handle.fileno())) != stamp:
                 raise UnsupportedBody("antigravity_transcript_changed_during_read")
             session.updated_ts = newest or info.st_mtime
@@ -589,7 +600,13 @@ class AntigravityAdapter:
                                 rank_key = st.st_mtime_ns
                                 stat_stamp = _journal_state(st)
                             candidates.append(
-                                (rank_key, f"{variant}:{name}", variant, name, stat_stamp)
+                                (
+                                    rank_key,
+                                    cursor_tie_breaker(f"{variant}:{name}"),
+                                    variant,
+                                    name,
+                                    stat_stamp,
+                                )
                             )
                 except OSError:
                     status.complete = False
@@ -597,8 +614,8 @@ class AntigravityAdapter:
             candidates.sort(key=lambda item: (-item[0], item[1]))
             matched: list[tuple[int, str, SourceSession]] = []
             need = limit + 1 if limit is not None else None
-            for rank_key, source_id, variant, name, stat_stamp in candidates:
-                if cursor_key is not None and (-rank_key, source_id) <= cursor_key:
+            for rank_key, cid, variant, name, stat_stamp in candidates:
+                if cursor_key is not None and (-rank_key, cid) <= cursor_key:
                     continue
                 product = _ROOTS[variant]
                 path = home.joinpath(".gemini", product, "brain", name, *_LOG_DIR, _FILENAME)
@@ -609,7 +626,7 @@ class AntigravityAdapter:
                     continue
                 if needle and not matches_query(found, needle):
                     continue
-                matched.append((rank_key, source_id, found))
+                matched.append((rank_key, cid, found))
                 if need is not None and len(matched) >= need:
                     break
 
