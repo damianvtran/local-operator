@@ -2925,6 +2925,35 @@ def _call_insights_api(
     )
 
 
+def _with_local_judge_outcomes(result: ToolResult, root: Path) -> ToolResult:
+    """Append THIS device's guardrail-judge counts to a ``diagnostics`` result.
+
+    Local and read-only (``guardrails/judge_outcomes.py``): outcome, latency, model
+    and off-contract shape counts, never brief or answer text. Appended to the
+    org reply, or to its error when the server is unreachable or signed out,
+    because the counts do not depend on the server. Never sent anywhere; an
+    unreadable store leaves the result untouched.
+    """
+    from local_operator.harness.types import TextContent
+
+    try:
+        from local_operator.guardrails import judge_outcomes
+
+        data = judge_outcomes.summary(root)
+        section = judge_outcomes.format_summary(data)
+    except Exception:  # noqa: BLE001 -- local counts are optional diagnostics
+        logger.debug("guard judge outcome summary unavailable")
+        return result
+    content = list(result.content)
+    if content and isinstance(content[0], TextContent):
+        content[0] = TextContent(text=f"{content[0].text}\n\n{section}")
+    else:
+        content.insert(0, TextContent(text=section))
+    details = dict(result.details or {})
+    details["local_judge_outcomes"] = data
+    return result.model_copy(update={"content": content, "details": details})
+
+
 def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
     from local_operator.guard import surface
     from local_operator.tools.builtin import _error, _text
@@ -3030,21 +3059,24 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
             )
 
         if params.action == "diagnostics":
-            return _call_insights_api(
-                tool_call_id,
-                action="diagnostics",
-                tenant=tenant,
-                org_name=name,
-                root=root,
-                caller=lambda client: client.get_guard_insights_diagnostics(
-                    tenant,
-                    from_day=params.from_day,
-                    to_day=params.to_day,
-                    account_id=params.account_id,
-                    harness=params.harness,
-                    team=params.team,
+            return _with_local_judge_outcomes(
+                _call_insights_api(
+                    tool_call_id,
+                    action="diagnostics",
+                    tenant=tenant,
+                    org_name=name,
+                    root=root,
+                    caller=lambda client: client.get_guard_insights_diagnostics(
+                        tenant,
+                        from_day=params.from_day,
+                        to_day=params.to_day,
+                        account_id=params.account_id,
+                        harness=params.harness,
+                        team=params.team,
+                    ),
+                    formatter=_format_diagnostics,
                 ),
-                formatter=_format_diagnostics,
+                root,
             )
 
         # traces

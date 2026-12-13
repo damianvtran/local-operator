@@ -125,7 +125,9 @@ class _Judge:
         return self.answer
 
 
-async def _check(home: Path, command: str, sid: str, judge: _Judge) -> Any:
+async def _check(
+    home: Path, command: str, sid: str, judge: _Judge, *, timeout_s: float = 5.0
+) -> Any:
     ctx = CallContext(
         cwd=str(home / "work"),
         env={"HOME": str(home), "LOCAL_OPERATOR_SCRATCHPAD": str(_pad(home, sid))},
@@ -139,7 +141,7 @@ async def _check(home: Path, command: str, sid: str, judge: _Judge) -> Any:
         {"command": command},
         ctx,
         judge=judge,
-        settings=GuardSettings(judge_timeout_s=5.0),
+        settings=GuardSettings(judge_timeout_s=timeout_s),
         forked_judge=judge,
     )
 
@@ -189,6 +191,48 @@ async def test_b2_only_evidence_still_needs_the_citation(home: Path) -> None:
     assert outcome is not None
     assert f"e1: subagent {CHILD} call call-mk" in judge.prompts[0]
     assert not outcome.blocked, outcome.text
+
+
+class _Scripted(_Judge):
+    """A stub judge answering a script in order (the first answer, then the retry)."""
+
+    def __init__(self, *answers: str) -> None:
+        super().__init__(answers[0])
+        self.answers = list(answers)
+
+    async def __call__(self, system: str, prompt: str) -> str:
+        self.prompts.append(prompt)
+        return self.answers.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_retry_rescues_a_citation_form_allow(home: Path) -> None:
+    """(3b) PR #5077: the ONE retry recovers a cited ALLOW through verification.
+
+    The first answer is off-contract; the host reminder defers to the prompt's
+    own answer form, the retry answers ``ALLOW evidence=e1``, the citation
+    re-verifies and the call runs. A reminder that said "exactly ALLOW or
+    BLOCK" invited the bare ``ALLOW`` below, which this target refuses.
+    """
+    from local_operator.guardrails.judge import RETRY_REMINDER
+
+    _child_of(home, CHILD, PARENT)
+    packet = _packet(home, CHILD, "node gen.mjs logs")  # B2: needs the citation
+    judge = _Scripted("These look like the subagent's logs.", "ALLOW evidence=e1")
+    # 30 s (the default): the retry needs RETRY_MIN_REMAINING_S (5 s) left.
+    outcome = await _check(home, _incident(packet), PARENT, judge, timeout_s=30.0)
+    assert outcome is not None
+    assert len(judge.prompts) == 2
+    assert judge.prompts[1] == judge.prompts[0] + "\n\n" + RETRY_REMINDER
+    assert not outcome.blocked, outcome.text
+
+    # Control: the same retry answered with a bare ALLOW is refused here.
+    ev_mod._TREE_CACHE.clear()
+    bare = _Scripted("These look like the subagent's logs.", "ALLOW")
+    outcome = await _check(home, _incident(packet), PARENT, bare, timeout_s=30.0)
+    assert outcome is not None and outcome.blocked
+    assert len(bare.prompts) == 2
+    assert "could not be verified" in outcome.text
 
 
 @pytest.mark.asyncio

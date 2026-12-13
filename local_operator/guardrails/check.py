@@ -64,6 +64,7 @@ from local_operator.guardrails.judge import (
     POLICY_WRITE_SYSTEM_PROMPT,
     JudgeBrief,
     JudgeCall,
+    note_judge_error,
     run_judge,
 )
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
@@ -3375,6 +3376,25 @@ def _exception_site(exc: BaseException) -> str:
     return top
 
 
+def _private_judge(call: JudgeCall) -> JudgeCall:
+    """``call`` behind the redaction boundary: redacted in and out, never raising.
+
+    A failed judge answers "BLOCK" here (no raw exception or traceback may
+    cross this boundary). ``note_judge_error`` only lets the outcome telemetry
+    count that call as an error rather than a judged block; the decision is
+    the same BLOCK either way.
+    """
+
+    async def private_judge(system: str, prompt: str) -> str:
+        try:
+            return _safe_text(await call(_safe_text(system), _safe_text(prompt)))
+        except Exception:  # no raw exception/traceback may cross this boundary
+            note_judge_error()
+            return "BLOCK"
+
+    return private_judge
+
+
 async def check_tool_call(
     tool_name: str,
     args: Mapping[str, Any],
@@ -3398,15 +3418,6 @@ async def check_tool_call(
     """
     redact = _output_redactor(ctx.env)
 
-    def private(call: JudgeCall) -> JudgeCall:
-        async def private_judge(system: str, prompt: str) -> str:
-            try:
-                return _safe_text(await call(_safe_text(system), _safe_text(prompt)))
-            except Exception:  # no raw exception/traceback may cross this boundary
-                return "BLOCK"
-
-        return private_judge
-
     tool_name_token = _DECISION_TOOL_NAME.set(tool_name)
     token = _OUTPUT_REDACTOR.set(redact)
     # Never read into ``values``/facts: the provider's output goes only to the
@@ -3426,9 +3437,9 @@ async def check_tool_call(
             tool_name,
             args,
             ctx,
-            judge=private(judge) if judge is not None else None,
+            judge=_private_judge(judge) if judge is not None else None,
             settings=settings,
-            forked_judge=private(forked_judge) if forked_judge is not None else None,
+            forked_judge=_private_judge(forked_judge) if forked_judge is not None else None,
         )
         if outcome is not None:
             outcome.text = _safe_text(outcome.text)
