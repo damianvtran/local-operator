@@ -30,6 +30,9 @@ export function useCompletionView(
 			projection?.session_id !== sessionId ||
 			attention.conversation_id !== `session/${sessionId}`) return;
 		const reply = attention.human_unread;
+		// Explicit null settles the human lane, even while newer background
+		// activity is unseen. Only pre-lane projections omit this field.
+		if (reply === null) return;
 		const retained = Boolean(reply && reply.completion_token !== attention.completion_token);
 		// A pass-through projection from an older owner may contain the earlier
 		// answer but cannot target it. Never fall back to acknowledging later work.
@@ -89,5 +92,5 @@ export function useCompletionView(
 	}, [sessionId, projection?.session_id, projection?.streaming, attention?.completion_token,
 		attention?.anchor_id, attention?.unseen, attention?.conversation_id, attention?.human_unread_supported,
 		attention?.human_unread?.completion_token, attention?.human_unread?.anchor_id,
-		attention?.human_unread?.sequence, attention?.revision?.[0], attention?.revision?.[1], blocked, root]);
+		attention?.human_unread?.sequence, attention?.human_unread === null, attention?.revision?.[0], attention?.revision?.[1], blocked, root]);
 }

@@ -268,9 +268,6 @@ function SessionCard({
 	const decision = Boolean(s.needs_attention && pendingLabel);
 	const unread = unreadReply(s);
 	const failed = Boolean(s.unseen && (s.human_unread?.kind ?? s.completion_kind) === "error");
-	// A visible failure already says more than a dot. Restore the dot if a
-	// decision or a stream occupies that slot, or a separate notify is unread.
-	const showDot = unread && (!failed || decision || s.streaming || (s.agent_unread_at_ms ?? 0) > 0);
 	/* The delegated-work counts, normalised once, and the derived state the slot
 	   ladder and the chip both read.
 
@@ -299,9 +296,17 @@ function SessionCard({
 	const queued = typeof s.subagents_queued === "number" ? s.subagents_queued : null;
 	const children = (running ?? 0) + (queued ?? 0);
 	const delegating = !leaving && children >= 1;
+	// A job or wait keeps a non-streaming row busy even in groups without a
+	// Running heading. Gates and children already have more specific marks.
+	const working = s.streaming || Boolean((s.running || s.background_work) &&
+		!decision && !delegating && !leaving && !s.degraded && !s.ended);
+	// A visible failure already says more than a dot. Restore the dot if a
+	// decision or work occupies that slot, or a separate notify is unread.
+	const showDot = unread && (!failed || decision || working || (s.agent_unread_at_ms ?? 0) > 0);
 	/* The second line's cwd half, computed once so the D1 reservation below can
 	   test emptiness against exactly what is rendered. */
-	const cwdText = (home ? shortenHome(s.cwd, home) : s.cwd).split("/").filter(Boolean).at(-1) ?? "";
+	const cwd = s.cwd ?? ""; // Peer summaries don't publish a local path.
+	const cwdText = (home ? shortenHome(cwd, home) : cwd).split("/").filter(Boolean).at(-1) ?? "";
 	/* The bound agent's picture; `avatar.url` is null again if it failed to load,
 	   and the row then lays out exactly as a pictureless one. */
 	const avatar = useAgentAvatar(s.agent_id, s.avatar_sha256);
@@ -368,7 +373,7 @@ function SessionCard({
 				    the ladder — the pulse is the only motion reserved for danger,
 				    and it was being spent on ordinary work. Decision wins the
 				    slot; "working" is still carried on that row by the title's
-				    shimmer (applied below whenever `s.streaming`), which is
+				    shimmer (applied below whenever `working`), which is
 				    sufficient and costs no geometry — a second mark would have
 				    to come out of the same 12px box the alignment depends on. */}
 				{/* THE AGENT'S PICTURE, when the row's session is bound to an agent
@@ -378,15 +383,15 @@ function SessionCard({
 				    no picture renders the slot exactly as before. */}
 				<AvatarWithStatus
 					avatar={avatar}
-					hasStatus={decision || s.streaming || failed || unread || delegating}
+					hasStatus={decision || working || failed || unread || delegating}
 					status={
 					<span
 						className="flex size-3 shrink-0 items-center justify-center"
-						aria-hidden={!decision && s.streaming ? undefined : true}
+						aria-hidden={!decision && working ? undefined : true}
 					>
 						{decision ? (
 							<span className="lo-pulse inline-block size-1.5 rounded-full bg-danger" />
-						) : s.streaming ? (
+						) : working ? (
 							/* The obvious in-progress mark beside the title: a small
 							   loading wheel, not just the text sweep — the sweep alone
 							   was too subtle to catch at a glance. */
@@ -406,7 +411,7 @@ function SessionCard({
 					</span>
 					}
 				/>
-				{decision && s.streaming ? (
+				{decision && working ? (
 					/* The "working" announcement for assistive tech, carried as TEXT
 					   rather than as a mark in the slot. The spinner owns
 					   role="status" aria-label="working" and covers every OTHER
@@ -426,7 +431,7 @@ function SessionCard({
 					dir={contentDir(s.conversation_name || "untitled")}
 					className={cn(
 						"min-w-0 flex-1 truncate text-body font-medium",
-						s.streaming && "lo-shimmer",
+						working && "lo-shimmer",
 					)}
 				>
 					{s.conversation_name || "untitled"}
@@ -436,10 +441,12 @@ function SessionCard({
 					: s.ended ? <span className="shrink-0 text-meta text-ink-dim">{messageRuntime.t("relay.chrome.session.subtitle.ended")}</span>
 					: s.degraded ? <span className="shrink-0 text-meta text-ink-dim">{messageRuntime.t("relay.chrome.session.subtitle.not_answering")}</span> : null}
 				{s.asks_open && s.asks_open > 0 ? <span role="img" className="shrink-0 text-meta tabular-nums text-ink-muted"
-					aria-label={messageRuntime.t("relay.asks.dock.waiting", { count: s.asks_open })}>{s.asks_open}?</span> : null}
+					aria-label={messageRuntime.t("relay.asks.dock.waiting", { count: s.asks_open })}>{s.asks_open}?</span>
+					: s.pending_queued ? <span role="img" className="shrink-0 text-meta text-ink-muted"
+						aria-label={messageRuntime.t("relay.asks.pending.kind_question")}>?</span> : null}
 				{/* Keep the state slot for a decision, error or live work. In that
 				    case the same small reply dot rides beside the title instead. */}
-				{showDot && (decision || s.streaming || failed || delegating) ?
+				{showDot && (decision || working || failed || delegating) ?
 					<span data-unread-dot="" aria-hidden className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
 				{unread ? <span className="sr-only">{messageRuntime.t("relay.chrome.list.section.unread")}</span> : null}
 				{/* The optimistic pin MARK remains observable while the daemon alone
@@ -468,11 +475,11 @@ function SessionCard({
 				) : null}
 				<SessionTagLine tags={s.tags ?? []} primary={s.primary ?? null} className="max-w-[45%] shrink-0" />
 				<span dir={contentDir([
-					s.streaming ? messageRuntime.t("relay.chrome.session.subtitle.working_plain") : null,
+					working ? messageRuntime.t("relay.chrome.session.subtitle.working_plain") : null,
 					delegating ? delegatedChip(children) : null,
 					s.todos_open ? `${s.todos_open} todo` : null,
 					!s.tags?.length ? cwdText : null].filter(Boolean).join(" · ") || "\u00a0")} className="min-w-0 truncate">{[
-					s.streaming ? messageRuntime.t("relay.chrome.session.subtitle.working_plain") : null,
+					working ? messageRuntime.t("relay.chrome.session.subtitle.working_plain") : null,
 					delegating ? delegatedChip(children) : null,
 					s.todos_open ? `${s.todos_open} todo` : null,
 					!s.tags?.length ? cwdText : null].filter(Boolean).join(" · ") || "\u00a0"}</span>

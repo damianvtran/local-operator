@@ -289,6 +289,30 @@ def test_include_peers_appends_the_desktops_flat_rows(
     assert {op["op"] for op in relay.ops} == {"peer_session_rows"}
 
 
+def test_remote_mirror_is_a_question_not_a_gate(client: TestClient, relay: _FakeRelay) -> None:
+    idle, busy, gate, blocking = (letter * 12 for letter in "abcd")
+    queue = {"pending": "ask", "pending_queued": True}
+    relay.detail = lambda op: _catalog_detail(
+        [
+            {**_peer_session(session_id=idle), **queue},
+            {**_peer_session(session_id=busy, state="busy"), **queue},
+            {**_peer_session(session_id=gate), **queue, "pending": "approval"},
+            {**_peer_session(session_id=blocking), "pending": "ask"},
+        ]
+    )
+    _publish_relay(relay)
+    wire = {r["session_id"]: r for r in _remote_rows(client)}
+    for sid in (idle, busy):
+        row = wire[sid]
+        assert row["pending"] is None and row["pending_queued"]
+        assert row["running"] == (sid == busy)
+        private = {"asks_open", "ask_opened_at_ms", "human_unread", "completion_revision"}
+        assert private.isdisjoint(row)
+    for sid, pending in ((gate, "approval"), (blocking, "ask")):
+        assert wire[sid]["pending"] == pending and wire[sid]["running"]
+        assert "pending_queued" not in wire[sid]
+
+
 def test_without_include_peers_the_answer_is_unchanged_and_no_socket_opens(
     client: TestClient, relay: _FakeRelay
 ) -> None:

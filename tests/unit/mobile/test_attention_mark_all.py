@@ -385,6 +385,71 @@ def test_a_cleared_batch_nudges_the_worker_once_per_conversation(
     assert len(recorder.nudged) == 2
 
 
+def test_displaced_provisional_failure_has_its_own_notice_not_a_retry(tmp_path):
+    from local_operator.mobile.daemon import _projection_frame
+    from local_operator.mobile.types import SessionProjection, TranscriptEntry
+    from local_operator.session.attention import provisional_anchor
+
+    store = AttentionStore(tmp_path / "attention.db")
+    token = str(uuid.uuid4())
+    anchor = provisional_anchor(token)
+    store.publish("session/s", token, anchor, "error", human_at_ms=100)
+    store.publish("session/s", str(uuid.uuid4()), "wake", "complete")
+    projection = SessionProjection(session_id="s", pid=123, attention=store.state("session/s"))
+    projection.stop_reason = "completed"
+    projection.streaming = True
+    assert not _projection_frame(projection)["transcript"]
+    projection.streaming = False
+    frame = _projection_frame(projection)
+    [notice] = frame["transcript"]
+    assert notice["id"] == anchor and notice["text"] == "Earlier · turn failed"
+    assert notice["kind"] == "notice" and notice["details"]["severity"] == "error"
+    assert notice["final"] and notice["text_complete"]
+    assert frame["stop_reason"] == "completed" and not frame["cut_off"]
+    assert frame["attention"]["anchor_id"] == "wake" and not frame["pending"]
+    assert not projection.transcript
+    projection.transcript = [TranscriptEntry(id=anchor, kind="notice", text="Existing failure")]
+    [existing] = _projection_frame(projection)["transcript"]
+    assert existing["text"] == "Existing failure"
+    # Never turn an offscreen message into synthetic evidence of a read.
+    projection.transcript = []
+    store.publish("session/s", str(uuid.uuid4()), "real-message", "error", human_at_ms=200)
+    store.publish("session/s", str(uuid.uuid4()), "wake-2", "complete")
+    projection.attention = store.state("session/s")
+    assert not _projection_frame(projection)["transcript"]
+
+
+def test_native_request_contributes_to_inbox_not_conversation(tmp_path, monkeypatch):
+    from local_operator.asks import store as asks
+
+    sid = "aaaaaaaaaaaa"
+    cfg, daemon = _fixture(tmp_path, monkeypatch, sid)
+    client = _logged_in(daemon)
+    bridge = {
+        "ask_id": "bridge",
+        "created_at": 900,
+        "status": "open",
+        "questions": [{"question": "Ready?", "question_id": "q", "bridge": {"kind": "bridge"}}],
+    }
+    asks.write_entry(cfg, sid, cwd="/project", asks=[bridge])
+    payload = client.get("/api/sessions").json()
+    [row] = payload["sessions"]
+    assert "asks_open" not in row and "ask_opened_at_ms" not in row
+    assert payload["notifications"]["waiting_count"] == 1
+    ordinary = {
+        **bridge,
+        "ask_id": "ordinary",
+        "created_at": 500,
+        "questions": [{"question": "Ready?", "question_id": "other"}],
+    }
+    asks.write_entry(cfg, sid, cwd="/project", asks=[bridge, ordinary])
+    payload = client.get("/api/sessions").json()
+    [row] = payload["sessions"]
+    assert row["asks_open"] == 1 and row["ask_opened_at_ms"] == 500
+    assert payload["notifications"]["waiting_count"] == 2
+    assert payload["notifications"]["waiting_unread_count"] == 2
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_retained_reply_requires_explicit_observed_target(tmp_path, monkeypatch, bulk):
     from local_operator.asks import store as asks
@@ -462,6 +527,7 @@ def test_retained_reply_requires_explicit_observed_target(tmp_path, monkeypatch,
     after = client.get("/api/sessions").json()
     [row] = after["sessions"]
     assert row["human_unread"] is None and row["asks_open"] == 2
+    assert row["completion_revision"] == [2, 1]
     assert row["agent_unread_at_ms"] and after["notifications"] == payload["notifications"]
     newer = store.publish(identity, str(uuid.uuid4()), "new", "error", human_at_ms=1600)
     response = post(token, target="human_unread")

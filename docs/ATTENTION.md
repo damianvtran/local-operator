@@ -66,13 +66,20 @@ including a bare mobile `human: true`, the old current-completion rule holds.
 Unknown targets are refused. A successful retained read proves the matching
 conversation, `human_unread: null` and an acknowledged revision exactly at A;
 the distinct later head remains `unseen: true`. An old owner refusing A is not permission
-to acknowledge B instead.
+to acknowledge B instead. Explicit null settles the human lane: automatic
+view receipts may fall back to the broad head **only** if `human_unread`
+is absent. A displaced failure without a message gets one historical notice
+under its original provisional anchor, never a new stop or retry action.
 
 Mobile list rows include `human_unread` (object below or null), `running`,
 `pin_order` for pinned rows (zero first), and `agent_unread_at_ms` and
 `ask_opened_at_ms` when available. The latter clocks come from the grouped
-notification query and outstanding asks, not journal activity. A peer's row
-carries only shareable work state and local pin preferences. These optional
+notification query and outstanding conversation asks, not journal activity
+or inbox-only Team Bridge requests. Unseen local rows carry the optional
+`completion_revision` pair: when there is no direct token, explicit list
+reads require the badge to match that rendered revision. A peer's row
+carries only shareable work state and local pin preferences; a mirrored
+question has `pending_queued: true` and `pending: null`, not a gate. These optional
 additions do not redefine `unseen` or the aggregate at `/api/attention/unread`.
 
 Runtime epoch, transcript mtime, heartbeat time and stream sequence are not

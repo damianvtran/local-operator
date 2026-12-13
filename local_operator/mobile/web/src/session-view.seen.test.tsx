@@ -182,6 +182,24 @@ describe("SessionScreen seen handshake", () => {
 		expect(clearSessionUnseen).not.toHaveBeenCalled();
 	});
 
+	it("never re-arms the visible wake after a retained failure is read", async () => {
+		const p = focusedResult();
+		const reply = { sequence: 4, completion_token: "failed", anchor_id: "completion-failed", kind: "error" as const, at_ms: 50 };
+		p.transcript.unshift({ ...p.transcript[0], id: reply.anchor_id, kind: "notice", text: "Earlier · turn failed", details: { severity: "error" } });
+		p.attention = { ...p.attention!, revision: [5, 0], human_unread: reply, human_unread_supported: true };
+		const settled = { ...p.attention, human_unread: null, revision: [5, 4] as [number, number] };
+		vi.mocked(markSessionSeen).mockResolvedValueOnce({ ok: true, attention: settled });
+		const view = render(<SessionScreen sessionId="s1" />);
+		await sample();
+		expect(markSessionSeen).toHaveBeenCalledWith("s1", "failed", "human_unread");
+		slot = { ...slot, projection: { ...p, attention: settled, transcript: p.transcript.slice(1) } };
+		view.rerender(<SessionScreen sessionId="s1" />);
+		await sample();
+		await sample();
+		expect(document.querySelector('[data-completion-anchor="result-a"]')).toBeTruthy();
+		expect(markSessionSeen).toHaveBeenCalledTimes(1);
+	});
+
 	it("acknowledges the rendered token once without optimistic clearing", async () => {
 		focusedResult();
 		render(<SessionScreen sessionId="s1" />);

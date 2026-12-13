@@ -150,6 +150,42 @@ async def test_a_remote_row_carries_the_mark_and_the_title_does_not_move() -> No
 
 
 @pytest.mark.asyncio
+async def test_local_attention_never_decorates_a_remote_namesake() -> None:
+    from local_operator.tui.widgets.ask_queue import ASK_MARKER
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        local = _plain("same", name="Local work")
+        remote = _remote("same", name="Remote work")
+        sidebar = await _sidebar_with(pilot, app, [local, remote])
+        sidebar.set_asking({"same": 3})
+        sidebar.set_attention_times({"same": 200}, {"same": 100})
+        sidebar.set_entries([local, remote])
+        lines = sidebar.render().plain.splitlines()
+        assert _section_of_line(lines, "Local work") == "Unread"
+        assert _section_of_line(lines, "Remote work") == "Today"
+        assert sidebar._attention_time(local) == 200 and sidebar._attention_time(remote) == 0
+        local_line = _line_with(lines, "Local work")
+        assert f"{ASK_MARKER}3" in local_line and "•" in local_line
+        peer_line = _line_with(lines, "Remote work")
+        assert ASK_MARKER not in peer_line and "•" not in peer_line
+        queued = CatalogEntry(remote.row._replace(pending="ask", pending_queued=True))
+        sidebar.set_entries([local, queued])
+        lines = sidebar.render().plain.splitlines()
+        assert _section_of_line(lines, "Remote work") == "Unread"
+        peer_line = _line_with(lines, "Remote work")
+        assert ASK_MARKER in peer_line and f"{ASK_MARKER}3" not in peer_line
+        assert "•" not in peer_line and sidebar._attention_time(queued) == 0
+        busy = CatalogEntry(queued.row._replace(live_state="busy"))
+        sidebar.set_entries([local, busy])
+        lines = sidebar.render().plain.splitlines()
+        assert _section_of_line(lines, "Remote work") == "Running"
+        peer_line = _line_with(lines, "Remote work")
+        assert ASK_MARKER in peer_line and f"3{ASK_MARKER}" not in peer_line
+
+
+@pytest.mark.asyncio
 async def test_an_unreachable_remote_row_carries_the_struck_mark_at_rest() -> None:
     """Design round 1, D2: unreachable is decodable WITHOUT a hover.
 

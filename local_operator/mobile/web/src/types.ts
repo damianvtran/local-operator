@@ -839,6 +839,10 @@ export interface SessionSummary {
 	pinned?: boolean;
 	pin_order?: number;
 	running?: boolean;
+	/** The peer attests to a queued question, not a gate or a count. */
+	pending_queued?: boolean;
+	/** Local broad receipt clock as rendered, absent on older relays. */
+	completion_revision?: [number, number];
 	background_work?: boolean;
 	conversation_name: string;
 	/** Live value, else the journal's record for a session with no attached

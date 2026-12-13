@@ -810,7 +810,9 @@ def session_attention(
     counts_by_id: dict[str, int] = {}
     opened: dict[str, int] = {}
     for row in asks:
-        if ask_store.is_lapsed(row.get("status")):
+        # Match conversation_only on live/cold projections. Native requests
+        # still belong to the inbox, but have no answer card in this session.
+        if ask_store.is_lapsed(row.get("status")) or ask_store.is_native_bridge_request(row):
             continue
         sid = str(row.get("session_id") or "")
         counts_by_id[sid] = counts_by_id.get(sid, 0) + 1

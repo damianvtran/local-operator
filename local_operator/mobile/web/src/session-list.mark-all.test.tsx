@@ -132,7 +132,8 @@ describe("Mark all read", () => {
 
 	it("posts only the rows it is painting, and reports the receipt", async () => {
 		sessionList = [
-			summary({ session_id: "u1", conversation_name: "Alpha", unseen: true }),
+			summary({ session_id: "u1", conversation_name: "Alpha", unseen: true, human_unread: null, completion_revision: [1, 0] }),
+			// A legacy summary still supports the explicit broad action.
 			summary({ session_id: "u2", conversation_name: "Beta", unseen: true }),
 		];
 		// The badge enumerates a THIRD conversation the list is not painting: a
@@ -157,6 +158,23 @@ describe("Mark all read", () => {
 			{ session_id: "u1", completion_token: "t1" },
 			{ session_id: "u2", completion_token: "t2" },
 		]);
+	});
+
+	it.each(["row", "all"])("refuses the first reply arriving after a broad-only %s render", async action => {
+		sessionList = [summary({ unseen: true, human_unread: null, completion_revision: [1, 0] })];
+		vi.mocked(getAttentionUnread).mockResolvedValue(unread({ conversations: [
+			{ ...conversation("s", "first-reply"), revision: [2, 0] },
+		] }));
+		render(<SessionListScreen />);
+		if (action === "row") {
+			fireEvent.click(screen.getByRole("button", { name: "More" }));
+			fireEvent.click(await screen.findByRole("button", { name: "Mark as read" }));
+		} else {
+			fireEvent.click(control()!);
+		}
+		await screen.findByRole("alert");
+		expect(getAttentionUnread).toHaveBeenCalledTimes(1);
+		expect(markAllSeen).not.toHaveBeenCalled();
 	});
 
 	it("never substitutes a newer result for a displayed reply on Mark all", async () => {

@@ -186,6 +186,7 @@ describe("SessionCard delegated-work rung", () => {
 			summary({
 				session_id: "p1",
 				conversation_name: "Unread parent",
+				running: true,
 				unseen: true,
 				subagents_running: 2,
 			}),

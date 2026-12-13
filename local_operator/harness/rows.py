@@ -1844,6 +1844,39 @@ def compaction_refused_notice(details: dict[str, Any]) -> tuple[str, NoticeSever
     return text, severity
 
 
+def retained_failure_notice(state: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Return the original anchor and historical label for a displaced failure.
+
+    A provisional failure has no message to mount on a cold open. Never
+    manufacture visibility for a genuine message outside the rendered window,
+    or borrow the newer head's cause, stop state or retry affordance.
+    """
+    reply = state.get("human_unread")
+    if not state.get("unseen") or not isinstance(reply, Mapping) or reply.get("kind") != "error":
+        return None
+    from local_operator.session.attention import provisional_anchor
+
+    token = reply.get("completion_token")
+    revision = state.get("revision")
+    sequence = reply.get("sequence")
+    if not (
+        isinstance(token, str)
+        and token
+        and state.get("completion_token")
+        and token != state["completion_token"]
+        and reply.get("anchor_id") == provisional_anchor(token)
+        and reply["anchor_id"] != state.get("anchor_id")
+        and isinstance(revision, list)
+        and len(revision) == 2
+        and all(type(n) is int for n in (*revision, sequence))
+        and 0 <= revision[1] < sequence < revision[0]
+    ):
+        return None
+    from local_operator.harness.notice_copy import earlier_failure_text
+
+    return reply["anchor_id"], earlier_failure_text()
+
+
 def completion_notice(kind: str, reason: str = "") -> tuple[str, NoticeSeverity]:
     """A RETURNED-TO turn's outcome row: its sentence and the ink it deserves.
 

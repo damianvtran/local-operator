@@ -29,7 +29,7 @@ function position(row: SessionSummary, today: number): [Section, number] {
 		(row.subagents_running ?? 0) > 0 || (row.subagents_queued ?? 0) > 0) {
 		return ["running", row.last_user_at || row.created_at || 0];
 	}
-	if (unreadReply(row) || (row.asks_open ?? 0) > 0) {
+	if (unreadReply(row) || row.pending_queued || (row.asks_open ?? 0) > 0) {
 		const at = Math.max(row.human_unread?.at_ms ?? 0, row.agent_unread_at_ms ?? 0, row.ask_opened_at_ms ?? 0);
 		return ["unread", at || (row.last_user_at || row.created_at || 0) * 1000];
 	}

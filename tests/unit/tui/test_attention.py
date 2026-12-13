@@ -16,7 +16,7 @@ from textual.events import AppBlur, AppFocus
 from textual.screen import Screen
 
 from local_operator.harness.types import Message, TextContent
-from local_operator.session.attention import AttentionStore
+from local_operator.session.attention import AttentionStore, provisional_anchor
 from local_operator.tui.app import OperatorApp
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 
@@ -96,13 +96,13 @@ class ReceiptSession(FakeSession):
         )
         self.result = Message(role="assistant", content=[TextContent(text=text)])
         self._history = [self.result]
-        self.store.publish("session/sess", self.token, self.result.id, "complete")
+        self.store.publish("session/sess", self.token, self.result.id, "complete", human_at_ms=50)
 
     async def refresh_attention(self) -> dict[str, Any]:
         return await asyncio.to_thread(self.store.state, "session/sess")
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self.store.acknowledge, "session/sess", token)
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
+        return await asyncio.to_thread(self.store.acknowledge, "session/sess", token, human=human)
 
 
 @pytest.mark.asyncio
@@ -151,7 +151,8 @@ class FencedReceiptSession(ReceiptSession):
         self.newer = Message(role="assistant", content=[TextContent(text="The newer result.")])
         self.fresh = str(uuid.uuid4())
         self._history = [self.result, self.newer]
-        self.store.publish("session/sess", self.fresh, self.newer.id, "complete")
+        self.stale_state = self.store.state("session/sess")
+        self.store.publish("session/sess", self.fresh, self.newer.id, "complete", human_at_ms=100)
         self.acked: list[str] = []
         self.serve_stale = True
         # Set when the answer should move PAST the token the surface sent: the
@@ -159,30 +160,19 @@ class FencedReceiptSession(ReceiptSession):
         self.ack_moves_past = False
 
     async def refresh_attention(self) -> dict[str, Any]:
-        state = await asyncio.to_thread(self.store.state, "session/sess")
         if self.serve_stale:
             # The projection behind the surface has not caught up: it still
             # renders the older completion, which is how a real client came to
             # send a superseded token at all.
-            return {
-                **state,
-                "completion_token": self.stale,
-                "anchor_id": self.result.id,
-                "unseen": True,
-            }
-        return state
+            return self.stale_state
+        return await super().refresh_attention()
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
+        assert not human  # Both snapshots describe their own current head.
         self.acked.append(token)
         if token == self.stale:
-            state = await asyncio.to_thread(self.store.state, "session/sess")
-            return {
-                **state,
-                "completion_token": self.fresh if self.ack_moves_past else self.stale,
-                "anchor_id": self.newer.id if self.ack_moves_past else self.result.id,
-                "unseen": True,
-            }
-        return await asyncio.to_thread(self.store.acknowledge, "session/sess", token)
+            return await super().refresh_attention() if self.ack_moves_past else self.stale_state
+        return await super().acknowledge_attention(token)
 
 
 #: Pauses ``_settle`` may spend waiting for a laid-out anchor before it fails.
@@ -793,8 +783,16 @@ async def test_the_adopted_row_can_be_acknowledged(tmp_path, monkeypatch) -> Non
     would leave an interruption the user is looking at permanently unseen, and
     the sidebar flagging a session whose outcome is on screen.
     """
+    # Only pre-lane owners auto-receipt a broad interruption. Modern owners
+    # explicitly report that it is not a reply and wait for a broad action.
+    class LegacyInterruptSession(InterruptSession):
+        async def refresh_attention(self) -> dict[str, Any]:
+            state = await super().refresh_attention()
+            del state["human_unread"]
+            return state
+
     monkeypatch.setattr("local_operator.tui.attention.terminal_is_foreground", lambda: True)
-    session = InterruptSession(tmp_path / "attention.db")
+    session = LegacyInterruptSession(tmp_path / "attention.db")
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
         await _interrupt_a_turn(app, pilot)
@@ -877,13 +875,7 @@ async def test_the_held_interrupt_row_rides_a_sidebar_switch(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_retained_reply_needs_its_own_visible_anchor(tmp_path, monkeypatch):
-    class RetainedSession(ReceiptSession):
-        async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
-            return await asyncio.to_thread(
-                self.store.acknowledge, "session/sess", token, human=human
-            )
-
-    session = RetainedSession(tmp_path / "attention.db")
+    session = ReceiptSession(tmp_path / "attention.db")
     session.store.publish(
         "session/sess", str(uuid.uuid4()), session.result.id, "complete", human_at_ms=100
     )
@@ -906,6 +898,43 @@ async def test_retained_reply_needs_its_own_visible_anchor(tmp_path, monkeypatch
         session.store.publish("session/sess", str(uuid.uuid4()), session.result.id, "complete")
         await app._poll_completion_attention()
         assert (await session.refresh_attention())["revision"] == [5, 2]
+
+
+@pytest.mark.asyncio
+async def test_displaced_provisional_failure_gets_one_historical_row_not_a_wake_receipt(
+    tmp_path, monkeypatch
+):
+    session = ReceiptSession(tmp_path / "attention.db")
+    token = str(uuid.uuid4())
+    anchor = provisional_anchor(token)
+    session.store.publish("session/sess", token, anchor, "error", human_at_ms=100)
+    # A visible broad successor is the stronger negative control: lack of
+    # visibility must not be what prevents the *next* poll from reading it.
+    session.store.publish("session/sess", str(uuid.uuid4()), session.result.id, "complete")
+    monkeypatch.setattr("local_operator.tui.attention.focus_is_measurable", lambda: False)
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(app, pilot, session.result.id)
+        await app._poll_completion_attention()
+        await _settle(app, pilot, anchor)
+        [notice] = [
+            b for b in app._transcript_view().blocks() if b.completion_anchor_id == anchor
+        ]
+        notice.display = False
+        await pilot.pause()
+        await app._poll_completion_attention()
+        await pilot.pause()
+        assert _notice_texts(app) == ["Earlier · turn failed"]
+        assert (await session.refresh_attention())["revision"] == [3, 0]
+        notice.display = True
+        await _settle(app, pilot, anchor)
+        app.on_app_focus(AppFocus())
+        await app._poll_completion_attention()
+        assert (await session.refresh_attention())["revision"] == [3, 2]
+        assert app._completion_anchor_visible(session.result.id)
+        await app._poll_completion_attention()
+        assert (await session.refresh_attention())["revision"] == [3, 2]
+        assert _notice_texts(app) == ["Earlier · turn failed"]
 
 
 def test_only_the_retained_sequence_is_a_confirmed_read():

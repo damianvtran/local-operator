@@ -201,6 +201,7 @@ def remote_session_rows(
     listing_kwargs: dict[str, Any] = {} if ttl_s is None else {"ttl_s": ttl_s}
     for row in peer_session_rows(config_dir, catalog=catalog, **listing_kwargs):
         entry = entry_for(row, None)
+        sidebar = entry.for_sidebar()
         reachable = bool(getattr(row, "reachable", True))
         # The PEER's claim of its person's last message (``peer_rows`` carries
         # it). Remote rows file into the same Running bin as local rows, so
@@ -222,18 +223,17 @@ def remote_session_rows(
                     "section": "active" if entry.active else "previous",
                     # Derive only from the facts the owner already shares. A
                     # local namesake's receipt or queued asks are never ours.
-                    "running": entry.for_sidebar().running,
+                    "running": sidebar.running,
                     "pinned": str(getattr(row, "id", "") or "") in pinned,
                     "conversation_name": str(getattr(row, "name", "") or ""),
                     "mtime": float(getattr(row, "mtime", 0.0) or 0.0),
                     "created_at": float(getattr(row, "created_at", 0.0) or 0.0),
                     "last_user_at": peer_last_user if peer_last_user > 0 else None,
-                    # The transport's own pair, verbatim (no flattening into a
-                    # third vocabulary): ``live_state`` is one of the four
-                    # words the rank reads, ``pending`` the gate kind
-                    # (``"approval"``/``"answer"``) or None.
+                    # Publish the same gate the running calculation saw. The
+                    # owner attests to a queue, not a count or an opening time.
                     "live_state": str(getattr(row, "live_state", "") or ""),
-                    "pending": getattr(row, "pending", None) or None,
+                    "pending": sidebar.row.pending or None,
+                    **({"pending_queued": True} if row.pending and not sidebar.row.pending else {}),
                     # -- the desktop's flat locality fields, same names, same
                     # meanings; present with values on every remote row so a
                     # client merge can settle them ("an absent key is not a

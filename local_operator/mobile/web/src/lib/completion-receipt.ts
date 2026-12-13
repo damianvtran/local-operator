@@ -10,6 +10,12 @@ function validRevision(revision: unknown): revision is [number, number] {
  * human reply will supersede it under the owner's write transaction. */
 export function listReceipt(row: SessionSummary, head: AttentionUnreadConversation, supported: boolean) {
 	const reply = row.human_unread;
+	// A broad-only row has no token of its own. Refuse a badge that has
+	// moved since paint (e.g. the first reply arrived during the gesture).
+	// Older relays have no list clock; keep their explicit broad action.
+	const rendered = row.completion_revision;
+	if (!reply && rendered !== undefined && (!validRevision(rendered) || !validRevision(head.revision) ||
+		rendered[0] !== head.revision[0] || rendered[1] !== head.revision[1])) return null;
 	const completion_token = reply ? reply.completion_token : head.completion_token;
 	if (!completion_token) return null;
 	const item = { session_id: row.session_id, completion_token };

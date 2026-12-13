@@ -2072,6 +2072,13 @@ class SessionTable:
                     ),
                     "completion_kind": attention.get("kind") or "",
                     "human_unread": attention.get("human_unread"),
+                    # Bind explicit broad reads to the rendered head even when
+                    # the row had no human token. A later badge is not a view.
+                    **(
+                        {"completion_revision": attention["revision"]}
+                        if attention.get("unseen") and "revision" in attention
+                        else {}
+                    ),
                     # Shared completion receipts, not transcript activity or
                     # heartbeat freshness, decide whether an outcome is unread.
                     "unseen": self._is_unseen(session_id, row, entry),
@@ -3939,7 +3946,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     whole. Degradation is tiered and lossless for the collapsed view (see
     ``cap_projection_frame``); the retained projection object is untouched.
     """
-    from local_operator.harness.rows import completion_notice
+    from local_operator.harness.rows import completion_notice, retained_failure_notice
     from local_operator.mobile.projection import (
         cap_projection_frame,
         is_internal_projected_notice,
@@ -3959,12 +3966,24 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     # A relay can attach to a runtime that folded its window before this rule
     # existed. Put the same display filter on its way out, before frame budgeting
     # and SSE digesting, without changing the retained upstream projection.
-    visible = [
-        row
-        for row in projection.transcript
-        if not is_internal_projected_notice(row.kind, row.custom_type, row.details)
-    ]
-    if len(visible) != len(projection.transcript):
+    historical = None if projection.streaming else retained_failure_notice(projection.attention)
+    visible = []
+    for row in projection.transcript:
+        if is_internal_projected_notice(row.kind, row.custom_type, row.details):
+            continue
+        visible.append(row)
+        # Deduplicate on the existing frame pass. A live row with this identity
+        # already represents the failure; never search durable history for it.
+        if historical is not None and row.id == historical[0]:
+            historical = None
+    if historical is not None:
+        earlier_anchor, label = historical
+        visible.append(
+            TranscriptEntry(
+                id=earlier_anchor, kind="notice", text=label, details={"severity": "error"}
+            )
+        )
+    if historical is not None or len(visible) != len(projection.transcript):
         projection = copy.copy(projection)
         projection.transcript = visible
     data, degraded = cap_projection_frame(projection)

@@ -34255,6 +34255,14 @@ class OperatorApp(App[None]):
         return True
 
     def _completion_anchor_visible(self, anchor: str) -> bool:
+        return self._completion_anchor_visibility(anchor) is True
+
+    def _completion_anchor_visibility(self, anchor: str) -> bool | None:
+        """None only if the displayed transcript lacks this anchor altogether.
+
+        Distinguish a missing failure notice from an offscreen or hidden one
+        during the existing hit test, without another walk of mounted blocks.
+        """
         from local_operator.tui.widgets.transcript import TranscriptBlock
 
         if (
@@ -34269,14 +34277,18 @@ class OperatorApp(App[None]):
         if not transcript.display or not transcript.is_near_bottom():
             return False
         viewport = transcript.content_region
+        found = False
         for block in transcript.query(TranscriptBlock):
-            if block.completion_anchor_id == anchor and block.display:
+            if block.completion_anchor_id == anchor:
+                found = True
+                if not block.display:
+                    continue
                 end = block.region.bottom - 1
                 if not (viewport.y <= end < viewport.bottom and block.region.width > 0):
                     return False
                 top, _ = self.screen.get_widget_at(block.region.x + block.region.width // 2, end)
                 return top is block or block in top.ancestors
-        return False
+        return False if found else None
 
     def _background_completion_identity(self, session_id: str) -> str:
         """The attention-store key for another session's directory.
@@ -35376,7 +35388,7 @@ class OperatorApp(App[None]):
         await super().on_event(event)
 
     async def _poll_completion_attention(self) -> None:
-        from local_operator.harness.rows import completion_notice
+        from local_operator.harness.rows import completion_notice, retained_failure_notice
         from local_operator.tui.attention import (
             focus_is_measurable,
             terminal_is_foreground,
@@ -35461,10 +35473,11 @@ class OperatorApp(App[None]):
                     block.completion_anchor_id = anchor
                     self._append_block(block)
                     return  # Let the committed frame paint before measuring it.
-            # Synthesized end notices above belong only to the latest outcome.
-            # For a retained reply require its own committed anchor, never the
-            # later automation notice. All focus/visibility checks still apply.
+            # Null is a settled human lane, not permission to auto-read the
+            # later automation notice. Only legacy owners omit the field.
             reply = state.get("human_unread")
+            if "human_unread" in state and not reply:
+                return
             retained = bool(reply and reply.get("completion_token") != token)
             if retained:
                 revision = state.get("revision")
@@ -35482,9 +35495,20 @@ class OperatorApp(App[None]):
                 or not token
                 or not anchor
                 or getattr(session, "is_streaming", False)
-                or not self._completion_anchor_visible(anchor)
             ):
                 return
+            visible = self._completion_anchor_visibility(anchor)
+            if not visible:
+                if visible is None and retained:
+                    # Only the displaced failure's own identity can stand in
+                    # for it, never the current turn's interrupt or retry.
+                    historical = retained_failure_notice(state)
+                    if historical is not None:
+                        earlier_anchor, label = historical
+                        block = NoticeBlock(label, "error")
+                        block.completion_anchor_id = earlier_anchor
+                        self._append_block(block)
+                return  # Visibility can be measured only after paint.
             # Input may witness only this already-rendered result. Retain the
             # exact identity before the focus gate so the next real input can
             # acknowledge it without licensing a later completion.
@@ -35535,9 +35559,10 @@ class OperatorApp(App[None]):
                 and self._completion_anchor_visible(anchor)
             ):
                 current = await cast(Any, refresh)()
-                target = current.get("human_unread") or current
+                target = current.get("human_unread", current)
                 if (
-                    self._session is session
+                    target
+                    and self._session is session
                     and current.get("unseen")
                     and current.get("conversation_id") == state.get("conversation_id")
                     and target.get("completion_token") == token

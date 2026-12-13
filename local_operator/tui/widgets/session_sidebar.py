@@ -1001,10 +1001,18 @@ class SessionSidebar(Widget, can_focus=True):
     def visible_entries(self) -> tuple[CatalogEntry, ...]:
         return self.entries[self._offset : self._offset + self.page_size]
 
+    # The two local indexes are keyed by bare session id. Only the owner's
+    # row can attest to a question on a peer with the same id.
+    def _ask_count(self, entry: CatalogEntry) -> int:
+        return 0 if entry.row.is_remote else self._asking.get(entry.id, 0)
+
+    def _notify_time(self, entry: CatalogEntry) -> int:
+        return 0 if entry.row.is_remote else self._notify_times.get(entry.id, 0)
+
     def _asking_mark(self, entry: CatalogEntry) -> tuple[str, str] | None:
         """The count rides beside the title. Never displace a gate, error or spinner."""
         if (
-            (entry.id not in self._asking and not entry.row.pending_queued)
+            (not self._ask_count(entry) and not entry.row.pending_queued)
             or entry.running
             or entry.row.pending
             or (entry.human_kind or entry.completion_kind) == "error"
@@ -1049,8 +1057,8 @@ class SessionSidebar(Widget, can_focus=True):
         # A stream, cron or wake touching the journal is not a new reply.
         return max(
             entry.human_at_ms if entry.human_token else 0,
-            self._ask_times.get(entry.id, 0) if entry.id in self._asking else 0,
-            self._notify_times.get(entry.id, 0),
+            self._ask_times.get(entry.id, 0) if self._ask_count(entry) else 0,
+            self._notify_time(entry),
         )
 
     def _unpinned_rank(self, entry: CatalogEntry) -> int:
@@ -1066,8 +1074,8 @@ class SessionSidebar(Widget, can_focus=True):
         if (
             entry.human_token
             or entry.row.pending_queued
-            or entry.id in self._asking
-            or entry.id in self._notify_times
+            or self._ask_count(entry)
+            or self._notify_time(entry)
         ):
             return 1
         # Local calendar arithmetic, not elapsed 24-hour intervals across DST.
@@ -2963,7 +2971,7 @@ class SessionSidebar(Widget, can_focus=True):
                 mark, ink = COMPLETION_MARKERS.get(
                     entry.human_kind or entry.completion_kind, COMPLETION_MARKERS["complete"]
                 )
-            count = self._asking.get(entry.id, 0)
+            count = self._ask_count(entry)
             # Keep the count with its question glyph. A bare digit by the age
             # would read as part of the time, especially on a narrow terminal.
             inline_count = str(count) if count and mark == ASK_MARKER else ""
@@ -2974,10 +2982,17 @@ class SessionSidebar(Widget, can_focus=True):
             # Supplementary marks never borrow the state cell (also patched
             # in place by the spinner). Reserve space before cropping the title.
             ask = f" {count}{ASK_MARKER}" if count and not inline_count else ""
+            if (
+                entry.row.is_remote
+                and entry.row.pending_queued
+                and not entry.row.pending
+                and mark != ASK_MARKER
+            ):
+                ask = f" {ASK_MARKER}"
             failure_visible = mark == COMPLETION_MARKERS["error"][0]
             dot = (
                 " •"
-                if (entry.human_token and not failure_visible) or entry.id in self._notify_times
+                if (entry.human_token and not failure_visible) or self._notify_time(entry)
                 else ""
             )
             title_width = max(

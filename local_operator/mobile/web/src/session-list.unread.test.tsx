@@ -81,11 +81,27 @@ describe("SessionCard attention ladder", () => {
 		expect(marker.className).not.toContain("lo-pulse");
 	});
 
+	it("shows a peer's queued question without inventing a gate or count", () => {
+		sessionList = [
+			summary({ session_id: "q", conversation_name: "Peer", pending_queued: true, running: false }),
+			summary({ session_id: "w", conversation_name: "Busy", pending_queued: true, running: true }),
+		];
+		render(<SessionListScreen />);
+		for (const [name, section] of [["Peer", "unread"], ["Busy", "running"]]) {
+			const card = cardByName(name);
+			expect(card.closest("[data-section]")?.getAttribute("data-section")).toBe(section);
+			expect(card.querySelector('[role="img"][aria-label="question"]')?.textContent).toBe("?");
+			expect(card.querySelector(".lo-pulse")).toBeNull();
+		}
+		expect(cardByName("Busy").querySelector(".lo-spinner")).toBeTruthy();
+	});
+
 	it("lets needs-decision outrank unread", () => {
 		sessionList = [
 			summary({
 				session_id: "d1",
 				conversation_name: "Beta",
+				running: true,
 				unseen: true,
 				human_unread: reply,
 				needs_attention: true,
