@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 import shutil
 import threading
@@ -41,6 +42,9 @@ from local_operator.harness_import.sources.base import (
     SourceAdapter,
 )
 from local_operator.harness_import.sources.claude import ClaudeAdapter
+from local_operator.harness_import.sources.codex import CodexAdapter
+from local_operator.harness_import.sources.grokbot import snapshot_label
+from local_operator.harness_import.sources.omp import PiFamilyAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
@@ -65,9 +69,8 @@ from local_operator.session.transcript import ENTRY_COMPACTION, Transcript
 BATCH_ROWS = 200
 BATCH_BYTES = 4 * 1024 * 1024
 TITLE_MAX = 120
-#: Source discovery parses every listing once; the Settings page polls it. A
-#: short cache keeps a repeat call cheap without making an import decision on
-#: stale counts for long.
+#: Only legacy counted discovery uses this cache. Desktop presence probes and
+#: selected-source listings recheck the filesystem on every request.
 SOURCE_CACHE_SECONDS = 30.0
 
 
@@ -99,44 +102,85 @@ class HarnessImportService:
         self._cancel = threading.Event()
         self._lock = store.ImportLock(self.config)
         self._sources_cache: tuple[float, list[SourceInfo]] | None = None
+        self._sources_lock = threading.Lock()
 
     # -- discovery ----------------------------------------------------------
 
-    async def sources(self) -> list[SourceInfo]:
-        def detect() -> list[SourceInfo]:
-            now = time.monotonic()
-            if (
-                self._sources_cache is not None
-                and now - self._sources_cache[0] < SOURCE_CACHE_SECONDS
-            ):
-                return list(self._sources_cache[1])
-            rows = [adapter.detect() for adapter in self.adapters.values()]
-            self._sources_cache = (now, rows)
-            return list(rows)
+    def warm_browse(self, cancelled: threading.Event) -> None:
+        # The desktop picks the first detected source. Warm just the leading
+        # adapter's bounded metadata index, never staged exports or memory.
+        adapter = self.adapters.get("claude")
+        if isinstance(adapter, ClaudeAdapter):
+            adapter.warm_browse(cancelled)
 
-        return await asyncio.to_thread(detect)
+    async def sources(self, *, presence_only: bool = False) -> list[SourceInfo]:
+        def presence() -> list[SourceInfo]:
+            rows: list[SourceInfo] = []
+            for adapter in self.adapters.values():
+                try:
+                    rows.append(adapter.probe())
+                except Exception as exc:
+                    # One broken store must not hide the rest. A parser error
+                    # can contain private source text, so log only its type.
+                    logging.getLogger(__name__).warning(
+                        "Import discovery failed for %s (%s)", adapter.source, type(exc).__name__
+                    )
+            return rows
+
+        def counted() -> list[SourceInfo]:
+            with self._sources_lock:
+                cached = self._sources_cache
+                if cached is not None and time.monotonic() - cached[0] < SOURCE_CACHE_SECONDS:
+                    return list(cached[1])
+                # Legacy clients treat any omitted source as a deletion. Fail
+                # the request rather than publish or cache a partial inventory.
+                rows = [adapter.detect() for adapter in self.adapters.values()]
+                self._sources_cache = (time.monotonic(), rows)
+                return list(rows)
+
+        # A concurrent counted scan must never delay the Settings selector.
+        return await asyncio.to_thread(presence if presence_only else counted)
 
     async def browse_sessions(self, source: str) -> tuple[list[SourceSession], list[ImportWarning]]:
-        """Give the terminal the staged ChatGPT rows and warnings from one scan."""
+        """Give the terminal archive rows and empty-inventory diagnostics from one scan."""
         adapter = self.adapters.get(source)
-        if source == "chatgpt" and isinstance(adapter, SnapshotSourceAdapter):
+        if source in ("chatgpt", "grokbot") and isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
             return scan.sessions, scan.warnings
         # Preserve the ordinary listing policy for all other adapters.
         return await self.list_sessions(source), []
 
     async def list_sessions(
-        self, source: str, *, include_subagents: bool = False
+        self,
+        source: str,
+        *,
+        include_subagents: bool = False,
+        browse: bool = False,
+        status: store.BrowseStatus | None = None,
     ) -> list[SourceSession]:
         adapter = self.adapters.get(source)
         if adapter is None:
             raise ValueError(f"unknown import source: {source}")
+        if browse and isinstance(adapter, ClaudeAdapter):
+            return await asyncio.to_thread(
+                adapter.browse_sessions, include_subagents=include_subagents, status=status
+            )
         if isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
+            # Only archive-level failures mean records/shards could not be
+            # listed. Adapters may also report diagnostics for listed IDs.
+            if status is not None and any(not w.session_id for w in scan.warnings):
+                status.complete = False
             # This metadata-only shortcut bypasses the adapter's listing filter.
             if include_subagents:
                 return scan.sessions
             return [session for session in scan.sessions if session.kind != "subagent"]
+        if status is not None and isinstance(
+            adapter, (AntigravityAdapter, CodexAdapter, PiFamilyAdapter)
+        ):
+            return await asyncio.to_thread(
+                adapter.list_sessions, include_subagents=include_subagents, status=status
+            )
         return await asyncio.to_thread(adapter.list_sessions, include_subagents=include_subagents)
 
     def _select(
@@ -147,6 +191,7 @@ class HarnessImportService:
         discovered: dict[str, SourceInfo] | None = None,
     ) -> list[tuple[SourceAdapter, SourceSession]]:
         selected: list[tuple[SourceAdapter, SourceSession]] = []
+        scoped_warnings: list[ImportWarning] = []
         names = request.sources or list(self.adapters if request.all else request.session_ids)
         for name in dict.fromkeys(names):
             wanted = request.session_ids.get(name, [])
@@ -167,7 +212,13 @@ class HarnessImportService:
                     for session in scan.sessions
                     if request.include_subagents or session.kind != "subagent"
                 ]
-                warnings.extend(scan.warnings)
+                # A snapshot scan inventories every row. Only report per-session
+                # counts for the final selection; retain archive-wide diagnostics.
+                for warning in scan.warnings:
+                    if name == "grokbot" and warning.session_id:
+                        scoped_warnings.append(warning)
+                    else:
+                        warnings.append(warning)
                 if discovered is not None:
                     discovered[name] = scan.info
             else:
@@ -186,7 +237,8 @@ class HarnessImportService:
                         # Both the structured warning and its diagnostic keep
                         # the source: two adapters can report the same ID.
                         code = "session_not_found"
-                        warnings.append(ImportWarning(name, sid, code, f"{name}:{sid} ({code})"))
+                        label = snapshot_label(sid) if name == "grokbot" else f"{name}:{sid}"
+                        warnings.append(ImportWarning(name, sid, code, f"{label} ({code})"))
             selected.extend((adapter, session) for session in sessions)
         # Same source session selected twice in one job: one target, one row set.
         deduped: dict[tuple[str, str], tuple[SourceAdapter, SourceSession]] = {}
@@ -197,6 +249,25 @@ class HarnessImportService:
         )
         if request.max_sessions is not None:
             ordered = ordered[: max(0, request.max_sessions)]
+        if scoped_warnings:
+            cohort = {(a.source, s.source_id): s for a, s in ordered}
+            caveat: ImportWarning | None = None
+            for warning in scoped_warnings:
+                session = cohort.get((warning.source, warning.session_id))
+                if session is None:
+                    continue
+                if warning.code == "grokbot_snapshot":
+                    # A standalone listing needs the caveat on each window. Lift
+                    # it only here, after selection: an archive-level warning at
+                    # scan time would signal an incomplete discovery inventory.
+                    session.warnings = [
+                        message for message in session.warnings if message != warning.message
+                    ]
+                    caveat = ImportWarning(warning.source, "", warning.code, warning.message)
+                else:
+                    warnings.append(warning)
+            if caveat:
+                warnings.insert(0, caveat)
         return ordered
 
     # -- preview ------------------------------------------------------------
@@ -369,7 +440,14 @@ class HarnessImportService:
                     # Full paths, internal digests and staged text stay private.
                     message = ImportDiagnostic(
                         "Staged conversation changed since preview; preview it again.",
-                        partial(_import_details.chatgpt_archive_changed, file=session.source_id),
+                        partial(
+                            _import_details.chatgpt_archive_changed,
+                            file=(
+                                snapshot_label(session.source_id)
+                                if adapter.source == "grokbot"
+                                else session.source_id
+                            ),
+                        ),
                     )
                     outcome = SessionResult(
                         source=adapter.source,

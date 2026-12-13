@@ -102,6 +102,47 @@ chatgpt-exporter's pinned [synthetic graph](https://github.com/pionxzh/chatgpt-e
 and [shard parser](https://github.com/pionxzh/chatgpt-exporter/blob/8a79b8509a157a28fc7094cd3400de62ba5658ac/src/utils/importFiles.ts),
 and [convoviz's pinned export format notes](https://github.com/mohamed-chs/convoviz/blob/6f94e83599912579eacf13607eebc2bc408667c2/docs/dev/export-format.md).
 
+## Grok Bot desktop snapshots
+
+Use `source="grokbot"` for the **captured desktop cache**, not Grok web, Grok
+Build or a cloud export. List sessions first: there is one opaque ID per cached
+account and Bot, including accounts that may no longer be signed in. No roster
+or account selector is read. For one Bot use `session_ids={"grokbot": ["…"]}`;
+use `source="grokbot", all=true` only for all listed snapshots. Set
+`include_memory=false` in both preview and import. There is no portable memory.
+
+Discovery looks in `~/Library/Application Support/Grok Bot/sand-client-persistence/`
+on macOS or `~/.config/Grok Bot/sand-client-persistence/` on Linux. To limit the
+scope or use a nonstandard installation, create `<config>/imports/inbox/grokbot/`
+and copy only the wanted v1 transcript `.blob` files there **without renaming**.
+That directory overrides native discovery even when empty. Use regular files,
+not links, at most 16 MiB each. Only lowercase, unpadded Base32 filenames for
+`sand.client.slice.account.<slot>.transcript.replicas.<bot-uuid>` are read;
+the supported slots start with `grok%7Cuser_` or `google-oauth2%7Cuser_`.
+Do not copy credentials or the whole store. The importer does not read
+`~/.grokbot`, authenticate, or follow links, paths or URLs in the snapshot.
+
+The window may have evicted older messages. Preview and result details flag
+observed gaps and unfinished text. Replay plus history-only counts cover the
+captured entries; omitted details can overlap either count. Windows without any
+replayable chat are listed as metadata only and create no target. Each imported
+entry gets one inert provenance row in array order. Only settled, unambiguous user and
+assistant text replays as chat. A Bot's `send-message` text is assistant output.
+Bot handoffs, group ambiguity, drafts, controls, notices, events, streaming text
+and unknown kinds remain history only. Only selected safe fields survive; no
+attachment bytes, form answers, secret values, executable tools or instructions
+are restored. No branches or replies are inferred. Invalid snapshots, including
+duplicate IDs or sequence numbers, do not prevent importing readable siblings.
+A cache flush changing only `persistedAt` does not duplicate the conversation.
+Re-importing the same snapshot does nothing. A changed window creates a separate
+target, not a continuation; preview again if the file changes during approval.
+
+Format evidence: AIWG's [desktop v1 notes](https://github.com/jmagly/aiwg/blob/ee8d0fb68b36b224c76c8acfc5d24af59f6d7279/docs/providers/grokbot-sessions.md)
+and [synthetic replicas](https://github.com/jmagly/aiwg/tree/ee8d0fb68b36b224c76c8acfc5d24af59f6d7279/test/fixtures/sessions/grokbot/native),
+Codeburn's [entry shapes](https://github.com/getagentseal/codeburn/blob/27ae7ca4eba33619b5013d65ca7f42480f595019/tests/providers/grokbot.test.ts#L60-L73)
+and [handoffs](https://github.com/getagentseal/codeburn/blob/27ae7ca4eba33619b5013d65ca7f42480f595019/tests/providers/grokbot.test.ts#L169-L209),
+and Raycast's [chat projection](https://github.com/raycast/extensions/blob/49dc935c5bbdbf41ee981b5fafdf6edcfb763715/extensions/grok-bots/src/lib/roster.ts#L138-L181).
+
 ## OpenCode exports
 
 Use an already exported **OpenCode v2.0.27** conversation: the `{info,messages}`
@@ -165,6 +206,6 @@ this tool in the current slice; do not pass it.
 
 `op="cancel"` with a `job_id` stops a running import between write batches. A
 cancelled target is left with a partial manifest; an unchanged source can
-resume it. A changed ChatGPT snapshot starts a new target instead. Per-session
+resume it. A changed ChatGPT or Grok Bot snapshot starts a new target instead. Per-session
 failures are reported in the result and do not abort the other sessions. If a source is oversized or unreadable, that row is
 marked `unsupported` and its siblings remain importable.

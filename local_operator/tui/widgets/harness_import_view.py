@@ -37,6 +37,7 @@ from textual.widgets import Static
 
 from local_operator.harness_import.jobs import JOBS, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService, normalise_title
+from local_operator.harness_import.sources.grokbot import snapshot_label
 from local_operator.harness_import.types import (
     ImportDiagnostic,
     ImportRequest,
@@ -374,11 +375,21 @@ class HarnessImportView(Vertical):
             self._source_index = max(0, min(len(self._sources) - 1, self._source_index + delta))
         elif self._state == "sessions" and self._sessions:
             self._session_index = max(0, min(len(self._sessions) - 1, self._session_index + delta))
+        elif self._state in ("preview", "result"):
+            # The body is not focusable. Route navigation here too, otherwise
+            # only a pointer user can read the rest of a long report.
+            self._body.scroll_to(
+                y=self._body.scroll_target_y + delta, animate=False, immediate=True
+            )
+            return
         else:
             return
         self._paint()
 
     def action_page(self, delta: int) -> None:
+        if self._state in ("preview", "result"):
+            self.action_move(delta * self._body.size.height)
+            return
         step = max(1, (self._body.size.height or 1) // 2)
         if self._state == "sources" and self._sources:
             self._source_index = max(
@@ -397,6 +408,11 @@ class HarnessImportView(Vertical):
             self._source_index = 0 if edge == 0 else len(self._sources) - 1
         elif self._state == "sessions" and self._sessions:
             self._session_index = 0 if edge == 0 else len(self._sessions) - 1
+        elif self._state in ("preview", "result"):
+            self._body.scroll_to(
+                y=self._body.max_scroll_y if edge else 0, animate=False, immediate=True
+            )
+            return
         else:
             return
         self._paint()
@@ -524,7 +540,9 @@ class HarnessImportView(Vertical):
         labels: dict[HintButton, str] = {}
         # The hint row still fits at 80x24 (76 cells); only the 60x20 row needs
         # to shed it. Gate on the measured page width, not the pane breakpoint.
-        show_move = state in ("sources", "sessions") and (not self._narrow or self.size.width >= 74)
+        show_move = state in ("preview", "result") or (
+            state in ("sources", "sessions") and (not self._narrow or self.size.width >= 74)
+        )
         if show_move:
             labels[self._hint_move] = _t(_kt.hint_move())
         if state == "sources":
@@ -591,7 +609,9 @@ class HarnessImportView(Vertical):
             )
             self._append_row(text, row, selected=selected, width=width)
             detail = (
-                info.display_detail() or _home_relative(info.root) or _t(_kt.source_no_detail())
+                info.display_detail()
+                or _home_relative(info.root or "")
+                or _t(_kt.source_no_detail())
             )
             text.append(
                 truncate_cells("  " + _shorten_home(detail), max(10, width - 2)),
@@ -610,6 +630,10 @@ class HarnessImportView(Vertical):
             selected = index == self._session_index
             checked = row.source_id in self._selected
             title = normalise_title(row.title) or row.source_id
+            if self._source == "grokbot" and title != snapshot_label(row.source_id):
+                # Titles can repeat, and a reattached result has only source IDs.
+                # Keep the same handle visible even when the title is clipped.
+                title = f"{row.source_id[:8]} · {title}"
             date = _date(row.updated_ts or row.created_ts)
             # 2 cursor cells, 4 marker cells, 2 gap, 16 date, 1 safety cell.
             room = max(6, width - 2 - 4 - 2 - 16)
@@ -622,6 +646,13 @@ class HarnessImportView(Vertical):
                     availability=_availability_label(row),
                 )
             )
+            if self._source == "grokbot" and row.availability != "full" and row.warnings:
+                # Fixed-height picker: lead with the cause, not generic index
+                # metadata. The preview wraps the whole localized explanation.
+                reason = row.warnings[0]
+                if isinstance(reason, ImportDiagnostic):
+                    copy = reason.key()
+                    meta = render_record(copy.code, copy.params, locale=active_locale()).text
             self._append_row(
                 text,
                 line,
@@ -732,6 +763,12 @@ class HarnessImportView(Vertical):
             text.append(line + "\n", style="yellow")
 
     def _append_scan_warnings(self, text: Text, warnings: list[ImportWarning], width: int) -> None:
+        if self._source == "grokbot":
+            # Every count or gap describes one selected window, not the archive.
+            # Never collapse these into a warning total with no way to expand it.
+            for warning in warnings:
+                self._append_warning(text, warning.message, width, prefix=_warning_prefix(warning))
+            return
         for warning in warnings[:4]:
             self._append_warning(text, warning.message, width)
         if len(warnings) > 4:
@@ -776,12 +813,12 @@ class HarnessImportView(Vertical):
                 + "\n",
                 style="dim",
             )
-        if self._has_metadata_only():
+        if self._source != "grokbot" and self._has_metadata_only():
             text.append(
                 "\n" + _wrap_words(_t(_kt.metadata_only_explain()), width) + "\n", style="dim"
             )
         only_metadata = self._only_metadata_only()
-        if self._narrow:
+        if self._narrow or (self._source == "grokbot" and only_metadata):
             detail = (
                 _t(_kt.preview_narrow_metadata(count=len(self._selected)))
                 if only_metadata
@@ -823,20 +860,20 @@ class HarnessImportView(Vertical):
             )
             done = {str(row.get("source_id")): row for row in progress.results}
             wanted = _request_ids(self._job.request)
+            grokbot = self._job.request and "grokbot" in self._job.request.sources
             if wanted:
                 for session_id in wanted:
                     row = done.get(session_id)
+                    label = snapshot_label(session_id) if grokbot else session_id
                     if row is not None:
                         self._append_result_row(text, row, width)
                     elif progress.session_id == session_id:
                         text.append(
-                            truncate_cells(_t(_kt.session_importing(session=session_id)), width)
-                            + "\n"
+                            truncate_cells(_t(_kt.session_importing(session=label)), width) + "\n"
                         )
                     else:
                         text.append(
-                            truncate_cells(_t(_kt.session_pending(session=session_id)), width)
-                            + "\n"
+                            truncate_cells(_t(_kt.session_pending(session=label)), width) + "\n"
                         )
             else:
                 for row in progress.results:
@@ -844,7 +881,16 @@ class HarnessImportView(Vertical):
                 if progress.session_id and progress.session_id not in done:
                     text.append(
                         truncate_cells(
-                            _t(_kt.session_importing(session=progress.session_id)), width
+                            _t(
+                                _kt.session_importing(
+                                    session=(
+                                        snapshot_label(progress.session_id)
+                                        if grokbot
+                                        else progress.session_id
+                                    )
+                                )
+                            ),
+                            width,
                         )
                         + "\n"
                     )
@@ -874,8 +920,17 @@ class HarnessImportView(Vertical):
             )
             + "\n",
         )
+        shown: set[tuple[str, str]] = set()
         for row in result.sessions:
-            self._append_result_row(text, row.to_dict(), width)
+            if row.source == "grokbot" and row.outcome == "metadata_only" and row.warnings:
+                # The first diagnostic explains *why* no chat was created. Keep
+                # the wire outcome stable, but don't label these as index rows
+                # or make the user scroll elsewhere to distinguish the causes.
+                reason = row.warnings[0]
+                self._append_warning(text, reason, width, prefix=f"· {row.source_id[:8]}: ")
+                shown.add((row.source_id, " ".join(reason.split())))
+            else:
+                self._append_result_row(text, row.to_dict(), width)
         if (
             result.memory_imported
             or result.memory_skipped
@@ -896,10 +951,13 @@ class HarnessImportView(Vertical):
                 + "\n",
                 style="dim",
             )
-        warning_entries = _result_warning_entries(result)
-        for prefix, message in warning_entries[:4]:
+        warning_entries = _result_warning_entries(result, shown=shown)
+        grokbot = any(w.source == "grokbot" for w in result.warnings)
+        for prefix, message in warning_entries if grokbot else warning_entries[:4]:
             self._append_warning(text, message, width, prefix=prefix)
-        if any(row.outcome == "metadata_only" for row in result.sessions):
+        if any(
+            row.outcome == "metadata_only" and row.source != "grokbot" for row in result.sessions
+        ):
             text.append(
                 "\n" + _wrap_words(_t(_kt.metadata_only_explain()), width) + "\n", style="dim"
             )
@@ -911,9 +969,9 @@ class HarnessImportView(Vertical):
                     else _kt.review_memory
                 )
                 text.append(_wrap_words(_t(key(path=path)), width) + "\n", style="dim")
-        if warning_entries:
+        if warning_entries or shown:
             text.append(
-                _t(_kt.result_warnings(count=len(warning_entries))) + "\n",
+                _t(_kt.result_warnings(count=len(warning_entries) + len(shown))) + "\n",
                 style="yellow",
             )
         text.append("\n" + _wrap_words(_t(_kt.rerun_hint()), width) + "\n", style="dim")
@@ -932,7 +990,13 @@ class HarnessImportView(Vertical):
         ):
             outcome = "cancelled"
         source_id = str(row.get("source_id", ""))
+        grokbot = row.get("source") == "grokbot"
+        if grokbot:
+            source_id = snapshot_label(source_id)
         target = str(row.get("target_session_id", "") or "")
+        if grokbot and outcome == "skipped_already_imported":
+            # The standard target heading explicitly claims a new session.
+            return f"{source_id} → {target}\n{_outcome_label(outcome)}"
         head = (
             _t(_kt.result_head(source_id=source_id, target=target))
             if target
@@ -940,7 +1004,11 @@ class HarnessImportView(Vertical):
         )
         detail = _t(
             _kt.result_detail(
-                outcome=_outcome_label(outcome),
+                outcome=(
+                    _t(_kt.availability_unsupported())
+                    if grokbot and outcome == "metadata_only"
+                    else _outcome_label(outcome)
+                ),
                 messages=int(row.get("messages", 0)),
             )
         )
@@ -1022,7 +1090,15 @@ class HarnessImportView(Vertical):
                 offset += height
 
 
-def _result_warning_entries(result: Any) -> list[tuple[str, str]]:
+def _warning_prefix(warning: ImportWarning) -> str:
+    if warning.source == "grokbot" and warning.session_id:
+        return f"· {warning.session_id[:8]}: "
+    return "· "
+
+
+def _result_warning_entries(
+    result: Any, *, shown: set[tuple[str, str]] | None = None
+) -> list[tuple[str, str]]:
     """Deduplicate the same failure recorded at result and session level.
 
     The core's failure path appends one ``ImportWarning`` to the result and the
@@ -1031,20 +1107,21 @@ def _result_warning_entries(result: Any) -> list[tuple[str, str]]:
     normalized message, keeping the first (result-level) copy.
     """
     entries: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    seen = set(shown or ())
     for warning in result.warnings:
         key = (str(warning.session_id), " ".join(str(warning.message).split()))
         if key in seen:
             continue
         seen.add(key)
-        entries.append(("· ", warning.message))
+        entries.append((_warning_prefix(warning), warning.message))
     for session in result.sessions:
         for warning in session.warnings:
             key = (str(session.source_id), " ".join(str(warning).split()))
             if key in seen:
                 continue
             seen.add(key)
-            entries.append((f"{session.source_id}: ", warning))
+            label = session.source_id[:8] if session.source == "grokbot" else session.source_id
+            entries.append((f"{label}: ", warning))
     return entries
 
 
@@ -1052,6 +1129,8 @@ def _availability_label(info: Any) -> str:
     if getattr(info, "detected", True) is False and getattr(info, "session_count", 0) == 0:
         return _t(_kt.source_not_found())
     value = str(info.availability)
+    if getattr(info, "source", "") == "grokbot" and value == "metadata_only":
+        return _t(_kt.availability_unsupported())
     mapping = {
         "full": _kt.availability_full,
         "metadata_only": _kt.availability_metadata_only,

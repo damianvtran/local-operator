@@ -46,6 +46,46 @@ def imports_root(config: Path) -> Path:
     return root
 
 
+def source_exists(path: Path, *, directory: bool = False) -> bool:
+    """Only absence is a negative probe. Path.is_* also hides permission errors."""
+    try:
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)
+
+
+@dataclass(slots=True)
+class BrowseStatus:
+    """Per-request authority to prune missing picks, never shared by concurrent scans."""
+
+    complete: bool = True
+
+    def files(self, root: Path, *, subdirs: tuple[str, ...] | None = None) -> Iterator[Path]:
+        # pathlib's glob silently omits inaccessible subtrees. Keep the other
+        # rows, but don't turn that omission into evidence of a deletion.
+        def on_error(error: OSError) -> None:
+            if not isinstance(error, FileNotFoundError) or error.filename != str(root):
+                self.complete = False
+
+        for directory, children, files in os.walk(
+            root, onerror=on_error, followlinks=subdirs is not None
+        ):
+            parent = Path(directory)
+            if subdirs is not None:
+                # Match explicit glob components (Pi's */ and Claude's */tmp/),
+                # not arbitrary descendants. Only recursive ** declines links.
+                depth = len(parent.relative_to(root).parts)
+                if depth < len(subdirs):
+                    component = subdirs[depth]
+                    if component != "*":
+                        children[:] = [name for name in children if name == component]
+                    continue
+                children.clear()
+            for name in files:
+                yield parent / name
+
+
 def is_confined(root: Path, candidate: Path) -> bool:
     """True when ``candidate`` resolves inside ``root`` after symlinks.
 
