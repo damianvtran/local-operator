@@ -1,4 +1,4 @@
-"""A confined role's floor-shell ``bash`` pin is not a widening on local restore.
+"""Already-granted shell and network pins are not widenings on local restore.
 
 Regression for 24 local team sessions (one Mac, 2026-12-10) that refused
 "role 'scout' gained tool pins: bash; run /team <team> ..." after seed sync
@@ -6,7 +6,7 @@ rewrote the installed scout row from seed 1.2.0 (no ``bash`` pin) to 1.3.0
 (``bash`` pinned). Since PR #2987 (v0.90.17) the launch floor gives a confined
 scout the same kernel-sandboxed, write-confined ``bash`` whether or not its
 allowlist names it, so the effective capability did not move: only the pin
-list the binding compares did (``move_team._floor_shell_pin_only``).
+list the binding compares did (``move_team._launch_floor_pins``).
 
 The bound shape is the real one, built with synthetic ids through the code's
 own APIs: an installed ``seed:scout`` row whose ``tools:`` tag is the literal
@@ -16,6 +16,7 @@ back to the packaged starter (the seed-sync rewrite) and the session restored.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -177,7 +178,7 @@ def test_the_seed_sync_bash_pin_on_a_confined_scout_restores(
     assert ("definition changed for scout (same permissions)" in notice) is old_prose, notice
     assert "narrowed" not in notice
     assert "withheld" not in notice and "not granted" not in notice
-    # The binding records the live pins (see _floor_shell_pin_only): still
+    # The binding records the live pins (see _launch_floor_pins): still
     # confined, nothing else gained.
     scout = _binding(directory)["delegation"]["roles"]["scout"]
     assert scout["pins"] == sorted([*RECORDED_PINS, "bash"])
@@ -327,6 +328,185 @@ def test_a_pin_dropped_with_the_bash_pin_reads_as_narrowed(
 
 
 # ---------------------------------------------------------------------------
+# A delegated, allowlisted role already has the enabled read-only network tools.
+# ---------------------------------------------------------------------------
+
+# Freeze the recorded shape independently of today's packaged architect.
+PRE_FETCH = "bash,glob,grep,list_variables,read,read_variable,todo,web_search,write"
+
+
+def _sync_network_seed(
+    root: Path,
+    *,
+    role: str = "architect",
+    old_tools: str = PRE_FETCH,
+    old_prose: bool = True,
+    manager: bool = False,
+) -> Path:
+    """Attach with a stale installed allowlist; then restore the published seed."""
+    from local_operator.agent_profiles import install_seed
+    from local_operator.resume import write_session_attachment
+
+    agents = AgentRegistry(root)
+    assert install_seed(role, registry=agents, scope="global") is not None
+    seed = _row(root, role)
+    prompt = agents.get_agent_system_prompt(seed.id) or ""
+    # A prior non-delegating profile also lets us exercise a published
+    # revision that would grant delegation in addition to the network pin.
+    prior_tags = [tag for tag in seed.tags if not tag.startswith("delegate:")]
+    _set_tags(root, role, _with_tools(prior_tags, old_tools))
+    if old_prose:
+        agents.set_agent_system_prompt(seed.id, "Earlier published brief (synthetic).")
+    _role(agents, "lead", "Local brief.")
+    _set_tags(root, "lead", ["role", "tools:read,todo", "delegate:yes"])
+    team = TeamRegistry(root).create_team(
+        TeamEditFields(
+            name=TEAM,
+            manager=role if manager else "lead",
+            members=[TeamMember(role="lead" if manager else role)],
+        )
+    )
+    directory = root / "sessions" / SID
+    directory.mkdir(parents=True)
+    write_session_attachment(directory, team=TEAM, agent="", goal="")
+    move_team.bind_runtime_authority(
+        directory,
+        team,
+        TeamRegistry(root),
+        scope_agent_registry(AgentRegistry(root), directory),
+        restoring=False,
+    )
+    before = _binding(directory)
+    assert before["explicit_local"] is True
+    row = before["manager"] if manager else before["delegation"]["roles"][role]
+    assert row["pins"] == sorted(old_tools.split(",")) and not row["unrestricted_tools"]
+    _set_tags(root, role, seed.tags)
+    agents.set_agent_system_prompt(seed.id, prompt)
+    return directory
+
+
+@pytest.mark.asyncio
+async def test_seed_fetch_pin_allows_cold_send_and_journals_once(tmp_path: Path) -> None:
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from tests.unit.network.test_local_binding_rederivation import _notices
+
+    directory = _sync_network_seed(tmp_path)
+    before = _binding(directory)["delegation"]["roles"]["architect"]
+    for attempt in (1, 2):
+        session, stream = _session_with_stored_attachment(tmp_path, team=TEAM, scoped_profiles=True)
+        handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+        command = f"00000000-0000-4000-8000-00000000000{attempt}"
+        try:
+            await session.async_init()
+            assert await handle.prompt(
+                "Continue", command_id=command, input_surface="mobile", wait_complete=True
+            )
+            assert handle.has_admitted_command(command) and len(stream.requests) == 1
+            assert session.active_team_name == TEAM and not session.attachment_restore_notice
+        finally:
+            await session.dispose()
+        after = _binding(directory)["delegation"]["roles"]["architect"]
+        assert after["pins"] == sorted([*before["pins"], "web_fetch"])
+        assert after["digest"] != before["digest"]
+        (record,) = _journal(directory)
+        (change,) = record["changes"]
+        assert change["ceiling"] == "floor-network" and change["pins_added"] == ["web_fetch"]
+        assert move_team._CHECK_FLOOR_NETWORK in record["verified"]
+        assert move_team._CHECK_FLOOR_SHELL not in record["verified"]
+        (notice,) = _notices(directory)
+        assert "definition changed for architect (same permissions)" in notice
+        assert "web_fetch" in notice and "no new capability" in notice and "narrowed" not in notice
+
+
+@pytest.mark.parametrize(
+    ("tools", "added"),
+    [
+        (PRE_FETCH, ["web_fetch"]),
+        (PRE_FETCH.replace("web_search", "web_fetch"), ["web_search"]),
+        (PRE_FETCH.replace(",web_search", ""), ["web_fetch", "web_search"]),
+    ],
+)
+def test_network_pin_alone_is_journaled_without_claiming_prose_changed(
+    tmp_path: Path, tools: str, added: list[str]
+) -> None:
+    directory = _sync_network_seed(tmp_path, old_tools=tools, old_prose=False)
+    record = _restore(tmp_path, directory).rederived
+    assert record is not None
+    (change,) = record["changes"]
+    assert change["old_digest"] == change["new_digest"] and change["pins_added"] == added
+    assert "role definitions" not in record["reason"] and "no new capability" in record["reason"]
+    assert _restore(tmp_path, directory).rederived is None
+
+
+@pytest.mark.parametrize("edit", ["prompt", "origin", "effort", "shadow", "manager"])
+def test_network_floor_requires_a_proven_unedited_delegated_seed(tmp_path: Path, edit: str) -> None:
+    directory = _sync_network_seed(tmp_path, manager=edit == "manager")
+    seed = _row(tmp_path, "architect")
+    if edit == "prompt":
+        AgentRegistry(tmp_path).set_agent_system_prompt(seed.id, "Local instructions.")
+    elif edit == "origin":
+        _set_tags(tmp_path, seed.name, [tag for tag in seed.tags if not tag.startswith("seed:")])
+    elif edit == "effort":
+        # Check the live seed before restore substitutes the recorded effort.
+        _set_tags(tmp_path, seed.name, [*seed.tags, "effort:hi"])
+    elif edit == "shadow":
+        shadow = tmp_path / "agents" / "zzz-shadow"
+        shadow.mkdir()
+        (shadow / "agent.yml").write_bytes((shadow.parent / seed.id / "agent.yml").read_bytes())
+    _refuses(tmp_path, directory, "role 'architect' gained tool pins: web_fetch")
+
+
+@pytest.mark.parametrize(
+    ("role", "prior", "reason"),
+    [
+        ("architect", PRE_FETCH.replace(",write", ""), "gained tool pins: web_fetch, write"),
+        ("architect", PRE_FETCH.removeprefix("bash,"), "gained tool pins: bash, web_fetch"),
+        ("manager", PRE_FETCH.replace("write", "project"), "gained delegation"),
+    ],
+)
+def test_network_pin_does_not_excuse_other_gains(
+    tmp_path: Path, role: str, prior: str, reason: str
+) -> None:
+    directory = _sync_network_seed(tmp_path, role=role, old_tools=prior)
+    _refuses(tmp_path, directory, f"role {role!r} {reason}")
+
+
+def test_both_proved_floors_and_a_removed_pin_are_disclosed(tmp_path: Path) -> None:
+    prior = PRE_SHELL_SCOUT_TOOLS.replace("web_fetch", "todo")
+    directory = _sync_network_seed(tmp_path, role="scout", old_tools=prior, old_prose=False)
+    record = _restore(tmp_path, directory).rederived
+    assert record is not None
+    (change,) = record["changes"]
+    assert change["pins_added"] == ["bash", "web_fetch"] and change["pins_removed"] == ["todo"]
+    notice = move_team.rederivation_notice(record)
+    assert "permissions narrowed for scout" in notice and "web_fetch" in notice
+    assert "bash pin matches its existing read-only shell" in notice
+    assert _restore(tmp_path, directory).rederived is None
+
+
+@pytest.mark.parametrize("marker", ["mesh", "fork", "inherited", "arrival"])
+def test_network_pin_stays_strict_outside_local_restore(tmp_path: Path, marker: str) -> None:
+    from local_operator.fork import FORK_BOUNDARY_NAME
+    from local_operator.session.placement import MESH_STAMP_NAME
+
+    directory = _sync_network_seed(tmp_path, old_prose=False)
+    if marker == "arrival":
+        with pytest.raises(TeamIdentityRefused, match="would grant tool pins: web_fetch"):
+            move_team.check_arrival(tmp_path, directory, _binding(directory))
+        with pytest.raises(TeamIdentityRefused, match="would grant tool pins: web_fetch"):
+            move_team.source_offer(tmp_path, directory, supported=True)
+        return
+    if marker == "inherited":
+        path = directory / LOCAL_BINDING_NAME
+        raw = json.loads(path.read_text())
+        raw[KEY]["explicit_local"] = False
+        path.write_text(json.dumps(raw))
+    else:
+        (directory / (MESH_STAMP_NAME if marker == "mesh" else FORK_BOUNDARY_NAME)).write_text("{}")
+    _refuses(tmp_path, directory, "would grant tool pins: web_fetch")
+
+
+# ---------------------------------------------------------------------------
 # S-1 (security round 1): a CONFINED row's bash never licenses an UNCONFINED
 # added role's host shell.
 # ---------------------------------------------------------------------------
@@ -358,6 +538,28 @@ def _approve_added(root: Path, name: str, tools: str | None, *, remove: str | No
     )
     profile_proposals.apply(root, proposal["id"], actor="desktop")
     return str(proposal["id"])
+
+
+@pytest.mark.parametrize("shape", ["same-restore", "later", "explicit"])
+def test_network_floor_does_not_raise_the_added_role_pin_union(tmp_path: Path, shape: str) -> None:
+    directory = _sync_network_seed(tmp_path)
+    if shape != "same-restore":
+        assert _restore(tmp_path, directory).rederived is not None
+        assert _restore(tmp_path, directory).rederived is None
+        # Local provenance survives an exact resume but is not portable.
+        offer = move_team.source_offer(tmp_path, directory, supported=True)
+        assert offer is not None
+        assert move_team._LOCAL_NETWORK_FLOOR_PINS not in offer["delegation"]["roles"]["architect"]
+    # The original web_search pin, unlike the normalized web_fetch pin, can
+    # still authorize a subsequently approved role.
+    pin = "web_search" if shape == "explicit" else "web_fetch"
+    _approve_added(tmp_path, "reader", f"read,{pin}")
+    if shape == "explicit":
+        assert _restore(tmp_path, directory).rederived is not None
+    else:
+        _refuses(
+            tmp_path, directory, "added role 'reader' pins tools no recorded role has: web_fetch"
+        )
 
 
 @pytest.mark.parametrize("shape", ["1.2.0-kept", "normalized", "fresh-1.3.0"])

@@ -2431,6 +2431,68 @@ async def test_a_stale_role_allowlist_still_gets_the_network_floor(tmp_path, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+async def test_delegated_network_pin_does_not_change_launch_or_resume_tools(
+    tmp_path, monkeypatch, enabled
+):
+    """Prove the effective capability assumed by move_team._launch_floor_pins.
+
+    Pinning an enabled floor tool doesn't grant it, nor does pinning a disabled
+    one switch it on. Check the actual child inventory and approval tiers.
+    """
+    from local_operator.agent_profiles import AgentProfile
+    from local_operator.harness.subagent import _build_child_session
+
+    config = tmp_path / "config"
+    config.mkdir(exist_ok=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    if not enabled:
+        (config / "config.yml").write_text(
+            "version: '1.0'\nvalues:\n  web_search:\n    enabled: false\n"
+            "  web_fetch:\n    enabled: false\n"
+        )
+    stale = (
+        "bash",
+        "glob",
+        "grep",
+        "list_variables",
+        "read",
+        "read_variable",
+        "todo",
+        "web_search",
+        "write",
+    )
+    parent = make_session(tmp_path, OneShotStream())
+    surfaces = []
+    try:
+        for job, tools in (("prior", stale), ("current", (*stale, "web_fetch"))):
+            resume_dir = None
+            for _ in range(2):
+                child = await _build_child_session(
+                    label="plan",
+                    prompt="Plan a change",
+                    parent_session=parent,
+                    model_spec=None,
+                    job_id=job,
+                    agent="architect",
+                    profile=AgentProfile(name="architect", tools=tools),
+                    resume_dir=resume_dir,
+                    restricted=True,
+                )
+                try:
+                    surfaces.append(_surface(child))
+                    resume_dir = child.transcript.directory
+                finally:
+                    await child.dispose()
+    finally:
+        await parent.dispose()
+    assert all(surface == surfaces[0] for surface in surfaces)
+    for name in ("web_search", "web_fetch"):
+        assert surfaces[0].get(name) == ("read" if enabled else None)
+    assert {"edit", "browser", "task"}.isdisjoint(surfaces[0])
+
+
+@pytest.mark.asyncio
 async def test_the_network_floor_stays_empty_when_web_tools_are_disabled(tmp_path, monkeypatch):
     """The floor re-admits tools from the session's OWN inventory, so a machine
     with web search/fetch turned off in config contributes nothing to floor and
@@ -3963,7 +4025,7 @@ def _surface(session) -> dict[str, str]:
 async def test_the_pre_shell_and_bash_pinned_scout_get_the_same_surface(
     tmp_path, monkeypatch, available
 ):
-    """``move_team._floor_shell_pin_only`` restores a binding whose scout
+    """``move_team._launch_floor_pins`` restores a binding whose scout
     gained ONLY the ``bash`` pin, on the claim that the floor already granted
     exactly that shell. Prove the claim both ways on every runtime path a
     restored team's scout takes -- spawn, a resumed existing child (the same
