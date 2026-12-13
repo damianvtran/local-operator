@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from local_operator.ansi import sanitize_prompt_line
 from local_operator.compaction.cutpoint import is_preserved_replay
@@ -840,29 +840,35 @@ def _has_media_job_result_receipt(source: Mapping[str, Any] | None) -> bool:
     return _is_music_receipt_details(source) or _is_video_receipt_details(source)
 
 
-def _is_internal_job_result(details: Any, *, projected: bool = False) -> bool:
-    """Job reports are agent context on mobile, not chat. Never parse the preview.
+def _job_result_display(
+    details: Any, *, projected: bool = False
+) -> Literal["hidden", "warning", "result"]:
+    """Only media and pauses need their payload. Never parse a report preview.
 
-    Media deliveries (even failed observers) and actionable holds/pauses still
-    belong on screen. An older runtime may already have projected a hold into a
-    warning or validated a music receipt and discarded the track list.
+    An older runtime may already have reduced a hold to a severity or validated
+    a music receipt and discarded its track list.
     """
-    if not isinstance(details, Mapping):
-        return True
-    return not (
-        details.get("held") is True
-        or details.get("job_status") == "paused"
-        or details.get("media_result") is True
-        or _has_media_job_result_receipt(details)
-        or (
-            projected
-            and (
-                details.get("job_held") is True
-                or details.get("severity") == "warning"
-                or details.get("material") == "music"
-            )
-        )
-    )
+    if isinstance(details, Mapping):
+        if (
+            details.get("job_status") == "paused"
+            or details.get("media_result") is True
+            or _has_media_job_result_receipt(details)
+            or (projected and details.get("material") == "music")
+        ):
+            return "result"
+        if details.get("held") is True or (
+            projected and (details.get("job_held") is True or details.get("severity") == "warning")
+        ):
+            return "warning"
+    return "hidden"
+
+
+def _held_job_warning() -> tuple[str, dict[str, Any]]:
+    # Ask the shared formatter for its marker and severity alone. Neither the
+    # report nor its label (often the command itself) belongs on the phone.
+    warning = held_delivery_notice({"held": True})
+    assert warning is not None
+    return warning[0], {"severity": warning[1], "job_held": True}
 
 
 def _video_status_result_details(raw: Any) -> dict[str, Any] | None:
@@ -932,6 +938,8 @@ def _monitor_prompt_details(source: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def _job_result_notice(text: str, source: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Project only the display facts the producer stamped, never parse the preview."""
+    if _job_result_display(source) == "warning":
+        return _held_job_warning()
     details: dict[str, Any] = {}
     status = source.get("job_status")
     if isinstance(status, str) and status in JOB_RESULT_STATUSES:
@@ -2951,7 +2959,7 @@ def fold_messages_to_entries(
                 # Do this AFTER arming any journal invocation boundary: the
                 # first visible work row inherits the hidden opener's stamp.
                 source = message.details or {}
-                if _is_internal_job_result(source):
+                if _job_result_display(source) == "hidden":
                     continue
                 text, details = _job_result_notice(_message_text(message), source)
                 if text.strip() or _has_media_job_result_receipt(source):
@@ -3407,22 +3415,52 @@ def is_internal_projected_notice(kind: Any, custom_type: Any, details: Any) -> b
     """Recognize an internal notice on both current and legacy relay frames."""
     notice = _projected_notice_type(kind, custom_type, details)
     if notice == JOB_RESULT_MESSAGE_TYPE:
-        return _is_internal_job_result(details, projected=True)
+        return _job_result_display(details, projected=True) == "hidden"
     return notice is not None and is_internal_transcript_notice(notice)
 
 
-def has_hidden_job_result(rows: Sequence[Any]) -> bool:
-    """Only pre-upgrade windows with suppressed reports need local cursor repair."""
-    return any(
-        isinstance(row, dict)
-        and _projected_notice_type(row.get("kind"), row.get("custom_type"), row.get("details"))
+def projected_job_result(row: dict[str, Any]) -> bool:
+    return (
+        _projected_notice_type(row.get("kind"), row.get("custom_type"), row.get("details"))
         == JOB_RESULT_MESSAGE_TYPE
-        and _is_internal_job_result(row.get("details"), projected=True)
-        for row in rows
     )
 
 
-def visible_projected_rows(rows: Sequence[Any]) -> list[Any]:
+def _visible_invocation_action(fields: dict[str, Any]) -> Literal["clear", "stamp"] | None:
+    # Interpret only the fields used by the journal's rules. Unknown fields on
+    # a forwarded row must survive version skew.
+    details = fields.get("details")
+    entry = TranscriptEntry(
+        id="",
+        kind=fields.get("kind", "notice"),
+        custom_type=fields.get("custom_type") or "",
+        details=details if isinstance(details, dict) else {},
+        text=str(fields.get("text") or ""),
+        terminal=fields.get("terminal") is True,
+    )
+    if _is_mobile_invocation_user_clear(entry):
+        return "clear"
+    if _is_mobile_invocation_start_candidate(entry):
+        return "clear" if fields.get("invocation_start") is True else "stamp"
+    return None
+
+
+def projected_invocation_edge(rows: Iterable[Any]) -> Literal["open", "clear", "stamp"] | None:
+    """First row that can arm or consume an invocation, in traversal order."""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if is_internal_projected_notice(
+            row.get("kind"), row.get("custom_type"), row.get("details")
+        ):
+            if row.get("invocation_start") is True and projected_job_result(row):
+                return "open"
+        elif action := _visible_invocation_action(row):
+            return action
+    return None
+
+
+def visible_projected_rows(rows: Sequence[Any], *, pending: bool = False) -> list[Any]:
     """Filter old runtime entries and serialized owner pages before budgeting.
 
     Unlike bookkeeping, a hidden job report can open an invocation. Carry its
@@ -3430,7 +3468,6 @@ def visible_projected_rows(rows: Sequence[Any]) -> list[Any]:
     the upstream frame other viewers still hold.
     """
     visible = []
-    pending = False
     for row in rows:
         fields = vars(row) if isinstance(row, TranscriptEntry) else row
         if not isinstance(fields, dict):
@@ -3439,32 +3476,34 @@ def visible_projected_rows(rows: Sequence[Any]) -> list[Any]:
         kind, details = fields.get("kind"), fields.get("details")
         custom_type = fields.get("custom_type")
         if is_internal_projected_notice(kind, custom_type, details):
-            if (
-                fields.get("invocation_start") is True
-                and _projected_notice_type(kind, custom_type, details) == JOB_RESULT_MESSAGE_TYPE
-            ):
+            if fields.get("invocation_start") is True and projected_job_result(fields):
                 pending = True
             continue
-        if pending:
-            # Only interpret fields used by the invocation rules. Preserve all
-            # unknown wire fields on the forwarded row across version skew.
-            entry = TranscriptEntry(
-                id="",
-                kind=fields.get("kind", "notice"),
-                custom_type=custom_type or "",
-                details=details if isinstance(details, dict) else {},
-                text=str(fields.get("text") or ""),
-                terminal=fields.get("terminal") is True,
+        if (
+            projected_job_result(fields)
+            and _job_result_display(details, projected=True) == "warning"
+        ):
+            # Old frames may have clipped the marker off a report, or carried
+            # the command separately in details.label. Rebuild from typed facts.
+            text, warning = _held_job_warning()
+            clean = TranscriptEntry(
+                id=fields.get("id", ""),
+                kind="notice",
+                text=text,
+                details=warning,
+                custom_type=JOB_RESULT_MESSAGE_TYPE,
+                invocation_start=fields.get("invocation_start") is True,
             )
-            if _is_mobile_invocation_user_clear(entry):
-                pending = False
-            elif _is_mobile_invocation_start_candidate(entry):
+            row = clean if isinstance(row, TranscriptEntry) else clean.to_json()
+            fields = vars(clean)
+        if pending and (action := _visible_invocation_action(fields)):
+            if action == "stamp":
                 row = (
                     replace(row, invocation_start=True)
                     if isinstance(row, TranscriptEntry)
-                    else {**fields, "invocation_start": True}
+                    else {**row, "invocation_start": True}
                 )
-                pending = False
+            pending = False
         visible.append(row)
     return visible
 
@@ -3846,7 +3885,7 @@ class ProjectionFold:
             or is_internal_transcript_notice(event.custom_type)
             or (
                 event.custom_type == JOB_RESULT_MESSAGE_TYPE
-                and _is_internal_job_result(event.details)
+                and _job_result_display(event.details) == "hidden"
             )
         ):
             return
@@ -4612,7 +4651,10 @@ class ProjectionFold:
         if (
             custom_type == "session_state"
             or is_internal_transcript_notice(custom_type)
-            or (custom_type == JOB_RESULT_MESSAGE_TYPE and _is_internal_job_result(display_details))
+            or (
+                custom_type == JOB_RESULT_MESSAGE_TYPE
+                and _job_result_display(display_details) == "hidden"
+            )
             or cross_session_hidden()
         ):
             return

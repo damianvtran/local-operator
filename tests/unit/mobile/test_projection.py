@@ -4994,14 +4994,9 @@ def test_a_held_child_report_and_a_delivered_one_do_not_read_alike_on_the_phone(
         assert (
             held.details.get("severity") == "warning"
         ), f"the held row takes the tier the shared decision gives it (len={length})"
-        # THE MARKER SURVIVES AT EVERY LENGTH — the finding, stated as an assertion
-        # rather than as a threshold table.
-        assert marker in held.text, (
-            f"the arrival sentence was cut away at {length} characters of report: "
-            f"{held.text[-120:]!r}"
-        )
-        # Only the actionable held warning survives; the delivered twin is context.
-        assert "qa-r2" in held.text and "rev-r6" not in held.text
+        # The marker alone survives at every length, not the raw report or label.
+        assert held.text == marker
+        assert "label" not in held.details
 
 
 def test_set_spend_context_assigns_every_field_and_never_skips_a_none() -> None:

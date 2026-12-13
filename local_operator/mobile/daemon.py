@@ -3882,40 +3882,63 @@ def _apply_status_meta(entry: Any, meta: Any) -> bool:
 
 
 def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> SessionProjection:
-    """The daemon's rebuild seam: the shared wire-types rebuild, plus the
-    opening-user-message pin (a DAEMON-side repair for older sessions — see
-    :func:`_pin_opening_user_message`), which no other consumer wants."""
+    """Rebuild a local dial frame with daemon-only repairs for older senders."""
     from local_operator.mobile.projection import (
-        has_hidden_job_result,
+        projected_job_result,
         visible_projected_rows,
     )
     from local_operator.mobile.types import _projection_from_json as _rebuild
 
-    # A pre-upgrade runtime can fill its entire capped tail with job reports.
-    # A pinned opener alone cannot page into that gap. Use the same raw cursor
-    # and budget as an older mesh owner, here on the local dial's worker thread
-    # (never read the journal on the event loop or for a forwarded session).
+    # Only the local dial's worker thread may reconcile with local history. An
+    # older runtime stripped receipt metadata from *all* job notices, including
+    # media. Match stable IDs in one cached display tail, never by position,
+    # preview text or a scan per notice. Keep live-only invocation stamps.
     rows = data.get("transcript")
     if (
-        data.get("transcript_has_older")
-        and data.get("session_id") == record.session_id
+        data.get("session_id") == record.session_id
         and isinstance(rows, list)
-        and has_hidden_job_result(rows)
+        and any(projected_job_result(row) for row in rows)
     ):
         from local_operator.mobile.remote_sessions import (
             _legacy_seed_anchor,
+            _seed_cursor,
             _splice_seed_history,
         )
 
+        facts = {"job_status", "job_held", "media_result", "material", "content_type"}
+        stripped = {
+            index: cursor
+            for index, row in enumerate(rows)
+            if projected_job_result(row)
+            and facts.isdisjoint(row.get("details") or {})
+            and (cursor := _seed_cursor(row))
+        }
+        if stripped:
+            tail, _ = _history_page(
+                record.session_id, None, PROJECTION_TRANSCRIPT_LIMIT, durable_only=False
+            )
+            receipts = {entry.id: entry for entry in tail if projected_job_result(vars(entry))}
+            rows = list(rows)
+            for index, cursor in stripped.items():
+                if receipt := receipts.get(cursor):
+                    recovered = receipt.to_json()
+                    if rows[index].get("invocation_start") is True:
+                        recovered["invocation_start"] = True
+                    rows[index] = recovered
+
+        # A pin predates has_older and isn't itself a usable tail cursor. If
+        # filtering stranded it, page from the raw window, as on a mesh owner.
         visible = visible_projected_rows(rows)
-        anchor = _legacy_seed_anchor(rows, visible, head_pinned=data.get("transcript_head_pinned"))
-        if anchor is not None:
+        data = {**data, "transcript": visible}
+        pinned = data.get("transcript_head_pinned")
+        anchor = _legacy_seed_anchor(rows, visible, head_pinned=pinned)
+        if anchor is not None and (pinned or data.get("transcript_has_older")):
             page, more = _history_page(
                 record.session_id, anchor.before, anchor.limit, durable_only=False
             )
             if page:
                 data = _splice_seed_history(
-                    {**data, "transcript": visible},
+                    data,
                     _history_response(page, more),
                     pinned=anchor.pinned,
                     limit=anchor.limit,
@@ -4070,7 +4093,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
                 id=earlier_anchor, kind="notice", text=label, details={"severity": "error"}
             )
         )
-    if historical is not None or len(visible) != len(projection.transcript):
+    if visible != projection.transcript:
         projection = copy.copy(projection)
         projection.transcript = visible
     data, degraded = cap_projection_frame(projection)

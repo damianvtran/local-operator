@@ -1,5 +1,6 @@
 """Producer-owned job outcomes on the live and durable handset wire."""
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -113,14 +114,10 @@ def test_old_frames_drop_only_job_notices_and_pass_on_their_invocation_start() -
     assert len(projection.transcript) == len(raw) == 8
 
 
-@pytest.mark.asyncio
-async def test_local_old_runtime_with_only_hidden_tail_recovers_a_cursor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from local_operator.mobile.daemon import _projection_frame, _projection_from_json
-
+@pytest.fixture
+def record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SessionRecord:
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
-    record = SessionRecord(
+    return SessionRecord(
         pid=1,
         kind="tui",
         session_id="sample",
@@ -130,6 +127,15 @@ async def test_local_old_runtime_with_only_hidden_tail_recovers_a_cursor(
         control_port=1,
         control_key="test",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin_only", [True, False])
+async def test_local_old_runtime_with_only_hidden_tail_recovers_a_cursor(
+    tmp_path: Path, record: SessionRecord, pin_only: bool
+) -> None:
+    from local_operator.mobile.daemon import _projection_frame, _projection_from_json
+
     transcript = Transcript(tmp_path / "sessions" / record.session_id)
     opener = Message.user("Test the change")
     answer = Message.assistant("Retained answer")
@@ -144,10 +150,68 @@ async def test_local_old_runtime_with_only_hidden_tail_recovers_a_cursor(
     projection.transcript = ProjectionFold(projection)._cap_tail(raw)
     assert projection.transcript_head_pinned and projection.transcript_has_older
     incoming = projection.to_json()
+    if pin_only:
+        del incoming["transcript_has_older"]
     frame = _projection_frame(_projection_from_json(incoming, record))
     assert [row["id"] for row in frame["transcript"]] == [opener.id, answer.id]
     assert not frame.get("transcript_has_older") and not frame.get("transcript_head_pinned")
     assert len(incoming["transcript"]) == PROJECTION_TRANSCRIPT_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_stripped_local_receipts_use_only_matching_projected_journal_ids(
+    tmp_path: Path, record: SessionRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from local_operator.mobile import daemon
+    from local_operator.mobile.remote_sessions import _visible_mobile_rows
+
+    # Older producers wrote structured media receipts but projected exactly
+    # the same empty details as a shell completion. The preview proves nothing.
+    def job(name: str, **details: object) -> CustomMessage:
+        return CustomMessage(
+            id=name, custom_type="job_result", details={"job_id": name, "text": "same", **details}
+        )
+
+    messages = [
+        Message.user("Generate", id="open"),
+        job("shell"),
+        job("video", job="v1", content_type="video/mp4", material="video", signed_url="private"),
+        job("music", material="music", tracks=[{"title": "private"}]),
+        job("held", held=True),
+        Message.assistant("Done", id="answer"),
+    ]
+    transcript = Transcript(tmp_path / "sessions" / record.session_id)
+    await transcript.append_messages(messages)
+    transcript.close()
+    replay = [entry.to_json() for entry in fold_messages_to_entries(messages)]
+    raw = (
+        [replay[0]]
+        + [
+            TranscriptEntry(
+                id=name, kind="notice", custom_type="job_result", text="clipped…"
+            ).to_json()
+            for name in ("shell", "missing", "video", "music", "held")
+        ]
+        + [replay[-1]]
+    )
+    raw[3]["invocation_start"] = True
+    frame = {"session_id": record.session_id, "pid": record.pid, "transcript": raw}
+    read = Mock(wraps=daemon._history_page)
+    monkeypatch.setattr(daemon, "_history_page", read)
+    assert _visible_mobile_rows(raw) == [raw[0], {**raw[-1], "invocation_start": True}]
+    await asyncio.to_thread(daemon._projection_from_json, {**frame, "session_id": "other"}, record)
+    await asyncio.to_thread(daemon._projection_from_json, {**frame, "transcript": replay}, record)
+    read.assert_not_called()
+    live = await asyncio.to_thread(daemon._projection_from_json, frame, record)
+    read.assert_called_once_with(
+        record.session_id, None, PROJECTION_TRANSCRIPT_LIMIT, durable_only=False
+    )
+    visible = daemon._projection_frame(live)["transcript"]
+    assert [item["id"] for item in visible] == ["open", "video", "music", "held", "answer"]
+    assert visible == [replay[0], {**replay[1], "invocation_start": True}, *replay[2:]]
+    assert "private" not in json.dumps(visible) and raw[3]["details"] == {}
 
 
 def test_hidden_opener_does_not_relabel_an_earlier_media_receipt() -> None:
@@ -214,6 +278,53 @@ def test_failed_media_verdict_survives_frame_pressure() -> None:
     assert safe_label.startswith("misleading' completed: build artifact-check")
     assert len(safe_label) == 400 and "\x1b" not in safe_label and "\n" not in safe_label
     assert set(row["details"]) == {"job_status", "label", "media_result"}
+
+
+def test_held_shell_is_only_the_warning_live_and_replayed() -> None:
+    job = AsyncJob(id="shell", type="bash", start_time=0, status="completed", label="bash: private")
+    held = Session._job_result_message(
+        job.id, "exit code: 1\n--- stdout ---\nprivate", job, held=True
+    )
+    live = ProjectionFold(SessionProjection(session_id="sample", pid=1))
+    live.note_nonpeer_delivery(
+        held.details["text"],
+        message_id=held.id,
+        custom_type=held.custom_type,
+        display_details=held.details,
+    )
+    for (row,) in (live.projection.transcript, fold_messages_to_entries([held])):
+        assert row.text == HELD_DELIVERY_NOTICE
+        assert row.details["severity"] == "warning" and row.details["job_held"]
+        assert "label" not in row.details and "private" not in json.dumps(row.to_json())
+    assert "private" in held.details["text"] and held.details["label"] == job.label
+
+
+@pytest.mark.parametrize("flag", [{"held": True}, {"job_held": True}, {"severity": "warning"}])
+def test_clipped_legacy_hold_is_replaced_even_when_no_rows_are_hidden(
+    flag: dict[str, object],
+) -> None:
+    from local_operator.mobile.daemon import _projection_frame
+    from local_operator.mobile.remote_sessions import RemoteView
+    from local_operator.resume import SessionRow
+
+    row = TranscriptEntry(
+        id="old",
+        kind="notice",
+        text="private output…",
+        text_complete=False,
+        invocation_start=True,
+        details={"custom_kind": "job_result", "label": "private command", **flag},
+    )
+    projection = SessionProjection(session_id="sample", pid=1, transcript=[row])
+    view = RemoteView(Path("."), SessionRow(id="sample", mtime=0, name="test", owner_device="peer"))
+    view.publish(projection.to_json())
+    assert view.frame is not None
+    for frame in (_projection_frame(projection), view.frame):
+        (clean,) = frame["transcript"]
+        assert clean["text"] == HELD_DELIVERY_NOTICE and clean["text_complete"]
+        assert clean["details"] == {"job_held": True, "severity": "warning"}
+        assert clean["invocation_start"] and "private" not in json.dumps(clean)
+    assert row.details["label"] == "private command"
 
 
 def test_held_pause_keeps_notice_marker_and_verdict_in_both_projection_arms() -> None:
