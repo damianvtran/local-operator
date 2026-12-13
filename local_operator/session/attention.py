@@ -2604,7 +2604,7 @@ class AttentionStore:
 
         By default only the current completion can be read: legacy callers
         treat success as clearing broad unread. With explicit ``human=True``
-        the current human outcome can ALSO be read. Its token may be
+        only the current human outcome can be read. Its token may be
         older: acknowledging the answer that actually
         rendered must not acknowledge later background work. In that case a
         successful response still reports broad ``unseen`` and the current
@@ -2654,7 +2654,10 @@ class AttentionStore:
             "COALESCE((SELECT acknowledged FROM receipts WHERE conversation=?),0)",
             (conversation, conversation, conversation),
         ).fetchone()
-        if row[0] != latest and acknowledged < latest and not (human is True and row[0] == reply):
+        # The opt-in identifies a reply, not a blanket waiver of the broad
+        # token check. Reject accidentally pairing it with a later wake's token
+        # inside the same transaction, before it can read through that wake.
+        if acknowledged < latest and row[0] != (reply if human is True else latest):
             raise SupersededCompletionToken
         conn.execute(
             "INSERT INTO receipts(conversation,acknowledged) VALUES(?,?) "

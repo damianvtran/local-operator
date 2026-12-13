@@ -208,11 +208,16 @@ export type MessageParams = {
   "relay.chrome.list.search_label": undefined;
   "relay.chrome.list.search_open": undefined;
   "relay.chrome.list.section.active": undefined;
+  "relay.chrome.list.section.older": undefined;
   "relay.chrome.list.section.pinned": undefined;
   "relay.chrome.list.section.previous": undefined;
+  "relay.chrome.list.section.running": undefined;
+  "relay.chrome.list.section.unread": undefined;
+  "relay.chrome.list.section.week": undefined;
   "relay.chrome.list.starting": undefined;
   "relay.chrome.model.effort": undefined;
   "relay.chrome.row.actions": { "name": string };
+  "relay.chrome.row.error": undefined;
   "relay.chrome.row.mark_read": undefined;
   "relay.chrome.row.more": undefined;
   "relay.chrome.row.open": undefined;

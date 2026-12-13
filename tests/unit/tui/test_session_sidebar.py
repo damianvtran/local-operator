@@ -1428,11 +1428,7 @@ async def test_an_empty_section_draws_no_header():
                     Region(0, 0, sidebar.size.width, sidebar.size.height)
                 )
             ]
-            return [
-                line.strip()
-                for line in lines
-                if line.strip() in {"Active Sessions", "Previous Sessions"}
-            ]
+            return [line.strip() for line in lines if line.strip() in {"Running", "Older"}]
 
     now = 1_700_000_000.0
     only_previous = [
@@ -1442,9 +1438,9 @@ async def test_an_empty_section_draws_no_header():
         CatalogEntry(SessionRow(f"a{i}", now - 60 * (i + 1), f"Live {i}", live_state="busy"))
         for i in range(3)
     ]
-    assert await headers(only_previous) == ["Previous Sessions"]
-    assert await headers(only_active) == ["Active Sessions"]
-    assert await headers(_mixed_entries()) == ["Active Sessions", "Previous Sessions"]
+    assert await headers(only_previous) == ["Older"]
+    assert await headers(only_active) == ["Running"]
+    assert await headers(_mixed_entries()) == ["Running", "Older"]
 
 
 @pytest.mark.asyncio
@@ -1519,7 +1515,7 @@ async def test_the_outer_title_yields_to_section_headers_but_survives_quiet_stat
             ]
 
     populated = await first_lines(lambda sidebar: sidebar.set_entries(_mixed_entries()))
-    assert populated[0] == "Active Sessions"
+    assert populated[0] == "Running"
     assert "Sessions" not in populated[:1] or populated[0] != "Sessions"
     # The word appears only inside the two headings, never on its own line.
     assert not any(line == "Sessions" for line in populated)
@@ -1527,7 +1523,7 @@ async def test_the_outer_title_yields_to_section_headers_but_survives_quiet_stat
     # Each heading owns the padding BENEATH it, and the second is separated
     # from the group above: "header, gap, rows" reads as a group starting.
     assert populated[1] == ""
-    previous = populated.index("Previous Sessions")
+    previous = populated.index("Older")
     assert populated[previous - 1] == "", "the second heading collides with the group above"
     assert populated[previous + 1] == "", "the heading does not own its padding"
 
@@ -2057,6 +2053,7 @@ async def test_an_unseen_row_pairs_its_completion_mark_with_completion_words():
             # override this row would draw the wake glyph beside "Unseen …".
             entry = CatalogEntry(
                 SessionRow("u" * 12, now, f"unseen {kind}", live_state="idle", wakes=2),
+                human_token="direct" if kind == "complete" else "",
                 unseen=True,
                 completion_kind=kind,
             )
@@ -2158,6 +2155,7 @@ async def test_an_interrupted_row_draws_its_own_glyph_and_not_the_error_mark():
         for kind in ("complete", "error", "interrupted"):
             entry = CatalogEntry(
                 SessionRow("c" * 12, now, f"idle {kind}", live_state="idle"),
+                human_token="direct" if kind == "complete" else "",
                 unseen=True,
                 completion_kind=kind,
             )
@@ -2236,6 +2234,7 @@ async def test_no_reachable_unseen_row_pairs_a_glyph_with_the_wrong_words():
                             ),
                             unseen=True,
                             completion_kind=kind,
+                            human_token="direct" if kind == "complete" else "",
                         )
                         sidebar.set_entries([entry])
                         if sidebar._timer is not None:
@@ -3303,7 +3302,16 @@ def _section_of_line(lines: list[str], needle: str) -> str:
     Reads the rendered frame rather than ``_display_rows`` so the assertion is
     about what the user sees, which is the thing the sectioning rule is about.
     """
-    headings = {"★ Pinned", "Active Sessions", "Previous Sessions", "⌥ Subagent Runs"}
+    headings = {
+        "★ Pinned",
+        "Unread",
+        "Running",
+        "Today",
+        "Yesterday",
+        "This week",
+        "Older",
+        "⌥ Subagent Runs",
+    }
     current = ""
     for line in lines:
         stripped = line.strip()
@@ -3419,10 +3427,10 @@ async def test_a_pinned_row_leaves_its_old_section():
         sidebar = await _sidebar_with(pilot, app, entries, pins=("pinme",))
         lines = sidebar.render().plain.splitlines()
         assert _section_of_line(lines, "Session pinme") == "★ Pinned"
-        assert _section_of_line(lines, "Session keep") == "Active Sessions"
-        # The lift is display-only: the ranked tuple is untouched, because
-        # `action_move` and `_switch_session_from` both index it.
-        assert [entry.id for entry in sidebar.entries] == ["keep", "pinme", "old"]
+        assert _section_of_line(lines, "Session keep") == "Running"
+        # The axis and keyboard order reflect the lift, the picker ranking doesn't.
+        assert [entry.id for entry in sidebar.entries] == ["pinme", "keep", "old"]
+        assert [entry.id for entry in rank_entries(entries)] == ["keep", "pinme", "old"]
 
 
 @pytest.mark.asyncio
@@ -3460,7 +3468,7 @@ async def test_a_subagent_row_never_lands_in_active():
         sidebar = await _sidebar_with(pilot, app, entries, show_subagents=True)
         lines = sidebar.render().plain.splitlines()
         assert _section_of_line(lines, "audit") == "⌥ Subagent Runs"
-        assert _section_of_line(lines, "Session mine") == "Active Sessions"
+        assert _section_of_line(lines, "Session mine") == "Running"
 
 
 @pytest.mark.asyncio
@@ -3486,11 +3494,8 @@ async def test_the_four_sections_are_contiguous():
         rows = sidebar._display_rows()
         sections = [sidebar._section_of(entry) for _kind, entry in rows if entry is not None]
         assert sections == sorted(sections), f"sections interleaved: {sections}"
-        # Every section present, each appearing as ONE run. `[0, 1, 2, 4]` and not
-        # `[0, 1, 2, 3]`: rank 3 is the PEER tier's, which a device with no peers
-        # never paints — the ranks are an order, so the tier below the new axis
-        # moved rather than sharing its number (`session_sidebar._section_of`).
-        assert [key for key, _ in itertools.groupby(sections)] == [0, 1, 2, 4]
+        # Pinned, running, today and subagents each form exactly one run.
+        assert [key for key, _ in itertools.groupby(sections)] == [0, 2, 3, 7]
         # Stable within a section: pin1 ranked before pin2 and stays there.
         pinned = [
             entry.id for _k, entry in rows if entry is not None and entry.id.startswith("pin")
@@ -4516,7 +4521,7 @@ async def test_remote_rows_scroll_out_of_the_top_not_the_middle():
         await pilot.pause()
         entries = _scroll_catalog()
         sidebar = await _sidebar_with(pilot, app, entries)
-        ranks = [sidebar._axis_key(entry)[0] for entry in sidebar.entries]
+        ranks = [sidebar._section_of(entry) for entry in sidebar.entries]
         assert ranks == sorted(ranks), f"the scroll axis is not grouped: {ranks}"
         # The REMOTE rows are ORDINARY rows now (the peer axis retired): this
         # fixture's remote rows are cold, so they rank with `previous` and
@@ -4524,10 +4529,13 @@ async def test_remote_rows_scroll_out_of_the_top_not_the_middle():
         # operator described when he filed the report ("... among previous
         # sessions"), and now the list the frame paints.
         peer_ranks = {
-            sidebar._axis_key(entry)[0] for entry in sidebar.entries if entry.row.is_remote
+            sidebar._section_of(entry) for entry in sidebar.entries if entry.row.is_remote
         }
-        assert peer_ranks == {2}, f"remote rows left the previous axis: {peer_ranks}"
-        assert sidebar._axis_key(sidebar.entries[-1])[0] == 4, "the axis does not end at subagents"
+        assert peer_ranks and peer_ranks <= {
+            3,
+            4,
+        }, f"remote rows left the local date axis: {peer_ranks}"
+        assert sidebar._section_of(sidebar.entries[-1]) == 7, "the axis does not end at subagents"
 
         previous_display = [
             entry.id for _kind, entry in sidebar._display_rows() if entry is not None
@@ -5169,7 +5177,12 @@ async def test_a_flip_that_lands_mid_poll_is_served_when_the_poll_completes(monk
     reads: list[bool] = []
 
     def parked_load(
-        root, *, include_subagents=False, include_temporary=False, pinned_hidden_ids=()
+        root,
+        *,
+        include_subagents=False,
+        include_temporary=False,
+        pinned_hidden_ids=(),
+        pinned_off_page=(),
     ):
         reads.append(include_subagents)
         entered.set()
@@ -5761,7 +5774,7 @@ async def test_the_ask_mark_paints_the_derived_ink():
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
-        sidebar = await _sidebar_with(pilot, app, [_plain("a", active=True)])
+        sidebar = await _sidebar_with(pilot, app, [_plain("a")])
         sidebar.set_asking({"a": 2})
         await pilot.pause()
         entry = sidebar.entries[0]
@@ -5996,11 +6009,12 @@ async def test_background_work_outranks_an_unread_completion_mark_in_the_sidebar
         sidebar.set_open(True)
         sidebar.entries = (working,)
         await pilot.pause()
-        assert sidebar._section_of(working) == 1
+        assert sidebar._section_of(working) == 2
         assert DELEGATING_MARKER in sidebar.render().plain
         finished = CatalogEntry(
             working.row._replace(subagents_running=0),
             unseen=True,
+            human_token="direct",
             completion_kind="complete",
         )
         sidebar.entries = (finished,)
@@ -6045,6 +6059,7 @@ async def test_background_work_on_an_attached_unread_parent_paints_the_work_mark
         finished = CatalogEntry(
             working.row._replace(subagents_running=0),
             unseen=True,
+            human_token="direct",
             completion_kind="complete",
         )
         sidebar.entries = (finished,)
@@ -6146,3 +6161,114 @@ async def test_the_paged_footer_head_substitutes_the_lead_exactly_once() -> None
         swapped = sidebar.render().plain.splitlines()[-1]
         assert "ctrl+b focus" in swapped, swapped
         assert "f9 focus" not in swapped, swapped
+
+
+def test_sidebar_calendar_priority_and_independent_facts():
+    from datetime import date, datetime
+    from datetime import time as clock
+    from datetime import timedelta
+
+    from local_operator.session.catalog import entry_for
+
+    now = datetime.combine(date.today(), clock(12))
+
+    def row(sid, days=0, *, human=0, **fields):
+        stamp = (now - timedelta(days=days)).timestamp()
+        return entry_for(
+            SessionRow(sid, stamp, sid, **fields),
+            {
+                "unseen": True,
+                "completion_token": "cron",
+                "kind": "complete",
+                "human_unread": (
+                    {"completion_token": "human", "at_ms": human, "anchor_id": "reply"}
+                    if human
+                    else None
+                ),
+            },
+        )
+
+    sidebar = SessionSidebar()
+    sidebar.set_pins(["pin2", "pin1"])
+    sidebar.set_asking({"asks": 3})
+    sidebar.set_attention_times({"asks": 150}, {"notify": 200})
+    entries = [
+        row("pin1"),
+        row("pin2", 30, human=5, live_state="busy"),
+        row("today", live_state="idle"),
+        row("yesterday", 1),
+        row("week", 6),
+        row("older", 7),
+        row("busy", human=90, live_state="busy"),
+        row("gate", pending="approval"),
+        row("child", jobs_running=1),
+        row("notify", 20),
+        row("asks", 14, pending="ask", pending_queued=True),
+        row("reply", human=100),
+        row("second", 20, human=300),
+    ]
+    sidebar.set_entries(entries)
+    assert [e.id for e in sidebar.entries] == [
+        "pin2",
+        "pin1",
+        "second",
+        "notify",
+        "asks",
+        "reply",
+        "busy",
+        "child",
+        "gate",
+        "today",
+        "yesterday",
+        "week",
+        "older",
+    ]
+    assert [name for name, e in sidebar._display_rows() if name.startswith("header:")] == [
+        "header:pinned",
+        "header:unread",
+        "header:running",
+        "header:today",
+        "header:yesterday",
+        "header:week",
+        "header:older",
+    ]
+    sidebar.set_entries([*entries[:-1], row("second", 0, human=300)])
+    assert [e.id for e in sidebar.entries[2:6]] == ["second", "notify", "asks", "reply"]
+    sidebar.set_asking({})
+    sidebar.set_entries([row("asks", 14)])
+    assert sidebar._section_key(sidebar.entries[0])[1] == "older"
+
+
+@pytest.mark.asyncio
+async def test_ambient_success_never_paints_a_tick_or_displaces_a_retained_failure():
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        ambient = CatalogEntry(
+            SessionRow("auto", now, "Ambient"), unseen=True, completion_kind="complete"
+        )
+        error = CatalogEntry(
+            SessionRow("failed", now, "Direct failure"),
+            unseen=True,
+            completion_kind="complete",
+            human_kind="error",
+            human_token="retained",
+            human_at_ms=100,
+        )
+        busy = CatalogEntry(
+            SessionRow("busy", now, "Busy", live_state="busy"),
+            unseen=True,
+            completion_kind="complete",
+            human_kind="error",
+            human_token="retained",
+            human_at_ms=100,
+        )
+        sidebar = await _sidebar_with(pilot, app, [ambient, error, busy], pins=("auto",))
+        lines = sidebar.render().plain.splitlines()
+        assert "✓" not in "".join(lines)
+        assert "•" not in next(line for line in lines if "Ambient" in line)
+        assert "✗" in next(line for line in lines if "Direct failure" in line)
+        assert "•" in next(line for line in lines if "Busy" in line)
+        assert "Unseen error" in (sidebar._describe(error) or "")
+        assert "Unseen completion" not in (sidebar._describe(ambient) or "")

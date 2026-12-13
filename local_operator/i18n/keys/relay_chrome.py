@@ -185,12 +185,28 @@ def list_section_active() -> Msg:
     return Msg("relay.chrome.list.section.active", {})
 
 
+def list_section_older() -> Msg:
+    return Msg("relay.chrome.list.section.older", {})
+
+
 def list_section_pinned() -> Msg:
     return Msg("relay.chrome.list.section.pinned", {})
 
 
 def list_section_previous() -> Msg:
     return Msg("relay.chrome.list.section.previous", {})
+
+
+def list_section_running() -> Msg:
+    return Msg("relay.chrome.list.section.running", {})
+
+
+def list_section_unread() -> Msg:
+    return Msg("relay.chrome.list.section.unread", {})
+
+
+def list_section_week() -> Msg:
+    return Msg("relay.chrome.list.section.week", {})
 
 
 def list_starting() -> Msg:
@@ -203,6 +219,10 @@ def model_effort() -> Msg:
 
 def row_actions(*, name: str) -> Msg:
     return Msg("relay.chrome.row.actions", {"name": name})
+
+
+def row_error() -> Msg:
+    return Msg("relay.chrome.row.error", {})
 
 
 def row_mark_read() -> Msg:

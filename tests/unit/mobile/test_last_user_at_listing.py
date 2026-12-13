@@ -189,3 +189,34 @@ def test_a_remote_row_carries_the_peer_s_claim_or_null(
     for session_id in ("c" * 12, "d" * 12, "e" * 12):
         assert "last_user_at" in rows[session_id], rows[session_id]
         assert rows[session_id]["last_user_at"] is None, rows[session_id]
+
+
+def test_running_is_not_residency_and_pins_follow_the_preference(listing) -> None:
+    from local_operator.mobile.types import PendingAskWire, ask_mirror_request
+
+    daemon, sessions = listing
+    for pid, sid in enumerate(("idle", "child", "gate", "queued", "busy"), 201):
+        _transcript(sessions / sid, [])
+        record = _record(sid, pid, busy=sid == "busy")
+        if sid == "child":
+            record.subagents_running = 1
+        if sid == "gate":
+            record.pending = "approval"
+        if sid == "queued":
+            record.pending = "ask"
+            record.pending_queued = True
+        _live(daemon, record)
+        if sid == "queued":
+            projection = daemon.table.entries[pid].projection
+            assert projection is not None
+            projection.pending = ask_mirror_request({"request_id": "mirror"})
+            projection.asks_open = 2
+            projection.asks = [PendingAskWire(created_at=100), PendingAskWire(created_at=200)]
+    daemon.table.pins = ("child", "busy")
+    rows = _rows(daemon)
+    assert {sid for sid, row in rows.items() if row["running"]} == {"child", "gate", "busy"}
+    assert not rows["child"]["streaming"]
+    assert rows["queued"]["ask_opened_at_ms"] == 200
+    assert rows["queued"]["asks_open"] == 2
+    assert [rows[sid]["pin_order"] for sid in ("child", "busy")] == [0, 1]
+    assert "pin_order" not in rows["idle"]

@@ -34,6 +34,15 @@ from local_operator.i18n.text import tr
 _t = tr("wire.outcome_notices")
 
 
+def earlier_failure_text() -> str:
+    """A historical label, not a diagnosis of the current turn or a retry prompt."""
+    from local_operator.i18n.keys import relay_notifications, tui_transcript_fold
+
+    earlier = tr("relay.notifications")(relay_notifications.section_earlier())
+    failed = tr("tui.transcript_fold")(tui_transcript_fold.foot_failed_no_reason())
+    return f"{earlier} · {failed}"
+
+
 def closed_notice_text() -> str:
     """The neutral post-completion closure's sentence, in the active language.
 

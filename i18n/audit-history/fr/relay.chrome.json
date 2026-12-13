@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "relay.chrome",
-  "history_sha256": "316dacf20591c0931bec2936ac697a4c3ff35aea5aaf5562144e1b147bbb7d6f",
+  "history_sha256": "1e0e18120b9e59836ed8bad2a445c5f9c38fdcef131dd661744c531943ab176a",
   "entries": [
     {
       "locale": "fr",
@@ -53,6 +53,34 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 10555fc5b4ec44a909ca3d9ddb7624c5eceedc3350599282428bbeeba5f55982 and target 62afa2a5a982b9e2a238319e64beaed11616353ffa99bb32734b5082205cbe60 recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/fr/relay.chrome/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "fr",
+      "namespace": "relay.chrome",
+      "source_sha256": "1c1d5debe7eb298a3037ddc6d1b020f5d768b3b3055188ab5f7bfeeaaa91d7d0",
+      "translator": {
+        "agent": "i18n-translator (lopdev translation pass)",
+        "session": "46c0f52d2299",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-12"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "session": "7ddc6c79066c",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Round 1: 5 new labels, 103 keys at parity. No translation findings. Evidence: i18n/audits/evidence/fr/relay.chrome/attention-sections-7ddc6c79066c/record.json",
+      "evidence": "i18n/audits/evidence/fr/relay.chrome/attention-sections-7ddc6c79066c/record.json",
+      "target_sha256": "f865dcf4632cc76554eafb52fd9de2913a82f0f454e178f2c45514713240ebc3",
+      "context_sha256": "9135f526ca677b392a2acfc1b2b2b34669e2457cfe8100b0bf4d404bab2288b7"
     }
   ]
 }

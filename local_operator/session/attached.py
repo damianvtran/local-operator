@@ -11936,7 +11936,7 @@ class AttachedSession:
             raise RuntimeError("frontend state has not synchronized")
         return self._frontend_store.attention_copy()
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
         # Capture this binding; a takeover cannot redirect an old render callback.
         client = self._client
         if client is None or not client.connected or self._recovering:
@@ -11947,9 +11947,12 @@ class AttachedSession:
         # comes to look lost (agent review round 1, R4). An owner older than the
         # field sends none, so fall back to the projection -- where the caller
         # must stay inconclusive rather than report a verdict it cannot support.
-        return await client.acknowledge_attention_state(token) or dict(
-            self.frontend_state.attention
+        state = (
+            await client.acknowledge_attention_state(token, human=True)
+            if human
+            else await client.acknowledge_attention_state(token)
         )
+        return state or dict(self.frontend_state.attention)
 
     async def fork_snapshot(self, message: str = "") -> dict[str, Any]:
         """The owner serializes the copy; a viewer never raw-copies a live store."""

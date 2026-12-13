@@ -47,13 +47,40 @@ means the conversation is read. A stale token while the conversation is
 unseen is refused with 409 (`superseded_completion_token`, `detail.code` on
 Desktop and `code` on mobile); bulk calls report `superseded` for that item.
 
-Desktop alone may explicitly target the latest retained direct reply with
+Desktop may explicitly target the latest retained direct reply with
 `human: true` on a single `/seen` body (also forwarded to the owner) or on
 an individual bulk item. Send it only when the rendered `human_unread` token
 A differs from the current completion B. That advances the same watermark
 **only through A**: a 2xx can return `human_unread: null`, `unseen: true` and
 B's token. Another direct reply C supersedes A even with this opt-in.
-Mobile, TUI and older Desktop callers keep the current-completion rule.
+
+The relay advertises `capabilities.human_unread: 1` on the list and
+`attention.human_unread_supported: true` on conversation projections. The
+latter is a relay-only addition: older relays could pass through a
+`human_unread` value without understanding the receipt. An observed retained
+reply uses `target: "human_unread"` beside `completion_token` on the mobile
+single request or **each applicable bulk item**, never a batch flag. The TUI
+sends the same target to its attached owner only after the reply's own anchor
+passes the usual visibility, focus and recheck gates. Without that target,
+including a bare mobile `human: true`, the old current-completion rule holds.
+Unknown targets are refused. A successful retained read proves the matching
+conversation, `human_unread: null` and an acknowledged revision exactly at A;
+the distinct later head remains `unseen: true`. An old owner refusing A is not permission
+to acknowledge B instead. Explicit null settles the human lane: automatic
+view receipts may fall back to the broad head **only** if `human_unread`
+is absent. A displaced failure without a message gets one historical notice
+under its original provisional anchor, never a new stop or retry action.
+
+Mobile list rows include `human_unread` (object below or null), `running`,
+`pin_order` for pinned rows (zero first), and `agent_unread_at_ms` and
+`ask_opened_at_ms` when available. The latter clocks come from the grouped
+notification query and outstanding conversation asks, not journal activity
+or inbox-only Team Bridge requests. Unseen local rows carry the optional
+`completion_revision` pair: when there is no direct token, explicit list
+reads require the badge to match that rendered revision. A peer's row
+carries only shareable work state and local pin preferences; a mirrored
+question has `pending_queued: true` and `pending: null`, not a gate. These optional
+additions do not redefine `unseen` or the aggregate at `/api/attention/unread`.
 
 Runtime epoch, transcript mtime, heartbeat time and stream sequence are not
 completion clocks. The SQLite engine serializes writers across processes. All

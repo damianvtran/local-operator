@@ -22,6 +22,7 @@ vi.mock("./store", async (importOriginal) => {
 	return {
 		...actual,
 		useSessions: () => ({ sessions: sessionList, connected: true, revision: 0 }),
+		useCapabilities: () => ({ human_unread: 1 }),
 		retainSessionListStream: () => () => {},
 	};
 });
@@ -131,7 +132,8 @@ describe("Mark all read", () => {
 
 	it("posts only the rows it is painting, and reports the receipt", async () => {
 		sessionList = [
-			summary({ session_id: "u1", conversation_name: "Alpha", unseen: true }),
+			summary({ session_id: "u1", conversation_name: "Alpha", unseen: true, human_unread: null, completion_revision: [1, 0] }),
+			// A legacy summary still supports the explicit broad action.
 			summary({ session_id: "u2", conversation_name: "Beta", unseen: true }),
 		];
 		// The badge enumerates a THIRD conversation the list is not painting: a
@@ -156,6 +158,37 @@ describe("Mark all read", () => {
 			{ session_id: "u1", completion_token: "t1" },
 			{ session_id: "u2", completion_token: "t2" },
 		]);
+	});
+
+	it.each(["row", "all"])("refuses the first reply arriving after a broad-only %s render", async action => {
+		sessionList = [summary({ unseen: true, human_unread: null, completion_revision: [1, 0] })];
+		vi.mocked(getAttentionUnread).mockResolvedValue(unread({ conversations: [
+			{ ...conversation("s", "first-reply"), revision: [2, 0] },
+		] }));
+		render(<SessionListScreen />);
+		if (action === "row") {
+			fireEvent.click(screen.getByRole("button", { name: "More" }));
+			fireEvent.click(await screen.findByRole("button", { name: "Mark as read" }));
+		} else {
+			fireEvent.click(control()!);
+		}
+		await screen.findByRole("alert");
+		expect(getAttentionUnread).toHaveBeenCalledTimes(1);
+		expect(markAllSeen).not.toHaveBeenCalled();
+	});
+
+	it("never substitutes a newer result for a displayed reply on Mark all", async () => {
+		sessionList = [summary({ session_id: "s", unseen: true, human_unread: {
+			sequence: 1, completion_token: "displayed", anchor_id: "a", kind: "complete", at_ms: 40,
+		} })];
+		vi.mocked(getAttentionUnread).mockResolvedValue(unread({ conversations: [
+			{ ...conversation("s", "newer-reply"), revision: [3, 0] },
+		] }));
+		vi.mocked(markAllSeen).mockResolvedValue(receipt({ superseded: ["s"] }));
+		render(<SessionListScreen />);
+		fireEvent.click(control()!);
+		await screen.findByText("1 has a newer result and stays unread.");
+		expect(markAllSeen).toHaveBeenCalledWith([{ session_id: "s", completion_token: "displayed", target: "human_unread" }]);
 	});
 
 	it("names the buckets it could not clear instead of a clean sweep", async () => {
@@ -204,6 +237,24 @@ describe("Mark all read", () => {
 	   no error, no close — while the bulk control in the same file stated the
 	   refusal. A pressed control with no outcome is the silence this lane exists
 	   to remove. */
+	it("targets only the retained reply on a per-row read, not a newer ambient head", async () => {
+		sessionList = [summary({ session_id: "s", unseen: true, human_unread: {
+			sequence: 1, completion_token: "answer", anchor_id: "a", kind: "complete", at_ms: 40,
+		} })];
+		vi.mocked(getAttentionUnread).mockResolvedValue(unread({ conversations: [
+			{ ...conversation("s", "ambient"), revision: [2, 0] },
+		] }));
+		vi.mocked(markAllSeen).mockResolvedValue(receipt({ read: [attentionState({
+			completion_token: "ambient", revision: [2, 1], unseen: true, human_unread: null,
+		})] }));
+		render(<SessionListScreen />);
+		fireEvent.click(screen.getByRole("button", { name: "More" }));
+		fireEvent.click(await screen.findByRole("button", { name: "Mark as read" }));
+		await act(async () => {});
+		expect(markAllSeen).toHaveBeenCalledWith([{ session_id: "s", completion_token: "answer", target: "human_unread" }]);
+		expect(screen.queryByRole("button", { name: "Mark as read" })).toBeNull();
+	});
+
 	it("a per-row Mark read states a degraded read instead of doing nothing", async () => {
 		sessionList = [summary({ session_id: "u1", conversation_name: "Alpha", unseen: true })];
 		vi.mocked(getAttentionUnread).mockResolvedValue({ degraded: ["attention"] });

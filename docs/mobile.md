@@ -263,25 +263,22 @@ Screens, following branding.md §7's agent-output hierarchy:
   tag/state/task/agent metadata and last folder segment (not an absolute path
   or repeated model label). New starts directly with the daemon-resolved
   directory. With the Unread filter selected, **Mark all read** rides above
-  its sections and clears the pile in one write (`POST /api/attention/seen`),
-  answering the store's per-item verdicts.
+  its sections and posts the listed receipts in one write (`POST /api/attention/seen`).
+  It targets each displayed direct reply, not a newer result delivered between
+  paint and press. For broad-only rows the badge supplies the current token.
+  A later ambient result may therefore remain in the filter after reading the
+  retained reply. A later direct reply supersedes it and stays unread.
 
-  Rows are drawn in the SAME order the terminal sidebar and the desktop app use:
-  the daemon sorts every row on the shared catalogue key
-  (`session.catalog.CatalogEntry.rank` — the tier from `session_category`, the
-  wake band, birth, id) and marks each row active/previous with the shared
-  `active` rule, so the three surfaces agree about a row's tier (within a
-  section) and about which list a conversation is in, and the phone's list is
-  STABLE across activity refreshes (an early version re-derived the key from
-  live state and moved rows as sessions streamed). Two asymmetries, both
-  deliberate: the wake band (the phone's session rows carry no wake data, so
-  `wake_rank` is a constant here; wakes and monitors are a separate,
-  machine-wide read — "The armed index" below), and the phone-woken window (a
-  `/wake` accepted but not yet
-  discovered is ranked as a live `idle` row so it lands in Active at once — the
-  sidebar has no equivalent window, so no equivalent tier). The screen only
-  GROUPS what it is sent:
-  **Pinned**, **Active**, **Previous**.
+  The list groups conversations under **Pinned**, **Unread**, **Running**,
+  **Today**, **Yesterday**, **This week** and **Older**. Pins appear once, in
+  pin order. Work in progress or awaiting a blocking decision stays in Running.
+  A dot indicates a direct reply or agent notification, even while a turn is
+  running. A question count remains until those questions are settled. The
+  Unread *section* follows those three facts, not broad activity. The Unread
+  *filter*, Mark all read and the app badge keep the broader completion count.
+  Date groups use local calendar boundaries, with This week covering the five
+  dates before yesterday. The relay still provides the legacy `section` field
+  for older clients. See [attention receipts](ATTENTION.md) for target negotiation.
 
   A conversation is pinned with a long-press on its row or from the ☆/★ control
   in the session view's header; either way the row ends up under **★ Pinned**,
