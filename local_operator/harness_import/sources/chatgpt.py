@@ -697,6 +697,18 @@ class ChatGPTAdapter:
                 stack.callback(os.close, fd)
             yield fd
 
+    def probe(self) -> SourceInfo:
+        # Mirror scan's staged-file policy, including unreadable exports. Never
+        # follow a linked inbox or expose an absolute config path in Settings.
+        try:
+            with self._open_inbox() as inbox:
+                found = any(_ARCHIVE.fullmatch(name) for name in os.listdir(inbox))
+        except FileNotFoundError:
+            found = False
+        except OSError:
+            found = True
+        return SourceInfo("chatgpt", "ChatGPT", Path(*_INBOX), found)
+
     def detect(self) -> SourceInfo:
         return self.scan(snapshot_ids=set()).info
 

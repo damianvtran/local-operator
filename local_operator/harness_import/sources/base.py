@@ -70,6 +70,10 @@ def json_text(value: object) -> str:
 class SourceAdapter(Protocol):
     source: str
 
+    def probe(self) -> SourceInfo:
+        """Check store presence only; counts and availability require detect()."""
+        ...
+
     def detect(self) -> SourceInfo: ...
 
     def list_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]: ...

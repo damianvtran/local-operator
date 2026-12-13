@@ -339,6 +339,14 @@ class OpenCodeAdapter:
         )
         return ArchiveScan(info, rows, warnings)
 
+    def probe(self) -> SourceInfo:
+        try:
+            with self._directory():
+                detected = True
+        except OSError:
+            detected = False
+        return SourceInfo("opencode", "OpenCode", self.root, detected)
+
     def detect(self) -> SourceInfo:
         return self.scan(snapshot_ids=set()).info
 

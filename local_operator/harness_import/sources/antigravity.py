@@ -274,6 +274,12 @@ class AntigravityAdapter:
     source = _SOURCE
     label = "Antigravity"
 
+    def probe(self) -> SourceInfo:
+        detected, _ = self._discover(presence_only=True)
+        return SourceInfo(
+            _SOURCE, self.label, Path.home() / ".gemini" if detected else None, detected
+        )
+
     def detect(self) -> SourceInfo:
         detected, rows = self._discover()
         found = {row.availability for row in rows}
@@ -293,7 +299,7 @@ class AntigravityAdapter:
         _, rows = self._discover()
         return sorted(rows, key=lambda row: (-row.updated_ts, row.source_id))
 
-    def _discover(self) -> tuple[bool, list[SourceSession]]:
+    def _discover(self, *, presence_only: bool = False) -> tuple[bool, list[SourceSession]]:
         home = Path.home()
         rows: list[SourceSession] = []
         detected = False
@@ -306,6 +312,8 @@ class AntigravityAdapter:
                     store.open_source_directory(home, *components) as brain,
                     os.scandir(brain) as entries,
                 ):
+                    if presence_only:
+                        return True, []
                     detected = True
                     for entry in entries:
                         name = entry.name

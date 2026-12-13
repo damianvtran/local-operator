@@ -109,6 +109,7 @@ async def test_pi_default_root_imports_active_v3_fork_with_exact_cut(isolated, m
     scanned = {item.source: item for item in await service.sources()}
     assert scanned["pi"].detected and scanned["pi"].session_count == 2
     assert not scanned["omp"].detected and scanned["omp"].session_count == 0
+    assert not service.adapters["omp"].probe().detected
     rows = {item.source_id: item for item in await service.list_sessions("pi")}
     fork = rows["pi-fork"]
     assert fork.title == "Pi fork name" and fork.model == "pi-model"
@@ -254,6 +255,7 @@ async def test_shared_pi_default_delegates_verified_title_slot_to_omp(isolated, 
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent))
 
     service = HarnessImportService(config)
+    assert service.adapters["omp"].probe().detected
     sources = {row.source: row.session_count for row in await service.sources()}
     assert sources["pi"] == sources["omp"] == 1
     assert [s.source_id for s in await service.list_sessions("pi")] == ["pi-v3"]

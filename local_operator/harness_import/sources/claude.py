@@ -15,8 +15,11 @@ compaction ROW id; the kept window starts at the first retained message after it
 
 from __future__ import annotations
 
+import io
+import json
 import os
-from collections.abc import Iterator, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -93,19 +96,26 @@ def _plain_text(record: dict[str, Any]) -> str:
     return "\n".join(out)
 
 
-def _files(root: Path) -> list[Path]:
-    found: list[Path] = []
+def _candidates(root: Path) -> Iterator[Path]:
     projects = root / "projects"
     if projects.is_dir():
-        for path in sorted(projects.rglob("*.jsonl")):
-            if store.is_confined(projects, path):
-                found.append(path)
+        yield from projects.rglob("*.jsonl")
     jobs = root / "jobs"
     if jobs.is_dir():
-        for path in sorted(jobs.glob("*/tmp/*.jsonl")):
-            if store.is_confined(jobs, path):
-                found.append(path)
-    return found
+        yield from jobs.glob("*/tmp/*.jsonl")
+
+
+def _files(root: Path) -> list[Path]:
+    # Projects must precede jobs when merging alternate transcript copies.
+    projects, jobs = root / "projects", root / "jobs"
+    return sorted(
+        (
+            path
+            for path in _candidates(root)
+            if store.is_confined(projects if path.is_relative_to(projects) else jobs, path)
+        ),
+        key=lambda path: (path.is_relative_to(jobs), path),
+    )
 
 
 def _job_state(path: Path, root: Path) -> dict[str, Any]:
@@ -118,8 +128,6 @@ def _job_state(path: Path, root: Path) -> dict[str, Any]:
         return {}
     state_path = root / "jobs" / relative.parts[0] / "state.json"
     try:
-        import json
-
         value = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
@@ -132,6 +140,12 @@ def _record_cost(record: dict[str, Any]) -> int:
 
 def _scan_group(path: Path) -> dict[str, Any]:
     """Light scan of one file: session id, title, times, counts, cwd, model."""
+    return _summarize(store.iter_jsonl(path))
+
+
+def _summarize(
+    records: Iterator[tuple[int, dict[str, Any]]], cancelled: threading.Event | None = None
+) -> dict[str, Any]:
     info: dict[str, Any] = {
         "session_id": None,
         "titles": {},
@@ -143,7 +157,9 @@ def _scan_group(path: Path) -> dict[str, Any]:
         "model": None,
         "legacy_summaries": 0,
     }
-    for ordinal, record in store.iter_jsonl(path):
+    for ordinal, record in records:
+        if cancelled is not None and cancelled.is_set():
+            return {}
         sid = record.get("sessionId")
         if isinstance(sid, str) and sid and info["session_id"] is None:
             info["session_id"] = sid
@@ -179,7 +195,7 @@ def _scan_group(path: Path) -> dict[str, Any]:
 def _history_only(root: Path, seen: set[str]) -> list[SourceSession]:
     """Prompt-history rows with no body anywhere: listed, never imported."""
     history = root / "history.jsonl"
-    if not history.exists():
+    if not history.is_file() or not store.is_confined(root, history):
         return []
     rows: dict[str, dict[str, Any]] = {}
     for _, record in store.iter_jsonl(history):
@@ -224,40 +240,144 @@ def _unreadable(path: Path, exc: Exception) -> SourceSession:
     )
 
 
+def _stamp(stat: os.stat_result) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 class ClaudeAdapter(SourceAdapter):
     source = "claude"
     label = "Claude Code"
 
-    def detect(self) -> SourceInfo:
+    def __init__(self) -> None:
+        self._browse_lock = threading.Lock()
+        self._index: dict[Path, tuple[tuple[int, ...], bytes]] = {}
+
+    def warm_browse(self, cancelled: threading.Event) -> None:
+        """One desktop-only metadata pass; never visit history, state or memory.
+
+        Use the existing one-source read ceiling across the whole warmup. The
+        foreground walk fills any gaps and ignores files removed in the interim.
+        A user already browsing owns the index; never queue a second scan.
+        """
+        if not self._browse_lock.acquire(blocking=False):
+            return
+        try:
+            if cancelled.is_set() or self._index:
+                return
+            root = resolve_root()
+            remaining = store.MAX_SOURCE_BYTES
+            budget = store.MAX_LINE_BYTES
+            for path in _candidates(root):
+                if cancelled.is_set() or not remaining or not budget:
+                    break
+                try:
+                    # Do not follow any links or block on special files during
+                    # unsolicited work. Foreground policy remains authoritative.
+                    parts = path.relative_to(root).parts
+                    with store.open_source_file(root, *parts[:-1], name=parts[-1]) as handle:
+                        opened = os.fstat(handle.fileno())
+                        before = _stamp(opened)
+                        size = opened.st_size
+                        if size > remaining:
+                            break
+                        remaining -= size
+                        with io.TextIOWrapper(handle, encoding="utf-8", errors="replace") as text:
+                            result = _summarize(
+                                store.iter_jsonl_stream(text, max_chars=size), cancelled
+                            )
+                    if cancelled.is_set():
+                        break
+                    if _stamp(path.stat()) == before:
+                        payload = json.dumps(result).encode()
+                        budget -= len(payload) + len(bytes(path))
+                        if budget < 0:
+                            break
+                        self._index[path] = (before, payload)
+                except (ValueError, OSError):
+                    continue
+        finally:
+            self._browse_lock.release()
+
+    def browse_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
+        """Re-walk confined paths even on concurrent Refresh. Only per-file
+        metadata is reusable: job state, grouping, history-only rows and project
+        claims must reflect the current files. Preview/import always scan afresh.
+        """
+        with self._browse_lock:
+            current: dict[Path, tuple[tuple[int, ...], bytes]] = {}
+            budget = store.MAX_LINE_BYTES
+
+            def indexed(path: Path) -> dict[str, Any]:
+                nonlocal budget
+                before = _stamp(path.stat())
+                saved = self._index.get(path)
+                if saved and saved[0] == before:
+                    payload = saved[1]
+                    result = json.loads(payload)
+                else:
+                    result = _scan_group(path)
+                    if not budget or _stamp(path.stat()) != before:
+                        return result
+                    # Grouping mutates its first scan. Freeze the unmerged
+                    # summary and bound retained metadata to one line budget,
+                    # even for a store with adversarially large titles.
+                    payload = json.dumps(result).encode()
+                size = len(payload) + len(bytes(path))
+                if size <= budget:
+                    current[path] = (before, payload)
+                    budget -= size
+                return result
+
+            rows = self._list_sessions(indexed, include_subagents)
+            self._index = current
+            return rows
+
+    def probe(self) -> SourceInfo:
         root = resolve_root()
-        sessions = root / "projects"
-        jobs = root / "jobs"
-        detected = sessions.is_dir() or jobs.is_dir()
-        rows: list[SourceSession] = []
-        if detected:
-            try:
-                rows = self.list_sessions()
-            except OSError:
-                rows = []
+        # History survives transcript deletion. Its metadata-only rows should
+        # remain reachable even when the projects and jobs trees are gone.
+        detected = (
+            (root / "projects").is_dir()
+            or (root / "jobs").is_dir()
+            or (
+                (root / "history.jsonl").is_file()
+                and store.is_confined(root, root / "history.jsonl")
+            )
+        )
         return SourceInfo(
             source="claude",
             label=self.label,
             root=root,
             detected=detected,
-            session_count=len(rows),
-            availability=_worst_availability(rows),
             detail="" if detected else f"no Claude store at {root}",
             detail_key="" if detected else "claude_missing",
             detail_path="" if detected else str(root),
         )
 
+    def detect(self) -> SourceInfo:
+        info = self.probe()
+        rows: list[SourceSession] = []
+        if info.detected:
+            try:
+                rows = self.list_sessions()
+            except OSError:
+                pass
+        info.session_count = len(rows)
+        info.availability = _worst_availability(rows)
+        return info
+
     def list_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
+        return self._list_sessions(_scan_group, include_subagents)
+
+    def _list_sessions(
+        self, scan_file: Callable[[Path], dict[str, Any]], include_subagents: bool
+    ) -> list[SourceSession]:
         root = resolve_root()
         groups: dict[str, dict[str, Any]] = {}
         rows: list[SourceSession] = []
         for path in _files(root):
             try:
-                scan = _scan_group(path)
+                scan = scan_file(path)
             except (OSError, ValueError) as exc:
                 rows.append(_unreadable(path, exc))
                 continue

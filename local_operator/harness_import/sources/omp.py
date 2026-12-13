@@ -364,6 +364,26 @@ class PiFamilyAdapter:
     def _agent_dir(self) -> Path | None:
         raise NotImplementedError
 
+    def probe(self) -> SourceInfo:
+        root = self._agent_dir()
+        detected = bool(root and (root / "sessions").is_dir())
+        if detected and root is not None and self.source == "omp" and _shares_pi_sessions(root):
+            # A shared directory needs a format check, not metadata for every
+            # transcript. Stop at the first top-level header owned by omp.
+            detected = False
+            for path in _session_files(root, pi=False):
+                if _is_nested(path, root):
+                    continue
+                try:
+                    prefer_pi = len(path.relative_to(root / "sessions").parts) == 2
+                    if _read_header(path, pi=False, prefer_pi=prefer_pi) is not None:
+                        detected = True
+                        break
+                except (OSError, ValueError):
+                    detected = True  # list_sessions surfaces an unreadable row
+                    break
+        return self._info(root, detected, [])
+
     def detect(self) -> SourceInfo:
         root = self._agent_dir()
         detected = bool(root and (root / "sessions").is_dir())
@@ -376,6 +396,9 @@ class PiFamilyAdapter:
         # A shared directory alone does not prove an omp store is present.
         if detected and root is not None and self.source == "omp" and _shares_pi_sessions(root):
             detected = bool(rows)
+        return self._info(root, detected, rows)
+
+    def _info(self, root: Path | None, detected: bool, rows: list[SourceSession]) -> SourceInfo:
         return SourceInfo(
             source=self.source,
             label=self.label,

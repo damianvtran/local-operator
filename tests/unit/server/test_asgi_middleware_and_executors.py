@@ -458,8 +458,9 @@ def test_lifespan_owns_executors_and_reaps_all_pool_threads_on_exit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("desktop", [False, True])
 async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, desktop: bool
 ) -> None:
     """Wave 1 and Wave 2 wait for active paint holds and serialize on executors.background."""
     from local_operator import bytecode
@@ -502,6 +503,15 @@ async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves
         return fake_indexer
 
     loop = asyncio.get_running_loop()
+
+    def warm_imports(self: Any, stop: threading.Event) -> None:
+        assert stop is cancelled
+        events.append(("wave2:import_picker", threading.current_thread().name))
+
+    from local_operator.harness_import.service import HarnessImportService
+
+    monkeypatch.setattr(app_module, "desktop_posture", lambda: SimpleNamespace(enabled=desktop))
+    monkeypatch.setattr(HarnessImportService, "warm_browse", warm_imports)
     monkeypatch.setattr(inbox_items, "warm_shared_project_registry", fake_warm_projects)
     monkeypatch.setattr(tokens, "_ENCODING", None)
     monkeypatch.setattr(tokens, "_ENCODING_FAILED", False)
@@ -569,7 +579,7 @@ async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves
             "wave2:bytecode",
             "wave2:index_prewarm",
             "wave2:library_indexer",
-        ]
+        ] + (["wave2:import_picker"] if desktop else [])
         for label, thread_name in events:
             if label != "wave2:index_prewarm":
                 assert thread_name.startswith("lop-io-bg"), (label, thread_name)

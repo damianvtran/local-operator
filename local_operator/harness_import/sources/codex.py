@@ -294,29 +294,32 @@ class CodexAdapter(SourceAdapter):
         self.config = Path(config) if config is not None else None
         self._thread_warning = ""
 
-    def detect(self) -> SourceInfo:
+    def probe(self) -> SourceInfo:
         root = resolve_root()
         detected = root.is_dir() and (_database(root).exists() or (root / "sessions").is_dir())
-        rows: list[SourceSession] = []
-        if detected:
-            try:
-                rows = self.list_sessions()
-            except (OSError, sqlite3.Error):
-                rows = []
-        detail = "" if detected else f"no Codex store at {root}"
-        if detected and not rows and self._thread_warning:
-            detail = self._thread_warning
         return SourceInfo(
             source="codex",
             label=self.label,
             root=root,
             detected=detected,
-            session_count=len(rows),
-            availability=_worst_availability(rows),
-            detail=detail,
+            detail="" if detected else f"no Codex store at {root}",
             detail_key="" if detected else "codex_missing",
             detail_path="" if detected else str(root),
         )
+
+    def detect(self) -> SourceInfo:
+        info = self.probe()
+        rows: list[SourceSession] = []
+        if info.detected:
+            try:
+                rows = self.list_sessions()
+            except (OSError, sqlite3.Error):
+                pass
+            if not rows and self._thread_warning:
+                info.detail = self._thread_warning
+        info.session_count = len(rows)
+        info.availability = _worst_availability(rows)
+        return info
 
     def _threads(self) -> tuple[list[dict[str, Any]], str]:
         self._thread_warning = ""

@@ -335,6 +335,14 @@ async def _boot_warmup_coordinator(
             if cancelled.is_set():
                 return
             await run_background(executors, _start_library_indexer)
+            # Only a managed desktop will open the import picker. Keep this
+            # one-shot, read-only metadata warm off standalone/TUI daemons and
+            # behind first paint. The lifetime event stops it during shutdown.
+            if not cancelled.is_set() and desktop_posture().enabled:
+                await _wait_for_paint_clear(paint_cap)
+                if not cancelled.is_set():
+                    service = desktop_imports.service_for_app(app, config_dir)
+                    await run_background(executors, service.warm_browse, cancelled)
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
@@ -1127,6 +1135,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             except Exception:  # noqa: BLE001 — teardown of a derived index never raises
                 logger.debug("library indexer stop failed at shutdown", exc_info=True)
         app.state.library_indexer = None
+        app.state.harness_import_service = None
         # The record outlives nothing: it is removed here, LAST, and under
         # `finally:` so that no exit path can leave a file behind claiming a
         # live daemon at a port nothing listens on. The heartbeat keeps running

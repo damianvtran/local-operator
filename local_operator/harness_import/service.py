@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 import shutil
 import threading
@@ -65,9 +66,8 @@ from local_operator.session.transcript import ENTRY_COMPACTION, Transcript
 BATCH_ROWS = 200
 BATCH_BYTES = 4 * 1024 * 1024
 TITLE_MAX = 120
-#: Source discovery parses every listing once; the Settings page polls it. A
-#: short cache keeps a repeat call cheap without making an import decision on
-#: stale counts for long.
+#: Only legacy counted discovery uses this cache. Desktop presence probes and
+#: selected-source listings recheck the filesystem on every request.
 SOURCE_CACHE_SECONDS = 30.0
 
 
@@ -99,22 +99,43 @@ class HarnessImportService:
         self._cancel = threading.Event()
         self._lock = store.ImportLock(self.config)
         self._sources_cache: tuple[float, list[SourceInfo]] | None = None
+        self._sources_lock = threading.Lock()
 
     # -- discovery ----------------------------------------------------------
 
-    async def sources(self) -> list[SourceInfo]:
-        def detect() -> list[SourceInfo]:
-            now = time.monotonic()
-            if (
-                self._sources_cache is not None
-                and now - self._sources_cache[0] < SOURCE_CACHE_SECONDS
-            ):
-                return list(self._sources_cache[1])
-            rows = [adapter.detect() for adapter in self.adapters.values()]
-            self._sources_cache = (now, rows)
-            return list(rows)
+    def warm_browse(self, cancelled: threading.Event) -> None:
+        # The desktop picks the first detected source. Warm just the leading
+        # adapter's bounded metadata index, never staged exports or memory.
+        adapter = self.adapters.get("claude")
+        if isinstance(adapter, ClaudeAdapter):
+            adapter.warm_browse(cancelled)
 
-        return await asyncio.to_thread(detect)
+    async def sources(self, *, presence_only: bool = False) -> list[SourceInfo]:
+        def discover() -> list[SourceInfo]:
+            rows: list[SourceInfo] = []
+            for adapter in self.adapters.values():
+                try:
+                    rows.append(adapter.probe() if presence_only else adapter.detect())
+                except Exception as exc:
+                    # One broken store must not hide the rest. A parser error
+                    # can contain private source text, so log only its type.
+                    logging.getLogger(__name__).warning(
+                        "Import discovery failed for %s (%s)", adapter.source, type(exc).__name__
+                    )
+            return rows
+
+        def counted() -> list[SourceInfo]:
+            with self._sources_lock:
+                cached = self._sources_cache
+                if cached is not None and time.monotonic() - cached[0] < SOURCE_CACHE_SECONDS:
+                    return list(cached[1])
+                rows = discover()
+                if len(rows) == len(self.adapters):
+                    self._sources_cache = (time.monotonic(), rows)
+                return list(rows)
+
+        # A concurrent counted scan must never delay the Settings selector.
+        return await asyncio.to_thread(discover if presence_only else counted)
 
     async def browse_sessions(self, source: str) -> tuple[list[SourceSession], list[ImportWarning]]:
         """Give the terminal the staged ChatGPT rows and warnings from one scan."""
@@ -126,11 +147,15 @@ class HarnessImportService:
         return await self.list_sessions(source), []
 
     async def list_sessions(
-        self, source: str, *, include_subagents: bool = False
+        self, source: str, *, include_subagents: bool = False, browse: bool = False
     ) -> list[SourceSession]:
         adapter = self.adapters.get(source)
         if adapter is None:
             raise ValueError(f"unknown import source: {source}")
+        if browse and isinstance(adapter, ClaudeAdapter):
+            return await asyncio.to_thread(
+                adapter.browse_sessions, include_subagents=include_subagents
+            )
         if isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
             # This metadata-only shortcut bypasses the adapter's listing filter.

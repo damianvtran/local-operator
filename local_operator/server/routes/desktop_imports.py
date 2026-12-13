@@ -13,14 +13,20 @@ than interleaving two writers.
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_operator.harness_import.jobs import JOBS, ImportJob, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService
-from local_operator.harness_import.types import ImportRequest
+from local_operator.harness_import.types import (
+    ImportRequest,
+    display_sessions,
+    display_sources,
+)
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
@@ -85,27 +91,32 @@ def _job_payload(job: ImportJob) -> dict[str, Any]:
     return JOBS.payload(job, localized=True)
 
 
-def service_for(request: Request) -> HarnessImportService:
-    existing = getattr(request.app.state, "harness_import_service", None)
-    if existing is not None:
+def service_for_app(app: FastAPI, config: Path) -> HarnessImportService:
+    # Both the boot coordinator and routes run this on the event loop. Install
+    # exactly one index before dispatching blocking work to a worker thread.
+    existing = getattr(app.state, "harness_import_service", None)
+    if existing is not None and existing.config == config:
         return existing
-    manager = get_config_manager(request)
-    service = HarnessImportService(manager.config_dir)
-    request.app.state.harness_import_service = service
+    service = HarnessImportService(config)
+    app.state.harness_import_service = service
     return service
 
 
+def service_for(request: Request) -> HarnessImportService:
+    return service_for_app(request.app, get_config_manager(request).config_dir)
+
+
 @router.get("/sources")
-async def import_sources(request: Request) -> CRUDResponse[Any]:
+async def import_sources(request: Request, presence_only: bool = False) -> CRUDResponse[Any]:
     service = service_for(request)
-    sources = await service.sources()
+    sources = await service.sources(presence_only=presence_only)
     return CRUDResponse(
         status=200,
         message="Import sources.",
-        # ``localized``: the desktop prints ``detail`` verbatim, so it must already
-        # be in the user's language (the English sentence stays on the model tool).
         result={
-            "sources": [info.to_dict(localized=True) for info in sources],
+            "sources": await asyncio.to_thread(
+                display_sources, sources, presence_only=presence_only
+            ),
             "supports_source_scoped_batches": True,
         },
     )
@@ -120,11 +131,11 @@ async def import_sessions(
     service = service_for(request)
     if source not in service.adapters:
         raise HTTPException(status_code=404, detail=f"unknown import source: {source}")
-    sessions = await service.list_sessions(source, include_subagents=include_subagents)
+    sessions = await service.list_sessions(source, include_subagents=include_subagents, browse=True)
     return CRUDResponse(
         status=200,
         message="Import sessions.",
-        result={"sessions": [session.to_dict(localized=True) for session in sessions]},
+        result={"sessions": await asyncio.to_thread(display_sessions, sessions)},
     )
 
 
