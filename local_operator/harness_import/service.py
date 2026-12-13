@@ -43,6 +43,7 @@ from local_operator.harness_import.sources.base import (
 )
 from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.codex import CodexAdapter
+from local_operator.harness_import.sources.grokbot import snapshot_label
 from local_operator.harness_import.sources.omp import PiFamilyAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
@@ -141,9 +142,9 @@ class HarnessImportService:
         return await asyncio.to_thread(presence if presence_only else counted)
 
     async def browse_sessions(self, source: str) -> tuple[list[SourceSession], list[ImportWarning]]:
-        """Give the terminal the staged ChatGPT rows and warnings from one scan."""
+        """Give the terminal archive rows and empty-inventory diagnostics from one scan."""
         adapter = self.adapters.get(source)
-        if source == "chatgpt" and isinstance(adapter, SnapshotSourceAdapter):
+        if source in ("chatgpt", "grokbot") and isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
             return scan.sessions, scan.warnings
         # Preserve the ordinary listing policy for all other adapters.
@@ -190,6 +191,7 @@ class HarnessImportService:
         discovered: dict[str, SourceInfo] | None = None,
     ) -> list[tuple[SourceAdapter, SourceSession]]:
         selected: list[tuple[SourceAdapter, SourceSession]] = []
+        scoped_warnings: list[ImportWarning] = []
         names = request.sources or list(self.adapters if request.all else request.session_ids)
         for name in dict.fromkeys(names):
             wanted = request.session_ids.get(name, [])
@@ -210,7 +212,13 @@ class HarnessImportService:
                     for session in scan.sessions
                     if request.include_subagents or session.kind != "subagent"
                 ]
-                warnings.extend(scan.warnings)
+                # A snapshot scan inventories every row. Only report per-session
+                # counts for the final selection; retain archive-wide diagnostics.
+                for warning in scan.warnings:
+                    if name == "grokbot" and warning.session_id:
+                        scoped_warnings.append(warning)
+                    else:
+                        warnings.append(warning)
                 if discovered is not None:
                     discovered[name] = scan.info
             else:
@@ -229,7 +237,8 @@ class HarnessImportService:
                         # Both the structured warning and its diagnostic keep
                         # the source: two adapters can report the same ID.
                         code = "session_not_found"
-                        warnings.append(ImportWarning(name, sid, code, f"{name}:{sid} ({code})"))
+                        label = snapshot_label(sid) if name == "grokbot" else f"{name}:{sid}"
+                        warnings.append(ImportWarning(name, sid, code, f"{label} ({code})"))
             selected.extend((adapter, session) for session in sessions)
         # Same source session selected twice in one job: one target, one row set.
         deduped: dict[tuple[str, str], tuple[SourceAdapter, SourceSession]] = {}
@@ -240,6 +249,25 @@ class HarnessImportService:
         )
         if request.max_sessions is not None:
             ordered = ordered[: max(0, request.max_sessions)]
+        if scoped_warnings:
+            cohort = {(a.source, s.source_id): s for a, s in ordered}
+            caveat: ImportWarning | None = None
+            for warning in scoped_warnings:
+                session = cohort.get((warning.source, warning.session_id))
+                if session is None:
+                    continue
+                if warning.code == "grokbot_snapshot":
+                    # A standalone listing needs the caveat on each window. Lift
+                    # it only here, after selection: an archive-level warning at
+                    # scan time would signal an incomplete discovery inventory.
+                    session.warnings = [
+                        message for message in session.warnings if message != warning.message
+                    ]
+                    caveat = ImportWarning(warning.source, "", warning.code, warning.message)
+                else:
+                    warnings.append(warning)
+            if caveat:
+                warnings.insert(0, caveat)
         return ordered
 
     # -- preview ------------------------------------------------------------
@@ -412,7 +440,14 @@ class HarnessImportService:
                     # Full paths, internal digests and staged text stay private.
                     message = ImportDiagnostic(
                         "Staged conversation changed since preview; preview it again.",
-                        partial(_import_details.chatgpt_archive_changed, file=session.source_id),
+                        partial(
+                            _import_details.chatgpt_archive_changed,
+                            file=(
+                                snapshot_label(session.source_id)
+                                if adapter.source == "grokbot"
+                                else session.source_id
+                            ),
+                        ),
                     )
                     outcome = SessionResult(
                         source=adapter.source,
