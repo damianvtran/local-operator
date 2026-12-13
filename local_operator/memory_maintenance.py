@@ -70,6 +70,12 @@ logger = logging.getLogger(__name__)
 #: so a fact the session keeps re-capturing stays alive while the session works.
 CAPTURE_TTL_S = 14 * 86400
 
+#: Shorter TTL for local-origin unreviewed captures whose session directory no
+#: longer exists on disk (e.g. retention-reaped sessions). 3 days leaves
+#: comfortable grace for a recent session move while draining orphaned captures
+#: ~5x faster than the 14-day live-session TTL.
+ORPHAN_CAPTURE_TTL_S = 3 * 86400
+
 #: Minimum spacing between two passes, measured from the later of the newest
 #: ``journal_prune`` row (an operator pass counts) and this module's stamp file.
 #: The stamp is what stops a below-threshold store being re-probed every tick.
@@ -86,6 +92,10 @@ ATTEMPT_BACKOFF_S = 3600
 
 #: Compaction thresholds (design B1). Any one fires the plan.
 RECLAIMABLE_OPS_THRESHOLD = 5000
+#: Aged session tombstones (> ``TOMBSTONE_GC_AGE_S``) needed to fire compaction
+#: on tombstone accumulation alone, avoiding spurious 6h plans when all
+#: tombstones are still younger than the 30-day GC horizon.
+AGED_TOMBSTONE_THRESHOLD = 500
 PAGE_CAP_FRACTION = 0.5
 FREELIST_FRACTION = 0.25
 
@@ -114,20 +124,29 @@ LOCK_NAME = ".compact.lock"
 STAMP_NAME = ".compact.stamp"
 ATTEMPT_NAME = ".compact.attempt"
 
-#: Captured candidates whose deadline has passed. ``expires_at`` when stamped,
-#: else the legacy deadline derived from the row's own time (see module doc).
+#: Captured candidates whose deadline has passed OR whose age has crossed the
+#: shorter :data:`ORPHAN_CAPTURE_TTL_S` (checked against local-origin & missing
+#: directory in :func:`_expirable`). ``expires_at`` when stamped, else the
+#: legacy deadline derived from the row's own time (see module doc).
 #: ``source.session = owner`` mirrors ``memory.unreviewed_capture``: a capture
 #: moved into another session is deliberate. No LIMIT here: ``current`` holds
-#: only ``heads[0]``, so :func:`_expirable` filters (this host's sessions, one
-#: head) BEFORE a row takes a slot in :data:`EXPIRE_LIMIT`.
+#: only ``heads[0]``, so :func:`_expirable` filters (this host's sessions,
+#: orphan eligibility, one head) BEFORE a row takes a slot in :data:`EXPIRE_LIMIT`.
 _EXPIRED_SQL = (
-    "SELECT entity_id, owner, op_id FROM current "
+    "SELECT entity_id, owner, op_id, "
+    "coalesce(json_extract(fact,'$.expires_at'), "
+    "coalesce(json_extract(fact,'$.source_time'), json_extract(fact,'$.created_at')) + ?), "
+    "coalesce(json_extract(fact,'$.source_time'), json_extract(fact,'$.created_at')) "
+    "FROM current "
     "WHERE scope='session' "
     "AND json_extract(fact,'$.source.session')=owner "
     "AND json_extract(fact,'$.source.author')=? "
     "AND json_extract(fact,'$.status')='candidate' "
-    "AND coalesce(json_extract(fact,'$.expires_at'), "
+    "AND ("
+    "coalesce(json_extract(fact,'$.expires_at'), "
     "coalesce(json_extract(fact,'$.source_time'), json_extract(fact,'$.created_at')) + ?) <= ? "
+    "OR coalesce(json_extract(fact,'$.source_time'), json_extract(fact,'$.created_at')) + ? <= ?"
+    ") "
     "ORDER BY owner, entity_id"
 )
 
@@ -238,14 +257,17 @@ def _last_pass(db: sqlite3.Connection, root: Path) -> float:
     return max(pruned, stamped)
 
 
-def probe(config_dir: Path) -> dict[str, Any]:
+def probe(config_dir: Path, *, now: float | None = None) -> dict[str, Any]:
     """The cheap, read-only trigger reading. ~20 ms on a 75 MB store.
 
     ``reclaimable`` is ``count(ops) - count(DISTINCT entity_id)``: every op
     beyond one per entity, answered from the ``ops_entity`` index. It is an
     UPPER bound on what the plan drops (a live conflict keeps every head, a pin
     keeps its op) — measured equal to the plan's 22,906 on the operator's
-    store. The exact number is recomputed by ``journal_plan`` inside the pass;
+    store. ``aged_tombstones`` counts session tombstones past
+    ``TOMBSTONE_GC_AGE_S`` so compaction triggers to drain GC-eligible
+    tombstones without firing spurious 6h plans when all tombstones are recent.
+    The exact number is recomputed by ``journal_plan`` inside the pass;
     this only decides whether that 0.7 s / 212 MB plan is worth running. A
     write-path ``meta`` counter was the alternative and was rejected: it needs
     increments in ``apply_ops`` and capture and can drift, while this read
@@ -254,6 +276,7 @@ def probe(config_dir: Path) -> dict[str, Any]:
     from local_operator.memory import (
         CAP_PAGE_SIZE,
         MAX_DB_BYTES,
+        TOMBSTONE_GC_AGE_S,
         MemoryIdentity,
         MemoryStore,
     )
@@ -261,10 +284,19 @@ def probe(config_dir: Path) -> dict[str, Any]:
     store = MemoryStore(config_dir, MemoryIdentity())
     if not store.path.exists():
         return {"exists": False}
+    clock = time.time() if now is None else now
+    cutoff_ms = (clock - TOMBSTONE_GC_AGE_S) * 1000.0
     with store._reader() as db:
         reclaimable = int(
             db.execute(
                 "SELECT (SELECT count(*) FROM ops) - (SELECT count(DISTINCT entity_id) FROM ops)"
+            ).fetchone()[0]
+        )
+        aged_tombstones = int(
+            db.execute(
+                "SELECT count(*) FROM ops WHERE scope='session' AND kind='tombstone' "
+                "AND CAST(json_extract(data,'$.hlc[0]') AS REAL) <= ?",
+                (cutoff_ms,),
             ).fetchone()[0]
         )
         pages = int(db.execute("PRAGMA page_count").fetchone()[0])
@@ -274,6 +306,8 @@ def probe(config_dir: Path) -> dict[str, Any]:
     reasons = []
     if reclaimable >= RECLAIMABLE_OPS_THRESHOLD:
         reasons.append("reclaimable")
+    if aged_tombstones >= AGED_TOMBSTONE_THRESHOLD:
+        reasons.append("tombstones")
     if pages >= cap_pages * PAGE_CAP_FRACTION:
         reasons.append("page-cap")
     if pages and free >= pages * FREELIST_FRACTION:
@@ -281,6 +315,7 @@ def probe(config_dir: Path) -> dict[str, Any]:
     return {
         "exists": True,
         "reclaimable": reclaimable,
+        "aged_tombstones": aged_tombstones,
         "pages": pages,
         "freelist": free,
         "cap_pages": cap_pages,
@@ -329,15 +364,27 @@ def _expirable(store: Any, db: sqlite3.Connection, now: float) -> list[tuple[str
     origin = row[0] if row else None
     local: dict[str, bool] = {}
     out: list[tuple[str, str, str]] = []
-    for entity, owner, op_id in db.execute(_EXPIRED_SQL, (CAPTURE_AUTHOR, CAPTURE_TTL_S, now)):
+    for entity, owner, op_id, deadline, stamp in db.execute(
+        _EXPIRED_SQL,
+        (CAPTURE_TTL_S, CAPTURE_AUTHOR, CAPTURE_TTL_S, now, ORPHAN_CAPTURE_TTL_S, now),
+    ):
+        normal_expired = deadline is not None and deadline <= now
+        if owner not in local:
+            directory = store._session_directory(owner, db)
+            local[owner] = directory is not None and directory.is_dir()
+        if not normal_expired:
+            # Shorter orphan TTL applies ONLY when the session directory is gone
+            # locally; live sessions always retain the full CAPTURE_TTL_S.
+            if local[owner]:
+                continue
+            if stamp is None or stamp + ORPHAN_CAPTURE_TTL_S > now:
+                continue
         ops = store._ops(db, entity)
         heads = store._heads(ops)
         if any(op["kind"] == "tombstone" for op in ops) or len(heads) != 1:
             continue
         if heads[0]["origin_device"] != origin:
-            if owner not in local:
-                local[owner] = store._session_directory(owner, db) is not None
-            if not local[owner]:
+            if not normal_expired or not local[owner]:
                 continue
         out.append((entity, owner, op_id))
         if len(out) >= EXPIRE_LIMIT:
@@ -357,7 +404,7 @@ def _run(config_dir: Path, now: float, deadline: float, report: dict[str, Any]) 
     budget = min(deadline, started + EXPIRE_BUDGET_S)
     report["expired"] = _forget(config_dir, expired, budget, "expired") if expired else 0
     report["expiry_seconds"] = round(time.monotonic() - started, 3)
-    reading = probe(config_dir)
+    reading = probe(config_dir, now=now)
     report["probe"] = reading
     if not reading.get("triggers") and not report["expired"]:
         # Below every threshold: nothing was done, so no stamp either — the

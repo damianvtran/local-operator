@@ -623,7 +623,9 @@ def _sync(source: MemoryStore, target: MemoryStore, exclude: str) -> None:
     target.apply_ops(ops, origins={origin for origin, _ in rows})
 
 
-def _two_hosts(tmp_path: Path, *, b_has_session_dir: bool) -> tuple[MemoryStore, MemoryStore]:
+def _two_hosts(
+    tmp_path: Path, *, b_has_session_dir: bool
+) -> tuple[MemoryStore, MemoryStore, float]:
     session = "a" * 12
     host_a = _store(tmp_path / "a", session)
     host_b = MemoryStore(
@@ -632,24 +634,26 @@ def _two_hosts(tmp_path: Path, *, b_has_session_dir: bool) -> tuple[MemoryStore,
         tmp_path / "b" / "sessions" / session,
         origin="device-b",
     )
-    old = time.time() - 15 * DAY
-    _capture(host_a, "m1", "Standing goal of the long lane", old)
+    # Sync while live so ingress does not drop it as an already-expired capture;
+    # callers then advance the clock past CAPTURE_TTL_S (15d).
+    born = time.time()
+    _capture(host_a, "m1", "Standing goal of the long lane", born)
     if b_has_session_dir:
         (tmp_path / "b" / "sessions" / session).mkdir(parents=True)
     _sync(host_a, host_b, exclude="none")
     assert "Standing goal of the long lane" in _facts(tmp_path / "b")
-    return host_a, host_b
+    return host_a, host_b, born + 15 * DAY
 
 
 def test_a_peers_expiry_syncs_back_and_the_capturing_host_can_recapture(tmp_path: Path) -> None:
     """M3-r2: B (which also holds the session) expires; A applies B's tombstone and
     must still be able to re-learn the text when the session resumes."""
-    host_a, host_b = _two_hosts(tmp_path, b_has_session_dir=True)
-    assert mm.run_pass(tmp_path / "b")["expired"] == 1
+    host_a, host_b, later = _two_hosts(tmp_path, b_has_session_dir=True)
+    assert mm.run_pass(tmp_path / "b", now=later)["expired"] == 1
     _sync(host_b, host_a, exclude="device-a")
     assert _facts(tmp_path / "a") == {}
 
-    now = time.time()
+    now = later + 60
     _capture(host_a, "m2", "Standing goal of the long lane", now)
     assert set(_facts(tmp_path / "a")) == {"Standing goal of the long lane"}
     assert _store(tmp_path / "a").search("Standing goal long lane")
@@ -666,17 +670,17 @@ def test_a_peers_expiry_syncs_back_and_the_capturing_host_can_recapture(tmp_path
 
 def test_a_peer_never_expires_a_session_whose_directory_it_does_not_hold(tmp_path: Path) -> None:
     """M3-r2: only the host holding the session directory decides its expiry."""
-    _two_hosts(tmp_path, b_has_session_dir=False)
-    report = mm.run_pass(tmp_path / "b")
+    _, _, later = _two_hosts(tmp_path, b_has_session_dir=False)
+    report = mm.run_pass(tmp_path / "b", now=later)
     assert report["expired"] == 0
     assert "Standing goal of the long lane" in _facts(tmp_path / "b")
     # ...while the owning host does expire it.
-    assert mm.run_pass(tmp_path / "a")["expired"] == 1
+    assert mm.run_pass(tmp_path / "a", now=later)["expired"] == 1
 
 
 def test_a_synced_deliberate_forget_still_keeps_the_text_out(tmp_path: Path) -> None:
     """M3-r2 control: a peer's EXPLICIT forget arriving by sync stays final."""
-    host_a, host_b = _two_hosts(tmp_path, b_has_session_dir=True)
+    host_a, host_b, _ = _two_hosts(tmp_path, b_has_session_dir=True)
     db = sqlite3.connect(host_b.path)
     entity, version = db.execute("SELECT entity_id, op_id FROM current").fetchone()
     db.close()
@@ -759,8 +763,8 @@ def test_a_peer_that_neither_holds_the_session_nor_wrote_the_capture_never_expir
     tmp_path: Path,
 ) -> None:
     """M1-r3 control: the origin rule widens expiry only to the WRITER."""
-    _, host_b = _two_hosts(tmp_path, b_has_session_dir=False)
-    report = mm.run_pass(tmp_path / "b")
+    _, host_b, later = _two_hosts(tmp_path, b_has_session_dir=False)
+    report = mm.run_pass(tmp_path / "b", now=later)
     assert report["expired"] == 0
     assert "Standing goal of the long lane" in _facts(tmp_path / "b")
 
@@ -816,7 +820,7 @@ def test_eviction_and_expiry_tombstones_are_never_mistaken_for_each_other(
     _capture(
         store, "stale", "Newer capture that will merely expire later on", time.time() - 15 * DAY
     )
-    monkeypatch.setattr(memory_capture, "CAPTURE_SESSION_TOKENS", 20)
+    monkeypatch.setattr(memory_capture, "CAPTURE_SESSION_TOKENS", 10)
     _capture(store, "m2", "Live capture that makes the budget bind", live + 30)
     assert memory_capture.capture_status(store)["evicted"] == 1
     db = sqlite3.connect(tmp_path / "memory" / "memory.db")
@@ -906,3 +910,71 @@ def test_stale_ids_alone_do_not_force_a_full_resend(tmp_path: Path, monkeypatch)
     dead = [f"op-compaction-deleted-{n}" for n in range(5)]
     net._save_legacy_pending(store, "peer-legacy", [*dead, *held], False)
     assert net.legacy_pending(store, "peer-legacy") == {"ids": held, "overflow": False}
+
+
+def test_orphan_capture_expires_after_3_days_while_live_and_remote_stay(tmp_path: Path) -> None:
+    import shutil
+
+    now = time.time()
+    # Production-shaped stores (no ``origin=`` override) so ``meta['origin']``
+    # holds this host's minted device id, matching what ``_expirable`` compares.
+    gone_old = MemoryStore(tmp_path, MemoryIdentity("1" * 12), tmp_path / "sessions" / ("1" * 12))
+    _capture(gone_old, "m1", "Orphan capture older than 3 days", now - 4 * DAY)
+    shutil.rmtree(tmp_path / "sessions" / ("1" * 12))
+
+    gone_fresh = MemoryStore(tmp_path, MemoryIdentity("2" * 12), tmp_path / "sessions" / ("2" * 12))
+    _capture(gone_fresh, "m1", "Orphan capture inside 3 day grace", now - 2 * DAY)
+    shutil.rmtree(tmp_path / "sessions" / ("2" * 12))
+
+    live_session = MemoryStore(
+        tmp_path, MemoryIdentity("3" * 12), tmp_path / "sessions" / ("3" * 12)
+    )
+    _capture(live_session, "m1", "Live session capture 4 days old", now - 4 * DAY)
+
+    # Remote-origin capture 4 days old whose session dir is absent locally stays untouched.
+    remote = MemoryStore(
+        tmp_path / "remote",
+        MemoryIdentity("4" * 12),
+        tmp_path / "remote" / "sessions" / ("4" * 12),
+        origin="device-remote",
+    )
+    _capture(remote, "m1", "Remote origin capture 4 days old", now - 4 * DAY)
+    _sync(remote, live_session, exclude="none")
+
+    report = mm.run_pass(tmp_path, now=now)
+    assert report["expired"] == 1
+    facts = _facts(tmp_path)
+    assert "Orphan capture older than 3 days" not in facts
+    assert "Orphan capture inside 3 day grace" in facts
+    assert "Live session capture 4 days old" in facts
+    assert "Remote origin capture 4 days old" in facts
+
+
+def test_probe_triggers_tombstones_only_for_aged_session_tombstones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.memory import TOMBSTONE_GC_AGE_S, is_session_deleted_tombstone
+
+    monkeypatch.setattr(mm, "AGED_TOMBSTONE_THRESHOLD", 3)
+    store = _store(tmp_path)
+    now = time.time()
+    for n in range(3):
+        _capture(store, f"m{n}", f"Capture to session-delete number {n}", now)
+    assert mm.forget_session_captures(tmp_path, "a" * 12) == 3
+    # Verify deterministic session-deleted tombstone IDs were minted.
+    db = sqlite3.connect(tmp_path / "memory" / "memory.db")
+    try:
+        tombs = [
+            json.loads(row[0]) for row in db.execute("SELECT data FROM ops WHERE kind='tombstone'")
+        ]
+    finally:
+        db.close()
+    assert len(tombs) == 3 and all(is_session_deleted_tombstone(op) for op in tombs)
+    # Fresh tombstones (<30d) must NOT trigger compaction.
+    reading = mm.probe(tmp_path, now=now)
+    assert reading["aged_tombstones"] == 0
+    assert "tombstones" not in reading["triggers"]
+    # Past 30d they trigger ``tombstones``.
+    aged_reading = mm.probe(tmp_path, now=now + TOMBSTONE_GC_AGE_S + 60)
+    assert aged_reading["aged_tombstones"] == 3
+    assert "tombstones" in aged_reading["triggers"]

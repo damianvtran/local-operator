@@ -175,7 +175,7 @@ def test_full_store_status_says_so_plainly_and_offers_the_way_out(tmp_path, monk
     # The exact contradiction the defect reported: the TOKEN quota is empty of
     # use while the byte cap refuses writes. Both must be on the page.
     assert usage["active_tokens"] == 0
-    assert "Quota: global 0/16000" in text
+    assert f"Quota: global 0/{memory.GLOBAL_TOKENS}" in text
     assert "Store FULL" in text
     flat = unwrapped(text)
     assert "writes that need a new page are refused until space is freed" in flat
@@ -451,3 +451,20 @@ def test_a_store_at_the_old_bound_gains_headroom_on_reopen_and_grows_to_the_new_
     message = str(refused_at_new.value)
     assert "Memory store is full" in message and "has reached its" in message
     assert human_bytes(new_cap_pages * CAP_PAGE_SIZE) in message
+
+
+def test_unmigrated_full_store_opens_cleanly_so_status_and_recovery_work(tmp_path, monkeypatch):
+    """A pre-migration store already at ``max_page_count`` must not fail on open."""
+    monkeypatch.setattr(memory, "MAX_DB_BYTES", 4096 * 32)
+    store, identity = make_store(tmp_path)
+    store.put("global", {"title": "Pre-full", "body": "Fact stored before byte cap."})
+    with store.connection() as db:
+        db.execute("DELETE FROM meta WHERE key='token_accounting'")
+        db.commit()
+        fill_meta_to_page_cap(db)
+        assert db.execute("PRAGMA page_count").fetchone()[0] == 32
+        assert db.execute("PRAGMA freelist_count").fetchone()[0] == 0
+
+    # Status must succeed even though the DB is full and unmigrated.
+    usage, _text = status(tmp_path, identity)
+    assert usage["storage_full"] is True

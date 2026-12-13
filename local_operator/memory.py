@@ -115,24 +115,27 @@ def legacy_log_note(count: int) -> str:
     )
 
 
-#: Token caps per scope. One authority: the write gate (``_quota``), the move
-#: destination check, the warning state and inventory/status all read these, so
-#: a reported headroom cannot disagree with the number a write is refused on.
-#: Global is the shared bank everyone reads; every other scope is per-owner.
-#: Deliberately still 16,000. The global bank filled to 99% with MISROUTED work
-#: state (fixed by session-default routing and `lop memory triage`, which takes the
-#: live bank to ~9.5k), not with demand. A raise is deferred, not rejected: the
-#: RECEIVER enforces the sender's quota on apply (``apply_ops`` -> ``_quota``), so a
-#: sender with a bigger cap would make every un-updated peer refuse the batch that
-#: crosses 16,000 and stall its whole stream behind it. Raise it only once receivers
-#: stop enforcing the sender's quota on apply, or once the fleet has updated.
-GLOBAL_TOKENS = 16000
+#: Token caps per scope in CONTENT tokens (``fact_tokens``). One authority:
+#: the write gate (``_quota``), the move destination check, the warning state
+#: and inventory/status all read these, so a reported headroom cannot disagree
+#: with the number a write is refused on. Global is the shared bank everyone
+#: reads; every other scope is per-owner.
+#:
+#: Replicated peer sync (``apply_ops(origins=...)``) no longer enforces token
+#: quotas on ingress (``memory-quota-v2``), preventing dual-95% sync deadlocks
+#: and mixed-cap stalls; local writes still enforce these caps strictly.
+GLOBAL_TOKENS = 24000
 OWNER_TOKENS = 50000
 #: Percent thresholds that warn ONCE on the write that crosses them, highest
 #: first: a write jumping straight past both reports the endangering one.
 WARNING_THRESHOLDS = (90, 80)
-RECALL_TOKENS = 1200
-RECALL_HARD_TOKENS = 2000
+RECALL_TOKENS = 1600
+RECALL_HARD_TOKENS = 3200
+#: Minimum age before an automatic capture-lifecycle tombstone may be garbage-
+#: collected by journal compaction. Strictly greater than ``2 * CAPTURE_TTL_S``
+#: (28d) so any late-arriving capture put from an offline peer is guaranteed
+#: past its deadline and dropped on arrival in ``apply_ops`` (zero resurrection).
+TOMBSTONE_GC_AGE_S = 30 * 86400
 #: Hard cap on the main database file, enforced as ``max_page_count`` in
 #: :meth:`MemoryStore.connection`. Reaching it makes SQLite refuse a write with
 #: SQLITE_FULL instead of growing the file. This is a SEPARATE budget from the
@@ -1298,7 +1301,19 @@ def _is_attachment_reference(word: str, rule: str) -> bool:
     if not _ATTACHMENT_BLOB.match(path.name):
         return False
     store = attachments_dir()
-    return any(str(path.parent) == str(root) for root in {str(store), os.path.realpath(store)})
+    if any(str(path.parent) == str(root) for root in {str(store), os.path.realpath(store)}):
+        return True
+    # Cross-host attachment reference (e.g. macOS <-> Linux): allow direct children
+    # of ``.../.local-operator/attachments/<digest>.<ext>`` provided no other
+    # sensitive ancestor or nested ``.local-operator`` sits above it.
+    parts = [part.casefold() for part in path.parent.parts if part not in ("/", "\\", "")]
+    if (
+        len(parts) >= 2
+        and tuple(parts[-2:]) == (".local-operator", "attachments")
+        and parts.count(".local-operator") == 1
+    ):
+        return not is_sensitive(path.parent.parent.parent / "x")
+    return False
 
 
 def origin_label(fact: dict[str, Any]) -> str:
@@ -1442,6 +1457,74 @@ def is_expiry_tombstone(op: dict[str, Any]) -> bool:
         and len(op.get("parents") or []) == 1
         and op.get("op_id")
         == expiry_tombstone_id(op["entity_id"], op["parents"][0], op["origin_device"])
+    )
+
+
+def session_deleted_tombstone_id(entity: str, parent: str, origin: str) -> str:
+    """The op id a session-deleted capture tombstone carries (wire-compatible, self-proving)."""
+    return hashlib.sha256(
+        f"capture-session-deleted|{entity}|{parent}|{origin}".encode()
+    ).hexdigest()
+
+
+def is_session_deleted_tombstone(op: dict[str, Any]) -> bool:
+    """Whether ``op`` is a tombstone written for a deleted session's unreviewed captures."""
+    return (
+        op.get("kind") == "tombstone"
+        and len(op.get("parents") or []) == 1
+        and op.get("op_id")
+        == session_deleted_tombstone_id(op["entity_id"], op["parents"][0], op["origin_device"])
+    )
+
+
+_SHA64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def is_eviction_tombstone(op: dict[str, Any]) -> bool:
+    """Whether ``op`` is a capture-budget eviction tombstone from ``memory_capture._evict``.
+
+    Deliberate forgets mint a UUIDv7 ``op_id`` (36 chars with hyphens), promoted
+    session tombstones carry >=2 parents, and expiry/session-deleted tombstones
+    carry their own self-proving hashes. A 1-parent session tombstone whose
+    ``entity_id`` and ``op_id`` are both 64-hex and is neither expiry nor
+    session-deleted is an eviction tombstone.
+    """
+    return (
+        op.get("kind") == "tombstone"
+        and op.get("scope") == "session"
+        and len(op.get("parents") or []) == 1
+        and bool(_SHA64_RE.match(str(op.get("entity_id") or "")))
+        and bool(_SHA64_RE.match(str(op.get("op_id") or "")))
+        and not is_expiry_tombstone(op)
+        and not is_session_deleted_tombstone(op)
+    )
+
+
+def _is_gc_eligible_tombstone(op: dict[str, Any], now: float, local_dirs: set[str]) -> bool:
+    """Whether ``op`` is an aged session capture tombstone safe to drop in ``compact()``.
+
+    CRDT safety invariant: ONLY 1-parent session tombstones older than
+    ``TOMBSTONE_GC_AGE_S`` (30d > 2 * CAPTURE_TTL_S) for automatic capture entities
+    (64-hex entity_id). Global/team/agent tombstones, deliberate stated-fact UUID
+    tombstones, move tombstones (2 parents), promoted tombstones (>=2 parents), and
+    deliberate forgets on captures in live local sessions are NEVER eligible.
+    """
+    if (
+        op.get("scope") != "session"
+        or op.get("kind") != "tombstone"
+        or len(op.get("parents") or []) != 1
+    ):
+        return False
+    hlc = op.get("hlc")
+    if not isinstance(hlc, list) or not hlc or hlc[0] > (now - TOMBSTONE_GC_AGE_S) * 1000.0:
+        return False
+    if is_expiry_tombstone(op) or is_session_deleted_tombstone(op) or is_eviction_tombstone(op):
+        return True
+    # Legacy session-deleted UUID tombstones on sha64 capture entities: eligible
+    # ONLY once the session directory is gone locally (a deliberate human forget
+    # on a capture in a live session is never GC'd).
+    return bool(_SHA64_RE.match(str(op.get("entity_id") or ""))) and (
+        op.get("owner_key") not in local_dirs
     )
 
 
@@ -1624,6 +1707,17 @@ def fact_content_tokens(
     title = "" if body.lstrip().startswith(title.strip()) else title
     return count_text_tokens(
         "\n".join(part for part in (title, body, subject, *tags, *aliases) if part)
+    )
+
+
+def fact_tokens(fact: Mapping[str, Any]) -> int:
+    """Content-token quota charge for a fact mapping (one authority with ``validate_fact``)."""
+    return fact_content_tokens(
+        str(fact.get("title") or ""),
+        str(fact.get("body") or ""),
+        subject=str(fact.get("subject") or ""),
+        tags=fact.get("tags") or (),
+        aliases=fact.get("aliases") or (),
     )
 
 
@@ -1902,6 +1996,7 @@ class MemoryStore:
             db.execute("PRAGMA wal_autocheckpoint=64")
             db.execute(f"PRAGMA max_page_count={MAX_DB_BYTES // CAP_PAGE_SIZE}")
             db.executescript(_SCHEMA)
+            self._ensure_content_tokens(db)
         except sqlite3.Error as exc:
             db.close()
             if created:
@@ -1925,6 +2020,59 @@ class MemoryStore:
             raise
         finally:
             db.close()
+
+    _TOKEN_ACCOUNTING_KEY = "token_accounting"
+    _TOKEN_ACCOUNTING_VERSION = "content-v1"
+
+    @classmethod
+    def _ensure_content_tokens(cls, db: sqlite3.Connection) -> None:
+        """One-time, idempotent migration of ``current.tokens`` from wire to content tokens.
+
+        Fast path is one PK lookup with zero writes once stamped. On an older
+        store, recomputes ``current.tokens`` inside ``BEGIN IMMEDIATE`` (re-checking
+        after acquiring the write lock), clears stale ``quota-warn:%`` watermarks so
+        80%/90% crossings re-arm accurately after the downward drop, and stamps
+        ``token_accounting='content-v1'``. If the store is already at its byte cap
+        (SQLITE_FULL), rolls back and defers migration until space is reclaimed so
+        recovery commands (``status``, ``compact``, ``forget``) are never blocked.
+        """
+        row = db.execute(
+            "SELECT value FROM meta WHERE key=?", (cls._TOKEN_ACCOUNTING_KEY,)
+        ).fetchone()
+        if row and row[0] == cls._TOKEN_ACCOUNTING_VERSION:
+            return
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT value FROM meta WHERE key=?", (cls._TOKEN_ACCOUNTING_KEY,)
+            ).fetchone()
+            if row and row[0] == cls._TOKEN_ACCOUNTING_VERSION:
+                db.rollback()
+                return
+            updates = [
+                (fact_tokens(json.loads(fact_json)), entity_id)
+                for entity_id, fact_json in db.execute(
+                    "SELECT entity_id, fact FROM current"
+                ).fetchall()
+            ]
+            if updates:
+                db.executemany("UPDATE current SET tokens=? WHERE entity_id=?", updates)
+            db.execute("DELETE FROM meta WHERE key LIKE 'quota-warn:%'")
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES (?,?)",
+                (cls._TOKEN_ACCOUNTING_KEY, cls._TOKEN_ACCOUNTING_VERSION),
+            )
+            db.commit()
+        except sqlite3.OperationalError as exc:
+            db.rollback()
+            code = getattr(exc, "sqlite_errorcode", None)
+            if code == sqlite3.SQLITE_FULL or "database or disk is full" in str(exc):
+                logger.debug("memory token migration deferred: store is at byte cap")
+                return
+            raise
+        except BaseException:
+            db.rollback()
+            raise
 
     @contextmanager
     def _reader(self) -> Iterator[sqlite3.Connection]:
@@ -2220,7 +2368,7 @@ class MemoryStore:
                 op["owner_key"],
                 op["op_id"],
                 _dump(fact),
-                count_text_tokens(_dump(fact)),
+                fact_tokens(fact),
             ),
         )
         if fact["status"] in ("active", "candidate", "disputed"):
@@ -2299,10 +2447,13 @@ class MemoryStore:
         *,
         relief: bool = False,
         needed: int | None = None,
+        enforce_tokens: bool = True,
     ) -> None:
         """Refuse growth past the caps. ``relief`` (a forget) skips the OP/TOMBSTONE counts:
         a tombstone is the only way to remove a sensitive body, so refusing it at the cap
-        would make the cap a trap. The token quota still applies, and a forget only shrinks it.
+        would make the cap a trap. ``enforce_tokens=False`` is used only by replicated peer
+        sync (``apply_ops(origins=...)``) so concurrent peer writes or raised caps converge
+        without deadlocking while local writes still enforce token caps strictly.
 
         Runs AFTER the write's rows are inserted, inside the uncommitted transaction,
         so the counts include the refused write; ``needed`` is that write's own token
@@ -2310,7 +2461,7 @@ class MemoryStore:
 
         One message per cause, because the remedies differ: tokens need consolidation
         or a move, history needs `compact`, tombstones need an export (compaction
-        never drops them). Each names the bank, the usage and the remedy from
+        keeps deliberate tombstones). Each names the bank, the usage and the remedy from
         ``quota_relief`` — counts and an 8-character owner prefix only, like
         ``_store_full_message``, so the refusal stays value-free.
         """
@@ -2327,7 +2478,7 @@ class MemoryStore:
         bank = "global bank" if scope == "global" else f"{scope} bank {owner[:8]}"
         tail = " Nothing was stored or evicted."
         cap = GLOBAL_TOKENS if scope == "global" else OWNER_TOKENS
-        if tokens > cap:
+        if enforce_tokens and tokens > cap:
             advice, hint = quota_relief(scope)
             used = tokens - (needed or 0)
             need = f"; this item needs {needed}" if needed is not None else ""
@@ -2680,7 +2831,11 @@ class MemoryStore:
                         "op_id": (
                             expiry_tombstone_id(entity, expected[entity], origin)
                             if capture_reason == "expired"
-                            else _id()
+                            else (
+                                session_deleted_tombstone_id(entity, expected[entity], origin)
+                                if capture_reason == "session-deleted"
+                                else _id()
+                            )
                         ),
                         "entity_id": entity,
                         "origin_device": origin,
@@ -2824,6 +2979,7 @@ class MemoryStore:
             "dropped": {
                 "superseded": 0,
                 "under_forgotten": 0,
+                "tombstones": 0,
                 "payload_bytes": 0,
             },
             "causal_edges": {"rows": 0, "kept": 0, "dropped": 0},
@@ -2935,12 +3091,31 @@ class MemoryStore:
             place_of[op_id] = (scope, owner)
         pinned = self._pins(db)
         keep = set(pinned)
+        now = time.time()
+        # Resolve local session directories once per unique owner carrying a
+        # session tombstone so legacy session-deleted UUID tombstones on capture
+        # entities are GC'd only when their session directory is gone locally.
+        session_tomb_owners = {
+            op["owner_key"]
+            for op in by_op.values()
+            if op["scope"] == "session" and op["kind"] == "tombstone"
+        }
+        local_dirs: set[str] = set()
+        for owner in session_tomb_owners:
+            directory = self._session_directory(owner, db)
+            if directory is not None and directory.is_dir():
+                local_dirs.add(owner)
+        gc_eligible = {
+            op_id
+            for op_id, operation in by_op.items()
+            if _is_gc_eligible_tombstone(operation, now, local_dirs)
+        }
         # `_heads` is per entity (a cross-entity parent does not make an op a
         # non-head), so the child graph is built per entity too.
         head_ids: set[str] = set()
         children: dict[str, list[str]] = {}
         for ops in by_entity.values():
-            keep |= self._retained(ops)
+            keep |= self._retained(ops) - gc_eligible
             ids = {op["op_id"] for op in ops}
             head_ids.update(op["op_id"] for op in self._heads(ops))
             for operation in ops:
@@ -2966,13 +3141,12 @@ class MemoryStore:
         )
         # A retained NON-head whose children all went is promoted to a head by
         # `_heads`; close the set so a pin (or the newest-op floor above) never
-        # fabricates a conflict.
+        # fabricates a conflict (or strands a redacted put without its tombstone).
         closure_ops = self._close_over_children(keep, by_op, children, head_ids)
         victims = [op_id for op_id in size_of if op_id not in keep]
         superseded = sum(1 for op_id in victims if entity_of[op_id] not in dead)
-        tombstones = sum(
-            1 for entity in dead for op in by_entity[entity] if op["kind"] == "tombstone"
-        )
+        tombstones = sum(1 for op_id in keep if by_op[op_id]["kind"] == "tombstone")
+        dropped_tombstones = sum(1 for op_id in victims if by_op[op_id]["kind"] == "tombstone")
         edges = db.execute("SELECT op_id, parent FROM causal_edges").fetchall()
         surviving_edges = sum(1 for child, parent in edges if child in keep and parent in keep)
         pages, page_size, free = self._journal_pages(db)
@@ -3008,6 +3182,7 @@ class MemoryStore:
             "dropped": {
                 "superseded": superseded,
                 "under_forgotten": len(victims) - superseded,
+                "tombstones": dropped_tombstones,
                 "payload_bytes": dropped_bytes,
             },
             "causal_edges": {
@@ -3443,7 +3618,7 @@ class MemoryStore:
                         f"{destination}/{duplicate[0]}; a move would silently merge them. "
                         "Resolve one of the two first."
                     )
-                needed += count_text_tokens(_dump(fact))
+                needed += fact_tokens(fact)
                 if count_text_tokens(_dump(fact)) > LEGACY_ITEM_WIRE_TOKENS:
                     legacy_large += 1
                 # Two byte-identical facts in one batch would create two identical
@@ -3543,7 +3718,7 @@ class MemoryStore:
                         "to": f"{destination}/{new_id}",
                         "version": operation["op_id"],
                         "title": fact["title"],
-                        "tokens": count_text_tokens(_dump(fact)),
+                        "tokens": fact_tokens(fact),
                     }
                 )
                 seq += 1
@@ -3794,6 +3969,7 @@ class MemoryStore:
             filled_gap = False
             dropped = 0
             echo_batch = _EchoBatch.of(batch)
+            now = time.time()
             owners: set[tuple[str, str]] = (
                 {("session", self.identity.session_id)} if portable else set()
             )
@@ -3828,14 +4004,16 @@ class MemoryStore:
                     if conflict:
                         raise MemoryError(conflict)
                 echo = self._compacted_echo(db, op, old_ops, echo_batch)
+                expired_drop = not echo and self._expired_capture_echo(db, op, echo_batch, now)
+                skip_op = echo or expired_drop
                 if contiguous:
                     seq = self._seq_high_water(db, op["origin_device"]) + 1
-                    # A dropped echo at or below the floor is a re-send of history
-                    # this store already accounted for: idempotent, like the
-                    # held-op dedup above, never a gap.
-                    if op["seq"] != seq and not (echo and op["seq"] < seq):
+                    # A dropped echo (or already-expired capture) at or below the floor
+                    # is a re-send of history this store already accounted for:
+                    # idempotent, like the held-op dedup above, never a gap.
+                    if op["seq"] != seq and not (skip_op and op["seq"] < seq):
                         raise MemoryError("Memory sequence gap; refresh peer state and retry.")
-                if echo:
+                if skip_op:
                     # Accepted, not stored: the seq is still evidence of the origin's
                     # counter, so the floor moves exactly as for an insert and the next
                     # contiguous arrival from this origin is not refused as a gap. No
@@ -3893,8 +4071,16 @@ class MemoryStore:
                 self._reindex(db, entity)
             for scope, owner in owners:
                 # A batch of only tombstones is a forget replicating from a peer; refusing
-                # it at the op cap would leave the body alive here (see _quota).
-                self._quota(db, scope, owner, relief=(scope, owner) not in growing)
+                # it at the op cap would leave the body alive here (see _quota). Replicated
+                # peer sync (``origins is not None``) skips token-cap enforcement so peers
+                # converge instead of deadlocking when both are near cap.
+                self._quota(
+                    db,
+                    scope,
+                    owner,
+                    relief=(scope, owner) not in growing,
+                    enforce_tokens=origins is None,
+                )
                 if scope == "session":
                     directory = self._session_directory(owner, db)
                     if directory and directory.is_dir():
@@ -3990,6 +4176,48 @@ class MemoryStore:
                 and any(parent not in own and parent != op_id for parent in tomb["parents"])
             ):
                 return False
+        return True
+
+    @staticmethod
+    def _expired_capture_echo(
+        db: sqlite3.Connection,
+        op: dict[str, Any],
+        batch: _EchoBatch,
+        now: float,
+    ) -> bool:
+        """Whether an arriving put is an already-expired unreviewed capture to drop on ingress.
+
+        Zero-resurrection guarantee for 30-day capture-tombstone GC: because
+        ``TOMBSTONE_GC_AGE_S`` (30d) > ``CAPTURE_TTL_S`` (14d), any late-arriving
+        unreviewed capture put from an offline peer whose tombstone was GC'd is
+        guaranteed past its deadline and dropped here while advancing ``_note_seq``.
+        Cross-entity parents (e.g. a move source) stay admitted so edges hold.
+        """
+        if op["kind"] != "put" or op["scope"] != "session" or op["fact"] is None:
+            return False
+        fact = op["fact"]
+        if not unreviewed_capture(fact, op["owner_key"]):
+            return False
+        from local_operator.memory_maintenance import CAPTURE_TTL_S
+
+        deadline = fact.get("expires_at")
+        if deadline is None:
+            base = fact.get("source_time")
+            if base is None:
+                base = fact.get("created_at")
+            if base is not None:
+                deadline = base + CAPTURE_TTL_S
+        if deadline is None or deadline > now:
+            return False
+        entity, op_id = op["entity_id"], op["op_id"]
+        if any(child_entity != entity for child_entity in batch.children.get(op_id, ())):
+            return False
+        if db.execute(
+            "SELECT 1 FROM causal_edges e JOIN ops c ON c.op_id=e.op_id "
+            "WHERE e.parent=? AND c.entity_id<>? LIMIT 1",
+            (op_id, entity),
+        ).fetchone():
+            return False
         return True
 
     def import_session(self) -> None:
@@ -4527,7 +4755,9 @@ class MemoryStore:
             or not 1 <= tokens <= RECALL_HARD_TOKENS
             or not 1 <= limit <= 20
         ):
-            raise MemoryError("Search accepts ≤2048 characters, 1–20 results and 1–2000 tokens.")
+            raise MemoryError(
+                f"Search accepts ≤2048 characters, 1–20 results and 1–{RECALL_HARD_TOKENS} tokens."
+            )
         where, values = self._where(scope)
         words = [t.lower() for t in re.findall(r"[\w]+", query) if len(t) >= 2]
         terms = list(dict.fromkeys(t for t in words if t not in STOP_WORDS))[:24]

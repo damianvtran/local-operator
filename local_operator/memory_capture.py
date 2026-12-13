@@ -273,20 +273,44 @@ def policy(config: Path) -> dict[str, Any]:
     }
 
 
+#: Ephemeral delegated session origins (``resume.ORIGIN_SUBAGENT`` and
+#: ``resume.ORIGIN_AGENT_SHELL``) skipped by automatic memory capture.
+#: Snapcompact still mines its in-session carry digest and explicit
+#: ``memory(op="store")`` still works; only automatic persistence into
+#: ``memory.db`` (and subsequent tombstone churn on reap) is suppressed.
+_EPHEMERAL_SESSION_ORIGINS = frozenset({"subagent", "agent-shell"})
+
+
+def _ephemeral_session_origin(session_dir: str | Path) -> bool:
+    """True when ``<session_dir>/origin.json`` names an ephemeral delegated origin.
+
+    Fail-open on missing, unreadable, or corrupt JSON, matching
+    :func:`import_capture_disabled`.
+    """
+    path = Path(session_dir) / "origin.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("origin") in _EPHEMERAL_SESSION_ORIGINS
+
+
 def auto_capture_skipped(session_dir: str | Path | None) -> bool:
     """Whether automatic capture must skip this session's transcript.
 
-    Two reasons, both suppress-only: an import marked it
-    (:func:`import_capture_disabled`), or it is a TEMPORARY chat
+    Three reasons, all suppress-only: an import marked it
+    (:func:`import_capture_disabled`), its ``origin.json`` marks an ephemeral
+    delegated run (``subagent`` or ``agent-shell``), or it is a TEMPORARY chat
     (``session/temporary.py``), which is deleted when idle — capturing it
     would carry its content into durable memory past the deletion the user
-    asked for. The temporary read is the exact-schema one, so a damaged mark
-    keeps capture on, as an ordinary chat.
+    asked for. Missing or corrupt markers fail open, keeping capture on.
     """
     if import_capture_disabled(session_dir):
         return True
     if not session_dir:
         return False
+    if _ephemeral_session_origin(session_dir):
+        return True
     from local_operator.session.temporary import is_marked_path
 
     return is_marked_path(session_dir)
@@ -316,7 +340,7 @@ def import_capture_disabled(session_dir: str | Path | None) -> bool:
 def carry_rows(
     carry: str,
     *,
-    limit: int = 12,
+    limit: int = 6,
     locators: bool = False,
     stored: Callable[[dict[str, Any]], bool] | None = None,
 ) -> CaptureRows:
@@ -417,7 +441,7 @@ def carry_rows(
             rows.append(row)
             taken += 1
 
-    take("decision", limit // 4)
+    take("decision", limit // 3)
     take("ask", limit - len(rows))
     take("decision", limit - len(rows))
     if locators and rows and parsed.identifiers:
@@ -726,6 +750,20 @@ def _residue(body: str) -> list[str]:
     return kept
 
 
+_CARRY_MD_TABLE_SEP_RE = re.compile(r"^\|?[\s:-]+\|[\s|:-]+$")
+_CARRY_MD_HEADING_RE = re.compile(r"^#{1,6}\s")
+_CARRY_GUIDE_URI_RE = re.compile(r"\bguide://[a-z0-9_-]+\b", re.IGNORECASE)
+_CARRY_FILLER_RE = re.compile(
+    r"^(?:ok(?:ay)?|sure|thanks|thank you|sounds good|go ahead|looks good|"
+    r"yes|no|yep|nope|please do|let'?s do (?:it|that))\b",
+    re.IGNORECASE,
+)
+_CARRY_QUESTION_RE = re.compile(
+    r"^(?:can|could|would|will|should|did|do|does|is|are|have)\s+(?:you|we|it|that|this)\b",
+    re.IGNORECASE,
+)
+
+
 def _debris(body: str, *, floor: bool) -> bool:
     """Whether ``body`` is capture debris that must never become a memory fact.
 
@@ -739,18 +777,16 @@ def _debris(body: str, *, floor: bool) -> bool:
       (:func:`~local_operator.compaction.mine.is_role_header`) so the two cannot
       drift.
     - it contains a serializer TRUNCATION marker: a clipped fragment.
-    - with ``floor``: what remains after locators are removed is under
-      ``_DEBRIS_MIN_CHARS`` characters or ``_DEBRIS_MIN_WORDS`` words — a stub
-      (``ve", timeout=180)``, ``.... [100%]``, ``-ui/AGENTS.md.``). Dense scripts
-      are weighted so the floor is about MEANING, not byte count, in every script.
+    - with ``floor`` (carry arm only): markdown table rows/headings, internal
+      ``guide://`` directives, short conversational filler (<80 chars), pure
+      conversational modal questions (<160 chars, no locator), or sub-floor
+      fragments under ``_DEBRIS_MIN_CHARS`` characters / ``_DEBRIS_MIN_WORDS``
+      words after locators are removed. Dense scripts are weighted so the floor
+      is about MEANING, not byte count, in every script.
 
-    The length floor applies to the CARRY arm only (``floor=True``), the material
-    mined line by line from raw transcript. Measured on a clone of the live store:
-    of 1,460 captured facts under the floor, 1,301 were carry ``ask`` fragments,
-    while the curated summary sections' short rows include real constraints
-    (``Do not touch `/home/…/ui*`.``, ``Tempo chart must be `>=3.2.0`.``) and the
-    one-character CJK progress line the Q8 contract keeps. A compaction summary
-    is model-written prose, so brevity there is not evidence of a fragment.
+    The carry-only filters leave curated summary sections untouched: model-written
+    short constraints (``Do not touch `/home/…/ui*`.``, ``Tempo chart must be `>=3.2.0`.``)
+    and one-character CJK progress lines remain admitted.
     """
     from local_operator.compaction.mine import is_role_header
     from local_operator.harness.rows import is_harness_notice_text
@@ -761,6 +797,23 @@ def _debris(body: str, *, floor: bool) -> bool:
         return True
     if not floor:
         return False
+    stripped = body.strip()
+    if (
+        (stripped.startswith("|") and stripped.count("|") >= 2)
+        or _CARRY_MD_TABLE_SEP_RE.match(stripped)
+        or _CARRY_MD_HEADING_RE.match(stripped)
+        or _CARRY_GUIDE_URI_RE.search(stripped)
+    ):
+        return True
+    if len(stripped) < 80 and _CARRY_FILLER_RE.match(stripped):
+        return True
+    if (
+        stripped.endswith("?")
+        and len(stripped) < 160
+        and _CARRY_QUESTION_RE.match(stripped)
+        and not _LOCATOR.search(stripped)
+    ):
+        return True
     residue = _residue(body)
     text = " ".join(residue)
     dense = len(_DENSE_SCRIPT.findall(text))
@@ -1796,7 +1849,7 @@ def persist(
 #: carry is its marquee retention (the asks/decisions/identifiers a resumed
 #: session cannot re-derive), so it must not be starved by a locator scan that
 #: can fill the whole cap alone (review round 2, MINOR 3).
-_CARRY_ROW_RESERVE = 12
+_CARRY_ROW_RESERVE = 6
 
 
 def _carry_arm(store: MemoryStore, carry: str, locators: bool) -> CaptureRows:

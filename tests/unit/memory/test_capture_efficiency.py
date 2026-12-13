@@ -394,7 +394,7 @@ def test_the_carry_arm_reaches_new_material_across_passes(store):
     asks: list[str] = []
     decisions: list[str] = []
     for n in range(4):
-        asks += [f"please migrate billing table number {n}-{k} to the v2 schema" for k in range(8)]
+        asks += [f"please migrate billing table number {n}-{k} to the v2 schema" for k in range(5)]
         decisions += [
             f"we will keep the legacy reader for table {n} until friday" for _ in range(1)
         ]
@@ -404,9 +404,9 @@ def test_the_carry_arm_reaches_new_material_across_passes(store):
         )
     bodies = {f["body"] for f in _live(store, "ask")}
     assert all(
-        f"please migrate billing table number {n}-7 to the v2 schema" in bodies for n in range(4)
+        f"please migrate billing table number {n}-4 to the v2 schema" in bodies for n in range(4)
     )
-    assert len(_live(store, "ask")) == 32  # every ask, across passes
+    assert len(_live(store, "ask")) == 20  # every ask, across passes
     assert len(_live(store, "decision")) == 4  # decisions were never starved
 
 
@@ -466,10 +466,58 @@ def test_decisions_keep_a_share_of_a_full_pass():
     )
     rows = carry_rows(carry)
     tags = [r["tags"][0] for r in rows]
-    assert (tags.count("decision"), tags.count("ask")) == (3, 9)
+    assert (tags.count("decision"), tags.count("ask")) == (2, 4)
     # Newest first within each kind.
     assert rows[0]["body"].endswith("table 19 until friday")
     assert any(r["body"] == "please migrate billing table number 19 to the v2 schema" for r in rows)
+
+
+def test_auto_capture_skipped_for_ephemeral_origins_and_fails_open(tmp_path):
+    from local_operator.memory_capture import auto_capture_skipped
+
+    for origin, expected in (
+        ("subagent", True),
+        ("agent-shell", True),
+        ("agent-workstream", False),
+        ("fork", False),
+    ):
+        session_dir = tmp_path / f"sess-{origin}"
+        session_dir.mkdir()
+        (session_dir / "origin.json").write_text(json.dumps({"origin": origin}), encoding="utf-8")
+        assert auto_capture_skipped(session_dir) is expected, origin
+
+    plain = tmp_path / "sess-plain"
+    plain.mkdir()
+    assert auto_capture_skipped(plain) is False
+
+    corrupt = tmp_path / "sess-corrupt"
+    corrupt.mkdir()
+    (corrupt / "origin.json").write_text("{not valid json", encoding="utf-8")
+    assert auto_capture_skipped(corrupt) is False
+
+
+def test_carry_debris_rejects_tables_headings_guides_filler_and_modal_questions():
+    noisy = (
+        "- Asks: | Service | Status |\n"
+        "- Asks: | --- | --- |\n"
+        "- Asks: ## Rollout Plan Overview\n"
+        "- Asks: read guide://delivery before opening the pull request\n"
+        "- Asks: Sounds good, go ahead with the deploy!\n"
+        "- Asks: Thanks, looks great to me.\n"
+        "- Asks: Can you run this and I'll log in in the popup?\n"
+        "- Asks: Can you check src/billing/release.py and confirm the rollback plan "
+        "before we merge?\n"
+        "- Asks: Keep the staged rollout plan for the Friday launch\n"
+    )
+    rows = carry_rows(noisy)
+    assert [row["body"] for row in rows] == [
+        "Keep the staged rollout plan for the Friday launch",
+        "Can you check src/billing/release.py and confirm the rollback plan before we merge?",
+    ]
+    assert rows.skipped == 7
+    # Curated summary sections (floor=False) are not subject to carry filler rules.
+    summary = extract("", "## Key Decisions\n- Sounds good, go ahead with the staged deploy")
+    assert [row["body"] for row in summary] == ["Sounds good, go ahead with the staged deploy"]
 
 
 # --- B5 recall telemetry ---------------------------------------------------

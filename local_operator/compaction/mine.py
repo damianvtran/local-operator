@@ -157,6 +157,42 @@ _DECISION_CUE = re.compile(
     r"in flight|in-progress|next step|open question|hold off|deferred)\b",
     re.IGNORECASE,
 )
+#: Every decision cue EXCEPT first-person ``I'll``/``I will``, used to distinguish
+#: pure immediate tool narration ("I'll check the logs") from real commitments
+#: ("I'll check the build — do not merge yet").
+_STRONG_DECISION_CUE = re.compile(
+    r"\b(decided|decision|we(?:'ll| will| should| must)|going with|"
+    r"instead of|do not|don't|never|must not|avoid|constraint|blocker|blocked|"
+    r"in flight|in-progress|next step|open question|hold off|deferred)\b",
+    re.IGNORECASE,
+)
+#: First-person immediate tool/inspection narration: rejected as a decision
+#: unless another non-``I'll``/``I will`` decision cue also matches the line.
+_NARRATION_RE = re.compile(
+    r"^(?:[-*+]\s+)?(?:now\s+)?(?:i(?:'ll| will)|let me|i'm going to)\s+"
+    r"(?:check|read|run|inspect|look|search|open|grep|verify|test|start|spawn|wait|"
+    r"list|pull|fetch|print|query|scan|trace|review|update|edit|re-run|retry|take a look)\b",
+    re.IGNORECASE,
+)
+#: Structural markdown lines skipped when mining asks/decisions.
+_MD_TABLE_SEP_RE = re.compile(r"^\|?[\s:-]+\|[\s|:-]+$")
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s")
+_LIST_BULLET_RE = re.compile(r"^(?:[-*•]\s+|\d+[.)]\s+)")
+#: Per-``[User]``-turn ask caps: prevents a 40-line pasted brief or instruction
+#: checklist from exploding into 40 independent asks while preserving normal
+#: 1–4 line operator prompts in full.
+_MAX_ASKS_PER_USER_TURN = 4
+_MAX_BULLET_ASKS_PER_USER_TURN = 2
+
+
+def _is_markdown_structural(line: str) -> bool:
+    """True for markdown table rows/separators and headings (not asks/decisions)."""
+    return (
+        (line.startswith("|") and line.count("|") >= 2)
+        or bool(_MD_TABLE_SEP_RE.match(line))
+        or bool(_MD_HEADING_RE.match(line))
+    )
+
 
 #: Header ``serialize_for_snapcompact`` writes for a user-role message the
 #: renderer minted from a harness aside (stamped ``harness_injected``): peer,
@@ -353,6 +389,9 @@ def mine_carry(text: str) -> Carry:
     # defaulting to ``assistant`` mined that JSON as decisions (QA round 3, Q12).
     role = "other"
     in_carry = False
+    fenced = False
+    turn_asks = 0
+    turn_bullets = 0
     for raw in text.splitlines():
         after_marker = _after_drop_marker(raw)
         if after_marker is not None:
@@ -362,6 +401,9 @@ def mine_carry(text: str) -> Carry:
             # never an ask; a header glued after it still switches role.
             role = "other"
             in_carry = False
+            fenced = False
+            turn_asks = 0
+            turn_bullets = 0
             if not after_marker:
                 continue
             raw = after_marker
@@ -384,6 +426,9 @@ def mine_carry(text: str) -> Carry:
             else:
                 role = "assistant"
             in_carry = False  # a role header always ends a carried section
+            fenced = False
+            turn_asks = 0
+            turn_bullets = 0
             remainder = raw.strip()[header.end() :].strip()
             if not remainder:
                 continue
@@ -409,6 +454,12 @@ def mine_carry(text: str) -> Carry:
         if in_carry or _is_carry_digest_line(line):
             in_carry = True
             continue
+        if line.startswith("```"):
+            # A one-line inline triple-backtick snippet opens and closes on the
+            # same line, so it must not leave ``fenced`` latched across later text.
+            if not (len(line) > 3 and line.endswith("```")):
+                fenced = not fenced
+            continue
         # Identifiers: one bounded scan per line. The scan examines at most
         # ``_MAX_LINE_SCAN`` chars and, like ``memory_capture.extract``, refuses
         # to publish a token a forced cut bisected — a truncated URL prefix or a
@@ -430,11 +481,25 @@ def mine_carry(text: str) -> Carry:
                 if "/" not in identifier and not any(c.isdigit() for c in identifier):
                     continue
             identifiers[value] += 1
+        if fenced or _is_markdown_structural(line):
+            continue
         if role == "user":
+            if turn_asks >= _MAX_ASKS_PER_USER_TURN:
+                continue
+            is_bullet = bool(_LIST_BULLET_RE.match(line))
+            if is_bullet and turn_bullets >= _MAX_BULLET_ASKS_PER_USER_TURN:
+                continue
             collapsed = " ".join(line.split())
             if collapsed:
                 asks.append(_clip_item(collapsed, ASK_ITEM_CHARS))
-        elif role == "assistant" and _DECISION_CUE.search(line):
+                turn_asks += 1
+                if is_bullet:
+                    turn_bullets += 1
+        elif (
+            role == "assistant"
+            and _DECISION_CUE.search(line)
+            and not (_NARRATION_RE.match(line) and not _STRONG_DECISION_CUE.search(line))
+        ):
             decisions.append(_clip_item(" ".join(line.split()), DECISION_ITEM_CHARS))
 
     # Identifiers in FIRST-SEEN order, not by frequency: merge keeps the newest

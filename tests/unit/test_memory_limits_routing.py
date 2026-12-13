@@ -101,14 +101,15 @@ def test_the_byte_bound_is_still_the_storage_guard(tmp_path):
         store.put("session", raw)
 
 
-def test_current_tokens_still_count_wire_tokens(tmp_path):
+def test_current_tokens_count_content_tokens(tmp_path):
     store = _store(tmp_path)
     item = store.put("session", {"title": "t", "body": "alpha " * 20})
     with store.connection() as db:
         row = db.execute(
             "SELECT fact,tokens FROM current WHERE entity_id=?", (item["id"],)
         ).fetchone()
-    assert row[1] == count_text_tokens(row[0])
+    assert row[1] == memory.fact_tokens(json.loads(row[0]))
+    assert row[1] < count_text_tokens(row[0])
 
 
 # --- A2: routing ---------------------------------------------------------------
@@ -194,14 +195,14 @@ def test_new_global_markers_leave_personal_facts_alone(text):
 
 
 def test_token_quota_names_bank_usage_need_and_triage(tmp_path, monkeypatch):
-    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 200)
+    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 40)
     store = _store(tmp_path)
     store.put("global", {"title": "Elara", "body": "Elara lives in Dunedin " * 4})
     with pytest.raises(MemoryError) as caught:
         store.put("global", {"title": "Mira", "body": "Mira lives in Nelson " * 8})
     message = str(caught.value)
     assert message.startswith("Memory quota reached: global bank ")
-    assert "/200 tokens" in message and "this item needs " in message
+    assert "/40 tokens" in message and "this item needs " in message
     assert "Nothing was stored or evicted." in message
     assert "`lop memory triage --scope global`" in message
     assert "Nelson" not in message and "Dunedin" not in message
@@ -209,7 +210,7 @@ def test_token_quota_names_bank_usage_need_and_triage(tmp_path, monkeypatch):
 
 
 def test_the_tool_adds_the_session_route_to_a_global_quota_refusal(tmp_path, monkeypatch):
-    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 80)
+    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 10)
     context = _ctx(tmp_path)
     _call({"op": "store", "scope": "global", "text": "Elara lives in Dunedin"}, context)
     result, text = _call(
@@ -505,10 +506,138 @@ def test_no_sqlite_handle_leaks_from_triage_preview(tmp_path):
 # --- Round 1 remediation ----------------------------------------------------------
 
 
-def test_the_global_cap_stays_16000_until_receivers_stop_enforcing_it():
-    # Review M2: a receiver enforces the SENDER's quota on apply, so raising the
-    # cap here would stall every un-updated peer's stream at 16,000.
-    assert memory.GLOBAL_TOKENS == 16000
+def test_global_cap_is_24000_and_receivers_do_not_refuse_on_token_quota(tmp_path, monkeypatch):
+    from local_operator.network import wire
+
+    assert memory.GLOBAL_TOKENS == 24000
+    assert wire.MEMORY_QUOTA_V2 in wire.LINK_CAPABILITIES
+    # Receiver apply_ops(origins=...) skips token-quota enforcement so two peers
+    # near cap (or with different caps) converge instead of deadlocking.
+    sender = MemoryStore(tmp_path / "sender", MemoryIdentity("s1"), origin="device-a")
+    receiver = MemoryStore(tmp_path / "receiver", MemoryIdentity("s1"), origin="device-b")
+    sender.put("global", {"title": "Elara", "body": "Elara lives in Dunedin " * 10})
+    with sender.connection() as db:
+        ops = [json.loads(r[0]) for r in db.execute("SELECT data FROM ops")]
+    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 10)
+    assert receiver.apply_ops(ops, origins={"device-a"}, contiguous=False) == 1
+    assert receiver.inventory("global")["active_tokens"] > 10
+    # Local writes on the over-cap receiver are still strictly refused.
+    with pytest.raises(MemoryError, match="Memory quota reached"):
+        receiver.put("global", {"title": "Mira", "body": "Mira lives in Nelson"})
+
+
+def test_ensure_content_tokens_migrates_legacy_wire_tokens_and_clears_stale_warnings(tmp_path):
+    store = _store(tmp_path)
+    first = store.put("global", {"title": "Elara", "body": "Elara lives in Dunedin"})
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT fact, tokens FROM current WHERE entity_id=?", (first["id"],)
+        ).fetchone()
+        expected_content = memory.fact_tokens(json.loads(row[0]))
+        wire_tokens = count_text_tokens(row[0])
+        assert row[1] == expected_content < wire_tokens
+        # Simulate a pre-migration store with wire tokens and a stale 90% warning watermark.
+        db.execute("DELETE FROM meta WHERE key='token_accounting'")
+        db.execute("UPDATE current SET tokens=? WHERE entity_id=?", (wire_tokens, first["id"]))
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('quota-warn:global:global', '90')")
+        db.commit()
+
+    # First open migrates current.tokens, clears stale watermarks, and stamps content-v1.
+    with store.connection() as db:
+        migrated = db.execute(
+            "SELECT tokens FROM current WHERE entity_id=?", (first["id"],)
+        ).fetchone()[0]
+        stamp = db.execute("SELECT value FROM meta WHERE key='token_accounting'").fetchone()
+        warn = db.execute("SELECT value FROM meta WHERE key='quota-warn:global:global'").fetchone()
+    assert migrated == expected_content
+    assert stamp is not None and stamp[0] == "content-v1"
+    assert warn is None
+
+    # Second open takes the zero-write fast path (SQLite data_version stays unchanged).
+    watcher = sqlite3.connect(store.path)
+    try:
+        before_version = watcher.execute("PRAGMA data_version").fetchone()[0]
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM current").fetchone()[0] == 1
+        after_version = watcher.execute("PRAGMA data_version").fetchone()[0]
+        assert after_version == before_version
+    finally:
+        watcher.close()
+
+
+def test_triage_plan_reports_content_tokens_on_unmigrated_read_only_store(tmp_path):
+    from local_operator import memory_triage
+
+    _seed_misrouted(tmp_path)
+    db_path = tmp_path / "memory" / "memory.db"
+    db = sqlite3.connect(db_path)
+    try:
+        db.execute("DELETE FROM meta WHERE key='token_accounting'")
+        db.execute("UPDATE current SET tokens = tokens + 500")
+        expected_total = sum(
+            memory.fact_tokens(json.loads(row[0]))
+            for row in db.execute("SELECT fact FROM current WHERE scope='global'")
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    db_path.chmod(0o444)
+    try:
+        preview = memory_triage.plan(tmp_path)
+        assert preview["total"]["tokens"] == expected_total
+        assert preview["moving"]["tokens"] > 0
+        assert preview["moving"]["tokens"] <= expected_total
+    finally:
+        db_path.chmod(0o600)
+
+
+def test_move_preflight_and_receipt_use_content_tokens(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    item = store.put("session", {"title": "Elara", "body": "Elara lives in Dunedin"})
+    with store.connection() as db:
+        fact_json = db.execute(
+            "SELECT fact FROM current WHERE entity_id=?", (item["id"],)
+        ).fetchone()[0]
+    fact_obj = json.loads(fact_json)
+    content_cost = memory.fact_tokens(fact_obj)
+    wire_cost = count_text_tokens(fact_json)
+    assert content_cost < wire_cost
+    # Cap sits strictly between content_cost and wire_cost: content-token preflight admits it.
+    monkeypatch.setattr(memory, "GLOBAL_TOKENS", content_cost + 5)
+    receipt = store.move(f"session/{item['id']}", "global")
+    assert receipt["moved"][0]["tokens"] == content_cost
+
+
+def test_recall_caps_are_1600_default_and_3200_hard_on_tool_and_store(tmp_path):
+    from local_operator.tools import memory_tools
+
+    assert memory.RECALL_TOKENS == 1600
+    assert memory.RECALL_HARD_TOKENS == 3200
+    assert memory_tools.RECALL_TOKENS == 1600
+    assert memory_tools.RECALL_HARD_TOKENS == 3200
+    store = _store(tmp_path)
+    store.put("session", {"title": "Cap check", "body": "Recall cap verification entry"})
+    assert len(store.search("verification", tokens=3200)) == 1
+    with pytest.raises(MemoryError, match="3200"):
+        store.search("verification", tokens=3201)
+    # Query with a space isolates ``tokens=`` from the ``//`` path token so _run's
+    # budget check executes directly.
+    ctx = _ctx(tmp_path)
+    ok = asyncio.run(
+        memory_tools.execute_memory(
+            "r1", "read", {"path": "memory://session?q=recall verification&tokens=3200"}, ctx
+        )
+    )
+    assert not ok.is_error, ok
+    too_high = asyncio.run(
+        memory_tools.execute_memory(
+            "r2", "read", {"path": "memory://session?q=recall verification&tokens=3201"}, ctx
+        )
+    )
+    assert too_high.is_error
+    err_text = str(getattr(too_high.content[0], "text", ""))
+    assert "3200" in err_text and "1600" in err_text
 
 
 def test_a_title_repeating_the_body_opening_is_not_charged_twice(tmp_path):
