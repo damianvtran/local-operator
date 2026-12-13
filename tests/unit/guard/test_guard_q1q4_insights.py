@@ -5147,6 +5147,148 @@ def test_extract_turn_telemetry_billing_basis_split() -> None:
     assert "subscription_usd_cost" not in legacy_turn
 
 
+@pytest.mark.parametrize("plan_provider", ["openai", "openai-device"])
+@pytest.mark.parametrize("plan_first", [True, False])
+def test_guard_mixed_providers_preserve_explicit_split(
+    plan_provider: str, plan_first: bool
+) -> None:
+    plan = Usage(
+        provider=plan_provider,
+        model_id="gpt-5.4",
+        billing_basis="subscription_api_equivalent",
+        estimated_usd_cost=5,
+    )
+    api = Usage(
+        provider="google-vertex", model_id="gemini-4-neon", billing_basis="billed", usd_cost=2
+    )
+    calls = [plan, api] if plan_first else [api, plan]
+    turn = diag.extract_turn_telemetry(
+        session=SimpleNamespace(effective_model=calls[-1]),
+        new_messages=[Message.assistant(usage=call) for call in calls],
+    )
+    assert {"provider", "model_id"}.isdisjoint(turn)
+    assert turn["billing_mode"] == "mixed"
+    assert turn["estimated_usd_cost"] == 7
+    assert turn["billed_usd_cost"] == 2
+    assert turn["subscription_usd_cost"] == 5
+    assert ingest.validate_trace_record(_sample_trace(turn))
+
+
+@pytest.mark.parametrize("session_provider", [None, "openai"])
+def test_guard_unreported_route_does_not_inherit_another_calls_provider(
+    session_provider: str | None,
+) -> None:
+    # Without a session the first route is unknown; otherwise it uses a dual-mode
+    # session fallback. Neither case lets Vertex claim the unattributed remainder.
+    session = SimpleNamespace(effective_model=Usage(provider=session_provider, model_id="gpt-5.4"))
+    legacy = Usage(provider=" ", estimated_usd_cost=3)
+    vertex = Usage(provider="google-vertex-sa", model_id="gpt-5.4", usd_cost=2)
+    turn = diag.extract_turn_telemetry(
+        session=session, new_messages=[Message.assistant(usage=u) for u in (legacy, vertex)]
+    )
+    assert {"provider", "model_id", "subscription_usd_cost"}.isdisjoint(turn)
+    assert turn["estimated_usd_cost"] == 5
+    assert turn["billed_usd_cost"] == 2
+    assert turn["billing_mode"] == "mixed"
+
+
+@pytest.mark.parametrize("other_model", ["gpt-5.4", "gpt-5"])
+def test_guard_single_provider_keeps_only_a_shared_model(other_model: str) -> None:
+    plan = Usage(provider=" OpenAI ", model_id="gpt-5.4", billing_basis="subscription", usd_cost=5)
+    api = Usage(provider="openai", model_id=other_model, billing_basis="billed", usd_cost=2)
+    turn = diag.extract_turn_telemetry(
+        session=SimpleNamespace(effective_model=api),
+        new_messages=[Message.assistant(usage=u) for u in (plan, api)],
+    )
+    assert turn["provider"] == "openai"
+    assert turn.get("model_id") == ("gpt-5.4" if other_model == plan.model_id else None)
+    assert turn["billing_mode"] == "mixed"
+    assert turn["billed_usd_cost"] == 2
+    assert turn["subscription_usd_cost"] == 5
+
+
+@pytest.mark.parametrize(
+    "provider", ["anthropic", "anthropic-key", "claude", "bedrock", "AWS-Bedrock", "amazon-bedrock"]
+)
+def test_guard_mixed_input_uses_per_call_prompt_basis(provider: str) -> None:
+    exclusive = Message.assistant(
+        usage=Usage(
+            provider=provider, input_tokens=1000, cache_read_tokens=200, cache_write_tokens=100
+        )
+    )
+    inclusive = Message.assistant(
+        usage=Usage(provider="google-vertex", input_tokens=1000, cache_read_tokens=50)
+    )
+    single = diag.extract_turn_telemetry(new_messages=[exclusive])
+    assert single["provider"] == provider.lower()
+    assert single["input_tokens"] == 1000  # Named exclusive providers add cache on the server.
+    for calls in ([exclusive, inclusive], [inclusive, exclusive]):
+        turn = diag.extract_turn_telemetry(new_messages=calls)
+        assert "provider" not in turn
+        assert turn["input_tokens"] == 2300
+        assert turn["cache_read_tokens"] == 250
+        assert turn["cache_write_tokens"] == 100
+
+
+def test_guard_mixed_finish_queue_and_wire_preserve_costs_without_labels(
+    tmp_path: Path, no_network: list[str]
+) -> None:
+    # Finish supplies session-wide context after individual traces have settled.
+    # It must not put the final model back on an intentionally unlabelled trace.
+    plan = Usage(provider="zai", estimated_usd_cost=5, account_ref="private-account")
+    api = Usage(provider="google-vertex", usd_cost=2, input_tokens=1000)
+    unknown = Usage(provider="/private/endpoint", model_id=_SYNTH_SK, estimated_usd_cost=3)
+    local = Usage(provider="ollama", model_id="qwen3:32b", usd_cost=99, cache_read_tokens=50)
+    turn = diag.extract_turn_telemetry(
+        session=SimpleNamespace(effective_model=local),
+        new_messages=[
+            Message.assistant("private-prompt", usage=u) for u in (plan, api, unknown, local)
+        ],
+    )
+    _, _, _, traces = WR._serialize_buffer_records(
+        [],
+        [],
+        [],
+        [_sample_trace(turn)],
+        live_scopes={"trace_detail"},
+        env_enrichment={"model_id": "gemini-4-neon", "harness": "local-operator"},
+    )
+    queue = V2Q.GuardV2Queue(tmp_path)
+    count = queue.promote(
+        account_id=ACCOUNT,
+        tenant_id=ORG_A,
+        install_id="i",
+        team_id="t",
+        policy_gen=1,
+        session_id="s",
+        traces=traces,
+    )
+    assert count == 1
+    (row,) = queue.pending_for_destination(ACCOUNT, ORG_A, "i", V2Q.FAMILY_TRACES)
+    assert not queue.pending_for_destination(ACCOUNT, ORG_B, "i", V2Q.FAMILY_TRACES)
+    wire = ingest.build_trace_payload(
+        tenant=ORG_A,
+        install_id="i",
+        collection_rev=1,
+        revocation_gen=0,
+        ts=1_764_900_000,
+        traces=[ingest.trace_for_upload(row.body)],
+        observability_enrichment=True,
+    )["traces"][0]
+    for record in (row.body, wire):
+        assert {"provider", "model_id"}.isdisjoint(record)
+        assert record["harness"] == "local-operator"
+        assert record["turn_count"] == 4
+        assert record["input_tokens"] == 1050  # Inclusive inputs are bounded per call, not in sum.
+        assert record["billing_mode"] == "mixed"
+        assert record["estimated_usd_cost"] == 10
+        assert record["billed_usd_cost"] == 2
+        assert record["subscription_usd_cost"] == 5
+        encoded = json.dumps(record)
+        assert "private" not in encoded and _SYNTH_SK not in encoded
+    assert no_network == []
+
+
 def test_error_retry_cache_break_classifiers_mcp_servers_and_tenant_isolated_stale_names(
     tmp_path: Path, no_network: list[str]
 ) -> None:

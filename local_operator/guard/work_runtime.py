@@ -1917,6 +1917,10 @@ def _serialize_buffer_records(
         for raw_trace in traces:
             enriched = dict(raw_trace)
             for k, v in clean_env.items():
+                # A multi-call trace can deliberately omit an ambiguous route.
+                # Manual Finish's active model must not label earlier calls.
+                if k in ("provider", "model_id") and raw_trace.get("turn_count", 0) > 1:
+                    continue
                 if k not in enriched:
                     enriched[k] = v
             if ingest.validate_trace_record(enriched):
