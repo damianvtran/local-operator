@@ -35388,7 +35388,10 @@ class OperatorApp(App[None]):
         await super().on_event(event)
 
     async def _poll_completion_attention(self) -> None:
-        from local_operator.harness.rows import completion_notice, retained_failure_notice
+        from local_operator.harness.rows import (
+            completion_notice,
+            retained_failure_notice,
+        )
         from local_operator.tui.attention import (
             focus_is_measurable,
             terminal_is_foreground,

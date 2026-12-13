@@ -783,6 +783,7 @@ async def test_the_adopted_row_can_be_acknowledged(tmp_path, monkeypatch) -> Non
     would leave an interruption the user is looking at permanently unseen, and
     the sidebar flagging a session whose outcome is on screen.
     """
+
     # Only pre-lane owners auto-receipt a broad interruption. Modern owners
     # explicitly report that it is not a reply and wait for a broad action.
     class LegacyInterruptSession(InterruptSession):
@@ -917,9 +918,7 @@ async def test_displaced_provisional_failure_gets_one_historical_row_not_a_wake_
         await _settle(app, pilot, session.result.id)
         await app._poll_completion_attention()
         await _settle(app, pilot, anchor)
-        [notice] = [
-            b for b in app._transcript_view().blocks() if b.completion_anchor_id == anchor
-        ]
+        [notice] = [b for b in app._transcript_view().blocks() if b.completion_anchor_id == anchor]
         notice.display = False
         await pilot.pause()
         await app._poll_completion_attention()
