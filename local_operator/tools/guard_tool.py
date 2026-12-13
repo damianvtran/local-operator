@@ -3081,7 +3081,8 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
             # Trace detail omits zero estimates and has no coverage count.
             # Do not infer a price from aggregate counts or a funding mode.
             est = _finite_number(tr.get("estimated_usd_cost"))
-            if (est is None or est <= 0) and tr.get("billing_mode") != "local":
+            is_local = tr.get("billing_mode") == "local"
+            if est is not None and est <= 0 and not is_local:
                 parts.append("est_cost=unknown")
             elif est is not None and est >= 0:
                 parts.append(f"est_cost={_fmt_cost_with_split(tr)}")
@@ -3105,6 +3106,9 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
                 blocks_int = int(blocks_num)
                 if blocks_int > 0:
                     parts.append(f"blocks={blocks_int}")
+            # Append the missing-price marker without splitting legacy trace counters.
+            if est is None and not is_local:
+                parts.append("est_cost=unknown")
             lines.append(f"- {day} | " + ", ".join(parts))
     else:
         lines.append("Traces: none in this window.")
