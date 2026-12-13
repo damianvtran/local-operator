@@ -15,8 +15,12 @@
  * - Click / tap navigates to `#/s/<sessionId>` (no-op if already viewing that
  *   session). Touch taps navigate directly with no hover-trap double tap.
  * - Non-touch pointer hover and keyboard focus open a viewport-clamped hover
- *   card with untruncated title, live status, model, folder, relative time,
- *   remote device (when remote), and mono session id with a Copy button.
+ *   card with full untruncated title, live status, model, folder, relative
+ *   time, remote device (when remote), and mono session id with a Copy button.
+ * - While the pill is focused with the card open, `ArrowDown` moves keyboard
+ *   focus to the card's Copy button; `Escape` from inside the card returns
+ *   focus to the pill without reopening, while `Escape` during a mouse hover
+ *   never steals focus from another element (e.g. the composer textarea).
  * - At most one hover card is open at a time (module-level coordinator), and
  *   scrolling, Escape, or blur dismisses it immediately.
  */
@@ -33,6 +37,8 @@ import {
 	type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { isolate } from "../lib/bidi";
+import { contentDir } from "../lib/content-direction";
 import { formatEffort, formatRelative } from "../lib/format";
 import {
 	sessionMentionLabel,
@@ -200,31 +206,39 @@ function StatusGlyph({ status }: { status: SessionMentionStatus }) {
 }
 
 function SessionHoverCard({
-	cardId,
+	statusId,
+	bodyId,
 	sessionId,
 	label,
+	labelDir,
 	row,
 	status,
 	statusLabel,
 	anchorRef,
 	cardRef,
+	copyBtnRef,
 	onPointerEnter,
 	onPointerLeave,
 	onBlur,
 	onEscape,
+	onDismiss,
 }: {
-	cardId: string;
+	statusId: string;
+	bodyId: string;
 	sessionId: string;
 	label: string;
+	labelDir: "ltr" | "rtl" | undefined;
 	row: SessionSummary | undefined;
 	status: SessionMentionStatus;
 	statusLabel: string | null;
 	anchorRef: React.RefObject<HTMLButtonElement | null>;
 	cardRef: React.RefObject<HTMLDivElement | null>;
+	copyBtnRef: React.RefObject<HTMLButtonElement | null>;
 	onPointerEnter: (event: React.PointerEvent<HTMLDivElement>) => void;
 	onPointerLeave: (event: React.PointerEvent<HTMLDivElement>) => void;
 	onBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
 	onEscape: () => void;
+	onDismiss: () => void;
 }) {
 	const [copied, setCopied] = useState(false);
 
@@ -266,7 +280,7 @@ function SessionHoverCard({
 				onEscape();
 			}
 		};
-		const onScrollOrResize = () => onEscape();
+		const onScrollOrResize = () => onDismiss();
 		document.addEventListener("keydown", onKey);
 		window.addEventListener("scroll", onScrollOrResize, true);
 		window.addEventListener("resize", onScrollOrResize);
@@ -275,7 +289,7 @@ function SessionHoverCard({
 			window.removeEventListener("scroll", onScrollOrResize, true);
 			window.removeEventListener("resize", onScrollOrResize);
 		};
-	}, [onEscape]);
+	}, [onEscape, onDismiss]);
 
 	const modelText = row?.model_label
 		? row.effort
@@ -284,17 +298,22 @@ function SessionHoverCard({
 		: "";
 	const folderText = row?.cwd ? shortenMentionPath(row.cwd) : "";
 	const updatedText = row && row.mtime > 0 ? formatRelative(row.mtime) : "";
+	/* Isolate the interpolated device name rather than wrapping the translated
+	   sentence in `<bdi>`: an outer `<bdi>` auto-detects LTR from a Latin
+	   device name and reverses Urdu RTL reading order (`Mac Studio پر`). */
 	const remoteText =
 		row?.locality === "remote" && row.owner_device_name
 			? messageRuntime.t("relay.session_mentions.remote_device", {
-					device: row.owner_device_name,
+					device: isolate(row.owner_device_name),
 				})
 			: "";
+
+	const copyWord = messageRuntime.t("relay.asks.card.command.copy");
+	const copiedWord = messageRuntime.t("relay.asks.id.copied");
 
 	const content = (
 		<div
 			ref={cardRef}
-			id={cardId}
 			data-session-mention-card={sessionId}
 			aria-label={label}
 			onPointerEnter={onPointerEnter}
@@ -302,74 +321,103 @@ function SessionHoverCard({
 			onBlur={onBlur}
 			className="fixed top-0 left-0 z-50 w-72 max-w-[calc(100vw-16px)] rounded-md border border-hairline bg-elevated p-2.5 text-meta text-ink shadow-overlay"
 		>
+			{/* Two-tier header (D4/MAJOR-3): status + copy action on tier 1 so
+			    long or localized status badges never crush the title below. */}
 			<div className="flex items-start justify-between gap-2">
-				<span className="line-clamp-2 min-w-0 text-body-sm font-medium break-words text-ink">
-					<bdi>{label}</bdi>
-				</span>
 				{statusLabel ? (
-					<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-surface px-1.5 py-0.5 text-meta leading-none text-ink-muted">
+					<span
+						id={statusId}
+						className="inline-flex min-w-0 items-center gap-1.5 rounded-full bg-surface px-2 py-0.5 text-meta leading-tight text-ink-muted"
+					>
 						<StatusGlyph status={status} />
-						<span>{statusLabel}</span>
+						<span className="break-words">{statusLabel}</span>
 					</span>
-				) : null}
-			</div>
-
-			{row ? (
-				modelText || folderText || updatedText || remoteText ? (
-					<div className="mt-1.5 flex flex-col gap-0.5 text-meta text-ink-muted">
-						{modelText ? (
-							<div className="flex min-w-0 items-center gap-1.5">
-								<span className="min-w-0 truncate" dir="ltr">
-									{modelText}
-								</span>
-							</div>
-						) : null}
-						{folderText ? (
-							<div className="flex min-w-0 items-center gap-1.5">
-								<span className="min-w-0 truncate font-mono text-mono-sm" dir="ltr">
-									{folderText}
-								</span>
-							</div>
-						) : null}
-						{remoteText || updatedText ? (
-							<div className="flex min-w-0 items-center gap-1.5 text-ink-dim">
-								{remoteText ? (
-									<span className="min-w-0 truncate">
-										<bdi>{remoteText}</bdi>
-									</span>
-								) : null}
-								{remoteText && updatedText ? <span aria-hidden="true">·</span> : null}
-								{updatedText ? <span className="shrink-0">{updatedText}</span> : null}
-							</div>
-						) : null}
-					</div>
-				) : null
-			) : (
-				<p className="mt-1.5 text-meta text-ink-muted">
-					{messageRuntime.t("relay.session_mentions.open_hint")}
-				</p>
-			)}
-
-			<div className="mt-2 flex items-center justify-between gap-2 border-t border-hairline pt-1.5">
-				<span dir="ltr" className="min-w-0 truncate font-mono text-mono-sm text-ink-dim">
-					{sessionId}
-				</span>
+				) : (
+					<span aria-hidden="true" className="inline-flex items-center py-0.5">
+						<StatusGlyph status={status} />
+					</span>
+				)}
 				<button
+					ref={copyBtnRef}
 					type="button"
 					data-testid="session-mention-copy-id"
 					aria-label={messageRuntime.t("relay.session_mentions.copy_id_label", { id: sessionId })}
 					onClick={(event) => {
 						event.stopPropagation();
-						void copySessionId(sessionId).then((ok) => {
-							if (ok) setCopied(true);
-						});
+						void copySessionId(sessionId)
+							.then((ok) => {
+								if (ok) setCopied(true);
+							})
+							.catch(() => {});
 					}}
 					className="shrink-0 cursor-pointer rounded-xs bg-surface px-1.5 py-0.5 text-meta text-ink-muted transition-colors hover:text-ink active:bg-sunken"
 				>
-					{copied
-						? messageRuntime.t("relay.asks.id.copied")
-						: messageRuntime.t("relay.asks.card.command.copy")}
+					{/* Single grid slot sized to the wider of Copy / Copied so
+					    switching state never shifts the button width (D6). */}
+					<span className="grid">
+						<span className="col-start-1 row-start-1">
+							{copied ? copiedWord : copyWord}
+						</span>
+						<span aria-hidden="true" className="invisible col-start-1 row-start-1">
+							{copyWord}
+						</span>
+						<span aria-hidden="true" className="invisible col-start-1 row-start-1">
+							{copiedWord}
+						</span>
+					</span>
 				</button>
+			</div>
+
+			{/* Descriptive body referenced by the pill's aria-describedby (D9),
+			    deliberately excluding the Copy button above and the live region below. */}
+			<div id={bodyId}>
+				<div
+					dir={labelDir}
+					className="mt-1.5 text-body-sm font-medium break-words text-ink"
+				>
+					{label}
+				</div>
+
+				{row ? (
+					modelText || folderText || updatedText || remoteText ? (
+						<div className="mt-1.5 flex flex-col gap-0.5 text-meta text-ink-muted">
+							{modelText ? (
+								<div className="flex min-w-0 items-center gap-1.5">
+									<span className="min-w-0 truncate" dir="ltr">
+										{modelText}
+									</span>
+								</div>
+							) : null}
+							{folderText ? (
+								<div className="flex min-w-0 items-center gap-1.5">
+									<span className="min-w-0 truncate font-mono text-mono-sm" dir="ltr">
+										{folderText}
+									</span>
+								</div>
+							) : null}
+							{remoteText || updatedText ? (
+								<div className="flex min-w-0 items-center gap-1.5 text-ink-dim">
+									{remoteText ? (
+										<span className="min-w-0 truncate">{remoteText}</span>
+									) : null}
+									{remoteText && updatedText ? <span aria-hidden="true">·</span> : null}
+									{updatedText ? <span className="shrink-0">{updatedText}</span> : null}
+								</div>
+							) : null}
+						</div>
+					) : null
+				) : (
+					<p className="mt-1.5 text-meta text-ink-muted">
+						{messageRuntime.t("relay.session_mentions.open_hint")}
+					</p>
+				)}
+
+				<div
+					dir="ltr"
+					className="mt-2 truncate border-t border-hairline pt-1.5 font-mono text-mono-sm text-ink-dim"
+				>
+					{sessionId}
+				</div>
 			</div>
 			<span aria-live="polite" className="sr-only">
 				{copied ? messageRuntime.t("relay.asks.id.copied_named", { id: sessionId }) : ""}
@@ -391,16 +439,20 @@ export const SessionMentionPill = memo(function SessionMentionPill({
 	const currentSessionId = useCurrentSessionId();
 	const isCurrent = currentSessionId === sessionId;
 	const label = sessionMentionLabel(sessionId, fallbackLabel, row?.conversation_name);
+	const labelDir = contentDir(label);
 	const status = sessionMentionStatus(row);
 	const statusLabel = statusText(status);
 
-	const cardId = useId();
+	const statusId = useId();
+	const bodyId = useId();
 	const [open, setOpen] = useState(false);
 	const pillRef = useRef<HTMLButtonElement>(null);
 	const cardRef = useRef<HTMLDivElement>(null);
+	const copyBtnRef = useRef<HTMLButtonElement>(null);
 	const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const lastPointerType = useRef<string>("");
+	const suppressFocusOpenRef = useRef(false);
 
 	const clearTimers = useCallback(() => {
 		if (openTimer.current !== null) {
@@ -435,6 +487,20 @@ export const SessionMentionPill = memo(function SessionMentionPill({
 		closeTimer.current = setTimeout(closeNow, HOVER_CLOSE_MS);
 	}, [clearTimers, closeNow]);
 
+	const handleEscape = useCallback(() => {
+		/* Only restore focus to the pill when focus was actually inside the
+		   hover card; pressing Escape while hovering with a mouse must never
+		   steal focus from another control such as the composer textarea. */
+		const focusWasInCard = Boolean(
+			cardRef.current && cardRef.current.contains(document.activeElement),
+		);
+		closeNow();
+		if (focusWasInCard) {
+			suppressFocusOpenRef.current = true;
+			pillRef.current?.focus();
+		}
+	}, [closeNow]);
+
 	useEffect(() => closeNow, [closeNow]);
 
 	const ariaLabel = isCurrent
@@ -446,9 +512,12 @@ export const SessionMentionPill = memo(function SessionMentionPill({
 				})
 			: messageRuntime.t("relay.session_mentions.pill_label_unknown", { name: label });
 
+	const describedBy = open ? (statusLabel ? `${statusId} ${bodyId}` : bodyId) : undefined;
+
 	const handleBlur = (event: React.FocusEvent<HTMLElement>) => {
 		const next = event.relatedTarget as Node | null;
 		if (next && (pillRef.current?.contains(next) || cardRef.current?.contains(next))) return;
+		lastPointerType.current = "";
 		closeNow();
 	};
 
@@ -461,7 +530,7 @@ export const SessionMentionPill = memo(function SessionMentionPill({
 				data-session-mention={sessionId}
 				data-session-status={status}
 				aria-label={ariaLabel}
-				aria-describedby={open ? cardId : undefined}
+				aria-describedby={describedBy}
 				aria-current={isCurrent ? "page" : undefined}
 				onPointerDown={(event) => {
 					lastPointerType.current = event.pointerType;
@@ -476,6 +545,10 @@ export const SessionMentionPill = memo(function SessionMentionPill({
 					scheduleClose();
 				}}
 				onFocus={() => {
+					if (suppressFocusOpenRef.current) {
+						suppressFocusOpenRef.current = false;
+						return;
+					}
 					/* Touch tap navigates directly without popping a hover card. */
 					if (lastPointerType.current === "touch") return;
 					let focusVisible = true;
@@ -488,9 +561,14 @@ export const SessionMentionPill = memo(function SessionMentionPill({
 				}}
 				onBlur={handleBlur}
 				onKeyDown={(event) => {
+					lastPointerType.current = "";
 					if (event.key === "Escape" && open) {
+						event.preventDefault();
 						event.stopPropagation();
-						closeNow();
+						handleEscape();
+					} else if (event.key === "ArrowDown" && open && copyBtnRef.current) {
+						event.preventDefault();
+						copyBtnRef.current.focus();
 					}
 				}}
 				onClick={() => {
@@ -498,23 +576,26 @@ export const SessionMentionPill = memo(function SessionMentionPill({
 					if (isCurrent) return;
 					navigate(`/s/${encodeURIComponent(sessionId)}`);
 				}}
-				className="inline-flex max-w-[12rem] cursor-pointer items-center gap-1 rounded-full border border-hairline bg-elevated px-1.5 py-[2px] align-baseline text-meta leading-none font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface active:bg-surface"
+				className="my-[1px] inline-flex min-w-0 max-w-[min(12rem,100%)] cursor-pointer items-center gap-1 rounded-full border border-hairline bg-elevated px-2 py-[2px] align-baseline text-meta leading-tight font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface active:bg-surface"
 			>
 				<StatusGlyph status={status} />
-				<span className="min-w-0 truncate">
-					<bdi>{label}</bdi>
+				<span dir={labelDir} className="min-w-0 truncate">
+					{label}
 				</span>
 			</button>
 			{open ? (
 				<SessionHoverCard
-					cardId={cardId}
+					statusId={statusId}
+					bodyId={bodyId}
 					sessionId={sessionId}
 					label={label}
+					labelDir={labelDir}
 					row={row}
 					status={status}
 					statusLabel={statusLabel}
 					anchorRef={pillRef}
 					cardRef={cardRef}
+					copyBtnRef={copyBtnRef}
 					onPointerEnter={(event) => {
 						if (event.pointerType === "touch") return;
 						clearTimers();
@@ -524,7 +605,8 @@ export const SessionMentionPill = memo(function SessionMentionPill({
 						scheduleClose();
 					}}
 					onBlur={handleBlur}
-					onEscape={closeNow}
+					onEscape={handleEscape}
+					onDismiss={closeNow}
 				/>
 			) : null}
 		</>

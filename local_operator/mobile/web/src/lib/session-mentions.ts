@@ -6,7 +6,12 @@
  * chars) degrade cleanly to plain label text instead of navigating.
  */
 import type { SessionSummary } from "../types";
-import { isSessionBlockingGate, isSessionBusy, unreadReply } from "./session-sections";
+import {
+	isSessionAsking,
+	isSessionBlockingGate,
+	isSessionBusy,
+	unreadReply,
+} from "./session-sections";
 
 /** 1–64 ASCII alphanumerics/hyphen/underscore, starting with an alphanumeric. */
 export const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -62,7 +67,10 @@ export function sessionMentionStatus(row: SessionSummary | undefined): SessionMe
 	if (row.unseen && (row.human_unread?.kind ?? row.completion_kind) === "error") return "error";
 	if (isSessionBlockingGate(row)) return "attention";
 	if (!row.ended && !row.leaving && isSessionBusy(row)) return "running";
-	if (unreadReply(row) || row.pending_queued || (row.asks_open ?? 0) > 0) return "unread";
+	// Resting sessions with an open queued ask still wait on the operator
+	// ("Waiting for you"), while busy sessions keep their running spinner above.
+	if (isSessionAsking(row)) return "attention";
+	if (unreadReply(row)) return "unread";
 	if (row.ended) return "ended";
 	return "idle";
 }

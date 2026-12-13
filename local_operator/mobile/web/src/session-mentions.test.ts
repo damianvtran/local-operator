@@ -111,7 +111,13 @@ describe("sessionMentionStatus", () => {
 		expect(sessionMentionStatus(summary({ background_work: true }))).toBe("running");
 		expect(sessionMentionStatus(summary({ subagents_running: 2 }))).toBe("running");
 		expect(sessionMentionStatus(summary({ subagents_queued: 1 }))).toBe("running");
-		expect(sessionMentionStatus(summary({ asks_open: 1 }))).toBe("unread");
+		// Resting session with an open queued ask needs operator attention ("Waiting for you").
+		expect(sessionMentionStatus(summary({ asks_open: 1 }))).toBe("attention");
+		expect(sessionMentionStatus(summary({ pending_queued: true }))).toBe("attention");
+		// Explicit local zero count overrides a stale peer pending_queued flag (PR #5212 parity).
+		expect(
+			sessionMentionStatus(summary({ asks_open: 0, pending_queued: true })),
+		).toBe("idle");
 		expect(sessionMentionStatus(summary({ agent_unread_at_ms: 1234 }))).toBe("unread");
 		expect(sessionMentionStatus(summary({ ended: true }))).toBe("ended");
 		expect(sessionMentionStatus(summary({}))).toBe("idle");

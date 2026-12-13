@@ -219,17 +219,34 @@ describe("SessionMentionPill rendering, navigation, and hover card", () => {
 		expect(alphaCard?.textContent).toContain("Waiting for you");
 		expect(alphaCard?.textContent).toContain("claude-opus-4 · high");
 		expect(alphaCard?.textContent).toContain("~/work/local-operator");
-		expect(alphaCard?.textContent).toContain("On Mac Studio");
+		expect(alphaCard?.textContent).toContain("On \u2068Mac Studio\u2069");
 		expect(alphaCard?.textContent).toContain("sess_alpha");
+		// MAJOR-2: no outer <bdi> around the interpolated remote sentence.
+		expect(alphaCard?.querySelector("bdi")).toBeNull();
+		// D4/MAJOR-3: untruncated title (no line-clamp-2).
+		expect(alphaCard?.innerHTML).not.toContain("line-clamp-2");
+		// D1/MAJOR-4: pill clamps to min(12rem, 100%) with min-w-0.
+		expect(alphaPill.className).toContain("min-w-0");
+		expect(alphaPill.className).toContain("max-w-[min(12rem,100%)]");
+		// D9: aria-describedby covers status + descriptive body, excluding Copy button.
+		const describedIds = (alphaPill.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+		expect(describedIds.length).toBeGreaterThan(0);
+		const describedText = describedIds
+			.map((id) => document.getElementById(id)?.textContent ?? "")
+			.join(" ");
+		expect(describedText).toContain("Remote Build Verification Run");
+		expect(describedText).toContain("Waiting for you");
+		expect(describedText).not.toContain("Copy");
 
-		// Copy ID button inside hover card works.
+		// Copy ID button inside hover card works (D6: stable slot with live announcement).
 		const copyBtn = screen.getByTestId("session-mention-copy-id");
 		await act(async () => {
 			fireEvent.click(copyBtn);
 			await Promise.resolve();
 		});
 		expect(writeText).toHaveBeenCalledWith("sess_alpha");
-		expect(copyBtn.textContent).toBe("Copied");
+		expect(copyBtn.querySelector("span > span")?.textContent).toBe("Copied");
+		expect(alphaCard?.querySelector('[aria-live="polite"]')?.textContent).toBe("Copied sess_alpha");
 
 		// Hovering a second pill closes the first card (single-open coordinator) and shows fallback hint.
 		fireEvent.pointerEnter(missingPill, { pointerType: "mouse" });
@@ -255,6 +272,111 @@ describe("SessionMentionPill rendering, navigation, and hover card", () => {
 		expect(document.querySelector('[data-session-mention-card="sess_missing"]')).not.toBeNull();
 		fireEvent.scroll(window);
 		expect(document.querySelector("[data-session-mention-card]")).toBeNull();
+	});
+
+	it("supports ArrowDown into Copy button, Escape return without reopen, and never steals external focus (D3/MAJOR-1)", async () => {
+		vi.useFakeTimers();
+		Stream.install();
+		release = retainSessionListStream();
+
+		render(
+			<div>
+				<textarea data-testid="composer-input" />
+				<SessionMentionPill sessionId="sess_kbd" fallbackLabel="Keyboard Session" />
+			</div>,
+		);
+
+		await emitSessions([
+			summary({
+				session_id: "sess_kbd",
+				conversation_name: "Keyboard Session",
+			}),
+		]);
+
+		const pill = document.querySelector('[data-session-mention="sess_kbd"]') as HTMLButtonElement;
+		const textarea = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+
+		// (a) Focus pill -> opens card -> ArrowDown moves focus to Copy button -> Escape returns focus to pill without reopening.
+		act(() => {
+			pill.focus();
+		});
+		expect(document.querySelector('[data-session-mention-card="sess_kbd"]')).not.toBeNull();
+
+		fireEvent.keyDown(pill, { key: "ArrowDown" });
+		const copyBtn = screen.getByTestId("session-mention-copy-id");
+		expect(document.activeElement).toBe(copyBtn);
+
+		fireEvent.keyDown(copyBtn, { key: "Escape" });
+		expect(document.querySelector('[data-session-mention-card="sess_kbd"]')).toBeNull();
+		expect(document.activeElement).toBe(pill);
+
+		// (b) External composer textarea focused + mouse hover pill + Escape closes card WITHOUT stealing focus.
+		act(() => {
+			textarea.focus();
+		});
+		expect(document.activeElement).toBe(textarea);
+
+		fireEvent.pointerEnter(pill, { pointerType: "mouse" });
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(150);
+		});
+		expect(document.querySelector('[data-session-mention-card="sess_kbd"]')).not.toBeNull();
+
+		fireEvent.keyDown(document, { key: "Escape" });
+		expect(document.querySelector('[data-session-mention-card="sess_kbd"]')).toBeNull();
+		expect(document.activeElement).toBe(textarea);
+
+		// Scroll dismissal also preserves external focus.
+		fireEvent.pointerEnter(pill, { pointerType: "mouse" });
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(150);
+		});
+		expect(document.querySelector('[data-session-mention-card="sess_kbd"]')).not.toBeNull();
+		fireEvent.scroll(window);
+		expect(document.querySelector('[data-session-mention-card="sess_kbd"]')).toBeNull();
+		expect(document.activeElement).toBe(textarea);
+	});
+
+	it("applies contentDir on pill label and card title, recovers hybrid touch->keyboard focus, and tolerates copy rejection (D2/MINOR-2/D6)", async () => {
+		vi.useFakeTimers();
+		Stream.install();
+		release = retainSessionListStream();
+
+		Object.defineProperty(navigator, "clipboard", {
+			value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
+			configurable: true,
+		});
+
+		render(
+			<div dir="rtl">
+				<SessionMentionPill sessionId="sess_ltr" fallbackLabel="English Pipeline Run" />
+				<SessionMentionPill sessionId="sess_rtl" fallbackLabel="اردو سیشن" />
+			</div>,
+		);
+
+		const ltrPill = document.querySelector('[data-session-mention="sess_ltr"]') as HTMLButtonElement;
+		const rtlPill = document.querySelector('[data-session-mention="sess_rtl"]') as HTMLButtonElement;
+
+		expect(ltrPill.querySelector("span.truncate")?.getAttribute("dir")).toBe("ltr");
+		expect(rtlPill.querySelector("span.truncate")?.getAttribute("dir")).toBe("rtl");
+
+		// Hybrid touch -> blur resets lastPointerType so subsequent keyboard focus opens the card.
+		fireEvent.pointerDown(ltrPill, { pointerType: "touch" });
+		fireEvent.blur(ltrPill);
+		act(() => {
+			ltrPill.focus();
+		});
+		const card = document.querySelector('[data-session-mention-card="sess_ltr"]');
+		expect(card).not.toBeNull();
+		expect(card?.querySelector('[dir="ltr"]')?.textContent).toBe("English Pipeline Run");
+
+		// Rejected clipboard write does not throw or falsely show "Copied".
+		const copyBtn = screen.getByTestId("session-mention-copy-id");
+		await act(async () => {
+			fireEvent.click(copyBtn);
+			await Promise.resolve();
+		});
+		expect(copyBtn.querySelector("span > span")?.textContent).toBe("Copy");
 	});
 });
 
