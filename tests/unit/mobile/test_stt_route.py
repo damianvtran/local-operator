@@ -11,6 +11,11 @@ THE SAME BYTES it reads sessions from.
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from typing import Any
 
 import pytest
@@ -21,6 +26,7 @@ from local_operator.clients.stt import SttBackendUnavailable, SttOutcome
 from local_operator.mobile import daemon as daemon_mod
 from local_operator.mobile import stt as mobile_stt
 from local_operator.mobile.daemon import MobileDaemon, build_app
+from tests.unit.mobile.test_relay_route_latency import DEADLOCK_GUARD_S
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +48,101 @@ def _logged_in() -> TestClient:
 
 def _audio(blob: bytes = b"not-really-audio", mime: str = "audio/wav") -> dict[str, Any]:
     return {"files": {"audio": ("clip.wav", blob, mime)}}
+
+
+def test_radient_reuses_only_the_connection_between_takes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count actual HTTP/1.1 connections, not milliseconds or calls to a mock."""
+    from pydantic import SecretStr
+
+    from local_operator.providers import radient_credentials
+
+    takes = count()
+    overlap = threading.Barrier(2, timeout=DEADLOCK_GUARD_S)
+    seen: list[tuple[Upstream, Message, bytes]] = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        # One handler per accepted socket, not per request.
+        protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            self.closed = threading.Event()
+
+        def finish(self) -> None:
+            super().finish()
+            self.closed.set()
+
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append((self, self.headers, body))
+            if b"drop-clip" in body:
+                self.close_connection = True  # lost reply after accepting the entire POST
+                return
+            if b"overlap-clip" in body:
+                overlap.wait()
+            result = {"text": "Uh, hello.", "provider": "elevenlabs", "status": "ok"}
+            payload = json.dumps({"result": result}).encode()
+            if b"redirect-clip" in body and self.path != "/replay":
+                self.send_response(307)
+                self.send_header("Location", "/replay")
+            else:
+                self.send_response(402 if b"quota-clip" in body else 200)
+            self.send_header("Set-Cookie", "take=previous; Path=/")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    async def available() -> dict[str, Any]:
+        return {"available": True, "path": "provider_stt_radient", "reason": ""}
+
+    async def credential(*args: Any, **kwargs: Any) -> SecretStr:
+        return SecretStr(f"fixture-{next(takes)}")
+
+    monkeypatch.setattr(mobile_stt, "stt_availability", available)
+    monkeypatch.setattr(radient_credentials, "resolve_radient_credential", credential)
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
+        monkeypatch.setenv("RADIENT_API_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            with _client() as client:
+                client.post("/login", data={"password": "pw123"})
+
+                def submit(blob: bytes) -> int:
+                    response = client.post(
+                        "/api/transcribe", data={"language": "en-US"}, **_audio(blob)
+                    )
+                    if response.status_code == 200:
+                        assert response.json()["text"] == "Hello."
+                        assert response.json()["provider"] == "elevenlabs"
+                    return response.status_code
+
+                assert submit(b"first-clip") == submit(b"next-clip") == 200
+                assert seen[0][0] is seen[1][0]
+                assert b"first-clip" in seen[0][2] and b"next-clip" in seen[1][2]
+                assert b'filename="audio.wav"' in seen[1][2]
+                assert submit(b"quota-clip") == 402
+                assert submit(b"redirect-clip") == 502
+                assert submit(b"drop-clip") == 502
+                assert [h["Authorization"] for _, h, _ in seen] == [
+                    f"Bearer fixture-{i}" for i in range(5)
+                ]  # no credential reuse, no replay
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    statuses = list(pool.map(submit, (b"overlap-clip-A", b"overlap-clip-B")))
+                assert statuses == [200, 200]
+                assert len(seen) == 7 and seen[5][0] is not seen[6][0]
+                assert {h["Authorization"] for _, h, _ in seen[5:]} == {
+                    "Bearer fixture-5",
+                    "Bearer fixture-6",
+                }
+                assert all("Cookie" not in headers for _, headers, _ in seen)
+            # Lifespan shutdown must release the winning idle socket too.
+            assert all(handler.closed.wait(DEADLOCK_GUARD_S) for handler, _, _ in seen)
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def test_transcribe_requires_auth_and_refuses_cross_origin() -> None:

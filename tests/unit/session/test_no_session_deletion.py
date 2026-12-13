@@ -5059,17 +5059,6 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Removes ONE reconciled receipt in <config_dir>/hub/publication-previews/",
     ),
-    # -- speech-to-text temp scratch (mobile STT) ---------------------------
-    # The Radient leg writes the uploaded clip into a directory THIS call
-    # minted one line above via ``tempfile.mkdtemp(prefix="lop-stt-")`` — a
-    # fresh path under the SYSTEM temp root, never a session id, a config dir,
-    # or caller input — and the ``finally`` clears that same local. It
-    # provably cannot name a directory under ``sessions/``.
-    (
-        "local_operator/clients/stt.py::_transcribe_radient_sync",
-        "shutil.rmtree",
-        "Removes this call's own mkdtemp under the system temp root; no session path",
-    ),
     # -- stt: the media-upload spool (cascade phase 0) -----------------------
     # Both calls remove the SAME ``tempfile.mkdtemp()`` spool this endpoint
     # created for one uploaded recording — the write-failure path and the
