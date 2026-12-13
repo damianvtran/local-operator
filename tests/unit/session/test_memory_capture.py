@@ -1858,26 +1858,73 @@ def test_post_compaction_hint_is_bounded_review_not_automatic_confirmation(store
 
 
 def test_every_hint_variant_stays_within_80_token_budget(store):
-    """Clean, partial, declined, failed, evicted, and floored hints all stay <=80 tokens."""
+    """All hint variants stay <=80 tokens even under real high-token 32-hex uuid4().hex IDs."""
     from local_operator.compaction.tokens import count_text_tokens
 
+    # High-entropy 32-hex IDs matching real ``Transcript`` entry IDs (``uuid.uuid4().hex``).
+    real_hex_ids = (
+        "f1a2b3c4d5e64789a0b1c2d3e4f50617",
+        "a7f3c91d4b824e6f9012c3d4e5f6a7b8",
+    )
     variants = [
         ("ok-clean", "ok", 3, None, 0, 0, 0, False),
         ("ok-timeout", "ok", 2, "timeout", 0, 0, 0, False),
         ("ok-write", "ok", 2, "write-refused", 1, 0, 0, False),
         ("ok-admit", "ok", 2, "admission-skip", 0, 1, 0, False),
-        ("ok-legacy", "ok", 2, "refused-row", 1, 1, 0, False),
+        ("ok-legacy", "ok", 2, "refused-row", 10, 8, 0, False),
         ("ok-evict", "ok", 2, None, 0, 0, 3, False),
         ("ok-floor", "ok", 2, None, 0, 0, 0, True),
-        ("ok-worst", "ok", 2, "write-refused", 2, 0, 3, True),
+        ("ok-admit-both", "ok", 2, "admission-skip", 0, 1, 3, True),
+        ("ok-legacy-both", "ok", 2, "refused-row", 10, 8, 3, True),
         ("declined", "declined", 0, "admission-skip", 0, 2, 0, False),
+        ("declined-both", "declined", 0, "admission-skip", 0, 2, 3, True),
         ("fail-to", "failed", 0, "timeout", 0, 0, 0, False),
         ("fail-qt", "failed", 0, "quota", 0, 0, 0, False),
-        ("fail-wr", "failed", 0, "write-refused", 2, 0, 0, False),
+        ("fail-wr-both", "failed", 0, "write-refused", 2, 0, 3, True),
     ]
     sid = store.identity.session_id
-    for mid, status, n, reason, refused, skipped, evicted, floored in variants:
-        meta_payload: dict[str, Any] = {"reason": reason, "refused": refused, "skipped": skipped}
+    for base_hex in real_hex_ids:
+        for idx, (label, status, n, reason, refused, skipped, evicted, floored) in enumerate(
+            variants
+        ):
+            # Vary the tail while keeping the high-entropy 8-char prefix intact.
+            mid = f"{base_hex[:-2]}{idx:02x}"
+            meta_payload: dict[str, Any] = {
+                "reason": reason,
+                "refused": refused,
+                "skipped": skipped,
+            }
+            if evicted:
+                meta_payload["evicted"] = evicted
+            if floored:
+                meta_payload["floored"] = True
+            with store.connection() as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO captures(session,compaction,status,n) VALUES(?,?,?,?)",
+                    (sid, mid, status, n),
+                )
+                db.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                    (f"capture.{sid}.{mid}", json.dumps(meta_payload)),
+                )
+                db.commit()
+            rendered = hint(store, mid)
+            tokens = count_text_tokens(rendered)
+            assert tokens <= 80, f"{label} ({mid}) exceeded 80 tokens ({tokens}): {rendered!r}"
+
+
+def test_hint_reports_eviction_and_floor_on_declined_and_failed_statuses(store):
+    """Non-``ok`` statuses still report eviction/floor notices when rows were evicted."""
+    from local_operator.compaction.tokens import count_text_tokens
+
+    sid = store.identity.session_id
+    cases = [
+        ("f1a2b3c4d5e64789a0b1c2d3e4f50601", "declined", "admission-skip", 2, False),
+        ("f1a2b3c4d5e64789a0b1c2d3e4f50602", "failed", "quota", 0, True),
+        ("f1a2b3c4d5e64789a0b1c2d3e4f50603", "failed", "write-refused", 3, True),
+    ]
+    for mid, status, reason, evicted, floored in cases:
+        meta_payload: dict[str, Any] = {"reason": reason, "refused": 1, "skipped": 1}
         if evicted:
             meta_payload["evicted"] = evicted
         if floored:
@@ -1885,7 +1932,7 @@ def test_every_hint_variant_stays_within_80_token_budget(store):
         with store.connection() as db:
             db.execute(
                 "INSERT OR REPLACE INTO captures(session,compaction,status,n) VALUES(?,?,?,?)",
-                (sid, mid, status, n),
+                (sid, mid, status, 0),
             )
             db.execute(
                 "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
@@ -1893,8 +1940,11 @@ def test_every_hint_variant_stays_within_80_token_budget(store):
             )
             db.commit()
         rendered = hint(store, mid)
-        tokens = count_text_tokens(rendered)
-        assert tokens <= 80, f"{mid} exceeded 80 tokens ({tokens}): {rendered!r}"
+        assert count_text_tokens(rendered) <= 80
+        if evicted:
+            assert "forgotten to keep automatic capture" in rendered
+        if floored:
+            assert "can no longer forget older candidates" in rendered
 
 
 def test_reviewed_candidate_correction_keeps_source_and_refuses_stale_revision(store):

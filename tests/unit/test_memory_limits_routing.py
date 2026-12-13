@@ -802,8 +802,34 @@ def test_triage_surfaces_read_only_stale_candidates_and_excludes_them_from_apply
 
     now = time.time()
     ids = _seed_misrouted(tmp_path)
+    # Add a 45d-old work-shaped global fact whose source session exists (must appear in
+    # move ``groups`` and NEVER be double-listed in ``stale``) plus a 45d-old stranded
+    # work-shaped fact (missing source session, stays in global -> MAY appear in ``stale``).
+    old_moving_work = MemoryStore(tmp_path, MemoryIdentity("aaaa00000001"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(memory, "scope_fit", lambda scope, fact: None)
+        old_work_moving = old_moving_work.put(
+            "global",
+            {
+                "title": "Old lane checkpoint",
+                "body": "Lane goal: ship old verification milestone",
+                "created_at": now - 45 * 86400,
+            },
+        )
+        old_work_stranded = MemoryStore(tmp_path, MemoryIdentity("dead00000009")).put(
+            "global",
+            {
+                "title": "Stranded old lane checkpoint",
+                "body": "Lane goal: orphaned verification milestone",
+                "created_at": now - 45 * 86400,
+            },
+        )
     base_plan = memory_triage.plan(tmp_path)
     base_fp = base_plan["fingerprint"]
+    moving_ids = {f["id"] for g in base_plan["groups"] for f in g["facts"]}
+    assert old_work_moving["id"] in moving_ids
+    assert old_work_moving["id"] not in {r["id"] for r in base_plan["stale"]}
+    assert old_work_stranded["id"] in {r["id"] for r in base_plan["stale"]}
 
     store = _store(tmp_path)
     old_unverified = store.put(
@@ -866,10 +892,12 @@ def test_triage_surfaces_read_only_stale_candidates_and_excludes_them_from_apply
     plan_no_stats = memory_triage.plan(tmp_path)
     stale_ids_no_stats = {row["id"] for row in plan_no_stats["stale"]}
     assert stale_ids_no_stats == {
+        old_work_stranded["id"],
         old_unverified["id"],
         old_stale_recall["id"],
         old_recent_recall["id"],
     }
+    assert old_work_moving["id"] not in stale_ids_no_stats
     assert old_verified["id"] not in stale_ids_no_stats
     assert old_pinned["id"] not in stale_ids_no_stats
     assert recent_unverified["id"] not in stale_ids_no_stats
@@ -906,14 +934,22 @@ def test_triage_surfaces_read_only_stale_candidates_and_excludes_them_from_apply
     assert not failed, raw
     preview = json.loads(raw)
     stale_by_id = {row["id"]: row for row in preview["stale"]}
-    assert set(stale_by_id) == {old_unverified["id"], old_stale_recall["id"]}
+    assert set(stale_by_id) == {
+        old_work_stranded["id"],
+        old_unverified["id"],
+        old_stale_recall["id"],
+    }
+    assert old_work_moving["id"] not in stale_by_id
     assert stale_by_id[old_unverified["id"]]["recalls"] == 0
     assert stale_by_id[old_stale_recall["id"]]["recalls"] == 4
     assert stale_by_id[old_unverified["id"]]["age_days"] >= 44
     assert "Stale review candidates (unverified, >30d old):" in human
     assert old_unverified["id"][:13] in human
     assert "rec=4" in human
-    assert "forget --scope global --older-than 30d --unverified" in human
+    sample_id = preview["stale"][0]["id"]
+    sample_rev = preview["stale"][0]["revision"]
+    assert f"forget global/{sample_id} --revision {sample_rev} --yes" in human
+    assert "--older-than 30d --unverified" not in human
     assert "--verified" in human
 
     # Applying the triage plan moves ONLY the work-shaped facts and leaves stale facts intact.

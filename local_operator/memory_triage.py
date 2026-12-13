@@ -122,7 +122,39 @@ def plan(
                     "SELECT r.entity, r.last_at, r.n FROM recall_stats r "
                     "JOIN current c ON c.entity_id=r.entity WHERE c.scope='global'"
                 ).fetchall():
-                    recall_info[str(ent)] = (float(last_at or 0), int(n_val or 0))
+                    recall_info[str(ent)] = (float(last_at or 0), max(0, int(n_val or 0)))
+
+            def _record_stale(
+                entity_id: str, rev: str, row_fact: dict[str, Any], row_tokens: int
+            ) -> None:
+                # Only rows staying in global (not already queued in ``groups`` to move)
+                # are surfaced as stale review candidates, avoiding double-listing.
+                created_at = row_fact.get("created_at")
+                if (
+                    row_fact.get("verified_at") is None
+                    and not row_fact.get("pinned")
+                    and isinstance(created_at, (int, float))
+                    and not isinstance(created_at, bool)
+                    and 0 < created_at <= now - STALE_AGE_S
+                ):
+                    last_at, recall_n = recall_info.get(entity_id, (0.0, 0))
+                    if recall_n == 0 or last_at <= now - STALE_RECALL_WINDOW_S:
+                        raw_title = row_fact.get("title")
+                        stale.append(
+                            {
+                                "id": entity_id,
+                                "revision": rev,
+                                "age_days": int((now - float(created_at)) // 86400),
+                                "tokens": row_tokens,
+                                "recalls": recall_n,
+                                "title": (
+                                    str(raw_title)[:_TITLE_CHARS]
+                                    if _exportable(raw_title)
+                                    else "[withheld]"
+                                ),
+                            }
+                        )
+
             for row in rows:
                 entity, revision = row["entity_id"], row["op_id"]
                 fact = json.loads(row["fact"])
@@ -132,42 +164,19 @@ def plan(
                 tokens = fact_tokens(fact)
                 total["facts"] += 1
                 total["tokens"] += tokens
-                created_at = fact.get("created_at")
-                if (
-                    fact.get("verified_at") is None
-                    and not fact.get("pinned")
-                    and isinstance(created_at, (int, float))
-                    and not isinstance(created_at, bool)
-                    and 0 < created_at <= now - STALE_AGE_S
-                ):
-                    last_at, recall_n = recall_info.get(entity, (0.0, 0))
-                    if recall_n == 0 or last_at <= now - STALE_RECALL_WINDOW_S:
-                        raw_title = fact.get("title")
-                        stale.append(
-                            {
-                                "id": entity,
-                                "revision": revision,
-                                "age_days": int((now - float(created_at)) // 86400),
-                                "tokens": tokens,
-                                "recalls": recall_n,
-                                "title": (
-                                    str(raw_title)[:_TITLE_CHARS]
-                                    if _exportable(raw_title)
-                                    else "[withheld]"
-                                ),
-                            }
-                        )
                 markers = fact_markers(fact)
                 named = [ref for ref in wanted if len(ref) >= 8 and entity.startswith(ref)]
                 matched_includes.update(named)
                 if not markers and not named:
                     kept["facts"] += 1
                     kept["tokens"] += tokens
+                    _record_stale(entity, revision, fact, tokens)
                     continue
                 source = (fact.get("source") or {}).get("session") or ""
                 if only_set and source not in only_set:
                     kept["facts"] += 1
                     kept["tokens"] += tokens
+                    _record_stale(entity, revision, fact, tokens)
                     continue
                 # ``source.session`` is WRITER-ASSERTED (``prepare_fact`` lets a
                 # caller's source override the host stamp), so it is trusted only for
@@ -176,12 +185,14 @@ def plan(
                 if row["origin"] != local_origin:
                     foreign["facts"] += 1
                     foreign["tokens"] += tokens
+                    _record_stale(entity, revision, fact, tokens)
                     continue
                 # A real conversation (it has a transcript), not merely a directory.
                 directory = store._session_directory(source, db) if source else None
                 if directory is None or not store.is_session(source, db):
                     stranded["facts"] += 1
                     stranded["tokens"] += tokens
+                    _record_stale(entity, revision, fact, tokens)
                     continue
                 group = groups.setdefault(
                     source,
@@ -395,5 +406,8 @@ def render(value: dict[str, Any], prefix: str) -> list[str]:
             f"  Keep:    {prefix} edit global/{sample['id']} "
             f"--revision {sample['revision']} --verified"
         )
-        lines.append(f"  Retire:  {prefix} forget --scope global --older-than 30d --unverified")
+        lines.append(
+            f"  Retire:  {prefix} forget global/{sample['id']} "
+            f"--revision {sample['revision']} --yes"
+        )
     return lines

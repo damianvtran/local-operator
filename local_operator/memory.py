@@ -1386,21 +1386,51 @@ def suggestion_block(lines: str) -> str:
     return SUGGESTION_BLOCK_HEADER + lines + SUGGESTION_BLOCK_CLOSING
 
 
+#: Month abbreviations/names recognized inside attribution parentheticals.
+_SUGGESTION_MONTH_RE = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+#: Date or explicit attribution cue required inside ``<Name> (...):`` parentheticals
+#: so genuine topic qualifiers like ``Minerva (prod-2):``, ``Postgres (staging):``,
+#: ``Passport (Canadian):``, or ``Docker (macOS):`` are never stripped.
+_SUGGESTION_PAREN_CUE = (
+    r"(?:\d{4}-\d{2}-\d{2}"
+    rf"|\b{_SUGGESTION_MONTH_RE}\s+\d{{1,2}}\b"
+    rf"|\b\d{{1,2}}\s+{_SUGGESTION_MONTH_RE}\b"
+    r"|\b(?:ask\s+\S|relayed|confirmed|learned|verified|operator|standing|answer)\b)"
+)
+#: Optional date or parenthetical metadata permitted after meta-preamble keywords
+#: (never unconstrained prose like ``User preference on coffee:`` or ``User note about Elara:``).
+_SUGGESTION_META_QUAL = r"(?:\s+(?:on\s+)?\d{4}-\d{2}-\d{2})?(?:\s*\([^)]{1,60}\))?"
 #: Verbose attribution/date/meta preambles that crowd out the actual fact in
 #: ``<memory_suggestions>`` titles (e.g. ``Operator decision (2026-11-15, ...): ``,
-#: ``Damian (2026-11-23): ``, ``2026-10-24: ``). Genuine topic prefixes like
-#: ``Minerva QA: `` or ``Radient stack: `` do not match and stay untouched.
+#: ``Damian (2026-11-23, ask a-073d): ``, ``Standing permission (Damian, 2026-11-13): ``,
+#: ``2026-10-24: ``). Genuine topic prefixes stay untouched.
 _SUGGESTION_PREAMBLE_RE = re.compile(
     r"^(?:"
     r"\[?\d{4}-\d{2}-\d{2}\]?(?:\s*\([^)]{1,50}\))?"
     r"|(?:operator|user)\s+(?:standing\s+)?(?:decision|directive|requirement|instruction|"
-    r"rule|preference|policy|note|ruling|permission|feedback)\b[^:]{0,65}"
-    r"|standing\s+(?:permission|directive|rule|instruction|policy|decision)\b[^:]{0,65}"
-    r"|(?:ruling|lesson(?:\s+learned)?)\b[^:]{0,65}"
-    r"|(?-i:[A-Z][a-z]{1,20})\s*\((?!v?\d+(?:\.\d+)*\))[^)]{2,60}\)"
+    r"rule|preference|policy|note|ruling|permission|feedback)\b"
+    + _SUGGESTION_META_QUAL
+    + r"|standing\s+(?:permission|directive|rule|instruction|policy|decision)\b"
+    + _SUGGESTION_META_QUAL
+    + r"|(?:ruling|lesson(?:\s+learned)?)\b"
+    + _SUGGESTION_META_QUAL
+    + r"|(?-i:[A-Z][a-z]{1,20})\s*\((?=[^)]*"
+    + _SUGGESTION_PAREN_CUE
+    + r")[^)]{2,60}\)"
     r")\s*:\s*",
     re.I,
 )
+
+
+def _strip_suggestion_preamble(text: str) -> str | None:
+    """Return post-colon substance if ``text`` opens with a verbose preamble (<90 chars)."""
+    match = _SUGGESTION_PREAMBLE_RE.match(text)
+    if match is not None and match.group(0).rfind(":") < 90:
+        return text[match.end() :].strip()
+    return None
 
 
 def _clip_preview(text: str, limit: int) -> str:
@@ -1422,33 +1452,39 @@ def _suggestion_preview(title: str, body: str) -> str:
     1. Verbose attribution/date/meta preamble ending in ``:`` within the first 90
        chars -> surface the substantive post-colon text from ``body`` (<=96 chars).
     2. Short distinct label (<32 chars, not already a prefix of ``body``) -> pair
-       ``"{title} — {snippet}"`` (<=100 chars) so the agent sees the fact content.
-    3. Otherwise return ``title`` unchanged.
+       ``"{title} — {snippet}"`` (<=100 chars, stripping any verbose preamble from
+       ``body`` first) so the agent sees the fact content.
+    3. Otherwise return whitespace-normalized ``clean_title`` (collapsing raw
+       Unicode line separators like ``\\u2028``/``\\u2029`` before ``ensure_ascii=False``).
     """
     clean_title = " ".join(title.split()).strip()
     clean_body = " ".join(body.split()).strip()
-    match = _SUGGESTION_PREAMBLE_RE.match(clean_title)
-    if match is not None and match.group(0).rfind(":") < 90:
-        body_match = _SUGGESTION_PREAMBLE_RE.match(clean_body)
-        if body_match is not None and body_match.group(0).rfind(":") < 90:
-            substantive = clean_body[body_match.end() :].strip()
+    title_after = _strip_suggestion_preamble(clean_title)
+    if title_after is not None:
+        body_after = _strip_suggestion_preamble(clean_body)
+        if body_after is not None:
+            substantive = body_after
         elif clean_body:
             substantive = clean_body
         else:
-            substantive = clean_title[match.end() :].strip()
+            substantive = title_after
         if not substantive:
-            substantive = clean_title[match.end() :].strip()
+            substantive = title_after
         if substantive:
             return _clip_preview(substantive, 96)
-        return title
+        return clean_title
     if (
         clean_title
         and len(clean_title) < 32
         and clean_body
         and not clean_body.lower().startswith(clean_title.lower())
     ):
-        return _clip_preview(f"{clean_title} — {clean_body}", 100)
-    return title
+        body_after = _strip_suggestion_preamble(clean_body)
+        snippet = body_after if body_after else clean_body
+        if not snippet.lower().startswith(clean_title.lower()):
+            return _clip_preview(f"{clean_title} — {snippet}", 100)
+        return _clip_preview(snippet, 100)
+    return clean_title
 
 
 def suggest_line(item: Mapping[str, Any]) -> str:
@@ -4885,7 +4921,7 @@ class MemoryStore:
                         f"SELECT entity, n FROM recall_stats WHERE entity IN ({placeholders})",
                         ids,
                     ).fetchall():
-                        recall_counts[str(ent)] = int(n_val or 0)
+                        recall_counts[str(ent)] = max(0, int(n_val or 0))
             # Deterministic Python rerank over the <=100-row candidate pool combining
             # lexical relevance, status/pin/verification authority, scope-aware
             # recency, and a capped (+15%) recall boost so frequently suggested rows

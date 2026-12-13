@@ -528,6 +528,12 @@ def test_search_composite_reranker_authority_recency_and_capped_recall(store):
     unscoped = [i["id"] for i in store.search("Aurora cadence", scope=None, limit=5)]
     assert unscoped[:2] == [s_fact["id"], g_fact["id"]]
 
+    # 5. Corrupted negative ``recall_stats.n`` must clamp to 0 instead of raising ValueError.
+    with store.connection() as db:
+        db.execute("UPDATE recall_stats SET n=-5 WHERE entity=?", (twin_a["id"],))
+        db.commit()
+    assert store.search("Helios endpoint", scope="global", limit=2)
+
 
 def test_suggestion_preview_strips_preambles_preserves_topics_and_enriches_short_titles(store):
     """``_suggestion_preview`` makes suggestions readable without mutating stored titles."""
@@ -553,13 +559,14 @@ def test_suggestion_preview_strips_preambles_preserves_topics_and_enriches_short
             "Always run live smoke checks before ship.",
         ),
         (
-            "Damian (2026-11-23): Staging port",
-            "Damian (2026-11-23): Switch staging port to 8443 for TLS testing.",
+            "Damian (2026-11-23, ask a-073d): Staging port",
+            "Damian (2026-11-23, ask a-073d): Switch staging port to 8443 for TLS testing.",
             "Switch staging port to 8443 for TLS testing.",
         ),
         (
-            "Standing permission (2026-10-01): Auto-merge C0",
-            "Standing permission (2026-10-01): Auto-merge C0 doc typo fixes after green CI.",
+            "Standing permission (Damian, 2026-11-13): Auto-merge C0",
+            "Standing permission (Damian, 2026-11-13): "
+            "Auto-merge C0 doc typo fixes after green CI.",
             "Auto-merge C0 doc typo fixes after green CI.",
         ),
         (
@@ -578,23 +585,45 @@ def test_suggestion_preview_strips_preambles_preserves_topics_and_enriches_short
         assert preview.startswith(expected_prefix), (title, preview)
         assert len(preview) <= 96
 
-    # 2. Genuine topic prefixes stay intact.
-    topic_a = "Minerva QA: Staging uses ca-central-1 and deploys run Tuesdays"
-    assert _suggestion_preview(topic_a, topic_a) == topic_a
-    topic_b = "Radient stack: Go API backed by Postgres and Redis"
-    assert _suggestion_preview(topic_b, topic_b) == topic_b
+    # 2. Genuine topic prefixes and ``<Topic> (<qualifier>):`` / ``User preference on ...:``
+    # titles MUST stay untouched.
+    untouched = [
+        "Minerva QA: Staging uses ca-central-1 and deploys run Tuesdays",
+        "Radient stack: Go API backed by Postgres and Redis",
+        "Minerva (prod-2): API runs in ca-central-1",
+        "Postgres (staging): port 5432 on internal subnet",
+        "Radient (staging): Go API backed by Postgres",
+        "Passport (Canadian): renew before March 2027",
+        "Docker (macOS): use Colima instead of Docker Desktop",
+        "User preference on coffee: dark roast beans only",
+        "User note about Elara: lives in Dunedin, New Zealand",
+    ]
+    for topic in untouched:
+        assert _suggestion_preview(topic, topic) == topic, topic
 
-    # 3. Short distinct labels (<32 chars) append a body snippet; redundant prefixes do not.
+    # 3. Short distinct labels (<32 chars) append a body snippet (stripping any verbose
+    # preamble from the body first); redundant prefixes do not double-prefix.
     enriched = _suggestion_preview(
         "Personal memory boundaries",
         "Global memory is only for durable personal facts, never task progress.",
     )
     assert enriched.startswith("Personal memory boundaries — Global memory")
     assert len(enriched) <= 100
+    enriched_clean_body = _suggestion_preview(
+        "Keychain policy",
+        "Operator decision (2026-11-15, Damian): Keep Keychain signing without Touch ID.",
+    )
+    assert enriched_clean_body == "Keychain policy — Keep Keychain signing without Touch ID."
     assert (
         _suggestion_preview("Mercury deployment", "Mercury deployment proof docs/proof.md")
         == "Mercury deployment"
     )
+    # Case 3 fallback normalizes Unicode line separators before ``ensure_ascii=False``.
+    norm_fallback = _suggestion_preview(
+        "Long descriptive topic title\u2028spanning two lines\u2029here",
+        "Long descriptive topic title spanning two lines here",
+    )
+    assert "\u2028" not in norm_fallback and "\u2029" not in norm_fallback
 
     # 4. End-to-end ``search(suggest=True)`` populates ``preview`` and respects 180 tokens,
     # while ``suggest_line`` stays backwards-compatible when ``preview`` is absent.
