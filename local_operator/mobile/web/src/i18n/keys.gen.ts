@@ -736,6 +736,7 @@ export type MessageParams = {
   "wire.errors.agents.team_tenant_mismatch": { "owner": string; "tenant_id": string };
   "wire.errors.agents.validation_error": { "error": string };
   "wire.errors.agents.variable_not_found": { "variable_key": string; "agent_id": string };
+  "wire.errors.approval.review_in_terminal": undefined;
   "wire.errors.auth.account_not_found": undefined;
   "wire.errors.auth.auth_refusal": { "error": string };
   "wire.errors.auth.credentials_missing": undefined;

@@ -619,6 +619,20 @@ _TRIGGER_FOR_LEAVING: dict[str, str] = {
 }
 
 
+class ApprovalDetailReviewRequired(ValueError, RuntimeError):
+    """An Allow opened details in the owning terminal; the gate is still pending."""
+
+    code = "approval_detail_review_required"
+    trigger = "approval_answer"
+    CARD_OPS = frozenset({trigger})
+
+    def __init__(self) -> None:
+        from local_operator.i18n.keys import wire_errors_approval
+        from local_operator.i18n.messages import render_resolved
+
+        super().__init__(render_resolved(wire_errors_approval.review_in_terminal()))
+
+
 class OperatorAuthorityRequired(ValueError, RuntimeError):
     """This request would loosen a running gate, and did not come from its console.
 
@@ -1227,6 +1241,8 @@ def admission_error(
             trigger=trigger if isinstance(trigger, str) else "",
             leaving=leaving if isinstance(leaving, str) else "",
         )
+    if code == ApprovalDetailReviewRequired.code:
+        return ApprovalDetailReviewRequired()
     if code == OperatorAuthorityUnconfigured.code:
         # Ahead of the base class only for legibility: the two codes are
         # distinct strings, so neither can shadow the other.

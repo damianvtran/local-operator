@@ -7,14 +7,23 @@ from pathlib import Path
 
 import pytest
 
-from local_operator.harness.types import ToolContext
+from local_operator.harness.approval import (
+    MUSIC_UPLOAD_GATE,
+    remember_operator_cap,
+    reset_operator_caps_for_tests,
+)
+from local_operator.harness.types import ToolContext, ToolResult
+from local_operator.i18n import catalogues
+from local_operator.mobile.attach_client import AttachClient
 from local_operator.paths import CONFIG_DIR_ENV
 from local_operator.secrets.access import open_store
+from local_operator.session.errors import ApprovalDetailReviewRequired, OperatorAuthorityRequired
 from local_operator.tools.secret_tool import execute_secret
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.approval import ApprovalPrompt
 from local_operator.tui.widgets.community_post_view import ApprovalDetailScreen
 from local_operator.variables import VariableStore
+from tests.unit.session.test_session import ScriptedStream, make_session, wait_for
 from tests.unit.tui.test_app_pilot import _factory
 from tests.unit.tui.test_approvals_ux import GatedSession, _boot, _gate, _wait_prompt
 from tests.unit.tui.test_community_post_card import _settle
@@ -101,6 +110,108 @@ async def test_clipped_credential_is_disclosed_before_allow_can_remove_it(
 
     assert set(variables.credential_names()) == ({other} if scope == "session" else {name, other})
     assert {row.name for row in store.list()} == ({other} if scope == "stored" else {name, other})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "locale"), [("credential", "en"), ("paid_upload", "ur")])
+@pytest.mark.parametrize("approved", [True, False], ids=["allow_after_review", "deny"])
+async def test_attached_approval_acknowledges_only_the_settled_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, locale: str, approved: bool
+) -> None:
+    """An affirmative answer over the real runtime socket can open details without settling."""
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path / "config"))
+    monkeypatch.setenv("LOP_LANG", locale)
+    name = "ATTACHED_CREDENTIAL_" + "X" * 240 + "_TARGET"
+    variables = VariableStore()
+    variables.store_credential(name, "disposable session value")
+    session = make_session(tmp_path, ScriptedStream([]), variables=variables)
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(72, 20)) as pilot:
+        await _boot(pilot, app)
+        runtime = app._mobile_registrant
+        assert runtime is not None and await runtime.wait_until_published()
+        record = runtime.record
+        cap = runtime._operator_cap
+        assert cap is not None
+        viewer = AttachClient(lambda _: None, lambda _: None, locality="local")
+        owner = AttachClient(lambda _: None, lambda _: None, locality="local")
+        gate = app.request_tool_approval
+        if kind == "credential":
+            pending = asyncio.create_task(
+                execute_secret(
+                    "attached-delete",
+                    {"op": "delete", "scope": "session", "name": name},
+                    context=ToolContext(variables=variables, person_approval=gate),
+                )
+            )
+        else:
+            app._set_approve_all(False)
+            terms = "Upload fixture audio?\n" + "demo/path/" * 25 + "\nFee and rights"
+            pending = asyncio.create_task(gate(MUSIC_UPLOAD_GATE, terms))
+        try:
+            # Only the test console presenting the spawned runtime's capability
+            # can reach review; an unprivileged connection cannot open it.
+            await viewer.connect(record, record.session_id)
+            remember_operator_cap(record.pid, cap)
+            await owner.connect(record, record.session_id)
+            await _wait_prompt(pilot, app)
+            card = app.query_one(ApprovalPrompt)
+            parked = session.frontend_state.pending_gate
+            assert parked is not None and parked.kind == "approval"
+            request_id = parked.request_id
+            with pytest.raises(OperatorAuthorityRequired):
+                await viewer.approval_answer(request_id, True)
+            assert not isinstance(app.screen, ApprovalDetailScreen)
+            with pytest.raises(RuntimeError, match="no longer waiting"):
+                await owner.approval_answer("stale-" + request_id, True)
+            with pytest.raises(ApprovalDetailReviewRequired) as refusal:
+                await owner.approval_answer(request_id, True)
+            namespace = "wire.errors.approval"
+            assert str(refusal.value) == catalogues.load_catalogue(locale, namespace)[
+                f"{namespace}.review_in_terminal"
+            ]
+            await _settle(pilot)
+            assert session.frontend_state.pending_gate == parked
+            view = app.screen
+            assert isinstance(view, ApprovalDetailScreen)
+            assert not pending.done() and not card.answered and not card.settled
+            assert variables.credential_names() == [name]
+
+            if approved:
+                # The viewer must not receive a positive receipt until the
+                # currently parked prompt actually accepts this action.
+                for _ in range(view._scroll.virtual_size.height):
+                    if view.read_to_end:
+                        break
+                    await pilot.press("pagedown")
+                    await _settle(pilot, 1)
+                assert view.read_to_end
+                await pilot.press("escape")
+                await _settle(pilot)
+                assert not pending.done()
+            answerer = owner if approved else viewer
+            assert await answerer.approval_answer(request_id, approved) == (
+                "approved" if approved else "denied"
+            )
+            async with asyncio.timeout(3):
+                result = await pending
+            await wait_for(lambda: session.frontend_state.pending_gate is None)
+            await _settle(pilot)
+            assert not app.query(ApprovalPrompt)
+            assert not isinstance(app.screen, ApprovalDetailScreen)
+            if kind == "credential":
+                assert isinstance(result, ToolResult)
+                assert result.is_error is not approved
+                assert variables.credential_names() == ([] if approved else [name])
+            else:
+                assert result is approved
+        finally:
+            viewer.close()
+            owner.close()
+            reset_operator_caps_for_tests()
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -1576,18 +1576,25 @@ class TuiSessionHandle(SessionHandle):
 
             return await self._on_app(activate)
 
-        def settle() -> bool:
+        def settle() -> str:
             prompt = self._app._approval
-            if prompt is None or prompt.answered:
-                return False
-            if getattr(prompt, "_mobile_request_id", "") != request_id:
-                return False
+            if (
+                prompt is None
+                or prompt.answered
+                or getattr(prompt, "_mobile_request_id", "") != request_id
+            ):
+                raise ValueError("that approval is no longer waiting")
             prompt.resolve(approved, answer="y" if approved else "n")
-            return True
+            if not prompt.answered:
+                # A clipped Allow opens a local review, not an answer. A wire
+                # success leaves attached clients waiting for a pending-card
+                # clear that cannot happen yet. Use their existing error path.
+                from local_operator.session.errors import ApprovalDetailReviewRequired
 
-        if not await self._on_app(settle):
-            raise ValueError("that approval is no longer waiting")
-        return "approved" if approved else "denied"
+                raise ApprovalDetailReviewRequired()
+            return "approved" if approved else "denied"
+
+        return await self._on_app(settle)
 
     async def ask_answer(
         self,

@@ -689,6 +689,19 @@
         "secrets/approval_copy.py": 5
       }
     },
+    "wire.errors.approval": {
+      "reason": "Approval review refusal rendered in-process by session/errors.py; the runtime and HTTP responses carry finished text under a machine code",
+      "render_points": [
+        {
+          "path": "local_operator/session/errors.py",
+          "symbol": "ApprovalDetailReviewRequired.__init__",
+          "note": "render_resolved builds the human sentence before the socket or HTTP layer transmits it with the stable approval_detail_review_required category; clients do not resolve the catalogue key"
+        }
+      ],
+      "references": {
+        "session/errors.py": 2
+      }
+    },
     "wire.hub_pull": {
       "reason": "Hub pull and Team subscription consent copy rendered in-process by hub_org/consent.py; the queued questions, option labels and descriptions carry finished strings, never catalogue keys",
       "render_points": [

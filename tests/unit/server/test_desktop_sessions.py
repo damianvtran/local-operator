@@ -8409,8 +8409,11 @@ async def test_a_refused_warm_open_leaves_no_reservation_behind(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_path, monkeypatch):
-    """The refusal reaches the desktop VERBATIM, on the route that refused.
+@pytest.mark.parametrize("review_required", [False, True], ids=["authority", "needs_review"])
+async def test_the_command_and_answer_routes_carry_pending_refusals(
+    tmp_path, monkeypatch, review_required: bool
+):
+    """A still-pending refusal reaches the desktop, on the route that refused.
 
     QA could not drive this cell at all before: the refusal crossed as a bare
     ``RuntimeError``, so the command route fell through the shared ladder to
@@ -8438,7 +8441,10 @@ async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_pat
     from local_operator.harness.approval import OPERATOR_AUTHORITY_REQUIRED_NOTICE
     from local_operator.server.routes import capabilities, desktop_sessions
     from local_operator.server.utils.desktop_sessions import DesktopSessions
-    from local_operator.session.errors import OperatorAuthorityRequired
+    from local_operator.session.errors import (
+        ApprovalDetailReviewRequired,
+        OperatorAuthorityRequired,
+    )
 
     for name in list(os.environ):
         if name.startswith("CMUX_"):
@@ -8455,6 +8461,11 @@ async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_pat
 
     async def refuse(*_args: object, **_kwargs: object) -> None:
         raise OperatorAuthorityRequired()
+
+    async def refuse_gate(*_args: object, **_kwargs: object) -> None:
+        if review_required:
+            raise ApprovalDetailReviewRequired()
+        await refuse()
 
     async def noop(*_args: object, **_kwargs: object) -> None:
         return None
@@ -8493,7 +8504,7 @@ async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_pat
                         frontend_state=SimpleNamespace(epoch="epoch-1"),
                         bind_runtime=noop,
                         route_shared_slash=refuse,
-                        answer_gate=refuse,
+                        answer_gate=refuse_gate,
                     ),
                 )
                 command = await client.post(
@@ -8524,8 +8535,13 @@ async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_pat
                 # refusal as "no longer pending".
                 assert answer.status_code == 422, answer.text
                 detail = answer.json()["detail"]
-                assert detail["code"] == "operator_authority_required", detail
-                assert detail["text"] == OPERATOR_AUTHORITY_REQUIRED_NOTICE, detail
+                if review_required:
+                    assert detail["code"] == "approval_detail_review_required", detail
+                    prompt = "Review the full details in the terminal before approving."
+                    assert detail["text"] == prompt, detail
+                else:
+                    assert detail["code"] == "operator_authority_required", detail
+                    assert detail["text"] == OPERATOR_AUTHORITY_REQUIRED_NOTICE, detail
                 assert detail["still_pending"] is True, detail
     finally:
         await pool.close()

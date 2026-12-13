@@ -113,7 +113,11 @@ from local_operator.session.cold_model import (
     resolve_context_metadata,
     synthesise_cold_state,
 )
-from local_operator.session.errors import MoveIndeterminate, OperatorAuthorityRequired
+from local_operator.session.errors import (
+    ApprovalDetailReviewRequired,
+    MoveIndeterminate,
+    OperatorAuthorityRequired,
+)
 from local_operator.session.frontend_state import (
     FRONTEND_CAPABILITY,
     FRONTEND_CHECKPOINT_CUSTOM_TYPE,
@@ -4431,11 +4435,9 @@ class AttachedSession:
                 raise
         try:
             return await _issue(_ack_budget(0.0))
-        except OperatorAuthorityRequired:
-            # A REFUSAL rather than a settlement: the card is STILL parked and
-            # this connection is not the console that may clear it (the route
-            # answers this one 422 with ``still_pending``). Re-raised so the
-            # retry can never turn it into a receipt.
+        except (ApprovalDetailReviewRequired, OperatorAuthorityRequired):
+            # These refusals leave the card parked (the route replies 422 with
+            # ``still_pending``). A retry must never turn one into a receipt.
             raise
         except (OwnerAckTimeout, ValueError, RuntimeError) as error:
             # NARROW ON PURPOSE (agent review round 1, MINOR-1). These are the
@@ -9348,7 +9350,7 @@ class AttachedSession:
             self.preserve_viewer_gate_reply()
             try:
                 await client.approval_answer(pending.request_id, approved)
-            except OperatorAuthorityRequired:
+            except (ApprovalDetailReviewRequired, OperatorAuthorityRequired):
                 # NOT A DELIVERY FAILURE, and it must not be reported as one
                 # (agent review round 3, A10 = QA Q3 = design D4).
                 # ``OperatorAuthorityRequired`` is a ``RuntimeError`` (see
@@ -9381,12 +9383,12 @@ class AttachedSession:
                     self._note_gate_reply_undelivered(pending, error)
                 raise
             self._gate_answered_key = self._gate_identity(pending)
-        except OperatorAuthorityRequired as error:
+        except (ApprovalDetailReviewRequired, OperatorAuthorityRequired) as error:
             # THE THIRD DOOR (design round 2, D9). This is NOT the
             # first-valid-answer-wins race the arm below describes: the owner
             # answered promptly and deliberately, refusing THIS pane's approval
-            # because the pane is not the window that started the session
-            # (issue #1310). Swallowing it as a race left the card parked with no
+            # because it lacks operator authority or the terminal's disclosure
+            # is not complete. Swallowing it as a race left the card parked with no
             # message anywhere — measured with a real client on a real socket, no
             # exception, no notice, the tool call still blocked. Surfaced through
             # the host's own surface when it has one.
