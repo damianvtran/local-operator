@@ -5,8 +5,8 @@ Run these with a real provider key; they hit the live API.
 
 This document measures the *harness*. For the external computer-use benchmark,
 see the [OSWorld 2.1 results catalog](../benchmarks/osworld_2_1/README.md): the
-completed pre-registered [`K = 2` full offline-82 same-model matched confirmation](../benchmarks/osworld_2_1/v2.1/matched-offline82/README.md)
-(`656` episodes vs. Claude Code and Codex CLI), the archived 20-task exploratory
+completed pre-registered [Gen 7 `K = 3` full offline-82 same-model matched confirmation](../benchmarks/osworld_2_1/v2.1/matched-offline82/README.md)
+(`984` episodes vs. Claude Code and Codex CLI; archived Gen 1 `K = 2` study preserved separately), the archived 20-task exploratory
 pilot, and a separate 82-task multi-model descriptive baseline. The [OSWorld apparatus documentation](benchmarks/osworld_2/README.md)
 covers the sandbox, methods, and historical 2.0 work.
 

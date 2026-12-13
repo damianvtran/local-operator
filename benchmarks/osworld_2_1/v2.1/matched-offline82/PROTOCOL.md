@@ -1,6 +1,6 @@
 # OSWorld 2.1 offline-82: matched-harness protocol
 
-**Status: completed pre-registered `K = 2` full-split matched confirmation ([matched-offline82 results, figures & replay](README.md); 656 episodes = 328 counterbalanced pairs, secondary native-product tier); historical exploratory 20-task pilot archived at [matched-offline20](../matched-offline20/README.md).** This is a protocol, not an apparatus manifest or an official submission. The [2026-12 baseline](../../RESULTS_V21_OFFLINE82_2026_12.md) uses different configurations and external reference populations; it cannot identify harness effects. The [paired Sonnet 5.5 extraction run](../../../automation_pipeline/README.md) is a working precedent for archived scoring and cost replay, not OSWorld evidence.
+**Status: completed pre-registered Gen 7 `K = 3` full-split matched confirmation ([matched-offline82 results, figures & replay](README.md); 984 episodes = 492 counterbalanced pairs, secondary native-product tier); archived prior Gen 1 `K = 2` study at [matched-offline82-gen1-v0.118.13](../matched-offline82-gen1-v0.118.13/README.md) (656 episodes, zero cross-generation pooling); historical exploratory 20-task pilot archived at [matched-offline20](../matched-offline20/README.md).** This is a protocol, not an apparatus manifest or an official submission. The [2026-12 baseline](../../RESULTS_V21_OFFLINE82_2026_12.md) uses different configurations and external reference populations; it cannot identify harness effects. The [paired Sonnet 5.5 extraction run](../../../automation_pipeline/README.md) is a working precedent for archived scoring and cost replay, not OSWorld evidence.
 
 ## Question and treatments
 
@@ -40,7 +40,7 @@ Archive sanitized first-attempt `episodes.jsonl` keyed by model, task, arm and a
 
 ### Replay the existing descriptive results now
 
-From the repository root, this command verifies the task join and derives the headline baseline—not a paired comparison. Figures for those baselines are linked in the [historical report](../../RESULTS_V21_OFFLINE82_2026_12.md). For the completed pre-registered `K = 2` full-split matched confirmation (`656` episodes, `SHA256SUMS`, frozen manifest/launch pins, and credential-free replay), see [`README.md`](README.md).
+From the repository root, this command verifies the task join and derives the headline baseline—not a paired comparison. Figures for those baselines are linked in the [historical report](../../RESULTS_V21_OFFLINE82_2026_12.md). For the completed pre-registered Gen 7 `K = 3` full-split matched confirmation (`984` episodes, `SHA256SUMS`, frozen manifest/launch pins, and credential-free replay), see [`README.md`](README.md).
 
 ```sh
 python3 - <<'PY'
