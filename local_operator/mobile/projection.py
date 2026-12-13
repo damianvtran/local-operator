@@ -3127,6 +3127,7 @@ def fold_messages_to_entries(
                         id=message.id,
                         kind="assistant",
                         text=assistant_text,
+                        images=_image_refs(message),
                         _inline_ui_source=source,
                         # The condensation facts (types.TranscriptEntry): the
                         # provider's phase declaration and whether this row
@@ -4093,6 +4094,9 @@ class ProjectionFold:
                     )["text"]
                 row.text = text
                 row.final = True
+                # Source photos settle with the final citations, never a streaming delta.
+                if row.kind == "assistant" and isinstance(event.message, Message):
+                    row.images = _image_refs(event.message)
                 # The provider's phase declaration arrives WITH the end frame,
                 # so it is stamped here rather than at start: a lead-in frame
                 # (prose that settles before its own tool row) is only

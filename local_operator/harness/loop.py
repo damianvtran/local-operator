@@ -111,6 +111,7 @@ from local_operator.harness.types import (
     AgentToolUpdate,
     ApprovalDescribeFn,
     Aside,
+    AttachmentContent,
     AudioContent,
     ChatRequest,
     ConsumerCut,
@@ -3369,6 +3370,9 @@ class AgentLoop:
             while True:
                 # ---- inner loop: model + tools until quiescent -----------
                 first_inner = True
+                # One answer may need several tool waves. A follow-up, resume,
+                # or other run must not inherit any previous photo candidates.
+                source_photos: dict[str, AttachmentContent] = {}
                 while has_more_tool_calls or pending:
                     context.quiet_request_roots.clear()
                     context.quiet_request_failed = False
@@ -3466,6 +3470,7 @@ class AgentLoop:
                             else self._host_context_tokens_hint(config)
                         ),
                         recovery=recovery_for_call,
+                        source_photos=source_photos,
                     ):
                         if isinstance(event, _ModelTurnResult):
                             assistant, stop_reason, stream_error = (
@@ -4778,6 +4783,10 @@ class AgentLoop:
                             has_more_tool_calls = True
                             continue
 
+                    for result in tool_results:
+                        if result.tool_name == "web_fetch" and result._source_photo is not None:
+                            source, photo = result._source_photo
+                            source_photos[source] = photo
                     public_turn_message = _scrub_history_arguments(assistant, None)
                     public_tool_results = tool_results
                     if context.one_turn_secret_leases:
@@ -5539,6 +5548,7 @@ class AgentLoop:
         context_tokens_hint: int | None = None,
         echo_fill_route: tuple[str, str] | None = None,
         recovery: "_InterruptedRecovery | None" = None,
+        source_photos: dict[str, AttachmentContent] | None = None,
     ) -> AsyncIterator[AgentEvent | _ModelTurnResult]:
         """One provider call: build the request, stream it, assemble the
         assistant message, emitting message_start/update/end events.
@@ -6379,6 +6389,25 @@ class AgentLoop:
                 assistant.tool_calls = retained.tool_calls
                 assistant.content = retained.content
                 assistant.provider_payload = retained.provider_payload
+        if (
+            source_photos
+            and stop_reason == "stop"
+            and not assistant.tool_calls
+            and not nameless_call_drops
+            and assistant.text
+            and not (signal and signal.aborted)
+        ):
+            from local_operator.harness.source_photos import cited_photos
+
+            # Match public, already scrubbed prose. The end frame and the
+            # journal must agree, including on the private execution-copy path.
+            try:
+                photos = await asyncio.to_thread(cited_photos, assistant.text, source_photos)
+            except Exception:
+                logger.warning("could not match source photos", exc_info=True)
+            else:
+                assistant.content = [*assistant.content, *photos]
+                executing.content = assistant.content
         if config.file_provenance is not None:
             await config.file_provenance("assistant", assistant, None)
         yield MessageEndEvent(message=assistant)

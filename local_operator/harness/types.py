@@ -1041,6 +1041,10 @@ class ToolResult(BaseModel):
     is_error: bool = False
     useless: bool = False
 
+    # Only a native fetch can offer a citation photo. Never accept digests from
+    # model arguments, MCP output, transcript details or a previous run.
+    _source_photo: tuple[str, AttachmentContent] | None = PrivateAttr(default=None)
+
     # Private by construction: JSON/MCP producers cannot inject this marker, and
     # the native loop must consume it before hooks or events can publish the row.
     _one_turn_secret: SecretStr | None = PrivateAttr(default=None)
@@ -5275,6 +5279,26 @@ class ChatRequest(BaseModel):
     model: ModelSpec
     system_blocks: list[str] = Field(default_factory=list)
     messages: list[Message] = Field(default_factory=list)
+
+    @field_validator("messages")
+    @classmethod
+    def _omit_display_photos(cls, messages: list[Message]) -> list[Message]:
+        # Assistant image artifacts decorate the answer, not the conversation
+        # sent back to a provider. Strip only on the request copy, including
+        # after cold replay; tool artifacts and user inputs are independent.
+        for index, message in enumerate(messages):
+            if message.role == "assistant" and any(
+                isinstance(block, AttachmentContent) and block.kind == "image"
+                for block in message.content
+            ):
+                content = [
+                    block
+                    for block in message.content
+                    if not (isinstance(block, AttachmentContent) and block.kind == "image")
+                ]
+                messages[index] = message.model_copy(update={"content": content})
+        return messages
+
     tools: list[AgentTool] = Field(default_factory=list)
     # Not a conversation row: history/Saver, cache breakpoints and last-user
     # accounting must never treat it as one. Compatible wire builders append

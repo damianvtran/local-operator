@@ -242,7 +242,7 @@ export interface TranscriptEntry {
 	elapsed_s: number;
 	error: string;
 	details: TranscriptEntryDetails;
-	/** Image attachments on a user turn, as lightweight references (never the
+	/** Image attachments on a transcript row, as lightweight references (never the
 	    bytes): each is `{index, mime_type}`. The pixels are fetched lazily from
 	    the image endpoint — see `imageUrl` in api.ts. */
 	images?: TranscriptImageRef[];
@@ -278,7 +278,7 @@ export interface TranscriptEntry {
 	invocation_start?: boolean;
 }
 
-/** A reference to one image block on a user turn. The bytes live in the
+/** A reference to one image block on a transcript row. The bytes live in the
     on-disk transcript and are served on demand, keyed by the entry id plus
     this image-only index. */
 export interface TranscriptImageRef {
