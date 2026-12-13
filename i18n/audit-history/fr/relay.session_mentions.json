@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "relay.session_mentions",
+  "history_sha256": "c867d6b44530a294c9a04605e27b46d3e599de360c2d0735118262bd6fd3cb35",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "relay.session_mentions",
+      "source_sha256": "2d99fa5f628c73d603f54ce74ad37f686bd8c60df075fd419596e612aa359e4b",
+      "context_sha256": "b6801d7a742f08e55105485ce0453e65eb496536c50d0691c8b668c2eae9d754",
+      "target_sha256": "c2e5b171a119562bbfa0688ff82d29cc883280d1fc9ed8420f4f2fd4ae757877",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation 5a8311fa-60e5-4ab0-92b6-439b8289dda5; did not author English source at eb43a00875c1)",
+        "model": null,
+        "date": "2026-12-13",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "relay.session_mentions.copy_id_label",
+        "relay.session_mentions.open_hint",
+        "relay.session_mentions.pill_label",
+        "relay.session_mentions.pill_label_current",
+        "relay.session_mentions.pill_label_unknown",
+        "relay.session_mentions.remote_device"
+      ],
+      "contribution_key_count": 6,
+      "references": {
+        "base": "eb43a00875c14756da7b47aa1bd054b1288f6d8e",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7"
+      },
+      "note": "Translator-only receipt for relay.session_mentions (6 keys, French vous imperative 'Sélectionnez', infinitive action labels 'Copier'/'Ouvrir', typographic U+2019 in 'l’ID de session', 'session actuelle', 'Sur {device}'). All 6 values within maxCells (open_hint 35/36 cells via rich.cells.cell_len); placeholders {id}/{name}/{status}/{device} preserved in source order; NFC clean, no Cf controls. Independent i18n-auditor pass required before shipping."
+    }
+  ]
+}

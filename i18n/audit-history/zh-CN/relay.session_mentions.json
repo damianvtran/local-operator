@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "relay.session_mentions",
+  "history_sha256": "0e5f09934aa2933154b79f7aa5a6edc058d062b3ae79ceb1bb2ddb21fd0105f7",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "relay.session_mentions",
+      "source_sha256": "2d99fa5f628c73d603f54ce74ad37f686bd8c60df075fd419596e612aa359e4b",
+      "context_sha256": "b6801d7a742f08e55105485ce0453e65eb496536c50d0691c8b668c2eae9d754",
+      "target_sha256": "bd47463593c63e89e45c5ceff9bf74c050238dc61f82e8a252a2abf50711356e",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation 5a8311fa-60e5-4ab0-92b6-439b8289dda5; did not author English source at eb43a00875c1)",
+        "model": null,
+        "date": "2026-12-13",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "relay.session_mentions.copy_id_label",
+        "relay.session_mentions.open_hint",
+        "relay.session_mentions.pill_label",
+        "relay.session_mentions.pill_label_current",
+        "relay.session_mentions.pill_label_unknown",
+        "relay.session_mentions.remote_device"
+      ],
+      "contribution_key_count": 6,
+      "references": {
+        "base": "eb43a00875c14756da7b47aa1bd054b1288f6d8e",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+      },
+      "note": "Translator-only receipt for relay.session_mentions (6 keys, Simplified Chinese terse register without directive 请 on short labels/hint, glossary '会话', full-width parentheses （）, no Chinese-Latin spacing '会话ID'/'打开会话{name}' with space separating Latin ID and {id}, '当前会话', '位于{device}' matching tui.session_sidebar). All 6 values within maxCells (rich.cells.cell_len); placeholders {id}/{name}/{status}/{device} preserved in source order; NFC clean, no Cf controls. Independent i18n-auditor pass required before shipping."
+    }
+  ]
+}
