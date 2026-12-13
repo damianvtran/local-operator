@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.music_upload",
+  "date": "2026-12-12",
+  "instance": "278fc31a19b6-ru",
+  "auditor": "i18n-auditor",
+  "session": "278fc31a19b6",
+  "model": "openai/gpt-6.3-astra",
+  "fallback": "None observed",
+  "independent_from_translator": true,
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "ffb9513ab8b8",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-12",
+    "fallback": "None reported in delegation"
+  },
+  "provenance": "Independent consolidated i18n audit. Locale suffix scopes the receipt, not a new reviewer. Translator identity per manager delegation.",
+  "base_revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+  "scope": "Both upload keys: personal rights affirmation, Radient route, ElevenLabs storage and copyright review, full upload fee, half on copyright rejection, separate generation fee, no send or charge without approval.",
+  "keys": [
+    "wire.music_upload.consent",
+    "wire.music_upload.not_sent"
+  ],
+  "paths": {
+    "source": "local_operator/i18n/catalogues/en/wire.music_upload.json",
+    "context": "local_operator/i18n/catalogues/en/wire.music_upload.context.json",
+    "target": "local_operator/i18n/catalogues/ru/wire.music_upload.json"
+  },
+  "source_sha256": "693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d",
+  "context_sha256": "3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238",
+  "target_sha256": "c0150b202f29745566575ef2035ca2c80b3c85f97f0765c986d2379fe7aa6e18",
+  "style_reference": {
+    "repository": "local-operator",
+    "revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+    "sha256": {
+      "i18n/glossary.md": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "i18n/style-guides/ru.md": "f20e1cafaf70578c17ce072c71725628808d228e4be5604329f8da30386f1fb5"
+    }
+  },
+  "status": "passed",
+  "findings": [],
+  "notes": {
+    "review": "Одобрение for approval, подтверждаете for the rights affirmation; lower-case вы. Половину стоимости загрузки is explicit.",
+    "execution": "Generated keys → messages.render_record and envelope, synthetic 9.5 seconds and $0.34/$0.17 (not tariff evidence), 64-hex digest and version. Checked raw arguments, unknown-locale English fallback, missing half, unknown key, display-only Urdu isolates and Rich folding at 40/80 cells with and without ~35% pseudo expansion.",
+    "limitations": "No width cap in the sidecar. No app layout, font shaping, provider, billing or approval execution claim."
+  },
+  "artifacts": [
+    {
+      "path": "i18n/audits/evidence/ru/wire.music_upload/278fc31a19b6-ru/render.json",
+      "sha256": "f6da2f283fd5701b6f473a3c45d8301414c89a32d04a2c8327ebecdcf828e4f0",
+      "kind": "Synthetic formatter results; not a screenshot or a provider transaction"
+    }
+  ]
+}

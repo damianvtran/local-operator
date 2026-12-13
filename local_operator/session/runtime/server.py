@@ -10209,12 +10209,19 @@ class RuntimeServer:
         the target connection and the request id stay the caller's facts, and the
         dispatcher is handed one opaque callable.
         """
-        from local_operator.mobile.types import validate_control_frame
+        from local_operator.mobile.types import has_image_refs, validate_control_frame
 
         # G5 rule 1: no op ever reads a frame-supplied mesh origin stamp.
         frame = _strip_frame_origin(frame)
         validate_control_frame(frame)
         h = self._handle
+        # Only digest continuations pin their destination. A fixed owner can
+        # check it here; the TUI must also check on its loop after image I/O.
+        target_session_id = None
+        if op in ("prompt", "steer") and has_image_refs(frame.get("images")):
+            target_session_id = frame.get("session_id")
+            if target_session_id is not None and target_session_id != self._record.session_id:
+                raise ValueError("session_mismatch")
         if op == "acknowledge_attention":
             token = frame.get("completion_token")
             if not isinstance(token, str) or len(token) != 36:
@@ -10248,6 +10255,8 @@ class RuntimeServer:
             images = frame.get("images")
             fields: dict[str, Any] = {"images": images}
             parameters = inspect.signature(h.prompt).parameters
+            if target_session_id is not None and "target_session_id" in parameters:
+                fields["target_session_id"] = target_session_id
             # WHETHER THIS CALLER WANTS THE TURN'S OUTCOME, not just its durable
             # admission — probed exactly like ``command_id`` below, and absent
             # from every frame that predates the field (a viewer, the desktop
@@ -10360,6 +10369,8 @@ class RuntimeServer:
         if op == "steer":
             fields = {"images": frame.get("images")}
             parameters = inspect.signature(h.steer).parameters
+            if target_session_id is not None and "target_session_id" in parameters:
+                fields["target_session_id"] = target_session_id
             if "command_id" in parameters:
                 fields["command_id"] = frame.get("command_id")
             # Same probe and same reasoning as the prompt op: a mid-turn

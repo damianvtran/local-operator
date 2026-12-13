@@ -9,7 +9,7 @@ No general redaction policy changes for non-memory calls live here.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, NamedTuple
 
 
 def is_memory(name: str, arguments: Any) -> bool:
@@ -21,15 +21,16 @@ def is_memory(name: str, arguments: Any) -> bool:
     )
 
 
-def guard_encoded(value: Any, depth: int = 0, field: str | None = None) -> None:
+def guard_encoded(
+    value: Any, depth: int = 0, field: str | None = None, *, literal: bool = False
+) -> None:
     """Guard a tool call's arguments as their DECODED values, plus their spellings.
 
-    Every string value is judged by ``guard`` at its own field, exactly as the store
-    judges it, which is what keeps one rule. A string that is itself JSON (a write's
-    ``content``, an edit's ``new_text``) is decoded and its values are judged the same
-    way; the JSON text of it, and of each dict/list, gets ``guard_spelling`` only (every
-    rule but the context-sensitive opaque run, see its docstring). ``field`` follows the
-    value down as the context and the name a refusal reports.
+    The store parses ``content``/``new_text`` once. Their JSON spelling has no
+    opaque-run context, but every field inside the fact, like ``memory.text``,
+    is literal even if it too parses as JSON. Inspect those strings BOTH ways:
+    decoding may expose sensitive values, and the literal field can lack the
+    reference context that made a decoded value safe.
     """
     from local_operator.memory import guard, guard_spelling
 
@@ -41,30 +42,32 @@ def guard_encoded(value: Any, depth: int = 0, field: str | None = None) -> None:
             if depth >= 4:
                 guard(child, field=child_field)
             else:
-                guard_encoded(child, depth + 1, child_field)
+                store_text = depth == 0 and key == "text" and value.get("op") == "store"
+                guard_encoded(child, depth + 1, child_field, literal=literal or store_text)
     elif isinstance(value, list):
         for child in value:
             if depth >= 4:
                 guard(child, field=field)
             else:
-                guard_encoded(child, depth + 1, field)
+                guard_encoded(child, depth + 1, field, literal=literal)
     if isinstance(value, (dict, list)):
         # Numeric document/card values can occur in an invalid structured payload;
         # inspect its JSON spelling too, before another validator can echo it. AFTER the
         # values, so a hit is reported at its own field with offsets into that value.
         guard_spelling(json.dumps(value, ensure_ascii=False, separators=(",", ":")), field)
-    elif isinstance(value, str) and depth < 4 and value.lstrip().startswith(("{", "[")):
+        return
+    if isinstance(value, str) and depth < 4 and value.lstrip().startswith(("{", "[")):
         try:
             decoded = json.loads(value)
         except (ValueError, TypeError):
             decoded = None
         if isinstance(decoded, (dict, list)):
-            guard_encoded(decoded, depth + 1, field)
-            guard_spelling(value, field)
-        else:
-            guard(value, field=field)
-    else:
-        guard(value, field=field)
+            carrier = depth == 1 and field in ("content", "new_text")
+            guard_encoded(decoded, depth + 1, field, literal=carrier)
+            if not literal:
+                guard_spelling(value, field)
+                return
+    guard(value, field=field)
 
 
 def _check(name: str, arguments: Any, raw: str | None) -> None:
@@ -203,8 +206,13 @@ def _raw_is_sound(name: str, raw: str | None) -> bool:
     return name != "memory" or valid_memory_tool_arguments(decoded)
 
 
-def refusal_message(name: str, arguments: Any, raw: str | None = None) -> str | None:
-    """The value-free reason this memory call is refused, or None when it is not.
+class MemoryRefusal(NamedTuple):
+    message: str
+    sensitive_write: bool
+
+
+def plan_refusal(name: str, arguments: Any, raw: str | None = None) -> MemoryRefusal | None:
+    """Classify at the guard, not from tool text or a redacted argument copy.
 
     ``SensitiveValueError`` names field, kind and character span so the agent can fix
     the call. Other refusals (unparseable/invalid shape, size cap) keep the generic
@@ -217,10 +225,22 @@ def refusal_message(name: str, arguments: Any, raw: str | None = None) -> str | 
     try:
         _check(name, arguments, raw)
     except SensitiveValueError as exc:
-        return str(exc)
+        # _check has validated the memory contract; is_memory checked the path.
+        write = (name == "memory" and arguments["op"] == "store") or (
+            name in ("write", "edit") and arguments["path"].strip().lower().startswith("memory://")
+        )
+        return MemoryRefusal(str(exc), write)
     except MemoryError:
-        return "Sensitive value refused. Use lop secret; memory may hold its NAME only."
+        return MemoryRefusal(
+            "Sensitive value refused. Use lop secret; memory may hold its NAME only.", False
+        )
     return None
+
+
+def refusal_message(name: str, arguments: Any, raw: str | None = None) -> str | None:
+    """Value-free diagnostic for callers that only need the text."""
+    refusal = plan_refusal(name, arguments, raw)
+    return refusal.message if refusal else None
 
 
 def retained_arguments(
@@ -285,7 +305,9 @@ def retained_message(message: Any) -> Any:
         text = getattr(block, "text", None)
         if isinstance(text, str):
             try:
-                guard_encoded(text)
+                # A refused note can also be echoed verbatim as assistant text.
+                # That block is literal, not another JSON argument envelope.
+                guard_encoded(text, literal=True)
             except MemoryError:
                 block = block.model_copy(update={"text": "[Sensitive memory content redacted]"})
         content.append(block)

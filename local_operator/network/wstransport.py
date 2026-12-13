@@ -43,6 +43,7 @@ import errno
 import http
 import ipaddress
 import logging
+import re
 import selectors
 import socket
 import threading
@@ -57,6 +58,34 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Addresses
 # ---------------------------------------------------------------------------
+
+#: A Radient tunnel hostname: ``<32 hex>-(lop|oc).<domain>``. Only a host of
+#: this shape is ever dialled with a grant ``Cookie``/``Origin`` pair — the
+#: pattern is the gate's own ([[agent-server]] ``internal/relay/edge/gate.go``
+#: / ``internal/tunnels/model.go``), re-derived here so this module needs no
+#: import from ``tunnels.stepup`` on its startup path. Keep the two in step:
+#: ``TestTunnelHostPattern`` in ``tests/unit/network/test_ws_transport.py``
+#: pins both against the same hostnames.
+TUNNEL_HOST_PATTERN = re.compile(
+    r"^([a-f0-9]{32})-(lop|oc)\."
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z"
+)
+
+
+def tunnel_host_match(host: str) -> tuple[str, str] | None:
+    """``(tunnel_id, kind)`` when ``host`` is a tunnel hostname, else ``None``.
+
+    The domain tail is deliberately unchecked: the gate owns the domain, and a
+    client that hard-coded ``radienthq.com`` would break on the dev plane. What
+    must not match is anything that is not exactly this shape — a mesh peer's
+    own ``wss://`` endpoint, a loopback listener, a lookalike with a short id.
+    """
+    found = TUNNEL_HOST_PATTERN.match(host.lower())
+    if found is None:
+        return None
+    return found.group(1), found.group(2)
+
 
 #: The only two schemes a mesh peer link ever rides. Anything else — ``http://``,
 #: ``tcp://``, a bare ``host:port`` — is the raw TCP path or a mistake, and is
@@ -522,7 +551,13 @@ def _refuse_plaintext_off_loopback(endpoint: WSEndpoint, sock: socket.socket) ->
     )
 
 
-def dial_ws(address: str, *, timeout: float) -> WebSocketPeerSocket:
+def dial_ws(
+    address: str,
+    *,
+    timeout: float,
+    extra_headers: Any = None,
+    origin: str | None = None,
+) -> WebSocketPeerSocket:
     """Open a mesh link across ``ws://`` (loopback) or ``wss://`` (443-capable).
 
     ``timeout`` bounds the WHOLE open: TCP (plus TLS for ``wss://``) and the
@@ -546,11 +581,46 @@ def dial_ws(address: str, *, timeout: float) -> WebSocketPeerSocket:
     (and 15.x, the declared floor, does not follow redirects at all). The library's
     own ``create_connection`` is what would have consulted a proxy, so nothing here
     can route a peer link through ``HTTP_PROXY``/``HTTPS_PROXY`` either.
+
+    ``extra_headers``/``origin`` ARE THE TUNNEL GRANT, AND THEY ARE REFUSED
+    OFF-SHAPE. ``origin`` rides the library's ``origin=`` kwarg (a header, no
+    ``:443`` — the edge gate strips ``:443`` from ``Host`` and demands the
+    exact ``https://<hostname>``). Both are accepted only when the endpoint
+    host matches :data:`TUNNEL_HOST_PATTERN`, the scheme is ``wss``, the port is
+    ``443``, and any supplied ``origin`` equals ``https://<endpoint.host>``:
+    a grant cookie must never be sent to a mesh peer's own endpoint, to a
+    non-443 port, with a mismatched Origin, or over plaintext, and a stray
+    ``Origin`` on an ordinary mesh dial would change that dial's shape for no
+    reason. ``extra_headers`` is the library's
+    ``additional_headers`` spelling under this module's plainer name.
     """
     from websockets.exceptions import WebSocketException
     from websockets.sync.client import connect
+    from websockets.typing import Origin
 
     endpoint = parse_ws_endpoint(address)
+    if extra_headers is not None or origin is not None:
+        if (
+            endpoint.scheme != "wss"
+            or endpoint.port != DEFAULT_PORT_BY_SCHEME["wss"]
+            or tunnel_host_match(endpoint.host) is None
+        ):
+            raise WebSocketDialError(
+                "tunnel grant headers may only ride a port-443 wss:// tunnel hostname "
+                f"(<32 hex>-(lop|oc).<domain>), not {endpoint.host!r} over "
+                f"{endpoint.scheme}:// (port {endpoint.port})"
+            )
+        expected_origin = f"https://{endpoint.host}"
+        if origin != expected_origin:
+            raise WebSocketDialError(
+                f"tunnel grant Origin must equal {expected_origin!r}, got {origin!r}"
+            )
+        if extra_headers is not None:
+            forbidden = [k for k in extra_headers if str(k).strip().lower() in ("origin", "host")]
+            if forbidden:
+                raise WebSocketDialError(
+                    "tunnel grant extra_headers must not override Origin or Host"
+                )
     if endpoint.scheme == "ws" and endpoint.host not in LOOPBACK_HOSTS:
         raise WebSocketDialError(
             f"{address!r} is a plaintext ws:// link to {endpoint.host}; a mesh link may only "
@@ -583,6 +653,11 @@ def dial_ws(address: str, *, timeout: float) -> WebSocketPeerSocket:
     if remaining <= 0:
         sock.close()
         raise WebSocketDialTimeout(f"{address} opened no WebSocket within {timeout:.1f}s")
+    grant_kwargs: dict[str, Any] = {}
+    if extra_headers is not None:
+        grant_kwargs["additional_headers"] = extra_headers
+    if origin is not None:
+        grant_kwargs["origin"] = Origin(origin)
     try:
         connection = connect(
             endpoint.uri,
@@ -602,6 +677,7 @@ def dial_ws(address: str, *, timeout: float) -> WebSocketPeerSocket:
             # direct-ownership form (its context-manager form would close the
             # socket on a scope exit this module never has).
             legacy=True,
+            **grant_kwargs,
         )
     except TimeoutError as exc:
         sock.close()

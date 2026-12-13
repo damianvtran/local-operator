@@ -156,6 +156,7 @@ DEFERRED_TOOLS: frozenset[str] = frozenset(
         "generate_music",
         "modify_music",
         "music_status",
+        "upload_music_reference",
         "tags",
         "harness_import",
         # ``integrations`` (RFC "Radient Team Integrations" §8.1 R4): org admin
@@ -197,15 +198,16 @@ DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
     # "read the guide first" pointer was lost on exactly the calls that skip
     # ``tool://`` (PR #4326 review R4; image "any read first" fell 5/5 -> 4/5).
     "generate_image": "generate or edit an image from a prompt; guide://image-generation first",
-    "generate_video": "generate a video from a prompt; guide://video-generation first",
-    "video_status": "check a generate_video job",
+    "generate_video": "make/edit video; guide://video-generation first",
+    "video_status": "follow video job",
     "generate_voiceover": "speak text aloud as a voiceover; guide://sound-generation first",
     "generate_sound_effect": (
         "make a sound effect from prompt + duration_s; guide://sound-generation first"
     ),
-    "generate_music": "compose music from prompt + duration_ms; guide://music-generation first",
-    "modify_music": "rework sections of a generated track; guide://music-generation first",
-    "music_status": "check or cancel a music job",
+    "generate_music": "compose songs; guide://music-generation first",
+    "modify_music": "keep owned slices; guide://music-generation first",
+    "music_status": "follow/cancel job",
+    "upload_music_reference": "paid clip/status; guide://music-generation first",
     "tags": "list/create/assign session tag categories",
     "harness_import": "preview and import sessions and memory from one or more harnesses",
     "integrations": "Team apps/tokens",

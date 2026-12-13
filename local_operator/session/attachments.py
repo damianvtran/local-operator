@@ -136,6 +136,11 @@ class AttachmentRef:
     bytes: int  # decoded bytes — what the reference stands in for
 
 
+def attachment_digest(raw: bytes) -> str:
+    """Name bytes without publishing them (e.g. while validating a staged turn)."""
+    return hashlib.sha256(raw).hexdigest()[:_DIGEST_CHARS]
+
+
 def attachments_dir() -> Path:
     """Directory holding the store. Resolved per call, never cached:
     ``config_dir()`` reads the environment on every call precisely so tests
@@ -314,7 +319,7 @@ class AttachmentStore:
         """
         if not raw:
             return None
-        digest = hashlib.sha256(raw).hexdigest()[:_DIGEST_CHARS]
+        digest = attachment_digest(raw)
         existing = self._content_path(digest)
         if not existing.exists():
             content = self._write_content_path(digest)

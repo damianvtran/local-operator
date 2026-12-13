@@ -173,9 +173,10 @@ def _derived_title(text: str) -> str:
     line = stripped.splitlines()[0].strip()
     if len(line) <= _TITLE_CHARS:
         return line
-    if line[_TITLE_CHARS].isspace():
-        return line[:_TITLE_CHARS].rstrip()
-    head = line[:_TITLE_CHARS]
+    # Even whitespace exactly on the budget can strand a hex run without
+    # the word that identifies it ("remediation <sha> pushed"). Check this
+    # cut with the rest, while keeping the 100-character candidate eligible.
+    head = line[: _TITLE_CHARS + 1]
     # Candidate cuts, longest first: whitespace, then each token separator. A cut at a
     # separator can still split a run (``<digest>.bin`` cut at the ``.``), so the first
     # candidate the store's own guard admits wins; the text it came from already passed.

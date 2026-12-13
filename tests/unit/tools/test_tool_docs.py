@@ -262,10 +262,11 @@ _WALK_DEPTH_CAP = 2
 # top-arm raise (32,872 -> 33,364), whose child arm carries neither tool and
 # moves only by the shared ``system.md`` paragraph.
 MEASURED_TOKENS: dict[str, int] = {
-    # Music admission: measured through render_tool_doc/count_text_tokens with
-    # complete availability and isolated config. Existing docs are unchanged.
-    "generate_music": 271,
-    "modify_music": 269,
+    # Deferred conditioning fields + one explicit upload/status tool, measured
+    # via render_tool_doc/count_text_tokens with the fully capable inventory.
+    "generate_music": 307,
+    "modify_music": 305,
+    "upload_music_reference": 146,
     "music_status": 87,
     # RE-MEASURED (agent pictures, local-operator #1533 branch): 1364 -> 1408
     # (+44) on the clean arm and 1393 -> 1437 on the tier arm. The delta is the
@@ -705,7 +706,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # this remediation moved.
     # 790 -> 833 (media artifact naming): the ``filename`` stem field's
     # teaching description; the destination/collision rules live in the guide.
-    "generate_video": 833,
+    # Wan edit audio_setting is not the soundtrack boolean (833 -> 864).
+    "generate_video": 864,
     # NEW (sound-generation wave, 2026-10-17): the ``generate_voiceover`` doc
     # — the three rungs and the failover rule, cost and estimates, the
     # language-on-flash limit (no pronunciation dictionaries), MP3-only and

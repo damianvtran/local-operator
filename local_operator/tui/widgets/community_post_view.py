@@ -67,20 +67,26 @@ class CommunityPostScreen(ModalScreen[bool]):
         Binding("end", "edge(1)", "Bottom", show=False),
     ]
 
-    def __init__(self, card: str) -> None:
+    def __init__(self, card: str, *, scroll_all: bool = False) -> None:
         super().__init__()
-        self._header, self._body_lines = split_card(card)
+        # Financial consent has no post delimiter. Pinning it as a header
+        # would leave an empty (and therefore already 'read') scrolling body.
+        self._header, self._body_lines = ([], card.splitlines()) if scroll_all else split_card(card)
         #: Whether the end of the text has been on screen. Monotonic: scrolling
         #: back up after reading to the end does not un-read it.
         self.read_to_end = False
 
     def compose(self) -> ComposeResult:
         with Container(classes="analytics-panel"):
-            yield Static(Text("\n".join(self._header), style="bold"), id="post-view-head")
+            if self._header:
+                yield Static(Text("\n".join(self._header), style="bold"), id="post-view-head")
             with VerticalScroll(id="post-view-scroll") as scroll:
                 self._scroll = scroll
                 yield Static(Text("\n".join(self._body_lines)), id="post-view-body")
             self._hint = Static(self._hint_text(), id="post-view-hint")
+            if not self._header:
+                # A narrow screen must still show how to return to the decision.
+                self._hint.styles.height = "auto"
             yield self._hint
 
     def on_mount(self) -> None:

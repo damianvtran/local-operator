@@ -112,6 +112,18 @@ from local_operator.providers.account_selection_trace import (
 
 logger = logging.getLogger("local_operator.providers.auth_store")
 
+#: Registered in-process cleanup callbacks invoked after ``delete_credential``
+#: commits row deletion (used by the daemon grant cache without coupling
+#: ``providers`` to ``server``).
+_CREDENTIAL_DELETE_LISTENERS: list[Callable[[AuthStore, int], None]] = []
+
+
+def register_credential_delete_listener(listener: Callable[[AuthStore, int], None]) -> None:
+    """Subscribe a process-local callback for committed credential deletions."""
+    if listener not in _CREDENTIAL_DELETE_LISTENERS:
+        _CREDENTIAL_DELETE_LISTENERS.append(listener)
+
+
 OAUTH_REFRESH_SKEW_MS = 60_000  # pre-emptive refresh trigger
 DEFAULT_BLOCK_MS = 60_000  # rate-limit / 401 backoff
 
@@ -3483,6 +3495,7 @@ class AuthStore:
             # Never erase a working signing key if the row deletion fails.
             delete_key(row.data, self._config_dir or self._db_path.parent)
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             return
         if row is not None and row.provider == "bedrock":
             # Metadata first, then the sealed secret: a failed delete must
@@ -3496,6 +3509,7 @@ class AuthStore:
             self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
             self._conn.commit()
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             delete_key(row.data, self._config_dir or self._db_path.parent)
             return
         if row is not None and row.provider == "meta-muse":
@@ -3569,6 +3583,7 @@ class AuthStore:
                         # after the sealed-key ownership check/restore finishes.
                         raise
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             return
         self._conn.execute(
             "DELETE FROM auth_credential_blocks WHERE credential_id = ?", (credential_id,)
@@ -3576,6 +3591,14 @@ class AuthStore:
         self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
         self._conn.commit()
         self._publish_account_file()
+        self._notify_credential_deleted(credential_id)
+
+    def _notify_credential_deleted(self, credential_id: int) -> None:
+        for listener in list(_CREDENTIAL_DELETE_LISTENERS):
+            try:
+                listener(self, credential_id)
+            except Exception:  # noqa: BLE001 — logout must not fail on cache hooks
+                logger.debug("credential delete listener failed", exc_info=True)
 
     def delete_credentials_for_provider(
         self, provider: str, disabled_cause: str = "logged-out"

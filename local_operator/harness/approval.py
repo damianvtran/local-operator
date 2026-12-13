@@ -312,6 +312,10 @@ VAULT_SHARE_GATE = "vault share"
 #: confirmation (or fail closed headless) before outbound egress.
 PLUGIN_SEND_CONFIRM_GATE = "plugin outbound send confirmation"
 
+#: Ask reviews the exact bytes and measured fee once, in the tool, not at
+#: dispatch. Unlike a person-only gate this follows the live conversation mode.
+MUSIC_UPLOAD_GATE = "music reference upload"
+
 #: Gates no auto mode may answer. A frozenset so a new member is one line.
 _PERSON_ONLY_GATES: frozenset[str] = frozenset(
     {
@@ -1883,6 +1887,7 @@ __all__ = [
     "CARD_APPROVAL_REFUSED_NOTICE",
     "OPERATOR_AUTHORITY_REQUIRED_NOTICE",
     "OPERATOR_FD_FLAG",
+    "MUSIC_UPLOAD_GATE",
     "PLUGIN_SEND_CONFIRM_GATE",
     "REARM_KEPT_BY_AUTO_NOTICE",
     "SUPERVISOR_FD_FLAG",

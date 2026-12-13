@@ -1,0 +1,18 @@
+{
+  "rendered": {
+    "wire.music_upload.consent": "Envoyer « demo take [01].wav » (9.5 s) à ElevenLabs via Radient ? ElevenLabs conserve l’audio et vérifie le respect des droits d’auteur. L’envoi coûte $0.34. Si ElevenLabs refuse l’enregistrement pour des raisons de droits d’auteur, vous devez tout de même payer la moitié des frais d’envoi ($0.17). La génération de musique est facturée en plus.\n\nEn approuvant cet envoi, vous confirmez avoir les droits nécessaires pour transmettre cet enregistrement.\nSHA-256 : 0c8a4ac5054c4c08f79acd107cf38ebb19b33dcdb3a8d9c2ede4779b6b95dc4e\nVersion du tarif : 2026-12-v2",
+    "wire.music_upload.not_sent": "Cet envoi nécessite votre approbation. Aucun fichier audio n’a été envoyé et rien ne vous a été facturé."
+  },
+  "rich_fold_lines_40_80": {
+    "40": 18,
+    "80": 10
+  },
+  "pseudo_rich_fold_lines_40_80": {
+    "40": 23,
+    "80": 13
+  },
+  "denial_rich_fold_lines_40_80": {
+    "40": 3,
+    "80": 2
+  }
+}

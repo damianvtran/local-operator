@@ -1609,6 +1609,9 @@ SESSION_CAPABILITY_TOOLS: tuple[str, ...] = (
     # Owner-only lifecycle: the warm factory does not hold a live typed turn
     # or the MCP manager that is later attached to this Session.
     "plugins",
+    # The reference journal exists only on the live session. Append rather
+    # than regrouping the music tools so the existing wire prefix stays fixed.
+    "upload_music_reference",
 )
 
 #: The subset of :data:`SESSION_CAPABILITY_TOOLS` whose createIf reads the
@@ -30119,9 +30122,9 @@ class Session:
             has_ui=self._has_ui,
             resolve_internal_url=self._skill_resolver,
             request_approval=self._tool_approval_gate(),
-            # The BASE gate, kept under --yolo, for person-only cards a tool
-            # raises itself (a community post): yolo skips the tool gate, not
-            # the person (the profile save's route, ``_request_approval``).
+            # The host still decides tool-raised gates under --yolo: inline
+            # for a measured music upload, person-only for a community post.
+            # A declared inventory is not a separate grant for either.
             person_approval=self._request_approval,
             # The host's consent seam for tool-issued ACCOUNT writes. Held on
             # the session because this context is rebuilt every turn; ``None``
@@ -30238,6 +30241,7 @@ class Session:
             # ``video_job_v1`` records (see ``journal_video_job``).
             journal_video_job=self.journal_video_job,
             journal_music_job=self.journal_music_job,
+            journal_music_reference=self.journal_music_reference,
             session_disposed=lambda: self._disposed,
             # The audio lane's late-settlement pair: a cancelled-but-running
             # job may finish minutes after the tool returned, so the settle
@@ -32605,6 +32609,10 @@ class Session:
         except OSError:
             logger.warning("could not journal credential binding change", exc_info=True)
 
+    async def journal_music_reference(self, record: dict[str, Any]) -> None:
+        """Keep only the identity for read-only recovery, never the recording."""
+        await self._transcript.append_custom("music_reference_v1", record, preserve_mtime=True)
+
     async def journal_music_job(self, record: dict[str, Any]) -> None:
         """Persist music recovery identity without making bookkeeping fresh work."""
         await self._transcript.append_custom("music_job_v1", record, preserve_mtime=True)
@@ -33520,6 +33528,11 @@ class Session:
             receipt = latest.get(receipt_key) if isinstance(latest, dict) else None
             if isinstance(receipt, dict):
                 details.update(receipt)
+            # Failed observers may have no receipt. Preserve the original
+            # generation identity as well as the observer's wait/peek ID.
+            progress = latest.get(job.type) if isinstance(latest, dict) else None
+            if isinstance(progress, dict) and progress.get("job"):
+                details.setdefault("job", progress["job"])
             details["media_result"] = True
         # The handset's notice preview is capped and the label can itself look
         # like a verdict. Carry the real outcome separately, never treating the

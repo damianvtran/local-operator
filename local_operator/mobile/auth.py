@@ -469,6 +469,39 @@ def sign_cookie(password: str, now: float | None = None) -> str:
     return f"{expiry}.{sig}"
 
 
+# The gateway mints a new mobile cookie for each upstream request. Only these
+# two routes need continuity between requests; this is NOT an auth credential.
+IMAGE_SCOPE_HEADER = "x-lop-image-scope"
+
+
+def _scope_signature(password: str, scope: str, cookie: str) -> str:
+    message = f"image-request-v1\0{scope}\0{cookie}".encode()
+    return hmac.new(_cookie_key(password), message, hashlib.sha256).hexdigest()
+
+
+def sign_image_scope(password: str, cookie: str, owner: str, tunnel: str, version: int) -> str:
+    """Only after verifying the origin assertion for this exact request."""
+    import json
+
+    identity = json.dumps([owner, tunnel, version]).encode()
+    scope = hmac.new(
+        _cookie_key(password), b"image-scope-v1\0" + identity, hashlib.sha256
+    ).hexdigest()
+    return f"{scope}.{_scope_signature(password, scope, cookie)}"
+
+
+def image_principal(password: str, cookie: str, assertion: str | None) -> str:
+    """Namespace already authenticated requests; never grant access by scope."""
+    if assertion is None:
+        return "direct:" + hashlib.sha256(cookie.encode()).hexdigest()
+    scope, _, signature = assertion.partition(".")
+    if not hmac.compare_digest(
+        signature.encode(), _scope_signature(password, scope, cookie).encode()
+    ):
+        raise ValueError("invalid_image_scope")
+    return "tunnel:" + scope
+
+
 def _parsed_cookie(value: str | None, password: str) -> int | None:
     """The expiry inside a SIGNATURE-VALID cookie, or ``None``.
 

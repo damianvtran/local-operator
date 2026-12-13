@@ -280,6 +280,9 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         # ``video.records.VIDEO_JOB_CUSTOM_TYPE`` by a unit test (the
         # ``stt.sidecar`` drift rule: this module does not import the writer).
         "video_job_v1",
+        # Music observation and upload receipts likewise never mark a session active.
+        "music_job_v1",
+        "music_reference_v1",
         # The audio lane's post-cancel settlement record (``local_operator.
         # audiogen.settle``): a job that refused a mid-flight cancel finishes
         # minutes later, so the row lands while the user is away. Bookkeeping
