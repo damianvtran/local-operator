@@ -76,7 +76,10 @@ def answer(status="MET", modality="image", refs=None) -> str:
         (answer(refs=["text-1"]), "INCONCLUSIVE"),
         (answer(refs=["unavailable"]), "INCONCLUSIVE"),
         (answer(modality="text", refs=["text-1"]), "INCONCLUSIVE"),
-        (answer() + "\nVERDICT: PASS", "INCONCLUSIVE"),
+        # Trailing legacy VERDICT: PASS never overrides UNMET/UNVERIFIED rows or
+        # pure prose; a valid single JSON object still decides solely from rows.
+        (answer("UNMET") + "\nVERDICT: PASS", "FAIL"),
+        (answer("UNVERIFIED") + "\nVERDICT: PASS", "INCONCLUSIVE"),
         ('{"requirements":[]}', "INCONCLUSIVE"),
         ("Cannot see the screen\nVERDICT: PASS", "INCONCLUSIVE"),
     ],
@@ -231,8 +234,12 @@ DUPLICATE_ROW = (
         (None, "no answer"),
         ("   ", "no answer"),
         ("Cannot see the screen\nVERDICT: PASS", "not one JSON object"),
-        (payload(*ALL_MET) + "\nVERDICT: PASS", "not one JSON object"),
-        ("```json\n" + payload(*ALL_MET) + "\n```", "not one JSON object"),
+        (payload(*ALL_MET) + "\n" + payload(*ALL_MET), "not one JSON object"),
+        (
+            "```json\n" + payload(*ALL_MET) + "\n```\n```json\n" + payload(*ALL_MET) + "\n```",
+            "not one JSON object",
+        ),
+        ("x" * 350 + "\n" + payload(*ALL_MET), "not one JSON object"),
         (json.dumps([GOOD]), "top level is a JSON array"),
         ('"PASS"', "top level is a JSON string"),
         ('{"verdict":"PASS"}', "requirements: Field required"),

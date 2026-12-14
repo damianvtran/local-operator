@@ -66,10 +66,6 @@ from local_operator.atomic_files import (
     unique_temp,
 )
 from local_operator.evaluation.adapters.api import bound_screen_frame
-from local_operator.evaluation.completion_verifier import (
-    INSPECT_OUTPUT_CHARS,
-    obvious_write,
-)
 from local_operator.evaluation.desktop_mcp import (
     ASK_USER_TOOL,
     DEFAULT_SERVICE_PREFIX,
@@ -101,16 +97,12 @@ from local_operator.harness.request_admission import (
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
-    AgentTool,
     CompactionEndEvent,
     ImageContent,
     MessageEndEvent,
-    TextContent,
     ToolExecutionEndEvent,
-    ToolResult,
 )
 from local_operator.harness.verifier import (
-    NOT_DISPATCHED_DETAIL,
     VerifierLimits,
     build_verdict_challenge,
     unmet_requirements,
@@ -118,6 +110,10 @@ from local_operator.harness.verifier import (
 from local_operator.harness.verifier_evidence import (
     VerifierEvidence,
     VerifierEvidenceItem,
+)
+from local_operator.harness.verifier_tools import (
+    VERIFIER_SHELL_SAFE_INHERIT_VARS,
+    build_local_verifier_inspector,
 )
 from local_operator.headless_print import printable_event
 from local_operator.mcp.tool_bridge import create_mcp_tool_name
@@ -137,8 +133,6 @@ from local_operator.session.request_observation import RequestFinalObservation
 from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
 from local_operator.tools.shell_env import (
     MODE_ALLOWLIST,
-    ShellEnvironmentPolicy,
-    child_environment,
     is_credential_shaped,
     provider_credential_names,
 )
@@ -327,29 +321,7 @@ _DESKTOP_MCP_PASSTHROUGH_ENV_VARS: tuple[str, ...] = (
 
 #: Safe desktop and shell environment variables allowed into model ``bash``/``eval``
 #: and verifier inspection child processes (strictly excluding provider API keys).
-_SHELL_SAFE_INHERIT_VARS: tuple[str, ...] = (
-    "DISPLAY",
-    "XAUTHORITY",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "WAYLAND_DISPLAY",
-    "XDG_SESSION_TYPE",
-    "LANG",
-    "LC_ALL",
-    "TZ",
-    "TERM",
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-)
-
-#: Bounds for the verifier's read-only local ``inspect_target`` host tool.
-_VERIFIER_INSPECT_DEFAULT_TIMEOUT_S = 15
-_VERIFIER_INSPECT_MAX_TIMEOUT_S = 30
-_VERIFIER_INSPECT_MAX_COMMAND_CHARS = 8192
-_VERIFIER_INSPECT_MAX_IMAGE_BYTES = 50 * 1024 * 1024
+_SHELL_SAFE_INHERIT_VARS: tuple[str, ...] = VERIFIER_SHELL_SAFE_INHERIT_VARS
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Use "_AUTH" rather than "AUTH" so XAUTHORITY is never misclassified as a secret.
@@ -1511,300 +1483,6 @@ async def _capture_bounded_screenshot_async(
         return await asyncio.wait_for(future, timeout=timeout_s)
     except asyncio.TimeoutError:
         return None, None, None
-
-
-def build_local_verifier_inspector(
-    *,
-    cwd: Path,
-    excluded_env_names: frozenset[str],
-    secrets: Sequence[str],
-    deadline: float | None = None,
-) -> AgentTool:
-    """Build the read-only local ``inspect_target`` host tool for ``Session.verify_completion``.
-
-    Passed via ``host_tools=[...]`` so ``counted_host_tools`` enforces
-    ``config.verifier_max_commands`` and ``typed_evidence.record_result`` stamps
-    ``Evidence ID: inspection-N`` receipts for both text and image inspections.
-    """
-    shell_policy = ShellEnvironmentPolicy(
-        mode=MODE_ALLOWLIST,
-        inherit=_SHELL_SAFE_INHERIT_VARS,
-        exclude=excluded_env_names,
-    )
-    shell_bin = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
-
-    async def execute(  # type: ignore[no-untyped-def]
-        tool_call_id, args, signal=None, on_update=None, context=None
-    ):
-        del signal, on_update, context
-        arguments = dict(args or {})
-        unknown = set(arguments) - {"command", "image_path", "timeout_s"}
-        has_command = "command" in arguments and arguments["command"] is not None
-        has_image = "image_path" in arguments and arguments["image_path"] is not None
-
-        if unknown or (has_command == has_image):
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    TextContent(
-                        text=(
-                            "Invalid arguments: supply either 'command' (with optional integer "
-                            "'timeout_s' 1-30) OR 'image_path' alone."
-                        )
-                    )
-                ],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-
-        if deadline is not None and time.monotonic() >= deadline:
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    TextContent(
-                        text=(
-                            "No time left for another inspection: return your JSON assessment "
-                            "object now from what you have already observed."
-                        )
-                    )
-                ],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-
-        if has_image:
-            if "timeout_s" in arguments:
-                return ToolResult(
-                    tool_call_id=tool_call_id,
-                    tool_name="inspect_target",
-                    content=[
-                        TextContent(
-                            text="Invalid arguments: 'timeout_s' cannot be used with 'image_path'."
-                        )
-                    ],
-                    is_error=True,
-                    details={NOT_DISPATCHED_DETAIL: True},
-                )
-            raw_path = arguments["image_path"]
-            if not isinstance(raw_path, str) or not raw_path.strip():
-                return ToolResult(
-                    tool_call_id=tool_call_id,
-                    tool_name="inspect_target",
-                    content=[TextContent(text="'image_path' must be a non-empty file path.")],
-                    is_error=True,
-                    details={NOT_DISPATCHED_DETAIL: True},
-                )
-            candidate = Path(raw_path.strip()).expanduser()
-            if not candidate.is_absolute():
-                candidate = cwd / candidate
-            try:
-                stat = candidate.stat()
-                if not candidate.is_file():
-                    raise FileNotFoundError(str(candidate))
-                if stat.st_size > _VERIFIER_INSPECT_MAX_IMAGE_BYTES:
-                    return ToolResult(
-                        tool_call_id=tool_call_id,
-                        tool_name="inspect_target",
-                        content=[
-                            TextContent(
-                                text=(
-                                    f"Image file exceeds {_VERIFIER_INSPECT_MAX_IMAGE_BYTES} "
-                                    f"bytes limit: {candidate}"
-                                )
-                            )
-                        ],
-                        is_error=True,
-                        details={NOT_DISPATCHED_DETAIL: True},
-                    )
-                raw_bytes = candidate.read_bytes()
-                bounded = bound_screen_frame(raw_bytes)
-            except Exception as error:  # noqa: BLE001 — non-dispatched file/image error
-                return ToolResult(
-                    tool_call_id=tool_call_id,
-                    tool_name="inspect_target",
-                    content=[
-                        TextContent(
-                            text=scrub_secrets(
-                                f"Unable to inspect image {raw_path!r}: "
-                                f"{type(error).__name__}: {error}",
-                                secrets,
-                            )
-                        )
-                    ],
-                    is_error=True,
-                    details={NOT_DISPATCHED_DETAIL: True},
-                )
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    ImageContent(
-                        data=base64.b64encode(bounded.payload).decode("ascii"),
-                        mime_type=bounded.media_type,
-                    )
-                ],
-                is_error=False,
-            )
-
-        # Read-only shell inspection path.
-        command = arguments.get("command")
-        timeout = arguments.get("timeout_s", _VERIFIER_INSPECT_DEFAULT_TIMEOUT_S)
-        if (
-            not isinstance(command, str)
-            or not command.strip()
-            or type(timeout) is not int
-            or not 1 <= timeout <= _VERIFIER_INSPECT_MAX_TIMEOUT_S
-        ):
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    TextContent(
-                        text=(
-                            "Invalid arguments: supply a non-empty 'command' and an integer "
-                            f"'timeout_s' between 1 and {_VERIFIER_INSPECT_MAX_TIMEOUT_S}."
-                        )
-                    )
-                ],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-        if len(command) > _VERIFIER_INSPECT_MAX_COMMAND_CHARS:
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[TextContent(text="Refused: command is too long.")],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-        if obvious_write(command):
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    TextContent(
-                        text=(
-                            "Refused: that command looks like it writes or changes state. "
-                            "Only read the deliverable."
-                        )
-                    )
-                ],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-
-        effective_timeout = float(timeout)
-        if deadline is not None:
-            effective_timeout = min(effective_timeout, max(0.5, deadline - time.monotonic()))
-
-        clean_env = child_environment(shell_policy)
-        proc = await asyncio.create_subprocess_exec(
-            shell_bin,
-            "-c",
-            command,
-            cwd=str(cwd),
-            env=clean_env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        timed_out = False
-        try:
-            stdout_raw, stderr_raw = await asyncio.wait_for(
-                proc.communicate(), timeout=effective_timeout
-            )
-        except asyncio.TimeoutError:
-            timed_out = True
-            _terminate_process_group(proc.pid)
-            try:
-                stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=2.0)
-            except Exception:  # noqa: BLE001 — best-effort drain after kill
-                stdout_raw, stderr_raw = b"", b""
-        except BaseException:
-            _terminate_process_group(proc.pid)
-            try:
-                await proc.wait()
-            except Exception:  # noqa: BLE001
-                pass
-            raise
-
-        stdout_text = scrub_secrets(stdout_raw.decode("utf-8", errors="replace"), secrets)
-        stderr_text = scrub_secrets(stderr_raw.decode("utf-8", errors="replace"), secrets)
-        if len(stdout_text) > INSPECT_OUTPUT_CHARS:
-            stdout_text = (
-                stdout_text[:INSPECT_OUTPUT_CHARS] + f"\n[TRUNCATED: {len(stdout_text)} chars]"
-            )
-        if len(stderr_text) > INSPECT_OUTPUT_CHARS:
-            stderr_text = (
-                stderr_text[:INSPECT_OUTPUT_CHARS] + f"\n[TRUNCATED: {len(stderr_text)} chars]"
-            )
-        exit_label = "none" if timed_out or proc.returncode is None else str(proc.returncode)
-        text = (
-            f"exit_code: {exit_label}\n"
-            f"timed_out: {str(timed_out).lower()}\n"
-            f"stdout:\n{stdout_text}\n"
-            f"stderr:\n{stderr_text}\n"
-        )
-        return ToolResult(
-            tool_call_id=tool_call_id,
-            tool_name="inspect_target",
-            content=[TextContent(text=text)],
-            is_error=False,
-        )
-
-    return AgentTool(
-        name="inspect_target",
-        label="Inspect target",
-        description=(
-            "Run a READ-ONLY inspection on the target desktop machine. Pass 'command' to run a "
-            "read-only shell command (cat, ls, python3 -c to read a file, pdftotext, sqlite3 "
-            "SELECT, etc.) with optional timeout_s (1-30), OR pass 'image_path' alone to inspect "
-            "a local image file visually. Never modify files or state. Successful calls return "
-            "Evidence IDs (inspection-N) you can cite in your JSON assessment."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Read-only shell command to run inside the target workspace.",
-                },
-                "image_path": {
-                    "type": "string",
-                    "description": (
-                        "Local image file path to inspect visually (mutually exclusive with "
-                        "'command' and 'timeout_s')."
-                    ),
-                },
-                "timeout_s": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": _VERIFIER_INSPECT_MAX_TIMEOUT_S,
-                    "description": (
-                        "Command timeout in seconds (1-"
-                        f"{_VERIFIER_INSPECT_MAX_TIMEOUT_S}, default "
-                        f"{_VERIFIER_INSPECT_DEFAULT_TIMEOUT_S})."
-                    ),
-                },
-            },
-            "additionalProperties": False,
-        },
-        approval_tier="read",
-        execute=execute,
-    )
-
-
-def _terminate_process_group(pid: int | None) -> None:
-    """Best-effort SIGKILL of an inspect child's process group."""
-    if pid is None or pid <= 0:
-        return
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
 
 
 def _copy_scrubbed_verifier_transcripts(

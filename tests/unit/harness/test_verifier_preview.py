@@ -1,0 +1,359 @@
+"""Unit and real-path tests for ``local_operator.harness.verifier_preview``."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
+from pypdf import PdfWriter
+
+from local_operator.harness import verifier_preview as preview_mod
+from local_operator.harness.verifier_preview import (
+    DEFAULT_MAX_PREVIEW_PAGES,
+    render_deliverable_preview,
+)
+
+
+def _write_png(
+    path: Path, size: tuple[int, int], color: tuple[int, int, int] = (30, 140, 220)
+) -> None:
+    img = Image.new("RGB", size, color)
+    img.save(path, format="PNG")
+
+
+def _write_multipage_pdf(path: Path, num_pages: int = 3) -> None:
+    writer = PdfWriter()
+    for _ in range(num_pages):
+        writer.add_blank_page(width=612, height=792)
+    with path.open("wb") as handle:
+        writer.write(handle)
+
+
+def _decode_size(data_b64: str) -> tuple[int, int]:
+    raw = base64.b64decode(data_b64)
+    with Image.open(io.BytesIO(raw)) as img:
+        img.load()
+        return img.size
+
+
+def _snapshot_dir(root: Path) -> dict[str, tuple[int, int]]:
+    return {
+        str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns)
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def test_real_png_and_bmp_preview_bounds_large_image_without_mutating_workspace(
+    tmp_path: Path,
+) -> None:
+    large_png = tmp_path / "poster.png"
+    _write_png(large_png, (2600, 1600), color=(20, 90, 180))
+    bmp_path = tmp_path / "diagram.bmp"
+    Image.new("RGB", (400, 300), (200, 60, 40)).save(bmp_path, format="BMP")
+
+    before = _snapshot_dir(tmp_path)
+
+    res_png = render_deliverable_preview(large_png)
+    assert res_png.ok is True, res_png.error
+    assert res_png.renderer == "pillow"
+    assert len(res_png.images) == 1
+    w, h = _decode_size(res_png.images[0].data)
+    assert max(w, h) <= 1280
+    assert "poster.png" in res_png.summary
+
+    res_bmp = render_deliverable_preview(bmp_path)
+    assert res_bmp.ok is True, res_bmp.error
+    assert len(res_bmp.images) == 1
+    bw, bh = _decode_size(res_bmp.images[0].data)
+    assert (bw, bh) == (400, 300)
+
+    # Workspace directory must be completely untouched.
+    assert _snapshot_dir(tmp_path) == before
+
+
+@pytest.mark.skipif(shutil.which("rsvg-convert") is None, reason="rsvg-convert not installed")
+def test_real_svg_preview_via_rsvg_convert(tmp_path: Path) -> None:
+    svg_path = tmp_path / "badge.svg"
+    svg_path.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160">'
+        '<rect width="320" height="160" fill="#2266cc"/>'
+        '<text x="20" y="90" font-size="32" fill="#ffffff">OK</text>'
+        "</svg>",
+        encoding="utf-8",
+    )
+    before = _snapshot_dir(tmp_path)
+
+    result = render_deliverable_preview(svg_path)
+    assert result.ok is True, result.error
+    assert result.renderer == "rsvg-convert"
+    assert len(result.images) == 1
+    w, h = _decode_size(result.images[0].data)
+    assert w > 0 and h > 0 and max(w, h) <= 1280
+    assert _snapshot_dir(tmp_path) == before
+
+
+@pytest.mark.skipif(shutil.which("pdftoppm") is None, reason="pdftoppm not installed")
+def test_real_multipage_pdf_preview_via_pdftoppm(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "report.pdf"
+    _write_multipage_pdf(pdf_path, num_pages=3)
+    before = _snapshot_dir(tmp_path)
+
+    result = render_deliverable_preview(pdf_path, pages=[1, 3])
+    assert result.ok is True, result.error
+    assert result.renderer == "pdftoppm"
+    assert result.total_pages == 3
+    assert result.rendered_pages == (1, 3)
+    assert len(result.images) == 2
+    for img in result.images:
+        w, h = _decode_size(img.data)
+        assert w > 0 and h > 0 and max(w, h) <= 1280
+    assert "page(s) 1, 3 of 3" in result.summary
+    assert _snapshot_dir(tmp_path) == before
+
+    # Out-of-range page request fails cleanly with not_dispatched=True.
+    oor = render_deliverable_preview(pdf_path, pages=[9])
+    assert oor.ok is False
+    assert oor.not_dispatched is True
+    assert "out of range" in (oor.error or "")
+
+
+@pytest.mark.skipif(shutil.which("gs") is None, reason="gs not installed")
+def test_real_pdf_preview_falls_back_to_ghostscript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / "fallback.pdf"
+    _write_multipage_pdf(pdf_path, num_pages=2)
+    real_which = shutil.which
+
+    def fake_which(name: str, *args: Any, **kwargs: Any) -> str | None:
+        if name == "pdftoppm":
+            return None
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(preview_mod.shutil, "which", fake_which)
+    result = render_deliverable_preview(pdf_path, pages=[2])
+    assert result.ok is True, result.error
+    assert result.renderer == "gs"
+    assert result.rendered_pages == (2,)
+    assert len(result.images) == 1
+    w, h = _decode_size(result.images[0].data)
+    assert w > 0 and h > 0 and max(w, h) <= 1280
+
+
+def test_office_preview_uses_isolated_profile_copies_file_and_cleans_tempdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pptx = tmp_path / "slides.pptx"
+    pptx.write_bytes(b"PK\x03\x04fake-pptx-bytes")
+    before = _snapshot_dir(tmp_path)
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-not-leak")
+    captured_calls: list[dict[str, Any]] = []
+    seen_temp_dirs: list[Path] = []
+
+    monkeypatch.setattr(preview_mod, "_find_soffice", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None,
+    )
+
+    def fake_run(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        captured_calls.append(
+            {"argv": list(argv), "cwd": cwd, "env": dict(env), "timeout_s": timeout_s}
+        )
+        seen_temp_dirs.append(cwd)
+        if argv[0] == "/usr/bin/soffice":
+            out_idx = argv.index("--outdir") + 1
+            out_dir = Path(argv[out_idx])
+            src_arg = Path(argv[-1])
+            # Must convert the copied file inside temp dir, NEVER the workspace file!
+            assert src_arg.parent == cwd
+            assert src_arg != pptx
+            _write_multipage_pdf(out_dir / f"{src_arg.stem}.pdf", num_pages=2)
+            return 0, b"", b"", False
+        # pdftoppm call
+        prefix = Path(argv[-1])
+        _write_png(Path(f"{prefix}.png"), (1600, 900), color=(10, 200, 120))
+        return 0, b"", b"", False
+
+    monkeypatch.setattr(preview_mod, "_run_isolated_subprocess", fake_run)
+
+    result = render_deliverable_preview(pptx, pages=[1, 2])
+    assert result.ok is True, result.error
+    assert result.renderer == "soffice+pdftoppm"
+    assert result.rendered_pages == (1, 2)
+    assert len(result.images) == 2
+
+    soffice_call = captured_calls[0]
+    argv = soffice_call["argv"]
+    assert "--headless" in argv
+    assert "--norestore" in argv
+    assert any(a.startswith("-env:UserInstallation=file://") and "lo_profile" in a for a in argv)
+    assert "ANTHROPIC_API_KEY" not in soffice_call["env"]
+    assert soffice_call["env"]["HOME"].startswith(str(soffice_call["cwd"]))
+
+    # Private TemporaryDirectory MUST be deleted after render returns!
+    assert seen_temp_dirs and not seen_temp_dirs[0].exists()
+    # Workspace completely untouched.
+    assert _snapshot_dir(tmp_path) == before
+
+
+def test_office_timeout_kills_process_group_and_cleans_tempdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docx = tmp_path / "memo.docx"
+    docx.write_bytes(b"PK\x03\x04fake-docx")
+    terminated: list[tuple[int, bool]] = []
+    created_cwd: list[Path] = []
+    popen_kwargs_seen: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(preview_mod, "_find_soffice", lambda: "/usr/bin/soffice")
+
+    class HangingProc:
+        pid = 424242
+        returncode: int | None = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            if timeout is not None and timeout <= 2.0 and terminated:
+                self.returncode = -9
+                return b"", b""
+            raise subprocess.TimeoutExpired(cmd="soffice", timeout=timeout or 1.0)
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.returncode = -9
+            return -9
+
+    def fake_popen(argv: list[str], **kwargs: Any) -> HangingProc:
+        popen_kwargs_seen.append(dict(kwargs))
+        created_cwd.append(Path(kwargs["cwd"]))
+        return HangingProc()
+
+    def fake_terminate(pid: int, *, force: bool = False) -> bool:
+        terminated.append((pid, force))
+        return True
+
+    monkeypatch.setattr(preview_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(preview_mod, "terminate_process_tree", fake_terminate)
+
+    result = render_deliverable_preview(docx, timeout_s=0.5)
+    assert result.ok is False
+    assert "Timed out" in (result.error or "")
+    assert (424242, True) in terminated
+    assert popen_kwargs_seen
+    if preview_mod.is_windows():
+        assert "creationflags" in popen_kwargs_seen[0]
+    else:
+        assert popen_kwargs_seen[0].get("start_new_session") is True
+    assert created_cwd and not created_cwd[0].exists()
+
+
+def test_windows_isolated_render_env_preserves_required_runtime_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(preview_mod, "is_windows", lambda: True)
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setenv("WINDIR", r"C:\Windows")
+    monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-leak")
+
+    env = preview_mod._isolated_render_env(tmp_path)
+    upper_keys = {k.upper(): v for k, v in env.items()}
+    assert upper_keys["SYSTEMROOT"] == r"C:\Windows"
+    assert upper_keys["WINDIR"] == r"C:\Windows"
+    assert upper_keys["COMSPEC"] == r"C:\Windows\System32\cmd.exe"
+    assert upper_keys["PATHEXT"] == ".COM;.EXE;.BAT"
+    assert upper_keys["TEMP"] == str(tmp_path)
+    assert upper_keys["TMP"] == str(tmp_path)
+    assert upper_keys["USERPROFILE"] == str(tmp_path / "home")
+    assert "ANTHROPIC_API_KEY" not in upper_keys
+
+
+def test_pdftoppm_fallback_matches_exact_page_number_never_page_10(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / "multi.pdf"
+    _write_multipage_pdf(pdf_path, num_pages=10)
+
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None,
+    )
+
+    def fake_run(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        del env, timeout_s
+        # Simulate a stale ``page_10.png`` already present in ``cwd`` when
+        # rendering page 1 without ``-singlefile`` (writes ``page_1-01.png``).
+        _write_png(cwd / "page_10.png", (100, 100), color=(255, 0, 0))
+        page_num = int(argv[argv.index("-f") + 1])
+        if page_num == 1:
+            _write_png(cwd / "page_1-01.png", (240, 180), color=(0, 200, 0))
+        return 0, b"", b"", False
+
+    monkeypatch.setattr(preview_mod, "_run_isolated_subprocess", fake_run)
+
+    result = render_deliverable_preview(pdf_path, pages=[1])
+    assert result.ok is True, result.error
+    assert len(result.images) == 1
+    assert _decode_size(result.images[0].data) == (240, 180)
+
+
+def test_validation_and_missing_renderer_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Missing file.
+    missing = render_deliverable_preview(tmp_path / "nope.pdf")
+    assert not missing.ok and missing.not_dispatched is True
+
+    # Unsupported format.
+    archive = tmp_path / "bundle.zip"
+    archive.write_bytes(b"PK\x03\x04")
+    unsupported = render_deliverable_preview(archive)
+    assert not unsupported.ok and unsupported.not_dispatched is True
+    assert "Unsupported preview format" in (unsupported.error or "")
+
+    # Invalid pages (non-positive / bool).
+    png = tmp_path / "a.png"
+    _write_png(png, (64, 64))
+    bad_page = render_deliverable_preview(png, pages=[0])
+    assert not bad_page.ok and bad_page.not_dispatched is True
+    bad_bool = render_deliverable_preview(png, pages=[True])
+    assert not bad_bool.ok and bad_bool.not_dispatched is True
+
+    # Missing PDF renderers gives informative not_dispatched error.
+    pdf = tmp_path / "doc.pdf"
+    _write_multipage_pdf(pdf, num_pages=1)
+    monkeypatch.setattr(preview_mod.shutil, "which", lambda _name: None)
+    no_pdf = render_deliverable_preview(pdf)
+    assert not no_pdf.ok and no_pdf.not_dispatched is True
+    assert "pdftoppm" in (no_pdf.error or "")
+
+    # Missing Office renderer gives informative not_dispatched error.
+    pptx = tmp_path / "deck.pptx"
+    pptx.write_bytes(b"PK\x03\x04")
+    monkeypatch.setattr(preview_mod, "_find_soffice", lambda: None)
+    no_office = render_deliverable_preview(pptx)
+    assert not no_office.ok and no_office.not_dispatched is True
+    assert "soffice" in (no_office.error or "")
+
+    # Pages are capped at DEFAULT_MAX_PREVIEW_PAGES (4).
+    assert preview_mod._normalize_pages([1, 2, 3, 4, 5, 6], max_pages=10) == tuple(
+        range(1, DEFAULT_MAX_PREVIEW_PAGES + 1)
+    )
+    assert os.path.exists(png)
