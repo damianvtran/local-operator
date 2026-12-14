@@ -988,6 +988,18 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         "the bridge's refusal code on a subagent's card, mapped to the same refusal "
         "copy and returned as a machine code field, never rendered",
     ),
+    # Completion verification context synthesis (PR #5261): checks whether a local
+    # ``ask_withdraw`` tool call's own ``reason`` argument equals ``answered_in_chat``
+    # before appending the scrubbed Q&A to Critic's request context. Never reads a
+    # peer mesh reason token and never renders ``reason``.
+    (
+        "local_operator/session/session.py",
+        "Session._verification_request_context",
+        "reason",
+    ): (
+        1,
+        "local ask_withdraw tool-argument predicate (answered_in_chat), never rendered",
+    ),
     # The move queue's record projection: ``detail`` is the RECORD'S OWN phase
     # sentence, copied into the receipt payload a front end reads — the same
     # class as the ack's payload key above. Nothing renders it into a line in
