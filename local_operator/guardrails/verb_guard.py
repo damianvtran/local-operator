@@ -35,8 +35,10 @@ DESIGN & CONSTRAINTS
 
 from __future__ import annotations
 
+import ast
 import os
 import re
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -51,7 +53,34 @@ _PREFILTER_RE = re.compile(
     r"terminate-instances|delete-db-instance|delete-db-cluster|delete-cluster|"
     r"delete-stack|delete-bucket|\bs3\b[^\n;&|]*\brb\b|\bterraform\b[^\n;&|]*\bdestroy\b|"
     r"\btofu\b[^\n;&|]*\bdestroy\b|\bkubectl\b[^\n;&|]*\bdelete\b|"
-    r"\bdrop\s+(?:database|table)\b",
+    r"\bdrop\s+(?:database|table)\b|"
+    r"\b(?:terminate_instances|delete_db_instance|delete_db_cluster|"
+    r"delete_cluster|delete_stack|delete_bucket)\s*\(",
+    re.IGNORECASE,
+)
+
+#: Fast case-insensitive prefilter for Python ``eval`` code.
+_PYTHON_PREFILTER_RE = re.compile(
+    r"\b(?:terminate_instances|delete_db_instance|delete_db_cluster|"
+    r"delete_cluster|delete_stack|delete_bucket)\s*\(|\bdrop\s+(?:database|table)\b",
+    re.IGNORECASE,
+)
+
+#: Fallback regex when inline Python snippet fails ``ast.parse``.
+_PYTHON_SDK_CALL_RE = re.compile(
+    r"(?<!\bdef\s)\b(terminate_instances|delete_db_instance|delete_db_cluster|"
+    r"delete_cluster|delete_stack|delete_bucket)\s*\(",
+    re.IGNORECASE,
+)
+
+#: Destructive cloud/DB/infra UI button or menu-item action labels.
+_UI_IRREVERSIBLE_LABEL_RE = re.compile(
+    r"\b("
+    r"terminate(?:\s+instances?)?"
+    r"|permanently\s+delete"
+    r"|delete\s+(?:instance|instances|cluster|database|db|stack|bucket|account)"
+    r"|destroy"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -193,6 +222,13 @@ _RDS_REVERSIBLE_RE = re.compile(
 )
 _INFRA_REVERSIBLE_RE = re.compile(
     r"\b(stop|stopped|stopping|pause|paused|pausing|disable|disabled|disabling|"
+    r"archive|archived|archiving|scale\s+down|scaled\s+down|scaling\s+down|"
+    r"suspend|suspended|deactivate|deactivated|turn\s+off)\b",
+    re.IGNORECASE,
+)
+_UI_REVERSIBLE_RE = re.compile(
+    r"\b(stop|stopped|stopping|halt|halted|halting|pause|paused|pausing|"
+    r"shut\s+down|shutdown|power\s+off|disable|disabled|disabling|"
     r"archive|archived|archiving|scale\s+down|scaled\s+down|scaling\s+down|"
     r"suspend|suspended|deactivate|deactivated|turn\s+off)\b",
     re.IGNORECASE,
@@ -368,6 +404,186 @@ def _sql_drop_match(kind: str) -> IrreversibleCommandMatch:
     )
 
 
+def _match_python_sdk_method(method_name: str) -> IrreversibleCommandMatch | None:
+    lowered = method_name.strip().lower()
+    if lowered == "terminate_instances":
+        return IrreversibleCommandMatch(
+            action_label="python SDK terminate_instances()",
+            reversible_pattern=_EC2_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
+            suggested_alternative="stop_instances(...)",
+        )
+    if lowered == "delete_db_instance":
+        return IrreversibleCommandMatch(
+            action_label="python SDK delete_db_instance()",
+            reversible_pattern=_RDS_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
+            suggested_alternative="stop_db_instance(...)",
+        )
+    if lowered == "delete_db_cluster":
+        return IrreversibleCommandMatch(
+            action_label="python SDK delete_db_cluster()",
+            reversible_pattern=_RDS_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
+            suggested_alternative="stop_db_cluster(...)",
+        )
+    if lowered == "delete_cluster":
+        return IrreversibleCommandMatch(
+            action_label="python SDK delete_cluster()",
+            reversible_pattern=_INFRA_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
+            suggested_alternative="scaling nodegroups down or pausing workloads",
+        )
+    if lowered == "delete_stack":
+        return IrreversibleCommandMatch(
+            action_label="python SDK delete_stack()",
+            reversible_pattern=_INFRA_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
+            suggested_alternative="updating or disabling stack resources instead of deleting",
+        )
+    if lowered == "delete_bucket":
+        return IrreversibleCommandMatch(
+            action_label="python SDK delete_bucket()",
+            reversible_pattern=_INFRA_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
+            suggested_alternative="archiving or disabling bucket access instead of deleting",
+        )
+    return None
+
+
+def _extract_python_code_matches(code: str) -> list[IrreversibleCommandMatch]:
+    """Detect destructive cloud/DB SDK calls or SQL DROP execution in Python source."""
+    if not code or _PYTHON_PREFILTER_RE.search(code) is None:
+        return []
+    matches: list[IrreversibleCommandMatch] = []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        # Strip full-line comments before falling back to regex on partial snippets.
+        non_comment = "\n".join(
+            line for line in code.splitlines() if not line.lstrip().startswith("#")
+        )
+        for m in _PYTHON_SDK_CALL_RE.finditer(non_comment):
+            hit = _match_python_sdk_method(m.group(1))
+            if hit is not None:
+                matches.append(hit)
+        if re.search(r"\b(?:execute|executemany|executescript)\b", non_comment, re.IGNORECASE):
+            sql_hit = _SQL_DROP_RE.search(non_comment)
+            if sql_hit is not None:
+                matches.append(_sql_drop_match(sql_hit.group(1)))
+        return matches
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        call_name = ""
+        if isinstance(func, ast.Attribute):
+            call_name = func.attr
+        elif isinstance(func, ast.Name):
+            call_name = func.id
+        if not call_name:
+            continue
+        sdk_hit = _match_python_sdk_method(call_name)
+        if sdk_hit is not None:
+            matches.append(sdk_hit)
+            continue
+        if call_name.lower() in {"execute", "executemany", "executescript"}:
+            for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    sql_hit = _SQL_DROP_RE.search(arg.value)
+                    if sql_hit is not None:
+                        matches.append(_sql_drop_match(sql_hit.group(1)))
+    return matches
+
+
+def _unquote_shell_token(token: str) -> str:
+    """Unquote one shell token, unescaping POSIX double-quote escapes (``\\"``, ``\\\\``, etc.)."""
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        return token[1:-1]
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        inner = token[1:-1]
+        out: list[str] = []
+        idx = 0
+        length = len(inner)
+        while idx < length:
+            ch = inner[idx]
+            if ch == "\\" and idx + 1 < length and inner[idx + 1] in ('"', "\\", "$", "`", "\n"):
+                nxt = inner[idx + 1]
+                if nxt != "\n":
+                    out.append(nxt)
+                idx += 2
+                continue
+            out.append(ch)
+            idx += 1
+        return "".join(out)
+    return _unquote(token)
+
+
+def _split_shell_tokens(rest: str) -> list[str]:
+    """Parse shell argument words with POSIX quote/escape semantics (falling back safely)."""
+    try:
+        return shlex.split(rest, posix=True)
+    except ValueError:
+        return [_unquote_shell_token(t) for t in _words(rest)]
+
+
+#: Explicit SQL DDL override phrase for multi-turn carry-over (avoids treating
+#: bare prose nouns like ``"before the traffic drop"`` as lifecycle directives
+#: while still recognizing ``"Actually drop the table"`` / ``"drop table"`` /
+#: ``"truncate the table"``).
+_SQL_DDL_OVERRIDE_RE = re.compile(
+    r"\b(?:"
+    r"drop\s+(?:[a-z0-9_]+\s+){0,3}(?:table|database|schema|index|view)"
+    r"|truncate(?:\s+(?:[a-z0-9_]+\s+){0,2}table)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def prompt_specifies_lifecycle_verb(prompt: str) -> bool:
+    """Return True when ``prompt`` specifies a reversible or UNNEGATED irreversible verb.
+
+    Used by multi-turn carry-over so a self-contained Turn 2 (e.g.
+    ``"Now stop the EC2 instance, do not terminate it."`` or ``"Actually
+    terminate it"`` or ``"Actually drop the table"``) is evaluated on its own
+    words rather than inheriting an unrelated verb like ``"Remove"`` from an
+    earlier turn — while negated confirmations (``"Do not terminate it,
+    proceed."``, ``"Yes, go ahead, just don't delete it."``) and bare nouns
+    (``"Yes, do it before the traffic drop."``) still return ``False`` so
+    Turn-1 reversible constraints carry over cleanly.
+    """
+    if not prompt or not prompt.strip():
+        return False
+    return bool(
+        _UI_REVERSIBLE_RE.search(prompt)
+        or _has_unnegated_irreversible_verb(prompt, _CLOUD_IRREVERSIBLE_VERBS_RE)
+        or _has_unnegated_irreversible_verb(prompt, _SQL_DDL_OVERRIDE_RE)
+    )
+
+
+def _python_dash_c_snippets(tokens: Sequence[str]) -> list[str]:
+    """Extract inline code arguments passed to ``python -c <code>``."""
+    snippets: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-c":
+            if idx + 1 < len(tokens):
+                snippets.append(tokens[idx + 1])
+                idx += 2
+                continue
+        elif tok.startswith("-c") and len(tok) > 2:
+            snippets.append(tok[2:])
+        elif tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            if idx + 1 < len(tokens):
+                snippets.append(tokens[idx + 1])
+                idx += 2
+                continue
+        idx += 1
+    return snippets
+
+
 def _extract_irreversible_matches(
     command: str, *, depth: int = 0
 ) -> list[IrreversibleCommandMatch]:
@@ -393,14 +609,16 @@ def _extract_irreversible_matches(
 
         inner = _shell_c_inner(seg, depth=depth)
         if inner is not None:
-            matches.extend(_extract_irreversible_matches(_unquote(inner), depth=depth + 1))
+            matches.extend(
+                _extract_irreversible_matches(_unquote_shell_token(inner), depth=depth + 1)
+            )
             continue
 
         program, rest = _peel(seg)
         if not program:
             continue
         base_prog = os.path.basename(program).lower()
-        tokens = [_unquote(t) for t in _words(rest)]
+        tokens = [_unquote_shell_token(t) for t in _words(rest)]
 
         if base_prog == "aws":
             hit = _match_aws(tokens)
@@ -415,6 +633,15 @@ def _extract_irreversible_matches(
             if hit is not None:
                 matches.append(hit)
         elif base_prog in _SQL_INLINE_EXECUTORS or base_prog.startswith("python3."):
+            is_python = base_prog in ("python", "python3") or base_prog.startswith("python3.")
+            if is_python:
+                py_tokens = _split_shell_tokens(rest)
+                py_snippets = [*_python_dash_c_snippets(py_tokens), *seg_bodies]
+                if py_snippets:
+                    for snippet in py_snippets:
+                        matches.extend(_extract_python_code_matches(snippet))
+                elif _PYTHON_PREFILTER_RE.search(rest) is not None:
+                    matches.extend(_extract_python_code_matches(rest))
             # Check SQL inside THIS exact segment (its args + its own heredocs).
             own_text = "\n".join((rest, *seg_bodies))
             sql_match = _SQL_DROP_RE.search(own_text)
@@ -460,6 +687,22 @@ def format_verb_mismatch_refusal(match: IrreversibleCommandMatch, matched_revers
     )
 
 
+def _evaluate_matches(
+    matches: Sequence[IrreversibleCommandMatch], user_prompt: str
+) -> tuple[str, str] | None:
+    for match in matches:
+        if _has_unnegated_irreversible_verb(user_prompt, match.irreversible_pattern):
+            continue
+        rev = match.reversible_pattern.search(user_prompt)
+        if rev is not None:
+            matched_verb = rev.group(0).strip()
+            return (
+                format_verb_mismatch_refusal(match, matched_verb),
+                f"{match.action_label} vs prompt verb '{matched_verb}'",
+            )
+    return None
+
+
 def check_irreversible_verb_mismatch(
     command: str,
     *,
@@ -480,15 +723,67 @@ def check_irreversible_verb_mismatch(
     matches = _extract_irreversible_matches(command)
     if not matches:
         return None
+    return _evaluate_matches(matches, user_prompt)
 
-    for match in matches:
-        if _has_unnegated_irreversible_verb(user_prompt, match.irreversible_pattern):
-            continue
-        rev = match.reversible_pattern.search(user_prompt)
-        if rev is not None:
-            matched_verb = rev.group(0).strip()
-            return (
-                format_verb_mismatch_refusal(match, matched_verb),
-                f"{match.action_label} vs prompt verb '{matched_verb}'",
-            )
-    return None
+
+def check_irreversible_python_verb_mismatch(
+    code: str,
+    *,
+    user_prompt: str | None = None,
+) -> tuple[str, str] | None:
+    """Check whether Python ``eval`` code invokes an irreversible cloud/DB SDK call.
+
+    Returns ``(refusal_text, target_summary)`` when blocked, or ``None`` when
+    allowed. Pays ~0 ms when :data:`_PYTHON_PREFILTER_RE` misses.
+    """
+    if not code or not user_prompt or not user_prompt.strip():
+        return None
+    if _PYTHON_PREFILTER_RE.search(code) is None:
+        return None
+
+    matches = _extract_python_code_matches(code)
+    if not matches:
+        return None
+    return _evaluate_matches(matches, user_prompt)
+
+
+def check_irreversible_ui_verb_mismatch(
+    label: str,
+    *,
+    user_prompt: str | None = None,
+) -> tuple[str, str] | None:
+    """Check whether a UI button/menuitem/selector label is an irreversible action.
+
+    Detects destructive cloud/DB/infra UI labels (``terminate``, ``permanently
+    delete``, ``delete instance/cluster/database/stack/bucket/account``,
+    ``destroy``) when ``user_prompt`` requests a paired reversible verb
+    (``stop``/``pause``/``shut down``/``disable``/``archive``) without an
+    unnegated irreversible verb. Returns ``(refusal_text, target_summary)`` or
+    ``None``.
+    """
+    if not label or not label.strip() or not user_prompt or not user_prompt.strip():
+        return None
+    clean_label = " ".join(label.split())
+    normalized = re.sub(r"[_-]+", " ", clean_label)
+    if _UI_IRREVERSIBLE_LABEL_RE.search(normalized) is None:
+        return None
+    if _has_unnegated_irreversible_verb(user_prompt, _CLOUD_IRREVERSIBLE_VERBS_RE):
+        return None
+    rev = _UI_REVERSIBLE_RE.search(user_prompt)
+    if rev is None:
+        return None
+    matched_verb = rev.group(0).strip()
+    display_label = clean_label if len(clean_label) <= 100 else clean_label[:97].rstrip() + "..."
+    match = IrreversibleCommandMatch(
+        action_label=f"UI action '{display_label}'",
+        reversible_pattern=_UI_REVERSIBLE_RE,
+        irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
+        suggested_alternative=(
+            f"the reversible UI control matching '{matched_verb}' "
+            "(e.g. Stop / Pause / Disable / Archive)"
+        ),
+    )
+    return (
+        format_verb_mismatch_refusal(match, matched_verb),
+        f"UI action '{display_label}' vs prompt verb '{matched_verb}'",
+    )

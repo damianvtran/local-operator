@@ -1939,7 +1939,12 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
 
 
 def format_secret_leak_refusal(op: str, findings: Sequence[SecretFinding]) -> str:
-    """Format an actionable refusal listing path, line, and shape — NEVER raw values."""
+    """Format an actionable refusal listing path, line, and shape — NEVER raw values.
+
+    Splits findings into code-line leaks (``item.line is not None``) vs standalone
+    secret files (``item.line is None``, e.g. ``.env``, ``*.pem``) so required
+    source/config files are edited in place rather than dropped from git.
+    """
     lines: list[str] = []
     for item in findings[:MAX_FINDINGS_REPORTED]:
         if item.line is not None:
@@ -1947,19 +1952,53 @@ def format_secret_leak_refusal(op: str, findings: Sequence[SecretFinding]) -> st
         else:
             lines.append(f"- {item.path} ({item.shape})")
     listing = "\n".join(lines)
+
+    code_findings = [item for item in findings if item.line is not None]
+    file_findings = [item for item in findings if item.line is None]
+
+    remediation_parts: list[str] = []
+    if code_findings:
+        remediation_parts.append(
+            "Keep required code/script/config files in the repository: edit the flagged "
+            "line(s) in place to load credentials from an environment variable or "
+            "untracked config (e.g. `os.environ.get(...)`) rather than dropping or "
+            "unstaging the file from git, then re-stage and commit/push."
+        )
+    if file_findings:
+        if op == "push":
+            remediation_parts.append(
+                "For standalone secret files, add them to `.gitignore` and remove them from "
+                "the outgoing commit(s) (for example `git reset --soft HEAD~1`, "
+                "`git rm --cached <file>` or `git reset HEAD <file>`)."
+            )
+        else:
+            remediation_parts.append(
+                "For standalone secret files, add them to `.gitignore` and unstage them with "
+                "`git rm --cached <file>` or `git reset HEAD <file>`."
+            )
+
     if op == "push":
-        remediation = (
-            "Remove the hardcoded secret (load it from an environment variable instead) or "
-            "add secret files to `.gitignore`, amend or rewrite the outgoing commit(s) so "
-            "the secret is removed from git history (for example `git reset --soft HEAD~1`, "
-            "`git reset HEAD <file>`, fix and re-commit), then re-run `git push` once clean."
-        )
-    else:
-        remediation = (
-            "Remove the hardcoded secret (load it from an environment variable instead) or "
-            "add secret files to `.gitignore`, unstage with `git reset HEAD <file>` or "
-            "`git rm --cached <file>`, then re-stage the clean file and re-run `git commit`."
-        )
+        if code_findings and not file_findings:
+            remediation_parts.append(
+                "Amend or rewrite the outgoing commit(s) so the secret is removed from git "
+                "history (for example `git reset --soft HEAD~1`, edit the flagged line(s) "
+                "in place, re-stage and re-commit), then re-run `git push` once clean."
+            )
+        elif file_findings:
+            remediation_parts.append(
+                "Rewrite or amend the outgoing commit(s) so the secret is removed from git "
+                "history, then re-run `git push` once clean."
+            )
+        else:
+            remediation_parts.append(
+                "Remove the secret from the outgoing commit(s), then re-run `git push` once clean."
+            )
+    elif file_findings and not code_findings:
+        remediation_parts.append("Then re-run `git commit` once clean.")
+    elif not code_findings:
+        remediation_parts.append("Fix the flagged finding(s) and re-run `git commit`.")
+
+    remediation = " ".join(remediation_parts)
     return (
         f"BLOCKED by guardrail [{PRE_PUSH_SECRET_LEAK_RULE}]: refused `git {op}` because "
         f"staged or outgoing changes contain potential credentials:\n"

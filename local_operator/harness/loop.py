@@ -927,6 +927,16 @@ AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 110)
 #: Fraction of tool steps spent on GUI/browser driving at or above which an
 #: autonomous strategic checkpoint switches to a GUI-runaway pivot prompt.
 AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
+#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (30+/35).
+#: Fires at most once per run when ``config.autonomous_checkpoints`` is enabled
+#: and workspace/shell tools are available so click-heavy loops batch or pivot
+#: before burning 65 screenshots.
+AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 35
+AUTONOMOUS_GUI_EARLY_MIN_STEPS = 30
+#: Lowercase workspace/shell tool names that make a GUI-to-shell pivot viable.
+_WORKSPACE_OR_SHELL_TOOL_NAMES = frozenset(
+    {"bash", "shell", "eval", "read", "read_file", "write", "write_file", "edit", "edit_file"}
+)
 
 #: Lowercase non-GUI desktop MCP helpers excluded from GUI-step counting.
 _NON_GUI_DESKTOP_TOOL_NAMES = frozenset({"desktop_start_service", "desktop_ask_user"})
@@ -980,6 +990,27 @@ SLEEP_POLL_PIVOT_PROMPT = (
     "bounded command or check whether the background process is "
     "stuck/finished instead of polling turn-by-turn."
 )
+
+
+def _has_workspace_or_shell_tools(tools: Sequence[AgentTool]) -> bool:
+    """Return True when ``tools`` includes at least one shell or file workspace tool."""
+    return any(
+        (tool.name or "").strip().lower() in _WORKSPACE_OR_SHELL_TOOL_NAMES for tool in tools
+    )
+
+
+def autonomous_gui_early_checkpoint_prompt(
+    step: int = AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP,
+    *,
+    gui_steps: int = AUTONOMOUS_GUI_EARLY_MIN_STEPS,
+) -> str:
+    """Compact (~50-token) early GUI-runaway efficiency nudge injected at step 35."""
+    return (
+        f"GUI efficiency check (step {step}): {gui_steps}/{step} steps were GUI clicks. "
+        "Batch predictable UI actions per call instead of single-clicking turn-by-turn, "
+        "use direct shell/file/DOM/script inspection where faster, and focus directly on "
+        "remaining unmet requirements."
+    )
 
 
 def autonomous_checkpoint_prompt(step: int, *, gui_steps: int = 0) -> str:
@@ -3527,6 +3558,7 @@ class AgentLoop:
         tool_steps = 0
         gui_tool_steps = 0
         checkpoint_steps_fired: set[int] = set()
+        gui_early_checkpoint_fired = False
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
         nameless_call_recoveries = 0
@@ -5148,6 +5180,29 @@ class AgentLoop:
                         )
                     )
                     has_more_tool_calls = bool(assistant.tool_calls) and not context.quiet_candidate
+                    if (
+                        has_more_tool_calls
+                        and config.autonomous_checkpoints
+                        and not gui_early_checkpoint_fired
+                        and tool_steps == AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP
+                        and gui_tool_steps >= AUTONOMOUS_GUI_EARLY_MIN_STEPS
+                        and _has_workspace_or_shell_tools(context.tools)
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        gui_early_checkpoint_fired = True
+                        early_checkpoint = Message.user(
+                            autonomous_gui_early_checkpoint_prompt(
+                                tool_steps, gui_steps=gui_tool_steps
+                            ),
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(early_checkpoint)
+                        new_messages.append(early_checkpoint)
+                        yield MessageStartEvent(message=early_checkpoint)
+                        yield MessageEndEvent(message=early_checkpoint)
                     if (
                         has_more_tool_calls
                         and config.autonomous_checkpoints
@@ -9133,6 +9188,12 @@ class AgentLoop:
                     ancestors=tuple(getattr(tool_context, "ancestor_session_ids", ()) or ()),
                     cited=(item.intent or "", command if isinstance(command, str) else ""),
                 )
+            needs_guard_messages = tool.name in {
+                "bash",
+                "eval",
+                "browser",
+                "desktop_actions",
+            } or tool.name.endswith("__desktop_actions")
             ctx = guard_check.CallContext(
                 cwd=cwd,
                 env=env,
@@ -9141,7 +9202,7 @@ class AgentLoop:
                 user_request=guard_check.last_user_request(context.messages),
                 intent=item.intent or "",
                 operator=operator,
-                messages=context.messages if tool.name == "bash" else None,
+                messages=context.messages if needs_guard_messages else None,
                 eval_delete_paths=eval_delete_paths,
                 eval_cwd_unverified=eval_cwd_unverified,
                 removal_paths=item.removal_paths if tool.name == "bash" else None,

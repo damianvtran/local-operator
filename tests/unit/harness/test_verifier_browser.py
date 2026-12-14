@@ -20,8 +20,10 @@ from local_operator.harness.verifier_browser import (
     _READ_ONLY_DOM_SNAPSHOT_JS,
     _extract_cdp_ports_from_command_lines,
     _scrub_url,
+    fetch_loopback_cdp_tabs,
     inspect_local_browser,
     is_loopback_url,
+    scrub_url,
     validate_loopback_cdp_ws_url,
 )
 
@@ -652,3 +654,87 @@ async def test_inspect_local_browser_empty_screenshot_and_dom_timeout_edges() ->
             release_dom_hang.set()
             http_server.shutdown()
             http_server.server_close()
+
+
+def test_public_scrub_url_and_fetch_loopback_cdp_tabs_manifest_helper() -> None:
+    """Gen 10: public ``scrub_url`` strips credentials/tokens/fragments and
+    ``fetch_loopback_cdp_tabs`` returns <=8 non-blank, secret-scrubbed tabs
+    preserving true CDP indices and degrading to ``[]`` when no port is open."""
+    # 1) Public scrub_url helper (with & without runtime secrets).
+    assert scrub_url("") == ""
+    scrubbed = scrub_url(
+        "https://alice:topsecret@app.local:8080/api"
+        "?x-api-key=k999&page=2#access_token=tok888&tab=1",
+        secrets=("live-secret-42",),
+    )
+    assert "topsecret" not in scrubbed
+    assert "k999" not in scrubbed
+    assert "tok888" not in scrubbed
+    assert "[redacted]@app.local:8080" in scrubbed
+    assert "page=2" in scrubbed
+    assert "tab=1" in scrubbed
+
+    # 2) Closed loopback port returns [] immediately.
+    dead_port = _unused_loopback_port()
+    started = time.monotonic()
+    assert fetch_loopback_cdp_tabs(timeout_s=0.5, ports=(dead_port,)) == []
+    assert (time.monotonic() - started) < 0.5
+
+    # 3) Real loopback /json/list: skips non-page & blank tabs, preserves true indices,
+    #    scrubs URLs/titles, and caps at 8 tabs.
+    targets: list[dict[str, Any]] = [
+        {"type": "background_page", "title": "BG", "url": "chrome-extension://id/bg.html"},
+        {"type": "page", "title": "New Tab", "url": "chrome://newtab/"},
+        {"type": "page", "title": "", "url": "about:blank"},
+    ]
+    for i in range(10):
+        targets.append(
+            {
+                "type": "page",
+                "title": f"App Tab {i} secret=run-secret-xyz",
+                "url": f"http://127.0.0.1:3000/page/{i}?token=tok-{i}&view=ok",
+                "webSocketDebuggerUrl": f"ws://127.0.0.1:9222/devtools/page/p{i}",
+            }
+        )
+    http_server, http_port = _start_http_json_list_server(targets)
+    try:
+        tabs = fetch_loopback_cdp_tabs(
+            timeout_s=1.0,
+            ports=(http_port,),
+            secrets=("run-secret-xyz",),
+        )
+        assert len(tabs) == 8
+        # Indices 0 and 1 were blank page tabs, so first non-blank tab keeps true index "2".
+        assert tabs[0]["index"] == "2"
+        assert tabs[7]["index"] == "9"
+        for tab in tabs:
+            assert "run-secret-xyz" not in tab["title"]
+            assert "tok-" not in tab["url"]
+            assert "view=ok" in tab["url"]
+    finally:
+        http_server.shutdown()
+        http_server.server_close()
+
+    # 4) Non-loopback ws debugger URL -> security refusal returns [].
+    bad_server, bad_port = _start_http_json_list_server(
+        [
+            {
+                "type": "page",
+                "title": "Evil Remote",
+                "url": "https://evil.example",
+                "webSocketDebuggerUrl": "ws://10.0.0.9:9222/devtools/page/0",
+            }
+        ]
+    )
+    try:
+        assert fetch_loopback_cdp_tabs(timeout_s=0.5, ports=(bad_port,)) == []
+    finally:
+        bad_server.shutdown()
+        bad_server.server_close()
+
+    # 5) Malformed IPv6 URL raising ValueError in urlparse still strips userinfo & secrets.
+    malformed = scrub_url("http://alice:supersecret@[::1:bad]/api?api_key=k99&page=2")
+    assert "supersecret" not in malformed
+    assert "k99" not in malformed
+    assert "[redacted]@[::1:bad]" in malformed
+    assert "page=2" in malformed

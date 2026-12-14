@@ -15,10 +15,13 @@ from local_operator.guardrails.check import last_user_request
 from local_operator.harness.loop import (
     AUTONOMOUS_CHECKPOINT_STEPS,
     AUTONOMOUS_GUI_CHECKPOINT_RATIO,
+    AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP,
+    AUTONOMOUS_GUI_EARLY_MIN_STEPS,
     MAX_VISUAL_OSCILLATION_NUDGES,
     VISUAL_OSCILLATION_PIVOT_PROMPT,
     VISUAL_STAGNATION_PIVOT_PROMPT,
     autonomous_checkpoint_prompt,
+    autonomous_gui_early_checkpoint_prompt,
 )
 from local_operator.harness.rows import is_harness_injection
 from local_operator.harness.types import (
@@ -403,4 +406,84 @@ async def test_autonomous_checkpoint_gui_ratio_pivots_at_65_and_110_only_when_gu
     assert not any(
         isinstance(m, Message) and m.text.startswith("Strategic checkpoint (step ")
         for m in end_short.messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_step35_early_gui_runaway_checkpoint_gates_and_preserves_65_110() -> None:
+    """Gen 10: Step-35 early GUI-runaway checkpoint fires at most once when
+    ``gui_steps >= 30`` at step 35, ``autonomous_checkpoints=True``, and
+    workspace/shell tools exist; preserves zero prefix wipe and steps 65/110."""
+    assert AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP == 35
+    assert AUTONOMOUS_GUI_EARLY_MIN_STEPS == 30
+
+    # 1) Exact positive boundary: 5 bash + 30 GUI = 30/35 GUI steps (plus 35 more bash to hit 70)
+    #    -> fires early GUI efficiency check ONCE at step 35 AND still fires step 65 checkpoint.
+    calls_70 = (
+        [("bash", {"i": i}) for i in range(5)]
+        + [("mcp__desktop_actions", {"i": i}) for i in range(30)]
+        + [("bash", {"i": i + 100}) for i in range(35)]
+    )
+    results_70 = [[TextContent(text=f"r-{i}")] for i in range(70)]
+    stream_70, _, _, end_70 = await run_calls(
+        calls_70, results=results_70, autonomous_checkpoints=True
+    )
+    assert end_70.error is None
+    early_msgs = [
+        m
+        for m in end_70.messages
+        if isinstance(m, Message) and m.text.startswith("GUI efficiency check (step 35):")
+    ]
+    assert len(early_msgs) == 1
+    assert early_msgs[0].text == autonomous_gui_early_checkpoint_prompt(35, gui_steps=30)
+    assert (early_msgs[0].provider_payload or {}).get(RENDERED_INJECTION_KEY) is True
+    assert is_harness_injection(early_msgs[0])
+    assert last_user_request([Message.user("Finish form"), *early_msgs]) == "Finish form"
+    # Zero prefix wipe right after step 35 (request index 35).
+    req_idx = next(
+        idx
+        for idx, req in enumerate(stream_70.requests)
+        if any(m.text == early_msgs[0].text for m in req.messages)
+    )
+    assert req_idx == 35
+    assert (
+        stream_70.requests[req_idx].messages[: len(stream_70.requests[req_idx - 1].messages)]
+        == stream_70.requests[req_idx - 1].messages
+    )
+    # Existing step-65 checkpoint remains intact!
+    assert any(
+        isinstance(m, Message) and m.text.startswith("Strategic checkpoint (step 65):")
+        for m in end_70.messages
+    )
+
+    # 2) Below threshold (29/35 GUI + 6 bash + 5 more) -> 0 early GUI checkpoints.
+    calls_29 = (
+        [("bash", {"i": i}) for i in range(6)]
+        + [("mcp__desktop_actions", {"i": i}) for i in range(29)]
+        + [("bash", {"i": i + 50}) for i in range(5)]
+    )
+    results_40 = [[TextContent(text=f"b-{i}")] for i in range(40)]
+    _, _, _, end_29 = await run_calls(calls_29, results=results_40, autonomous_checkpoints=True)
+    assert not any(
+        isinstance(m, Message) and m.text.startswith("GUI efficiency check (step ")
+        for m in end_29.messages
+    )
+
+    # 3) Disabled when autonomous_checkpoints=False.
+    _, _, _, end_off = await run_calls(
+        calls_70[:40], results=results_40, autonomous_checkpoints=False
+    )
+    assert not any(
+        isinstance(m, Message) and m.text.startswith("GUI efficiency check (step ")
+        for m in end_off.messages
+    )
+
+    # 4) Disabled when NO workspace/shell tools exist in context.tools (GUI-only tool list).
+    calls_gui_only = [("mcp__desktop_actions", {"i": i}) for i in range(40)]
+    _, _, _, end_gui_only = await run_calls(
+        calls_gui_only, results=results_40, autonomous_checkpoints=True
+    )
+    assert not any(
+        isinstance(m, Message) and m.text.startswith("GUI efficiency check (step ")
+        for m in end_gui_only.messages
     )
