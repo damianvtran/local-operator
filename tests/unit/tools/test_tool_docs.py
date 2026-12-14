@@ -1016,7 +1016,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (web-research-speed): 348 -> 363 — the new optional
     # ``query`` parameter (passage previews for oversized pages) in the
     # rendered schema, net of the description trimmed to pay for it.
-    "web_fetch": 363,
+    # RE-MEASURED (source photos, PR #5234): 363 -> 346 — the shorter
+    # description more than offsets the new ``photo`` parameter.
+    "web_fetch": 346,
     "web_read": 221,
     # RE-MEASURED (web-research-speed): 189 -> 193 — "with `query`" steers the
     # follow-up fetch of a result toward a passage preview.
