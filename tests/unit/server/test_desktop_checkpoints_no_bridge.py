@@ -501,6 +501,7 @@ from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
 from local_operator.server import early_paint_hold  # noqa: E402
 
 OPEN = f"/v1/desktop/sessions/{SID}/events?open_frame=1"
+OLDER = f"/v1/desktop/sessions/{SID}/history?before_id=a1&condensed=1&journal_order=1"
 
 
 @pytest_asyncio.fixture
@@ -642,12 +643,63 @@ async def test_an_exception_in_the_stack_releases_the_early_hold(early) -> None:
 
 
 @pytest.mark.asyncio
-async def test_only_a_first_paint_open_takes_the_early_hold(early) -> None:
-    """A reconnect (no ``open_frame``) and other routes pass straight through."""
+async def test_condensed_backscroll_yields_the_scan_not_the_page(early) -> None:
+    """A cold page can stream before the expensive index is ready, even when
+    the previous snapshot's refresh starts as the page enters the stack."""
+    client, _app, root, seen = early
+    _write_session(root, big=True)
+
+    async def start_scan() -> None:
+        seen["scan"], _ = ti.start_refresh(root, SID)
+        seen["deferred"] = ti.refresh_deferred(root, SID)
+
+    seen["hook"] = start_scan
+    response = await client.get(OLDER)
+    assert await asyncio.wait_for(seen["scan"], 30) is not None
+    assert seen["deferred"] and seen["inner"] == [{ti._key(root, SID): 1}]
+    assert ti._PAINT_HOLDS == {}
+    assert response.status_code == 200
+    page = response.json()["result"]
+    assert page["condensed_state"] == "streaming" and not page["cursor_missing"]
+    assert [row["id"] for row in page["entries"]] == ["u1"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_backscroll_releases_only_its_own_hold(early) -> None:
+    client, app, root, seen = early
+    _write_session(root)
+    entered = asyncio.Event()
+
+    async def park() -> None:
+        entered.set()
+        await asyncio.Future()
+
+    seen["hook"] = park
+    release_open = ti.hold_paint(root, SID)
+    page = asyncio.create_task(client.get(OLDER))
+    try:
+        await asyncio.wait_for(entered.wait(), 30)
+        assert seen["inner"] == [{ti._key(root, SID): 2}]
+        # The pause is for background scans, not the session admission gate.
+        assert app.state.desktop_sessions._interactive_opens == 0
+    finally:
+        page.cancel()
+        await asyncio.gather(page, return_exceptions=True)
+        remaining = dict(ti._PAINT_HOLDS)
+        release_open()
+    assert page.cancelled() and remaining == {ti._key(root, SID): 1}
+    assert ti._PAINT_HOLDS == {}
+
+
+@pytest.mark.asyncio
+async def test_non_paint_and_unauthorized_pages_never_defer_a_scan(early) -> None:
     client, _app, root, seen = early
     _write_session(root)
     await client.get(f"/v1/desktop/sessions/{SID}/checkpoints?open_frame=1")
-    assert seen["inner"] == [{}]
+    await client.get(f"/v1/desktop/sessions/{SID}/history?condensed=1")
+    await client.get(f"/v1/desktop/sessions/{SID}/history?before_id=a1")
+    assert (await client.get(OLDER, headers={"Authorization": ""})).status_code == 401
+    assert seen["inner"] == [{}, {}, {}, {}]
     assert ti._PAINT_HOLDS == {}
 
 
