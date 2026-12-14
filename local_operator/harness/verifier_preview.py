@@ -426,7 +426,9 @@ def _compose_contact_sheets(
         bounded_grid, gw, gh = bound_preview_image(out_buf.getvalue(), max_edge=max_edge)
         grids.append(bounded_grid)
         chunk_pages = [p for p, _ in chunk]
-        if chunk_pages == list(range(chunk_pages[0], chunk_pages[-1] + 1)):
+        if len(chunk_pages) == 1:
+            page_span = f"P{chunk_pages[0]}"
+        elif chunk_pages == list(range(chunk_pages[0], chunk_pages[-1] + 1)):
             page_span = f"P{chunk_pages[0]}-P{chunk_pages[-1]}"
         else:
             page_span = ",".join(f"P{p}" for p in chunk_pages)

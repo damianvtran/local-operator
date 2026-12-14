@@ -3421,7 +3421,10 @@ def _make_runner(
                     with contextlib.suppress(Exception):
                         follow_up_text = surface.follow_up_prompt(final["text"])
                     if follow_up_text:
-                        await child.prompt(follow_up_text)
+                        followup_id = f"subagent-followup:{job_id}"
+                        if callable(announce):
+                            announce(followup_id, delegated_input_from(parent_session))
+                        await child.prompt(follow_up_text, message_id=followup_id)
             finally:
                 bridge.cancel()
                 with contextlib.suppress(BaseException):

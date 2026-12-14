@@ -292,8 +292,20 @@ def validate_loopback_cdp_ws_url(ws_url: str) -> str:
     return cleaned
 
 
+def _scrub_kv_pairs(raw: str) -> str:
+    """Redact sensitive key=value query/fragment parameters."""
+    pairs = parse_qsl(raw, keep_blank_values=True)
+    redacted_pairs: list[tuple[str, str]] = []
+    for key, val in pairs:
+        if key.lower() in _SENSITIVE_QUERY_KEYS:
+            redacted_pairs.append((key, "[redacted]"))
+        else:
+            redacted_pairs.append((key, val))
+    return urlencode(redacted_pairs, doseq=True, safe="[]")
+
+
 def _scrub_url(raw_url: str, secrets: Sequence[str] = ()) -> str:
-    """Redact userinfo, sensitive query params, and secret values from a URL."""
+    """Redact userinfo, sensitive query/fragment params, and secret values from a URL."""
     cleaned = (raw_url or "").strip()
     if not cleaned:
         return ""
@@ -303,19 +315,17 @@ def _scrub_url(raw_url: str, secrets: Sequence[str] = ()) -> str:
         if "@" in netloc:
             _userinfo, hostport = netloc.rsplit("@", 1)
             netloc = f"[redacted]@{hostport}"
-        query = parsed.query
-        if query:
-            pairs = parse_qsl(query, keep_blank_values=True)
-            redacted_pairs: list[tuple[str, str]] = []
-            for key, val in pairs:
-                if key.lower() in _SENSITIVE_QUERY_KEYS:
-                    redacted_pairs.append((key, "[redacted]"))
-                else:
-                    redacted_pairs.append((key, val))
-            query = urlencode(redacted_pairs, doseq=True)
-        cleaned = urlunparse(
-            (parsed.scheme, netloc, parsed.path, parsed.params, query, parsed.fragment)
-        )
+        query = _scrub_kv_pairs(parsed.query) if parsed.query else ""
+        fragment = parsed.fragment
+        if fragment:
+            if "?" in fragment:
+                frag_path, frag_qs = fragment.split("?", 1)
+                if "=" in frag_path:
+                    frag_path = _scrub_kv_pairs(frag_path)
+                fragment = f"{frag_path}?{_scrub_kv_pairs(frag_qs)}"
+            elif "=" in fragment:
+                fragment = _scrub_kv_pairs(fragment)
+        cleaned = urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, query, fragment))
     except ValueError:
         pass
     return scrub_secrets(cleaned, secrets)
@@ -410,7 +420,7 @@ def _fetch_json_list_loopback(port: int, timeout_s: float) -> list[dict[str, Any
         if resp.status != 200:
             return None
         raw = resp.read(2 * 1024 * 1024)
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return None
     finally:
         try:
@@ -620,11 +630,19 @@ async def _inspect_tab_via_cdp(
             not_dispatched=True,
         )
 
+    parsed_ws = urlparse(ws_url)
+    pinned_host = parsed_ws.hostname
+    pinned_port = parsed_ws.port or 80
     effective_timeout = max(0.5, float(timeout_s))
 
-    async def _run() -> tuple[dict[str, Any], bytes | None]:
+    async def _run() -> tuple[dict[str, Any], str | None]:
+        # Pinning explicit ``host`` and ``port`` forces ``websockets`` to refuse
+        # any cross-origin HTTP 3xx redirect before opening a socket (preventing
+        # loopback -> non-loopback SSRF via 302 Location headers).
         async with ws_connect(
             ws_url,
+            host=pinned_host,
+            port=pinned_port,
             open_timeout=min(3.0, effective_timeout),
             close_timeout=1.5,
             proxy=None,
@@ -653,16 +671,15 @@ async def _inspect_tab_via_cdp(
                 "Page.captureScreenshot",
                 {"format": "png"},
             )
-            png_bytes: bytes | None = None
+            raw_b64: str | None = None
             shot_res = shot_resp.get("result")
             if isinstance(shot_res, dict) and isinstance(shot_res.get("data"), str):
-                raw_b64 = shot_res["data"]
-                if raw_b64:
-                    png_bytes = base64.b64decode(raw_b64)
-            return snapshot_val, png_bytes
+                if shot_res["data"]:
+                    raw_b64 = shot_res["data"]
+            return snapshot_val, raw_b64
 
     try:
-        snapshot, png_bytes = await asyncio.wait_for(_run(), timeout=effective_timeout)
+        snapshot, raw_b64 = await asyncio.wait_for(_run(), timeout=effective_timeout)
     except asyncio.TimeoutError:
         msg = (
             f"Timed out inspecting local browser tab [{tab.index}] via CDP "
@@ -680,8 +697,9 @@ async def _inspect_tab_via_cdp(
         )
 
     images: list[ImageContent] = []
-    if png_bytes:
+    if raw_b64:
         try:
+            png_bytes = base64.b64decode(raw_b64)
             bounded_img, _w, _h = await asyncio.to_thread(bound_preview_image, png_bytes)
             images.append(bounded_img)
         except (

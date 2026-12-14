@@ -30929,9 +30929,23 @@ class Session:
             state["requests"] += 1
             obs_usage = getattr(observation, "usage", None)
             if obs_usage is not None:
-                obs_model = getattr(observation, "model", None) or getattr(
-                    observation, "model_label", None
-                )
+                served_provider = getattr(observation, "served_provider", None)
+                served_model = getattr(observation, "served_model_id", None)
+                req_provider = getattr(observation, "requested_provider", None)
+                req_model = getattr(observation, "requested_model_id", None)
+                if served_provider and served_model:
+                    obs_model: Any = f"{served_provider}/{served_model}"
+                elif req_provider and req_model:
+                    obs_model = f"{req_provider}/{req_model}"
+                else:
+                    obs_model = getattr(observation, "model", None) or getattr(
+                        observation, "model_label", None
+                    )
+                    if not obs_model:
+                        usage_prov = getattr(obs_usage, "provider", None)
+                        usage_mid = getattr(obs_usage, "model_id", None)
+                        if usage_prov and usage_mid:
+                            obs_model = f"{usage_prov}/{usage_mid}"
                 state["request_usages"].append((obs_usage, str(obs_model) if obs_model else None))
             if state["requests"] >= cap_requests:
                 hit("requests")
@@ -35047,7 +35061,7 @@ class Session:
         self._turn_repair_cache_read_tokens += cache_read
 
     def _finalize_active_completion_repair(self) -> bool:
-        """Uninstall any active repair budget, fold its telemetry, and report if exhausted."""
+        """Uninstall any active repair budget, fold its telemetry once, and report if exhausted."""
         from local_operator.harness.verifier import compute_cache_read_share
 
         budget = self._turn_completion_repair_budget
@@ -35061,8 +35075,18 @@ class Session:
                 logger.debug("completion repair budget uninstall failed", exc_info=True)
 
         exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        was_active = bool(
+            self._turn_in_completion_repair
+            or budget is not None
+            or self._turn_repair_requests > 0
+            or self._turn_repair_prompt_tokens > 0
+        )
         record = self._turn_completion_verdict_record
-        if record is not None and record.get("repair_attempted"):
+        # Clear record pointer after folding so subsequent cleanup calls
+        # (e.g. prompt() finally after Round-2 skip, or next-turn reset)
+        # cannot overwrite finalized repair telemetry with zeros.
+        self._turn_completion_verdict_record = None
+        if was_active and record is not None and record.get("repair_attempted"):
             budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
             record["repair_requests"] = max(budget_used, self._turn_repair_requests)
             record["repair_budget_hit"] = exhausted
@@ -35203,12 +35227,17 @@ class Session:
         """Whether the active serving model is confirmed to accept verifier images."""
         if self._images_rejected:
             return False
-        if not self._model.supports_images:
+        active_model = getattr(self, "effective_model", None) or self._model
+        if not active_model.supports_images:
             return False
-        if self._model.supports_images_stated:
+        if active_model.supports_images_stated:
             return True
         primary_route = (self._model.provider, self._model.model_id)
-        return self._active_fallback is None and self._images_accepted_live_route == primary_route
+        return (
+            self._active_fallback is None
+            and (active_model.provider, active_model.model_id) == primary_route
+            and self._images_accepted_live_route == primary_route
+        )
 
     def _estimate_usage_cost_with_aggregator_fallback(
         self, model_label: str, usage_obj: Usage
@@ -35250,10 +35279,15 @@ class Session:
         seen_candidates: set[tuple[str, str]] = set()
 
         def _add_candidate(prov: str, mid: str) -> None:
-            key = (prov.strip().lower(), mid.strip())
-            if key[0] and key[1] and key not in seen_candidates:
-                seen_candidates.add(key)
-                candidates.append(key)
+            prov_norm = prov.strip().lower()
+            mid_norm = mid.strip()
+            if not prov_norm or not mid_norm:
+                return
+            for variant in (mid_norm, re.sub(r"(?<=\d)\.(?=\d)", "-", mid_norm)):
+                key = (prov_norm, variant)
+                if key not in seen_candidates:
+                    seen_candidates.add(key)
+                    candidates.append(key)
 
         if "/" in model_id:
             vendor, _, inner_id = model_id.partition("/")

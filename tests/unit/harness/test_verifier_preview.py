@@ -396,6 +396,16 @@ def test_real_24_page_contact_sheet_packs_into_four_labeled_2x3_grids(tmp_path: 
     assert res26.rendered_pages == tuple(range(1, 25))
     assert len(res26.images) == 4
 
+    # 7-page PDF final single-page grid label renders as P7 (never P7-P7).
+    pdf_7 = tmp_path / "deck7.pdf"
+    _write_multipage_pdf(pdf_7, num_pages=7)
+    res7 = render_deliverable_preview(pdf_7, pages="all")
+    assert res7.ok is True, res7.error
+    assert len(res7.images) == 2
+    assert "grid1:P1-P6(" in res7.summary
+    assert "grid2:P7(" in res7.summary
+    assert "P7-P7" not in res7.summary
+
     # <= 4 pages still renders individual full-resolution page images.
     res4 = render_deliverable_preview(pdf_21, pages=[1, 2, 3, 4])
     assert res4.ok is True, res4.error

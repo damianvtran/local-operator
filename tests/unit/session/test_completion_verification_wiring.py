@@ -1964,6 +1964,10 @@ async def test_verify_completion_one_shot_child_continuation_turns_lazy_check_in
     # All 4 requests ran inside ONE verifier child job (same warm KV cache)!
     assert verdict.job_id is not None
     assert len(stream.by_job[verdict.job_id]) == 4
+    # MINOR-1 regression: follow-up prompt carries explicit delegated message_id.
+    followup_user_msgs = [m for m in stream.by_job[verdict.job_id][-1].messages if m.role == "user"]
+    assert len(followup_user_msgs) == 2
+    assert followup_user_msgs[1].id == f"subagent-followup:{verdict.job_id}"
 
     # 2) Continuation fires AT MOST ONCE even if the child stays INCONCLUSIVE after the nudge.
     stubborn_calls = 0
@@ -2130,6 +2134,32 @@ async def test_final_screen_attached_for_gui_turns_and_skipped_for_pure_visual_f
     assert shots3 == 1 and has_img3 is True
     assert '"frame:final_screen" (image): Final desktop screenshot' in text3
     assert tel3["verdicts"][0]["verifier_attached_final_screen"] is True
+
+    # MINOR-2 regression: _can_send_verifier_images() checks effective_model,
+    # so a text-only active fallback suppresses frame:final_screen even when
+    # the primary model supports images.
+    from local_operator.harness.types import ModelSpec
+
+    fb_ws = tmp_path / "ws_text_fallback"
+    fb_ws.mkdir()
+    fb_sess = _make_session(
+        tmp_path / "sess_text_fallback",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(fb_ws),
+        cwd=fb_ws,
+    )
+    try:
+        assert fb_sess._can_send_verifier_images() is True
+        fb_sess._active_fallback = ModelSpec(
+            provider="test",
+            model_id="text-only-fallback",
+            context_window=100_000,
+            supports_images=False,
+            supports_images_stated=True,
+        )
+        assert fb_sess._can_send_verifier_images() is False
+    finally:
+        await fb_sess.dispose()
 
 
 @pytest.mark.asyncio
@@ -2326,7 +2356,15 @@ async def test_selective_round2_recheck_skips_when_wall_or_usd_below_threshold(
         parent_step += 1
         if parent_step == 1:
             return _usage_text_turn("Draft.")
-        return _usage_text_turn("Repaired both items.")
+        if parent_step == 2:
+            # Round-1 repair turn with measurable cache-read share (800 / 1000 = 0.80).
+            return _usage_text_turn(
+                "Repaired both items.",
+                input_tokens=200,
+                cache_read_tokens=800,
+                cache_write_tokens=0,
+            )
+        return _usage_text_turn("Turn 2 reply.")
 
     stream = _ScopedTreeStream(reply)
     session = _make_session(
@@ -2342,11 +2380,25 @@ async def test_selective_round2_recheck_skips_when_wall_or_usd_below_threshold(
     )
     try:
         await session.prompt("Do work.")
+        # MAJOR-2 regression: skipping Round 2 after folding Round-1 repair
+        # MUST NOT wipe Round-1 repair_requests / repair_cache_read_share in
+        # prompt()'s finally or on Turn-2 reset!
+        verdicts_after_t1 = session.completion_verification_telemetry["verdicts"]
+        assert len(verdicts_after_t1) == 1
+        assert verdicts_after_t1[0]["repair_requests"] == 1
+        assert verdicts_after_t1[0]["repair_cache_read_share"] == pytest.approx(0.80)
+
+        # Turn 2 reset must also leave Turn 1's finalized verdict telemetry untouched.
+        session.set_completion_verification("off")
+        await session.prompt("Follow-up turn.")
     finally:
         await session.dispose()
 
     assert verifier_rounds == 1
-    assert len(session.completion_verification_telemetry["verdicts"]) == 1
+    verdicts_final = session.completion_verification_telemetry["verdicts"]
+    assert len(verdicts_final) == 1
+    assert verdicts_final[0]["repair_requests"] == 1
+    assert verdicts_final[0]["repair_cache_read_share"] == pytest.approx(0.80)
 
 
 @pytest.mark.asyncio
@@ -2439,24 +2491,122 @@ async def test_verdict_cost_usd_sums_openrouter_observe_rows_and_strips_aggregat
         assert verdict.cost_usd == pytest.approx(0.020)
         assert session._verdict_cost_usd(verdict) == pytest.approx(0.020)
 
-        # 2) Cold-memo fallback when usd_cost is None on openrouter/anthropic/claude-sonnet-4-6:
-        #    strips openrouter/ vendor prefix and prices from shipped Anthropic registry!
-        no_receipt_verdict = VerifierVerdict(
-            status="PASS",
-            findings="MET: ok",
-            ended_by="verdict",
-            model="openrouter/anthropic/claude-sonnet-4-6",
-            usage={
-                "provider": "openrouter",
-                "input_tokens": 10_000,
-                "cache_read_tokens": 2_000,
-                "output_tokens": 1_000,
-            },
-        )
-        fallback_cost = session._verdict_cost_usd(no_receipt_verdict)
-        assert fallback_cost is not None and fallback_cost > 0.0
+        # 2) Cold-memo fallback when usd_cost is None on hyphen AND dot-versioned
+        #    OpenRouter Anthropic slugs (MAJOR-3 regression: 4.6 / 5.5 -> 4-6 / 5-5)!
+        for slug in (
+            "openrouter/anthropic/claude-sonnet-4-6",
+            "openrouter/anthropic/claude-sonnet-4.6",
+            "openrouter/anthropic/claude-sonnet-5.5",
+        ):
+            no_receipt_verdict = VerifierVerdict(
+                status="PASS",
+                findings="MET: ok",
+                ended_by="verdict",
+                model=slug,
+                usage={
+                    "provider": "openrouter",
+                    "input_tokens": 10_000,
+                    "cache_read_tokens": 2_000,
+                    "output_tokens": 1_000,
+                },
+            )
+            fallback_cost = session._verdict_cost_usd(no_receipt_verdict)
+            assert fallback_cost is not None and fallback_cost > 0.0, slug
 
-        # 3) When verdict.model is None, falls back to self.model_label (not broken _model.label).
+        # 3) Real RequestFinalObservation mid-check failover uses served_provider /
+        #    served_model_id (not nonexistent .model / .model_label attributes)!
+        from local_operator.session.request_observation import RequestFinalObservation
+
+        class _FailoverObservationStream(_ScopedTreeStream):
+            def fork(self, _name: str) -> "_FailoverObservationStream":
+                child = _FailoverObservationStream(self.reply, root=self.root)
+                child._scoped_request_budgets = list(self._scoped_request_budgets)
+                return child
+
+            def __call__(self, request: ChatRequest, signal: Any):
+                root = self.root
+                root.requests.append(request)
+                root.by_job.setdefault(self.job_id, []).append(request)
+                events = self.reply(request)
+                stream_self = self
+
+                async def wrapped():
+                    last_usage: Usage | None = None
+                    try:
+                        for event in events:
+                            if isinstance(event, StreamEndEvent) and event.usage is not None:
+                                last_usage = event.usage
+                            yield event
+                    finally:
+                        obs = RequestFinalObservation(
+                            request_id=f"obs-{len(root.rows)}",
+                            job_id=stream_self.job_id,
+                            actor_role=stream_self.actor_role,
+                            requested_provider="openrouter",
+                            requested_model_id="openai/unlisted-primary",
+                            served_provider="anthropic",
+                            served_model_id="claude-sonnet-5-5",
+                            served_identity_source="usage_stamp",
+                            usage=last_usage,
+                            usage_reported=last_usage is not None,
+                            usage_coverage="reported_final" if last_usage else "missing",
+                            outcome="stop",
+                            ok=True,
+                        )
+                        root.rows.append(obs)
+                        for observer in list(root.observers):
+                            observer(obs)
+
+                return wrapped()
+
+        failover_stream = _FailoverObservationStream(
+            lambda _r: _usage_text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "out.txt ok",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["frame:ok"],
+                                "findings": "Verified.",
+                            }
+                        ]
+                    }
+                ),
+                provider="anthropic",
+                input_tokens=10_000,
+                output_tokens=1_000,
+            )
+        )
+        fo_session = Session(
+            model=or_model,
+            stream_fn=failover_stream,
+            tools=_make_workspace_tools(workspace),
+            transcript=Transcript(tmp_path / "sess_fo_obs"),
+            cwd=str(workspace),
+            system_blocks_provider=lambda: ["stable"],
+        )
+        try:
+            from local_operator.harness.verifier_evidence import VerifierEvidenceItem
+
+            fo_verdict = await fo_session.verify_completion(
+                request="Check out.txt",
+                claim="Done.",
+                typed_evidence=VerifierEvidence(
+                    items=(VerifierEvidenceItem("frame:ok", TextContent(text="ok")),),
+                    allow_minor_unverified=True,
+                ),
+                limits=CRITIC_V2_LIMITS,
+            )
+            assert fo_verdict.status == "PASS"
+            # Priced from RequestFinalObservation.served_provider/served_model_id
+            # (anthropic/claude-sonnet-5-5: 10k * $2/M + 1k * $10/M = $0.030)!
+            assert fo_verdict.cost_usd == pytest.approx(0.030)
+        finally:
+            await fo_session.dispose()
+
+        # 4) When verdict.model is None, falls back to self.model_label (not broken _model.label).
         session._model = ModelSpec(
             provider="openrouter",
             model_id="anthropic/claude-sonnet-4-6",
