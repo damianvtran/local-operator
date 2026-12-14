@@ -162,6 +162,36 @@ class _CompanionMismatch(Exception):
     """Raised internally when a companion byte range fails journal verification."""
 
 
+class _DeferredRedo(Exception):
+    """A deferred selection's publication witness failed while materializing.
+
+    :func:`read_condensed_page` abandons the attempt and redoes the WHOLE indexed
+    read once, eagerly, from a fresh source stat: never mixing two publications
+    or sources into one page, and never falling to cold streaming for this alone.
+    """
+
+
+class _DeferredSelectFailed(Exception):
+    """Materializing deferred runs hit an error the eager selector would have hit.
+
+    In the eager path that error happens inside ``condensed_window``'s selector,
+    which ``index_read_model._read`` turns into ``Result("corrupt")`` (or which
+    escapes to ``read_condensed_page``'s ``except Exception``): either way Path 1
+    yields no selection. This carries the same outcome to the same route.
+    """
+
+
+def _materialize_deferred(
+    deferred: index_read_model.DeferredOlderRuns,
+) -> tuple[list[CondensedRunSummary], dict[int, tuple[str, int, int]]]:
+    try:
+        return index_read_model.materialize_deferred_runs(deferred)
+    except index_read_model.DeferredWitnessLost as exc:
+        raise _DeferredRedo(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — mapped to the eager select-error route
+        raise _DeferredSelectFailed(str(exc)) from exc
+
+
 @dataclass(frozen=True)
 class CondensedPageResult:
     """Result of :func:`read_condensed_page` ready for Desktop API serialization."""
@@ -1847,6 +1877,23 @@ def _assemble_indexed_page(
     total_covered_rows = selection.covered_rows
     cursor_seq = selection.cursor_seq
     target_seq = selection.target_seq
+    # Deferred older runs (``condensed_window(defer_older_runs=True)``): ``runs``
+    # holds only the newest, unsettled run and the ``deferred_runs`` older ones are
+    # decoded only if Step 1 does not saturate the budget on the newest alone. Until
+    # then the newest run's LOGICAL index is ``deferred_runs`` (what the eager path
+    # calls it), and every index-sensitive decision below must use that.
+    deferred = selection.deferred_older
+    if deferred is not None and (
+        around_id is not None or selection.is_prefix or len(runs) != 1 or runs[-1].settled
+    ):
+        # The selector only defers for an exact tail/before_id read of an unsettled
+        # newest run; anything else is materialized upfront (the eager shape).
+        older_runs, older_ranges = _materialize_deferred(deferred)
+        runs = older_runs + runs
+        for k, v in older_ranges.items():
+            node_ranges.setdefault(k, v)
+        deferred = None
+    deferred_runs = len(deferred.rows) if deferred is not None else 0
 
     # Append-prefix hybrid: when the live journal has grown past the companion's
     # coverage on the same inode (<= 8 MiB), read ONLY the appended suffix and
@@ -2018,12 +2065,15 @@ def _assemble_indexed_page(
 
     # Classify each run upfront so ``cursor_seq`` upper bounds apply uniformly to
     # both settled and unsettled runs (``before_id`` is strictly exclusive).
-    run_modes: list[tuple[bool, bool, int]] = []
-    for idx, run in enumerate(runs):
+    def _run_mode(idx: int, run: CondensedRunSummary, n_runs: int) -> tuple[bool, bool, int]:
         is_mid_cut = cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq
-        is_raw_run = (not run.settled) or (force_tail_raw and idx == len(runs) - 1)
+        is_raw_run = (not run.settled) or (force_tail_raw and idx == n_runs - 1)
         hi_seq = (cursor_seq - 1) if (is_mid_cut and cursor_seq is not None) else run.last_seq
-        run_modes.append((is_raw_run, is_mid_cut, hi_seq))
+        return (is_raw_run, is_mid_cut, hi_seq)
+
+    run_modes: list[tuple[bool, bool, int]] = [
+        _run_mode(idx, run, len(runs)) for idx, run in enumerate(runs)
+    ]
 
     binding_view = session_id if diff_bindings and session_id else None
     strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
@@ -2044,7 +2094,8 @@ def _assemble_indexed_page(
     # that cannot fit alongside them.
     if around_id is None:
         raw_acc_bytes = 0
-        for idx in range(len(runs) - 1, -1, -1):
+        idx = len(runs) - 1
+        while idx >= 0:
             is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
             if not is_raw_run:
                 break
@@ -2077,12 +2128,39 @@ def _assemble_indexed_page(
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             raw_acc_bytes += b_bytes
-            if om_older or (raw_acc_bytes >= max_wire_bytes and idx > 0):
+            # ``idx + deferred_runs`` is the LOGICAL index (the eager path's): with
+            # deferred older runs the newest sits at physical 0 but older runs DO
+            # exist, so an exact budget hit must saturate here exactly as eager does.
+            if om_older or (raw_acc_bytes >= max_wire_bytes and idx + deferred_runs > 0):
+                # Saturated: older runs are never read. Physical indices stay valid
+                # from here on: everything below only touches ``start_run_idx..``
+                # (this raw run), and ``next_before_id`` comes from the surviving
+                # items because ``batched_capped_older`` is set.
                 batched_capped_older = True
                 start_run_idx = idx
                 if e_sq:
                     lo_seq_cut = e_sq[0]
                 break
+            if deferred is not None:
+                # Not saturated: the eager path would now look at the older runs, so
+                # decode and fetch them (same publication, witnessed) and splice them
+                # in front. The newest run's Step-1 load is REUSED by shifting its
+                # physical index to the logical one; it is never loaded twice.
+                older_runs, older_ranges = _materialize_deferred(deferred)
+                if len(older_runs) != deferred_runs:
+                    raise _DeferredSelectFailed("deferred run count mismatch")
+                runs = older_runs + runs
+                for k, v in older_ranges.items():
+                    node_ranges.setdefault(k, v)
+                preloaded_raw = {k + deferred_runs: v for k, v in preloaded_raw.items()}
+                run_modes = [
+                    _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs)
+                ] + run_modes
+                idx += deferred_runs
+                end_run_idx = len(runs) - 1
+                deferred = None
+                deferred_runs = 0
+            idx -= 1
     else:
         for idx, run in enumerate(runs):
             is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
@@ -3271,13 +3349,40 @@ def read_condensed_page(
             else CONDENSED_HISTORY_MAX_WIRE_BYTES
         )
     )
-    plain = _plain_journal_sig(session_dir)
     coords = _store_coords(session_dir)
 
-    if plain is not None and coords is not None:
+    def _indexed_attempt(defer_older_runs: bool) -> CondensedPageResult | None:
+        """Paths 1-2 from a fresh source stat; ``None`` means fall to streaming."""
+        plain = _plain_journal_sig(session_dir)
+        if plain is None or coords is None:
+            return None
         journal, live_source = plain
         root, sid = coords
         resident_idx = ti.resident(root, sid)
+
+        def _assemble(selection: index_read_model.CondensedWindowSelection) -> CondensedPageResult:
+            return _assemble_indexed_page(
+                journal,
+                root=root,
+                sid=sid,
+                resident_index=resident_idx,
+                selection=selection,
+                live_source=live_source,
+                before_id=before_id,
+                around_id=around_id,
+                limit_turns=limit_clamped,
+                display_mode=display_mode,
+                hide_cross_session=hide_cross_session,
+                live=live,
+                session_id=session_id or sid,
+                journal_order=journal_order,
+                order_ids=order_ids,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+                inline_ui=inline_ui,
+                max_wire_bytes=wire_budget,
+            )
+
         # Path 1: SQLite companion (exact or append-prefix hybrid).
         selection: index_read_model.CondensedWindowSelection | None = None
         try:
@@ -3290,6 +3395,7 @@ def read_condensed_page(
                 display_mode=display_mode,
                 source=live_source,
                 prefix_ok=True,
+                defer_older_runs=defer_older_runs,
             )
             if res.state == "ready" and isinstance(
                 res.value, index_read_model.CondensedWindowSelection
@@ -3298,8 +3404,19 @@ def read_condensed_page(
         except Exception:  # noqa: BLE001 — fall through to resident / streaming
             selection = None
 
+        if selection is not None:
+            try:
+                return _assemble(selection)
+            except _DeferredSelectFailed:
+                # The eager selector would have failed on this same error, leaving
+                # Path 1 without a selection: continue to Path 2 exactly as it would.
+                selection = None
+            except _CompanionMismatch:
+                # Corrupt or racing companion -> fall back transparently to streaming.
+                return None
+
         # Path 2: Resident in-memory TranscriptIndex.
-        if selection is None and resident_idx is not None:
+        if resident_idx is not None:
             try:
                 selection = _resident_condensed_window(
                     resident_idx,
@@ -3311,33 +3428,22 @@ def read_condensed_page(
                 )
             except Exception:  # noqa: BLE001
                 selection = None
+            if selection is not None:
+                try:
+                    return _assemble(selection)
+                except _CompanionMismatch:
+                    return None
+        return None
 
-        if selection is not None:
-            try:
-                return _assemble_indexed_page(
-                    journal,
-                    root=root,
-                    sid=sid,
-                    resident_index=resident_idx,
-                    selection=selection,
-                    live_source=live_source,
-                    before_id=before_id,
-                    around_id=around_id,
-                    limit_turns=limit_clamped,
-                    display_mode=display_mode,
-                    hide_cross_session=hide_cross_session,
-                    live=live,
-                    session_id=session_id or sid,
-                    journal_order=journal_order,
-                    order_ids=order_ids,
-                    supplements=supplements,
-                    diff_bindings=diff_bindings,
-                    inline_ui=inline_ui,
-                    max_wire_bytes=wire_budget,
-                )
-            except _CompanionMismatch:
-                # Corrupt or racing companion -> fall back transparently to streaming.
-                pass
+    try:
+        page = _indexed_attempt(defer_older_runs=True)
+    except _DeferredRedo:
+        # The deferred selection's publication moved before its older runs were
+        # needed. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
+        # selection, i.e. exactly the pre-deferral path at a later instant.
+        page = _indexed_attempt(defer_older_runs=False)
+    if page is not None:
+        return page
 
     # Path 3: Bounded cold backward streaming fallback.
     return read_condensed_tail_streaming(
