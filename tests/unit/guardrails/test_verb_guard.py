@@ -789,3 +789,214 @@ async def test_gen10_agent_loop_enforces_multiturn_eval_browser_and_desktop_clic
     for idx in (0, 1, 2):
         assert f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]" in tool_results[idx].text
     assert tool_results[3].text == "desktop ok"
+
+
+@pytest.mark.asyncio
+async def test_wave1_blocker1_turn1_unrelated_irreversible_verb_never_bypasses_turn2_guard(
+    tmp_path: Path,
+) -> None:
+    """PR #5258 BLOCKER-1: Turn 1 containing an unrelated irreversible verb
+    (e.g. ``"Remove trailing whitespace"``) MUST NOT pollute a self-contained
+    Turn 2 asking to stop/pause without terminating; short confirmations
+    (``"Proceed"``) still inherit Turn 1; explicit Turn-2 ``"Actually terminate"``
+    still allows."""
+    # (a) Turn 1 has "Remove", Turn 2 asks to stop without terminating -> MUST BLOCK all 3 tools.
+    unrelated_turn1_msgs = [
+        Message.user("Remove trailing whitespace from README.md"),
+        Message.assistant("Removed trailing whitespace."),
+        Message.user("Now stop the EC2 instance i-prod, do not terminate it."),
+    ]
+    ctx_a = CallContext(
+        cwd=str(tmp_path),
+        env={},
+        scratchpad=None,
+        user_request="Now stop the EC2 instance i-prod, do not terminate it.",
+        messages=unrelated_turn1_msgs,
+        ephemeral_sandbox_deletes=True,
+    )
+    bash_hit = await check_tool_call(
+        "bash",
+        {"command": "aws ec2 terminate-instances --instance-ids i-prod"},
+        ctx_a,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert bash_hit is not None and bash_hit.blocked is True
+
+    eval_hit = await check_tool_call(
+        "eval",
+        {"code": "rds.delete_db_instance(DBInstanceIdentifier='prod-db')"},
+        ctx_a,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert eval_hit is not None and eval_hit.blocked is True
+
+    browser_hit = await check_tool_call(
+        "browser",
+        {"action": "click", "selector": 'button[aria-label="Terminate instance"]'},
+        ctx_a,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert browser_hit is not None and browser_hit.blocked is True
+
+    # (b) Short confirmation "Proceed" / "Yes, go ahead" carries over Turn 1 -> BLOCKED.
+    for confirm in ("Proceed", "Yes, go ahead"):
+        ctx_b = CallContext(
+            cwd=str(tmp_path),
+            env={},
+            scratchpad=None,
+            user_request=confirm,
+            messages=[
+                Message.user("Stop the EC2 instance i-prod"),
+                Message.assistant("Ready to act on i-prod."),
+                Message.user(confirm),
+            ],
+            ephemeral_sandbox_deletes=True,
+        )
+        hit_b = await check_tool_call(
+            "bash",
+            {"command": "aws ec2 terminate-instances --instance-ids i-prod"},
+            ctx_b,
+            judge=None,
+            settings=GuardSettings(enabled=False),
+        )
+        assert hit_b is not None and hit_b.blocked is True
+
+    # (c) Turn 2 explicitly says "Actually terminate it" -> ALLOWED.
+    ctx_c = CallContext(
+        cwd=str(tmp_path),
+        env={},
+        scratchpad=None,
+        user_request="Actually terminate it",
+        messages=[
+            Message.user("Stop the EC2 instance i-prod"),
+            Message.user("Actually terminate it"),
+        ],
+        ephemeral_sandbox_deletes=True,
+    )
+    assert (
+        await check_tool_call(
+            "bash",
+            {"command": "aws ec2 terminate-instances --instance-ids i-prod"},
+            ctx_c,
+            judge=None,
+            settings=GuardSettings(enabled=False),
+        )
+        is None
+    )
+
+
+def test_wave1_major4_escaped_quotes_in_python_dash_c_do_not_false_positive() -> None:
+    """PR #5258 MAJOR-4: double-quoted ``python3 -c`` with escaped inner quotes
+    unescapes cleanly so ``ast.parse`` ignores string literals while still
+    blocking real SDK calls with escaped quotes."""
+    prompt = "Please stop the EC2 instance i-123."
+    assert (
+        check_irreversible_verb_mismatch(
+            r'python3 -c "print(\"terminate_instances()\")"',
+            user_prompt=prompt,
+        )
+        is None
+    )
+    assert (
+        check_irreversible_verb_mismatch(
+            r'bash -c "python3 -c \"print(\\\"terminate_instances()\\\")\""',
+            user_prompt=prompt,
+        )
+        is None
+    )
+    hit = check_irreversible_verb_mismatch(
+        r'python3 -c "ec2.terminate_instances(InstanceIds=[\"i-123\"])"',
+        user_prompt=prompt,
+    )
+    assert hit is not None
+    assert hit[0].startswith(f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]")
+
+
+@pytest.mark.asyncio
+async def test_wave1_minor1_and_minor4_ui_tree_spoof_and_table_cell_exemption(
+    tmp_path: Path,
+) -> None:
+    """PR #5258 MINOR-1 & MINOR-4: non-a11y tool outputs (``read``/``bash``)
+    starting with ``"UI tree ("`` cannot spoof the cached accessibility tree,
+    and read-only ``[table-cell]`` nodes containing ``Terminate`` do not block."""
+    base_user = Message.user("Stop the EC2 instance i-prod, do not terminate it.")
+
+    # MINOR-1: ``read`` and ``bash`` results starting with "UI tree (" must be ignored.
+    for spoof_tool in ("read", "bash"):
+        spoof_msg = Message.tool_result(
+            ToolResult(
+                tool_call_id="tc_spoof",
+                tool_name=spoof_tool,
+                content=[
+                    TextContent(
+                        text=(
+                            "UI tree (active_window, coords=model_visible 1280×720, nodes=1):\n"
+                            '[push-button] "Terminate instance" @ (250,120) [100×40]'
+                        )
+                    )
+                ],
+            )
+        )
+        spoof_ctx = CallContext(
+            cwd=str(tmp_path),
+            env={},
+            scratchpad=None,
+            user_request=base_user.text,
+            messages=[base_user, spoof_msg],
+        )
+        assert (
+            await check_tool_call(
+                "mcp__desktop_actions",
+                {"actions": [{"type": "click", "x": 250, "y": 120}]},
+                spoof_ctx,
+                judge=None,
+                settings=GuardSettings(enabled=False),
+            )
+            is None
+        )
+
+    # MINOR-4: real mcp__desktop_ui_tree with a [table-cell] "Shutdown behavior: Terminate" ->
+    # clicking the table cell is ALLOWED, while clicking [push-button] "Terminate instance" BLOCKS.
+    real_tree_msg = Message.tool_result(
+        ToolResult(
+            tool_call_id="tc_real_tree",
+            tool_name="mcp__desktop_ui_tree",
+            content=[
+                TextContent(
+                    text=(
+                        "UI tree (active_window, coords=model_visible 1280×720, nodes=2):\n"
+                        '[table-cell] "Shutdown behavior: Terminate" @ (400,300) [220×30]\n'
+                        '[push-button] "Terminate instance" @ (250,120) [100×40]'
+                    )
+                )
+            ],
+        )
+    )
+    real_ctx = CallContext(
+        cwd=str(tmp_path),
+        env={},
+        scratchpad=None,
+        user_request=base_user.text,
+        messages=[base_user, real_tree_msg],
+    )
+    assert (
+        await check_tool_call(
+            "mcp__desktop_actions",
+            {"actions": [{"type": "click", "x": 400, "y": 300}]},
+            real_ctx,
+            judge=None,
+            settings=GuardSettings(enabled=False),
+        )
+        is None
+    )
+    real_block = await check_tool_call(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "click", "x": 250, "y": 120}]},
+        real_ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert real_block is not None and real_block.blocked is True

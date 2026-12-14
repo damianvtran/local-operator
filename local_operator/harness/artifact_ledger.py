@@ -58,6 +58,11 @@ MAX_REFERENCED_URLS = 8
 MAX_GUARDRAIL_BLOCKS = 4
 #: Maximum open browser tabs rendered in the manifest.
 MAX_OPEN_BROWSER_TABS = 8
+#: Per-entry display caps applied AFTER secret scrubbing in ``render_manifest()``
+#: so a single long URL or tab title can never starve source/mutated file lists.
+MAX_URL_DISPLAY_CHARS = 160
+MAX_TAB_TITLE_DISPLAY_CHARS = 80
+MAX_TAB_URL_DISPLAY_CHARS = 140
 #: Maximum path candidates extracted from a single bash/eval call.
 _MAX_EXTRACTED_PATHS_PER_CALL = 12
 #: Default manifest character ceiling (~850 tokens).
@@ -175,11 +180,69 @@ _GUI_APP_LAUNCH_BINS: frozenset[str] = frozenset(
 )
 #: Transparent command wrappers skipped when identifying the launched binary.
 _LAUNCHER_WRAPPER_BINS: frozenset[str] = frozenset(
-    {"env", "nohup", "setsid", "nice", "ionice", "sudo", "dbus-launch", "dbus-run-session"}
+    {
+        "env",
+        "nohup",
+        "setsid",
+        "nice",
+        "ionice",
+        "sudo",
+        "dbus-launch",
+        "dbus-run-session",
+        "xvfb-run",
+        "timeout",
+    }
 )
+#: Per-wrapper flags that consume the following token as their argument value.
+_WRAPPER_VALUE_FLAGS: Mapping[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"}),
+    "sudo": frozenset({"-u", "--user", "-g", "--group", "-C", "-h", "-p", "-r", "-t", "-U"}),
+    "xvfb-run": frozenset(
+        {
+            "-n",
+            "--server-num",
+            "-f",
+            "--auth-file",
+            "-e",
+            "--error-file",
+            "-s",
+            "--server-args",
+            "-w",
+            "--wait",
+        }
+    ),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "dbus-launch": frozenset({"--config-file"}),
+    "dbus-run-session": frozenset({"--config-file", "--dbus-daemon"}),
+}
 #: Non-GUI flags that turn a normally GUI binary into a CLI/headless query or converter.
-_NON_GUI_APP_FLAGS: frozenset[str] = frozenset({"--headless", "--version", "-v", "--help", "-h"})
+_NON_GUI_APP_FLAGS: frozenset[str] = frozenset(
+    {
+        "--headless",
+        "-headless",
+        "--convert-to",
+        "-convert-to",
+        "--print-to-pdf",
+        "--dump-dom",
+        "--version",
+        "-v",
+        "-V",
+        "--help",
+        "-h",
+    }
+)
+_NON_GUI_APP_FLAG_PREFIXES: tuple[str, ...] = (
+    "--headless=",
+    "--convert-to=",
+    "--print-to-pdf=",
+    "--screenshot=",
+)
 _BLENDER_NON_GUI_FLAGS: frozenset[str] = frozenset({"-b", "--background"})
+_GIMP_NON_GUI_FLAGS: frozenset[str] = frozenset({"-i", "--no-interface", "-b", "--batch"})
+_INKSCAPE_NON_GUI_FLAGS: frozenset[str] = frozenset({"--batch-process", "--without-gui", "-z"})
+_INKSCAPE_NON_GUI_PREFIXES: tuple[str, ...] = ("--export-",)
 _CODE_NON_GUI_FLAGS: frozenset[str] = frozenset(
     {"--list-extensions", "--install-extension", "--uninstall-extension", "--status"}
 )
@@ -189,6 +252,29 @@ _NON_CHECK_READ_TOOLS: frozenset[str] = frozenset(
 )
 #: Shell output-file flags whose immediate argument names a mutated destination.
 _SHELL_OUTPUT_FLAGS: frozenset[str] = frozenset({"-o", "--output", "--out", "-O"})
+#: Commands where ``-o`` means search/format/options rather than an output file path.
+_NON_OUTPUT_DASH_O_BINS: frozenset[str] = frozenset(
+    {
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ag",
+        "ack",
+        "ps",
+        "stat",
+        "lsof",
+        "mount",
+        "findmnt",
+        "ssh",
+        "scp",
+        "sftp",
+        "git",
+        "kubectl",
+        "lsblk",
+        "df",
+    }
+)
 _SHELL_COPY_MOVE_BINS: frozenset[str] = frozenset({"cp", "mv", "install"})
 _SHELL_FFMPEG_BINS: frozenset[str] = frozenset({"ffmpeg", "avconv"})
 #: Precompiled quoted file-path matcher for ``eval`` code and inline shell scripts.
@@ -1246,6 +1332,38 @@ def _clean_path_candidate(raw: str) -> str | None:
     return cleaned
 
 
+def _is_non_gui_app_invocation(base: str, rest_args: Sequence[str]) -> bool:
+    """Return True when flags turn a GUI desktop binary into a headless/batch CLI call."""
+    lowered_args = [w.lower() for w in rest_args]
+    flag_set = set(lowered_args)
+    if flag_set & _NON_GUI_APP_FLAGS:
+        return True
+    if any(arg.startswith(_NON_GUI_APP_FLAG_PREFIXES) for arg in lowered_args):
+        return True
+    if base == "blender" and (flag_set & _BLENDER_NON_GUI_FLAGS):
+        return True
+    if base == "gimp":
+        if flag_set & _GIMP_NON_GUI_FLAGS:
+            return True
+        # Combined short flags such as ``gimp -idf`` or ``gimp -ib``.
+        if any(
+            arg.startswith("-")
+            and not arg.startswith("--")
+            and len(arg) > 2
+            and any(ch in arg[1:] for ch in ("i", "b"))
+            for arg in lowered_args
+        ):
+            return True
+    if base == "inkscape":
+        if flag_set & _INKSCAPE_NON_GUI_FLAGS:
+            return True
+        if any(arg.startswith(_INKSCAPE_NON_GUI_PREFIXES) for arg in lowered_args):
+            return True
+    if base == "code" and (flag_set & _CODE_NON_GUI_FLAGS):
+        return True
+    return False
+
+
 def _detect_gui_app_launch(command: str) -> bool:
     """Return True when ``command`` launches a common interactive GUI desktop app."""
     stripped = (command or "").strip()
@@ -1266,26 +1384,27 @@ def _detect_gui_app_launch(command: str) -> bool:
             base = os.path.basename(tok).lower()
             if base in _LAUNCHER_WRAPPER_BINS:
                 idx += 1
-                # Skip short flags on wrappers like ``env -u FOO`` / ``nice -n 5``.
-                while idx < len(words) and (
-                    words[idx].startswith("-") or _SHELL_ENV_ASSIGN_RE.match(words[idx])
-                ):
-                    idx += 1
-                continue
-            if base == "timeout":
-                idx += 1
-                while idx < len(words) and words[idx].startswith("-"):
-                    idx += 1
-                if idx < len(words):
-                    idx += 1  # skip duration argument
+                value_flags = _WRAPPER_VALUE_FLAGS.get(base, frozenset())
+                while idx < len(words):
+                    w = words[idx]
+                    if w == "--":
+                        idx += 1
+                        break
+                    if base == "env" and _SHELL_ENV_ASSIGN_RE.match(w):
+                        idx += 1
+                        continue
+                    if w in value_flags:
+                        idx += 2
+                        continue
+                    if w.startswith("-"):
+                        idx += 1
+                        continue
+                    break
+                if base == "timeout" and idx < len(words):
+                    idx += 1  # skip duration argument (e.g. ``10`` or ``30s``)
                 continue
             if base in _GUI_APP_LAUNCH_BINS:
-                rest_flags = {w.lower() for w in words[idx + 1 :]}
-                if rest_flags & _NON_GUI_APP_FLAGS:
-                    break
-                if base == "blender" and (rest_flags & _BLENDER_NON_GUI_FLAGS):
-                    break
-                if base == "code" and (rest_flags & _CODE_NON_GUI_FLAGS):
+                if _is_non_gui_app_invocation(base, words[idx + 1 :]):
                     break
                 return True
             break
@@ -1394,6 +1513,12 @@ def _extract_bash_path_candidates(
 
             val = tok.value
             if val in _SHELL_OUTPUT_FLAGS:
+                is_readonly_dash_o = (val == "-o" and cmd_bin in _NON_OUTPUT_DASH_O_BINS) or (
+                    cmd_bin in _READ_ONLY_SHELL_BINS
+                )
+                if is_readonly_dash_o:
+                    idx += 1
+                    continue
                 if idx + 1 < seg_len and not segment[idx + 1].is_op:
                     _add(segment[idx + 1].value, True)
                     idx += 2
@@ -1401,7 +1526,8 @@ def _extract_bash_path_candidates(
                 idx += 1
                 continue
             if val.startswith(("--output=", "--out=")):
-                _add(val.split("=", 1)[1], True)
+                if cmd_bin not in _READ_ONLY_SHELL_BINS and cmd_bin not in _NON_OUTPUT_DASH_O_BINS:
+                    _add(val.split("=", 1)[1], True)
                 idx += 1
                 continue
             if cmd_bin in _SHELL_COPY_MOVE_BINS and (
@@ -1604,12 +1730,20 @@ class ExecutionArtifactLedger:
             rendered.append(self._format_guardrail_block(entry, self._secrets))
         return rendered
 
+    @staticmethod
+    def _scrub_embedded_urls(text: str, secrets: Sequence[str]) -> str:
+        """Scrub embedded HTTP(S) URLs (including short query params) inside free text."""
+        if not text or "http" not in text.lower():
+            return text
+        return _HTTP_URL_RE.sub(lambda m: scrub_url(m.group(0), secrets), text)
+
     def _format_guardrail_block(self, entry: _StoredGuardrailBlock, secrets: Sequence[str]) -> str:
         clean_rule = scrub_secrets(_collapse_ws(entry.rule), secrets).strip() or "guardrail"
-        clean_target = _truncate_command_summary(
-            scrub_secrets(_collapse_ws(entry.raw_target), secrets).strip(),
-            140,
-        )
+        scrubbed_target = scrub_secrets(
+            self._scrub_embedded_urls(_collapse_ws(entry.raw_target), secrets),
+            secrets,
+        ).strip()
+        clean_target = _truncate_command_summary(scrubbed_target, 140)
         return f"[{clean_rule}] {clean_target}" if clean_target else f"[{clean_rule}]"
 
     def record_guardrail_block(self, rule: str, target_summary: str = "") -> None:
@@ -1617,9 +1751,11 @@ class ExecutionArtifactLedger:
         clean_rule = scrub_secrets(_collapse_ws(str(rule or "")), self._secrets).strip()
         if not clean_rule:
             return
-        raw_target = scrub_secrets(_collapse_ws(str(target_summary or "")), self._secrets)[
-            :_MAX_STORED_COMMAND_CHARS
-        ].strip()
+        collapsed_target = _collapse_ws(str(target_summary or ""))
+        raw_target = scrub_secrets(
+            self._scrub_embedded_urls(collapsed_target, self._secrets),
+            self._secrets,
+        )[:_MAX_STORED_COMMAND_CHARS].strip()
         entry = _StoredGuardrailBlock(rule=clean_rule, raw_target=raw_target)
         if entry in self._guardrail_blocks:
             return
@@ -1868,14 +2004,15 @@ class ExecutionArtifactLedger:
                     self._has_gui_app_launch = True
                 for url in _extract_urls_from_text(command):
                     self._add_url(url)
+            is_mutating_cmd = _is_mutating_shell_command(command)
             for candidate, is_write_target in _extract_bash_path_candidates(command):
                 self._record_extracted_path(
                     candidate,
-                    is_write_target=is_write_target,
+                    is_write_target=(is_write_target and is_mutating_cmd),
                     is_error=is_error,
                     from_eval=False,
                 )
-            if _is_mutating_shell_command(command):
+            if is_mutating_cmd:
                 self._mutation_count += 1
                 stored = scrub_secrets(_collapse_ws(command), self._secrets)[
                     :_MAX_STORED_COMMAND_CHARS
@@ -2174,10 +2311,16 @@ class ExecutionArtifactLedger:
                     raw_url = str(getattr(tab, "url", "") or "").strip()
                 if _is_blank_browser_tab_url(raw_url):
                     continue
-                safe_url = scrub_url(raw_url, all_secrets).strip()
+                safe_url = _truncate_command_summary(
+                    scrub_url(raw_url, all_secrets).strip(),
+                    MAX_TAB_URL_DISPLAY_CHARS,
+                )
                 if not safe_url:
                     continue
-                safe_title = _clean(raw_title or "(untitled)")
+                safe_title = _truncate_command_summary(
+                    _clean(raw_title or "(untitled)"),
+                    MAX_TAB_TITLE_DISPLAY_CHARS,
+                )
                 normalized_tabs.append((str(raw_idx), safe_title, safe_url))
                 if len(normalized_tabs) >= MAX_OPEN_BROWSER_TABS:
                     break
@@ -2189,6 +2332,7 @@ class ExecutionArtifactLedger:
             vis_limit: int,
             url_limit: int,
             tab_limit: int,
+            block_limit: int,
             dirty_limit: int,
             cmd_limit: int,
         ) -> str:
@@ -2221,16 +2365,19 @@ class ExecutionArtifactLedger:
                 sections.append("\n".join(lines))
 
             all_urls = list(self._referenced_urls.keys())
-            if all_urls:
+            if all_urls and url_limit > 0:
                 shown_urls = all_urls[-url_limit:]
-                lines = ["Referenced URLs:"] + [
-                    f"- {scrub_url(u, all_secrets)}" for u in shown_urls
-                ]
+                lines = ["Referenced URLs:"]
+                for u in shown_urls:
+                    safe_u = _truncate_command_summary(
+                        scrub_url(u, all_secrets), MAX_URL_DISPLAY_CHARS
+                    )
+                    lines.append(f"- {safe_u}")
                 if len(all_urls) > len(shown_urls):
                     lines.append(f"- (+{len(all_urls) - len(shown_urls)} earlier)")
                 sections.append("\n".join(lines))
 
-            if normalized_tabs:
+            if normalized_tabs and tab_limit > 0:
                 shown_tabs = normalized_tabs[:tab_limit]
                 lines = ["Open browser tabs (inspect directly via browser_inspect=<idx>):"] + [
                     f"- [{idx}] {title} — {url}" for idx, title, url in shown_tabs
@@ -2239,10 +2386,11 @@ class ExecutionArtifactLedger:
                     lines.append(f"- (+{len(normalized_tabs) - len(shown_tabs)} more)")
                 sections.append("\n".join(lines))
 
-            if self._guardrail_blocks:
+            if self._guardrail_blocks and block_limit > 0:
+                shown_blocks = self._guardrail_blocks[:block_limit]
                 block_lines = ["Guardrail blocks encountered (verify clean recovery):"] + [
                     f"- {self._format_guardrail_block(entry, all_secrets)}"
-                    for entry in self._guardrail_blocks[:MAX_GUARDRAIL_BLOCKS]
+                    for entry in shown_blocks
                 ]
                 sections.append("\n".join(block_lines))
 
@@ -2264,7 +2412,7 @@ class ExecutionArtifactLedger:
                     git_lines.extend(f"  - {_clean(d)}" for d in git_info.dirty_files[:dirty_limit])
                 sections.append("\n".join(git_lines))
 
-            if self._mutating_commands:
+            if self._mutating_commands and cmd_limit > 0:
                 cmds = list(self._mutating_commands)[-cmd_limit:]
                 cmd_lines = ["Recent mutating commands:"]
                 for entry in cmds:
@@ -2285,29 +2433,56 @@ class ExecutionArtifactLedger:
                 return _clean("No workspace mutations or source reads recorded.")
             return _clean("\n\n".join(sections))
 
-        body = _build_body(
-            src_limit=MAX_SOURCE_FILES_READ,
-            mut_limit=MAX_MUTATED_FILES,
-            vis_limit=MAX_MUTATED_FILES,
-            url_limit=MAX_REFERENCED_URLS,
-            tab_limit=MAX_OPEN_BROWSER_TABS,
-            dirty_limit=MAX_GIT_DIRTY_FILES,
-            cmd_limit=MAX_MUTATING_COMMANDS,
+        # Progressive budget passes: shrink secondary sections (URLs, tabs, blocks,
+        # commands) FIRST so primary source reads and mutated deliverables are never
+        # starved by long URLs or noisy auxiliary sections.
+        compaction_passes = (
+            {
+                "src_limit": MAX_SOURCE_FILES_READ,
+                "mut_limit": MAX_MUTATED_FILES,
+                "vis_limit": MAX_MUTATED_FILES,
+                "url_limit": MAX_REFERENCED_URLS,
+                "tab_limit": MAX_OPEN_BROWSER_TABS,
+                "block_limit": MAX_GUARDRAIL_BLOCKS,
+                "dirty_limit": MAX_GIT_DIRTY_FILES,
+                "cmd_limit": MAX_MUTATING_COMMANDS,
+            },
+            {
+                "src_limit": MAX_SOURCE_FILES_READ,
+                "mut_limit": MAX_MUTATED_FILES,
+                "vis_limit": MAX_MUTATED_FILES,
+                "url_limit": 4,
+                "tab_limit": 4,
+                "block_limit": MAX_GUARDRAIL_BLOCKS,
+                "dirty_limit": 10,
+                "cmd_limit": 4,
+            },
+            {
+                "src_limit": MAX_SOURCE_FILES_READ,
+                "mut_limit": MAX_MUTATED_FILES,
+                "vis_limit": 8,
+                "url_limit": 2,
+                "tab_limit": 2,
+                "block_limit": 2,
+                "dirty_limit": 6,
+                "cmd_limit": 2,
+            },
+            {
+                "src_limit": 8,
+                "mut_limit": 8,
+                "vis_limit": 6,
+                "url_limit": 2,
+                "tab_limit": 2,
+                "block_limit": 2,
+                "dirty_limit": 6,
+                "cmd_limit": 3,
+            },
         )
-        if len(body) > max_chars:
-            # Compact list sections proportionally so late sections (git activity,
-            # recent mutating commands, todo state) are not starved by long file lists.
-            body = _build_body(
-                src_limit=8,
-                mut_limit=8,
-                vis_limit=6,
-                url_limit=5,
-                tab_limit=5,
-                dirty_limit=8,
-                cmd_limit=5,
-            )
-        if len(body) <= max_chars:
-            return body
+        body = ""
+        for limits in compaction_passes:
+            body = _build_body(**limits)
+            if len(body) <= max_chars:
+                return body
         suffix = "\n[... truncated]"
         if max_chars <= len(suffix):
             return body[:max_chars]

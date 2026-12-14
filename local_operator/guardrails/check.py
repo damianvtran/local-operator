@@ -81,6 +81,7 @@ from local_operator.guardrails.verb_guard import (
     check_irreversible_python_verb_mismatch,
     check_irreversible_ui_verb_mismatch,
     check_irreversible_verb_mismatch,
+    prompt_specifies_lifecycle_verb,
 )
 
 logger = logging.getLogger(__name__)
@@ -4031,7 +4032,6 @@ _DESKTOP_CLICK_GUARD_ROLES: frozenset[str] = frozenset(
         "link",
         "list-item",
         "tree-item",
-        "table-cell",
     }
 )
 _DESKTOP_UI_TREE_LINE_RE = re.compile(
@@ -4069,11 +4069,25 @@ def _first_desktop_left_click(args: Mapping[str, Any]) -> tuple[float, float] | 
 
 
 def _latest_fresh_desktop_ui_tree_text(messages: Any) -> str | None:
-    """Return the most recent ``desktop_ui_tree`` output if no screen change followed it."""
+    """Return the most recent ``desktop_ui_tree`` output if no screen change followed it.
+
+    Checks ``tool_name`` (and assistant ``tool_calls`` id mapping when available)
+    so non-a11y tools like ``read`` or ``bash`` emitting text starting with
+    ``"UI tree ("`` can never spoof the cached accessibility tree.
+    """
     try:
         seq = list(messages or ())
     except Exception:  # noqa: BLE001
         return None
+    call_id_to_name: dict[str, str] = {}
+    for msg in seq[-80:]:
+        if getattr(msg, "role", None) == "assistant":
+            for call in getattr(msg, "tool_calls", None) or ():
+                cid = getattr(call, "id", None)
+                cname = getattr(call, "name", None)
+                if isinstance(cid, str) and cid and isinstance(cname, str) and cname:
+                    call_id_to_name[cid] = cname.strip().lower()
+
     scanned = 0
     for message in reversed(seq):
         if scanned >= 40:
@@ -4081,12 +4095,23 @@ def _latest_fresh_desktop_ui_tree_text(messages: Any) -> str | None:
         scanned += 1
         if getattr(message, "role", None) != "tool":
             continue
+        if getattr(message, "is_error", False):
+            continue
         text = getattr(message, "text", "")
         if not isinstance(text, str) or not text:
             continue
+        tname = str(getattr(message, "tool_name", "") or "").strip().lower()
+        if not tname:
+            cid = getattr(message, "tool_call_id", None)
+            if isinstance(cid, str):
+                tname = call_id_to_name.get(cid, "")
         if text.startswith("UI tree ("):
+            if tname and tname != "desktop_ui_tree" and not tname.endswith("__desktop_ui_tree"):
+                continue
             return text
         if "model_visible=" in text and "screen_changed=true" in text:
+            if tname and tname != "desktop_actions" and not tname.endswith("__desktop_actions"):
+                continue
             # Screen visually changed after any earlier UI tree -> stale cache.
             return None
     return None
@@ -4186,7 +4211,11 @@ def recent_user_request_context(
     if not turns:
         return ""
     latest = turns[0]
-    if len(turns) == 1 or len(latest.strip()) >= short_turn_chars:
+    if (
+        len(turns) == 1
+        or len(latest.strip()) >= short_turn_chars
+        or prompt_specifies_lifecycle_verb(latest)
+    ):
         return latest
     return "\n".join(reversed(turns))
 

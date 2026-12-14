@@ -995,6 +995,8 @@ class TestCachedUiTreeClickGuard:
                      cp:screencoord="(300, 150)" cp:size="(150, 60)"/>
         <push-button name="Stop instance" st:showing="true" st:visible="true"
                      cp:screencoord="(300, 300)" cp:size="(150, 60)"/>
+        <table-cell name="Shutdown behavior: Terminate" st:showing="true" st:visible="true"
+                    cp:screencoord="(600, 450)" cp:size="(300, 45)"/>
       </panel>
     </frame>
   </application>
@@ -1045,12 +1047,21 @@ class TestCachedUiTreeClickGuard:
         assert executor.calls == []
         assert a11y_calls["n"] == 1
 
-        # 3) Clicking a non-clickable container panel area is allowed (zero false positives).
+        # 3) Clicking a non-clickable container panel area or read-only table cell
+        #    ("Shutdown behavior: Terminate") is allowed (zero false positives).
         panel_blocks, panel_err = await runtime.desktop_actions(
             {"actions": [{"type": "click", "x": 900, "y": 500}]}
         )
         assert not panel_err
         assert len(executor.calls) == 1
+        assert a11y_calls["n"] == 1
+
+        # Native table-cell (600,450,300x45) -> model_visible center (500, 315).
+        cell_blocks, cell_err = await runtime.desktop_actions(
+            {"actions": [{"type": "click", "x": 500, "y": 315}]}
+        )
+        assert not cell_err
+        assert len(executor.calls) == 2
         assert a11y_calls["n"] == 1
 
         # 4) Clicking "Stop instance" (native (300,300,150x60) -> model_visible center (250,220))
@@ -1068,7 +1079,7 @@ class TestCachedUiTreeClickGuard:
             {"actions": [{"type": "click", "x": 250, "y": 120}]}
         )
         assert not after_err
-        assert len(executor.calls) == 3
+        assert len(executor.calls) == 4
 
         # 6) Re-fetch UI tree with authorized prompt -> clicking "Terminate instance" is allowed.
         runtime.set_user_prompt("Terminate the EC2 instance now.")
@@ -1078,4 +1089,4 @@ class TestCachedUiTreeClickGuard:
             {"actions": [{"type": "click", "x": 250, "y": 120}]}
         )
         assert not allow_err
-        assert len(executor.calls) == 4
+        assert len(executor.calls) == 5

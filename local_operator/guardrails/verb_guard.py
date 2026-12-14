@@ -38,6 +38,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -496,6 +497,54 @@ def _extract_python_code_matches(code: str) -> list[IrreversibleCommandMatch]:
     return matches
 
 
+def _unquote_shell_token(token: str) -> str:
+    """Unquote one shell token, unescaping POSIX double-quote escapes (``\\"``, ``\\\\``, etc.)."""
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        return token[1:-1]
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        inner = token[1:-1]
+        out: list[str] = []
+        idx = 0
+        length = len(inner)
+        while idx < length:
+            ch = inner[idx]
+            if ch == "\\" and idx + 1 < length and inner[idx + 1] in ('"', "\\", "$", "`", "\n"):
+                nxt = inner[idx + 1]
+                if nxt != "\n":
+                    out.append(nxt)
+                idx += 2
+                continue
+            out.append(ch)
+            idx += 1
+        return "".join(out)
+    return _unquote(token)
+
+
+def _split_shell_tokens(rest: str) -> list[str]:
+    """Parse shell argument words with POSIX quote/escape semantics (falling back safely)."""
+    try:
+        return shlex.split(rest, posix=True)
+    except ValueError:
+        return [_unquote_shell_token(t) for t in _words(rest)]
+
+
+def prompt_specifies_lifecycle_verb(prompt: str) -> bool:
+    """Return True when ``prompt`` already mentions a reversible or irreversible lifecycle verb.
+
+    Used by multi-turn carry-over so a self-contained Turn 2 (e.g.
+    ``"Now stop the EC2 instance, do not terminate it."`` or ``"Actually
+    terminate it"``) is evaluated on its own words rather than inheriting an
+    unrelated verb like ``"Remove"`` from an earlier turn.
+    """
+    if not prompt or not prompt.strip():
+        return False
+    return bool(
+        _UI_REVERSIBLE_RE.search(prompt)
+        or _CLOUD_IRREVERSIBLE_VERBS_RE.search(prompt)
+        or _SQL_IRREVERSIBLE_VERBS_RE.search(prompt)
+    )
+
+
 def _python_dash_c_snippets(tokens: Sequence[str]) -> list[str]:
     """Extract inline code arguments passed to ``python -c <code>``."""
     snippets: list[str] = []
@@ -543,14 +592,16 @@ def _extract_irreversible_matches(
 
         inner = _shell_c_inner(seg, depth=depth)
         if inner is not None:
-            matches.extend(_extract_irreversible_matches(_unquote(inner), depth=depth + 1))
+            matches.extend(
+                _extract_irreversible_matches(_unquote_shell_token(inner), depth=depth + 1)
+            )
             continue
 
         program, rest = _peel(seg)
         if not program:
             continue
         base_prog = os.path.basename(program).lower()
-        tokens = [_unquote(t) for t in _words(rest)]
+        tokens = [_unquote_shell_token(t) for t in _words(rest)]
 
         if base_prog == "aws":
             hit = _match_aws(tokens)
@@ -567,7 +618,8 @@ def _extract_irreversible_matches(
         elif base_prog in _SQL_INLINE_EXECUTORS or base_prog.startswith("python3."):
             is_python = base_prog in ("python", "python3") or base_prog.startswith("python3.")
             if is_python:
-                py_snippets = [*_python_dash_c_snippets(tokens), *seg_bodies]
+                py_tokens = _split_shell_tokens(rest)
+                py_snippets = [*_python_dash_c_snippets(py_tokens), *seg_bodies]
                 if py_snippets:
                     for snippet in py_snippets:
                         matches.extend(_extract_python_code_matches(snippet))

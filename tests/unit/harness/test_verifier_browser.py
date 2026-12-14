@@ -731,3 +731,10 @@ def test_public_scrub_url_and_fetch_loopback_cdp_tabs_manifest_helper() -> None:
     finally:
         bad_server.shutdown()
         bad_server.server_close()
+
+    # 5) Malformed IPv6 URL raising ValueError in urlparse still strips userinfo & secrets.
+    malformed = scrub_url("http://alice:supersecret@[::1:bad]/api?api_key=k99&page=2")
+    assert "supersecret" not in malformed
+    assert "k99" not in malformed
+    assert "[redacted]@[::1:bad]" in malformed
+    assert "page=2" in malformed

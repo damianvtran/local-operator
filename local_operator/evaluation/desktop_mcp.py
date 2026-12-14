@@ -798,7 +798,6 @@ _CLICK_GUARD_ROLES: frozenset[str] = frozenset(
         "link",
         "list-item",
         "tree-item",
-        "table-cell",
     }
 )
 MAX_CACHED_UI_NODES = 500

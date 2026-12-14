@@ -329,6 +329,14 @@ def _scrub_kv_pairs(raw: str) -> str:
     return urlencode(redacted_pairs, doseq=True, safe="[]")
 
 
+_MALFORMED_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/@\s]+)@")
+_MALFORMED_SENSITIVE_KV_RE = re.compile(
+    r"(?i)([?&#])("
+    + "|".join(re.escape(k) for k in sorted(_SENSITIVE_QUERY_KEYS, key=len, reverse=True))
+    + r")=([^&#\s]*)"
+)
+
+
 def scrub_url(url: str, secrets: Sequence[str] = ()) -> str:
     """Redact userinfo, sensitive query/fragment params, and secret values from a URL."""
     cleaned = (url or "").strip()
@@ -352,7 +360,10 @@ def scrub_url(url: str, secrets: Sequence[str] = ()) -> str:
                 fragment = _scrub_kv_pairs(fragment)
         cleaned = urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, query, fragment))
     except ValueError:
-        pass
+        # Fallback for malformed URLs (e.g. broken IPv6 brackets) that raise in urlparse:
+        # still strip userinfo and sensitive query/fragment key=value secrets.
+        cleaned = _MALFORMED_USERINFO_RE.sub(r"\1[redacted]@", cleaned)
+        cleaned = _MALFORMED_SENSITIVE_KV_RE.sub(r"\1\2=[redacted]", cleaned)
     return scrub_secrets(cleaned, secrets)
 
 

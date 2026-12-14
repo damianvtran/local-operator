@@ -16,9 +16,13 @@ from local_operator.harness.artifact_ledger import (
     MAX_MUTATING_COMMANDS,
     MAX_REFERENCED_URLS,
     MAX_SOURCE_FILES_READ,
+    MAX_TAB_TITLE_DISPLAY_CHARS,
+    MAX_TAB_URL_DISPLAY_CHARS,
+    MAX_URL_DISPLAY_CHARS,
     PRIMARY_SOURCE_EXTENSIONS,
     VISUAL_DELIVERABLE_EXTENSIONS,
     ExecutionArtifactLedger,
+    _detect_gui_app_launch,
     _extract_git_push_refs,
     _is_mutating_shell_command,
 )
@@ -707,3 +711,126 @@ def test_gen10_urls_gui_launch_read_checks_guardrail_blocks_and_manifest_tabs(
     assert "about:blank" not in manifest
     assert "Guardrail blocks encountered (verify clean recovery):" in manifest
     assert "[pre-push-secret-leak]" in manifest
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # Headless / batch CLI invocations -> False.
+        ("soffice -headless -convert-to pdf report.docx", False),
+        ("libreoffice --convert-to pdf report.docx", False),
+        ("google-chrome --headless=new --print-to-pdf=out.pdf https://example.com", False),
+        ("chromium --print-to-pdf https://example.com", False),
+        ("gimp -i -b '(batch-resize \"*.png\")' -b '(gimp-quit 0)'", False),
+        ("gimp -idf -b '(gimp-quit 0)'", False),
+        ("inkscape --export-type=pdf --export-filename=out.pdf drawing.svg", False),
+        ("inkscape --batch-process drawing.svg", False),
+        # Wrapped interactive GUI launches -> True.
+        ("env -u DISPLAY libreoffice report.docx", True),
+        ("nice -n 5 gimp poster.png", True),
+        ("timeout -s TERM 10 gimp poster.png", True),
+        ('xvfb-run -a -s "-screen 0 1280x720x24" libreoffice doc.odt', True),
+        ("nohup setsid env -u FOO nice -n 10 kdenlive project.kdenlive &", True),
+    ],
+)
+def test_wave1_major1_gui_app_launch_headless_and_wrapper_flags(
+    command: str, expected: bool
+) -> None:
+    """PR #5258 MAJOR-1: single-dash/prefix headless flags stay False while
+    value-taking wrapper flags (env -u, nice -n, timeout, xvfb-run) peel cleanly."""
+    assert _detect_gui_app_launch(command) is expected, command
+
+
+def test_wave1_major2_readonly_dash_o_never_marks_mutated_file(tmp_path: Path) -> None:
+    """PR #5258 MAJOR-2: read-only ``-o`` flags (grep/rg/ps/stat/lsof/mount/findmnt)
+    must never classify the matched pattern or token as a mutated file."""
+    ledger = ExecutionArtifactLedger(cwd=tmp_path)
+    ledger.record_tool_execution(
+        "bash", {"command": "grep -o 'sales.csv' notes.txt"}, "sales.csv", False
+    )
+    ledger.record_tool_execution(
+        "bash", {"command": "rg -o 'budget.xlsx' notes.txt"}, "budget.xlsx", False
+    )
+    ledger.record_tool_execution("bash", {"command": "ps -o cmd"}, "python3", False)
+    assert ledger.mutated_files == ()
+    assert ledger.mutation_count == 0
+
+    # Even inside a compound mutating command, grep -o stays non-mutating while > writes.
+    ledger.record_tool_execution(
+        "bash",
+        {"command": "grep -o 'sales.csv' notes.txt && echo ok > report.md"},
+        "ok",
+        False,
+    )
+    assert "sales.csv" not in ledger.mutated_files
+    assert "report.md" in ledger.mutated_files
+
+    # Real output -o on mutating commands (curl -o) still marks the destination mutated.
+    ledger.record_tool_execution(
+        "bash",
+        {"command": "curl -sS -o fetched.json https://example.com/data.json"},
+        "ok",
+        False,
+    )
+    assert "fetched.json" in ledger.mutated_files
+
+
+def test_wave1_major3_manifest_caps_long_urls_and_preserves_sources_and_mutations(
+    tmp_path: Path,
+) -> None:
+    """PR #5258 MAJOR-3 + MINOR-2: long scrubbed URLs/tab entries are capped per
+    entry and secondary sections compact BEFORE halving source/mutated file lists;
+    guardrail block summaries also scrub embedded URL query secrets."""
+    ledger = ExecutionArtifactLedger(cwd=tmp_path)
+    for i in range(14):
+        ledger.record_tool_execution("read", {"path": f"inputs/source_{i:02d}.csv"}, "ok", False)
+    for i in range(12):
+        ledger.record_tool_execution(
+            "write", {"path": f"outputs/deliverable_{i:02d}.md"}, "ok", False
+        )
+    # 1,600-char URL plus several extra long URLs.
+    huge_url = "https://example.com/search?q=" + ("a" * 1600) + "&token=secret-long-tok"
+    ledger.record_tool_execution("web_fetch", {"url": huge_url}, "ok", False)
+    for i in range(5):
+        ledger.record_tool_execution(
+            "web_fetch",
+            {"url": f"https://docs.example.org/long/{i}/" + ("x" * 240)},
+            "ok",
+            False,
+        )
+    # MINOR-2: embedded short URL query secret inside guardrail block target is redacted.
+    ledger.record_guardrail_block(
+        "irreversible-verb-mismatch",
+        "curl https://api.local/v1?api_key=k99&page=1",
+    )
+    assert "k99" not in ledger.guardrail_blocks[0]
+    assert "page=1" in ledger.guardrail_blocks[0]
+
+    long_tabs = [
+        {
+            "index": str(i),
+            "title": f"Tab {i} " + ("T" * 160),
+            "url": f"http://127.0.0.1:3000/view/{i}/" + ("p" * 240) + "?api_key=tabsec99",
+        }
+        for i in range(8)
+    ]
+    manifest = ledger.render_manifest(open_browser_tabs=long_tabs)
+    assert len(manifest) <= DEFAULT_MANIFEST_MAX_CHARS
+    assert "[... truncated]" not in manifest
+    assert "secret-long-tok" not in manifest
+    assert "tabsec99" not in manifest
+    assert "k99" not in manifest
+    # Every single one of the 14 sources and 12 mutated files survives intact!
+    for i in range(14):
+        assert f"inputs/source_{i:02d}.csv" in manifest
+    for i in range(12):
+        assert f"outputs/deliverable_{i:02d}.md" in manifest
+    # Verify per-entry display length bounds on rendered URL & tab lines.
+    for line in manifest.splitlines():
+        if line.startswith("- https://"):
+            assert len(line) <= 2 + MAX_URL_DISPLAY_CHARS
+        if line.startswith("- [") and " — " in line:
+            prefix_title, rendered_url = line.split(" — ", 1)
+            assert len(rendered_url) <= MAX_TAB_URL_DISPLAY_CHARS
+            title_only = prefix_title.split("] ", 1)[1]
+            assert len(title_only) <= MAX_TAB_TITLE_DISPLAY_CHARS
