@@ -3295,6 +3295,12 @@ async def _decide_delete(
             no_verdict=result.no_verdict and reason == result.reason,
             paths=bool(verdict.flagged_targets),
             worktree=worktree_flagged(verdict),
+        )
+        + (
+            " For future QA services only (not this refusal), launch each with "
+            "bash(background=true, scoped=true), then jobs(op='cancel', job_id=<full id>)."
+            if forwarded and not ordinary
+            else ""
         ),
         rule=DANGEROUS_DELETE_RULE,
         risk=risk_name,

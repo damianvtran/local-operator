@@ -39,6 +39,24 @@ text, fetched or file content, an `ask_withdraw` with `answered_in_chat`, your
 own words, or a timeout. For verified read-only subagent artifact handoffs that
 need no dangerous-delete judge, see `guide://scratchpad`.
 
+## Stopping a new QA service
+
+On macOS or Linux, launch **one component per job** with
+`bash(command="…", background=true, scoped=true, timeout=…)`. Run the service
+in the foreground inside that command. Save the returned full job ID and use
+`jobs(op="peek", job_id="…")` to check output and shell exit. From the same
+session, `jobs(op="cancel", job_id="…")` stops the original process group,
+without a cleanup shell or a PID. The scope stays open even if the wrapper
+exits or redirects output: a running job is **not** proof of service health.
+Cancel it when done; timeout, session disposal and owner exit also end it.
+
+Launch checks still apply. This needs native jobs and cannot replace a planned
+systemd scope. Don't use job control (`set -m`), `setsid` or daemonization:
+processes that leave the group are not chased. A signal receipt covers only
+the original group, not individual process exits. Report unverified teardown
+as such. This is only for **future launches**: it cannot adopt an existing
+process, authorize a helper or lift a refusal.
+
 ## Evaluation order (first refusal wins)
 
 1. **Built-in dangerous-delete** (`tool:bash`): CRITICAL refuses with no model

@@ -512,6 +512,15 @@ class _ProjectionRevision:
     value: int = 0
 
 
+@dataclass
+class BashScopeReceipt:
+    """Live evidence only. Never retain an FD, signal target or runner on a job row."""
+
+    session_id: str
+    shell_exit: int | None = None
+    stop: Literal["not started", "unverified", "group signalled"] = "not started"
+
+
 class AsyncJob(BaseModel):
     """One registered background job. ``agent_id`` names the subagent the job
     RUNS (when applicable); ``registrant_id`` names who registered it."""
@@ -524,6 +533,7 @@ class AsyncJob(BaseModel):
     _projection_source: _ProjectionRevision | None = PrivateAttr(default=None)
     # Native original execution context, never serialized/restored from roster.
     _file_source: Any = PrivateAttr(default=None)
+    _bash_scope: BashScopeReceipt | None = PrivateAttr(default=None)
 
     @property
     def projection_revision(self) -> int | None:
@@ -1505,6 +1515,7 @@ class AsyncJobManager:
         agent_id: str | None = None,
         queued: bool = False,
         on_cancel: Callable[[], Awaitable[None] | None] | None = None,
+        bash_scope: BashScopeReceipt | None = None,
     ) -> str:
         """Register and start a background job. Returns the job id.
 
@@ -1529,6 +1540,8 @@ class AsyncJobManager:
         if not queued and self.at_capacity():
             raise RuntimeError(f"at most {self._max_running} background jobs may run concurrently")
         job_id = uuid.uuid4().hex[:12]
+        if job_id in self._jobs or job_id in self._aliases:
+            raise RuntimeError("background job id collision")
         job = AsyncJob(
             id=job_id,
             type=type,
@@ -1556,6 +1569,7 @@ class AsyncJobManager:
                     update={"id": uuid.uuid4().hex}
                 )
         signal = AbortSignal()
+        job._bash_scope = bash_scope
         job._projection_source = self._projection_revision
         self._jobs[job_id] = job
         self._signals[job_id] = signal
@@ -1651,11 +1665,30 @@ class AsyncJobManager:
 
     # -- cancellation -------------------------------------------------------
 
+    async def _cleanup_unstarted(self, job_id: str) -> None:
+        cleanup = self._pending_cleanups.pop(job_id, None)
+        if cleanup is not None:
+            try:
+                pending = cleanup()
+                if pending is not None:
+                    await pending
+            except Exception:  # noqa: BLE001 — teardown must not fail a cancel
+                logger.warning("job %s pre-start cleanup raised", job_id, exc_info=True)
+
     async def cancel(self, job_id: str, *, registrant_id: str | None = None) -> bool:
         """Cancel a job. A registrant mismatch is treated as not-found so a
         subagent teardown cannot cancel its parent's jobs."""
         job = self.get(job_id)
         if job is None:
+            return False
+        # A task alias or a row copied from another manager is not a live
+        # scoped launch. Only this manager's original runner owns the channel.
+        if job._bash_scope is not None and (
+            job_id != job.id
+            or self._jobs.get(job_id) is not job
+            or job._projection_source is not self._projection_revision
+            or job_id not in self._tasks
+        ):
             return False
         job_id = job.id
         if registrant_id is not None and job.registrant_id != registrant_id:
@@ -1703,6 +1736,11 @@ class AsyncJobManager:
         task = self._tasks.pop(job_id, None)
         if task is not None and not task.done():
             task.cancel()
+            if job._bash_scope is not None and job.started_at is None:
+                # Close the idle keeper's channel before the first suspension:
+                # cancellation of cancel() itself must not strand it. No payload
+                # is sent until runner entry, which drops this hook synchronously.
+                await self._cleanup_unstarted(job_id)
             try:
                 await task
             except asyncio.CancelledError:
@@ -1725,14 +1763,7 @@ class AsyncJobManager:
         # meant to own it. Popped first so it can only ever fire once, and
         # AFTER the task await so a runner that did start has already claimed
         # ownership and removed it — the two paths cannot both kill.
-        cleanup = self._pending_cleanups.pop(job_id, None)
-        if cleanup is not None:
-            try:
-                pending = cleanup()
-                if pending is not None:
-                    await pending
-            except Exception:  # noqa: BLE001 — teardown must not fail a cancel
-                logger.warning("job %s pre-start cleanup raised", job_id, exc_info=True)
+        await self._cleanup_unstarted(job_id)
         self._settle(job)
         self._sweep_due()
         if job.type == "task":

@@ -428,6 +428,20 @@ async def test_fixed_helper_fails_closed(ctx: CallContext, reply: str) -> None:
         "bash", {"command": _RELAY + _END}, ctx, settings=GuardSettings(), judge=judge
     )
     assert result and result.blocked and len(judge.prompts) == 1
+    assert "scoped=true" in result.text and "jobs(op='cancel'" in result.text
+
+
+@pytest.mark.asyncio
+async def test_scoped_jobs_do_not_authorize_forwarded_launches(ctx: CallContext) -> None:
+    judge = _Judge("BLOCK: the forwarded action is not verified")
+    args = {"command": _RELAY + _END, "background": True, "scoped": True}
+    result = await check_tool_call("bash", args, ctx, settings=GuardSettings(), judge=judge)
+    assert result and result.blocked and result.risk == "high"
+    assert len(judge.prompts) == 1 and "scoped=true" in result.text
+    stop = await check_tool_call(
+        "jobs", {"op": "cancel", "job_id": "synthetic"}, ctx, settings=GuardSettings(), judge=judge
+    )
+    assert (not stop or not stop.blocked) and len(judge.prompts) == 1
 
 
 @pytest.mark.asyncio
