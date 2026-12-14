@@ -33,33 +33,24 @@ from local_operator.harness.types import (
     ToolResult,
 )
 from local_operator.harness.verifier import NOT_DISPATCHED_DETAIL
-from local_operator.harness.verifier_preview import (
-    DEFAULT_MAX_PREVIEW_PAGES,
-    DEFAULT_PREVIEW_TIMEOUT_S,
-    MAX_PREVIEW_FILE_BYTES,
-    bound_preview_image,
-    render_deliverable_preview,
-)
 from local_operator.procstate import (
     detached_popen_kwargs,
     is_windows,
     terminate_process_tree,
 )
 from local_operator.redaction_shapes import scrub_secrets
-from local_operator.tools.shell_env import (
-    MODE_ALLOWLIST,
-    ShellEnvironmentPolicy,
-    child_environment,
-)
 
 #: How much of one command's stdout/stderr reaches the verifier's context.
 INSPECT_OUTPUT_CHARS = 12_000
 
 #: Bounds for the verifier's read-only local ``inspect_target`` host tool.
+#: Kept as plain constants here so importing ``obvious_write`` /
+#: ``INSPECT_OUTPUT_CHARS`` from the evaluation runner core never pulls in
+#: application-layer imaging or shell-env modules (see ``test_isolation.py``).
 VERIFIER_INSPECT_DEFAULT_TIMEOUT_S = 15
 VERIFIER_INSPECT_MAX_TIMEOUT_S = 30
 VERIFIER_INSPECT_MAX_COMMAND_CHARS = 8192
-VERIFIER_INSPECT_MAX_IMAGE_BYTES = MAX_PREVIEW_FILE_BYTES
+VERIFIER_INSPECT_MAX_IMAGE_BYTES = 50 * 1024 * 1024
 
 #: Safe non-credential shell environment variables inherited by read-only
 #: verifier inspection subprocesses (strictly excluding provider API keys).
@@ -186,6 +177,8 @@ def _resolve_inspect_shell() -> str | None:
 
 def _load_bounded_image(candidate: Path) -> ImageContent:
     """Synchronously validate, read, and bound a local raster image for offload via to_thread."""
+    from local_operator.harness.verifier_preview import bound_preview_image
+
     stat = candidate.stat()
     if not candidate.is_file():
         raise FileNotFoundError(str(candidate))
@@ -213,6 +206,17 @@ def build_local_verifier_inspector(
     ``Evidence ID: inspection-N`` receipts for text, direct image, and rendered
     visual preview inspections.
     """
+    from local_operator.harness.verifier_preview import (
+        DEFAULT_MAX_PREVIEW_PAGES,
+        DEFAULT_PREVIEW_TIMEOUT_S,
+        render_deliverable_preview,
+    )
+    from local_operator.tools.shell_env import (
+        MODE_ALLOWLIST,
+        ShellEnvironmentPolicy,
+        child_environment,
+    )
+
     inherit_vars = tuple(safe_inherit_vars)
     if is_windows():
         inherit_vars = (*inherit_vars, *_WINDOWS_SHELL_SAFE_INHERIT_VARS)
