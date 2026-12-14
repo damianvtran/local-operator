@@ -674,6 +674,10 @@ class BridgeRuntime:
     #: ``None`` when its root is unknown here (a ref rebuilt from a body
     #: reservation; see ``ConversationFeedRef.thread_root_known``).
     presented_placements: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    #: A full read suppresses the body turn that would record a presentation.
+    #: Keep its verified (conversation, actual root) separately: unlike a missed
+    #: presentation, a missed read placement must NEVER fall back to the timeline.
+    read_placements: dict[str, tuple[str, str]] = field(default_factory=dict)
     #: The ONE shared in-flight admission task (S-2): callers JOIN it instead
     #: of queueing their own fetch, and it is cancelled/discarded when the
     #: bound authority is revoked. Lazily created (no loop-bound default).
@@ -709,6 +713,15 @@ class BridgeRuntime:
         # degrades to a channel-level post plus a warning, never a wrong thread.
         while len(placements) > _PRESENTED_PLACEMENT_MAX:
             placements.pop(next(iter(placements)))
+
+    def note_read(self, message_id: str, channel_id: str, root: str | None) -> None:
+        """Retain only unambiguous hub facts, not text or reply authority."""
+        previous = self.read_placements.pop(message_id, None)
+        if not root or (previous is not None and previous != (channel_id, root)):
+            return
+        self.read_placements[message_id] = (channel_id, root)
+        while len(self.read_placements) > _PRESENTED_PLACEMENT_MAX:
+            self.read_placements.pop(next(iter(self.read_placements)))
 
     def key(self) -> str:
         if self.owner_key:
@@ -2042,13 +2055,25 @@ async def _direct_message(
     # into a DM it was not woken for). The check needs the RESOLVED DM id — a DM
     # is addressed by person or endpoint, so the conversation only exists here —
     # and runs before any upload or reservation so a refusal leaves nothing.
-    refused = _validate_reply_destination(
-        runtime,
-        {
-            "in_reply_to_message_id": params.in_reply_to_message_id,
-            "new_post": params.new_post,
-            "channel_id": conversation_id,
-        },
+    reply_args = {
+        "in_reply_to_message_id": params.in_reply_to_message_id,
+        "new_post": params.new_post,
+        "channel_id": conversation_id,
+    }
+    reply_to = params.in_reply_to_message_id.strip()
+    read_placement = (
+        runtime.read_placements.get(reply_to) if reply_to and view.get("kind") == "dm" else None
+    )
+
+    def dm_guard() -> None:
+        refusal = _validate_reply_dispatch(runtime, reply_args, thread_root_id, read_placement)
+        if refusal is not None:
+            raise _ReplyDispatchRefused(refusal)
+
+    refused = (
+        _validate_reply_dispatch(runtime, reply_args, thread_root_id, read_placement)
+        if reply_to
+        else _validate_reply_destination(runtime, reply_args)
     )
     if refused is not None:
         return refused
@@ -2143,7 +2168,11 @@ async def _direct_message(
             in_reply_to=params.in_reply_to_message_id,
         )
         try:
-            display_kwargs = await _session_display_send_kwargs(runtime, session_agent_display)
+            display_kwargs = await _session_display_send_kwargs(
+                runtime, session_agent_display, dm_guard if reply_to else None
+            )
+            if reply_to:
+                display_kwargs.setdefault("pre_http_guard", dm_guard)
             sender = file_batch.send if file_batch else runtime.client.conversation_send
             result = await sender(
                 conversation_id,
@@ -2169,6 +2198,8 @@ async def _direct_message(
                 )
             if not (file_batch and file_batch.uncertain):
                 reply_guard.discard_outbound(runtime.config_dir, ledger)
+                if isinstance(failure, _ReplyDispatchRefused):
+                    return failure.result
             return _error(
                 (
                     agent_files.UNCERTAIN_MESSAGE
@@ -2936,7 +2967,7 @@ def _channel_members_with_creator(
 
 
 def _validate_reply_destination(
-    runtime: BridgeRuntime, args: dict[str, Any]
+    runtime: BridgeRuntime, args: dict[str, Any], *, allow_read_in_session: bool = True
 ) -> dict[str, Any] | None:
     """Bind a declared reply before admission I/O, member lookup or budget.
 
@@ -2984,6 +3015,7 @@ def _validate_reply_destination(
             runtime.owner,
             in_reply_to_message_id=message_id,
             designated_session=runtime.session_id,
+            allow_read_in_session=allow_read_in_session,
         )
     except (StoreRefused, OSError, UnicodeDecodeError):
         return _error(
@@ -3011,6 +3043,42 @@ def _validate_reply_destination(
     return None
 
 
+class _ReplyDispatchRefused(Exception):
+    def __init__(self, result: dict[str, Any]) -> None:
+        self.result = result
+
+
+def _validate_reply_dispatch(
+    runtime: BridgeRuntime,
+    args: dict[str, Any],
+    thread_root_id: str,
+    read_placement: tuple[str, str] | None,
+) -> dict[str, Any] | None:
+    """Recheck the frozen destination after lookup and at every physical send."""
+    from .host import outbound_tool_fence
+
+    fence = outbound_tool_fence(runtime)
+    if fence is not None:
+        return _error(fence["error"], code=fence["code"])
+    if not args.get("in_reply_to_message_id"):
+        return _validate_reply_destination(runtime, args)
+    # Only a verified kind can supply read_placement; an empty root then means
+    # inline DM. A missing/evicted fact or a conflicting explicit root cannot
+    # authorize the read-settled exception, even if settlement raced the send.
+    allow_read = False
+    if read_placement is not None:
+        message_id = args["in_reply_to_message_id"].strip()
+        channel, root = read_placement
+        presented = runtime.presented_placements.get(message_id)
+        allow_read = (
+            channel == args["channel_id"].strip()
+            and (not thread_root_id or thread_root_id == root)
+            and runtime.read_placements.get(message_id) == read_placement
+            and presented in (None, (channel, None), (channel, "" if root == message_id else root))
+        )
+    return _validate_reply_destination(runtime, args, allow_read_in_session=allow_read)
+
+
 async def _default_thread_root(
     runtime: BridgeRuntime,
     channel_id: str,
@@ -3029,9 +3097,10 @@ async def _default_thread_root(
     The root is the hub's own fact, never a guess: the presented message's
     ``thread_root_id`` when it is itself a reply (threads are one level, and
     the hub refuses a reply as a root with ``invalid_root``), else the message
-    id. A message this session never presented has no known root and posts at
-    channel level with a warning — the pre-threading behaviour, never a wrong
-    thread. A presented message whose root is UNKNOWN here (rebuilt from a
+    id. A full in-session read supplies its own verified placement instead.
+    A missing fact means a warning for ordinary replies, but a refusal for a
+    read-settled reply (see ``_validate_reply_dispatch``). A presented
+    message whose root is UNKNOWN here (rebuilt from a
     body reservation) asks the hub's thread read (:func:`_hub_thread_root`)
     and falls back the same way when the hub gives no answer. The
     conversation KIND is read from the hub (``conversation`` when
@@ -3041,7 +3110,9 @@ async def _default_thread_root(
     Returns ``(thread_root_id, warning)``; ``""`` means channel level.
     """
 
-    placement = runtime.presented_placements.get(message_id)
+    placement = runtime.read_placements.get(message_id) or runtime.presented_placements.get(
+        message_id
+    )
     if placement is None or placement[0] != channel_id:
         return "", _THREAD_ROOT_UNKNOWN
     if conversation is None:
@@ -3051,7 +3122,11 @@ async def _default_thread_root(
             )
         except Exception:
             return "", _THREAD_ROOT_UNKNOWN
-    kind = conversation.get("kind") if isinstance(conversation, Mapping) else None
+    if not isinstance(conversation, Mapping):
+        return "", _THREAD_ROOT_UNKNOWN
+    if message_id in runtime.read_placements and conversation.get("id", channel_id) != channel_id:
+        return "", _THREAD_ROOT_UNKNOWN
+    kind = conversation.get("kind")
     if kind == "dm":
         return "", None
     if kind not in ("channel", "group"):
@@ -4658,25 +4733,19 @@ async def execute_bridge(
             mentions = [member.mention()]
             recipient_account_id = member.account_id
             conversation_view = conversation if isinstance(conversation, Mapping) else None
-        # Default THREAD placement for a bound reply (see _default_thread_root).
-        # An explicit thread_root_id always wins; new_post cannot carry a
-        # binding, so it is the opt-out for a new topic. Resolved BEFORE the
-        # fence below so its hub reads (kind, unknown root) are covered by the same
-        # revocation recheck as the member lookup.
+        # The read-first path has no body turn. Require its own verified thread,
+        # even for explicit roots; leave ordinary presentation defaults alone.
         placement_warning: str | None = None
         reply_to = params.in_reply_to_message_id.strip()
-        if reply_to and not thread_root_id and not params.new_post:
-            thread_root_id, placement_warning = await _default_thread_root(
+        read_placement = runtime.read_placements.get(reply_to) if reply_to else None
+        if reply_to and (not thread_root_id or read_placement is not None):
+            default_root, placement_warning = await _default_thread_root(
                 runtime, channel_id, reply_to, conversation_view
             )
-        # Member resolution awaited remote I/O after the early binding check.
-        # Revocation during that wait must refuse before even spending budget.
-        # Keep this cheap early refusal, then repeat at each actual pre-HTTP
-        # boundary below: OAuth/refresh may await after the tool's handoff.
-        fence = outbound_tool_fence(runtime)
-        if fence is not None:
-            return _error(fence["error"], code=fence["code"])
-        refused = _validate_reply_destination(runtime, args)
+            thread_root_id = thread_root_id or default_root
+            if placement_warning is not None:
+                read_placement = None
+        refused = _validate_reply_dispatch(runtime, args, thread_root_id, read_placement)
         if refused is not None:
             return refused
         # Attachments: local file checks + the hub's ``agent_upload`` capability,
@@ -4760,20 +4829,11 @@ async def execute_bridge(
             for m in mentions
         ]
 
-        class DispatchRefused(Exception):
-            def __init__(self, result: dict[str, Any]) -> None:
-                self.result = result
-
         def pre_http_guard() -> None:
             nonlocal slot, guard_warning, guard_busy, guarded
-            fence = outbound_tool_fence(runtime)
-            refusal = (
-                _error(fence["error"], code=fence["code"])
-                if fence is not None
-                else _validate_reply_destination(runtime, args)
-            )
+            refusal = _validate_reply_dispatch(runtime, args, thread_root_id, read_placement)
             if refusal is not None:
-                raise DispatchRefused(refusal)
+                raise _ReplyDispatchRefused(refusal)
             # Reserve only when the first physical attempt is authorized.
             # Retries revalidate and reuse the same slot/client_ref, so a
             # transport retry never counts as a second post (or a duplicate).
@@ -4799,7 +4859,7 @@ async def execute_bridge(
                 if isinstance(reserved, reply_guard.Skipped):
                     # Not a failure: the identical message is already posted.
                     # Raised only to stop the wire write; the result is ``ok``.
-                    raise DispatchRefused(reserved.as_result(channel_id))
+                    raise _ReplyDispatchRefused(reserved.as_result(channel_id))
                 slot = reserved
 
         # ONE ref per CALL, minted before dispatch: the client's own 401 refresh
@@ -4840,7 +4900,7 @@ async def execute_bridge(
                     **({"vault_items": validated_vault_items} if validated_vault_items else {}),
                     **agent_attachments.send_kwargs(staged_images),
                 )
-            except DispatchRefused as failure:
+            except _ReplyDispatchRefused as failure:
                 if file_batch and file_batch.uncertain:
                     return _error(agent_files.UNCERTAIN_MESSAGE, code="delivery_uncertain")
                 reply_guard.discard_outbound(runtime.config_dir, ledger)
@@ -5082,15 +5142,17 @@ async def execute_bridge(
         # is the ONLY read through which a reply's admitted images can reach
         # the agent — same caption, same fresh context fetch, same budget.
         thread_rows: list[Any] = []
+        root = result.get("root") if isinstance(result, dict) else None
         if isinstance(result, dict):
-            root = result.get("root")
             if isinstance(root, dict):
                 thread_rows.append(root)
             replies = result.get("replies")
             if isinstance(replies, list):
                 thread_rows.extend(replies)
         restored = await _restore_own_bodies(runtime, channel_id, thread_rows, endpoint_id)
-        await _settle_read_bodies(runtime, channel_id, thread_rows, restored)
+        await _settle_read_bodies(
+            runtime, channel_id, thread_rows, restored, thread=(thread_root_id, root)
+        )
         await _annotate_body_state(runtime, thread_rows)
         await _annotate_edit_state(runtime, thread_rows)
         _mark_non_member_senders(thread_rows)
@@ -5321,8 +5383,34 @@ def _hub_body_state(value: Any) -> dict[str, str] | None:
     return kept
 
 
+def _read_thread_root(
+    row: dict[str, Any], channel_id: str, thread: tuple[str, Any] | None
+) -> str | None:
+    """History is roots only. Thread replies must corroborate the requested root."""
+    if row.get("conversation_id") != channel_id:
+        return None
+    if thread is None:
+        return row["id"] if row.get("thread_root_id") in (None, "") else None
+    requested, root = thread
+    if (
+        not isinstance(root, dict)
+        or root.get("id") != requested
+        or root.get("conversation_id") != channel_id
+        or root.get("thread_root_id") not in (None, "")
+    ):
+        return None
+    if row is root or (row["id"] != requested and row.get("thread_root_id") == requested):
+        return requested
+    return None
+
+
 async def _settle_read_bodies(
-    runtime: BridgeRuntime, channel_id: str, rows: list[Any], restored: set[str]
+    runtime: BridgeRuntime,
+    channel_id: str,
+    rows: list[Any],
+    restored: set[str],
+    *,
+    thread: tuple[str, Any] | None = None,
 ) -> None:
     """Retire the pending body reservations for messages this read returned whole.
 
@@ -5349,16 +5437,23 @@ async def _settle_read_bodies(
     from .store import Store
 
     read: dict[str, str] = {}
+    roots: dict[str, str | None] = {}
     for row in rows:
-        if not isinstance(row, dict) or row.get("id") in restored:
+        if not isinstance(row, dict):
             continue
         message_id, body = row.get("id"), row.get("body")
         if (
             not isinstance(message_id, str)
             or _CONVERSATION_MESSAGE_ID.fullmatch(message_id) is None
-            or not isinstance(body, str)
-            or row.get("conversation_id", channel_id) != channel_id
+            or message_id in restored
         ):
+            continue
+        # A duplicate id on one page is not an unambiguous placement. A full
+        # body can still settle delivery even when its thread cannot be used.
+        roots[message_id] = (
+            None if message_id in roots else _read_thread_root(row, channel_id, thread)
+        )
+        if not isinstance(body, str) or row.get("conversation_id", channel_id) != channel_id:
             continue
         # ONLY WHAT THE MODEL SAW, IN FULL. The model-facing page is built with
         # ``bound_inline_data_payload`` (see ``_model_page_json``), so a body that
@@ -5377,6 +5472,7 @@ async def _settle_read_bodies(
             continue
     if not read:
         return
+    already_read: set[str] = set()
     try:
         settled = await asyncio.to_thread(
             Store(Path(runtime.config_dir)).settle_read_body_reservations,
@@ -5385,10 +5481,15 @@ async def _settle_read_bodies(
             conversation_id=channel_id,
             read_bodies=read,
             now=time.time(),
+            already_read=already_read,
         )
     except Exception:  # noqa: BLE001 — settling never fails a read
         logger.debug("bridge: read-settle unavailable code=store_unavailable")
         return
+    # Placement is a hub fact, not a presentation or a grant. Retain it only
+    # after the store matched this session and the exact screened body digest.
+    for message_id in [*settled, *already_read]:
+        runtime.note_read(message_id, channel_id, roots[message_id])
     if settled:
         # Closed structural line: a count, never a message id or any text.
         logger.info("bridge: body reservation settled code=read_in_session n=%d", len(settled))
