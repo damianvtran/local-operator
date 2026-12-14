@@ -52,7 +52,7 @@ from local_operator.harness.verifier import (
 from local_operator.session.session import Session
 from local_operator.session.spec import ApprovalPolicy, SessionSpec
 from local_operator.session.transcript import Transcript
-from local_operator.tools.builtin import build_todo_tool
+from local_operator.tools.builtin import TODO_STORE, build_todo_tool
 from tests.unit.session.test_launch_subagent import MODEL
 from tests.unit.session.test_verify_completion import TreeStream
 from tests.unit.session.test_verify_completion import config_dir as _config_dir
@@ -64,6 +64,14 @@ from tests.unit.session.test_verify_completion import (
 )
 
 config_dir = _config_dir
+
+
+@pytest.fixture(autouse=True)
+def _clean_todo_store() -> Any:
+    """Keep process-wide ``TODO_STORE`` isolated from other session tests on the same worker."""
+    TODO_STORE.clear()
+    yield
+    TODO_STORE.clear()
 
 
 def _make_session(
