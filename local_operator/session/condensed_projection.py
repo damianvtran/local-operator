@@ -38,6 +38,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
@@ -1913,6 +1914,10 @@ def runs_of(rows: Sequence[Row]) -> list[TurnRun]:
 
 def agent_turn_heads(rows: Sequence[Row]) -> set[str]:
     """Port of `transcript-rows.ts::agentTurnHeads`."""
+    return _agent_turn_heads(rows, runs_of(rows))
+
+
+def _agent_turn_heads(rows: Sequence[Row], runs: Iterable[TurnRun]) -> set[str]:
     heads: set[str] = set()
 
     def _renders(row: Row) -> bool:
@@ -1920,7 +1925,7 @@ def agent_turn_heads(rows: Sequence[Row]) -> set[str]:
             row.record.kind == "tool" and not is_quiet_turn_call(row.record)
         )
 
-    for span in runs_of(rows):
+    for span in runs:
         anchored = rows[span.opening_index].record.kind == "user" or span.opening_index == 0
         if not anchored:
             continue
@@ -3502,7 +3507,7 @@ def _plan_run(
             and group is None
             and facts.actions == 0
             and facts.duration_s is None
-            and not collect_segment_intents(seg_rows)
+            and not facts.intents
             and facts.receipt_sender is None
         )
         collapsed_here = fold_eligible and not has_nothing_to_show
@@ -4533,11 +4538,14 @@ def _project_segments(
                 if r.record.kind == "tool" and r.record.tool_call_id
             }
             candidate_start = p_first_seq
-            for raw in raw_rows:
-                if raw.seq >= p_first_seq:
-                    break
-                if prev_paint_seq is not None and raw.seq <= prev_paint_seq:
-                    continue
+            # Narration can split a single long run into hundreds of bars. Only
+            # the gap after the preceding painted row can contain a leading
+            # owner; walking from the start for every bar is quadratic.
+            gap_start = (
+                bisect_right(raw_seqs_ordered, prev_paint_seq) if prev_paint_seq is not None else 0
+            )
+            for pos in range(gap_start, bisect_left(raw_seqs_ordered, p_first_seq)):
+                raw = raw_rows[pos]
                 if (
                     raw.record is not None
                     and raw.record.kind == "assistant"
@@ -4560,8 +4568,11 @@ def _project_segments(
             end_raw = raw_by_seq.get(p_last_seq)
             if end_raw is not None:
                 span_end_id = end_raw.entry_id
-            # Count raw journal rows strictly within [span_start_seq..span_end_seq]
-            row_count = sum(1 for s in raw_seqs_ordered if span_start_seq <= s <= p_last_seq)
+            # Count positions, not ordinal distance: bookkeeping rows can leave
+            # holes in the chronological raw input to both index and reader.
+            row_count = bisect_right(raw_seqs_ordered, p_last_seq) - bisect_left(
+                raw_seqs_ordered, span_start_seq
+            )
         else:
             row_count = len(seg.rows)
 
@@ -4641,7 +4652,8 @@ def _project_segments(
             if rec.kind == "user":
                 exits_receipt_context = False
 
-        seg_intents = collect_segment_intents(seg.rows)
+        # The planner already normalized the non-quiet tools in exactly these
+        # rows. Only a filtered view needs a separate intent list.
         non_cross_intents = (
             collect_segment_intents(seg.rows, exclude_cross_session=True)
             if cross_actions > 0
@@ -4701,7 +4713,7 @@ def _project_segments(
                 has_cross_session=has_cross,
                 has_internal_origin=has_internal_origin,
                 exits_receipt_context=exits_receipt_context,
-                intents=seg_intents,
+                intents=seg.facts.intents,
                 non_cross_session_intents=non_cross_intents,
                 receipt_sender=seg.facts.receipt_sender,
                 invocation_start=_segment_starts_invocation(seg),
@@ -4844,13 +4856,6 @@ def project_run(
     if not records:
         return None
 
-    raw_by_seq = {r.seq: r for r in raw_rows}
-    call_owner_seq: dict[str, int] = {}
-    for raw in raw_rows:
-        if raw.declared_call_ids:
-            for cid in raw.declared_call_ids:
-                call_owner_seq[cid] = raw.seq
-
     rows = build_rows(records)
     first_raw = raw_rows[0]
     last_raw = raw_rows[-1]
@@ -4876,10 +4881,6 @@ def project_run(
             segments_by_response=None,
         )
 
-    heads = agent_turn_heads(rows)
-    # Use collapse_plan over this run's rows.
-    # Note: if `settled` is False, active/unsettled tail runs remain raw (`live=True`,
-    # and for full safety we also keep the entire unsettled tail run raw if !settled).
     if not settled:
         vis_seqs: set[int] = set()
         cross_vis: list[int] = []
@@ -4888,20 +4889,20 @@ def project_run(
                 vis_seqs.add(raw.seq)
                 if is_cross_session_record(raw.record):
                     cross_vis.append(raw.seq)
-        plan = collapse_plan(rows, live=True, mode="by-turn", older_rows_exist=older_rows_exist)
-        run_plan = plan.runs[-1]
-        opening_uid = (
-            rows[run_plan.run.opening_index].record.id if run_plan.run.opens_with_user_row else ""
-        )
+        # An active run is served verbatim. runs_of already elects the answer
+        # on the same painted rows as partition_run; planning all the bars just
+        # to discard them repeats the costliest work on a long active tail.
+        tail = runs_of(rows)[-1]
+        opening_uid = rows[tail.opening_index].record.id if tail.opens_with_user_row else ""
         return CondensedRunSummary(
-            run_key=run_key_override or run_plan.key,
+            run_key=run_key_override or tail.key,
             first_seq=first_raw.seq,
             last_seq=last_raw.seq,
             first_id=first_raw.entry_id,
             last_id=last_raw.entry_id,
             opening_user_id=opening_uid,
-            closing_answer_id=run_plan.answer_id,
-            quiet_close_id=run_plan.run.quiet_close_id,
+            closing_answer_id=tail.closing_answer_id,
+            quiet_close_id=tail.quiet_close_id,
             settled=False,
             complete=complete,
             has_narration_rows=False,
@@ -4918,6 +4919,14 @@ def project_run(
     # index scans. Keep the existing compact encoding (no response override);
     # readers still honor distinct segments in already persisted summaries.
     plan_turn = collapse_plan(rows, live=False, mode="by-turn", older_rows_exist=older_rows_exist)
+    # Reuse the plan's painted run boundaries rather than walking turns and
+    # electing the same answers again to locate the first rendered agent rows.
+    heads = _agent_turn_heads(rows, (rp.run for rp in plan_turn.runs))
+    raw_by_seq = {r.seq: r for r in raw_rows}
+    call_owner_seq: dict[str, int] = {}
+    for raw in raw_rows:
+        for cid in raw.declared_call_ids:
+            call_owner_seq[cid] = raw.seq
 
     vis_turn_all: set[int] = set()
     segs_turn_all: list[CondensedSegmentSummary] = []
