@@ -12,11 +12,14 @@ inspection tool supporting four mutually exclusive modes:
    inspection of a local raster image file, cropped at native resolution before
    bounding to crisp model-safe dimensions (``<= 1280`` px).
 3. ``render_preview`` (+ optional ``pages`` ``"all"`` or 1-24 ints, optional
-   ``crop`` on a single page): strictly read-only isolated visual rendering of
-   ``.pdf``, ``.pptx``, ``.docx``, ``.xlsx``, ``.od*``, ``.svg``, or raster
-   deliverables via :mod:`local_operator.harness.verifier_preview` (individual
-   full-res images for ``<= 4`` pages; labeled 2x3 contact-sheet grids for
-   ``5..24`` pages) without ever mutating the workspace.
+   ``crop`` on a single page/frame or contact sheet): strictly read-only
+   isolated visual rendering of ``.pdf``, ``.pptx``, ``.docx``, ``.xlsx``,
+   ``.od*``, ``.svg``, raster, or video (``.mp4``, ``.mkv``, ``.mov``,
+   ``.webm``, ``.avi``, ``.m4v``) deliverables via
+   :mod:`local_operator.harness.verifier_preview` (individual full-res images
+   for ``<= 4`` pages; labeled 2x3 contact-sheet grids for ``5..24`` pages and
+   6-frame timestamped video previews + ``ffprobe`` stream metadata) without
+   ever mutating the workspace.
 4. ``browser_inspect`` (``"list"`` or tab index / title/URL substring): strictly
    read-only loopback-only CDP inspection of an open local browser tab
    (read-only DOM text/forms/tables + bounded screenshot, password fields
@@ -253,6 +256,8 @@ def build_local_verifier_inspector(
     from local_operator.harness.verifier_preview import (
         DEFAULT_MAX_PREVIEW_PAGES,
         DEFAULT_PREVIEW_TIMEOUT_S,
+        PreviewRenderError,
+        PreviewUnavailableError,
         render_deliverable_preview,
         validate_crop_box,
     )
@@ -375,7 +380,7 @@ def build_local_verifier_inspector(
                     tool_call_id, "'render_preview' must be a non-empty file path."
                 )
             raw_pages = arguments.get("pages")
-            pages_arg: tuple[int, ...] | str = (1,)
+            pages_arg: tuple[int, ...] | str | None = None
             if raw_pages is not None:
                 if isinstance(raw_pages, str):
                     if raw_pages.strip().lower() != "all":
@@ -408,7 +413,7 @@ def build_local_verifier_inspector(
                     validated_crop = validate_crop_box(arguments["crop"])
                 except ValueError as error:
                     return _not_dispatched(tool_call_id, f"Invalid arguments: {error}")
-                if pages_arg == "all" or len(pages_arg) != 1:
+                if pages_arg is not None and (pages_arg == "all" or len(pages_arg) != 1):
                     return _not_dispatched(
                         tool_call_id,
                         (
@@ -427,14 +432,24 @@ def build_local_verifier_inspector(
                     effective_preview_timeout, max(1.0, deadline - time.monotonic())
                 )
 
-            preview = await asyncio.to_thread(
-                render_deliverable_preview,
-                candidate,
-                pages=pages_arg,  # type: ignore[arg-type]
-                max_pages=DEFAULT_MAX_PREVIEW_PAGES,
-                crop=validated_crop,
-                timeout_s=effective_preview_timeout,
-            )
+            try:
+                preview = await asyncio.to_thread(
+                    render_deliverable_preview,
+                    candidate,
+                    pages=pages_arg,  # type: ignore[arg-type]
+                    max_pages=DEFAULT_MAX_PREVIEW_PAGES,
+                    crop=validated_crop,
+                    timeout_s=effective_preview_timeout,
+                )
+            except PreviewUnavailableError as error:
+                return _not_dispatched(tool_call_id, scrub_secrets(str(error), secrets))
+            except PreviewRenderError as error:
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name="inspect_target",
+                    content=[TextContent(text=scrub_secrets(str(error), secrets))],
+                    is_error=True,
+                )
             if not preview.ok:
                 message = scrub_secrets(preview.error or preview.summary, secrets)
                 return ToolResult(
@@ -533,7 +548,8 @@ def build_local_verifier_inspector(
                 (
                     "Refused: that command looks like it writes or changes state. "
                     "Only read the deliverable (or use 'render_preview' to visually render "
-                    "documents, slides, spreadsheets, PDFs, or SVGs without mutating files)."
+                    "documents, slides, spreadsheets, PDFs, SVGs, or videos without mutating "
+                    "files)."
                 ),
             )
 
@@ -614,9 +630,11 @@ def build_local_verifier_inspector(
             "- 'image_path' (optional 'crop' [x1,y1,x2,y2]): inspect a local raster image visually "
             "(crops native pixels before downscaling when 'crop' is provided).\n"
             "- 'render_preview' (optional 'pages' as 'all' or 1-24 positive ints; optional 'crop' "
-            "on a single page): render a read-only visual preview of a .pdf, .pptx, .docx, .xlsx, "
-            ".od*, .svg, or raster deliverable in an isolated temp dir (<=4 pages return full-res "
-            "images; 5-24 pages pack into labeled P1..P24 2x3 contact-sheet grids).\n"
+            "on a single page/frame): render a read-only visual preview of a .pdf, .pptx, .docx, "
+            ".xlsx, .od*, .svg, raster, or video (.mp4/.mkv/.mov/.webm/.avi/.m4v) deliverable in "
+            "an isolated temp dir (<=4 pages return full-res images; 5-24 pages pack into labeled "
+            "P1..P24 2x3 contact-sheet grids; videos return a 6-frame T=MM:SS.d 2x3 contact sheet "
+            "+ ffprobe stream metadata).\n"
             "- 'browser_inspect' ('list' or tab index/title/URL substring): strictly read-only "
             "loopback CDP inspection of an open local browser tab (DOM text/forms/tables + "
             "screenshot; passwords redacted; fails open without using a command slot if no local "
@@ -643,9 +661,9 @@ def build_local_verifier_inspector(
                     "type": "string",
                     "description": (
                         "Path to a visual deliverable (.pdf, .pptx, .docx, .xlsx, .od*, .svg, "
-                        "or raster image) to render read-only in an isolated temp dir (mutually "
-                        "exclusive with 'command', 'image_path', 'browser_inspect', and "
-                        "'timeout_s')."
+                        "raster image, or video .mp4/.mkv/.mov/.webm/.avi/.m4v) to render "
+                        "read-only in an isolated temp dir (mutually exclusive with 'command', "
+                        "'image_path', 'browser_inspect', and 'timeout_s')."
                     ),
                 },
                 "browser_inspect": {

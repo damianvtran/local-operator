@@ -17,6 +17,9 @@ from pypdf import PdfWriter
 from local_operator.harness import verifier_preview as preview_mod
 from local_operator.harness.verifier_preview import (
     DEFAULT_MAX_PREVIEW_PAGES,
+    SUPPORTED_PREVIEW_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    PreviewUnavailableError,
     render_deliverable_preview,
 )
 
@@ -339,7 +342,12 @@ def test_validation_and_missing_renderer_errors(
     # Missing PDF renderers gives informative not_dispatched error.
     pdf = tmp_path / "doc.pdf"
     _write_multipage_pdf(pdf, num_pages=1)
-    monkeypatch.setattr(preview_mod.shutil, "which", lambda _name: None)
+    real_which = shutil.which
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name, *a, **kw: None if name in ("pdftoppm", "gs") else real_which(name, *a, **kw),
+    )
     no_pdf = render_deliverable_preview(pdf)
     assert not no_pdf.ok and no_pdf.not_dispatched is True
     assert "pdftoppm" in (no_pdf.error or "")
@@ -483,3 +491,282 @@ def test_native_resolution_crop_on_raster_and_single_page_pdf_plus_validation(
     assert seen_dpi == [str(preview_mod.CROP_PREVIEW_DPI)]
     assert _decode_size(cropped_pdf.images[0].data) == (850, 1100)
     assert "@200dpi" in cropped_pdf.summary
+
+
+def _generate_real_mp4(path: Path, *, duration_s: float = 6.0, with_audio: bool = True) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    argv = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size=640x360:rate=25:duration={duration_s}",
+    ]
+    if with_audio:
+        argv += [
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:sample_rate=44100:duration={duration_s}",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+        ]
+    argv += [
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(path),
+    ]
+    subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def test_video_extensions_timestamps_and_ffprobe_metadata_helpers() -> None:
+    assert VIDEO_EXTENSIONS == frozenset({".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"})
+    assert VIDEO_EXTENSIONS <= SUPPORTED_PREVIEW_EXTENSIONS
+
+    # Timestamp formatting handles minute rollovers cleanly (never T=00:60.0).
+    assert preview_mod._format_video_timestamp(0.0) == "T=00:00.0"
+    assert preview_mod._format_video_timestamp(1.23) == "T=00:01.2"
+    assert preview_mod._format_video_timestamp(59.96) == "T=01:00.0"
+    assert preview_mod._format_video_timestamp(65.4) == "T=01:05.4"
+    assert preview_mod._format_video_timestamp(-3.0) == "T=00:00.0"
+
+    # Evenly spaced 6-point sampling (5%, 22%, 40%, 58%, 76%, 94%) + short/zero fallbacks.
+    assert preview_mod._video_sample_timestamps(10.0) == (0.5, 2.2, 4.0, 5.8, 7.6, 9.4)
+    assert preview_mod._video_sample_timestamps(0.0) == (0.0,)
+    assert preview_mod._video_sample_timestamps(None) == (0.0,)
+    assert preview_mod._video_sample_timestamps(5.0, nb_frames=1) == (0.0,)
+    assert len(preview_mod._video_sample_timestamps(0.25)) == 2
+    assert len(preview_mod._video_sample_timestamps(0.4)) == 3
+
+    # ffprobe metadata summary: prefers real video stream over attached_pic, formats fractional fps.
+    dur, nbf, has_vid, text = preview_mod._summarize_ffprobe(
+        {
+            "format": {"duration": "12.500"},
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 500,
+                    "height": 500,
+                    "disposition": {"attached_pic": 1},
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "avg_frame_rate": "30000/1001",
+                    "nb_frames": "375",
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "sample_rate": "48000",
+                    "channels": 2,
+                },
+            ],
+        }
+    )
+    assert dur == pytest.approx(12.5)
+    assert nbf == 375
+    assert has_vid is True
+    assert text == "duration=12.50s, video=h264 1920x1080 29.97fps, audio=aac 48000Hz 2ch"
+
+    # Audio-only container reports has_video=False cleanly.
+    _d2, _n2, has_vid2, text2 = preview_mod._summarize_ffprobe(
+        {
+            "format": {"duration": "3.0"},
+            "streams": [
+                {"codec_type": "audio", "codec_name": "opus", "sample_rate": "48000", "channels": 1}
+            ],
+        }
+    )
+    assert has_vid2 is False
+    assert "video=none" in text2
+    assert "audio=opus 48000Hz 1ch" in text2
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed",
+)
+def test_real_video_preview_renders_2x3_timestamped_contact_sheet_and_ffprobe_metadata(
+    tmp_path: Path,
+) -> None:
+    clip = tmp_path / "demo.mp4"
+    _generate_real_mp4(clip, duration_s=6.0, with_audio=True)
+    before = _snapshot_dir(tmp_path)
+
+    # Default render_deliverable_preview on video produces 1 2x3 6-frame timestamped contact sheet.
+    res = render_deliverable_preview(clip)
+    assert res.ok is True, res.error
+    assert res.renderer == "ffmpeg+ffprobe"
+    assert res.total_pages == 6
+    assert res.rendered_pages == (1, 2, 3, 4, 5, 6)
+    assert len(res.images) == 1
+    w, h = _decode_size(res.images[0].data)
+    assert w > 0 and h > 0 and max(w, h) <= 1280
+    # Verify dark-navy timestamp badge rendered in cell 0 top-left.
+    with Image.open(io.BytesIO(base64.b64decode(res.images[0].data))) as pil:
+        px = pil.convert("RGB").getpixel((16, 16))
+        assert isinstance(px, tuple) and len(px) >= 3
+        assert px[0] < 60 and px[1] < 60 and px[2] < 80, f"expected dark badge pixel, got {px}"
+
+    assert "2x3 video contact-sheet" in res.summary
+    assert "Stream metadata:" in res.summary
+    assert "h264" in res.summary
+    assert "640x360" in res.summary
+    assert "25fps" in res.summary
+    assert "aac" in res.summary
+    assert "44100Hz" in res.summary
+    assert "2ch" in res.summary
+    assert "T=00:00.3" in res.summary
+    assert "T=00:05.6" in res.summary
+
+    # Single-frame full-res zoom + native-res crop.
+    frame2 = render_deliverable_preview(clip, pages=[2])
+    assert frame2.ok is True, frame2.error
+    assert len(frame2.images) == 1
+    assert _decode_size(frame2.images[0].data) == (640, 360)
+
+    cropped_frame2 = render_deliverable_preview(clip, pages=[2], crop=(0.0, 0.0, 0.5, 0.5))
+    assert cropped_frame2.ok is True, cropped_frame2.error
+    assert _decode_size(cropped_frame2.images[0].data) == (320, 180)
+    assert "crop=[0.00,0.00,0.50,0.50]" in cropped_frame2.summary
+
+    # Contact-sheet crop (pages omitted) works cleanly too.
+    cropped_sheet = render_deliverable_preview(clip, crop=(0.0, 0.0, 0.5, 0.5))
+    assert cropped_sheet.ok is True, cropped_sheet.error
+    assert len(cropped_sheet.images) == 1
+
+    # Out-of-range frame index fails cleanly with not_dispatched=True.
+    oor = render_deliverable_preview(clip, pages=[9])
+    assert oor.ok is False and oor.not_dispatched is True
+    assert "out of range" in (oor.error or "")
+
+    # Source video & workspace directory must be completely untouched.
+    assert _snapshot_dir(tmp_path) == before
+
+    # Single-frame / very short clip falls back cleanly to 1 frame at T=00:00.0.
+    short_clip = tmp_path / "short.mp4"
+    _generate_real_mp4(short_clip, duration_s=0.04, with_audio=False)
+    short_res = render_deliverable_preview(short_clip)
+    assert short_res.ok is True, short_res.error
+    assert short_res.rendered_pages == (1,)
+    assert "T=00:00.0" in short_res.summary
+    assert "audio=none" in short_res.summary
+
+
+def test_video_preview_missing_ffmpeg_or_ffprobe_sets_not_dispatched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "render.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+    before = _snapshot_dir(tmp_path)
+    real_which = shutil.which
+
+    # Missing ffmpeg -> PreviewUnavailableError -> not_dispatched=True.
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name, *a, **kw: None if name == "ffmpeg" else real_which(name, *a, **kw),
+    )
+    res_no_ffmpeg = render_deliverable_preview(clip)
+    assert res_no_ffmpeg.ok is False
+    assert res_no_ffmpeg.not_dispatched is True
+    assert "ffmpeg" in (res_no_ffmpeg.error or "")
+
+    with pytest.raises(PreviewUnavailableError, match="ffmpeg"):
+        preview_mod._render_video_preview(
+            clip,
+            tmp_root=tmp_path,
+            env={},
+            deadline=9_999_999_999.0,
+            max_edge=1280,
+            display_name="render.mp4",
+        )
+
+    # Missing ffprobe -> not_dispatched=True.
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name, *a, **kw: None if name == "ffprobe" else real_which(name, *a, **kw),
+    )
+    res_no_ffprobe = render_deliverable_preview(clip)
+    assert res_no_ffprobe.ok is False
+    assert res_no_ffprobe.not_dispatched is True
+    assert "ffprobe" in (res_no_ffprobe.error or "")
+
+    assert _snapshot_dir(tmp_path) == before
+
+
+def test_video_preview_timeout_kills_process_group_and_cleans_tempdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "hang.mkv"
+    clip.write_bytes(b"\x1a\x45\xdf\xa3fake-mkv")
+    terminated: list[tuple[int, bool]] = []
+    created_cwd: list[Path] = []
+    popen_kwargs_seen: list[dict[str, Any]] = []
+    real_which = shutil.which
+
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name, *a, **kw: (
+            f"/usr/bin/{name}" if name in ("ffmpeg", "ffprobe") else real_which(name, *a, **kw)
+        ),
+    )
+
+    class HangingProc:
+        pid = 515151
+        returncode: int | None = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            if timeout is not None and timeout <= 2.0 and terminated:
+                self.returncode = -9
+                return b"", b""
+            raise subprocess.TimeoutExpired(cmd="ffprobe", timeout=timeout or 1.0)
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.returncode = -9
+            return -9
+
+    def fake_popen(argv: list[str], **kwargs: Any) -> HangingProc:
+        del argv
+        popen_kwargs_seen.append(dict(kwargs))
+        created_cwd.append(Path(kwargs["cwd"]))
+        return HangingProc()
+
+    def fake_terminate(pid: int, *, force: bool = False) -> bool:
+        terminated.append((pid, force))
+        return True
+
+    monkeypatch.setattr(preview_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(preview_mod, "terminate_process_tree", fake_terminate)
+
+    result = render_deliverable_preview(clip, timeout_s=0.5)
+    assert result.ok is False
+    assert "Timed out" in (result.error or "")
+    assert (515151, True) in terminated
+    assert popen_kwargs_seen
+    if preview_mod.is_windows():
+        assert "creationflags" in popen_kwargs_seen[0]
+    else:
+        assert popen_kwargs_seen[0].get("start_new_session") is True
+    assert created_cwd and not created_cwd[0].exists()
