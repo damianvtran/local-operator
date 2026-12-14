@@ -544,6 +544,7 @@ def test_carry_filler_keeps_substantive_directives_starting_with_ack_words():
 
 
 def test_debris_rejects_harness_chrome_synthetic_prefixes_and_resume_nudges():
+    from local_operator.compaction.cutpoint import elision_notice_text
     from local_operator.harness.chrome_prompts import CONTINUATION_AFTER_COMPACTION
 
     synthetic = [
@@ -559,6 +560,7 @@ def test_debris_rejects_harness_chrome_synthetic_prefixes_and_resume_nudges():
             "[2 harness-injected message(s) (session state, subagent and peer "
             "deliveries) were also dropped; these were not authored by the user.]"
         ),
+        elision_notice_text(3, 1),
         (
             "Harness recovery notice: your last message arrived with no text and "
             "no tool calls, so there was nothing to act on\u2026"
@@ -575,6 +577,10 @@ def test_debris_rejects_harness_chrome_synthetic_prefixes_and_resume_nudges():
             "Continue the task from where you left off. Your session was restarted "
             "because it was parked on a tool-approval prompt."
         ),
+        (
+            "Continue the task from where you left off. Tool approvals are set to "
+            "auto globally on this machine \u2014 proceed without waiting."
+        ),
         "Continue from there; do not repeat completed steps or re-read the whole diff.",
         "Continue where you left off. Then, before ending this turn:",
         (
@@ -590,10 +596,15 @@ def test_debris_rejects_harness_chrome_synthetic_prefixes_and_resume_nudges():
             "Continue from where you left off."
         ),
     ]
-    carry = "".join(f"- Asks: {line}\n" for line in (*synthetic, *nudges))
-    carry += "- Asks: Keep the staged rollout plan for the Friday launch\n"
+    genuine_continuations = [
+        "Continue from there and ship the billing migration fix before Friday",
+        "Continue where you left off, but keep staging frozen until Monday",
+        "Continue the task from where you left off \u2014 switch port to 8443 in src/app.py",
+        "Keep the staged rollout plan for the Friday launch",
+    ]
+    carry = "".join(f"- Asks: {line}\n" for line in (*synthetic, *nudges, *genuine_continuations))
     rows = carry_rows(carry)
-    assert [row["body"] for row in rows] == ["Keep the staged rollout plan for the Friday launch"]
+    assert [row["body"] for row in rows] == list(reversed(genuine_continuations))
     assert rows.skipped == len(synthetic) + len(nudges)
 
     # Synthetic prefixes and chrome prompts are also refused in summary sections (floor=False).
@@ -611,18 +622,30 @@ def test_knowledge_rows_skips_markdown_tables_while_keeping_adjacent_prose():
         "| Redesign #22 | Implemented and reviewed |\n"
         "| AWS startup #23 | Waiting on DNS |\n"
         "Production rollout stays paused until staging smoke passes.\n"
+        "- Filter markdown separator tokens like |---| cleanly in memory_capture.py\n"
     )
     rows = extract("", summary)
     assert [row["body"] for row in rows] == [
         "Shipped the SES sender validation fix",
         "Production rollout stays paused until staging smoke passes.",
+        "Filter markdown separator tokens like |---| cleanly in memory_capture.py",
     ]
-    # A collapsed pipe table inside a bullet is also refused by _debris even when floor=False.
-    bullet_table = extract(
-        "",
-        "## Progress\n- | Workstream | Status | |---|---| | Redesign #22 | Done |",
-    )
-    assert list(bullet_table) == [] and bullet_table.skipped == 1
+    # Collapsed GFM tables (bare or label-prefixed, with spaces/extra dashes/alignment)
+    # inside a bullet are refused by _debris even when floor=False.
+    for collapsed in (
+        "| Workstream | Status | |---|---| | Redesign #22 | Done |",
+        "Status: | Workstream | Status | | --- | --- | | Redesign #22 | Done |",
+        "Summary: | Service | State | |------|------| | API | Green |",
+        "Table: | Col A | Col B | |:---|---:| | Foo | Bar |",
+    ):
+        bullet_table = extract("", f"## Progress\n- {collapsed}")
+        assert list(bullet_table) == [] and bullet_table.skipped == 1, collapsed
+
+    # Prose mentioning `|---|` also survives on the carry arm.
+    carry_prose = "Filter markdown separator tokens like |---| cleanly in memory_capture.py"
+    crows = carry_rows(f"- Asks: {carry_prose}\n")
+    assert [row["body"] for row in crows] == [carry_prose]
+    assert crows.skipped == 0
 
 
 @pytest.mark.asyncio

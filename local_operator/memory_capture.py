@@ -747,6 +747,10 @@ def _residue(body: str) -> list[str]:
 
 
 _CARRY_MD_TABLE_SEP_RE = re.compile(r"^\|?[\s:-]+\|[\s|:-]+$")
+# Collapsed multi-column GFM separator inside a single line (e.g. a summary table
+# flattened onto one line with spaces, extra dashes, or alignment colons). Paired
+# with a >=6 pipe count in _is_markdown_table so prose mentioning `|---|` survives.
+_COLLAPSED_MD_TABLE_SEP_RE = re.compile(r"\|\s*:?-{2,}:?\s*\|\s*:?-{2,}:?\s*\|")
 _CARRY_MD_HEADING_RE = re.compile(r"^#{1,6}\s")
 _CARRY_GUIDE_URI_RE = re.compile(r"\bguide://[a-z0-9_-]+\b", re.IGNORECASE)
 # Harness-minted recovery, continuation, and elision notices that can appear
@@ -754,18 +758,25 @@ _CARRY_GUIDE_URI_RE = re.compile(r"\bguide://[a-z0-9_-]+\b", re.IGNORECASE)
 # alone would miss a truncated tail) or in raw transcripts. Never factual memory.
 _HARNESS_SYNTHETIC_PREFIX_RE = re.compile(
     r"^(?:\[resume context\b|\[launch brief repeated:|"
-    r"\[\d+\s+harness-injected message\(s\)|"
+    r"\[\d+\s+(?:harness-injected message\(s\)|"
+    r"older user message\(s\) you wrote were dropped\b)|"
     r"harness (?:recovery notice|observation):|"
     r"\[system\] (?:your previous response was cut off mid-sentence|a tool call \())",
     re.IGNORECASE,
 )
 # Machine-generated restart/continuation nudges injected as user turns on
 # bulk-resume, transient connect failure, or reboot; carry-only so curated
-# summary headings are never affected.
+# summary headings are never affected. Bare continuation stems are anchored to
+# end-of-string or their exact synthetic follow-up tails so genuine operator
+# asks ("Continue from there and ship X") are never dropped.
 _CARRY_RESUME_NUDGE_RE = re.compile(
     r"^(?:\*{1,2})?(?:"
-    r"continue (?:the task )?from where (?:it|you) left off\b|"
-    r"continue (?:from there|where you left off)\b|"
+    r"continue (?:the task )?from where (?:it|you) left off"
+    r"(?:[\s.!]*\Z|\.\s*(?:your session was restarted\b|"
+    r"tool approvals are set to auto\b))|"
+    r"continue (?:from there|where you left off)"
+    r"(?:[\s.!]*\Z|[;.]\s*(?:do not repeat completed steps\b|"
+    r"then,\s*before ending this turn:))|"
     r"you stopped mid-workstream\b|"
     r"you were interrupted by a transient provider connection failure\b|"
     r"the machine rebooted and your session was interrupted\b"
@@ -791,7 +802,7 @@ def _is_markdown_table(stripped: str) -> bool:
     return (
         (stripped.startswith("|") and stripped.count("|") >= 2)
         or bool(_CARRY_MD_TABLE_SEP_RE.match(stripped))
-        or "|---|" in stripped
+        or (stripped.count("|") >= 6 and bool(_COLLAPSED_MD_TABLE_SEP_RE.search(stripped)))
     )
 
 
@@ -2150,9 +2161,14 @@ async def _session_tail(session: Any, *, tool_context: Any | None = None) -> str
     # Mirror Session._begin_memory_capture's suppression gate: skipped sessions
     # (subagent, agent-shell, temporary, harness-import) intentionally leave no
     # capture watermark, so without this guard recovery would fire on the next
-    # turn and capture their transcript into durable memory anyway.
+    # turn and capture their transcript into durable memory anyway. Offload the
+    # sidecar reads via to_thread alongside hint() to keep the event loop clear.
     session_dir = getattr(session._transcript, "directory", None)
-    if enabled["capture"] and marker is not None and not auto_capture_skipped(session_dir):
+    if (
+        enabled["capture"]
+        and marker is not None
+        and not await asyncio.to_thread(auto_capture_skipped, session_dir)
+    ):
         memory_hint = await asyncio.to_thread(hint, store, marker.id)
         if not memory_hint and getattr(session, "_memory_terminal", None) == (marker.id, "failed"):
             memory_hint = (
