@@ -482,8 +482,10 @@ REMOTE_PROMPT_KEY = "lop_remote_prompt"
 MACHINE_INPUT_KEY = "lop_machine_input"
 
 #: Deliverable extensions that unconditionally require visual image verification
-#: when mutated during a turn (explicitly excluding ``.html``/``.htm`` so HTML
-#: tasks without an open CDP browser never deadlock into ``INCONCLUSIVE``).
+#: when mutated during a turn. Kept a strict subset of
+#: :data:`local_operator.harness.verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS`
+#: (explicitly excluding ``.html``/``.htm``, ``.tiff``/``.tif``, and ``.key``)
+#: so unsupported preview formats never deadlock into ``INCONCLUSIVE``.
 STRICT_VISUAL_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".png",
@@ -492,14 +494,11 @@ STRICT_VISUAL_EXTENSIONS: frozenset[str] = frozenset(
         ".webp",
         ".gif",
         ".bmp",
-        ".tiff",
-        ".tif",
         ".svg",
         ".pdf",
         ".pptx",
         ".ppt",
         ".odp",
-        ".key",
         ".mp4",
         ".mov",
         ".mkv",
@@ -510,7 +509,8 @@ STRICT_VISUAL_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 #: Office document/spreadsheet extensions that require visual image verification
-#: ONLY when the user request context contains explicit visual/layout/chart cues.
+#: ONLY when the user request context contains explicit visual/layout/chart cues
+#: (strict subset of ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``).
 VISUAL_CUED_OFFICE_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".docx",
@@ -541,23 +541,41 @@ def _needs_visual_audit(
     *,
     request_text: str = "",
     has_final_screen: bool = False,
+    cwd: str | Path | None = None,
 ) -> bool:
     """Return True when mutated deliverables or desktop state warrant visual image verification.
 
-    Strictly excludes ``.html``/``.htm`` deliverables (so HTML tasks without an
-    open CDP browser never deadlock on ``required_modalities={"image"}``), and
-    gates Office docs/sheets (``.docx``/``.xlsx``/``.odt``/``.ods``) on explicit
-    visual/layout/chart cues in ``request_text``.
+    Strictly excludes ``.html``/``.htm`` and any extension unsupported by
+    ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``, gates Office docs/sheets
+    (``.docx``/``.doc``/``.odt``/``.xlsx``/``.xls``/``.ods``) on explicit
+    visual/layout/chart cues in ``request_text``, and when ``cwd`` is provided
+    skips deleted, non-regular, or empty (0-byte) files so ``git rm`` or
+    transient visual files never deadlock ``render_preview`` into ``INCONCLUSIVE``.
     """
     if has_final_screen:
         return True
+    base_dir = Path(cwd) if cwd else None
     has_office_deliverable = False
     for raw_path in mutated_files:
-        suffix = Path(str(raw_path)).suffix.lower()
+        raw_str = str(raw_path).strip()
+        if not raw_str:
+            continue
+        path_obj = Path(raw_str)
+        suffix = path_obj.suffix.lower()
+        if suffix not in STRICT_VISUAL_EXTENSIONS and suffix not in VISUAL_CUED_OFFICE_EXTENSIONS:
+            continue
+        if base_dir is not None:
+            resolved = path_obj.expanduser()
+            if not resolved.is_absolute():
+                resolved = base_dir / resolved
+            try:
+                if not resolved.is_file() or resolved.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
         if suffix in STRICT_VISUAL_EXTENSIONS:
             return True
-        if suffix in VISUAL_CUED_OFFICE_EXTENSIONS:
-            has_office_deliverable = True
+        has_office_deliverable = True
     if has_office_deliverable and _VISUAL_OFFICE_CUE_RE.search(request_text or "") is not None:
         return True
     return False
@@ -36554,6 +36572,7 @@ class Session:
                 mutated_files,
                 request_text=base_request_text,
                 has_final_screen=captured_final_screen is not None,
+                cwd=self._cwd or None,
             )
 
         required_modalities: frozenset[Modality] = (
@@ -36661,23 +36680,42 @@ class Session:
             if should_repair
             else ("inconclusive_verify" if should_unverified_check else None)
         )
+        # Filter Critic-cited UNMET images first so empty/invalid payloads are
+        # never forwarded or counted, and so a FAIL whose UNMET row cited an
+        # image (even without visual keywords in prose) marks ``is_visual_unmet``
+        # for Round-2 visual modality and effort preservation.
+        valid_unmet_images: tuple[ImageContent, ...] = (
+            tuple(
+                img
+                for img in (getattr(verdict, "unmet_images", ()) or ())
+                if isinstance(img, ImageContent) and bool((img.data or "").strip())
+            )[:2]
+            if should_repair
+            else ()
+        )
+        valid_final_screen: ImageContent | None = (
+            captured_final_screen
+            if isinstance(captured_final_screen, ImageContent)
+            and bool((captured_final_screen.data or "").strip())
+            else None
+        )
         is_visual_unmet = bool(
-            should_repair and is_visual_unmet_finding(verdict.findings, unmet_items)
+            should_repair
+            and (bool(valid_unmet_images) or is_visual_unmet_finding(verdict.findings, unmet_items))
         )
 
-        # Evidence-carrying warm repair: forward up to 2 Critic-cited UNMET
-        # rendered/cropped/browser images directly to the repairing parent turn;
-        # otherwise fall back to ``captured_final_screen`` ONLY when
-        # ``is_visual_unmet`` and a desktop frame was already captured.
+        # Evidence-carrying warm repair: forward up to 2 valid Critic-cited
+        # UNMET rendered/cropped/browser images directly to the repairing
+        # parent turn; otherwise fall back to ``valid_final_screen`` ONLY when
+        # ``is_visual_unmet`` and a non-empty desktop frame was already captured.
         attached_unmet_images: tuple[ImageContent, ...] = ()
         repair_images: list[ImageContent] = []
         if should_repair and can_send_images:
-            raw_unmet_images = tuple(getattr(verdict, "unmet_images", ()) or ())[:2]
-            if raw_unmet_images:
-                attached_unmet_images = raw_unmet_images
-                repair_images.extend(raw_unmet_images)
-            elif is_visual_unmet and captured_final_screen is not None:
-                repair_images.append(captured_final_screen)
+            if valid_unmet_images:
+                attached_unmet_images = valid_unmet_images
+                repair_images.extend(valid_unmet_images)
+            elif is_visual_unmet and valid_final_screen is not None:
+                repair_images.append(valid_final_screen)
 
         verdict_record: dict[str, Any] = {
             "round": round_num,

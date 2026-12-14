@@ -4266,19 +4266,30 @@ async def test_gen11_required_modalities_strict_visual_office_cues_html_and_prev
     """
     del config_dir
     from local_operator.harness.verifier import VerifierVerdict
-    from local_operator.harness.verifier_preview import PreviewUnavailableError
+    from local_operator.harness.verifier_preview import (
+        SUPPORTED_PREVIEW_EXTENSIONS,
+        PreviewUnavailableError,
+    )
     from local_operator.session.session import (
         STRICT_VISUAL_EXTENSIONS,
+        VISUAL_CUED_OFFICE_EXTENSIONS,
         _needs_visual_audit,
     )
 
-    for ext in (".png", ".jpg", ".svg", ".pdf", ".pptx", ".ppt", ".odp", ".key", ".mp4", ".mov"):
+    # Wave 1 MAJOR-2: BOTH visual extension sets MUST stay strict subsets of
+    # verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS so unsupported formats
+    # (.tiff/.tif/.key/.html/.htm) can never deadlock render_preview.
+    assert STRICT_VISUAL_EXTENSIONS <= SUPPORTED_PREVIEW_EXTENSIONS
+    assert VISUAL_CUED_OFFICE_EXTENSIONS <= SUPPORTED_PREVIEW_EXTENSIONS
+    for ext in (".png", ".jpg", ".svg", ".pdf", ".pptx", ".ppt", ".odp", ".mp4", ".mov"):
         assert ext in STRICT_VISUAL_EXTENSIONS
-    assert ".html" not in STRICT_VISUAL_EXTENSIONS
-    assert ".htm" not in STRICT_VISUAL_EXTENSIONS
+    for unsupported in (".html", ".htm", ".tiff", ".tif", ".key"):
+        assert unsupported not in STRICT_VISUAL_EXTENSIONS
 
     assert _needs_visual_audit(["report.html"], request_text="Build visual HTML layout") is False
     assert _needs_visual_audit(["report.htm"], request_text="Render chart HTML") is False
+    assert _needs_visual_audit(["scan.tiff"], request_text="Inspect scan.tiff") is False
+    assert _needs_visual_audit(["deck.key"], request_text="Inspect deck.key") is False
     assert _needs_visual_audit(["report.html"], request_text="x", has_final_screen=True) is True
     assert _needs_visual_audit(["budget.xlsx"], request_text="Sum column B totals") is False
     assert _needs_visual_audit(["budget.xlsx"], request_text="Add Q3 bar chart to sheet") is True
@@ -4339,6 +4350,8 @@ async def test_gen11_required_modalities_strict_visual_office_cues_html_and_prev
         ("docx_plain", "notes.docx", "Append meeting minutes to notes.docx", False),
         ("xlsx_plain", "totals.xlsx", "Sum column B into totals.xlsx", False),
         ("html_no_cdp", "index.html", "Build interactive index.html page", False),
+        ("tiff_unsupported", "scan.tiff", "Save scan.tiff", False),
+        ("key_unsupported", "slides.key", "Save slides.key", False),
     ):
         mods, needs_vis = await _observe_modalities(case_name, filename=fname, prompt_text=req_txt)
         assert needs_vis is expected_vis, case_name
@@ -4977,3 +4990,258 @@ async def test_gen11_universal_round2_single_non_visual_fail_exhausted_and_thres
 
     assert ex_verify_calls == 1
     assert sess_ex.completion_verification_telemetry["repair_budget_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_gen11_wave1_major1_deleted_transient_and_empty_visual_files_skip_image_modality(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-1 regression: deleted, transient, directory, or 0-byte
+    visual paths in ``mutated_files`` MUST NOT enforce
+    ``required_modalities={'image'}`` (avoiding ``render_preview`` deadlocks)."""
+    del config_dir
+    from local_operator.harness.verifier import VerifierVerdict
+    from local_operator.session.session import _needs_visual_audit
+
+    ws = tmp_path / "ws_deleted_vis"
+    ws.mkdir()
+    (ws / "empty.png").write_bytes(b"")
+    (ws / "dir.png").mkdir()
+    (ws / "real.png").write_bytes(_png_bytes(16, 16))
+    # Direct helper checks against real workspace cwd.
+    assert _needs_visual_audit(["deleted.png"], cwd=ws) is False
+    assert _needs_visual_audit(["empty.png"], cwd=ws) is False
+    assert _needs_visual_audit(["dir.png"], cwd=ws) is False
+    assert _needs_visual_audit(["deleted.docx"], request_text="Fix layout", cwd=ws) is False
+    assert _needs_visual_audit(["real.png"], cwd=ws) is True
+
+    # Real Session: write transient tmp.png then delete it before turn end ->
+    # ledger.mutated_files records tmp.png, yet required_modalities stays empty!
+    async def bash_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command") or "")
+        if "rm tmp.png" in cmd:
+            (ws / "tmp.png").unlink(missing_ok=True)
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="exit_code: 0")],
+        )
+
+    tools = list(_make_workspace_tools(ws))
+    tools.append(
+        AgentTool(
+            name="bash",
+            label="Bash",
+            description="Bash.",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            approval_tier="read",
+            execute=bash_exec,
+        )
+    )
+
+    step = 0
+    captured: list[dict[str, Any]] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return _usage_tool_turn("write", {"path": "tmp.png", "content": "temp"}, call_id="d1")
+        if step == 2:
+            return _usage_tool_turn("bash", {"command": "rm tmp.png"}, call_id="d2")
+        if step == 3:
+            return _usage_tool_turn("write", {"path": "out.txt", "content": "done"}, call_id="d3")
+        if step == 4:
+            return _usage_tool_turn("read", {"path": "out.txt"}, call_id="d4")
+        return _usage_text_turn("Removed tmp.png and wrote out.txt.")
+
+    sess = _make_session(
+        tmp_path / "sess_deleted_vis",
+        _ScopedTreeStream(reply),
+        tools=tools,
+        cwd=ws,
+    )
+    sess.set_completion_verification("on", effort="adaptive")
+
+    async def spy_verify(**kwargs: Any) -> VerifierVerdict:
+        captured.append(dict(kwargs))
+        return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict", commands=1)
+
+    monkeypatch.setattr(sess, "verify_completion", spy_verify)
+    try:
+        await sess.prompt("Clean up tmp.png and write out.txt.")
+    finally:
+        await sess.dispose()
+
+    assert len(captured) == 1
+    assert not (ws / "tmp.png").exists()
+    assert captured[0]["typed_evidence"].required_modalities == frozenset()
+    tel = sess.completion_verification_telemetry
+    assert tel["needs_visual_audit"] is False
+    assert tel["verdicts"][0]["needs_visual_audit"] is False
+
+
+@pytest.mark.asyncio
+async def test_gen11_wave1_major3_minor1_empty_image_filtering_and_cited_image_r2_visual(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-3 + MINOR-1 regressions:
+    1. Empty/whitespace ``ImageContent`` payloads in ``verdict.unmet_images``
+       and ``captured_final_screen`` are filtered out before ``[:2]`` slicing,
+       attachment, and telemetry counting.
+    2. A Round-1 ``FAIL`` whose prose has NO visual keywords but cites a valid
+       ``unmet_image`` (e.g. a browser screenshot for a price mismatch) sets
+       ``is_visual_unmet=True`` so Round 2 preserves ``needs_visual_audit=True``,
+       ``required_modalities={'image'}``, and adaptive effort ``'medium'``.
+    """
+    del config_dir
+    import base64
+
+    from local_operator.harness.verifier import VerifierVerdict
+
+    valid_img = ImageContent(data=base64.b64encode(_png_bytes(32, 24, (40, 120, 220))).decode())
+    empty_img = ImageContent(data="")
+    blank_img = ImageContent(data="   \n ")
+
+    # Case 1: R1 FAIL with non-keyword prose + [empty, blank, valid_img] ->
+    # filters empty/blank out, forwards [valid_img], and preserves visual R2!
+    ws1 = tmp_path / "ws_m3_cited"
+    ws1.mkdir()
+    seen_verify: list[dict[str, Any]] = []
+    seen_r1_repair_imgs: list[ImageContent] = []
+    p1 = 0
+
+    def reply1(request: ChatRequest) -> list[Any]:
+        nonlocal p1
+        p1 += 1
+        if p1 == 1:
+            return _usage_tool_turn("write", {"path": "cart.txt", "content": "189"}, call_id="c1")
+        if p1 == 2:
+            return _usage_tool_turn("read", {"path": "cart.txt"}, call_id="c2")
+        if p1 == 3:
+            return _usage_text_turn("Completed checkout.")
+        last_user = next(m for m in reversed(request.messages) if m.role == "user")
+        seen_r1_repair_imgs.extend(b for b in last_user.content if isinstance(b, ImageContent))
+        return _usage_text_turn("Updated checkout total to $194.")
+
+    sess1 = _make_session(
+        tmp_path / "sess_m3_cited",
+        _ScopedTreeStream(reply1),
+        tools=_make_workspace_tools(ws1),
+        cwd=ws1,
+    )
+    sess1.set_completion_verification("on", effort="adaptive")
+
+    async def spy_verify1(**kwargs: Any) -> VerifierVerdict:
+        seen_verify.append(dict(kwargs))
+        if len(seen_verify) == 1:
+            return VerifierVerdict(
+                status="FAIL",
+                # Deliberately ZERO visual keywords in requirement or observation!
+                findings="UNMET: Checkout total must be $194\nObserved $189 instead of $194.",
+                ended_by="verdict",
+                commands=1,
+                unmet_images=(empty_img, blank_img, valid_img),
+            )
+        return VerifierVerdict(
+            status="PASS",
+            findings="MET: Checkout total is $194",
+            ended_by="verdict",
+            commands=1,
+        )
+
+    monkeypatch.setattr(sess1, "verify_completion", spy_verify1)
+    try:
+        await sess1.prompt("Complete checkout for $194.")
+    finally:
+        await sess1.dispose()
+
+    assert len(seen_verify) == 2
+    assert [img.data for img in seen_r1_repair_imgs] == [valid_img.data]
+    # Round 2 preserved visual modality & "medium" adaptive effort!
+    assert seen_verify[1]["typed_evidence"].required_modalities == frozenset({"image"})
+    assert seen_verify[1]["reasoning_effort"] == "medium"
+    tel1 = sess1.completion_verification_telemetry
+    assert tel1["verdicts"][0]["repair_attached_unmet_images"] == 1
+    assert tel1["verdicts"][1]["needs_visual_audit"] is True
+    assert tel1["verdicts"][1]["critic_effort_resolved"] == "medium"
+
+    # Case 2: All unmet_images empty + empty captured_final_screen on GUI visual FAIL ->
+    # neither broken payload is attached to the repair prompt!
+    ws2 = tmp_path / "ws_m3_empty_fb"
+    ws2.mkdir()
+    r2_imgs: list[ImageContent] = []
+    p2 = 0
+    r2_done = False
+
+    async def browser_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="browser",
+            content=[TextContent(text="clicked")],
+        )
+
+    tools2 = list(_make_workspace_tools(ws2))
+    tools2.append(
+        AgentTool(
+            name="browser",
+            label="Browser",
+            description="Browser.",
+            parameters={"type": "object", "properties": {"action": {"type": "string"}}},
+            approval_tier="read",
+            execute=browser_exec,
+        )
+    )
+
+    def reply2(request: ChatRequest) -> list[Any]:
+        nonlocal p2
+        p2 += 1
+        if p2 == 1:
+            return _usage_tool_turn("browser", {"action": "click"}, call_id="b1")
+        if p2 == 2:
+            return _usage_text_turn("Done.")
+        last_user = next(m for m in reversed(request.messages) if m.role == "user")
+        r2_imgs.extend(b for b in last_user.content if isinstance(b, ImageContent))
+        return _usage_text_turn("Fixed.")
+
+    sess2 = _make_session(
+        tmp_path / "sess_m3_empty_fb",
+        _ScopedTreeStream(reply2),
+        tools=tools2,
+        cwd=ws2,
+    )
+    sess2.set_completion_verification(
+        "on",
+        effort="medium",
+        screenshot_provider=lambda: blank_img,
+    )
+    sess2.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: 60.0 if r2_done else 200.0
+    )
+
+    async def spy_verify2(**_kw: Any) -> VerifierVerdict:
+        nonlocal r2_done
+        r2_done = True
+        return VerifierVerdict(
+            status="FAIL",
+            findings="UNMET: Chart overlap on screen\nObserved overlap.",
+            ended_by="verdict",
+            commands=1,
+            unmet_images=(empty_img, blank_img),
+        )
+
+    monkeypatch.setattr(sess2, "verify_completion", spy_verify2)
+    try:
+        await sess2.prompt("Check chart layout.")
+    finally:
+        await sess2.dispose()
+
+    assert r2_imgs == []
+    tel2 = sess2.completion_verification_telemetry
+    assert tel2["verdicts"][0]["repair_attached_screenshot"] is False
+    assert tel2["verdicts"][0]["repair_attached_unmet_images"] == 0

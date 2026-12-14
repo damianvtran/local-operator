@@ -2757,12 +2757,13 @@ async def run_guest_worker(
                     for row in core_verdicts
                     if row.get("critic_effort_resolved")
                 ]
-            core_needs_visual_audit = bool(
-                core_cv_telemetry.get(
-                    "needs_visual_audit",
-                    any(bool(row.get("needs_visual_audit")) for row in core_verdicts),
+            raw_needs_visual_audit = core_cv_telemetry.get("needs_visual_audit")
+            if isinstance(raw_needs_visual_audit, bool):
+                core_needs_visual_audit = raw_needs_visual_audit
+            else:
+                core_needs_visual_audit = any(
+                    bool(row.get("needs_visual_audit")) for row in core_verdicts
                 )
-            )
             raw_attached_unmet_images = core_cv_telemetry.get("repair_attached_unmet_images")
             if isinstance(raw_attached_unmet_images, int) and not isinstance(
                 raw_attached_unmet_images, bool

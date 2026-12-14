@@ -6576,3 +6576,40 @@ class TestMatchedEvaluationHooks:
             assert (
                 target["completion_verification_verdicts"][0]["repair_attached_unmet_images"] == 2
             )
+
+        # Wave 1 MINOR-2: explicit top-level ``needs_visual_audit: None`` falls
+        # back to ``core_verdicts`` instead of coercing ``None`` to ``False``.
+        fake_none = FakeSession(on_prompt=on_prompt)
+        fake_none.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "effort": "adaptive",
+            "triggered": True,
+            "needs_visual_audit": None,
+            "verdicts": [
+                {
+                    "round": 1,
+                    "status": "PASS",
+                    "needs_visual_audit": True,
+                    "critic_effort_resolved": "inherit",
+                    "repair_attached_unmet_images": 0,
+                }
+            ],
+        }
+
+        @asynccontextmanager
+        async def opener_none(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_none
+
+        cfg_none = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Render report.pdf",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g11_none"),
+                "config_dir": str(tmp_path / "cfg_g11_none"),
+            }
+        )
+        outcome_none = await run_guest_worker(cfg_none, session_opener=opener_none)
+        assert outcome_none["completion_verification_needs_visual_audit"] is True
