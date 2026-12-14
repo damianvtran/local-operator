@@ -3611,7 +3611,18 @@ async def _check_tool_call(
                     rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
                     risk="high",
                 )
-    elif tool_name == "browser":
+    elif tool_name in FILE_DESTINATION_TOOLS:
+        verdict = evidence_write_verdict(tool_name, args, ctx)
+        if verdict is not None:
+            targets = _targets_text(verdict)
+            _journal(DANGEROUS_DELETE_RULE, "critical", "block", 0.0, targets)
+            return GuardOutcome(
+                blocked=True,
+                text=_critical_text(verdict),
+                rule=DANGEROUS_DELETE_RULE,
+                risk="critical",
+            )
+    if tool_name == "browser":
         if isinstance(args, Mapping):
             action = str(args.get("action") or "").strip().lower()
             if action in _BROWSER_CLICK_GUARD_ACTIONS:
@@ -3668,17 +3679,6 @@ async def _check_tool_call(
                                 rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
                                 risk="high",
                             )
-    elif tool_name in FILE_DESTINATION_TOOLS:
-        verdict = evidence_write_verdict(tool_name, args, ctx)
-        if verdict is not None:
-            targets = _targets_text(verdict)
-            _journal(DANGEROUS_DELETE_RULE, "critical", "block", 0.0, targets)
-            return GuardOutcome(
-                blocked=True,
-                text=_critical_text(verdict),
-                rule=DANGEROUS_DELETE_RULE,
-                risk="critical",
-            )
     if tool_name != "bash":
         # After the evidence refusal (CRITICAL wins) and before user rules. Not
         # gated on ``settings.enabled``: like dangerous-delete it is built in.
