@@ -57806,6 +57806,10 @@ class OperatorApp(App[None]):
                 return True
             session = self._session
             if session is not None:
+                # Reconcile immediately when this TUI owns the live Session in-process.
+                # Attached viewers have no local Session (nor an ``aida_attended`` hook);
+                # ``onboarding.greet`` already updated ``onboarding.json``, which the
+                # owning runtime's ``ServingSessionHandle.tick_aida_triggers`` picks up.
                 reconcile: Any = getattr(session, "_aida_reconcile_now", None)
                 if callable(reconcile):
                     try:
@@ -57814,13 +57818,6 @@ class OperatorApp(App[None]):
                             await result
                     except Exception:  # noqa: BLE001
                         logger.debug("aida: in-place reconcile failed", exc_info=True)
-                else:
-                    attended: Any = getattr(session, "aida_attended", None)
-                    if callable(attended):
-                        try:
-                            attended()
-                        except Exception:  # noqa: BLE001
-                            logger.debug("aida: in-place attended doorbell failed", exc_info=True)
                 self._maybe_start_aida_waking_indicator(session)
             else:
                 self._announce_aida_waking_outcome(outcome, name)
