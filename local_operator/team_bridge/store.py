@@ -4476,6 +4476,7 @@ class Store:
         *,
         in_reply_to_message_id: str,
         designated_session: str,
+        allow_read_in_session: bool = True,
     ) -> dict[str, str] | None:
         """Exact reply destination under one read snapshot; never create/migrate.
 
@@ -4483,7 +4484,9 @@ class Store:
         requires uniqueness BEFORE checking redundant reservation bindings, so
         a second damaged/stale candidate cannot silently select a destination.
         A completed turn or an in-session read consumes delivery, not admission.
-        Every other retirement revokes this proof.
+        Every other retirement revokes this proof. At dispatch the caller can
+        exclude read-settled rows without proven placement, under this SAME
+        snapshot (a pending row can settle while the tool awaits hub I/O).
         No body, labels, or mutable delivery state escapes this lookup.
         """
         if not designated_session or owner.enrollment_generation <= 0:
@@ -4574,7 +4577,7 @@ class Store:
             # A full read retires the follow-up turn to avoid a double wake, but
             # the reading session can still answer under the same live fences.
             if row["state"] == "retired":
-                if row["terminal_code"] != "read_in_session":
+                if not allow_read_in_session or row["terminal_code"] != "read_in_session":
                     return None
             elif row["state"] not in ("pending", "claimed", "completed", "deferred"):
                 return None
@@ -5955,6 +5958,7 @@ class Store:
         conversation_id: str,
         read_bodies: Mapping[str, str],
         now: float,
+        already_read: set[str] | None = None,
     ) -> list[str]:
         """Retire reservations whose screened body ``session_id`` just read itself.
 
@@ -5980,8 +5984,9 @@ class Store:
           completes normally and this call is a no-op, and if this wins first the
           turn's claim finds nothing pending. ``deferred`` rows stay the digest's.
 
-        Returns the message ids settled (usually none). Read-only probe first, so
-        the common history read with no reservation takes no write lock.
+        Returns only newly settled ids. The read-only probe can also report
+        exact re-reads via ``already_read``: a fresh runtime can recover the
+        thread without rewriting the row, counting another settle or waking.
         """
 
         wanted = {mid: digest for mid, digest in read_bodies.items() if mid and digest}
@@ -6010,10 +6015,11 @@ class Store:
             )
 
         select = (
-            "SELECT 1 FROM body_reservations WHERE owner_key = ? AND credential_id = ? "
+            "SELECT state FROM body_reservations WHERE owner_key = ? AND credential_id = ? "
             "AND enrollment_generation = ? AND conversation_id = ? AND message_id = ? "
             "AND body_sha256 = ? AND card_posted_at IS NOT NULL AND {serving}"
-            "AND (state = 'pending' OR {expired}) LIMIT 1"
+            "AND (state = 'pending' OR {expired} "
+            "OR (state = 'retired' AND terminal_code = 'read_in_session')) LIMIT 1"
         )
         with self._connect_readonly() as probe:
             if probe is None or not has_card_column(probe):
@@ -6021,8 +6027,9 @@ class Store:
             if self._live_generation(probe, owner) != owner.enrollment_generation:
                 return []
             probe_sql = select.format(serving=serving_predicate(probe), expired=expired_arm(probe))
-            if not any(
-                probe.execute(
+            needs_write = False
+            for message_id, digest in wanted.items():
+                row = probe.execute(
                     probe_sql,
                     (
                         _owner_key(owner),
@@ -6035,8 +6042,14 @@ class Store:
                         moment,
                     ),
                 ).fetchone()
-                for message_id, digest in wanted.items()
-            ):
+                if row is None:
+                    continue
+                if row["state"] == "retired":
+                    if already_read is not None:
+                        already_read.add(message_id)
+                else:
+                    needs_write = True
+            if not needs_write:
                 return []
 
         settled: list[str] = []

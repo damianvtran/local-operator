@@ -48,7 +48,6 @@ from local_operator.team_bridge.store import (
     state_db_path,
 )
 from local_operator.team_bridge.tool import BridgeRuntime, body_digest, execute_bridge
-from local_operator.team_bridge.types import ConversationFeedRef
 from tests.unit.team_bridge.test_channel_own_body_readback import CONV, THEM, FakeHub
 
 SESSION = "sess_1"
@@ -460,9 +459,31 @@ class _ReplyHub(FakeHub):
     def __init__(self) -> None:
         super().__init__()
         self.sent: list[tuple[str, str, str | None]] = []
+        self.kind = "channel"
 
     async def conversation(self, conversation_id: str, **_: Any) -> dict[str, str]:
-        return {"kind": "channel"}
+        return {"id": conversation_id, "kind": self.kind}
+
+    async def conversation_messages(self, conversation_id: str, **kwargs: Any) -> dict[str, Any]:
+        page = await super().conversation_messages(conversation_id, **kwargs)
+        page["messages"] = [r for r in page["messages"] if not r.get("thread_root_id")]
+        return page
+
+    async def conversation_replies(
+        self, conversation_id: str, message_id: str, **kwargs: Any
+    ) -> Any:
+        page = await super().conversation_replies(conversation_id, message_id, **kwargs)
+        page["replies"] = [
+            self._view(r) for r in self.rows if r.get("thread_root_id") == message_id
+        ]
+        return page
+
+    async def directory_cached_read(self, *_: Any, **__: Any) -> tuple[dict[str, Any], bool]:
+        agent = {"endpoint_id": "bep_peer", "state": "active"}
+        return {"members": [{"account_id": THEM, "agent": agent}]}, True
+
+    async def create_conversation(self, *_: Any, **__: Any) -> dict[str, str]:
+        return {"id": CONV, "kind": self.kind}
 
     async def conversation_send(self, conversation_id: str, *, text: str, **kwargs: Any) -> Any:
         # Count only dispatches that passed the real pre-HTTP guard.
@@ -471,39 +492,47 @@ class _ReplyHub(FakeHub):
         return result
 
 
-async def _reply(runtime: BridgeRuntime, message: str, channel: str = CONV) -> dict[str, Any]:
-    runtime.bridge_input_presented = True
+async def _reply(
+    runtime: BridgeRuntime, message: str, channel: str = CONV, *, root: str = ""
+) -> dict[str, Any]:
     return await execute_bridge(
         runtime,
         {
             "op": "channel_post",
             "channel_id": channel,
             "in_reply_to_message_id": message,
+            **({"thread_root_id": root} if root else {}),
             "body": "2",
         },
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("op", ["channel_thread", "channel_history"])
+@pytest.mark.parametrize(
+    "op,continuation,kind",
+    [
+        ("channel_history", False, "channel"),
+        ("channel_thread", False, "channel"),
+        ("channel_thread", True, "channel"),
+        ("channel_thread", True, "group"),
+        ("channel_history", False, "dm"),
+    ],
+)
 async def test_exact_reply_after_read_stays_in_thread_without_another_turn(
-    tmp_path: Path, op: str
+    tmp_path: Path, op: str, continuation: bool, kind: str
 ) -> None:
     hub, store = _ReplyHub(), _store(tmp_path)
+    hub.kind = kind
     runtime = _runtime(hub, tmp_path)
-    # Cover both a root whose placement the hub must resolve and a continuation
-    # whose exact inbound id is NOT the thread root.
-    root = hub.add(THEM, "0") if op == "channel_history" else None
+    # No body turn ran: the read itself must establish placement, including
+    # when the only admitted body on the page is a reply to an unread root.
+    root = hub.add(THEM, "0") if continuation else None
     message = _admit(hub, store, "1", seq=len(hub.rows) + 1)
     if root:
         hub.rows[-1]["thread_root_id"] = root
-    runtime.note_presented(
-        ConversationFeedRef(
-            CONV, message, len(hub.rows), True, thread_root_id=root, thread_root_known=bool(root)
-        )
-    )
     assert _pending(store) is not None
-    await _read(runtime, op, message)
+    await _read(runtime, op, root or message)
+    assert not runtime.bridge_input_presented
     settled = _row(store, message)
     assert (settled["state"], settled["terminal_code"]) == ("retired", "read_in_session")
 
@@ -511,7 +540,125 @@ async def test_exact_reply_after_read_stays_in_thread_without_another_turn(
     assert _row(store, message) == settled
     assert await _open_body_turn(tmp_path, {}) == (False, None)
     assert (posted.get("code"), posted["ok"], len(hub.sent)) == (None, True, 1)
-    assert hub.sent == [(CONV, SESSION, root or message)]
+    assert hub.sent == [(CONV, SESSION, None if kind == "dm" else root or message)]
+    assert "warning" not in posted
+
+
+@pytest.mark.asyncio
+async def test_interleaved_reads_keep_each_exact_thread_and_reject_a_swap(tmp_path: Path) -> None:
+    hub, store = _ReplyHub(), _store(tmp_path)
+    runtime = _runtime(hub, tmp_path)
+    runtime.bridge_input_presented = True  # other bridge input already arrived this run
+    first = _admit(hub, store, "1", seq=1)
+    root = hub.add(THEM, "0")
+    reply = _admit(hub, store, "3", seq=3)
+    hub.rows[-1]["thread_root_id"] = root
+    await _read(runtime, "channel_history", first)
+    assert _row(store, reply)["state"] == "pending"
+    await _read(runtime, "channel_thread", root)
+    assert not (await _reply(runtime, reply, root=first))["ok"]
+    assert not (await _reply(runtime, first, root=root))["ok"]
+    assert hub.sent == []
+    assert (await _reply(runtime, first))["ok"]
+    assert (await _reply(runtime, reply))["ok"]
+    assert hub.sent == [(CONV, SESSION, first), (CONV, SESSION, root)]
+    assert await _open_body_turn(tmp_path, {}) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_reread_recovers_only_verified_placement_without_waking(tmp_path: Path) -> None:
+    hub, store = _ReplyHub(), _store(tmp_path)
+    root = hub.add(THEM, "0")
+    message = _admit(hub, store, "1", seq=2)
+    hub.rows[-1]["thread_root_id"] = root
+    await _read(_runtime(hub, tmp_path), "channel_thread", root)
+    settled = _row(store, message)
+    assert settled["terminal_code"] == "read_in_session"
+
+    fresh = _runtime(hub, tmp_path)
+    assert not (await _reply(fresh, message))["ok"]
+    assert not (await _reply(fresh, message, root=root))["ok"]
+    hub.texts[message] = "3"
+    await _read(fresh, "channel_thread", root)
+    assert not (await _reply(fresh, message))["ok"]
+    hub.texts[message] = "1"
+    await _read(fresh, "channel_thread", root)
+    hub.kind = "unknown"
+    assert not (await _reply(fresh, message))["ok"]
+    assert not (await _reply(fresh, message, root=root))["ok"]
+    assert hub.sent == []
+    hub.kind = "channel"
+    assert (await _reply(fresh, message, root=root))["ok"]
+    assert hub.sent == [(CONV, SESSION, root)]
+    assert _row(store, message) == settled
+    assert await _open_body_turn(tmp_path, {}) == (False, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["foreign", "wrong_root", "nested", "missing", "conflict", "duplicate"]
+)
+async def test_a_malformed_thread_cannot_place_a_read_reply(tmp_path: Path, fault: str) -> None:
+    class Malformed(_ReplyHub):
+        async def conversation_replies(self, *args: Any, **kwargs: Any) -> Any:
+            page = await super().conversation_replies(*args, **kwargs)
+            if fault == "foreign":
+                page["root"]["conversation_id"] = OTHER_CONV
+            elif fault == "wrong_root":
+                page["root"]["id"] = other
+            elif fault == "nested":
+                page["root"]["thread_root_id"] = other
+            elif fault == "missing":
+                page["replies"][0].pop("thread_root_id")
+            elif fault == "conflict":
+                page["replies"][0]["thread_root_id"] = other
+            else:
+                page["replies"].append(dict(page["replies"][0]))
+            return page
+
+    hub, store = Malformed(), _store(tmp_path)
+    runtime = _runtime(hub, tmp_path)
+    root, other = hub.add(THEM, "0"), hub.add(THEM, "1")
+    message = _admit(hub, store, "3", seq=3)
+    hub.rows[-1]["thread_root_id"] = root
+    await _read(runtime, "channel_thread", root)
+    assert _row(store, message)["terminal_code"] == "read_in_session"
+    assert not (await _reply(runtime, message))["ok"]
+    assert not (await _reply(runtime, message, root=root))["ok"]
+    assert hub.sent == []
+
+
+@pytest.mark.asyncio
+async def test_read_dm_cannot_be_redirected_by_the_direct_op(tmp_path: Path) -> None:
+    hub, store = _ReplyHub(), _store(tmp_path)
+    hub.kind = "dm"
+    runtime = _runtime(hub, tmp_path)
+    message = _admit(hub, store, "1", seq=1)
+    other = hub.add(THEM, "0")
+    await _read(runtime, "channel_history", message)
+    args = {"op": "dm", "endpoint_id": "bep_peer", "body": "2", "in_reply_to_message_id": message}
+    assert not (await execute_bridge(runtime, {**args, "thread_root_id": other}))["ok"]
+    assert (await execute_bridge(runtime, args))["ok"]
+    assert hub.sent == [(CONV, SESSION, None)]
+
+
+@pytest.mark.asyncio
+async def test_pending_reply_cannot_use_a_stale_fallback_when_read_during_send(
+    tmp_path: Path,
+) -> None:
+    class ReadingHub(_ReplyHub):
+        async def conversation_send(self, conversation_id: str, *, text: str, **kwargs: Any) -> Any:
+            await _read(runtime, "channel_history", message)
+            return await super().conversation_send(conversation_id, text=text, **kwargs)
+
+    hub, store = ReadingHub(), _store(tmp_path)
+    runtime = _runtime(hub, tmp_path)
+    message = _admit(hub, store, "1", seq=1)
+    assert (await _reply(runtime, message))["code"] == "reply_binding_unavailable"
+    assert _row(store, message)["terminal_code"] == "read_in_session"
+    assert hub.sent == []
+    assert (await _reply(runtime, message))["ok"]
+    assert hub.sent == [(CONV, SESSION, message)]
 
 
 @pytest.mark.asyncio
@@ -541,7 +688,10 @@ async def test_read_still_requires_a_unique_current_destination(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_revoking_a_read_at_final_dispatch_still_blocks_the_reply(tmp_path: Path) -> None:
+@pytest.mark.parametrize("op", ["channel_post", "dm"])
+async def test_revoking_a_read_at_final_dispatch_still_blocks_the_reply(
+    tmp_path: Path, op: str
+) -> None:
     class RevokingHub(_ReplyHub):
         async def conversation_send(self, conversation_id: str, *, text: str, **kwargs: Any) -> Any:
             assert store.retire_body_reservation(
@@ -558,7 +708,15 @@ async def test_revoking_a_read_at_final_dispatch_still_blocks_the_reply(tmp_path
     message = _admit(hub, store, "1", seq=1)
     await _read(runtime, "channel_thread", message)
     assert _row(store, message)["terminal_code"] == "read_in_session"
-    assert (await _reply(runtime, message))["code"] == "reply_binding_unavailable"
+    if op == "dm":
+        hub.kind = "dm"
+        result = await execute_bridge(
+            runtime,
+            {"op": op, "endpoint_id": "bep_peer", "body": "2", "in_reply_to_message_id": message},
+        )
+    else:
+        result = await _reply(runtime, message)
+    assert result["code"] == "reply_binding_unavailable"
     assert hub.sent == []
     # Neither a later read nor the failed dispatch may reinstate the proof.
     await _read(runtime, "channel_history", message)
