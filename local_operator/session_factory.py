@@ -7859,6 +7859,13 @@ def _config_completion_verification(
         elif norm == "on":
             mode = "on"
     if mode is None:
+        # Allow users to configure ``completion_verification_effort`` in
+        # ``config.yml`` (e.g. for ``lop exec``) without turning verification on
+        # for interactive TUI/Desktop/Mobile sessions.
+        if "completion_verification_effort" in config_values:
+            raw_effort = config_values.get("completion_verification_effort")
+            if isinstance(raw_effort, str) or raw_effort is None:
+                return "off", raw_effort
         return None
     raw_effort = config_values.get("completion_verification_effort", "medium")
     effort: str | None = (

@@ -510,3 +510,8 @@ def test_completion_verification_fields_default_off_and_stay_off_exec_namespace(
     ):
         assert key not in vars(active.to_namespace())
         assert key not in vars(active.to_runner_args())
+
+    for bad_mode in ("bogus", "", True, False, 1, None):
+        bad: Any = bad_mode
+        with pytest.raises(SessionSpecError, match="completion_verification"):
+            SessionSpec(completion_verification=bad)

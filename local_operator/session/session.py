@@ -6717,9 +6717,8 @@ class Session:
         self._turn_in_completion_repair: bool = False
         self._turn_completion_repair_budget: Any = None
         self._turn_completion_repair_uninstall: Callable[[], None] | None = None
-        self._turn_repair_input_tokens: int = 0
+        self._turn_repair_prompt_tokens: int = 0
         self._turn_repair_cache_read_tokens: int = 0
-        self._turn_repair_cache_write_tokens: int = 0
         self._turn_repair_requests: int = 0
         self._turn_completion_verdict_record: dict[str, Any] | None = None
 
@@ -20223,8 +20222,8 @@ class Session:
         self,
         mode: Literal["off", "auto", "on"],
         *,
-        effort: str | None = "medium",
-        screenshot_provider: Callable[[], Any] | None = None,
+        effort: str | None | _UnsetType = _UNSET,
+        screenshot_provider: Callable[[], Any] | None | _UnsetType = _UNSET,
     ) -> None:
         """Configure core fresh-context completion verification at turn yield.
 
@@ -20232,23 +20231,31 @@ class Session:
         calls. ``"auto"`` verifies clean workspace turns with substantive
         mutations or self-reported caveats. ``"on"`` verifies every clean turn
         whose remaining budget permits.
+
+        Omitting ``effort`` or ``screenshot_provider`` preserves any existing
+        configuration (for example ``completion_verification_effort`` loaded
+        from ``config.yml`` when ``lop exec`` applies its mode default). Passing
+        ``effort=None`` or ``effort="inherit"`` explicitly inherits the parent
+        model's reasoning effort.
         """
         if mode not in ("off", "auto", "on"):
             raise ValueError(
                 f"completion_verification must be 'off', 'auto', or 'on' (got {mode!r})"
             )
-        normalized_effort: str | None = None
-        if effort is not None:
-            if not isinstance(effort, str):
-                raise ValueError("completion_verification_effort must be a string or None")
-            stripped = effort.strip()
-            if stripped and stripped.lower() != "inherit":
-                normalized_effort = stripped
-        if screenshot_provider is not None and not callable(screenshot_provider):
-            raise ValueError("completion_screenshot_provider must be callable or None")
+        if not isinstance(effort, _UnsetType):
+            normalized_effort: str | None = None
+            if effort is not None:
+                if not isinstance(effort, str):
+                    raise ValueError("completion_verification_effort must be a string or None")
+                stripped = effort.strip()
+                if stripped and stripped.lower() != "inherit":
+                    normalized_effort = stripped
+            self._completion_verification_effort = normalized_effort
+        if not isinstance(screenshot_provider, _UnsetType):
+            if screenshot_provider is not None and not callable(screenshot_provider):
+                raise ValueError("completion_screenshot_provider must be callable or None")
+            self._completion_screenshot_provider = screenshot_provider
         self._completion_verification_mode = mode
-        self._completion_verification_effort = normalized_effort
-        self._completion_screenshot_provider = screenshot_provider
 
     def set_completion_verification_context(
         self,
@@ -20306,18 +20313,22 @@ class Session:
 
         verdicts = [dict(row) for row in self._completion_verification_verdicts]
         live_share: float | None = None
-        for row in reversed(verdicts):
-            if row.get("repair_attempted"):
-                share = row.get("repair_cache_read_share")
-                if share is not None:
-                    live_share = float(share)
-                    break
-        if live_share is None and self._turn_in_completion_repair:
+        if self._turn_in_completion_repair:
+            # While a repair pass is actively running, report ONLY the active
+            # turn's live share (None until the first repair receipt arrives) so
+            # we never leak a prior turn's stale repair_cache_read_share.
             live_share = compute_cache_read_share(
-                self._turn_repair_input_tokens,
+                0,
                 self._turn_repair_cache_read_tokens,
-                self._turn_repair_cache_write_tokens,
+                total_prompt_tokens=self._turn_repair_prompt_tokens,
             )
+        else:
+            for row in reversed(verdicts):
+                if row.get("repair_attempted"):
+                    share = row.get("repair_cache_read_share")
+                    if share is not None:
+                        live_share = float(share)
+                        break
         current_turn_mutations = (
             int(getattr(self._turn_artifact_ledger, "mutation_count", 0))
             if self._turn_artifact_ledger is not None and not self._turn_ledger_folded
@@ -34892,9 +34903,8 @@ class Session:
         self._turn_in_completion_repair = False
         self._turn_completion_repair_budget = None
         self._turn_completion_repair_uninstall = None
-        self._turn_repair_input_tokens = 0
+        self._turn_repair_prompt_tokens = 0
         self._turn_repair_cache_read_tokens = 0
-        self._turn_repair_cache_write_tokens = 0
         self._turn_repair_requests = 0
         self._turn_completion_verdict_record = None
 
@@ -34959,13 +34969,27 @@ class Session:
             logger.debug("artifact ledger tool tracking failed", exc_info=True)
 
     def _record_completion_repair_turn_usage(self, usage: Any) -> None:
-        """Accumulate prompt/cache token receipts during a verifier-repair pass."""
+        """Accumulate provider-normalized prompt and cache-read receipts during repair.
+
+        Uses :func:`local_operator.model.configure._usage_prompt_tokens` so
+        Anthropic/Bedrock disjoint buckets and OpenAI/OpenRouter/Gemini
+        inclusive ``input_tokens`` (plus normalized ``context_tokens``) share
+        one canonical denominator instead of double-counting cached tokens.
+        """
         if usage is None:
             return
+        from local_operator.model.configure import _usage_prompt_tokens
+
         self._turn_repair_requests += 1
-        self._turn_repair_input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
-        self._turn_repair_cache_read_tokens += int(getattr(usage, "cache_read_tokens", 0) or 0)
-        self._turn_repair_cache_write_tokens += int(getattr(usage, "cache_write_tokens", 0) or 0)
+        serving_provider = str(
+            getattr(usage, "provider", None) or getattr(self._model, "provider", "") or ""
+        )
+        prompt_tokens = max(0, int(_usage_prompt_tokens(usage, serving_provider)))
+        cache_read = max(0, int(getattr(usage, "cache_read_tokens", 0) or 0))
+        if cache_read > prompt_tokens:
+            prompt_tokens = cache_read
+        self._turn_repair_prompt_tokens += prompt_tokens
+        self._turn_repair_cache_read_tokens += cache_read
 
     def _finalize_completion_verification_turn(self) -> None:
         """Unconditionally clean up any repair budget and fold turn telemetry."""
@@ -34989,9 +35013,9 @@ class Session:
                 budget is not None and getattr(budget, "exhausted", False)
             )
             record["repair_cache_read_share"] = compute_cache_read_share(
-                self._turn_repair_input_tokens,
+                0,
                 self._turn_repair_cache_read_tokens,
-                self._turn_repair_cache_write_tokens,
+                total_prompt_tokens=self._turn_repair_prompt_tokens,
             )
 
         if self._turn_artifact_ledger is not None and not self._turn_ledger_folded:
@@ -35166,7 +35190,9 @@ class Session:
                     if stripped.startswith("data:image/") and ";base64," in stripped:
                         import base64
 
-                        from local_operator.harness.verifier_preview import bound_preview_image
+                        from local_operator.harness.verifier_preview import (
+                            bound_preview_image,
+                        )
 
                         _, b64_payload = stripped.split(";base64,", 1)
                         decoded = base64.b64decode(b64_payload, validate=True)
@@ -35289,7 +35315,9 @@ class Session:
             allow_minor_unverified=True,
         )
         request_text = self._last_turn_user_request()
-        effort = self._completion_verification_effort or "medium"
+        # Preserve None so explicit effort=None / "inherit" genuinely inherits
+        # the parent model's reasoning effort in _resolve_verifier_model.
+        effort = self._completion_verification_effort
 
         try:
             verdict = await self.verify_completion(
@@ -35316,9 +35344,7 @@ class Session:
             self._signal is not None and self._signal.aborted
         )
         # FAIL-only repair: NEVER challenge INCONCLUSIVE or PASS.
-        should_repair = (
-            not aborted_during_check and verdict.status == "FAIL" and bool(unmet_items)
-        )
+        should_repair = not aborted_during_check and verdict.status == "FAIL" and bool(unmet_items)
 
         repair_images: list[ImageContent] = []
         if should_repair and is_visual_unmet_finding(verdict.findings, unmet_items):
@@ -35367,9 +35393,8 @@ class Session:
         self._turn_completion_repair_budget = repair_budget
         self._turn_completion_repair_uninstall = uninstall
         self._turn_in_completion_repair = True
-        self._turn_repair_input_tokens = 0
+        self._turn_repair_prompt_tokens = 0
         self._turn_repair_cache_read_tokens = 0
-        self._turn_repair_cache_write_tokens = 0
         self._turn_repair_requests = 0
 
         challenge_text = build_verdict_challenge(

@@ -512,11 +512,14 @@ class GuestWorkerConfig(BaseModel):
 
     @model_validator(mode="after")
     def _prevent_double_verification(self) -> "GuestWorkerConfig":
-        # When an ablation or legacy caller explicitly enables the outer
-        # ``verifier_rounds > 0`` loop without explicitly opting into core
-        # ``completion_verification``, turn core completion verification off so
-        # the episode never runs two verifiers back to back.
-        if self.verifier_rounds > 0 and "completion_verification" not in self.model_fields_set:
+        # When an ablation or legacy caller explicitly enables an outer
+        # verification loop (``verifier_rounds > 0`` or ``warm_audit_rounds > 0``)
+        # without explicitly opting into core ``completion_verification``, turn
+        # core completion verification off so the episode never runs multiple
+        # verifiers back to back (or inside a warm-audit retry turn).
+        if (
+            self.verifier_rounds > 0 or self.warm_audit_rounds > 0
+        ) and "completion_verification" not in self.model_fields_set:
             object.__setattr__(self, "completion_verification", "off")
         return self
 
@@ -2782,7 +2785,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(0, 1, 2),
         help=(
             "Override config.warm_audit_rounds (0..2; default 0 in GuestWorkerConfig). "
-            "Runs an in-session warm-cache completion audit when verifier_rounds == 0."
+            "Runs an in-session warm-cache completion audit when verifier_rounds == 0; "
+            "setting --warm-audit-rounds > 0 disables core completion_verification unless "
+            "--completion-verification is explicitly passed."
         ),
     )
     parser.add_argument(
@@ -2976,10 +2981,13 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         updates["verifier_rounds"] = int(args.verifier_rounds)
     if args.completion_verification is not None:
         updates["completion_verification"] = str(args.completion_verification)
-    elif args.verifier_rounds is not None and int(args.verifier_rounds) > 0:
-        # Caller explicitly asked for legacy outer --verifier-rounds > 0
-        # without explicitly requesting core --completion-verification on/auto:
-        # turn core completion verification off to avoid double verification.
+    elif (args.verifier_rounds is not None and int(args.verifier_rounds) > 0) or (
+        args.warm_audit_rounds is not None and int(args.warm_audit_rounds) > 0
+    ):
+        # Caller explicitly asked for legacy outer --verifier-rounds > 0 or
+        # --warm-audit-rounds > 0 without explicitly requesting core
+        # --completion-verification on/auto: turn core completion verification
+        # off to avoid double/triple verification.
         updates["completion_verification"] = "off"
     if args.verifier_reasoning_effort is not None:
         updates["verifier_reasoning_effort"] = str(args.verifier_reasoning_effort)

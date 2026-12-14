@@ -151,6 +151,20 @@ class SessionIsolationError(SessionSpecError):
 #: ``tests/unit/session/test_spec.py`` pins the two tuples together, so the
 #: duplication cannot drift.
 _OUTPUT_FORMATS: tuple[str, ...] = ("markdown", "json", "yaml", "toml")
+_COMPLETION_VERIFICATION_MODES: tuple[str, ...] = ("off", "auto", "on")
+
+
+def _validate_completion_verification(mode: object) -> None:
+    """Fail-fast stdlib-only validation for ``SessionSpec.completion_verification``.
+
+    Kept as a module-level helper called from ``SessionSpec.__post_init__`` so
+    invalid modes fail at spec construction without disturbing the 22-site
+    keyed-i18n AST inventory on ``__post_init__`` itself.
+    """
+    if mode not in _COMPLETION_VERIFICATION_MODES:
+        allowed = ", ".join(_COMPLETION_VERIFICATION_MODES)
+        msg = f"completion_verification must be one of {allowed} (got {mode!r})"  # i18n: ignore
+        raise SessionSpecError(msg)  # i18n: ignore sdk mode validation
 
 
 # ---------------------------------------------------------------------------
@@ -689,6 +703,7 @@ class SessionSpec:
             raise SessionSpecError(
                 spec_refusal_text(wire_errors_sdk_spec.mcp_ready_timeout_invalid())
             )
+        _validate_completion_verification(self.completion_verification)
 
     def to_namespace(self) -> argparse.Namespace:
         """The narrow session-factory namespace, field-for-field as exec builds it.

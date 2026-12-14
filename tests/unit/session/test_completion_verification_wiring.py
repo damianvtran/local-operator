@@ -54,14 +54,14 @@ from local_operator.session.spec import ApprovalPolicy, SessionSpec
 from local_operator.session.transcript import Transcript
 from local_operator.tools.builtin import build_todo_tool
 from tests.unit.session.test_launch_subagent import MODEL
+from tests.unit.session.test_verify_completion import TreeStream
+from tests.unit.session.test_verify_completion import config_dir as _config_dir
 from tests.unit.session.test_verify_completion import (
-    TreeStream,
     first_user_text,
     is_verifier,
     text_turn,
     tool_turn,
 )
-from tests.unit.session.test_verify_completion import config_dir as _config_dir
 
 config_dir = _config_dir
 
@@ -94,6 +94,7 @@ def _png_bytes(
 def _usage_text_turn(
     text: str,
     *,
+    provider: str = "anthropic",
     input_tokens: int = 100,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
@@ -104,6 +105,7 @@ def _usage_text_turn(
         StreamEndEvent(
             stop_reason="stop",
             usage=Usage(
+                provider=provider,
                 input_tokens=input_tokens,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
@@ -118,6 +120,7 @@ def _usage_tool_turn(
     args: dict[str, Any],
     *,
     call_id: str,
+    provider: str = "anthropic",
     input_tokens: int = 100,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
@@ -129,6 +132,7 @@ def _usage_tool_turn(
         StreamEndEvent(
             stop_reason="toolUse",
             usage=Usage(
+                provider=provider,
                 input_tokens=input_tokens,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
@@ -976,9 +980,7 @@ def test_lop_exec_cli_flags_worker_argv_and_apply_startup_defaults(
     assert no_ws_sess.cv_mode == "off"
 
     ws_off = _StubSession(has_ws=True)
-    exec_startup.apply_startup(
-        ws_off, exec_mode.ExecArgs(completion_verification="off"), team=None
-    )
+    exec_startup.apply_startup(ws_off, exec_mode.ExecArgs(completion_verification="off"), team=None)
     assert ws_off.cv_mode == "off"
 
     no_ws_on = _StubSession(has_ws=False)
@@ -1275,7 +1277,10 @@ async def test_guest_worker_real_session_core_verification_end_to_end(
     del config_dir
     from contextlib import asynccontextmanager
 
-    from local_operator.evaluation.guest_worker import GuestWorkerConfig, run_guest_worker
+    from local_operator.evaluation.guest_worker import (
+        GuestWorkerConfig,
+        run_guest_worker,
+    )
 
     workspace = tmp_path / "gw_ws"
     workspace.mkdir()
@@ -1398,3 +1403,361 @@ async def test_guest_worker_real_session_core_verification_end_to_end(
     job_id = outcome["completion_verification_verdicts"][0]["job_id"]
     assert job_id and job_id in outcome["verifier_transcripts"]
     assert (out_dir / outcome["verifier_transcripts"][job_id]).is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured_effort", "expected_effort"),
+    [
+        (None, None),
+        ("inherit", None),
+        ("  INHERIT  ", None),
+        ("", None),
+        ("high", "high"),
+    ],
+)
+async def test_session_completion_verification_effort_none_and_inherit_forward_none(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_effort: str | None,
+    expected_effort: str | None,
+) -> None:
+    """MAJOR #1 regression: ``effort=None`` / ``'inherit'`` / ``''`` must forward
+    ``reasoning_effort=None`` to ``verify_completion`` (never silently coercing
+    back to ``'medium'``) so the verifier child inherits the parent model's effort."""
+    del config_dir
+    from local_operator.harness.types import ModelSpec
+    from local_operator.harness.verifier import VerifierVerdict
+
+    workspace = tmp_path / "ws_effort"
+    workspace.mkdir()
+    parent_model = ModelSpec(
+        provider="anthropic",
+        model_id="claude-opus-4-6",
+        context_window=200_000,
+        reasoning_effort="high",
+    )
+    stream = _ScopedTreeStream(lambda _req: _usage_text_turn("All done."))
+    session = Session(
+        model=parent_model,
+        stream_fn=stream,
+        tools=_make_workspace_tools(workspace),
+        transcript=Transcript(tmp_path / "sess_effort"),
+        cwd=str(workspace),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    session.set_completion_verification("on", effort=configured_effort)
+    assert session.completion_verification_telemetry["effort"] == expected_effort
+
+    observed_efforts: list[Any] = []
+
+    async def fake_verify(**kw: Any) -> VerifierVerdict:
+        observed_efforts.append(kw.get("reasoning_effort"))
+        return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict")
+
+    monkeypatch.setattr(session, "verify_completion", fake_verify)
+    try:
+        await session.prompt("Verify effort inheritance.")
+    finally:
+        await session.dispose()
+
+    assert observed_efforts == [expected_effort]
+    # _resolve_verifier_model returns None when inheriting parent effort (no override),
+    # and caps a high-effort parent down when an explicit lower rung is requested.
+    if expected_effort is None:
+        assert session._resolve_verifier_model(reasoning_effort=None) is None
+    capped = session._resolve_verifier_model(reasoning_effort="medium")
+    assert capped is not None and capped.reasoning_effort == "medium"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "usage_kwargs", "expected_share"),
+    [
+        (
+            "anthropic",
+            {
+                "provider": "anthropic",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 95_000,
+                "cache_write_tokens": 0,
+            },
+            0.95,
+        ),
+        (
+            "openai",
+            {
+                "provider": "openai",
+                "input_tokens": 100_000,
+                "cache_read_tokens": 95_000,
+                "cache_write_tokens": 0,
+                "context_tokens": 100_000,
+            },
+            0.95,
+        ),
+        (
+            "openrouter",
+            {
+                "provider": "openrouter",
+                "input_tokens": 100_000,
+                "cache_read_tokens": 95_000,
+                "cache_write_tokens": 0,
+                "context_tokens": 0,
+            },
+            0.95,
+        ),
+    ],
+)
+async def test_repair_cache_read_share_handles_anthropic_and_openai_openrouter_wire(
+    tmp_path: Path,
+    config_dir: Path,
+    provider: str,
+    usage_kwargs: dict[str, Any],
+    expected_share: float,
+) -> None:
+    """MAJOR #2 regression: ``repair_cache_read_share`` uses provider-normalized
+    prompt tokens so OpenAI/OpenRouter inclusive ``input_tokens`` reports ``0.95``
+    instead of double-counting cached tokens to ``0.4872``."""
+    del config_dir
+    from local_operator.harness.types import ModelSpec
+
+    # Direct helper checks for both wire conventions.
+    assert compute_cache_read_share(5_000, 95_000, 0, cache_inside_input=False) == 0.95
+    assert compute_cache_read_share(100_000, 95_000, 0, cache_inside_input=True) == 0.95
+    assert compute_cache_read_share(0, 95_000, total_prompt_tokens=100_000) == 0.95
+
+    workspace = tmp_path / f"ws_share_{provider}"
+    workspace.mkdir()
+    parent_step = 0
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal parent_step
+        if is_verifier(request):
+            if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                return tool_turn("inspect_target", {"command": "ls"})
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "Write final output",
+                                "status": "UNMET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "Missing expected value.",
+                            }
+                        ]
+                    }
+                )
+            )
+        parent_step += 1
+        if parent_step == 1:
+            return _usage_text_turn("Initial draft.")
+        return [
+            StreamTextDelta(delta="Repaired output."),
+            StreamEndEvent(stop_reason="stop", usage=Usage(**usage_kwargs)),
+        ]
+
+    model = ModelSpec(provider=provider, model_id="m", context_window=200_000)
+    stream = _ScopedTreeStream(reply)
+    session = Session(
+        model=model,
+        stream_fn=stream,
+        tools=_make_workspace_tools(workspace),
+        transcript=Transcript(tmp_path / f"sess_share_{provider}"),
+        cwd=str(workspace),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    session.set_completion_verification("on", effort="medium")
+    try:
+        await session.prompt("Produce output.")
+    finally:
+        await session.dispose()
+
+    tel = session.completion_verification_telemetry
+    assert tel["repair_attempted"] is True
+    assert tel["repair_cache_read_share"] == pytest.approx(expected_share)
+    assert tel["verdicts"][0]["repair_cache_read_share"] == pytest.approx(expected_share)
+
+
+@pytest.mark.asyncio
+async def test_exec_startup_preserves_config_completion_verification_effort(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """MINOR #1 regression: ``exec_startup.apply_startup`` must preserve
+    ``completion_verification_effort`` loaded from ``config.yml`` instead of
+    clobbering it back to ``'medium'``."""
+    del config_dir
+    from local_operator.session_factory import _config_completion_verification
+
+    ws = tmp_path / "ws_exec_effort"
+    ws.mkdir()
+
+    # Case 1: config.yml opts into completion_verification + effort: high.
+    s1 = _make_session(
+        tmp_path / "sess_e1",
+        _ScopedTreeStream(lambda _r: text_turn("ok")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    resolved_both = _config_completion_verification(
+        {"completion_verification": True, "completion_verification_effort": "high"}
+    )
+    assert resolved_both == ("on", "high")
+    assert resolved_both is not None
+    s1.set_completion_verification(resolved_both[0], effort=resolved_both[1])
+    exec_startup.apply_startup(s1, exec_mode.ExecArgs(), team=None)
+    assert s1.completion_verification_mode == "auto"
+    assert s1.completion_verification_telemetry["effort"] == "high"
+    # Even explicit --no-verify preserves the configured effort value.
+    exec_startup.apply_startup(s1, exec_mode.ExecArgs(completion_verification="off"), team=None)
+    assert s1.completion_verification_mode == "off"
+    assert s1.completion_verification_telemetry["effort"] == "high"
+    await s1.dispose()
+
+    # Case 2: config.yml sets ONLY completion_verification_effort: inherit (TUI stays off).
+    s2 = _make_session(
+        tmp_path / "sess_e2",
+        _ScopedTreeStream(lambda _r: text_turn("ok")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    resolved_effort_only = _config_completion_verification(
+        {"completion_verification_effort": "inherit"}
+    )
+    assert resolved_effort_only == ("off", "inherit")
+    assert resolved_effort_only is not None
+    s2.set_completion_verification(resolved_effort_only[0], effort=resolved_effort_only[1])
+    assert s2.completion_verification_mode == "off"
+    assert s2.completion_verification_telemetry["effort"] is None
+    exec_startup.apply_startup(s2, exec_mode.ExecArgs(), team=None)
+    assert s2.completion_verification_mode == "auto"
+    assert s2.completion_verification_telemetry["effort"] is None
+    await s2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mid_repair_telemetry_does_not_leak_prior_turn_cache_share(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """MINOR #2 regression: while Turn 2 is actively mid-repair,
+    ``Session.completion_verification_telemetry['repair_cache_read_share']``
+    must reflect ONLY Turn 2's live repair receipts (``None`` before Turn 2's
+    first repair turn ends, then Turn 2's own share) — never Turn 1's share."""
+    del config_dir
+    from local_operator.harness.types import ModelSpec
+
+    workspace = tmp_path / "ws_mid_repair"
+    workspace.mkdir()
+    parent_step = 0
+    observed_mid_turn2_before_receipt: list[float | None] = []
+    observed_mid_turn2_after_first_receipt: list[float | None] = []
+    session_holder: list[Session] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal parent_step
+        if is_verifier(request):
+            if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                return tool_turn("inspect_target", {"command": "ls"})
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "Fix output file",
+                                "status": "UNMET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "Still missing expected content.",
+                            }
+                        ]
+                    }
+                )
+            )
+        parent_step += 1
+        # Turn 1: draft -> FAIL -> 1 repair turn with 0.95 cache-read share.
+        if parent_step == 1:
+            return _usage_text_turn("Turn 1 draft.")
+        if parent_step == 2:
+            return [
+                StreamTextDelta(delta="Turn 1 repaired."),
+                StreamEndEvent(
+                    stop_reason="stop",
+                    usage=Usage(
+                        provider="openai",
+                        input_tokens=100_000,
+                        cache_read_tokens=95_000,
+                        context_tokens=100_000,
+                    ),
+                ),
+            ]
+        # Turn 2: draft -> FAIL -> 2 repair requests (tool + final).
+        if parent_step == 3:
+            return _usage_text_turn("Turn 2 draft.")
+        if parent_step == 4:
+            # Inside Turn 2's FIRST repair request (no Turn 2 repair receipt yet):
+            # must NOT leak Turn 1's 0.95 share!
+            observed_mid_turn2_before_receipt.append(
+                session_holder[0].completion_verification_telemetry["repair_cache_read_share"]
+            )
+            return [
+                StreamToolCallDelta(index=0, id="rep2-1", name="write"),
+                StreamToolCallDelta(
+                    index=0, argument_delta=json.dumps({"path": "out.txt", "content": "v2"})
+                ),
+                StreamEndEvent(
+                    stop_reason="toolUse",
+                    usage=Usage(
+                        provider="openai",
+                        input_tokens=100_000,
+                        cache_read_tokens=50_000,
+                        context_tokens=100_000,
+                    ),
+                ),
+            ]
+        # Inside Turn 2's SECOND repair request (after first repair receipt = 0.50):
+        # must report live 0.50, NOT Turn 1's 0.95!
+        observed_mid_turn2_after_first_receipt.append(
+            session_holder[0].completion_verification_telemetry["repair_cache_read_share"]
+        )
+        return [
+            StreamTextDelta(delta="Turn 2 repaired."),
+            StreamEndEvent(
+                stop_reason="stop",
+                usage=Usage(
+                    provider="openai",
+                    input_tokens=100_000,
+                    cache_read_tokens=70_000,
+                    context_tokens=100_000,
+                ),
+            ),
+        ]
+
+    model = ModelSpec(provider="openai", model_id="gpt-5.4", context_window=200_000)
+    stream = _ScopedTreeStream(reply)
+    session = Session(
+        model=model,
+        stream_fn=stream,
+        tools=_make_workspace_tools(workspace),
+        transcript=Transcript(tmp_path / "sess_mid_repair"),
+        cwd=str(workspace),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    session_holder.append(session)
+    session.set_completion_verification("on", effort="medium")
+    try:
+        await session.prompt("Turn 1 work.")
+        assert session.completion_verification_telemetry[
+            "repair_cache_read_share"
+        ] == pytest.approx(0.95)
+        await session.prompt("Turn 2 work.")
+    finally:
+        await session.dispose()
+
+    assert observed_mid_turn2_before_receipt == [None]
+    assert observed_mid_turn2_after_first_receipt == [pytest.approx(0.50)]
+    # Final Turn 2 share: (50_000 + 70_000) / (100_000 + 100_000) = 0.60
+    assert session.completion_verification_telemetry["repair_cache_read_share"] == pytest.approx(
+        0.60
+    )

@@ -880,9 +880,7 @@ _MET_LINE = re.compile(r"^\s*(?:[-*>#]+\s*)?[*_`]*MET\s*[*_`]*\s*:\s*[*_`]*\s*(.
 _UNVERIFIED_LINE = re.compile(
     r"^\s*(?:[-*>#]+\s*)?[*_`]*UNVERIFIED\s*[*_`]*\s*:\s*[*_`]*\s*(.+?)\s*$"
 )
-_ANY_ROW_HEADER = re.compile(
-    r"^\s*(?:[-*>#]+\s*)?[*_`]*\s*(UNMET|MET|UNVERIFIED)\s*[*_`]*\s*:\s*"
-)
+_ANY_ROW_HEADER = re.compile(r"^\s*(?:[-*>#]+\s*)?[*_`]*\s*(UNMET|MET|UNVERIFIED)\s*[*_`]*\s*:\s*")
 
 #: Visual-defect keywords used to gate desktop screenshot capture/attachment on
 #: FAIL verdicts so text/data repairs never pay unnecessary image tokens.
@@ -1018,13 +1016,27 @@ def summarize_verdict_findings(findings: str | None) -> tuple[int, int, int, str
 def compute_cache_read_share(
     input_tokens: int,
     cache_read_tokens: int,
-    cache_write_tokens: int,
+    cache_write_tokens: int = 0,
+    *,
+    cache_inside_input: bool = False,
+    total_prompt_tokens: int | None = None,
 ) -> float | None:
-    """Return ``cache_read_tokens / total_prompt_tokens`` rounded to 4 decimals, or None."""
-    inp = max(0, int(input_tokens))
+    """Return ``cache_read_tokens / total_prompt_tokens`` rounded to 4 decimals, or None.
+
+    When ``total_prompt_tokens`` is supplied (for example summed per turn via
+    :func:`local_operator.model.configure._usage_prompt_tokens`), it is used
+    directly as the denominator. Otherwise ``cache_inside_input=True`` matches
+    OpenAI / OpenRouter / Gemini wire semantics (where ``input_tokens`` already
+    includes cached tokens), while ``cache_inside_input=False`` matches
+    Anthropic / Bedrock disjoint buckets (``input + cache_read + cache_write``).
+    """
     read = max(0, int(cache_read_tokens))
-    write = max(0, int(cache_write_tokens))
-    total = inp + read + write
+    if total_prompt_tokens is not None:
+        total = max(0, int(total_prompt_tokens))
+    else:
+        inp = max(0, int(input_tokens))
+        write = max(0, int(cache_write_tokens))
+        total = max(inp, read + write) if cache_inside_input else inp + read + write
     if total <= 0:
         return None
-    return round(read / total, 4)
+    return min(1.0, round(read / total, 4))

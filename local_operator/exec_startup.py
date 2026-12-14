@@ -640,6 +640,8 @@ def apply_startup(session: Any, args: Any, team: Any) -> None:
     # ``has_workspace_tools()`` reflects the run's final tool reach: ``lop exec``
     # defaults to ``"auto"`` on workspace runs and ``"off"`` on no-workspace runs,
     # with ``--verify`` -> ``"on"`` and ``--no-verify`` -> ``"off"`` overrides.
+    # Omit ``effort`` so any ``completion_verification_effort`` loaded from
+    # ``config.yml`` by ``session_factory.create_session`` is preserved.
     set_cv = getattr(session, "set_completion_verification", None)
     if callable(set_cv):
         explicit_cv = getattr(args, "completion_verification", None)

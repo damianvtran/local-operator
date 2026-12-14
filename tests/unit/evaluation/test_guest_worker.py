@@ -5934,16 +5934,164 @@ class TestMatchedEvaluationHooks:
             )
             == 0
         )
+        # 5) Explicit --warm-audit-rounds 1 without --completion-verification disables core.
+        assert main(["--config", str(cfg_path), "--warm-audit-rounds", "1"]) == 0
+        # 6) Explicit --warm-audit-rounds 1 WITH --completion-verification on honors opt-in.
+        assert (
+            main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--warm-audit-rounds",
+                    "1",
+                    "--completion-verification",
+                    "on",
+                ]
+            )
+            == 0
+        )
 
-        assert [c.verifier_rounds for c in seen_configs] == [0, 1, 1, 0]
-        assert [c.warm_audit_rounds for c in seen_configs] == [0, 0, 0, 0]
-        assert [c.completion_verification for c in seen_configs] == ["auto", "off", "on", "off"]
+        assert [c.verifier_rounds for c in seen_configs] == [0, 1, 1, 0, 0, 0]
+        assert [c.warm_audit_rounds for c in seen_configs] == [0, 0, 0, 0, 1, 1]
+        assert [c.completion_verification for c in seen_configs] == [
+            "auto",
+            "off",
+            "on",
+            "off",
+            "off",
+            "on",
+        ]
         assert [c.verifier_reasoning_effort for c in seen_configs] == [
             "medium",
             "medium",
             "high",
             None,
+            "medium",
+            "medium",
         ]
+
+        # Config-level model validator also guards warm_audit_rounds > 0 unless opted in.
+        cfg_warm = _base_config(tmp_path / "warm_guard", verifier_rounds=0, warm_audit_rounds=1)
+        assert cfg_warm.completion_verification == "off"
+        cfg_warm_optin = _base_config(
+            tmp_path / "warm_optin",
+            verifier_rounds=0,
+            warm_audit_rounds=1,
+            completion_verification="on",
+        )
+        assert cfg_warm_optin.completion_verification == "on"
+
+    @pytest.mark.asyncio
+    async def test_warm_audit_rounds_disables_core_verification_on_real_session(
+        self, tmp_path: Path
+    ) -> None:
+        """``GuestWorkerConfig(verifier_rounds=0, warm_audit_rounds=1)`` disables core
+        completion verification automatically so a real ``Session`` never double-verifies."""
+        from local_operator.harness.types import AgentTool
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_launch_subagent import MODEL
+        from tests.unit.session.test_verify_completion import (
+            is_verifier,
+            text_turn,
+            tool_turn,
+        )
+
+        workspace = tmp_path / "ws_warm_guard"
+        workspace.mkdir()
+        core_verify_calls = 0
+        parent_step = 0
+
+        async def write_exec(
+            tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+        ) -> ToolResult:
+            target = workspace / str(args.get("path") or "a.txt")
+            target.write_text(str(args.get("content") or ""), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="ok")],
+                details={"path": str(target)},
+            )
+
+        ws_tool = AgentTool(
+            name="write",
+            label="Write",
+            description="Write a file.",
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            },
+            approval_tier="read",
+            execute=write_exec,
+        )
+
+        from tests.unit.session.test_completion_verification_wiring import (
+            _ScopedTreeStream,
+        )
+
+        def reply(request: Any) -> list[Any]:
+            nonlocal core_verify_calls, parent_step
+            if is_verifier(request):
+                core_verify_calls += 1
+                return text_turn("Verdict: PASS")
+            parent_step += 1
+            if parent_step == 1:
+                return tool_turn("write", {"path": "a.txt", "content": "1"})
+            if parent_step == 2:
+                return tool_turn("write", {"path": "b.txt", "content": "2"})
+            if parent_step == 3:
+                return tool_turn("write", {"path": "c.txt", "content": "3"})
+            if parent_step == 4:
+                return text_turn("Completed all three files.")
+            return text_turn("Warm audit verified all three files.")
+
+        stream = _ScopedTreeStream(reply)
+        real_session = Session(
+            model=MODEL,
+            stream_fn=stream,
+            tools=[ws_tool],
+            transcript=Transcript(tmp_path / "sess_warm_guard"),
+            cwd=str(workspace),
+            system_blocks_provider=lambda: ["stable"],
+        )
+        seen_specs: list[SessionSpec] = []
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del roots, mode
+            seen_specs.append(spec)
+            real_session.set_completion_verification(
+                spec.completion_verification,
+                effort=spec.completion_verification_effort,
+                screenshot_provider=spec.completion_screenshot_provider,
+            )
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Create a.txt, b.txt, and c.txt.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(workspace),
+                "output_dir": str(tmp_path / "out_warm_guard"),
+                "config_dir": str(tmp_path / "cfg_warm_guard"),
+                "wall_s": 600.0,
+                "verifier_rounds": 0,
+                "warm_audit_rounds": 1,
+            }
+        )
+        assert cfg.completion_verification == "off"
+        outcome = await run_guest_worker(cfg, session_opener=opener)
+        assert seen_specs[0].completion_verification == "off"
+        assert core_verify_calls == 0
+        assert outcome["completion_verification_mode"] == "off"
+        assert outcome["completion_verification_triggered"] is False
+        assert outcome["completion_verification_verdicts"] == []
+        assert outcome["warm_audit_rounds_completed"] == 1
 
     @pytest.mark.asyncio
     async def test_gen9_defaults_wire_spec_screenshot_provider_and_outcome_telemetry(
