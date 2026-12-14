@@ -80,7 +80,11 @@ def _make_session(
     *,
     tools: list[AgentTool],
     cwd: Path,
+    completion_challenge_on_inconclusive: bool | None = None,
 ) -> Session:
+    extra_kwargs: dict[str, Any] = {}
+    if completion_challenge_on_inconclusive is not None:
+        extra_kwargs["completion_challenge_on_inconclusive"] = completion_challenge_on_inconclusive
     return Session(
         model=MODEL,
         stream_fn=stream,
@@ -88,6 +92,7 @@ def _make_session(
         transcript=Transcript(sess_dir),
         cwd=str(cwd),
         system_blocks_provider=lambda: ["stable"],
+        **extra_kwargs,
     )
 
 
@@ -3482,19 +3487,21 @@ async def test_gen10_strict_pass_allow_minor_unverified_false_and_critic_v3_limi
         await sess2.dispose()
 
     tel = sess2.completion_verification_telemetry
+    assert step == 1
     assert tel["verdicts"][0]["status"] == "INCONCLUSIVE"
     assert tel["verdicts"][0]["unverified_count"] == 1
-    assert tel["verdicts"][0]["unverified_check_attempted"] is True
+    assert tel["verdicts"][0]["challenge_kind"] is None
+    assert tel["verdicts"][0]["unverified_check_attempted"] is False
 
 
 @pytest.mark.asyncio
 async def test_gen10_adaptive_critic_effort_and_explicit_pins(
     tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Adaptive Critic effort resolves ``'medium'`` on simple turns (even at 8
-    executed tool calls — no 2x Start+End double-counting!) and ``None`` (inherit)
-    on complex turns (``mutation_count >= 5``, ``turn_tool_calls >= 15``, caveats,
-    or guardrail blocks), while explicit pins are honored verbatim."""
+    """Adaptive Critic effort resolves ``'medium'`` on routine multi-step turns
+    regardless of mutation or tool-call volume, and ``None`` (inherit) ONLY on
+    anomaly turns (self-reported caveats or guardrail blocks), while explicit
+    pins are honored verbatim."""
     del config_dir
     from local_operator.harness.types import ModelSpec
     from local_operator.harness.verifier import VerifierVerdict
@@ -3572,17 +3579,17 @@ async def test_gen10_adaptive_critic_effort_and_explicit_pins(
         "medium",
         "medium",
     )
-    # High mutations (>= 5) -> adaptive escalates to None ("inherit").
+    # High mutations (>= 5) without anomalies -> adaptive stays "medium".
     assert await _run_effort_case("many_muts", configured_effort="adaptive", writes=5, reads=0) == (
-        None,
-        "inherit",
+        "medium",
+        "medium",
     )
-    # High tool calls (>= 15) -> adaptive escalates to None ("inherit").
+    # High tool calls (10 writes + 20 reads = 30 tools) without anomalies -> stays "medium".
     assert await _run_effort_case(
-        "many_tools", configured_effort="adaptive", writes=2, reads=13
+        "many_tools", configured_effort="adaptive", writes=10, reads=20
     ) == (
-        None,
-        "inherit",
+        "medium",
+        "medium",
     )
     # Self-reported caveat -> adaptive escalates to None ("inherit").
     assert await _run_effort_case(
@@ -3618,15 +3625,79 @@ async def test_gen10_adaptive_critic_effort_and_explicit_pins(
 async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_and_negative_guards(
     tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Evidenced Round-1 ``INCONCLUSIVE`` launches the bounded 8-req warm
-    verification-or-fix challenge (``ScopedRequestBudget(8, scope='verifier-unverified')``),
+    """Evidenced Round-1 ``INCONCLUSIVE`` defaults to NO warm parent turn
+    (``completion_challenge_on_inconclusive=False``), and when opted in
+    (``completion_challenge_on_inconclusive=True``) launches the bounded 8-req
+    warm verification-or-fix challenge (``ScopedRequestBudget(8, scope='verifier-unverified')``),
     hard-latches so Round-2 cold Critic recheck NEVER runs, folds ``unverified_check_*``
     telemetry cleanly without touching ``repair_*``, and refuses to trigger on
     ``ended_by != 'verdict'``, ``commands == 0``, 0 ``UNVERIFIED`` items, or low budget."""
     del config_dir
     from local_operator.harness.verifier import VerifierVerdict
 
-    # --- 1) Happy-path bounded 8-req warm verification-or-fix challenge + hard latch ---
+    # --- 0) Default (completion_challenge_on_inconclusive=False): NO warm parent turn ---
+    ws_def = tmp_path / "ws_unv_default_off"
+    ws_def.mkdir()
+    def_verify_calls = 0
+    def_parent_step = 0
+
+    def reply_default_off(request: ChatRequest) -> list[Any]:
+        nonlocal def_parent_step
+        def_parent_step += 1
+        if def_parent_step == 1:
+            return _usage_tool_turn("write", {"path": "a.txt", "content": "v1"}, call_id="d-1")
+        if def_parent_step == 2:
+            return _usage_tool_turn("write", {"path": "b.txt", "content": "v2"}, call_id="d-2")
+        if def_parent_step == 3:
+            return _usage_tool_turn("read", {"path": "a.txt"}, call_id="d-3")
+        return _usage_text_turn("Finished initial pass.")
+
+    sess_def = _make_session(
+        tmp_path / "sess_unv_default_off",
+        _ScopedTreeStream(reply_default_off),
+        tools=_make_workspace_tools(ws_def),
+        cwd=ws_def,
+    )
+    sess_def.set_completion_verification("auto", effort="adaptive")
+    sess_def.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: 300.0,
+        remaining_usd_provider=lambda: 2.0,
+    )
+
+    async def fake_inconclusive_default(**_kw: Any) -> VerifierVerdict:
+        nonlocal def_verify_calls
+        def_verify_calls += 1
+        return VerifierVerdict(
+            status="INCONCLUSIVE",
+            findings=(
+                "MET: a.txt written -- verified\n"
+                "MET: b.txt written -- verified\n"
+                "UNVERIFIED: Check live dashboard tab -- requires interactive click"
+            ),
+            ended_by="verdict",
+            commands=2,
+            requests=3,
+        )
+
+    monkeypatch.setattr(sess_def, "verify_completion", fake_inconclusive_default)
+    try:
+        await sess_def.prompt("Update files and live dashboard.")
+    finally:
+        await sess_def.dispose()
+
+    assert def_verify_calls == 1
+    assert def_parent_step == 4
+    def_tel = sess_def.completion_verification_telemetry
+    assert def_tel["repair_attempted"] is False
+    assert def_tel["unverified_check_attempted"] is False
+    assert def_tel["unverified_check_requests"] == 0
+    assert def_tel["challenge_kinds"] == []
+    assert def_tel["verdicts"][0]["status"] == "INCONCLUSIVE"
+    assert def_tel["verdicts"][0]["unverified_count"] == 1
+    assert def_tel["verdicts"][0]["challenge_kind"] is None
+    assert def_tel["verdicts"][0]["unverified_check_attempted"] is False
+
+    # --- 1) Opt-in (completion_challenge_on_inconclusive=True): 8-req warm check + latch ---
     ws = tmp_path / "ws_unv_happy"
     ws.mkdir()
     verify_calls = 0
@@ -3679,6 +3750,7 @@ async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_an
         stream,
         tools=_make_workspace_tools(ws),
         cwd=ws,
+        completion_challenge_on_inconclusive=True,
     )
     sess.set_completion_verification("auto", effort="adaptive")
     sess.set_completion_verification_context(
@@ -3733,7 +3805,7 @@ async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_an
     assert v0["unverified_check_budget_hit"] is False
     assert v0["unverified_check_cache_read_share"] == pytest.approx(0.9)
 
-    # --- 2) Negative guards: INCONCLUSIVE must NOT trigger warm check ---
+    # --- 2) Negative guards (with opt-in enabled): INCONCLUSIVE must NOT trigger warm check ---
     neg_cases = [
         ("ended_by_wall", "wall", 2, "UNVERIFIED: item -- gap", 300.0, 2.0),
         ("ended_by_requests", "requests", 2, "UNVERIFIED: item -- gap", 300.0, 2.0),
@@ -3759,6 +3831,7 @@ async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_an
             _ScopedTreeStream(nreply),
             tools=_make_workspace_tools(nws),
             cwd=nws,
+            completion_challenge_on_inconclusive=True,
         )
         ns.set_completion_verification("on", effort="medium")
         ns.set_completion_verification_context(

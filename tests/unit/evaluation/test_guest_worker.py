@@ -6333,17 +6333,49 @@ class TestMatchedEvaluationHooks:
     async def test_wave1_minor1_legacy_verifier_rounds_resolves_adaptive_effort(
         self, tmp_path: Path
     ) -> None:
-        """Wave 1 MINOR-1 regression: legacy ``verifier_rounds > 0`` resolves
-        ``verifier_reasoning_effort='adaptive'`` to ``'medium'`` on simple runs
-        and ``None`` (inherit) on complex/caveated runs instead of passing raw
-        ``'adaptive'`` into ``session.verify_completion``."""
+        """Wave 1 MINOR-1 + Gen 10.1 regression: legacy ``verifier_rounds > 0``
+        resolves ``verifier_reasoning_effort='adaptive'`` to ``'medium'`` on both
+        simple and routine multi-step runs (high mutations/tool calls) and
+        escalates to ``None`` (inherit) on anomaly/caveated runs instead of
+        passing raw ``'adaptive'`` into ``session.verify_completion``."""
         seen_efforts: list[str | None] = []
 
-        async def _run_case(name: str, final_reply: str) -> str | None:
+        async def _run_case(
+            name: str,
+            final_reply: str,
+            *,
+            write_count: int = 0,
+            read_count: int = 0,
+        ) -> str | None:
             def on_prompt(
                 sess: FakeSession, text: str, images: Sequence[ImageContent] | None
             ) -> None:
                 del text, images
+                for idx in range(write_count):
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"w-{idx}",
+                            tool_name="write",
+                            result=ToolResult(
+                                tool_call_id=f"w-{idx}",
+                                tool_name="write",
+                                content=[TextContent(text="ok")],
+                                details={"path": str(tmp_path / f"{name}_{idx}.txt")},
+                            ),
+                        )
+                    )
+                for idx in range(read_count):
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"r-{idx}",
+                            tool_name="read",
+                            result=ToolResult(
+                                tool_call_id=f"r-{idx}",
+                                tool_name="read",
+                                content=[TextContent(text="ok")],
+                            ),
+                        )
+                    )
                 msg = Message(
                     role="assistant",
                     content=[TextContent(text=final_reply)],
@@ -6393,6 +6425,16 @@ class TestMatchedEvaluationHooks:
 
         # Simple run -> resolved to "medium" (never raw "adaptive").
         assert await _run_case("simple", "Completed report.txt cleanly.") == "medium"
+        # Routine multi-step run (10 mutations, 30 tool calls, no caveats) -> stays "medium".
+        assert (
+            await _run_case(
+                "multistep",
+                "Completed all 10 report sections cleanly.",
+                write_count=10,
+                read_count=20,
+            )
+            == "medium"
+        )
         # Caveated run -> escalated to None (inherit parent effort).
         assert (
             await _run_case(
