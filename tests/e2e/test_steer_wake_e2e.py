@@ -377,6 +377,49 @@ async def test_an_unsolicited_opener_ahead_on_the_lock_carries_the_person_on_cal
 
 
 @pytest.mark.asyncio
+async def test_peer_retry_during_opening_commit_is_not_a_second_steer(
+    headless_tui_env: Path,
+) -> None:
+    stream = ScriptedStream([text_turn("answer"), text_turn("extra call")])
+    session = _session(headless_tui_env, "peer-retry", stream)
+    events: list[AgentEvent] = []
+    session.subscribe(events.append)
+    peer_id = "peer-" + "a" * 32
+
+    async def send_peer() -> None:
+        await session.receive_peer_message(
+            "PEER-ONCE", mode="steer", sender={"pid": 57}, message_id=peer_id
+        )
+
+    try:
+        with bounded(BOUND_S, "a peer retry racing the opening append"):
+            # Hold publication so the retry sees a busy turn but no durable ID,
+            # regardless of disk speed. The opening drain runs after the commit.
+            async with session.transcript._lock:
+                await send_peer()
+                session.steer("PERSON-ONCE", producer_command_id="op-once")
+                await _until(lambda: session._is_streaming, what="the peer turn to start")
+                assert not session.transcript.has_entry(peer_id)
+                await send_peer()
+            await _until(lambda: not session._background_tasks, what="both wakes to settle")
+            assert len(stream.requests) == 1
+            request = "\n".join(_request_texts(stream.requests[0]))
+            assert request.count("PEER-ONCE") == request.count("PERSON-ONCE") == 1
+            assert sum(m.id == peer_id for m in session._context.messages) == 1
+            assert sum(row.id == peer_id for row in session.transcript.entries()) == 1
+            assert _context_count(session, "PERSON-ONCE") == 1
+            assert _transcript_count(session, "PERSON-ONCE") == 1
+            delivered, announced = _steer_events(events, "PERSON-ONCE")
+            assert [event.count for event in delivered] == [1]
+            assert len(announced) == 1
+            assert not session.queued_steering()
+            assert not session._steering_producers
+            assert not session._steer_delivery
+    finally:
+        await dispose_quietly(session)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["wake", "owner", "harness"])
 async def test_only_a_person_spooled_into_an_unsolicited_turn_advances_to_call_one(
     headless_tui_env: Path, case: str

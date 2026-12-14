@@ -5010,6 +5010,9 @@ class Session:
         #: answered; reset at each ``_run_turn``. Read by the loop's opening
         #: drain (``_opening_drain_held_input``) so such a run keeps its call.
         self._steering_held_unanswered: bool = False
+        #: Initial rows committed but not yet in context. Only the opening
+        #: drain needs this view; later boundaries see them in the context.
+        self._opening_drain_ids: set[str] | None = None
         self._run_notify_requested: bool = False
         #: Set when a consumed ``wake_prompt`` carries ``notify=True`` AND
         #: ``one_shot=True`` (``every_ms is None``). Keeps accidental
@@ -28900,6 +28903,8 @@ class Session:
             except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn setup
                 pass
             new_messages = []
+            if drain_steering_on_open and initial:
+                self._opening_drain_ids = {message.id for message in initial}
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
@@ -29256,6 +29261,7 @@ class Session:
             self._arm_cache_keepalive()
             _guard_turn_settled_normally = True
         finally:
+            self._opening_drain_ids = None  # The loop may exit before its first drain.
             # The join comes FIRST (stop the in-turn pings before the turn's own
             # teardown) but must not be a way past it. ``gather(...,
             # return_exceptions=True)`` absorbs the PING's cancellation, yet it still
@@ -34308,6 +34314,8 @@ class Session:
         # extra provider call to tell the model something the next turn would
         # have carried for free. Already persisted at park time, so there is no
         # transcript write here either.
+        opening_ids = self._opening_drain_ids
+        self._opening_drain_ids = None
         self._flush_context_journal()
         messages: list[AgentMessage] = []
         while not self._steering_queue.empty():
@@ -34341,6 +34349,11 @@ class Session:
                     # Durable already, so any spooled copy is a duplicate — the
                     # same rule the append path below applies.
                     await self._forget_spooled_steer(producer_command_id)
+                # A peer retry can queue during the initial append. The loop
+                # extends context with initial AFTER this drain, so that row
+                # already has a ride and must not count as a delivered steer.
+                if opening_ids is not None and message.id in opening_ids:
+                    continue
                 # Durable AND already in live context: consumed, not returned
                 # (see ``_drop_already_held_input``). Returning it made the loop
                 # extend the context with a second copy and buy a call for it.
