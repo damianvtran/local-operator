@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "4e844e04e9c2666f5df712da898f353c42a52ae2",
-		"revisionNote": "Pinned to Desktop 4e844e04e9c2 after reconciling #2354 (monitor_prompt disabled/stalled/blind alert pinning) and #2357 (detached generate_video jobs, completed video_status polls, and standalone video job_result receipts across condensed_projection.py, mobile/projection.py, and mobile web).",
-		"sha256": "399b6e02e691ab7f00f882f0741bedbf1d8b78c4b27994b911a1a0d884f25520",
-		"sourceHash": "b7ecd2e1fdf6793f23198545afae14cda153651ee007c4e586fff0a630bb952e"
+		"revision": "645837a69064a87dd3bbc4184fbdd4392c638375",
+		"revisionNote": "Audited six inputs since 4e844e04e9c2. Relay: tool-row-model/tool-result-details file path fallback (#2393), transcript-reducer final answer photos and prose_ended (#2395, #2404), journal-order transient and dropped steer anchors (#2399, #2403). Desktop-only: desktop-contract import pagination (#2386) and trace-fold-model memoization (#2405).",
+		"sha256": "a76fcca3e20c755a17d4db446c824b685984f376674ce63012c33b949b98ccae",
+		"sourceHash": "d50182d971a68fecf24f144fab98e29a467c918d0db83f79504cca7d0129469f"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

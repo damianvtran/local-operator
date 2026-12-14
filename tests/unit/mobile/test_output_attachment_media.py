@@ -15,11 +15,14 @@ import base64
 import pytest
 
 from local_operator.harness.types import (
+    AgentEndEvent,
     AgentMessage,
     AttachmentContent,
     Content,
     ImageContent,
     Message,
+    MessageEndEvent,
+    MessageStartEvent,
     TextContent,
     ToolCall,
     ToolExecutionEndEvent,
@@ -83,6 +86,34 @@ def test_refs_count_inline_and_artifact_images_on_one_index():
     ]
     for role in ("user", "tool"):
         assert _image_refs(Message(role=role, content=content)) == refs
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_answer_photos_only_attach_to_final_prose_live_and_on_replay(inline):
+    photo = cache_media(PNG_1X1, "image/png")
+    assert photo is not None
+    photo.name = "Blue"
+    content: list[Content] = [TextContent(text="Looking"), photo]
+    if inline:
+        content.append(ImageContent(data="AAAA", mime_type="image/jpeg"))
+    call = ToolCall(id="read-1", name="read", arguments={})
+    narration = Message(role="assistant", content=content, tool_calls=[call])
+    answer = Message(role="assistant", content=[TextContent(text="Done"), photo])
+    messages: list[AgentMessage] = [narration, answer]
+    live = _make_fold()
+    for message in messages:
+        live.fold_event(MessageStartEvent(message=message))
+        live.fold_event(MessageEndEvent(message=message))
+    live.fold_event(AgentEndEvent(messages=messages))
+    replay = _make_fold()
+    replay.fold_history(messages)
+    for fold in (live, replay):
+        rows = {row.id: row for row in fold.projection.transcript}
+        # The attachment endpoint counts the skipped photo, too.
+        assert rows[narration.id].images == (
+            [{"index": 1, "mime_type": "image/jpeg"}] if inline else []
+        )
+        assert rows[answer.id].images == [{"index": 0, "mime_type": "image/png", "name": "Blue"}]
 
 
 def test_history_fold_attaches_artifact_refs_to_the_settled_row():
