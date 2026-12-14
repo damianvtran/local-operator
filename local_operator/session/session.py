@@ -68,6 +68,8 @@ from collections.abc import (
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from dataclasses import is_dataclass
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -7809,8 +7811,12 @@ class Session:
                                 raw_cache[cur_id] = _captured_block_raw_bytes(block)
                             cur_raw = raw_cache[cur_id]
                             if cur_raw is not None and is_clock_only_screen_diff(prev_raw, cur_raw):
-                                elided_notice = CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE.format(
-                                    stream_id=stream_id
+                                elided_notice = (
+                                    DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=stream_id)
+                                    if prev_raw == cur_raw
+                                    else CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE.format(
+                                        stream_id=stream_id
+                                    )
                                 )
                     if elided_notice is not None:
                         if new_content is None:
@@ -7888,12 +7894,12 @@ class Session:
         offset = details.get("offset")
         limit = details.get("limit")
         if offset is not None or limit is not None:
-            parts: list[str] = []
-            if offset is not None:
-                parts.append(f"offset={offset}")
-            if limit is not None:
-                parts.append(f"limit={limit}")
-            return canonical_path, f"offset:{offset}:limit:{limit}", ", ".join(parts)
+            range_parts = tuple(
+                f"{label}={val}"
+                for label, val in (("offset", offset), ("limit", limit))
+                if val is not None
+            )
+            return canonical_path, f"offset:{offset}:limit:{limit}", ", ".join(range_parts)
         if details.get("summary"):
             range_key = "summary:guidance" if details.get("guidance_index") else "summary"
             return canonical_path, range_key, "summary"
@@ -39752,10 +39758,22 @@ class Session:
         flush = False
         stale: Any = None
         cache_ratio: float | None = None
+        warm_protected_dup_indices, elided_only_anchor_indices = (
+            self._elided_only_read_text_anchor_indices(swept)
+        )
+        protected_warm_read_indices = elided_only_anchor_indices | warm_protected_dup_indices
         compute: Any = getattr(compaction_api, "stale_set", None)
         due: Any = getattr(compaction_api, "stale_flush_due", None)
         if callable(compute) and callable(due):
             stale = compute(swept, frames=frames)
+            if protected_warm_read_indices and stale is not None and getattr(stale, "reads", ()):
+                filtered_reads = tuple(
+                    idx for idx in stale.reads if idx not in protected_warm_read_indices
+                )
+                if len(filtered_reads) != len(stale.reads):
+                    stale_dc: Any = stale
+                    if is_dataclass(stale_dc) and not isinstance(stale_dc, type):
+                        stale = cast(Any, dataclass_replace(stale_dc, reads=filtered_reads))
             default_max_frames = int(getattr(compaction_api, "STALE_FLUSH_MAX_FRAMES", 24))
             default_max_text_bytes = int(
                 getattr(compaction_api, "STALE_FLUSH_MAX_TEXT_BYTES", 128_000)
@@ -40044,8 +40062,14 @@ class Session:
                             cache_ratio = await ratio_awaitable
                 if cache_ratio is not None:
                     prune_extra["cache_read_to_write_ratio"] = cache_ratio
+            is_idle_sweep = (now_ms - last_ms) >= idle_flush_ms
+            prune_target = (
+                [msg for idx, msg in enumerate(swept) if idx not in warm_protected_dup_indices]
+                if (warm_protected_dup_indices and not is_idle_sweep)
+                else swept
+            )
             try:
-                prune_outputs(swept, now_ms, last_ms, **prune_extra)
+                prune_outputs(prune_target, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):
                 pass  # optional pruning hook absent; degrade to no pruning
 
@@ -40249,6 +40273,144 @@ class Session:
         )
         return rematerialized
 
+    @staticmethod
+    def _parse_read_range_span(range_key: str) -> tuple[int, int] | None:
+        """Parse finite ``range:<start>-<end>`` into inclusive ``(start, end)``, or ``None``."""
+        if not range_key.startswith("range:"):
+            return None
+        spec = range_key[len("range:") :]
+        start_s, sep, end_s = spec.partition("-")
+        if not sep or not end_s.strip():
+            return None
+        try:
+            start = int(start_s)
+            end = int(end_s)
+        except (TypeError, ValueError):
+            return None
+        if start < 1 or end < start:
+            return None
+        return start, end
+
+    def _canonical_superseded_read_text_indices(self, messages: Sequence[Message]) -> set[int]:
+        """Return indices in ``messages`` superseded under canonical ``_wire_read_text_target``.
+
+        Supplements ``compaction.pruning._superseded_indices`` so normalized
+        paths (``os.path.normpath``, ``details["file_path"]``) and tool-name
+        aliasing (``read`` / ``read_file``) never let an elided duplicate dodge
+        supersede detection when a newer read of the same canonical resource or
+        a covering full/wider read survives later in ``messages``.
+        """
+        seen_keys: set[tuple[str, str]] = set()
+        seen_full_paths: set[str] = set()
+        seen_spans: dict[str, list[tuple[int, int]]] = {}
+        superseded: set[int] = set()
+
+        for idx in range(len(messages) - 1, -1, -1):
+            target = self._wire_read_text_target(messages[idx])
+            if target is None:
+                continue
+            canonical_path, range_key, _ = target
+            key = (canonical_path, range_key)
+            span = self._parse_read_range_span(range_key)
+            is_sup = key in seen_keys or (range_key != "full" and canonical_path in seen_full_paths)
+            if not is_sup and span is not None:
+                start, end = span
+                for later_start, later_end in seen_spans.get(canonical_path, ()):
+                    if start >= later_start and end <= later_end:
+                        is_sup = True
+                        break
+            if is_sup:
+                superseded.add(idx)
+            seen_keys.add(key)
+            if range_key == "full":
+                seen_full_paths.add(canonical_path)
+            elif span is not None:
+                seen_spans.setdefault(canonical_path, []).append(span)
+        return superseded
+
+    def _elided_only_read_text_anchor_indices(
+        self, swept: Sequence[Message]
+    ) -> tuple[set[int], set[int]]:
+        """Return ``(warm_protected_dup_indices, elided_only_anchor_indices)`` in ``swept``.
+
+        An anchor in ``swept`` is "elided-only" when frozen duplicate-read
+        elisions point to it later in ``swept`` and removing all such elided
+        duplicates leaves that anchor NOT superseded by any remaining unpruned
+        read. Excluding these anchors (and their frozen elided duplicates) from
+        warm-cache ``stale_flush_due`` and ``oversized_supersede`` prevents
+        pointless prefix-cache wipes that would immediately rematerialize the
+        elided duplicate for ~0 net savings, while preserving real
+        ``v1 -> v1(elided) -> v2`` supersedes and cold/idle cleanup.
+        """
+        elisions = getattr(self, "_duplicate_read_text_wire_elisions", None)
+        if not elisions:
+            return set(), set()
+
+        elisions_by_msg_id: dict[str, set[str]] = {}
+        for (dup_msg_id, _pos), entry in elisions.items():
+            elisions_by_msg_id.setdefault(dup_msg_id, set()).add(entry[2])
+
+        live_anchor_idx_by_id: dict[str, int] = {}
+        for idx, msg in enumerate(swept):
+            if not msg.id or self._wire_read_text_target(msg) is None:
+                continue
+            if any(
+                isinstance(block, TextContent) and len(block.text) >= DUPLICATE_READ_TEXT_MIN_CHARS
+                for block in msg.content
+            ):
+                live_anchor_idx_by_id[msg.id] = idx
+
+        dup_anchors_by_idx: dict[int, set[int]] = {}
+        anchored_indices: set[int] = set()
+        for idx, msg in enumerate(swept):
+            if not msg.id or (msg.provider_payload or {}).get("pruned"):
+                continue
+            anchor_ids = elisions_by_msg_id.get(msg.id)
+            if not anchor_ids:
+                continue
+            resolved_anchors: set[int] = set()
+            all_live_prior = True
+            for anchor_id in anchor_ids:
+                anchor_idx = live_anchor_idx_by_id.get(anchor_id)
+                if anchor_idx is None or anchor_idx >= idx:
+                    all_live_prior = False
+                    break
+                resolved_anchors.add(anchor_idx)
+            if all_live_prior and resolved_anchors:
+                dup_anchors_by_idx[idx] = resolved_anchors
+                anchored_indices.update(resolved_anchors)
+
+        if not dup_anchors_by_idx:
+            return set(), set()
+
+        elided_dup_indices = set(dup_anchors_by_idx)
+        non_elided_pairs = [
+            (idx, msg) for idx, msg in enumerate(swept) if idx not in elided_dup_indices
+        ]
+        non_elided_msgs = [msg for _, msg in non_elided_pairs]
+
+        genuinely_superseded: set[int] = set()
+        try:
+            from local_operator.compaction.pruning import _superseded_indices
+
+            for pos in _superseded_indices(non_elided_msgs):
+                genuinely_superseded.add(non_elided_pairs[pos][0])
+        except Exception:  # noqa: BLE001 — optional pruning hook
+            pass
+        for pos in self._canonical_superseded_read_text_indices(non_elided_msgs):
+            genuinely_superseded.add(non_elided_pairs[pos][0])
+
+        elided_only_anchor_indices = anchored_indices - genuinely_superseded
+        if not elided_only_anchor_indices:
+            return set(), set()
+
+        warm_protected_dup_indices = {
+            dup_idx
+            for dup_idx, anchor_idxs in dup_anchors_by_idx.items()
+            if anchor_idxs.issubset(elided_only_anchor_indices)
+        }
+        return warm_protected_dup_indices, elided_only_anchor_indices
+
     def _reconcile_output_pruned_read_text_anchors(
         self,
         swept: Sequence[Message],
@@ -40258,41 +40420,36 @@ class Session:
         """Reconcile elided duplicate text reads whose anchor was pruned by ``prune_tool_outputs``.
 
         - If an elided duplicate is still superseded by a newer unpruned read
-          in ``swept`` (same key, covering range, or full-file read), prune it
+          in ``swept`` (by raw ``_superseded_indices`` OR canonical
+          ``_wire_read_text_target`` path/range/tool-alias matching), prune it
           in both canonical history and ``swept`` so stale content never
           resurrects on a later render or session resume.
         - If an elided duplicate IS itself the newest surviving (non-superseded)
           read (e.g. an unchanged ``r1 -> r2 (elided) -> r3 (elided)`` chain
-          where ``r1`` was pruned), pop its frozen elision and restore canonical
-          text onto ``swept`` so the newest read stays legible.
+          where ``r1`` was pruned on an idle sweep), pop its frozen elision and
+          restore canonical text onto ``swept`` so the newest read stays legible.
         """
         elisions = getattr(self, "_duplicate_read_text_wire_elisions", None)
         if not elisions or not output_pruned_anchors:
             return
 
         swept_by_id = {m.id: m for m in swept if m.id}
+        swept_idx_by_id = {m.id: idx for idx, m in enumerate(swept) if m.id}
         canonical_by_id = {
             m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
         }
 
-        superseded_msg_ids: set[str] | None = None
+        superseded_msg_ids: set[str] = set()
         try:
             from local_operator.compaction.pruning import _superseded_indices
 
             superseded_msg_ids = {
                 swept[idx].id for idx in _superseded_indices(swept) if swept[idx].id
             }
-        except Exception:  # noqa: BLE001 — fallback to newest-per-key when hook unavailable
-            superseded_msg_ids = None
+        except Exception:  # noqa: BLE001 — optional pruning hook
+            superseded_msg_ids = set()
 
-        newest_unpruned_by_key: dict[tuple[str, str], str] = {}
-        if superseded_msg_ids is None:
-            for msg in swept:
-                if not msg.id:
-                    continue
-                target = self._wire_read_text_target(msg)
-                if target is not None:
-                    newest_unpruned_by_key[(target[0], target[1])] = msg.id
+        canonical_superseded_indices = self._canonical_superseded_read_text_indices(swept)
 
         preserve_keys: list[tuple[str, int]] = []
         prune_keys: list[tuple[str, int]] = []
@@ -40300,13 +40457,10 @@ class Session:
             canonical_path, range_key, anchor_id = entry[0], entry[1], entry[2]
             if (anchor_id, canonical_path, range_key) not in output_pruned_anchors:
                 continue
-            if msg_id not in swept_by_id:
+            msg_idx = swept_idx_by_id.get(msg_id)
+            if msg_idx is None:
                 continue
-            is_superseded = (
-                msg_id in superseded_msg_ids
-                if superseded_msg_ids is not None
-                else newest_unpruned_by_key.get((canonical_path, range_key)) != msg_id
-            )
+            is_superseded = msg_id in superseded_msg_ids or msg_idx in canonical_superseded_indices
             if is_superseded:
                 prune_keys.append((msg_id, pos))
             else:

@@ -1029,6 +1029,74 @@ async def test_read_image_never_uses_clock_only_diff_elision(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_captured_frame_without_source_sha_uses_identical_notice_for_equal_bytes(
+    tmp_path,
+) -> None:
+    """When ``source_sha256`` is absent on a ``captured_frame`` stream, byte-identical
+    frames still emit ``DUPLICATE_CAPTURE_NOTICE_TEMPLATE`` while a clock-only tick
+    emits ``CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE``."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from local_operator.harness.types import AgentMessage, TextContent
+    from local_operator.session.session import (
+        CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE,
+        DUPLICATE_CAPTURE_NOTICE_TEMPLATE,
+    )
+
+    base = Image.new("RGB", (640, 360), (242, 244, 248))
+    buf_base = io.BytesIO()
+    base.save(buf_base, format="PNG")
+    b64_base = base64.b64encode(buf_base.getvalue()).decode("ascii")
+
+    ticked = base.copy()
+    ImageDraw.Draw(ticked).rectangle((580, 2, 627, 11), fill=(255, 255, 255))
+    buf_ticked = io.BytesIO()
+    ticked.save(buf_ticked, format="PNG")
+    b64_ticked = base64.b64encode(buf_ticked.getvalue()).decode("ascii")
+
+    def _frame(mid: str, rev: str, b64: str) -> Message:
+        return Message(
+            id=mid,
+            role="tool",
+            tool_call_id=f"tc-{mid}",
+            tool_name="mcp__desktop_shot",
+            content=[
+                TextContent(text=f"frame {rev}"),
+                ImageContent(
+                    data=b64,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        stream_id="screen", revision_id=rev, producer_scope="mcp:sess:shot"
+                    ),
+                    source_sha256=None,
+                ),
+            ],
+        )
+
+    session = make_session(tmp_path / "sess_no_sha", ScriptedStream(["ok"]))
+    try:
+        hist: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a1"),
+            _frame("f1", "r1", b64_base),
+            Message.assistant("a2"),
+            _frame("f2", "r2", b64_base),
+        ]
+        out1 = session._render_history(hist)
+        assert not any(isinstance(b, ImageContent) for b in out1[4].content)
+        assert DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen") in out1[4].text
+
+        hist.extend([Message.assistant("a3"), _frame("f3", "r3", b64_ticked)])
+        out2 = session._render_history(hist)
+        assert not any(isinstance(b, ImageContent) for b in out2[6].content)
+        assert CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen") in out2[6].text
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_read_image_exact_sha_duplicate_elided_and_rematerialized(tmp_path) -> None:
     """Repeated ``read`` of an unchanged image path elides duplicate wire pixels,
     while modified bytes at the same path or different paths stay full pixels,

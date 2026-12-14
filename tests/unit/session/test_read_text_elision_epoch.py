@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from typing import Any
 
 import pytest
 
@@ -68,16 +69,16 @@ def _read_msg(
     path: str | None = "/work/report.txt",
     text: str,
     tool_name: str = "read",
-    details_extra: dict | None = None,
+    details_extra: dict[str, Any] | None = None,
     is_error: bool = False,
     pruned: bool = False,
 ) -> Message:
-    details: dict = {}
+    details: dict[str, Any] = {}
     if path is not None:
         details["path"] = path
     if details_extra:
         details.update(details_extra)
-    payload: dict = {"details": details}
+    payload: dict[str, Any] = {"details": details}
     if pruned:
         payload["pruned"] = True
     return Message(
@@ -607,3 +608,235 @@ async def test_duplicate_read_text_anchor_pruning_chain_rematerialization_and_sw
         assert not (g3.provider_payload or {}).get("pruned")
     finally:
         await sess_rng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_warm_cache_sweep_skips_elided_only_anchors_for_batch_flush_and_oversized_supersede(
+    tmp_path,
+) -> None:
+    """Regression for PR #5279 MAJOR-1: unchanged elided duplicate reads must
+    NEVER trigger warm-cache prefix wipes (neither ``stale_flush_due`` nor
+    ``oversized_supersede``) when pruning the anchor would merely rematerialize
+    its elided duplicate for ~0 net savings, while real ``v1 -> v1(elided) -> v2``
+    supersedes still flush and prune normally."""
+    now_ms = int(time.time() * 1000)
+
+    # --- Repro 1: 9 x 15.5 KiB unchanged ranged re-reads (> 128 KB ceiling) on warm cache ---
+    sess_batch = _make_session(tmp_path / "warm_batch")
+    try:
+        hist: list[AgentMessage] = [Message.user("inspect 9 slices")]
+        anchors: list[Message] = []
+        dups: list[Message] = []
+        for idx in range(9):
+            body = f"slice-{idx} " + ("x" * 15_600)
+            r_anchor = _read_msg(
+                f"a-{idx}",
+                path=f"/work/file_{idx}.txt",
+                text=body,
+                details_extra={"range": "1-200"},
+            )
+            r_dup = _read_msg(
+                f"d-{idx}",
+                path=f"/work/file_{idx}.txt",
+                text=body,
+                details_extra={"range": "1-200"},
+            )
+            anchors.append(r_anchor)
+            dups.append(r_dup)
+            hist.extend([Message.assistant(f"read {idx}"), r_anchor])
+            sess_batch._render_history(hist)
+            hist.extend([Message.assistant(f"re-read {idx}"), r_dup])
+            rendered = sess_batch._render_history(hist)
+            assert "[unchanged:" in rendered[-1].text
+
+        hist.append(Message.assistant("continue"))
+        sess_batch._context.messages = list(hist)
+        sess_batch._last_provider_request_ms = now_ms
+
+        flushed = await sess_batch._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            sess_batch._render_for_compaction(),
+        )
+        assert flushed is False, "unchanged elided duplicates must not trigger warm batch flush"
+        assert all(not (a.provider_payload or {}).get("pruned") for a in anchors)
+        assert all(not (d.provider_payload or {}).get("pruned") for d in dups)
+        assert len(sess_batch._duplicate_read_text_wire_elisions) == 9
+
+        # Positive control: once real v2 reads supersede those 9 slices, warm batch flush DOES fire.
+        for idx in range(9):
+            v2 = _read_msg(
+                f"v2-{idx}",
+                path=f"/work/file_{idx}.txt",
+                text=f"slice-{idx}-v2 " + ("y" * 15_600),
+                details_extra={"range": "1-200"},
+            )
+            hist.extend([v2, Message.assistant(f"after v2 {idx}")])
+        sess_batch._context.messages = list(hist)
+        flushed_v2 = await sess_batch._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            sess_batch._render_for_compaction(),
+        )
+        assert flushed_v2 is True
+        assert all((a.provider_payload or {}).get("pruned") is True for a in anchors)
+        assert all((d.provider_payload or {}).get("pruned") is True for d in dups)
+        assert not sess_batch._duplicate_read_text_wire_elisions
+    finally:
+        await sess_batch.dispose()
+
+    # --- Repro 2: 1 x 35 KiB read (>= 8,000 tokens) + 1 unchanged elided re-read on warm cache ---
+    sess_big = _make_session(tmp_path / "warm_oversized")
+    try:
+        # Distinct word-heavy 40 KiB text guaranteed to exceed OVERSIZED_SUPERSEDE_TOKENS (8,000),
+        # while huge_v2 is shorter so victim_tokens[m1] >= suffix_tokens[m1] holds when v2 arrives.
+        huge_v1 = "\n".join(f"line_{i:04d} alpha_{i} beta_{i} gamma_{i}" for i in range(1_200))
+        huge_v2 = "\n".join(f"line_{i:04d} delta_{i} eps_{i} zeta_{i}" for i in range(200))
+        m1 = _read_msg("big-1", path="/work/huge.log", text=huge_v1)
+        m2 = _read_msg("big-2", path="/work/huge.log", text=huge_v1)
+        h_big: list[AgentMessage] = [
+            Message.user("read huge.log"),
+            Message.assistant("first"),
+            m1,
+        ]
+        sess_big._render_history(h_big)
+        h_big.extend([Message.assistant("second"), m2])
+        assert "[unchanged:" in sess_big._render_history(h_big)[-1].text
+        h_big.append(Message.assistant("done"))
+        sess_big._context.messages = list(h_big)
+        sess_big._last_provider_request_ms = now_ms
+
+        await sess_big._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            sess_big._render_for_compaction(),
+        )
+        assert not (m1.provider_payload or {}).get(
+            "pruned"
+        ), "oversized_supersede must not wipe warm anchor for an elided unchanged duplicate"
+        assert not (m2.provider_payload or {}).get("pruned")
+        assert ("big-2", 0) in sess_big._duplicate_read_text_wire_elisions
+
+        # Positive control: a real v2 read supersedes m1, allowing oversized_supersede + m2 prune.
+        m3 = _read_msg("big-3", path="/work/huge.log", text=huge_v2)
+        h_big.extend([m3, Message.assistant("checked v2")])
+        sess_big._context.messages = list(h_big)
+        await sess_big._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            sess_big._render_for_compaction(),
+        )
+        assert (m1.provider_payload or {}).get("pruned") is True
+        assert (m2.provider_payload or {}).get("pruned") is True
+        assert not (m3.provider_payload or {}).get("pruned")
+    finally:
+        await sess_big.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_prunes_superseded_duplicates_across_normalized_paths_and_tool_aliases(
+    tmp_path,
+) -> None:
+    """Regression for PR #5279 MAJOR-2: canonical path normalization
+    (``/work/sub/../a.txt`` vs ``/work/a.txt``), ``details["file_path"]``, and
+    ``read``/``read_file`` aliasing must NEVER let a superseded elided duplicate
+    resurrect stale content when its anchor is pruned."""
+    big_v1 = ("stale version one " * 120).strip()
+    big_v2 = ("fresh version two " * 120).strip()
+    assert len(big_v1) >= DUPLICATE_READ_TEXT_MIN_CHARS
+
+    # --- Case 1: normalized path mismatch m1(/sub/../a) -> m2(/a, elided) -> m3(/sub/../a, v2) ---
+    sess_norm = _make_session(tmp_path / "norm_alias")
+    try:
+        m1 = _read_msg("n1", path="/work/sub/../a.txt", text=big_v1)
+        m2 = _read_msg("n2", path="/work/a.txt", text=big_v1)
+        m3 = _read_msg("n3", path="/work/sub/../a.txt", text=big_v2)
+        hist: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a1"),
+            m1,
+            Message.assistant("a2"),
+            m2,
+        ]
+        assert "[unchanged:" in sess_norm._render_history(hist)[4].text
+        hist.extend([Message.assistant("a3"), m3, Message.assistant("done")])
+        sess_norm._context.messages = list(hist)
+        for msg in hist:
+            if isinstance(msg, Message):
+                await sess_norm._transcript.append_message(msg)
+
+        sess_norm._last_provider_request_ms = 1
+        await sess_norm._sweep_stale_outputs(
+            compaction_api, CompactionSettings(), sess_norm._render_for_compaction()
+        )
+        assert (m1.provider_payload or {}).get("pruned") is True
+        assert (m2.provider_payload or {}).get("pruned") is True
+        assert not (m3.provider_payload or {}).get("pruned")
+        rendered = sess_norm._render_history(sess_norm._context.messages)
+        assert big_v1 not in rendered[4].text
+        assert rendered[6].text == big_v2
+    finally:
+        await sess_norm.dispose()
+
+    # --- Case 2: ranged normalized path superseded by full read ---
+    sess_norm_rng = _make_session(tmp_path / "norm_range_alias")
+    try:
+        r1 = _read_msg(
+            "nr1", path="/work/sub/../r.txt", text=big_v1, details_extra={"range": "1-40"}
+        )
+        r2 = _read_msg("nr2", path="/work/r.txt", text=big_v1, details_extra={"range": "1-40"})
+        r3 = _read_msg("nr3", path="/work/sub/../r.txt", text=big_v2)
+        h_rng: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a1"),
+            r1,
+            Message.assistant("a2"),
+            r2,
+        ]
+        assert "[unchanged:" in sess_norm_rng._render_history(h_rng)[4].text
+        h_rng.extend([Message.assistant("a3"), r3, Message.assistant("done")])
+        sess_norm_rng._context.messages = list(h_rng)
+        sess_norm_rng._last_provider_request_ms = 1
+        await sess_norm_rng._sweep_stale_outputs(
+            compaction_api, CompactionSettings(), sess_norm_rng._render_for_compaction()
+        )
+        assert (r1.provider_payload or {}).get("pruned") is True
+        assert (r2.provider_payload or {}).get("pruned") is True
+        assert not (r3.provider_payload or {}).get("pruned")
+    finally:
+        await sess_norm_rng.dispose()
+
+    # --- Case 3: read -> read_file (file_path) elided -> read (v2) ---
+    sess_tool = _make_session(tmp_path / "tool_alias")
+    try:
+        t1 = _read_msg("t1", path="/work/b.txt", text=big_v1, tool_name="read")
+        t2 = _read_msg(
+            "t2",
+            path=None,
+            text=big_v1,
+            tool_name="read_file",
+            details_extra={"file_path": "/work/b.txt"},
+        )
+        t3 = _read_msg("t3", path="/work/b.txt", text=big_v2, tool_name="read")
+        h_tool: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a1"),
+            t1,
+            Message.assistant("a2"),
+            t2,
+        ]
+        assert "[unchanged:" in sess_tool._render_history(h_tool)[4].text
+        h_tool.extend([Message.assistant("a3"), t3, Message.assistant("done")])
+        sess_tool._context.messages = list(h_tool)
+        sess_tool._last_provider_request_ms = 1
+        await sess_tool._sweep_stale_outputs(
+            compaction_api, CompactionSettings(), sess_tool._render_for_compaction()
+        )
+        assert (t1.provider_payload or {}).get("pruned") is True
+        assert (t2.provider_payload or {}).get("pruned") is True
+        assert not (t3.provider_payload or {}).get("pruned")
+        rendered_t = sess_tool._render_history(sess_tool._context.messages)
+        assert big_v1 not in rendered_t[4].text
+        assert rendered_t[6].text == big_v2
+    finally:
+        await sess_tool.dispose()
