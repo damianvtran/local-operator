@@ -79,8 +79,15 @@ MIN_COMPLETION_VERIFY_WALL_S = 120.0
 MIN_COMPLETION_VERIFY_USD = 0.35
 AUTO_VERIFY_MIN_MUTATIONS = 2
 AUTO_VERIFY_MIN_TOOL_CALLS = 3
-#: Request cap for the warm parent repair turn after a FAIL verdict.
+#: Request cap for the warm parent repair turn after a Round-1 FAIL verdict.
 COMPLETION_REPAIR_MAX_REQUESTS = 12
+#: Request cap for the final warm parent repair turn after a Round-2 FAIL verdict.
+COMPLETION_REPAIR_R2_MAX_REQUESTS = 8
+#: Remaining wall-clock and USD gates for selective Round-2 UNMET-only rechecks.
+COMPLETION_RECHECK_MIN_WALL_S = 90.0
+COMPLETION_RECHECK_MIN_USD = 0.40
+#: Hard ceiling on completion-verification rounds per turn.
+COMPLETION_VERIFY_MAX_ROUNDS = 2
 
 #: The role text. It is generic on purpose: the embedder's prompt carries the
 #: request, the claim and the evidence; this carries only how to judge them.
@@ -168,37 +175,38 @@ You are an INDEPENDENT completion verifier. Another agent claims it finished the
 task below. You did not do the work, and you must not modify or repair any of it.
 
 Judge the DELIVERABLE against the REQUEST as written, never against the worker's
-claim or plan. The Artifact Manifest and tool record tell you where to look; they
-are leads, not proof. When a target tool is provided, every check goes through it.
+claim or plan. The Artifact Manifest tells you where to look; it is a lead, not
+proof. When a target tool is provided, every check goes through it.
 
 1. Split the verbatim request into concrete requirements: exact paths and in-place
-   updates (a renamed copy is not the named file), exact counts, values, formulas,
-   and derived arithmetic (recompute totals, subtotals, counts, and averages from
-   their parts), negative/untouched constraints, action-verb fidelity (reversible
-   versus irreversible actions), visual appearance, and submissions/confirmations.
-2. Cross-check every deliverable against the PRIMARY SOURCE FILES listed in the
-   Artifact Manifest, not just against the worker's summary. Run ONE compound
-   read-only script (`command`) to check files, data, values, formulas, counts,
-   git commits/status, or API state, PLUS `render_preview` or `image_path` when
-   visual deliverables exist. Spot-check claimed items first, then hunt for
-   requirements the claim omitted.
-3. Anti-tampering vs programmatic authoring: a requirement faked by tampering
-   with verification artifacts (editing test expectations, grader/status markers,
-   or fabricated logs) is UNMET. Producing or editing a requested deliverable
-   programmatically (via script, CLI, or document XML) is MET when the resulting
-   artifact and visible state satisfy every requirement, unless explicitly forbidden.
+   updates (a copy is not the named file), exact values/counts/formulas (recompute
+   derived totals/averages from their parts), required durations/models/assets,
+   untouched constraints, visual layout, and browser/app submissions.
+2. Audit deliverables against PRIMARY SOURCE FILES in the Artifact Manifest using
+   compact, discrepancy-only compound read-only Python/shell scripts (`<= 4 KiB`
+   output printing a concise JSON summary + exact `DIFF`/`MISMATCH` lines; NEVER
+   dump raw XML, CSV, or HTML). For multi-page PDFs/Office decks (`<= 24` pages),
+   call `render_preview(pages="all")` to inspect all pages in 1 call via labeled
+   2x3 contact sheets, then zoom suspicious seams/labels with single-page
+   `render_preview` or `image_path` + `crop=[x1,y1,x2,y2]`. When work lives in an
+   open web app/browser, use `browser_inspect` (`"list"`, then tab index/substring).
+3. Definite UNMET rules: any worker-admitted deviation from an explicit request
+   instruction, early stop/timeout before a requested duration, substituted
+   asset/model/method when a specific one was required, leaked credential/secret
+   in committed or output files, or tampering with test/grader artifacts is UNMET,
+   NEVER UNVERIFIED. Programmatic authoring (script, CLI, or document XML) is MET
+   when the resulting deliverable and visible state satisfy every requirement,
+   unless explicitly forbidden.
 4. Anti-False-FAIL rule: mark a requirement UNMET ONLY when you directly observe
-   concrete state contradicting an explicit requirement in the request, or when
-   the worker's claim explicitly admits leaving a fixable requirement undone or
-   caveated. Never mark UNMET for unrequested polish, alternative implementation
-   methods, or minor uncheckable peripheral details (use UNVERIFIED when a
-   peripheral detail cannot be checked; never guess UNMET).
-5. Change nothing. Strictly read-only: never write, move, delete, save, or open
-   an editor on workspace artifacts. Stop immediately once every requirement is
-   verified or any decisive UNMET defect is proven.
+   concrete state contradicting an explicit requirement in the request, or one of
+   the definite UNMET conditions above holds. Never mark UNMET for unrequested
+   polish, style preferences, or alternative valid methods; use UNVERIFIED only
+   for minor uncheckable peripheral details (never guess UNMET).
+5. Strictly read-only: change nothing. Stop once every requirement is verified or
+   any decisive UNMET defect is proven.
 
-Return ONLY the single JSON assessment object described in the typed-evidence
-schema below, citing exact Evidence IDs observed during this check.
+Return ONLY the single JSON assessment object described below, citing exact
+Evidence IDs observed during this check.
 """
 
 #: How much of each prompt field rides along. The request and claim are short in
@@ -206,6 +214,8 @@ schema below, citing exact Evidence IDs observed during this check.
 #: verifier's cost is bounded by its request cap only if its prompt is bounded.
 MAX_REQUEST_CHARS = 8_000
 MAX_CLAIM_CHARS = 4_000
+#: Compact claim ceiling in typed Critic v2.1 mode to trim cold prompt tokens.
+MAX_TYPED_CLAIM_CHARS = 1_500
 MAX_OBSERVATION_CHARS = 12_000
 #: Findings travel back into the parent's challenge text; bound them too.
 MAX_FINDINGS_CHARS = 4_000
@@ -449,24 +459,32 @@ class VerifierLimits:
         }
 
 
-#: Tight, cache-preserving default limits for Critic v2 host-inspector checks:
-#: 4 compound/visual inspections, 0 local-tool padding, 6 requests total, and
-#: 120 s wall cap (comfortably inside 5-minute parent prompt-cache TTL).
+#: Cache-preserving default limits for Critic v2.1 host-inspector checks:
+#: 6 compound/visual/browser inspections, 0 local-tool padding, 8 requests total,
+#: and 150 s wall cap (comfortably inside 5-minute parent prompt-cache TTL).
 CRITIC_V2_LIMITS = VerifierLimits(
-    max_commands=4,
+    max_commands=6,
     local_tool_allowance=0,
-    max_requests=6,
-    wall_s=120.0,
+    max_requests=8,
+    wall_s=150.0,
+)
+
+#: Tight limits for selective Round-2 UNMET-only recheck after parent repair.
+CRITIC_V2_RECHECK_LIMITS = VerifierLimits(
+    max_commands=2,
+    local_tool_allowance=0,
+    max_requests=4,
+    wall_s=45.0,
 )
 
 
 def critic_v2_limits(
     *,
-    max_commands: int = 4,
+    max_commands: int = 6,
     local_tool_allowance: int = 0,
-    wall_s: float = 120.0,
+    wall_s: float = 150.0,
 ) -> VerifierLimits:
-    """Build :class:`VerifierLimits` sized for Critic v2 checks."""
+    """Build :class:`VerifierLimits` sized for Critic v2.1 checks."""
     return VerifierLimits(
         max_commands=max_commands,
         local_tool_allowance=local_tool_allowance,
@@ -500,6 +518,7 @@ class VerifierVerdict:
     tools: tuple[str, ...] = ()
     transcript_dir: str | None = None
     usage: dict[str, Any] | None = field(default=None)
+    cost_usd: float | None = None
     caps_hit: tuple[str, ...] = ()
     local_tools: int = 0
 
@@ -515,6 +534,7 @@ class VerifierVerdict:
             "local_tools": self.local_tools,
             "wall_s": round(self.wall_s, 3),
             "usage": self.usage,
+            "cost_usd": self.cost_usd,
         }
 
 
@@ -534,6 +554,7 @@ def build_verifier_prompt(
     artifact_manifest: str | None = None,
     target_tools: Sequence[str] = (),
     limits: VerifierLimits | None = None,
+    max_claim_chars: int = MAX_CLAIM_CHARS,
 ) -> str:
     """The verifier's task message: the request, the claim, optional artifact
     manifest, the worker's recorded tool evidence, the last observation, and
@@ -571,7 +592,7 @@ def build_verifier_prompt(
         _bounded(request, MAX_REQUEST_CHARS) or "(empty)",
         "",
         "WORKER'S COMPLETION CLAIM:",
-        _bounded(claim, MAX_CLAIM_CHARS) or "(no text)",
+        _bounded(claim, max_claim_chars) or "(no text)",
     ]
     if artifact_manifest and artifact_manifest.strip():
         fenced_manifest = _bounded(

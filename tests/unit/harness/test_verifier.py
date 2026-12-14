@@ -10,9 +10,11 @@ import pytest
 from local_operator.harness.types import Message, TextContent, ToolCall
 from local_operator.harness.verifier import (
     CRITIC_V2_LIMITS,
+    CRITIC_V2_RECHECK_LIMITS,
+    EVIDENCE_BEGIN,
     MANIFEST_BEGIN,
     MANIFEST_END,
-    MAX_EVIDENCE_WITH_MANIFEST_CHARS,
+    MAX_TYPED_CLAIM_CHARS,
     TYPED_VERIFIER_INSTRUCTIONS,
     VERIFIER_INSTRUCTIONS,
     VERIFIER_TOOL_ALLOWLIST,
@@ -43,6 +45,12 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
     assert len(TYPED_VERIFIER_INSTRUCTIONS) < 2500
     assert "PRIMARY SOURCE FILES" in flat
     assert "render_preview" in flat
+    assert 'pages="all"' in flat
+    assert "crop=" in flat
+    assert "browser_inspect" in flat
+    assert "4 KiB" in flat
+    assert "NEVER UNVERIFIED" in flat
+    assert "leaked credential" in flat
     assert "Anti-False-FAIL" in flat
     assert "UNMET ONLY when you directly observe" in flat
 
@@ -56,10 +64,17 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
 
 
 def test_critic_v2_limits_constants_and_factory() -> None:
-    assert CRITIC_V2_LIMITS.max_commands == 4
+    assert CRITIC_V2_LIMITS.max_commands == 6
     assert CRITIC_V2_LIMITS.local_tool_allowance == 0
-    assert CRITIC_V2_LIMITS.max_requests == 6
-    assert CRITIC_V2_LIMITS.wall_s == 120.0
+    assert CRITIC_V2_LIMITS.max_requests == 8
+    assert CRITIC_V2_LIMITS.wall_s == 150.0
+
+    assert CRITIC_V2_RECHECK_LIMITS.max_commands == 2
+    assert CRITIC_V2_RECHECK_LIMITS.local_tool_allowance == 0
+    assert CRITIC_V2_RECHECK_LIMITS.max_requests == 4
+    assert CRITIC_V2_RECHECK_LIMITS.wall_s == 45.0
+
+    assert MAX_TYPED_CLAIM_CHARS == 1_500
 
     custom = critic_v2_limits(max_commands=3, wall_s=90.0)
     assert custom.max_commands == 3
@@ -110,7 +125,7 @@ def test_build_verdict_challenge_includes_rebuttal_guidance_by_default() -> None
 
 
 @pytest.mark.asyncio
-async def test_verify_completion_uses_typed_instructions_manifest_and_trimmed_evidence(
+async def test_verify_completion_uses_typed_instructions_drops_redundant_evidence_and_caps_claim(
     tmp_path: Path, config_dir: Path
 ) -> None:
     del config_dir
@@ -120,7 +135,7 @@ async def test_verify_completion_uses_typed_instructions_manifest_and_trimmed_ev
         has_tool = any(m.role in ("tool", "toolResult") for m in request.messages)
         if not has_tool:
             return tool_turn("inspect_command", {"command": "cat out.txt"})
-        # Return fenced JSON with 1 evidenced MET + 1 minor UNVERIFIED row.
+        # Return fenced JSON with 3 evidenced MET + 1 minor UNVERIFIED (75% -> PASS).
         body = json.dumps(
             {
                 "requirements": [
@@ -130,6 +145,20 @@ async def test_verify_completion_uses_typed_instructions_manifest_and_trimmed_ev
                         "modality": "text",
                         "evidence_ids": ["inspection-1"],
                         "findings": "Observed B2 = 42 in inspection-1.",
+                    },
+                    {
+                        "requirement": "exact filename out.txt",
+                        "status": "MET",
+                        "modality": "text",
+                        "evidence_ids": ["inspection-1"],
+                        "findings": "Observed out.txt directly.",
+                    },
+                    {
+                        "requirement": "source.csv matches total",
+                        "status": "MET",
+                        "modality": "text",
+                        "evidence_ids": ["inspection-1"],
+                        "findings": "Verified sum equals 42.",
                     },
                     {
                         "requirement": "minor peripheral note",
@@ -146,7 +175,8 @@ async def test_verify_completion_uses_typed_instructions_manifest_and_trimmed_ev
     stream = TreeStream(reply)
     parent = make_parent(tmp_path, stream)
 
-    # Seed verbose parent tool calls (10 calls x 2000 chars) to prove trimming when manifest exists.
+    # Seed verbose parent tool calls (10 calls x 2000 chars) to prove raw
+    # recent_tool_evidence is DROPPED when an Artifact Manifest is present!
     for idx in range(10):
         call = ToolCall(id=f"seed-{idx}", name="bash", arguments={"command": f"echo step-{idx}"})
         parent._context.messages.append(Message(role="assistant", tool_calls=[call]))
@@ -160,9 +190,10 @@ async def test_verify_completion_uses_typed_instructions_manifest_and_trimmed_ev
         )
 
     manifest = "Source files read:\n- source.csv\n\nFiles created/modified:\n- out.txt"
+    verbose_claim = "CLAIM_HEAD_" + ("C" * 3_500) + "_CLAIM_TAIL_SHOULD_TRUNCATE"
     verdict = await parent.verify_completion(
         request="Put 42 in B2.",
-        claim="Done.",
+        claim=verbose_claim,
         artifact_manifest=manifest,
         host_tools=[inspect_tool(calls)],
         typed_evidence=VerifierEvidence(allow_minor_unverified=True),
@@ -180,9 +211,10 @@ async def test_verify_completion_uses_typed_instructions_manifest_and_trimmed_ev
     prompt_text = first_user_text(first_req)
     assert MANIFEST_BEGIN in prompt_text
     assert "- source.csv" in prompt_text
-    # Trimmed raw tool record stays strictly <= MAX_EVIDENCE_WITH_MANIFEST_CHARS (+ tiny marker).
-    ev_start = prompt_text.index("<<<BEGIN WORKER TOOL RECORD>>>")
-    ev_end = prompt_text.index("<<<END WORKER TOOL RECORD>>>")
-    raw_ev_span = prompt_text[ev_start:ev_end]
-    assert len(raw_ev_span) <= MAX_EVIDENCE_WITH_MANIFEST_CHARS + 200
+    # Redundant raw WORKER TOOL RECORD is completely omitted when manifest is present!
+    assert EVIDENCE_BEGIN not in prompt_text
+    assert "output-9-" not in prompt_text
+    # Typed claim is trimmed to MAX_TYPED_CLAIM_CHARS (1,500 chars)!
+    assert "CLAIM_HEAD_" in prompt_text
+    assert "_CLAIM_TAIL_SHOULD_TRUNCATE" not in prompt_text
     await parent.dispose()

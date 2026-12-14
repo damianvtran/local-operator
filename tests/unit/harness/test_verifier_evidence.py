@@ -146,23 +146,84 @@ def test_fenced_decoder_still_rejects_duplicate_keys_multiple_objects_and_prose_
 
 
 def test_critic_v2_minor_unverified_precision_vs_strict_default() -> None:
-    mixed = _json(
+    three_of_four = _json(
         _row("primary calculation", status="MET", modality="text", refs=("inspection-1",)),
+        _row("exact output path", status="MET", modality="text", refs=("inspection-1",)),
         _row("visual layout", status="MET", modality="image", refs=("frame:screen",)),
         _row("peripheral hint", status="UNVERIFIED", modality="text", refs=()),
     )
 
     # Strict default preserves historical INCONCLUSIVE on any UNVERIFIED row.
-    strict_status, strict_findings = assess_completion(mixed, _evidence(require_image=True))
+    strict_status, strict_findings = assess_completion(three_of_four, _evidence(require_image=True))
     assert strict_status == "INCONCLUSIVE"
-    assert "requirement 3 is UNVERIFIED" in strict_findings
+    assert "requirement 4 is UNVERIFIED" in strict_findings
 
-    # Critic v2 mode: 0 UNMET + >=1 evidenced MET + required modalities covered -> PASS.
+    # Critic v2.1 mode: 0 UNMET + 3/4 (75%) evidenced MET + <=1 UNVERIFIED -> PASS.
     v2_ev = _evidence(require_image=True, allow_minor_unverified=True)
-    v2_status, v2_findings = assess_completion(mixed, v2_ev)
+    v2_status, v2_findings = assess_completion(three_of_four, v2_ev)
     assert v2_status == "PASS", v2_findings
     assert "MET: primary calculation" in v2_findings
     assert "UNVERIFIED: peripheral hint" in v2_findings
+
+    # 4/5 (80%) and 7/8 (87.5%) with 1 UNVERIFIED also PASS.
+    four_of_five = _json(
+        _row("r1", status="MET", modality="text", refs=("inspection-1",)),
+        _row("r2", status="MET", modality="text", refs=("inspection-1",)),
+        _row("r3", status="MET", modality="text", refs=("inspection-1",)),
+        _row("r4", status="MET", modality="image", refs=("frame:screen",)),
+        _row("r5", status="UNVERIFIED", modality="text", refs=()),
+    )
+    assert assess_completion(four_of_five, v2_ev)[0] == "PASS"
+
+    seven_of_eight = _json(
+        *[
+            _row(f"r{i}", status="MET", modality="text", refs=("inspection-1",))
+            for i in range(1, 7)
+        ],
+        _row("r7", status="MET", modality="image", refs=("frame:screen",)),
+        _row("r8", status="UNVERIFIED", modality="text", refs=()),
+    )
+    assert assess_completion(seven_of_eight, v2_ev)[0] == "PASS"
+
+    # Low coverage (1 MET + 3 UNVERIFIED = 25%, or 2/3 = 67%, or 1/2 = 50%) MUST be INCONCLUSIVE!
+    low_cov_1_of_4 = _json(
+        _row("visual layout", status="MET", modality="image", refs=("frame:screen",)),
+        _row("row count matches", status="UNVERIFIED", modality="text", refs=()),
+        _row("totals verified", status="UNVERIFIED", modality="text", refs=()),
+        _row("git commit clean", status="UNVERIFIED", modality="text", refs=()),
+    )
+    low_status, low_findings = assess_completion(low_cov_1_of_4, v2_ev)
+    assert low_status == "INCONCLUSIVE"
+    assert "1/4 MET = 25%" in low_findings
+    assert "row count matches" in low_findings
+    assert "totals verified" in low_findings
+    assert "git commit clean" in low_findings
+
+    two_of_three = _json(
+        _row("primary calculation", status="MET", modality="text", refs=("inspection-1",)),
+        _row("visual layout", status="MET", modality="image", refs=("frame:screen",)),
+        _row("peripheral hint", status="UNVERIFIED", modality="text", refs=()),
+    )
+    status_2_3, findings_2_3 = assess_completion(two_of_three, v2_ev)
+    assert status_2_3 == "INCONCLUSIVE"
+    assert "2/3 MET = 67%" in findings_2_3
+    assert "peripheral hint" in findings_2_3
+
+    # Even >=75% coverage (6/8 = 75%) fails into INCONCLUSIVE when unverified_count == 2 > 1.
+    six_of_eight_two_unv = _json(
+        *[
+            _row(f"r{i}", status="MET", modality="text", refs=("inspection-1",))
+            for i in range(1, 6)
+        ],
+        _row("r6", status="MET", modality="image", refs=("frame:screen",)),
+        _row("unchecked A", status="UNVERIFIED", modality="text", refs=()),
+        _row("unchecked B", status="UNVERIFIED", modality="text", refs=()),
+    )
+    status_6_8, findings_6_8 = assess_completion(six_of_eight_two_unv, v2_ev)
+    assert status_6_8 == "INCONCLUSIVE"
+    assert "6/8 MET = 75%" in findings_6_8
+    assert "2 UNVERIFIED" in findings_6_8
+    assert "unchecked A" in findings_6_8 and "unchecked B" in findings_6_8
 
     # Still FAIL when any UNMET row exists.
     with_unmet = _json(
@@ -200,3 +261,20 @@ def test_critic_v2_minor_unverified_precision_vs_strict_default() -> None:
     miss_status, miss_findings = assess_completion(missing_img, v2_ev)
     assert miss_status == "INCONCLUSIVE"
     assert "Required media was not assessed" in miss_findings
+
+
+def test_verifier_evidence_item_label_renders_cleanly_in_prompt() -> None:
+    ev = VerifierEvidence(
+        items=(
+            VerifierEvidenceItem(
+                evidence_id="frame:final_screen",
+                content=_png_image(),
+                label="Final desktop screenshot",
+            ),
+        ),
+        allow_minor_unverified=True,
+    )
+    prompt = ev.prompt()
+    assert '- "frame:final_screen" (image): Final desktop screenshot' in prompt
+    assert "Image blocks follow in the image-ID order listed above." in prompt
+    assert "Required modalities:" not in prompt

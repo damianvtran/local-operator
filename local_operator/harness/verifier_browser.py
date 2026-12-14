@@ -1,0 +1,774 @@
+"""Strictly read-only, loopback-only Chrome DevTools Protocol (CDP) inspection.
+
+Used by the verifier's ``inspect_target(browser_inspect=...)`` mode so Critic
+v2.1 can verify deliverables living inside an open local browser/web app (e.g.
+form values, table contents, confirmation pages, rendered UI screenshots)
+without mutating page state or executing caller-supplied JavaScript.
+
+Security & safety invariants:
+
+* **Loopback-only:** Probes ONLY ``127.0.0.1`` via direct
+  :class:`http.client.HTTPConnection` (bypassing HTTP proxies) and refuses any
+  ``webSocketDebuggerUrl`` whose host is not ``127.0.0.1``, ``localhost``, or
+  ``::1`` or whose scheme is not ``ws``.
+* **Hardcoded read-only CDP calls only:** Calls ONLY ``Page.captureScreenshot``
+  and ``Runtime.evaluate`` with the fixed module constant
+  :data:`_READ_ONLY_DOM_SNAPSHOT_JS`. Never evaluates caller-supplied JS, never
+  clicks, types, submits, navigates, or mutates the DOM, and never reads
+  ``document.cookie``, ``localStorage``, or ``sessionStorage``.
+* **Secret scrubbing:** Password/secret inputs are redacted in-DOM before
+  leaving the browser, sensitive URL query parameters/userinfo are stripped,
+  and all text/URLs pass through :func:`local_operator.redaction_shapes.scrub_secrets`.
+* **Graceful degradation:** Returns ``not_dispatched=True`` whenever no local
+  CDP browser is listening so non-browser tasks never burn a verifier command
+  slot.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import http.client
+import json
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+from local_operator.harness.types import ImageContent
+from local_operator.redaction_shapes import scrub_secrets
+
+#: Default Chromium remote-debugging port probed first on 127.0.0.1.
+DEFAULT_CDP_PORT = 9222
+#: Hard upper bound on candidate local loopback ports probed per call.
+MAX_DISCOVERED_CDP_PORTS = 6
+#: Short timeout for loopback HTTP ``/json/list`` discovery probes.
+DEFAULT_CDP_DISCOVERY_TIMEOUT_S = 3.0
+#: Overall timeout for one read-only CDP WebSocket snapshot + screenshot.
+DEFAULT_CDP_INSPECT_TIMEOUT_S = 10.0
+#: Upper bound on formatted DOM text summary returned to the verifier.
+MAX_BROWSER_TEXT_CHARS = 14_000
+#: Upper bound on CDP WebSocket frame size (handles crisp desktop PNGs safely).
+MAX_CDP_WS_FRAME_BYTES = 25 * 1024 * 1024
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_ALLOWED_BIND_ADDRESSES: frozenset[str] = frozenset(
+    {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
+)
+_BROWSER_PROC_RE = re.compile(
+    r"(?:chrom(?:e|ium)|msedge|brave|vivaldi|opera|electron|playwright|headless_shell)",
+    re.IGNORECASE,
+)
+_DEBUG_PORT_RE = re.compile(r"--remote-debugging-port(?:=|\s+)(\d{1,5})\b")
+_DEBUG_ADDR_RE = re.compile(r"--remote-debugging-address(?:=|\s+)([^\s\"']+)")
+_SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth",
+        "authorization",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "pwd",
+        "session",
+        "session_id",
+        "sid",
+        "jwt",
+        "code",
+        "sig",
+        "signature",
+        "credential",
+        "credentials",
+    }
+)
+
+#: Fixed, non-caller-editable read-only DOM snapshot script.
+#: Deliberately NEVER reads ``document.cookie``, ``localStorage``, or
+#: ``sessionStorage``, NEVER triggers clicks/submits/navigation/fetches, and
+#: redacts password/secret inputs before values ever leave the browser.
+_READ_ONLY_DOM_SNAPSHOT_JS = r"""
+(() => {
+  const MAX_TEXT = 12000;
+  const MAX_HEADINGS = 40;
+  const MAX_FORMS = 80;
+  const MAX_TABLES = 10;
+  const MAX_TABLE_ROWS = 25;
+  const MAX_TABLE_COLS = 12;
+  const SENSITIVE_RE = /passw|pwd|secret|token|api[_-]?key|cvv|cvc|card[_-]?num|ssn/i;
+
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === "none" || style.visibility === "hidden") return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 || rect.height > 0 || el.tagName === "INPUT";
+    } catch (_e) {
+      return true;
+    }
+  };
+
+  const clean = (s, cap = 240) => {
+    const t = String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+    return t.length > cap ? t.slice(0, cap - 3) + "..." : t;
+  };
+
+  const headings = [];
+  for (const el of document.querySelectorAll("h1, h2, h3, h4")) {
+    if (headings.length >= MAX_HEADINGS) break;
+    if (!isVisible(el)) continue;
+    const text = clean(el.innerText || el.textContent || "", 200);
+    if (text) headings.push({ level: el.tagName.toLowerCase(), text });
+  }
+
+  const labelFor = (el) => {
+    if (el.labels && el.labels.length > 0) {
+      const joined = Array.from(el.labels)
+        .map((l) => clean(l.innerText || l.textContent || "", 120))
+        .filter(Boolean)
+        .join(" / ");
+      if (joined) return joined;
+    }
+    const aria = el.getAttribute("aria-label");
+    if (aria) return clean(aria, 120);
+    const placeholder = el.getAttribute("placeholder");
+    if (placeholder) return clean(placeholder, 120);
+    return clean(el.name || el.id || "", 120);
+  };
+
+  const forms = [];
+  for (const el of document.querySelectorAll("input, textarea, select")) {
+    if (forms.length >= MAX_FORMS) break;
+    const tag = el.tagName.toLowerCase();
+    const type = tag === "input" ? String(el.type || "text").toLowerCase() : tag;
+    if (type === "hidden") continue;
+    const name = clean(el.name || el.id || "", 100);
+    const label = labelFor(el);
+    const auto = String(el.getAttribute("autocomplete") || "").toLowerCase();
+    const isSensitive =
+      type === "password" ||
+      auto.includes("password") ||
+      auto.includes("cc-") ||
+      SENSITIVE_RE.test(name) ||
+      SENSITIVE_RE.test(label);
+
+    let value = "";
+    let checked = null;
+    if (isSensitive) {
+      value = el.value ? "[REDACTED]" : "";
+    } else if (type === "checkbox" || type === "radio") {
+      checked = Boolean(el.checked);
+      value = clean(el.value || "", 120);
+    } else if (tag === "select") {
+      const selected = Array.from(el.selectedOptions || [])
+        .map((opt) => clean(opt.textContent || opt.value || "", 120))
+        .filter(Boolean);
+      value = selected.join(", ");
+    } else {
+      value = clean(el.value || "", 240);
+    }
+
+    forms.push({
+      tag,
+      type,
+      name,
+      label,
+      value,
+      checked,
+      disabled: Boolean(el.disabled),
+    });
+  }
+
+  const tables = [];
+  for (const tbl of document.querySelectorAll("table")) {
+    if (tables.length >= MAX_TABLES) break;
+    if (!isVisible(tbl)) continue;
+    const rows = [];
+    for (const tr of tbl.querySelectorAll("tr")) {
+      if (rows.length >= MAX_TABLE_ROWS) break;
+      const cells = [];
+      for (const cell of tr.querySelectorAll("th, td")) {
+        if (cells.length >= MAX_TABLE_COLS) break;
+        cells.push(clean(cell.innerText || cell.textContent || "", 120));
+      }
+      if (cells.some(Boolean)) rows.push(cells);
+    }
+    if (rows.length > 0) tables.push(rows);
+  }
+
+  let bodyText = "";
+  try {
+    bodyText = document.body ? String(document.body.innerText || "") : "";
+  } catch (_e) {
+    bodyText = "";
+  }
+  bodyText = bodyText.replace(/\r\n/g, "\n").trim();
+  if (bodyText.length > MAX_TEXT) {
+    bodyText = bodyText.slice(0, MAX_TEXT) + "\n[...DOM text truncated...]";
+  }
+
+  return {
+    title: clean(document.title || "", 300),
+    url: String(window.location && window.location.href ? window.location.href : ""),
+    headings,
+    forms,
+    tables,
+    text: bodyText,
+  };
+})()
+"""
+
+
+@dataclass(frozen=True)
+class CdpTabInfo:
+    """One discovered local loopback CDP page tab."""
+
+    index: int
+    port: int
+    title: str
+    url: str
+    ws_url: str
+
+
+@dataclass(frozen=True)
+class BrowserInspectResult:
+    """Outcome of :func:`inspect_local_browser`."""
+
+    images: list[ImageContent]
+    summary: str
+    tabs: tuple[CdpTabInfo, ...] = ()
+    error: str | None = None
+    not_dispatched: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+def is_loopback_url(url: str, *, allowed_schemes: frozenset[str]) -> bool:
+    """Return True iff ``url`` uses an allowed scheme targeting loopback ONLY."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in allowed_schemes:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if host not in _LOOPBACK_HOSTS:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return True
+
+
+def validate_loopback_cdp_ws_url(ws_url: str) -> str:
+    """Validate that a CDP WebSocket debugger URL targets loopback ``ws://`` ONLY."""
+    cleaned = (ws_url or "").strip()
+    if not is_loopback_url(cleaned, allowed_schemes=frozenset({"ws"})):
+        raise ValueError(
+            "Refused non-loopback or non-ws CDP debugger URL: only ws://127.0.0.1, "
+            "ws://localhost, or ws://[::1] endpoints are permitted."
+        )
+    return cleaned
+
+
+def _scrub_url(raw_url: str, secrets: Sequence[str] = ()) -> str:
+    """Redact userinfo, sensitive query params, and secret values from a URL."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlparse(cleaned)
+        netloc = parsed.netloc
+        if "@" in netloc:
+            _userinfo, hostport = netloc.rsplit("@", 1)
+            netloc = f"[redacted]@{hostport}"
+        query = parsed.query
+        if query:
+            pairs = parse_qsl(query, keep_blank_values=True)
+            redacted_pairs: list[tuple[str, str]] = []
+            for key, val in pairs:
+                if key.lower() in _SENSITIVE_QUERY_KEYS:
+                    redacted_pairs.append((key, "[redacted]"))
+                else:
+                    redacted_pairs.append((key, val))
+            query = urlencode(redacted_pairs, doseq=True)
+        cleaned = urlunparse(
+            (parsed.scheme, netloc, parsed.path, parsed.params, query, parsed.fragment)
+        )
+    except ValueError:
+        pass
+    return scrub_secrets(cleaned, secrets)
+
+
+def _extract_cdp_ports_from_command_lines(lines: Sequence[str]) -> list[int]:
+    """Extract valid loopback-reachable ``--remote-debugging-port`` values from cmdlines."""
+    found: list[int] = []
+    seen: set[int] = set()
+    for line in lines:
+        if not line or not _BROWSER_PROC_RE.search(line):
+            continue
+        port_match = _DEBUG_PORT_RE.search(line)
+        if port_match is None:
+            continue
+        addr_match = _DEBUG_ADDR_RE.search(line)
+        if addr_match is not None:
+            addr = addr_match.group(1).strip().strip("[]").lower()
+            if addr not in _ALLOWED_BIND_ADDRESSES:
+                continue
+        try:
+            port = int(port_match.group(1))
+        except ValueError:
+            continue
+        if 1 <= port <= 65535 and port not in seen:
+            seen.add(port)
+            found.append(port)
+    return found
+
+
+def discover_local_cdp_ports(
+    *,
+    extra_ports: Sequence[int] = (),
+) -> tuple[int, ...]:
+    """Return candidate local loopback CDP ports (default 9222 + active local Chromium)."""
+    candidates: list[int] = []
+    seen: set[int] = set()
+
+    def _add(port: int) -> None:
+        if 1 <= port <= 65535 and port not in seen and len(candidates) < MAX_DISCOVERED_CDP_PORTS:
+            seen.add(port)
+            candidates.append(port)
+
+    for raw in extra_ports:
+        if not isinstance(raw, bool) and isinstance(raw, int):
+            _add(raw)
+    _add(DEFAULT_CDP_PORT)
+
+    cmdlines: list[str] = []
+    proc_root = Path("/proc")
+    if sys.platform.startswith("linux") and proc_root.is_dir():
+        try:
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    raw = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if raw:
+                    cmdlines.append(raw.replace(b"\x00", b" ").decode("utf-8", errors="replace"))
+        except OSError:
+            pass
+    elif sys.platform != "win32":
+        try:
+            completed = subprocess.run(
+                ["ps", "-eo", "command"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+            if completed.returncode == 0 and completed.stdout:
+                cmdlines.extend(completed.stdout.decode("utf-8", errors="replace").splitlines())
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    for port in _extract_cdp_ports_from_command_lines(cmdlines):
+        _add(port)
+    return tuple(candidates)
+
+
+def _fetch_json_list_loopback(port: int, timeout_s: float) -> list[dict[str, Any]] | None:
+    """Query ``GET http://127.0.0.1:<port>/json/list`` directly (bypassing proxies)."""
+    if not (1 <= port <= 65535):
+        return None
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=max(0.2, float(timeout_s)))
+    try:
+        conn.request("GET", "/json/list", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        raw = resp.read(2 * 1024 * 1024)
+    except OSError:
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    return [row for row in parsed if isinstance(row, dict)]
+
+
+def fetch_loopback_cdp_tabs(
+    *,
+    ports: Sequence[int] | None = None,
+    timeout_s: float = DEFAULT_CDP_DISCOVERY_TIMEOUT_S,
+) -> tuple[tuple[CdpTabInfo, ...], tuple[int, ...], str | None]:
+    """Probe local loopback CDP ports and return discovered page tabs.
+
+    Returns ``(tabs, probed_ports, security_error)``.
+    """
+    candidate_ports = (
+        tuple(
+            p for p in ports if not isinstance(p, bool) and isinstance(p, int) and 1 <= p <= 65535
+        )
+        if ports is not None
+        else discover_local_cdp_ports()
+    )
+    if not candidate_ports:
+        return (), (), None
+
+    deadline = time.monotonic() + max(0.3, float(timeout_s))
+    per_port_cap = max(0.4, min(1.5, float(timeout_s)))
+    security_refusal: str | None = None
+
+    for port in candidate_ports:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            break
+        rows = _fetch_json_list_loopback(port, min(per_port_cap, remaining))
+        if rows is None:
+            continue
+        tabs: list[CdpTabInfo] = []
+        for row in rows:
+            if str(row.get("type") or "").lower() != "page":
+                continue
+            ws_url = str(row.get("webSocketDebuggerUrl") or "").strip()
+            if ws_url:
+                try:
+                    ws_url = validate_loopback_cdp_ws_url(ws_url)
+                except ValueError as err:
+                    security_refusal = str(err)
+                    continue
+            tabs.append(
+                CdpTabInfo(
+                    index=len(tabs),
+                    port=port,
+                    title=str(row.get("title") or "").strip(),
+                    url=str(row.get("url") or "").strip(),
+                    ws_url=ws_url,
+                )
+            )
+        if tabs:
+            return tuple(tabs), candidate_ports, None
+        if security_refusal is not None:
+            return (), candidate_ports, security_refusal
+    return (), candidate_ports, security_refusal
+
+
+def _format_tab_list(tabs: Sequence[CdpTabInfo], secrets: Sequence[str] = ()) -> str:
+    lines = [f"Open local browser tabs ({len(tabs)} page tab(s) on 127.0.0.1:{tabs[0].port}):"]
+    for tab in tabs:
+        safe_title = scrub_secrets(tab.title or "(untitled)", secrets)
+        safe_url = _scrub_url(tab.url or "(blank)", secrets)
+        lines.append(f"[{tab.index}] {safe_title} — {safe_url}")
+    return "\n".join(lines)
+
+
+def _select_tab(tabs: Sequence[CdpTabInfo], selector: str) -> CdpTabInfo | None:
+    cleaned = selector.strip()
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        idx = int(cleaned)
+        if 0 <= idx < len(tabs):
+            return tabs[idx]
+        return None
+    needle = cleaned.lower()
+    for tab in tabs:
+        if needle in tab.title.lower() or needle in tab.url.lower():
+            return tab
+    return None
+
+
+async def _cdp_request(ws: Any, msg_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Send one CDP JSON-RPC command and await its matching response frame."""
+    await ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
+    while True:
+        raw = await ws.recv()
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("id") == msg_id:
+            return payload
+
+
+def _format_dom_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    tab: CdpTabInfo,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Format a compact, secret-scrubbed read-only DOM text summary."""
+    title = scrub_secrets(str(snapshot.get("title") or tab.title or "(untitled)"), secrets)
+    url = _scrub_url(str(snapshot.get("url") or tab.url or ""), secrets)
+    parts: list[str] = [
+        f"Browser tab [{tab.index}] (read-only CDP snapshot):",
+        f"Title: {title}",
+        f"URL: {url}",
+    ]
+
+    headings = snapshot.get("headings")
+    if isinstance(headings, list) and headings:
+        h_lines = ["Headings:"]
+        for row in headings[:30]:
+            if isinstance(row, dict):
+                lvl = str(row.get("level") or "h")
+                txt = scrub_secrets(str(row.get("text") or "").strip(), secrets)
+                if txt:
+                    h_lines.append(f"- {lvl}: {txt}")
+        if len(h_lines) > 1:
+            parts.append("\n".join(h_lines))
+
+    forms = snapshot.get("forms")
+    if isinstance(forms, list) and forms:
+        f_lines = ["Form fields:"]
+        for row in forms[:60]:
+            if not isinstance(row, dict):
+                continue
+            ftype = str(row.get("type") or row.get("tag") or "field")
+            label = scrub_secrets(str(row.get("label") or row.get("name") or "(unnamed)"), secrets)
+            val = scrub_secrets(str(row.get("value") or ""), secrets)
+            checked = row.get("checked")
+            disabled = " [disabled]" if row.get("disabled") else ""
+            if isinstance(checked, bool):
+                state = f"checked={str(checked).lower()}"
+                if val:
+                    state += f" value={val!r}"
+            else:
+                state = f"value={val!r}"
+            f_lines.append(f"- [{ftype}] {label}: {state}{disabled}")
+        if len(f_lines) > 1:
+            parts.append("\n".join(f_lines))
+
+    tables = snapshot.get("tables")
+    if isinstance(tables, list) and tables:
+        t_lines = ["Tables:"]
+        for t_idx, rows in enumerate(tables[:6], 1):
+            if not isinstance(rows, list) or not rows:
+                continue
+            t_lines.append(f"Table {t_idx}:")
+            for row in rows[:20]:
+                if isinstance(row, list):
+                    cells = [scrub_secrets(str(c), secrets) for c in row[:12]]
+                    t_lines.append("  | " + " | ".join(cells) + " |")
+        if len(t_lines) > 1:
+            parts.append("\n".join(t_lines))
+
+    body_text = scrub_secrets(str(snapshot.get("text") or "").strip(), secrets)
+    if body_text:
+        parts.append("Visible text:\n" + body_text)
+
+    combined = "\n\n".join(parts)
+    if len(combined) > MAX_BROWSER_TEXT_CHARS:
+        combined = (
+            combined[:MAX_BROWSER_TEXT_CHARS]
+            + f"\n[... browser snapshot truncated: {len(combined)} chars total]"
+        )
+    return combined
+
+
+async def _inspect_tab_via_cdp(
+    tab: CdpTabInfo,
+    *,
+    timeout_s: float,
+    secrets: Sequence[str] = (),
+) -> BrowserInspectResult:
+    """Connect to a loopback CDP WebSocket and capture read-only DOM + screenshot."""
+    from websockets.asyncio.client import connect as ws_connect
+
+    from local_operator.harness.verifier_preview import bound_preview_image
+
+    try:
+        ws_url = validate_loopback_cdp_ws_url(tab.ws_url)
+    except ValueError as err:
+        return BrowserInspectResult(
+            images=[],
+            summary=str(err),
+            tabs=(tab,),
+            error=str(err),
+            not_dispatched=True,
+        )
+
+    effective_timeout = max(0.5, float(timeout_s))
+
+    async def _run() -> tuple[dict[str, Any], bytes | None]:
+        async with ws_connect(
+            ws_url,
+            open_timeout=min(3.0, effective_timeout),
+            close_timeout=1.5,
+            proxy=None,
+            max_size=MAX_CDP_WS_FRAME_BYTES,
+        ) as ws:
+            dom_resp = await _cdp_request(
+                ws,
+                1,
+                "Runtime.evaluate",
+                {
+                    "expression": _READ_ONLY_DOM_SNAPSHOT_JS,
+                    "returnByValue": True,
+                    "awaitPromise": False,
+                },
+            )
+            snapshot_val: dict[str, Any] = {}
+            res_obj = dom_resp.get("result")
+            if isinstance(res_obj, dict):
+                inner = res_obj.get("result")
+                if isinstance(inner, dict) and isinstance(inner.get("value"), dict):
+                    snapshot_val = inner["value"]
+
+            shot_resp = await _cdp_request(
+                ws,
+                2,
+                "Page.captureScreenshot",
+                {"format": "png"},
+            )
+            png_bytes: bytes | None = None
+            shot_res = shot_resp.get("result")
+            if isinstance(shot_res, dict) and isinstance(shot_res.get("data"), str):
+                raw_b64 = shot_res["data"]
+                if raw_b64:
+                    png_bytes = base64.b64decode(raw_b64)
+            return snapshot_val, png_bytes
+
+    try:
+        snapshot, png_bytes = await asyncio.wait_for(_run(), timeout=effective_timeout)
+    except asyncio.TimeoutError:
+        msg = (
+            f"Timed out inspecting local browser tab [{tab.index}] via CDP "
+            f"({effective_timeout:.1f}s)."
+        )
+        return BrowserInspectResult(images=[], summary=msg, tabs=(tab,), error=msg)
+    except Exception as err:  # noqa: BLE001 — degrade cleanly on closed tab / WS errors
+        msg = scrub_secrets(
+            f"Unable to inspect local browser tab [{tab.index}] via CDP: "
+            f"{type(err).__name__}: {err}",
+            secrets,
+        )
+        return BrowserInspectResult(
+            images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
+        )
+
+    images: list[ImageContent] = []
+    if png_bytes:
+        try:
+            bounded_img, _w, _h = await asyncio.to_thread(bound_preview_image, png_bytes)
+            images.append(bounded_img)
+        except (
+            Exception
+        ):  # noqa: BLE001 — DOM text remains valuable even if screenshot decode fails
+            pass
+
+    summary = _format_dom_snapshot(snapshot, tab=tab, secrets=secrets)
+    return BrowserInspectResult(
+        images=images,
+        summary=summary,
+        tabs=(tab,),
+    )
+
+
+async def inspect_local_browser(
+    target: str,
+    *,
+    secrets: Sequence[str] = (),
+    ports: Sequence[int] | None = None,
+    discovery_timeout_s: float = DEFAULT_CDP_DISCOVERY_TIMEOUT_S,
+    inspect_timeout_s: float = DEFAULT_CDP_INSPECT_TIMEOUT_S,
+) -> BrowserInspectResult:
+    """Strictly read-only loopback CDP browser inspection.
+
+    ``target="list"`` returns open page tabs; any other non-empty string selects
+    a tab by 0-based index or case-insensitive title/URL substring and returns
+    its read-only DOM text/form/table snapshot plus a bounded PNG screenshot.
+    """
+    cleaned = (target or "").strip()
+    if not cleaned:
+        msg = "'browser_inspect' must be 'list', a tab index (e.g. '0'), or a title/URL substring."
+        return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
+
+    tabs, probed_ports, security_error = await asyncio.to_thread(
+        fetch_loopback_cdp_tabs,
+        ports=ports,
+        timeout_s=discovery_timeout_s,
+    )
+    if security_error is not None and not tabs:
+        return BrowserInspectResult(
+            images=[],
+            summary=security_error,
+            error=security_error,
+            not_dispatched=True,
+        )
+    if not tabs:
+        ports_desc = ", ".join(str(p) for p in probed_ports) or str(DEFAULT_CDP_PORT)
+        msg = (
+            f"No local loopback CDP browser detected on 127.0.0.1 (checked port(s): {ports_desc}). "
+            "Use 'command', 'image_path', or 'render_preview' instead."
+        )
+        return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
+
+    if cleaned.lower() == "list":
+        return BrowserInspectResult(
+            images=[],
+            summary=_format_tab_list(tabs, secrets=secrets),
+            tabs=tabs,
+        )
+
+    matched = _select_tab(tabs, cleaned)
+    if matched is None:
+        listing = _format_tab_list(tabs, secrets=secrets)
+        msg = f"No browser tab matched {cleaned!r}.\n{listing}"
+        return BrowserInspectResult(
+            images=[],
+            summary=msg,
+            tabs=tabs,
+            error=msg,
+            not_dispatched=True,
+        )
+    if not matched.ws_url:
+        msg = (
+            f"Browser tab [{matched.index}] has no local loopback webSocketDebuggerUrl "
+            "(it may already have DevTools attached)."
+        )
+        return BrowserInspectResult(
+            images=[],
+            summary=msg,
+            tabs=tabs,
+            error=msg,
+            not_dispatched=True,
+        )
+
+    return await _inspect_tab_via_cdp(
+        matched,
+        timeout_s=inspect_timeout_s,
+        secrets=secrets,
+    )
