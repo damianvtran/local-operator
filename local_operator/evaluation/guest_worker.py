@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from local_operator import sdk
 from local_operator.atomic_files import (
@@ -364,8 +364,9 @@ class GuestWorkerConfig(BaseModel):
     allow_ambient: bool = True
     wall_s: float = Field(default=3600.0, gt=0.0)
     max_usd: float | None = Field(default=None, gt=0.0)
-    verifier_rounds: int = Field(default=1, ge=0, le=2)
-    warm_audit_rounds: int = Field(default=1, ge=0, le=2)
+    verifier_rounds: int = Field(default=0, ge=0, le=2)
+    warm_audit_rounds: int = Field(default=0, ge=0, le=2)
+    completion_verification: Literal["off", "auto", "on"] = "auto"
     warm_audit_only_on_caveats: bool = False
     warm_audit_require_tool_check: bool = True
     warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
@@ -373,7 +374,7 @@ class GuestWorkerConfig(BaseModel):
     verifier_challenge_on_inconclusive: bool = False
     verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
-    verifier_reasoning_effort: str | None = Field(default=None)
+    verifier_reasoning_effort: str | None = Field(default="medium")
     verifier_repair_max_requests: int | None = Field(default=18, ge=1)
     subagent_max_requests: int | None = Field(default=20, ge=1)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
@@ -495,6 +496,7 @@ class GuestWorkerConfig(BaseModel):
         "compaction_threshold_tokens",
         "verifier_repair_max_requests",
         "subagent_max_requests",
+        "verifier_rounds",
         "warm_audit_rounds",
         "warm_audit_max_requests",
         "warm_audit_clean_max_requests",
@@ -507,6 +509,19 @@ class GuestWorkerConfig(BaseModel):
         if isinstance(value, bool):
             raise ValueError("integer budget/round field must be an integer, not bool")
         return value
+
+    @model_validator(mode="after")
+    def _prevent_double_verification(self) -> "GuestWorkerConfig":
+        # When an ablation or legacy caller explicitly enables an outer
+        # verification loop (``verifier_rounds > 0`` or ``warm_audit_rounds > 0``)
+        # without explicitly opting into core ``completion_verification``, turn
+        # core completion verification off so the episode never runs multiple
+        # verifiers back to back (or inside a warm-audit retry turn).
+        if (
+            self.verifier_rounds > 0 or self.warm_audit_rounds > 0
+        ) and "completion_verification" not in self.model_fields_set:
+            object.__setattr__(self, "completion_verification", "off")
+        return self
 
 
 def load_config(path: str | Path) -> GuestWorkerConfig:
@@ -1727,6 +1742,8 @@ async def run_guest_worker(
     verifier_verdicts: list[dict[str, Any]] = []
     verifier_transcript_dirs: dict[str, str] = {}
     executed_tool_calls = 0
+    event_todo_calls = 0
+    core_cv_telemetry: dict[str, Any] = {}
     warm_audit_triggered = False
     warm_audit_rounds_completed = 0
     warm_audit_caveats_detected: list[str] = []
@@ -1759,6 +1776,13 @@ async def run_guest_worker(
             ask_enabled=bool(config.ask_dir),
             mode=config.tool_surface_mode,
         )
+
+        async def _provide_completion_screenshot() -> ImageContent | None:
+            _, screen_img, _ = await _capture_bounded_screenshot_async(
+                capture_fn, timeout_s=teardown_timeout_s
+            )
+            return screen_img
+
         spec = SessionSpec(
             hosting=config.provider,
             model=config.model,
@@ -1771,6 +1795,9 @@ async def run_guest_worker(
             # does not use interactive lop <guides>/<skills> catalogs.
             include_tool_intent=False,
             include_resources_catalog=False,
+            completion_verification=config.completion_verification,
+            completion_verification_effort=config.verifier_reasoning_effort,
+            completion_screenshot_provider=_provide_completion_screenshot,
         )
         roots = SessionRoots(
             config_dir=config_dir,
@@ -1807,12 +1834,21 @@ async def run_guest_worker(
                 session.set_economic_compaction_enabled(False)
             if hasattr(session, "set_ephemeral_sandbox_deletes"):
                 session.set_ephemeral_sandbox_deletes(True)
+            if hasattr(session, "set_completion_verification_context"):
+                session.set_completion_verification_context(
+                    remaining_wall_s_provider=lambda: max(0.0, deadline - time.monotonic()),
+                    remaining_usd_provider=(
+                        admission.remaining_usd if admission is not None else None
+                    ),
+                    excluded_env_names=excluded_creds,
+                    secrets=secrets,
+                )
 
             touched_event_paths: list[str] = []
 
             def _on_event(event: AgentEvent) -> None:
                 nonlocal final_text, last_agent_end, compaction_after_error
-                nonlocal executed_tool_calls
+                nonlocal executed_tool_calls, event_todo_calls
                 if (
                     isinstance(event, MessageEndEvent)
                     and getattr(event.message, "role", None) == "assistant"
@@ -1837,6 +1873,8 @@ async def run_guest_worker(
                 ):
                     executed_tool_calls += 1
                     tool_name = getattr(event, "tool_name", None)
+                    if tool_name == "todo":
+                        event_todo_calls += 1
                     result = getattr(event, "result", None)
                     if (
                         tool_name in {"write", "edit"}
@@ -1953,6 +1991,7 @@ async def run_guest_worker(
                 text: str,
                 *,
                 images: Sequence[ImageContent] | None = None,
+                harness_injected: bool = False,
             ) -> None:
                 """Run ``session.prompt`` bounded by ``wall_event`` + ``wall_abort_grace_s``.
 
@@ -1978,6 +2017,8 @@ async def run_guest_worker(
                         prompt_kwargs["input_surface"] = "sdk"
                     if has_var_kw or "inline_ui" in params:
                         prompt_kwargs["inline_ui"] = False
+                    if harness_injected and (has_var_kw or "harness_injected" in params):
+                        prompt_kwargs["harness_injected"] = True
                     await session.prompt(text, **prompt_kwargs)
 
                 prompt_task: asyncio.Task[Any] = asyncio.create_task(_invoke_prompt())
@@ -2088,7 +2129,11 @@ async def run_guest_worker(
                     compaction_after_error = False
                     wire_budget_before = getattr(session, "_wire_budget_override", None)
                     images_rejected_before = bool(getattr(session, "_images_rejected", False))
-                    await _await_bounded_prompt(current_text, images=current_images)
+                    await _await_bounded_prompt(
+                        current_text,
+                        images=current_images,
+                        harness_injected=retries > 0,
+                    )
                     if (
                         _turn_ended_cleanly(last_agent_end)
                         or _extract_stop_reason(last_agent_end) != "error"
@@ -2483,6 +2528,17 @@ async def run_guest_worker(
                 terminal_reason = refusal.reason
                 status = "budget_cap"
             finally:
+                raw_cv_telemetry = getattr(session, "completion_verification_telemetry", None)
+                if isinstance(raw_cv_telemetry, Mapping):
+                    core_cv_telemetry = dict(raw_cv_telemetry)
+                    for row in core_cv_telemetry.get("verdicts") or ():
+                        if isinstance(row, Mapping):
+                            jid = row.get("job_id")
+                            tdir = row.get("transcript_dir")
+                            if jid and tdir:
+                                verifier_transcript_dirs[str(jid)] = str(tdir)
+                    if core_cv_telemetry.get("repair_budget_hit"):
+                        repair_stopped_at_budget = True
                 if convergence_timer is not None:
                     convergence_timer.cancel()
                     convergence_timer = None
@@ -2607,6 +2663,34 @@ async def run_guest_worker(
                 request_usages, model_label=model_label, recorded_only=True
             )
 
+            core_verdicts_raw = core_cv_telemetry.get("verdicts")
+            core_verdicts = (
+                [dict(row) for row in core_verdicts_raw if isinstance(row, Mapping)]
+                if isinstance(core_verdicts_raw, Sequence)
+                and not isinstance(core_verdicts_raw, (str, bytes))
+                else []
+            )
+            core_triggered = bool(core_cv_telemetry.get("triggered", bool(core_verdicts)))
+            core_repair_attempted = bool(core_cv_telemetry.get("repair_attempted", False))
+            raw_share = core_cv_telemetry.get("repair_cache_read_share")
+            core_repair_cache_read_share = (
+                float(raw_share)
+                if isinstance(raw_share, (int, float)) and not isinstance(raw_share, bool)
+                else None
+            )
+            raw_mutations = core_cv_telemetry.get("artifact_ledger_mutation_count", 0)
+            core_ledger_mutation_count = (
+                int(raw_mutations)
+                if isinstance(raw_mutations, int) and not isinstance(raw_mutations, bool)
+                else 0
+            )
+            raw_session_todos = core_cv_telemetry.get("todo_calls")
+            total_todo_calls = (
+                max(event_todo_calls, int(raw_session_todos))
+                if isinstance(raw_session_todos, int) and not isinstance(raw_session_todos, bool)
+                else event_todo_calls
+            )
+
             elapsed_s = round(time.monotonic() - started_monotonic, 3)
             outcome: dict[str, Any] = {
                 "status": status,
@@ -2628,6 +2712,13 @@ async def run_guest_worker(
                 "final_text": final_text,
                 "verifier_verdicts": verifier_verdicts,
                 "verifier_transcripts": copied_transcripts,
+                "completion_verification_mode": config.completion_verification,
+                "completion_verification_triggered": core_triggered,
+                "completion_verification_verdicts": core_verdicts,
+                "completion_verification_repair_attempted": core_repair_attempted,
+                "completion_verification_repair_cache_read_share": core_repair_cache_read_share,
+                "artifact_ledger_mutation_count": core_ledger_mutation_count,
+                "todo_calls": total_todo_calls,
                 "warm_audit_triggered": warm_audit_triggered,
                 "warm_audit_rounds_completed": warm_audit_rounds_completed,
                 "warm_audit_caveats_detected": warm_audit_caveats_detected,
@@ -2693,8 +2784,39 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=(0, 1, 2),
         help=(
-            "Override config.warm_audit_rounds (0..2; default 1 in GuestWorkerConfig). "
-            "Runs an in-session warm-cache completion audit when verifier_rounds == 0."
+            "Override config.warm_audit_rounds (0..2; default 0 in GuestWorkerConfig). "
+            "Runs an in-session warm-cache completion audit when verifier_rounds == 0; "
+            "setting --warm-audit-rounds > 0 disables core completion_verification unless "
+            "--completion-verification is explicitly passed."
+        ),
+    )
+    parser.add_argument(
+        "--verifier-rounds",
+        type=int,
+        default=None,
+        choices=(0, 1, 2),
+        help=(
+            "Override config.verifier_rounds (0..2; default 0 in GuestWorkerConfig). "
+            "Setting --verifier-rounds > 0 disables core completion_verification unless "
+            "--completion-verification is explicitly passed."
+        ),
+    )
+    parser.add_argument(
+        "--completion-verification",
+        choices=("off", "auto", "on"),
+        default=None,
+        help=(
+            "Override config.completion_verification ('off', 'auto', or 'on'; "
+            "default 'auto' in GuestWorkerConfig)."
+        ),
+    )
+    parser.add_argument(
+        "--verifier-reasoning-effort",
+        type=str,
+        default=None,
+        help=(
+            "Override config.verifier_reasoning_effort (default 'medium'; pass "
+            "'inherit' to inherit the parent model's effort)."
         ),
     )
     parser.add_argument(
@@ -2855,6 +2977,20 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         )
     if args.warm_audit_rounds is not None:
         updates["warm_audit_rounds"] = int(args.warm_audit_rounds)
+    if args.verifier_rounds is not None:
+        updates["verifier_rounds"] = int(args.verifier_rounds)
+    if args.completion_verification is not None:
+        updates["completion_verification"] = str(args.completion_verification)
+    elif (args.verifier_rounds is not None and int(args.verifier_rounds) > 0) or (
+        args.warm_audit_rounds is not None and int(args.warm_audit_rounds) > 0
+    ):
+        # Caller explicitly asked for legacy outer --verifier-rounds > 0 or
+        # --warm-audit-rounds > 0 without explicitly requesting core
+        # --completion-verification on/auto: turn core completion verification
+        # off to avoid double/triple verification.
+        updates["completion_verification"] = "off"
+    if args.verifier_reasoning_effort is not None:
+        updates["verifier_reasoning_effort"] = str(args.verifier_reasoning_effort)
     if args.warm_audit_clean_max_requests is not None:
         updates["warm_audit_clean_max_requests"] = int(args.warm_audit_clean_max_requests)
     if args.warm_audit_only_on_caveats is not None:

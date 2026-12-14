@@ -300,6 +300,12 @@ def test_spec_field_surface_is_pinned() -> None:
         # automatic interactive catalogs and guide:// / skill:// prose while
         # keeping spill://, scratchpad://, tool://, and deferred <mcps>).
         "include_resources_catalog",
+        # Core fresh-context completion verification policy, effort, and
+        # optional visual-FAIL screenshot provider (default "off" keeps SDK
+        # and no-workspace workers byte-identical with zero auxiliary calls).
+        "completion_verification",
+        "completion_verification_effort",
+        "completion_screenshot_provider",
     }
 
 
@@ -477,3 +483,35 @@ def test_include_resources_catalog_defaults_true_and_stays_off_exec_namespace() 
     assert off.with_resume("abc123def456").include_resources_catalog is False
     assert "include_resources_catalog" not in vars(off.to_namespace())
     assert "include_resources_catalog" not in vars(off.to_runner_args())
+
+
+def test_completion_verification_fields_default_off_and_stay_off_exec_namespace() -> None:
+    default = SessionSpec()
+    assert default.completion_verification == "off"
+    assert default.completion_verification_effort == "medium"
+    assert default.completion_screenshot_provider is None
+
+    def provider() -> str | None:
+        return None
+
+    active = SessionSpec(
+        completion_verification="auto",
+        completion_verification_effort="high",
+        completion_screenshot_provider=provider,
+    )
+    resumed = active.with_resume("abc123def456")
+    assert resumed.completion_verification == "auto"
+    assert resumed.completion_verification_effort == "high"
+    assert resumed.completion_screenshot_provider is provider
+    for key in (
+        "completion_verification",
+        "completion_verification_effort",
+        "completion_screenshot_provider",
+    ):
+        assert key not in vars(active.to_namespace())
+        assert key not in vars(active.to_runner_args())
+
+    for bad_mode in ("bogus", "", True, False, 1, None):
+        bad: Any = bad_mode
+        with pytest.raises(SessionSpecError, match="completion_verification"):
+            SessionSpec(completion_verification=bad)

@@ -260,7 +260,12 @@ class TestConfigAndSurface:
         assert loaded.verifier_wall_s == 300.0
         assert loaded.verifier_max_commands == 3
         assert loaded.verifier_challenge_on_inconclusive is False
-        assert loaded.verifier_reasoning_effort is None
+        assert loaded.verifier_reasoning_effort == "medium"
+        assert loaded.verifier_rounds == 2
+        assert loaded.warm_audit_rounds == 0
+        # Explicit verifier_rounds > 0 without explicit completion_verification
+        # disables core completion_verification to avoid double verification.
+        assert loaded.completion_verification == "off"
         assert loaded.verifier_repair_max_requests == 18
         assert loaded.subagent_max_requests == 20
         assert loaded.compaction_threshold_tokens is None
@@ -281,7 +286,9 @@ class TestConfigAndSurface:
             encoding="utf-8",
         )
         loaded_inc = load_config(cfg_inc)
-        assert loaded_inc.verifier_rounds == 1
+        assert loaded_inc.verifier_rounds == 0
+        assert loaded_inc.warm_audit_rounds == 0
+        assert loaded_inc.completion_verification == "auto"
         assert loaded_inc.verifier_challenge_on_inconclusive is True
 
         with_threshold = _base_config(tmp_path, compaction_threshold_tokens=150_000)
@@ -3025,7 +3032,8 @@ class TestMatchedEvaluationHooks:
             seen_specs.append(spec)
             yield fake
 
-        # Omit verifier_* overrides to exercise true GuestWorkerConfig defaults!
+        # Explicit outer verifier_rounds=1 disables core completion_verification
+        # automatically so legacy ablation runs never double-verify.
         cfg = GuestWorkerConfig.model_validate(
             {
                 "instruction": "Create report.txt with required footer",
@@ -3036,9 +3044,12 @@ class TestMatchedEvaluationHooks:
                 "output_dir": str(tmp_path / "out"),
                 "config_dir": str(tmp_path / "cfg"),
                 "wall_s": 600.0,
+                "verifier_rounds": 1,
+                "verifier_reasoning_effort": "inherit",
             }
         )
         assert cfg.verifier_rounds == 1
+        assert cfg.completion_verification == "off"
         assert cfg.verifier_max_commands == 3
         assert cfg.verifier_challenge_on_inconclusive is False
         assert cfg.verifier_reasoning_effort is None
@@ -3513,7 +3524,10 @@ class TestMatchedEvaluationHooks:
                 "config_dir": str(tmp_path / "cfg_def"),
             }
         )
-        assert cfg_defaults.warm_audit_rounds == 1
+        assert cfg_defaults.warm_audit_rounds == 0
+        assert cfg_defaults.verifier_rounds == 0
+        assert cfg_defaults.completion_verification == "auto"
+        assert cfg_defaults.verifier_reasoning_effort == "medium"
         assert cfg_defaults.warm_audit_only_on_caveats is False
         assert cfg_defaults.warm_audit_require_tool_check is True
         assert cfg_defaults.warm_audit_max_requests == 14
@@ -3636,7 +3650,7 @@ class TestMatchedEvaluationHooks:
         assert (
             main(["--config", str(cfg_default_path), "--warm-audit-clean-max-requests", "99"]) == 2
         )
-        assert [c.warm_audit_rounds for c in seen_configs] == [1, 0, 0, 2]
+        assert [c.warm_audit_rounds for c in seen_configs] == [0, 0, 0, 2]
         assert [c.warm_audit_clean_max_requests for c in seen_configs] == [10, 10, 10, 3]
         assert [c.warm_audit_only_on_caveats for c in seen_configs] == [False, False, False, True]
         assert [c.warm_audit_require_tool_check for c in seen_configs] == [True, True, True, False]
@@ -5834,3 +5848,371 @@ class TestMatchedEvaluationHooks:
             capture_screen_fn=lambda: _png_bytes(64, 64),
         )
         assert out_ref["warm_audit_tool_calls"] == 2
+
+    def test_gen9_completion_verification_cli_flags_and_double_verify_guard(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Gen 9 CLI flags override defaults cleanly and ``--verifier-rounds > 0``
+        without explicit ``--completion-verification`` turns core verification off."""
+        import local_operator.evaluation.guest_worker as gw_mod
+
+        parser = build_parser()
+        bare = parser.parse_args(["--config", "c.json"])
+        assert bare.verifier_rounds is None
+        assert bare.completion_verification is None
+        assert bare.verifier_reasoning_effort is None
+
+        parsed = parser.parse_args(
+            [
+                "--config",
+                "c.json",
+                "--verifier-rounds",
+                "1",
+                "--completion-verification",
+                "on",
+                "--verifier-reasoning-effort",
+                "high",
+            ]
+        )
+        assert parsed.verifier_rounds == 1
+        assert parsed.completion_verification == "on"
+        assert parsed.verifier_reasoning_effort == "high"
+
+        seen_configs: list[GuestWorkerConfig] = []
+
+        async def fake_run(config: GuestWorkerConfig) -> dict[str, Any]:
+            seen_configs.append(config)
+            return {"status": "completed"}
+
+        monkeypatch.setattr(gw_mod, "_run_with_sigterm", fake_run)
+
+        cfg_path = tmp_path / "gen9_defaults.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Build chart.png",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-5-5",
+                    "output_dir": str(tmp_path / "out_g9"),
+                    "config_dir": str(tmp_path / "cfg_g9"),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1) Pure defaults: warm_audit=0, verifier_rounds=0, core=auto, effort=medium.
+        assert main(["--config", str(cfg_path)]) == 0
+        # 2) Explicit --verifier-rounds 1 without --completion-verification -> core="off".
+        assert main(["--config", str(cfg_path), "--verifier-rounds", "1"]) == 0
+        # 3) Explicit --verifier-rounds 1 WITH --completion-verification on -> honors "on".
+        assert (
+            main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--verifier-rounds",
+                    "1",
+                    "--completion-verification",
+                    "on",
+                    "--verifier-reasoning-effort",
+                    "high",
+                ]
+            )
+            == 0
+        )
+        # 4) Explicit --completion-verification off + --verifier-reasoning-effort inherit.
+        assert (
+            main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--completion-verification",
+                    "off",
+                    "--verifier-reasoning-effort",
+                    "inherit",
+                ]
+            )
+            == 0
+        )
+        # 5) Explicit --warm-audit-rounds 1 without --completion-verification disables core.
+        assert main(["--config", str(cfg_path), "--warm-audit-rounds", "1"]) == 0
+        # 6) Explicit --warm-audit-rounds 1 WITH --completion-verification on honors opt-in.
+        assert (
+            main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--warm-audit-rounds",
+                    "1",
+                    "--completion-verification",
+                    "on",
+                ]
+            )
+            == 0
+        )
+
+        assert [c.verifier_rounds for c in seen_configs] == [0, 1, 1, 0, 0, 0]
+        assert [c.warm_audit_rounds for c in seen_configs] == [0, 0, 0, 0, 1, 1]
+        assert [c.completion_verification for c in seen_configs] == [
+            "auto",
+            "off",
+            "on",
+            "off",
+            "off",
+            "on",
+        ]
+        assert [c.verifier_reasoning_effort for c in seen_configs] == [
+            "medium",
+            "medium",
+            "high",
+            None,
+            "medium",
+            "medium",
+        ]
+
+        # Config-level model validator also guards warm_audit_rounds > 0 unless opted in.
+        cfg_warm = _base_config(tmp_path / "warm_guard", verifier_rounds=0, warm_audit_rounds=1)
+        assert cfg_warm.completion_verification == "off"
+        cfg_warm_optin = _base_config(
+            tmp_path / "warm_optin",
+            verifier_rounds=0,
+            warm_audit_rounds=1,
+            completion_verification="on",
+        )
+        assert cfg_warm_optin.completion_verification == "on"
+
+    @pytest.mark.asyncio
+    async def test_warm_audit_rounds_disables_core_verification_on_real_session(
+        self, tmp_path: Path
+    ) -> None:
+        """``GuestWorkerConfig(verifier_rounds=0, warm_audit_rounds=1)`` disables core
+        completion verification automatically so a real ``Session`` never double-verifies."""
+        from local_operator.harness.types import AgentTool
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_launch_subagent import MODEL
+        from tests.unit.session.test_verify_completion import (
+            is_verifier,
+            text_turn,
+            tool_turn,
+        )
+
+        workspace = tmp_path / "ws_warm_guard"
+        workspace.mkdir()
+        core_verify_calls = 0
+        parent_step = 0
+
+        async def write_exec(
+            tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+        ) -> ToolResult:
+            target = workspace / str(args.get("path") or "a.txt")
+            target.write_text(str(args.get("content") or ""), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="ok")],
+                details={"path": str(target)},
+            )
+
+        ws_tool = AgentTool(
+            name="write",
+            label="Write",
+            description="Write a file.",
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            },
+            approval_tier="read",
+            execute=write_exec,
+        )
+
+        from tests.unit.session.test_completion_verification_wiring import (
+            _ScopedTreeStream,
+        )
+
+        def reply(request: Any) -> list[Any]:
+            nonlocal core_verify_calls, parent_step
+            if is_verifier(request):
+                core_verify_calls += 1
+                return text_turn("Verdict: PASS")
+            parent_step += 1
+            if parent_step == 1:
+                return tool_turn("write", {"path": "a.txt", "content": "1"})
+            if parent_step == 2:
+                return tool_turn("write", {"path": "b.txt", "content": "2"})
+            if parent_step == 3:
+                return tool_turn("write", {"path": "c.txt", "content": "3"})
+            if parent_step == 4:
+                return text_turn("Completed all three files.")
+            return text_turn("Warm audit verified all three files.")
+
+        stream = _ScopedTreeStream(reply)
+        real_session = Session(
+            model=MODEL,
+            stream_fn=stream,
+            tools=[ws_tool],
+            transcript=Transcript(tmp_path / "sess_warm_guard"),
+            cwd=str(workspace),
+            system_blocks_provider=lambda: ["stable"],
+        )
+        seen_specs: list[SessionSpec] = []
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del roots, mode
+            seen_specs.append(spec)
+            real_session.set_completion_verification(
+                spec.completion_verification,
+                effort=spec.completion_verification_effort,
+                screenshot_provider=spec.completion_screenshot_provider,
+            )
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Create a.txt, b.txt, and c.txt.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(workspace),
+                "output_dir": str(tmp_path / "out_warm_guard"),
+                "config_dir": str(tmp_path / "cfg_warm_guard"),
+                "wall_s": 600.0,
+                "verifier_rounds": 0,
+                "warm_audit_rounds": 1,
+            }
+        )
+        assert cfg.completion_verification == "off"
+        outcome = await run_guest_worker(cfg, session_opener=opener)
+        assert seen_specs[0].completion_verification == "off"
+        assert core_verify_calls == 0
+        assert outcome["completion_verification_mode"] == "off"
+        assert outcome["completion_verification_triggered"] is False
+        assert outcome["completion_verification_verdicts"] == []
+        assert outcome["warm_audit_rounds_completed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_gen9_defaults_wire_spec_screenshot_provider_and_outcome_telemetry(
+        self, tmp_path: Path
+    ) -> None:
+        """Default ``run_guest_worker`` wires core completion verification into
+        ``SessionSpec`` (auto + medium + lazy screenshot provider), shares wall/USD
+        budget context with ``Session``, and writes structured telemetry to
+        ``outcome.json``."""
+        seen_specs: list[SessionSpec] = []
+        captured_context: dict[str, Any] = {}
+        screen_captures = 0
+
+        def capture_screen() -> bytes:
+            nonlocal screen_captures
+            screen_captures += 1
+            return _png_bytes(320, 240)
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_event(
+                ToolExecutionEndEvent(
+                    tool_call_id="tc-todo-1",
+                    tool_name="todo",
+                    result=ToolResult(
+                        tool_call_id="tc-todo-1",
+                        tool_name="todo",
+                        content=[TextContent(text="ok")],
+                    ),
+                )
+            )
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail(
+                "outer verifier loop must not fire when verifier_rounds=0"
+            ),
+        )
+        fake.set_completion_verification_context = (  # type: ignore[attr-defined]
+            lambda **kw: captured_context.update(kw)
+        )
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "effort": "medium",
+            "triggered": True,
+            "verdicts": [
+                {
+                    "status": "FAIL",
+                    "summary": "UNMET: Missing chart title",
+                    "unmet_count": 1,
+                    "met_count": 2,
+                    "unverified_count": 0,
+                    "requests": 3,
+                    "commands": 2,
+                    "wall_s": 14.2,
+                    "repair_attempted": True,
+                    "repair_cache_read_share": 0.9412,
+                    "ledger_mutation_count": 4,
+                    "todo_calls": 2,
+                }
+            ],
+            "repair_attempted": True,
+            "repair_budget_hit": False,
+            "repair_cache_read_share": 0.9412,
+            "artifact_ledger_mutation_count": 4,
+            "todo_calls": 2,
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del roots, mode
+            seen_specs.append(spec)
+            yield fake
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Create sales chart in chart.png",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_tel"),
+                "config_dir": str(tmp_path / "cfg_tel"),
+                "wall_s": 600.0,
+                "max_usd": 5.0,
+            }
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=capture_screen,
+        )
+        assert len(seen_specs) == 1
+        spec = seen_specs[0]
+        assert spec.completion_verification == "auto"
+        assert spec.completion_verification_effort == "medium"
+        assert callable(spec.completion_screenshot_provider)
+        assert callable(captured_context.get("remaining_wall_s_provider"))
+        assert callable(captured_context.get("remaining_usd_provider"))
+        assert captured_context["remaining_wall_s_provider"]() > 500.0
+        assert captured_context["remaining_usd_provider"]() == pytest.approx(5.0)
+        # Invoking the provider lazily captures a bounded ImageContent screenshot.
+        before_lazy = screen_captures
+        lazy_shot = await spec.completion_screenshot_provider()  # type: ignore[misc]
+        assert isinstance(lazy_shot, ImageContent)
+        assert screen_captures == before_lazy + 1
+
+        # Verify structured Gen 9 telemetry persisted to outcome.json.
+        persisted = json.loads((tmp_path / "out_tel" / "outcome.json").read_text(encoding="utf-8"))
+        for target in (outcome, persisted):
+            assert target["completion_verification_mode"] == "auto"
+            assert target["completion_verification_triggered"] is True
+            assert len(target["completion_verification_verdicts"]) == 1
+            assert target["completion_verification_verdicts"][0]["status"] == "FAIL"
+            assert target["completion_verification_repair_attempted"] is True
+            assert target["completion_verification_repair_cache_read_share"] == pytest.approx(
+                0.9412
+            )
+            assert target["artifact_ledger_mutation_count"] == 4
+            assert target["todo_calls"] == 2
+            assert target["warm_audit_rounds_completed"] == 0
+            assert target["verifier_verdicts"] == []
