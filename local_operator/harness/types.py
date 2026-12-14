@@ -3640,6 +3640,17 @@ class MessageUpdateEvent(AgentEvent[Literal["message_update"]]):
     type: Literal["message_update"] = "message_update"
     message: AgentMessage
     delta: str = ""  # incremental text for this update (UIs should append, not re-read)
+    # The same assistant message can resume after commentary. Apply this edge
+    # AFTER the delta: a slow subscriber may receive both in one update.
+    prose_ended: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_inactive_edge(self, handler: Any) -> Any:
+        # Keep ordinary updates byte-compatible even at the pydantic 2.7 floor.
+        data = handler(self)
+        if not self.prose_ended:
+            data.pop("prose_ended", None)
+        return data
 
 
 class MessageEndEvent(AgentEvent[Literal["message_end"]]):
@@ -5947,6 +5958,12 @@ class StreamTextDelta(BaseModel):
     delta: str
 
 
+class StreamProseEndEvent(BaseModel):
+    """The provider stopped writing mid-call, without disclosing reasoning."""
+
+    type: Literal["prose_end"] = "prose_end"
+
+
 class StreamReasoningDelta(BaseModel):
     """A fragment of the provider's private reasoning channel.
 
@@ -6103,6 +6120,7 @@ StreamEvent = (
     # answer, the other carries the work behind it, and a consumer that
     # ignores this one sees exactly the stream it saw before.
     | StreamReasoningDelta
+    | StreamProseEndEvent
     | StreamToolCallDelta
     | StreamUsageEvent
     | StreamEndEvent

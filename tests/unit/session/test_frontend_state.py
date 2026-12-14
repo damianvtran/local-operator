@@ -2007,6 +2007,39 @@ def test_mid_message_sync_owns_all_plain_deltas_at_its_cut() -> None:
         assert events[-1]["delta"] == ""
 
 
+@pytest.mark.parametrize("coalesced", [False, True])
+def test_paused_prose_survives_a_desktop_join_and_new_prose_resumes(coalesced: bool) -> None:
+    store = FrontendStateStore(_state(streaming=True))
+    session = _live_session()
+    message = Message.assistant()
+    store.observe_event(session, MessageStartEvent(message=message))
+    store.observe_event(session, MessageUpdateEvent(message=message, delta="Checking"))
+    assert store.activity_phase_clock()[0] == "responding"
+    if not coalesced:
+        store.observe_event(session, MessageUpdateEvent(message=message, delta="."))
+    store.observe_event(
+        session,
+        MessageUpdateEvent(message=message, delta="." if coalesced else "", prose_ended=True),
+    )
+    paused = store.activity_phase_clock()
+    assert paused[0] == "thinking"
+    cut = store.subscribe(lambda _: None).sync
+    store.observe_event(session, MessageUpdateEvent(message=message, prose_ended=True))
+    assert store.activity_phase_clock() == paused
+    store.observe_event(session, MessageUpdateEvent(message=message, delta=" Done."))
+    assert store.activity_phase_clock()[0] == "responding"
+    for sync, expected, ended in (
+        (cut, "Checking.", True),
+        (store.subscribe(lambda _: None).sync, "Checking. Done.", False),
+    ):
+        seed = sync_wire_payload(sync, desktop=True)["snapshot"]["live_events"]
+        assert [e["type"] for e in seed] == ["message_start", "message_update"]
+        assert seed[-1]["message"]["id"] == message.id
+        assert seed[-1]["message"]["content"] == [{"type": "text", "text": expected}]
+        assert seed[-1]["delta"] == ""
+        assert seed[-1].get("prose_ended", False) is ended
+
+
 def test_oversize_desktop_seed_stays_attachable_without_claiming_a_complete_prefix() -> None:
     store = FrontendStateStore(_state(streaming=True))
     message = Message.assistant()
@@ -2027,12 +2060,14 @@ def test_projected_desktop_seed_replaces_instead_of_reappending_and_resets() -> 
     message._inline_ui_source_version = 1
     for delta in ("Before.\n\n", "```lop-ui\n", "{hidden so far"):
         store._fold_live_event(MessageUpdateEvent(message=message, delta=delta))
+    store._fold_live_event(MessageUpdateEvent(message=message, prose_ended=True))
     cut = store.subscribe(lambda _: None).sync
     store._fold_live_event(AgentEndEvent(messages=[]))
     payload = sync_wire_payload(cut, desktop=True, inline_ui_capable=True)
     update = payload["snapshot"]["live_events"][-1]
     assert update["message"]["content"] == [{"type": "text", "text": "Before.\n\n\n"}]
     assert update["inline_ui"]["messages"][message.id]["text"] == "Before.\n\n\n"
+    assert update["prose_ended"] is True
     assert update["delta"] == ""
     assert "hidden" not in str(payload)
     assert not store.live_events_copy()
@@ -2081,6 +2116,7 @@ def test_the_phase_fold_restarts_only_when_the_kind_of_work_changes() -> None:
     store.observe_event(
         session, ToolCallComposeEvent(tool_call_id="c2", tool_name="read", argument_bytes=10)
     )
+    store.observe_event(session, MessageUpdateEvent(message=Message.assistant(), prose_ended=True))
     assert seen() == (composing, composed_at), "one dictation, one zero"
 
     store.observe_event(
@@ -2097,6 +2133,8 @@ def test_the_phase_fold_restarts_only_when_the_kind_of_work_changes() -> None:
     )
     running, running_at = seen()
     assert running == "running"
+    store.observe_event(session, MessageUpdateEvent(message=Message.assistant(), prose_ended=True))
+    assert seen() == (running, running_at)
 
     # A SIBLING is still executing, so the batch has not gone back to waiting on
     # the model: restarting here would reset the number the surviving row's
