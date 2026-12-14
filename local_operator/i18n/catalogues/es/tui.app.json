@@ -70,7 +70,7 @@
   "tui.app.aida.waking_paused_headline": "{name} está en pausa",
   "tui.app.aida.waking_no_provider_headline": "{name} necesita un proveedor",
   "tui.app.aida.waking_failed_headline": "No se pudo despertar a {name}",
-  "tui.app.aida.waking_splash": "{name} se está preparando para saludarte — puedes responder aquí en cualquier momento.",
+  "tui.app.aida.waking_splash": "{name} se prepara para saludarte — puedes responder aquí cuando quieras.",
   "tui.app.aida.waking_paused": "{name} está en pausa — ejecuta /aida resume cuando quieras que te salude.",
   "tui.app.aida.waking_retry": "Reintenta despertar a {name} con /aida o revisa tu proveedor con /login.",
   "tui.app.aida.waking_no_provider": "Ejecuta /login radient (o /login) para que {name} pueda saludarte.",

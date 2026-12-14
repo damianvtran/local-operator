@@ -71,7 +71,7 @@
   "tui.app.aida.waking_no_provider_headline": "Для {name} нужен провайдер",
   "tui.app.aida.waking_failed_headline": "Не удалось разбудить {name}",
   "tui.app.aida.waking_splash": "{name} готовится поздороваться — вы можете ответить здесь в любой момент.",
-  "tui.app.aida.waking_paused": "{name} на паузе — выполните /aida resume, когда захотите, чтобы она поздоровалась.",
+  "tui.app.aida.waking_paused": "{name} на паузе — выполните /aida resume, чтобы она поздоровалась.",
   "tui.app.aida.waking_retry": "Повторите /aida для пробуждения {name} или проверьте провайдера (/login).",
   "tui.app.aida.waking_no_provider": "Выполните /login radient (или /login), чтобы {name} могла поздороваться.",
   "tui.app.aida.waking_failed_notice": "{name} не смогла проснуться: {reason} — повторите /aida или /login.",

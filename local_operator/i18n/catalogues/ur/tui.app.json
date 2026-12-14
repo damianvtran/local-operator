@@ -70,7 +70,7 @@
   "tui.app.aida.waking_paused_headline": "{name} موقوف ہے",
   "tui.app.aida.waking_no_provider_headline": "{name} کو فراہم کنندہ درکار ہے",
   "tui.app.aida.waking_failed_headline": "{name} کو بیدار نہیں کیا جا سکا",
-  "tui.app.aida.waking_splash": "{name} سلام کہنے کے لیے تیار ہو رہی ہے — آپ یہاں کسی بھی وقت جواب دے سکتے ہیں۔",
+  "tui.app.aida.waking_splash": "{name} سلام کے لیے تیار ہو رہی ہے — آپ یہاں کسی بھی وقت جواب دے سکتے ہیں۔",
   "tui.app.aida.waking_paused": "{name} موقوف ہے — جب آپ چاہیں کہ وہ سلام کہے تو /aida resume چلائیں۔",
   "tui.app.aida.waking_retry": "/aida سے {name} کو دوبارہ بیدار کریں یا /login سے فراہم کنندہ جانچیں۔",
   "tui.app.aida.waking_no_provider": "/login radient (یا /login) چلائیں تاکہ {name} سلام کہہ سکے۔",

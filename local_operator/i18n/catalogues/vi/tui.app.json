@@ -70,7 +70,7 @@
   "tui.app.aida.waking_paused_headline": "{name} đang tạm dừng",
   "tui.app.aida.waking_no_provider_headline": "{name} cần nhà cung cấp",
   "tui.app.aida.waking_failed_headline": "Không thể đánh thức {name}",
-  "tui.app.aida.waking_splash": "{name} đang chuẩn bị gửi lời chào — bạn có thể trả lời tại đây bất cứ lúc nào.",
+  "tui.app.aida.waking_splash": "{name} sắp gửi lời chào — bạn có thể trả lời tại đây bất cứ lúc nào.",
   "tui.app.aida.waking_paused": "{name} đang tạm dừng — chạy /aida resume khi bạn muốn cô ấy gửi lời chào.",
   "tui.app.aida.waking_retry": "Chạy /aida để đánh thức lại {name}, hoặc /login để kiểm tra nhà cung cấp.",
   "tui.app.aida.waking_no_provider": "Chạy /login radient (hoặc /login) để {name} có thể gửi lời chào.",
