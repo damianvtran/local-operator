@@ -881,6 +881,15 @@ async def _build_session(
     session.set_first_turn_mcp_wait(spec.mcp_ready_timeout_s)
     if spec.public_research is not None:
         session.set_public_research(spec.public_research)
+    if hasattr(session, "set_completion_verification"):
+        try:
+            session.set_completion_verification(
+                spec.completion_verification,
+                effort=spec.completion_verification_effort,
+                screenshot_provider=spec.completion_screenshot_provider,
+            )
+        except ValueError as error:
+            raise SessionSpecError(str(error)) from error
     _install_approval_policy(session, spec.approvals)
     return session
 
@@ -1210,6 +1219,12 @@ def _refuse_attach_extras(spec: SessionSpec, *, warm_tool_prefix: bool = False) 
         set_fields.append("include_tool_intent")  # i18n: ignore spec field identifier
     if not spec.include_resources_catalog:
         set_fields.append("include_resources_catalog")  # i18n: ignore spec field identifier
+    if spec.completion_verification != "off":
+        set_fields.append("completion_verification")  # i18n: ignore spec field identifier
+    if spec.completion_verification_effort != "medium":
+        set_fields.append("completion_verification_effort")  # i18n: ignore spec field identifier
+    if spec.completion_screenshot_provider is not None:
+        set_fields.append("completion_screenshot_provider")  # i18n: ignore spec field identifier
     if spec.approvals != ApprovalPolicy.refuse():
         set_fields.append("approvals")
     if spec.yolo or spec.train or spec.workstream or set_fields:
@@ -1259,6 +1274,12 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
         blockers.append("include_tool_intent")  # i18n: ignore spec field identifier
     if not spec.include_resources_catalog:
         blockers.append("include_resources_catalog")  # i18n: ignore spec field identifier
+    if spec.completion_verification != "off":
+        blockers.append("completion_verification")  # i18n: ignore spec field identifier
+    if spec.completion_verification_effort != "medium":
+        blockers.append("completion_verification_effort")  # i18n: ignore spec field identifier
+    if spec.completion_screenshot_provider is not None:
+        blockers.append("completion_screenshot_provider")  # i18n: ignore spec field identifier
     if spec.mcp_ready_timeout_s != _DEFAULT_MCP_READY_TIMEOUT_S:
         blockers.append("mcp_ready_timeout_s")  # i18n: ignore spec field identifier
     output_fields = [

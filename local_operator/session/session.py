@@ -5198,6 +5198,20 @@ class Session:
         # ``set_economic_compaction_enabled(False)`` while keeping hard safety
         # compaction (threshold_tokens, wire_bytes, stale frames) active.
         self._economic_compaction_enabled: bool = True
+        # Core fresh-context completion verification policy & telemetry.
+        # Interactive surfaces default to ``"off"`` (zero ledger scans, zero
+        # auxiliary calls); ``lop exec`` and autonomous workspace SDK workers
+        # enable ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
+        self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
+        self._completion_verification_effort: str | None = "medium"
+        self._completion_screenshot_provider: Callable[[], Any] | None = None
+        self._completion_remaining_wall_s_provider: Callable[[], float | None] | None = None
+        self._completion_remaining_usd_provider: Callable[[], float | None] | None = None
+        self._completion_excluded_env_names: frozenset[str] = frozenset()
+        self._completion_secrets: tuple[str, ...] = ()
+        self._completion_verification_verdicts: list[dict[str, Any]] = []
+        self._completed_turns_mutation_count: int = 0
+        self._session_todo_calls: int = 0
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
         #: waits for it to pass the mark frozen on its provenance, so the answer, the
         #: attention marker and the banner always precede any supplement work. A counter
@@ -6691,6 +6705,23 @@ class Session:
         self._turn_milestone_completed_bare: bool = False
         self._turn_artifact_paths: list[str] = []
         self._turn_secondary_artifact_paths: list[str] = []
+        # Per-turn completion-verification ledger, hard 1/turn latch, and
+        # bounded warm-repair state (reset in _run_turn_pipeline).
+        self._turn_start_ns: int = 0
+        self._turn_git_start_head: str | None = None
+        self._turn_artifact_ledger: Any = None
+        self._turn_ledger_folded: bool = False
+        self._turn_executed_tool_calls: int = 0
+        self._turn_todo_calls: int = 0
+        self._turn_completion_verified: bool = False
+        self._turn_in_completion_repair: bool = False
+        self._turn_completion_repair_budget: Any = None
+        self._turn_completion_repair_uninstall: Callable[[], None] | None = None
+        self._turn_repair_input_tokens: int = 0
+        self._turn_repair_cache_read_tokens: int = 0
+        self._turn_repair_cache_write_tokens: int = 0
+        self._turn_repair_requests: int = 0
+        self._turn_completion_verdict_record: dict[str, Any] | None = None
 
         # ``_disposed`` is the ADMISSION latch and liveness marker every gate
         # reads -- never a completion receipt. Completion is the canonical
@@ -20188,6 +20219,124 @@ class Session:
             raise ValueError("ephemeral_sandbox_deletes must be a bool")
         self._ephemeral_sandbox_deletes = enabled
 
+    def set_completion_verification(
+        self,
+        mode: Literal["off", "auto", "on"],
+        *,
+        effort: str | None = "medium",
+        screenshot_provider: Callable[[], Any] | None = None,
+    ) -> None:
+        """Configure core fresh-context completion verification at turn yield.
+
+        ``"off"`` (default) incurs zero filesystem scans and zero auxiliary LLM
+        calls. ``"auto"`` verifies clean workspace turns with substantive
+        mutations or self-reported caveats. ``"on"`` verifies every clean turn
+        whose remaining budget permits.
+        """
+        if mode not in ("off", "auto", "on"):
+            raise ValueError(
+                f"completion_verification must be 'off', 'auto', or 'on' (got {mode!r})"
+            )
+        normalized_effort: str | None = None
+        if effort is not None:
+            if not isinstance(effort, str):
+                raise ValueError("completion_verification_effort must be a string or None")
+            stripped = effort.strip()
+            if stripped and stripped.lower() != "inherit":
+                normalized_effort = stripped
+        if screenshot_provider is not None and not callable(screenshot_provider):
+            raise ValueError("completion_screenshot_provider must be callable or None")
+        self._completion_verification_mode = mode
+        self._completion_verification_effort = normalized_effort
+        self._completion_screenshot_provider = screenshot_provider
+
+    def set_completion_verification_context(
+        self,
+        *,
+        remaining_wall_s_provider: Callable[[], float | None] | None = None,
+        remaining_usd_provider: Callable[[], float | None] | None = None,
+        excluded_env_names: Sequence[str] | frozenset[str] | set[str] | None = None,
+        secrets: Sequence[str] | None = None,
+    ) -> None:
+        """Bind host wall/USD budget probes and redaction context for verification.
+
+        Lets autonomous hosts (such as ``guest_worker``) share their existing
+        wall-clock deadline and spend-admission authority with core completion
+        verification without duplicating budget state inside ``Session``.
+        """
+        if remaining_wall_s_provider is not None and not callable(remaining_wall_s_provider):
+            raise ValueError("remaining_wall_s_provider must be callable or None")
+        if remaining_usd_provider is not None and not callable(remaining_usd_provider):
+            raise ValueError("remaining_usd_provider must be callable or None")
+        self._completion_remaining_wall_s_provider = remaining_wall_s_provider
+        self._completion_remaining_usd_provider = remaining_usd_provider
+        if excluded_env_names is not None:
+            self._completion_excluded_env_names = frozenset(
+                str(name) for name in excluded_env_names if str(name).strip()
+            )
+        if secrets is not None:
+            self._completion_secrets = tuple(
+                str(val) for val in secrets if isinstance(val, str) and val
+            )
+
+    def has_workspace_tools(self) -> bool:
+        """Whether this session holds built-in filesystem or shell tools.
+
+        Mirrors :data:`local_operator.prompts_api.CAPABILITY_CLASS_FLAGS["has_workspace"]`
+        so ``completion_verification="auto"`` and ``lop exec`` agree with the
+        system prompt's exact ``has_workspace`` capability class.
+        """
+        from local_operator.prompts_api import CAPABILITY_CLASS_FLAGS
+
+        held = {getattr(tool, "name", "") for tool in self._tools}
+        return bool(CAPABILITY_CLASS_FLAGS["has_workspace"] & held)
+
+    @property
+    def completion_verification_mode(self) -> Literal["off", "auto", "on"]:
+        return self._completion_verification_mode
+
+    @property
+    def completion_verification_verdicts(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._completion_verification_verdicts]
+
+    @property
+    def completion_verification_telemetry(self) -> dict[str, Any]:
+        """Structured completion-verification telemetry across turns in this session."""
+        from local_operator.harness.verifier import compute_cache_read_share
+
+        verdicts = [dict(row) for row in self._completion_verification_verdicts]
+        live_share: float | None = None
+        for row in reversed(verdicts):
+            if row.get("repair_attempted"):
+                share = row.get("repair_cache_read_share")
+                if share is not None:
+                    live_share = float(share)
+                    break
+        if live_share is None and self._turn_in_completion_repair:
+            live_share = compute_cache_read_share(
+                self._turn_repair_input_tokens,
+                self._turn_repair_cache_read_tokens,
+                self._turn_repair_cache_write_tokens,
+            )
+        current_turn_mutations = (
+            int(getattr(self._turn_artifact_ledger, "mutation_count", 0))
+            if self._turn_artifact_ledger is not None and not self._turn_ledger_folded
+            else 0
+        )
+        return {
+            "mode": self._completion_verification_mode,
+            "effort": self._completion_verification_effort,
+            "triggered": bool(verdicts),
+            "verdicts": verdicts,
+            "repair_attempted": any(bool(row.get("repair_attempted")) for row in verdicts),
+            "repair_budget_hit": any(bool(row.get("repair_budget_hit")) for row in verdicts),
+            "repair_cache_read_share": live_share,
+            "artifact_ledger_mutation_count": (
+                self._completed_turns_mutation_count + current_turn_mutations
+            ),
+            "todo_calls": self._session_todo_calls,
+        }
+
     def _has_active_scoped_request_budget(self) -> bool:
         """Whether this session currently has any active bounded request budget."""
         local_budgets = getattr(self, "_scoped_request_budgets", None)
@@ -26637,6 +26786,21 @@ class Session:
         self._turn_milestone_completed_bare = False
         self._turn_artifact_paths.clear()
         self._turn_secondary_artifact_paths.clear()
+        self._reset_completion_verification_turn_state()
+        if (
+            self._completion_verification_mode != "off"
+            and not self._parent_session_id
+            and not self._side_conversation
+            and self.has_workspace_tools()
+            and self._cwd
+        ):
+            # Capture turn-start timestamp and optional git HEAD off the event
+            # loop ONLY when completion verification is active on a workspace
+            # session; ``mode == "off"`` and no-workspace runs do zero I/O.
+            self._turn_start_ns = time.time_ns()
+            self._turn_git_start_head = await asyncio.to_thread(
+                self._capture_git_head_sync, self._cwd
+            )
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
             begin_message()
@@ -28762,8 +28926,19 @@ class Session:
                         await self._stop_in_turn_keepalive()
                     if event.tool_name != "no_reply":
                         _guard_turn_tool_calls += 1
+                        self._turn_executed_tool_calls += 1
+                    if event.tool_name == "todo":
+                        self._turn_todo_calls += 1
+                        self._session_todo_calls += 1
                     tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
                     details = event.result.details or {}
+                    self._record_completion_ledger_tool_end(
+                        event.tool_name,
+                        tool_args,
+                        result_text=event.result.text,
+                        is_error=event.is_error,
+                        details=details,
+                    )
                     if event.is_error and details.get(FAULT_KEY) != FAULT_DENIED:
                         # Pre-execution guardrail blocks and user approval denials emit
                         # synthetic ToolResult(is_error=True, details={FAULT_KEY: FAULT_DENIED})
@@ -28798,6 +28973,8 @@ class Session:
                     # must never leave ``_in_turn_active_tools`` populated or a
                     # keep-alive task alive across model turns.
                     await self._stop_in_turn_keepalive(clear_tools=True)
+                    if self._turn_in_completion_repair and isinstance(event.message, Message):
+                        self._record_completion_repair_turn_usage(event.message.usage)
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -29050,6 +29227,7 @@ class Session:
             # misattributed to a message that delivered nothing (round 4, MINOR-2, for
             # the claim that all three cases are one).
             self._discard_queued_notices()
+            self._finalize_completion_verification_turn()
             self._signal = None
             self._is_streaming = False
             # WAKE-DEFERRAL end stamp: only a turn that admitted an operator
@@ -34689,23 +34867,543 @@ class Session:
             )
         ]
 
+    @staticmethod
+    def _capture_git_head_sync(cwd: str) -> str | None:
+        """Read current git HEAD SHA if ``cwd`` is inside a git repo (0 subprocesses otherwise)."""
+        from local_operator.harness.artifact_ledger import _find_git_root, _run_git
+
+        cwd_path = Path(cwd)
+        if _find_git_root(cwd_path) is None:
+            return None
+        raw = _run_git(cwd_path, ("rev-parse", "HEAD"), timeout_s=1.0)
+        sha = raw.strip() if raw else ""
+        return sha or None
+
+    def _reset_completion_verification_turn_state(self) -> None:
+        """Reset per-turn completion verification ledger, latch, and repair state."""
+        self._finalize_completion_verification_turn()
+        self._turn_start_ns = 0
+        self._turn_git_start_head = None
+        self._turn_artifact_ledger = None
+        self._turn_ledger_folded = False
+        self._turn_executed_tool_calls = 0
+        self._turn_todo_calls = 0
+        self._turn_completion_verified = False
+        self._turn_in_completion_repair = False
+        self._turn_completion_repair_budget = None
+        self._turn_completion_repair_uninstall = None
+        self._turn_repair_input_tokens = 0
+        self._turn_repair_cache_read_tokens = 0
+        self._turn_repair_cache_write_tokens = 0
+        self._turn_repair_requests = 0
+        self._turn_completion_verdict_record = None
+
+    def _verification_secrets(self) -> tuple[str, ...]:
+        """Collect secret values to scrub from manifests and verifier tool output."""
+        collected: list[str] = list(self._completion_secrets)
+        seen = set(collected)
+        variables = getattr(self, "_variables", None)
+        if variables is not None:
+            values_fn = getattr(variables, "secret_values", None)
+            if callable(values_fn):
+                try:
+                    raw_values = values_fn()
+                    if isinstance(raw_values, (list, tuple, set, frozenset)):
+                        for val in raw_values:
+                            if isinstance(val, str) and val and val not in seen:
+                                seen.add(val)
+                                collected.append(val)
+                except Exception:  # noqa: BLE001 — scrubbing is best-effort
+                    pass
+        return tuple(collected)
+
+    def _ensure_turn_artifact_ledger(self) -> Any:
+        """Lazily allocate the current turn's ``ExecutionArtifactLedger``."""
+        if self._turn_artifact_ledger is None:
+            from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+
+            self._turn_artifact_ledger = ExecutionArtifactLedger(
+                cwd=Path(self._cwd) if self._cwd else None,
+                secrets=self._verification_secrets(),
+            )
+            if self._turn_start_ns <= 0:
+                self._turn_start_ns = time.time_ns()
+        return self._turn_artifact_ledger
+
+    def _record_completion_ledger_tool_end(
+        self,
+        tool_name: str,
+        tool_args: Mapping[str, Any],
+        *,
+        result_text: str,
+        is_error: bool,
+        details: Mapping[str, Any],
+    ) -> None:
+        """Record one completed tool execution into the turn ledger when active."""
+        if self._completion_verification_mode == "off":
+            return
+        if self._parent_session_id or self._side_conversation:
+            return
+        if self._completion_verification_mode == "auto" and not self.has_workspace_tools():
+            return
+        try:
+            ledger = self._ensure_turn_artifact_ledger()
+            ledger.record_tool_execution(
+                tool_name,
+                tool_args,
+                result_text=result_text,
+                is_error=is_error,
+                details=details,
+            )
+        except Exception:  # noqa: BLE001 — ledger tracking must never fail a tool step
+            logger.debug("artifact ledger tool tracking failed", exc_info=True)
+
+    def _record_completion_repair_turn_usage(self, usage: Any) -> None:
+        """Accumulate prompt/cache token receipts during a verifier-repair pass."""
+        if usage is None:
+            return
+        self._turn_repair_requests += 1
+        self._turn_repair_input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
+        self._turn_repair_cache_read_tokens += int(getattr(usage, "cache_read_tokens", 0) or 0)
+        self._turn_repair_cache_write_tokens += int(getattr(usage, "cache_write_tokens", 0) or 0)
+
+    def _finalize_completion_verification_turn(self) -> None:
+        """Unconditionally clean up any repair budget and fold turn telemetry."""
+        from local_operator.harness.verifier import compute_cache_read_share
+
+        budget = self._turn_completion_repair_budget
+        uninstall = self._turn_completion_repair_uninstall
+        self._turn_completion_repair_budget = None
+        self._turn_completion_repair_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("completion repair budget uninstall failed", exc_info=True)
+
+        record = self._turn_completion_verdict_record
+        if record is not None and record.get("repair_attempted"):
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            record["repair_requests"] = max(budget_used, self._turn_repair_requests)
+            record["repair_budget_hit"] = bool(
+                budget is not None and getattr(budget, "exhausted", False)
+            )
+            record["repair_cache_read_share"] = compute_cache_read_share(
+                self._turn_repair_input_tokens,
+                self._turn_repair_cache_read_tokens,
+                self._turn_repair_cache_write_tokens,
+            )
+
+        if self._turn_artifact_ledger is not None and not self._turn_ledger_folded:
+            self._completed_turns_mutation_count += int(
+                getattr(self._turn_artifact_ledger, "mutation_count", 0)
+            )
+            self._turn_ledger_folded = True
+        self._turn_in_completion_repair = False
+
+    def _remaining_wall_s(self) -> float | None:
+        """Return remaining wall-clock budget in seconds if capped, else ``None``."""
+        provider = self._completion_remaining_wall_s_provider
+        if provider is None:
+            return None
+        try:
+            value = provider()
+        except Exception:  # noqa: BLE001 — fail closed on broken probe
+            return 0.0
+        if value is None:
+            return None
+        return max(0.0, float(value))
+
+    def _installed_request_admission_owner(self) -> Any:
+        """Return the owning policy object of any installed root request admission."""
+        stream_fn = getattr(self, "_stream_fn", None)
+        if stream_fn is None:
+            return None
+        root = getattr(stream_fn, "_observation_root", None) or stream_fn
+        policy = getattr(root, "_request_admission", None)
+        return getattr(policy, "__self__", None) if policy is not None else None
+
+    def _remaining_usd(self) -> float | None:
+        """Return remaining USD spend budget if capped, else ``None``."""
+        provider = self._completion_remaining_usd_provider
+        if provider is not None:
+            try:
+                value = provider()
+            except Exception:  # noqa: BLE001 — fail closed on broken probe
+                return 0.0
+            return None if value is None else max(0.0, float(value))
+        owner = self._installed_request_admission_owner()
+        reader = getattr(owner, "remaining_usd", None)
+        if callable(reader):
+            try:
+                value = reader()
+            except Exception:  # noqa: BLE001
+                return 0.0
+            if isinstance(value, (int, float)):
+                return max(0.0, float(value))
+        return None
+
+    def _completion_turn_ended_cleanly(self) -> bool:
+        """Whether the current turn reached yield cleanly (no abort, error, truncation, or cap)."""
+        if (
+            self._todo_retry_forbidden()
+            or self._quiet_requested_by_body
+            or self._side_conversation
+            or self._owned_work_closing
+            or bool(self._parent_session_id)
+        ):
+            return False
+        if self._signal is not None and self._signal.aborted:
+            return False
+        # Do not verify if an installed root spend admission already stopped/exhausted.
+        owner = self._installed_request_admission_owner()
+        if owner is not None:
+            if getattr(owner, "stop", None) is not None:
+                return False
+            is_exhausted = getattr(owner, "is_exhausted", None)
+            if callable(is_exhausted) and bool(is_exhausted()):
+                return False
+        # Do not verify if any active scoped request budget is exhausted.
+        stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
+        for budget in (*stream_budgets, *self._scoped_request_budgets):
+            if getattr(budget, "exhausted", False):
+                return False
+        # Inspect the last assistant message of this turn: an output-length cut,
+        # error, or aborted stop is not a clean completion.
+        last_assistant: Message | None = None
+        for message in reversed(self._context.messages):
+            if isinstance(message, Message):
+                if message.role == "user":
+                    break
+                if message.role == "assistant":
+                    last_assistant = message
+                    break
+        if last_assistant is None:
+            return False
+        stop_reason = getattr(last_assistant, "stop_reason", None)
+        if stop_reason is not None and str(stop_reason) not in ("stop", "end_turn"):
+            return False
+        return True
+
+    def _last_turn_user_request(self) -> str:
+        """Verbatim non-injected user request that initiated this work, untruncated."""
+        for message in reversed(self._context.messages):
+            if (
+                isinstance(message, Message)
+                and message.role == "user"
+                and not is_harness_injection(message)
+            ):
+                text = str(getattr(message, "text", "") or "").strip()
+                if text:
+                    return text
+        return (self._run_user_text or "").strip()
+
+    def _format_todo_state_for_manifest(self) -> str | None:
+        """Compact summary of session todos for the verifier's Artifact Manifest."""
+        rows = todo_snapshot(self._session_id)
+        if not rows:
+            return None
+        lines: list[str] = []
+        for row in rows[:16]:
+            if not isinstance(row, Mapping):
+                continue
+            status = str(row.get("status") or "pending").strip()
+            text = " ".join(str(row.get("text") or "").split())
+            if text:
+                lines.append(f"[{status}] {text}")
+        return "\n".join(lines) if lines else None
+
+    def _verdict_cost_usd(self, verdict: Any) -> float | None:
+        """Best-effort USD cost extraction from ``VerifierVerdict.usage``."""
+        usage_dict = getattr(verdict, "usage", None)
+        if not isinstance(usage_dict, Mapping):
+            return None
+        from local_operator.model.costs import _recorded_cost, turn_cost
+
+        try:
+            usage_obj = Usage.model_validate(dict(usage_dict))
+        except Exception:  # noqa: BLE001
+            raw_cost = usage_dict.get("usd_cost")
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                return float(raw_cost)
+            return None
+        recorded = _recorded_cost(usage_obj)
+        if recorded is not None:
+            return float(recorded)
+        model_label = str(
+            getattr(verdict, "model", None) or getattr(self._model, "label", "") or ""
+        )
+        if not model_label:
+            return None
+        estimated = turn_cost(model_label, usage_obj)
+        return float(estimated) if estimated is not None else None
+
+    async def _invoke_completion_screenshot_provider(self) -> ImageContent | None:
+        """Call ``_completion_screenshot_provider`` lazily and coerce to ``ImageContent``."""
+        provider = self._completion_screenshot_provider
+        if provider is None:
+            return None
+        try:
+            raw_result = provider()
+            if inspect.isawaitable(raw_result):
+                raw_result = await raw_result
+            if raw_result is None:
+                return None
+            if isinstance(raw_result, ImageContent):
+                return raw_result
+            if isinstance(raw_result, (bytes, bytearray)):
+                from local_operator.harness.verifier_preview import bound_preview_image
+
+                bounded_img, _w, _h = await asyncio.to_thread(
+                    bound_preview_image, bytes(raw_result)
+                )
+                return bounded_img
+            if isinstance(raw_result, (str, Path)):
+                if isinstance(raw_result, str):
+                    stripped = raw_result.strip()
+                    if not stripped:
+                        return None
+                    if stripped.startswith("data:image/") and ";base64," in stripped:
+                        import base64
+
+                        from local_operator.harness.verifier_preview import bound_preview_image
+
+                        _, b64_payload = stripped.split(";base64,", 1)
+                        decoded = base64.b64decode(b64_payload, validate=True)
+                        bounded_img, _w, _h = await asyncio.to_thread(bound_preview_image, decoded)
+                        return bounded_img
+                    candidate = Path(stripped).expanduser()
+                else:
+                    candidate = raw_result.expanduser()
+                if not candidate.is_absolute() and self._cwd:
+                    candidate = Path(self._cwd) / candidate
+                from local_operator.harness.verifier_tools import _load_bounded_image
+
+                return await asyncio.to_thread(_load_bounded_image, candidate)
+        except Exception:  # noqa: BLE001 — screenshot capture is best-effort on FAIL repair
+            logger.debug("completion screenshot provider failed", exc_info=True)
+        return None
+
+    async def _completion_verification_continuation(self) -> list[AgentMessage]:
+        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v2 check.
+
+        Runs at most ONCE per turn, ONLY after ``_todo_continuation`` and
+        ``_project_continuation`` return ``[]``, and ONLY when
+        :func:`should_verify_completion` approves. Challenges ONLY on ``FAIL``
+        verdicts carrying concrete ``UNMET`` findings (never ``INCONCLUSIVE``
+        or ``PASS``), bounding the warm parent repair turn with
+        ``ScopedRequestBudget(12, scope="verifier-repair")`` and attaching a
+        desktop screenshot ONLY when an ``UNMET`` finding is visual.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        from local_operator.harness.verifier import (
+            COMPLETION_REPAIR_MAX_REQUESTS,
+            CRITIC_V2_LIMITS,
+            VerifierLimits,
+            build_verdict_challenge,
+            is_visual_unmet_finding,
+            should_verify_completion,
+            summarize_verdict_findings,
+            unmet_requirements,
+        )
+
+        has_workspace = self.has_workspace_tools()
+        final_text = self._last_turn_assistant_text()
+        clean_end = self._completion_turn_ended_cleanly()
+        remaining_wall_s = self._remaining_wall_s()
+        remaining_usd = self._remaining_usd()
+        mutation_count = (
+            int(getattr(self._turn_artifact_ledger, "mutation_count", 0))
+            if self._turn_artifact_ledger is not None
+            else 0
+        )
+        should_run, trigger_reason = should_verify_completion(
+            mode=self._completion_verification_mode,
+            already_attempted=self._turn_completion_verified,
+            clean_turn_end=clean_end,
+            has_workspace=has_workspace,
+            mutation_count=mutation_count,
+            turn_tool_calls=self._turn_executed_tool_calls,
+            final_text=final_text,
+            remaining_wall_s=remaining_wall_s,
+            remaining_usd=remaining_usd,
+        )
+        if not should_run:
+            return []
+
+        # Hard 1/turn latch set BEFORE any await so errors, cancellations, or
+        # the post-repair yield can never trigger a second verification in this turn.
+        self._turn_completion_verified = True
+
+        from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+        from local_operator.harness.request_admission import ScopedRequestBudget
+        from local_operator.harness.verifier_evidence import VerifierEvidence
+        from local_operator.harness.verifier_tools import build_local_verifier_inspector
+        from local_operator.tools.shell_env import provider_credential_names
+
+        secrets = self._verification_secrets()
+        ledger = self._ensure_turn_artifact_ledger()
+        if has_workspace and self._cwd:
+            try:
+                await asyncio.to_thread(
+                    ledger.snapshot_workspace_delta,
+                    self._cwd,
+                    turn_start_ns=self._turn_start_ns or time.time_ns(),
+                    git_start_head=self._turn_git_start_head,
+                    secrets=secrets,
+                )
+            except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
+                logger.debug("workspace delta snapshot failed", exc_info=True)
+
+        artifact_manifest = ledger.render_manifest(
+            secrets=secrets,
+            todo_state=self._format_todo_state_for_manifest(),
+        )
+
+        effective_limits = CRITIC_V2_LIMITS
+        if remaining_wall_s is not None and (remaining_wall_s - 30.0) < CRITIC_V2_LIMITS.wall_s:
+            clamped_wall = max(10.0, min(CRITIC_V2_LIMITS.wall_s, remaining_wall_s - 30.0))
+            effective_limits = VerifierLimits(
+                max_commands=CRITIC_V2_LIMITS.max_commands,
+                local_tool_allowance=CRITIC_V2_LIMITS.local_tool_allowance,
+                max_requests=CRITIC_V2_LIMITS.request_budget,
+                wall_s=clamped_wall,
+            )
+
+        excluded_env = frozenset(provider_credential_names()) | self._completion_excluded_env_names
+        host_tools: list[AgentTool] = []
+        if has_workspace and self._cwd:
+            host_tools.append(
+                build_local_verifier_inspector(
+                    cwd=Path(self._cwd),
+                    excluded_env_names=excluded_env,
+                    secrets=secrets,
+                    deadline=time.monotonic() + float(effective_limits.wall_s),
+                )
+            )
+
+        typed_evidence = VerifierEvidence(
+            items=(),
+            required_modalities=frozenset(),
+            allow_minor_unverified=True,
+        )
+        request_text = self._last_turn_user_request()
+        effort = self._completion_verification_effort or "medium"
+
+        try:
+            verdict = await self.verify_completion(
+                request=request_text,
+                claim=final_text,
+                artifact_manifest=artifact_manifest or None,
+                host_tools=host_tools,
+                typed_evidence=typed_evidence,
+                limits=effective_limits,
+                reasoning_effort=effort,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — fail open so verifier errors never break a turn
+            logger.debug("completion verification failed; failing open", exc_info=True)
+            return []
+
+        unmet_items = unmet_requirements(verdict.findings) if verdict.status == "FAIL" else []
+        unmet_count, met_count, unverified_count, summary = summarize_verdict_findings(
+            verdict.findings
+        )
+        verifier_cost = self._verdict_cost_usd(verdict)
+        aborted_during_check = self._todo_retry_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        )
+        # FAIL-only repair: NEVER challenge INCONCLUSIVE or PASS.
+        should_repair = (
+            not aborted_during_check and verdict.status == "FAIL" and bool(unmet_items)
+        )
+
+        repair_images: list[ImageContent] = []
+        if should_repair and is_visual_unmet_finding(verdict.findings, unmet_items):
+            screen_img = await self._invoke_completion_screenshot_provider()
+            if screen_img is not None:
+                repair_images.append(screen_img)
+
+        verdict_record: dict[str, Any] = {
+            "status": verdict.status,
+            "summary": summary,
+            "findings": verdict.findings,
+            "ended_by": verdict.ended_by,
+            "caps_hit": list(verdict.caps_hit),
+            "job_id": verdict.job_id,
+            "transcript_dir": verdict.transcript_dir,
+            "model": verdict.model,
+            "unmet_count": unmet_count,
+            "met_count": met_count,
+            "unverified_count": unverified_count,
+            "requests": verdict.requests,
+            "commands": verdict.commands,
+            "local_tools": verdict.local_tools,
+            "wall_s": round(verdict.wall_s, 3),
+            "cost_usd": verifier_cost,
+            "usage": verdict.usage,
+            "trigger_reason": trigger_reason,
+            "repair_attempted": should_repair,
+            "repair_requests": 0,
+            "repair_budget_hit": False,
+            "repair_cache_read_share": None,
+            "repair_attached_screenshot": bool(repair_images),
+            "ledger_mutation_count": int(getattr(ledger, "mutation_count", 0)),
+            "todo_calls": self._turn_todo_calls,
+        }
+        self._completion_verification_verdicts.append(verdict_record)
+        self._turn_completion_verdict_record = verdict_record
+
+        if not should_repair:
+            return []
+
+        repair_budget = ScopedRequestBudget(
+            COMPLETION_REPAIR_MAX_REQUESTS,
+            scope="verifier-repair",
+        )
+        uninstall = self.install_scoped_request_budget(repair_budget)
+        self._turn_completion_repair_budget = repair_budget
+        self._turn_completion_repair_uninstall = uninstall
+        self._turn_in_completion_repair = True
+        self._turn_repair_input_tokens = 0
+        self._turn_repair_cache_read_tokens = 0
+        self._turn_repair_cache_write_tokens = 0
+        self._turn_repair_requests = 0
+
+        challenge_text = build_verdict_challenge(
+            verdict.status,
+            verdict.findings,
+            allow_rebuttal=True,
+        )
+        return [
+            Message.user(
+                challenge_text,
+                images=repair_images or None,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _guardrail_continuations(self) -> list[AgentMessage]:
-        """The ONE follow-up hook: both continuation guardrails' messages.
+        """The ONE follow-up hook: continuation guardrails plus completion verification.
 
         ``LoopConfig`` carries a single follow-up slot and the loop's
         per-producer charging is written against it (a batch holding any
         follow-up re-enters ONCE and charges the follow-up budget — see
-        ``_collect_yield_injections`` / the outer-loop tail), so the two
+        ``_collect_yield_injections`` / the outer-loop tail), so all three
         producers compose here instead of registering through a second seam
         the charging rule does not know about. Order is stable — todos first,
-        then projects — so a mixed batch's contents are deterministic. When
-        open todos already force re-entry, Tier 1 deterministic staleness still
-        batches cleanly while Tier 2 waits until todos settle so the sync fork
-        runs at most once at the real end of the turn.
+        then projects, then completion verification ONLY when both return ``[]``
+        — so a turn finishes its open todos and project syncs before the
+        fresh-context Critic v2 checks the final deliverables (hard 1/turn latch,
+        single ``AgentEndEvent``).
         """
         todos = await self._todo_continuation()
         projects = await self._project_continuation(allow_sync_fork=not todos)
-        return [*todos, *projects]
+        if todos or projects:
+            return [*todos, *projects]
+        return await self._completion_verification_continuation()
 
     # -- compaction ------------------------------------------------------------
 

@@ -45,7 +45,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Literal, cast
 
 from local_operator.ansi import sanitize_prompt_line
 
@@ -7833,6 +7833,40 @@ def _warm_mcp_wiring_imports() -> None:
 _WARM_MCP_WIRING_IMPORTS_IMPL = _warm_mcp_wiring_imports
 
 
+def _config_completion_verification(
+    config_values: Any,
+) -> tuple[Literal["off", "auto", "on"], str | None] | None:
+    """Resolve optional ``completion_verification`` opt-in from ``config.yml``.
+
+    PyYAML implements YAML 1.1, which parses unquoted ``on`` / ``off`` scalars
+    as Python ``True`` / ``False``; normalize those back to ``"on"`` / ``"off"``
+    before validating against the supported mode literals.
+    """
+    if not isinstance(config_values, Mapping):
+        return None
+    raw_cv = config_values.get("completion_verification")
+    mode: Literal["off", "auto", "on"] | None = None
+    if raw_cv is True:
+        mode = "on"
+    elif raw_cv is False:
+        mode = "off"
+    elif isinstance(raw_cv, str):
+        norm = raw_cv.strip().lower()
+        if norm == "off":
+            mode = "off"
+        elif norm == "auto":
+            mode = "auto"
+        elif norm == "on":
+            mode = "on"
+    if mode is None:
+        return None
+    raw_effort = config_values.get("completion_verification_effort", "medium")
+    effort: str | None = (
+        raw_effort if isinstance(raw_effort, str) or raw_effort is None else "medium"
+    )
+    return mode, effort
+
+
 async def create_session(
     args: argparse.Namespace,
     config_manager: ConfigManager,
@@ -8077,6 +8111,15 @@ async def create_session(
     # anyway), and the preamble must be on the volatile tail before the first
     # frozen prefix is taken. See `apply_config_run_shape` for what it reads.
     apply_config_run_shape(session)
+
+    # Optional opt-in completion verification via config.yml (TUI / Desktop /
+    # Mobile default to "off"; SDK and `lop exec` explicitly override via
+    # `Session.set_completion_verification` after construction).
+    config_values = getattr(config_manager.get_config(), "values", None)
+    cv_opt_in = _config_completion_verification(config_values)
+    if cv_opt_in is not None:
+        cv_mode, cv_effort = cv_opt_in
+        session.set_completion_verification(cv_mode, effort=cv_effort)
 
     # Auth seam (CL-08): the AuthStore's SQLite connection is owned by this
     # session; fold its close into dispose so every front end releases the

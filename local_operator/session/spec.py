@@ -68,9 +68,15 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     # import-cheap contract above governs the RUNTIME import surface (the
     # fresh-interpreter probe is its guard). Imported rather than respelled
     # so this spec's schema vocabulary cannot drift from ``OutputContract``'s.
+    from local_operator.harness.types import ImageContent
     from local_operator.i18n.messages import Msg
     from local_operator.output_contract import OutputSchemaValue
     from local_operator.research_evidence import PublicResearchPolicy
+
+    CompletionScreenshotResult = ImageContent | bytes | str | Path | None
+    CompletionScreenshotProvider = Callable[
+        [], Awaitable[CompletionScreenshotResult] | CompletionScreenshotResult
+    ]
 
 __all__ = [
     "ApprovalPolicy",
@@ -571,6 +577,20 @@ class SessionSpec:
     #: ``read('scratchpad://...')``, ``read('tool://...')``, and deferred
     #: ``<mcps>`` discovery functional.
     include_resources_catalog: bool = True
+    #: Fresh-context completion verification policy at turn yield: ``"off"``
+    #: (default — zero ledger scans and zero auxiliary calls, preserving 100%
+    #: backwards compatibility for SDK and no-workspace workers), ``"auto"``
+    #: (verify substantive workspace mutations or self-reported caveats), or
+    #: ``"on"`` (verify every clean turn end whose remaining budget permits).
+    completion_verification: Literal["off", "auto", "on"] = "off"
+    #: Reasoning effort passed to the fresh-context completion verifier child
+    #: (defaults to ``"medium"`` for fast, cache-preserving checks; ``None``
+    #: inherits the parent model's effort).
+    completion_verification_effort: str | None = "medium"
+    #: Optional lazy callback supplying a fresh screenshot (file path, bytes,
+    #: data URI, or ``ImageContent``) ONLY when completion verification reports
+    #: a ``FAIL`` verdict with a visual ``UNMET`` finding.
+    completion_screenshot_provider: CompletionScreenshotProvider | None = None
 
     def __post_init__(self) -> None:
         if self.agent_name and self.agent_id:

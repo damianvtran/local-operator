@@ -20558,6 +20558,7 @@ def main() -> int:
 
                 run_options = (
                     *STARTUP_FIELDS,
+                    "completion_verification",
                     "background",
                     "control",
                     "resume",
@@ -20703,6 +20704,7 @@ def main() -> int:
                 output_format=getattr(args, "output_format", None),
                 output_schema=output_schema_arg,
                 output_retries=getattr(args, "output_retries", None),
+                completion_verification=getattr(args, "completion_verification", None),
             )
             # Startup preflight (CL-06) for the FOREGROUND path: hosting/
             # model (agent > flag > config) + API-key resolution fail fast

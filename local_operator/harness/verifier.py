@@ -68,6 +68,20 @@ VERIFIER_TOOL_ALLOWLIST: tuple[str, ...] = ("read", "glob", "grep", "bash")
 
 VerdictStatus = Literal["PASS", "FAIL", "INCONCLUSIVE"]
 
+#: Completion-verification surface modes.
+#: ``"off"`` skips verification entirely (zero ledger scans, zero child calls);
+#: ``"auto"`` triggers on substantive workspace mutations or self-reported caveats;
+#: ``"on"`` triggers on every clean turn end whose remaining budget permits.
+CompletionVerificationMode = Literal["off", "auto", "on"]
+
+#: Trigger-gate thresholds for :func:`should_verify_completion`.
+MIN_COMPLETION_VERIFY_WALL_S = 120.0
+MIN_COMPLETION_VERIFY_USD = 0.35
+AUTO_VERIFY_MIN_MUTATIONS = 2
+AUTO_VERIFY_MIN_TOOL_CALLS = 3
+#: Request cap for the warm parent repair turn after a FAIL verdict.
+COMPLETION_REPAIR_MAX_REQUESTS = 12
+
 #: The role text. It is generic on purpose: the embedder's prompt carries the
 #: request, the claim and the evidence; this carries only how to judge them.
 VERIFIER_INSTRUCTIONS = """\
@@ -858,3 +872,159 @@ def counted_host_tools(
         return tool.model_copy(update={"execute": execute})
 
     return tuple(_wrap(tool) for tool in tools), (lambda: count)
+
+
+#: Row-status line matchers for parsing typed/legacy verifier findings into
+#: structured telemetry counts.
+_MET_LINE = re.compile(r"^\s*(?:[-*>#]+\s*)?[*_`]*MET\s*[*_`]*\s*:\s*[*_`]*\s*(.+?)\s*$")
+_UNVERIFIED_LINE = re.compile(
+    r"^\s*(?:[-*>#]+\s*)?[*_`]*UNVERIFIED\s*[*_`]*\s*:\s*[*_`]*\s*(.+?)\s*$"
+)
+_ANY_ROW_HEADER = re.compile(
+    r"^\s*(?:[-*>#]+\s*)?[*_`]*\s*(UNMET|MET|UNVERIFIED)\s*[*_`]*\s*:\s*"
+)
+
+#: Visual-defect keywords used to gate desktop screenshot capture/attachment on
+#: FAIL verdicts so text/data repairs never pay unnecessary image tokens.
+_VISUAL_UNMET_RE = re.compile(
+    r"\b(?:"
+    r"screen(?:shot)?|chart|slide|image|pdf|layout|ui|visual|render(?:ed|ing)?|"
+    r"plot|diagram|docx|pptx|png|jpg|jpeg|webp|svg|overlap|clip(?:ping|ped)?|"
+    r"pixel|canvas|window|gui"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def should_verify_completion(
+    *,
+    mode: str,
+    already_attempted: bool,
+    clean_turn_end: bool,
+    has_workspace: bool,
+    mutation_count: int,
+    turn_tool_calls: int,
+    final_text: str,
+    remaining_wall_s: float | None = None,
+    remaining_usd: float | None = None,
+    min_wall_s: float = MIN_COMPLETION_VERIFY_WALL_S,
+    min_usd: float = MIN_COMPLETION_VERIFY_USD,
+    min_auto_mutations: int = AUTO_VERIFY_MIN_MUTATIONS,
+    min_auto_tool_calls: int = AUTO_VERIFY_MIN_TOOL_CALLS,
+) -> tuple[bool, str]:
+    """Decide whether core completion verification should run at turn yield.
+
+    Returns ``(should_run, reason)`` where ``reason`` is a stable machine token
+    suitable for telemetry and unit tests.
+
+    Rules:
+    * Always skip when ``mode == "off"``, already attempted this turn, or the
+      turn did not end cleanly (abort, error, truncation, guard refusal, or
+      budget/tool limit hit).
+    * Always respect remaining wall-clock (``>= 120 s`` when capped) and USD
+      (``>= $0.35`` when capped) budgets; ``None`` means uncapped.
+    * ``"on"`` runs whenever the turn ended cleanly and budget permits.
+    * ``"auto"`` requires ``has_workspace`` AND either
+      ``(mutation_count >= 2 and turn_tool_calls >= 3)`` OR
+      :func:`detect_self_reported_caveats` matching ``final_text``.
+    """
+    from local_operator.harness.completion_gate import detect_self_reported_caveats
+
+    if mode == "off":
+        return False, "mode-off"
+    if mode not in ("auto", "on"):
+        return False, "invalid-mode"
+    if already_attempted:
+        return False, "already-attempted"
+    if not clean_turn_end:
+        return False, "unclean-turn-end"
+    if remaining_wall_s is not None and (
+        not math.isfinite(remaining_wall_s) or remaining_wall_s < min_wall_s
+    ):
+        return False, "insufficient-wall-time"
+    if remaining_usd is not None and (not math.isfinite(remaining_usd) or remaining_usd < min_usd):
+        return False, "insufficient-usd-budget"
+    if mode == "on":
+        return True, "mode-on"
+    # mode == "auto"
+    if not has_workspace:
+        return False, "no-workspace"
+    if mutation_count >= min_auto_mutations and turn_tool_calls >= min_auto_tool_calls:
+        return True, "auto-mutations"
+    if detect_self_reported_caveats(final_text or ""):
+        return True, "auto-caveat"
+    return False, "auto-below-threshold"
+
+
+def _unmet_sections_text(findings: str | None) -> list[str]:
+    """Extract only the ``UNMET`` header + body blocks from structured findings.
+
+    Excludes ``MET`` and ``UNVERIFIED`` blocks so a visual keyword inside a
+    passing ``MET`` row (e.g. ``MET: Slide layout matches template``) never
+    falsely triggers screenshot attachment for an unrelated non-visual ``UNMET``
+    data defect.
+    """
+    blocks: list[str] = []
+    current: list[str] | None = None
+    for line in (findings or "").splitlines():
+        header = _ANY_ROW_HEADER.match(line)
+        if header is not None:
+            if current is not None:
+                blocks.append("\n".join(current))
+                current = None
+            if header.group(1) == "UNMET":
+                current = [line]
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+def is_visual_unmet_finding(
+    findings: str | None,
+    unmet: Sequence[str] | None = None,
+) -> bool:
+    """Return True iff at least one concrete ``UNMET`` finding is visual.
+
+    Checks the ``UNMET`` requirement items and their associated observation
+    lines (ignoring ``MET`` / ``UNVERIFIED`` blocks) against visual keywords
+    (screen, chart, slide, image, pdf, layout, ui, visual, render, plot,
+    diagram, docx, pptx, etc.).
+    """
+    candidates: list[str] = list(_unmet_sections_text(findings))
+    if unmet is not None:
+        candidates.extend(str(item) for item in unmet if item)
+    elif not candidates:
+        candidates.extend(unmet_requirements(findings))
+    return any(_VISUAL_UNMET_RE.search(text) is not None for text in candidates)
+
+
+def summarize_verdict_findings(findings: str | None) -> tuple[int, int, int, str]:
+    """Return ``(unmet_count, met_count, unverified_count, summary)`` for telemetry."""
+    unmet_count = len(unmet_requirements(findings))
+    met_count = 0
+    unverified_count = 0
+    for line in (findings or "").splitlines():
+        if _MET_LINE.match(line):
+            met_count += 1
+        elif _UNVERIFIED_LINE.match(line):
+            unverified_count += 1
+    collapsed = " ".join((findings or "").split())
+    summary = collapsed[:240] + ("..." if len(collapsed) > 240 else "")
+    return unmet_count, met_count, unverified_count, summary
+
+
+def compute_cache_read_share(
+    input_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+) -> float | None:
+    """Return ``cache_read_tokens / total_prompt_tokens`` rounded to 4 decimals, or None."""
+    inp = max(0, int(input_tokens))
+    read = max(0, int(cache_read_tokens))
+    write = max(0, int(cache_write_tokens))
+    total = inp + read + write
+    if total <= 0:
+        return None
+    return round(read / total, 4)
