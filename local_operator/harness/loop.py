@@ -924,6 +924,44 @@ MAX_SLEEP_POLL_NUDGES = 2
 #: checkpoint injection (appended as ``RENDERED_INJECTION_KEY`` user message;
 #: zero prefix wipe; zero fires on turns shorter than 65 steps).
 AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 110)
+#: Fraction of tool steps spent on GUI/browser driving at or above which an
+#: autonomous strategic checkpoint switches to a GUI-runaway pivot prompt.
+AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
+
+#: Lowercase non-GUI desktop MCP helpers excluded from GUI-step counting.
+_NON_GUI_DESKTOP_TOOL_NAMES = frozenset({"desktop_start_service", "desktop_ask_user"})
+#: Exact lowercase tool names (after stripping any ``mcp__`` prefix) that drive
+#: a GUI or browser surface even when a call returns text rather than an image.
+_GUI_TOOL_EXACT_NAMES = frozenset({"browser", "computer", "gui_actions"})
+#: Lowercase tool name prefixes (after stripping any ``mcp__`` prefix) for GUI
+#: and browser driving tools.
+_GUI_TOOL_PREFIXES = ("desktop_", "browser_", "browser.")
+
+
+def _is_gui_tool_name(name: str) -> bool:
+    """Return True when ``name`` identifies a GUI or browser driving tool."""
+    lowered = name.strip().lower()
+    if not lowered:
+        return False
+    if lowered.startswith("mcp__"):
+        lowered = lowered[len("mcp__") :]
+    if lowered in _NON_GUI_DESKTOP_TOOL_NAMES:
+        return False
+    return lowered in _GUI_TOOL_EXACT_NAMES or lowered.startswith(_GUI_TOOL_PREFIXES)
+
+
+def _is_gui_tool_step(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
+    """Classify a tool-call step as a GUI/browser step.
+
+    Counts steps whose tool call drives a GUI/browser surface (such as
+    ``desktop_actions``, ``mcp__desktop_actions``, or ``browser``) or whose
+    result carries an ``ImageContent`` block (e.g. screenshots returned by any
+    third-party GUI MCP server).
+    """
+    if any(_is_gui_tool_name(call.name) for call in calls):
+        return True
+    return any(isinstance(block, ImageContent) for result in results for block in result.content)
+
 
 VISUAL_STAGNATION_PIVOT_PROMPT = (
     "Screen state has not visibly changed across the last 6 steps. "
@@ -944,8 +982,22 @@ SLEEP_POLL_PIVOT_PROMPT = (
 )
 
 
-def autonomous_checkpoint_prompt(step: int) -> str:
-    """Compact (~45-token) strategic checkpoint for long autonomous runs."""
+def autonomous_checkpoint_prompt(step: int, *, gui_steps: int = 0) -> str:
+    """Compact (~45-60 token) strategic checkpoint for long autonomous runs.
+
+    When GUI/browser actions dominate (``>= 75%`` of steps), emits a specialized
+    GUI-pivot checkpoint citing the exact ``gui_steps/step`` ratio so runaway
+    click loops immediately shift to direct shell/CLI/file/DOM/script inspection
+    or finalize and verify completed work.
+    """
+    if step > 0 and gui_steps >= AUTONOMOUS_GUI_CHECKPOINT_RATIO * step:
+        return (
+            f"Strategic checkpoint (step {step}): {gui_steps}/{step} steps have been "
+            "GUI/browser actions without finishing. Stop clicking step-by-step — "
+            "switch immediately to direct shell/CLI, file, DOM, or script inspection "
+            "to diagnose state or apply remaining changes, or finalize and verify "
+            "completed work against the original request."
+        )
     return (
         f"Strategic checkpoint (step {step}): pause and assess progress against the "
         "original request. If a UI or command loop is not converging, switch to a "
@@ -3473,6 +3525,7 @@ class AgentLoop:
         visual_oscillation_nudges = 0
         sleep_poll_nudges = 0
         tool_steps = 0
+        gui_tool_steps = 0
         checkpoint_steps_fired: set[int] = set()
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
@@ -4949,6 +5002,8 @@ class AgentLoop:
                     )
                     if assistant.tool_calls:
                         tool_steps += 1
+                        if _is_gui_tool_step(assistant.tool_calls, tool_results):
+                            gui_tool_steps += 1
                     progress = no_progress.observe_batch(
                         assistant.tool_calls,
                         tool_results,
@@ -5105,7 +5160,7 @@ class AgentLoop:
 
                         checkpoint_steps_fired.add(tool_steps)
                         checkpoint = Message.user(
-                            autonomous_checkpoint_prompt(tool_steps),
+                            autonomous_checkpoint_prompt(tool_steps, gui_steps=gui_tool_steps),
                             provider_payload={RENDERED_INJECTION_KEY: True},
                         )
                         context.messages.append(checkpoint)

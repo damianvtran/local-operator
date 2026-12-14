@@ -19,8 +19,10 @@ from local_operator.guardrails.check import (
     check_tool_call,
 )
 from local_operator.guardrails.git_secrets import (
+    _MAX_UNTRACKED_FILES,
     HIGH_PRECISION_CREDENTIAL_SHAPES,
     PRE_PUSH_SECRET_LEAK_RULE,
+    _walk_uninitialized_worktree,
     check_git_secret_leak,
     is_secret_filename,
     scan_line_for_secret_shapes,
@@ -534,3 +536,241 @@ def test_optional_value_flags_multi_refspec_push_case_insensitive_and_mnemonic_p
     assert hit_multi is not None
     assert "cfg.py:1" in hit_multi[0]
     assert secret not in hit_multi[0]
+
+
+def test_blocks_compound_git_init_add_commit_push_and_initialized_repo_add_all(
+    tmp_path: Path,
+) -> None:
+    """Compound ``git init; git add -A; git commit; git push`` catches secrets
+    before ``.git`` exists (even nested inside an ancestor git repo), and
+    same-command ``git add -A && git commit`` stays blocked in initialized repos."""
+    secret = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+    wandb_v1 = "wandb_v1_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+
+    # 1. Fresh uninitialized directory: ``cd dir; git init; git add -A; git commit; git push``.
+    proj = tmp_path / "fresh_proj"
+    proj.mkdir()
+    (proj / "train.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    hit_semi = check_git_secret_leak(
+        'cd fresh_proj; git init; git add -A; git commit -m "init"; git push -u origin main',
+        cwd=str(tmp_path),
+    )
+    assert hit_semi is not None
+    assert hit_semi[0].startswith(f"{BLOCK_MARKER} [{PRE_PUSH_SECRET_LEAK_RULE}]")
+    assert "train.py:1" in hit_semi[0]
+    assert secret not in hit_semi[0]
+
+    # 2. ``git init -b main <dir> && git -C <dir> add . && git -C <dir> commit`` with wandb_v1.
+    proj2 = tmp_path / "proj_dash_b"
+    proj2.mkdir()
+    (proj2 / "run.py").write_text(f'token = "{wandb_v1}"\n', encoding="utf-8")
+    hit_init_arg = check_git_secret_leak(
+        "git init -b main proj_dash_b && git -C proj_dash_b add . && "
+        'git -C proj_dash_b commit -m "init"',
+        cwd=str(tmp_path),
+    )
+    assert hit_init_arg is not None
+    assert "run.py:1" in hit_init_arg[0]
+    assert wandb_v1 not in hit_init_arg[0]
+
+    # 3. Uninitialized subdir nested INSIDE an initialized parent git repo that
+    #    ignores ``inner/``: ``git init`` must scan ``inner/`` instead of walking
+    #    up into the parent ``.git``.
+    parent_repo = _init_repo(tmp_path / "outer")
+    (parent_repo / ".gitignore").write_text("inner/\n", encoding="utf-8")
+    _git(parent_repo, "add", ".gitignore")
+    _git(parent_repo, "commit", "-m", "ignore inner")
+    inner = parent_repo / "inner"
+    inner.mkdir()
+    (inner / "creds.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    hit_nested = check_git_secret_leak(
+        'cd inner && git init && git add -A && git commit -m "nested init"',
+        cwd=str(parent_repo),
+    )
+    assert hit_nested is not None
+    assert "creds.py:1" in hit_nested[0]
+    assert secret not in hit_nested[0]
+
+    # 4. Explicit clean file operand in uninitialized dir does NOT false-positive
+    #    on an un-added sibling secret file, while adding the secret file blocks.
+    (proj / "clean.py").write_text("VALUE = 42\n", encoding="utf-8")
+    assert (
+        check_git_secret_leak(
+            'cd fresh_proj && git init && git add clean.py && git commit -m "clean only"',
+            cwd=str(tmp_path),
+        )
+        is None
+    )
+    hit_explicit = check_git_secret_leak(
+        'cd fresh_proj && git init && git add train.py && git commit -m "leak"',
+        cwd=str(tmp_path),
+    )
+    assert hit_explicit is not None
+    assert "train.py:1" in hit_explicit[0]
+    assert secret not in hit_explicit[0]
+
+    # 5. Clean uninitialized repo passes cleanly.
+    clean_dir = tmp_path / "clean_proj"
+    clean_dir.mkdir()
+    (clean_dir / "main.py").write_text(
+        'import os\nKEY = os.environ.get("WANDB_API_KEY")\n', encoding="utf-8"
+    )
+    assert (
+        check_git_secret_leak(
+            'cd clean_proj; git init; git add -A; git commit -m "init"; git push -u origin main',
+            cwd=str(tmp_path),
+        )
+        is None
+    )
+
+    # 6. Already-initialized repo: same-command ``git add -A && git commit`` and
+    #    ``git add <path> && git commit`` both catch working-tree secrets.
+    init_repo = _init_repo(tmp_path / "existing")
+    (init_repo / "train.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    hit_init_add_all = check_git_secret_leak(
+        'git add -A && git commit -m "add all"', cwd=str(init_repo)
+    )
+    assert hit_init_add_all is not None
+    assert "train.py:1" in hit_init_add_all[0]
+    assert secret not in hit_init_add_all[0]
+
+    hit_init_add_path = check_git_secret_leak(
+        'git add train.py && git commit -m "add one"', cwd=str(init_repo)
+    )
+    assert hit_init_add_path is not None
+    assert "train.py:1" in hit_init_add_path[0]
+    assert secret not in hit_init_add_path[0]
+
+
+def test_uninitialized_walk_respects_gitignore_force_skip_dirs_binaries_symlinks_and_caps(
+    tmp_path: Path,
+) -> None:
+    """Pure-Python uninitialized walk respects ``.gitignore`` (unless ``-f``),
+    skips build/cache/vendor dirs, binaries, and symlinks pointing outside root,
+    and enforces the 128-file walk cap."""
+    secret = "8f4a2e9c1b7d603f5e8a4c2b9d1f7e6a3c5b8d0e"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+
+    # 1. ``.gitignore`` globs + dir rules + negation.
+    (proj / ".gitignore").write_text(".env\nsecrets/\n*.key\n!public.key\n", encoding="utf-8")
+    (proj / ".env").write_text(f"WANDB_API_KEY={secret}\n", encoding="utf-8")
+    (proj / "secrets").mkdir()
+    (proj / "secrets" / "creds.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    (proj / "private.key").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    (proj / "app.py").write_text("X = 1\n", encoding="utf-8")
+
+    # Respected without ``-f`` -> allowed!
+    assert (
+        check_git_secret_leak('git init && git add -A && git commit -m "ok"', cwd=str(proj)) is None
+    )
+
+    # ``-f`` overrides ``.gitignore`` on both ``add -f -A`` and ``add -f .env``.
+    hit_force_all = check_git_secret_leak(
+        'git init && git add -f -A && git commit -m "force all"', cwd=str(proj)
+    )
+    assert hit_force_all is not None
+    assert secret not in hit_force_all[0]
+
+    hit_force_env = check_git_secret_leak(
+        'git init && git add -f .env && git commit -m "force env"', cwd=str(proj)
+    )
+    assert hit_force_env is not None
+    assert ".env (secret-file)" in hit_force_env[0]
+    assert secret not in hit_force_env[0]
+
+    # Negated rule ``!public.key`` un-ignores ``public.key`` -> blocked!
+    (proj / "public.key").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    hit_negated = check_git_secret_leak(
+        'git init && git add -A && git commit -m "negated"', cwd=str(proj)
+    )
+    assert hit_negated is not None
+    assert "public.key:1" in hit_negated[0]
+    (proj / "public.key").unlink()
+
+    # 2. Skipped internal/cache/build dirs & binary files never trigger.
+    for skip_dir in (".cache", "dist", "build", "node_modules", ".venv", "__pycache__"):
+        d = proj / skip_dir
+        d.mkdir()
+        (d / "leak.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    (proj / "model.bin").write_bytes(b"\x00\x01\x02AKIAIOSFODNN7EXAMPLE\x00\x03")
+    assert (
+        check_git_secret_leak('git init && git add -A && git commit -m "clean"', cwd=str(proj))
+        is None
+    )
+
+    # 3. Symlinks (file and directory) pointing OUTSIDE root are skipped.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    (proj / "outside_file.py").symlink_to(outside / "secret.py")
+    (proj / "outside_dir").symlink_to(outside)
+    assert (
+        check_git_secret_leak('git init && git add -A && git commit -m "symlinks"', cwd=str(proj))
+        is None
+    )
+    assert (
+        check_git_secret_leak(
+            'git init && git add outside_file.py && git commit -m "symlink explicit"',
+            cwd=str(proj),
+        )
+        is None
+    )
+
+    # 4. Walk enforces ``_MAX_UNTRACKED_FILES`` (128) cap cleanly.
+    capped = tmp_path / "many"
+    capped.mkdir()
+    for i in range(_MAX_UNTRACKED_FILES + 20):
+        (capped / f"f_{i:03d}.txt").write_text("ok\n", encoding="utf-8")
+    walked = _walk_uninitialized_worktree(str(capped))
+    assert len(walked) == _MAX_UNTRACKED_FILES
+
+
+def test_json_and_python_dict_environ_key_assignments_and_exemptions(tmp_path: Path) -> None:
+    """JSON key assignments (``"WANDB_API_KEY": "..."``) and Python dict/environ
+    assignments (``os.environ["WANDB_API_KEY"] = "..."``) are caught while env
+    lookups and placeholders stay exempt."""
+    hex_secret = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+    mixed_secret = "k9XmP2vL8nQ4wR7zT5yB3cF6hJ1dG0sA"
+
+    for leaky_line in (
+        f'{{"WANDB_API_KEY": "{hex_secret}"}}',
+        f'    "WANDB_API_KEY": "{mixed_secret}",',
+        f"'wandb_api_key': '{mixed_secret}'",
+        f'os.environ["WANDB_API_KEY"] = "{hex_secret}"',
+        f"os.environ['OPENAI_API_KEY'] = '{mixed_secret}'",
+        f'config["secret_key"] = "{hex_secret}"',
+    ):
+        assert scan_line_for_secret_shapes(leaky_line), leaky_line
+
+    for exempt_line in (
+        'os.environ.get("WANDB_API_KEY")',
+        'key = os.environ["WANDB_API_KEY"]',
+        'os.environ["WANDB_API_KEY"] = os.environ.get("OTHER_KEY")',
+        '{"WANDB_API_KEY": "${WANDB_API_KEY}"}',
+        '{"WANDB_API_KEY": "your-key-here"}',
+        '{"WANDB_API_KEY": "your-wandb-api-key-here"}',
+        'os.environ["WANDB_API_KEY"] = "${WANDB_API_KEY}"',
+        'os.environ["WANDB_API_KEY"] = "placeholder-wandb-api-key-12345"',
+        f'assert cfg["api_key"] == "{hex_secret}"',
+    ):
+        assert scan_line_for_secret_shapes(exempt_line) == [], exempt_line
+
+    # End-to-end compound ``git init && git add -A && git commit`` on JSON + Python environ.
+    proj = tmp_path / "json_and_env"
+    proj.mkdir()
+    (proj / "config.json").write_text(
+        json.dumps({"WANDB_API_KEY": hex_secret}, indent=2) + "\n", encoding="utf-8"
+    )
+    (proj / "setup.py").write_text(
+        f'import os\nos.environ["WANDB_API_KEY"] = "{mixed_secret}"\n', encoding="utf-8"
+    )
+    hit = check_git_secret_leak(
+        'cd json_and_env; git init; git add -A; git commit -m "init"; git push origin main',
+        cwd=str(tmp_path),
+    )
+    assert hit is not None
+    assert "config.json:2" in hit[0]
+    assert "setup.py:2" in hit[0]
+    assert hex_secret not in hit[0]
+    assert mixed_secret not in hit[0]
