@@ -896,3 +896,105 @@ async def test_goal_edit_migrates_attachment_only_goal_without_settling(tmp_path
     finally:
         await handle.dispose()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_goal_judge_continuation_stays_silent_while_human_turn_notifies(
+    tmp_path, monkeypatch
+):
+    """End-to-end ServingSessionHandle + GoalJudge CONTINUE: Turn 0 (human)
+    notifies and spawns one rung-4 OS banner; Turn 1 (goal continuation) stamps
+    ``notify=False`` and ``_announce_completion()`` returns ``_ANNOUNCE_SETTLED``
+    with zero OS banner spawns."""
+    from pathlib import Path
+
+    import local_operator.session.runtime.serving as serving_module
+    import local_operator.tui.notify as notify_module
+
+    # Opt in to rung-4 banner delivery under the isolated test HOME so the
+    # positive control on Turn 0 proves banners are live and Turn 1's silence
+    # comes from ``notify=False``, never from a global test-host veto.
+    monkeypatch.delenv("LOCAL_OPERATOR_NO_NOTIFICATIONS", raising=False)
+    monkeypatch.setattr("local_operator.supervisors.real_home", lambda: Path.home().resolve())
+    banners: list[dict[str, Any]] = []
+
+    def fake_detached_notify(title: str, body: str, **kwargs: Any) -> bool:
+        banners.append({"title": title, "body": body, **kwargs})
+        return True
+
+    monkeypatch.setattr(notify_module, "detached_notify", fake_detached_notify)
+
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    stream.judge_gate = asyncio.Event()
+    session = make_owner_session(tmp_path / "sess", stream)
+    assert session.arm_goal("Review AWS cost increase") == "Review AWS cost increase"
+    handle = make_handle(session)
+    monkeypatch.setattr(handle, "_watching_surfaces", lambda: frozenset())
+
+    ends: list[AgentEndEvent] = []
+
+    def record_end(event: Any) -> None:
+        if isinstance(event, AgentEndEvent):
+            ends.append(event)
+
+    session.subscribe(record_end)
+
+    try:
+        # Turn 0: real human prompt opens the standing goal -> notifies.
+        await handle.prompt("Review AWS cost increase", command_id="c1", wait_complete=True)
+        await asyncio.wait_for(stream.judge_started.wait(), 5)
+        await wait_for(
+            lambda: session._attention_run_settled
+            and bool(session._attention.get("completion_token"))
+        )
+        if handle._completion_task is not None:
+            await asyncio.wait_for(handle._completion_task, 5)
+        await wait_for(lambda: len(banners) == 1)
+
+        turn0_state = await session.refresh_attention()
+        assert len(ends) == 1
+        assert ends[0].notify is True
+        assert session._run_triggers == {"user"}
+        assert turn0_state["kind"] == "complete"
+        assert turn0_state["unseen"] is True
+        assert turn0_state["notify"] is True
+        assert turn0_state["human_unread"] is not None
+        assert len(banners) == 1
+
+        # Release the judge: VERDICT: CONTINUE queues Turn 1 (harness_injected=True),
+        # then Turn 1 completes and VERDICT: ACHIEVED settles the goal.
+        banners.clear()
+        turn0_token = turn0_state["completion_token"]
+        stream.judge_gate.set()
+        await wait_for(lambda: session.goal_status == "done")
+        await wait_for(
+            lambda: session._attention_run_settled
+            and session._attention.get("completion_token") not in (None, turn0_token)
+        )
+        if handle._completion_task is not None:
+            await asyncio.wait_for(handle._completion_task, 5)
+
+        turn1_state = await session.refresh_attention()
+        assert stream.turn_calls == 2
+        assert len(stream.judge_calls) == 2
+        assert len(ends) == 2
+        assert ends[0].notify is True
+        assert ends[1].notify is False
+        assert session._run_triggers == {"injected"}
+        assert turn1_state["kind"] == "complete"
+        assert turn1_state["unseen"] is True
+        assert turn1_state["notify"] is False
+        assert turn1_state["completion_token"] != turn0_token
+        # Turn 0's unread human answer stays intact (nobody viewed it yet), and
+        # Turn 1's injected continuation did not stamp a new human_unread row.
+        assert turn1_state["human_unread"] == turn0_state["human_unread"]
+        assert banners == [], "automatic on_turn_settled announce must spawn zero OS banners"
+
+        # Direct rung-4 check confirms _announce_completion settles silently.
+        outcome = await asyncio.to_thread(handle._announce_completion)
+        assert outcome == serving_module._ANNOUNCE_SETTLED
+        assert banners == []
+    finally:
+        stream.judge_gate.set()
+        await handle.dispose()
+        await session.dispose()

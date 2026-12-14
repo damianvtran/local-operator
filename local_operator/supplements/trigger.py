@@ -2,10 +2,12 @@
 
 WHY THIS EXISTS. A supplement is a callout under the answer to a PERSON'S request. There is
 no single origin enum for "a person asked": the session's trigger set (``_run_triggers``)
-records ``user | wake_prompt | monitor_prompt | internal`` keyed on ``custom_type`` and is
-INSUFFICIENT alone, because goal-loop / judge continuations and spooled owner chrome call
-``prompt(..., harness_injected=True)`` and classify as ``user``. The session therefore keeps
-two more facts per run (``_run_typed_user`` / ``_run_last_trigger``, written by
+records ``user | injected | wake_prompt | monitor_prompt | internal`` (with goal-loop / judge
+continuations and spooled owner chrome stamped ``harness_injected=True`` classifying as
+``injected`` rather than ``user``), and is still INSUFFICIENT alone because answered asks
+stay ``internal`` in ``_run_triggers`` (for quiet completion notifications) yet count as a
+person speaking here, and the set carries no arrival order. The session therefore keeps two
+more facts per run (``_run_typed_user`` / ``_run_last_trigger``, written by
 ``Session._note_run_input``) and freezes them, with the LOGICAL turn's messages, onto a
 :class:`RunProvenance` when the end event is emitted. The runtime subscriber reads that
 record -- the trigger set itself is reset at the next pipeline head, so by the time anything

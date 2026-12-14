@@ -1631,3 +1631,418 @@ async def test_a_bridge_card_wake_ending_in_no_reply_publishes_nothing(tmp_path:
         assert state["unseen"] is False
     finally:
         await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Case 10 — harness-injected turns (goal continuations, spooled owner chrome)
+# classify as ``injected`` and stay silent by default across all surfaces.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["mobile", "desktop"])
+async def test_goal_continuation_injected_prompt_stays_quiet_across_surfaces(
+    tmp_path: Path, monkeypatch, origin: str
+) -> None:
+    """Routine goal continuations (``harness_injected=True``) stay silent on
+    both desktop and phone regardless of which surface started the session."""
+    from local_operator.session.goal_judge import goal_continuation_prompt
+
+    lane = _open_phone_lane(monkeypatch)
+    stream = _complete_stream()
+    session = make_session(tmp_path, stream)
+    session._conversation_driver = origin
+    events: list[Any] = []
+    session.subscribe(events.append)
+    try:
+        await session.prompt(
+            goal_continuation_prompt("Review AWS cost increase"),
+            harness_injected=True,
+        )
+        state = await session.refresh_attention()
+        assert state["kind"] == "complete"
+        assert state["unseen"] is True
+        assert state["notify"] is False
+        assert state["human_unread"] is None
+        assert session._run_triggers == {"injected"}
+        ends = _ends(events)
+        assert len(ends) == 1
+        assert ends[0].notify is False
+        await _assert_completion_candidates(monkeypatch, session, False, lane=lane, origin=origin)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("quiet_wake", False),
+        ("loud_wake", True),
+        ("job_result", False),
+        ("peer_message", False),
+        ("unknown_internal", True),
+        ("untyped_internal", True),
+        ("consumed_user", True),
+        ("awaiting_user", True),
+        ("provider_error", True),
+    ],
+)
+async def test_injected_run_mixed_inputs_and_errors(
+    tmp_path: Path, monkeypatch, case: str, expected: bool
+) -> None:
+    """Mixed runs with ``harness_injected=True`` preserve every notify invariant:
+    quiet wakes and peer/routine internals stay quiet; loud wakes, unknown
+    internals (fail-loud), real users (consumed or queued), and errors notify."""
+    from local_operator.harness.types import Message
+    from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
+    from local_operator.session.goal_judge import goal_continuation_prompt
+    from local_operator.session.session import INPUT_SURFACE_KEY
+
+    lane = _open_phone_lane(monkeypatch)
+    stream = _RoutineFailureStream([]) if case == "provider_error" else _complete_stream()
+    session = make_session(tmp_path, stream)
+    session._conversation_driver = "desktop"
+    events: list[Any] = []
+    session.subscribe(events.append)
+    if case == "awaiting_user":
+        original_emit = session._emit
+
+        async def emit(event):
+            if isinstance(event, AgentEndEvent):
+                session._steering_queue.put_nowait(
+                    Message(role="user", content=[TextContent(text="actually check us-east-1")])
+                )
+            await original_emit(event)
+
+        monkeypatch.setattr(session, "_emit", emit)
+    try:
+        injected_msg = Message(
+            role="user",
+            content=[TextContent(text=goal_continuation_prompt("Review AWS cost increase"))],
+            provider_payload={"harness_injected": True},
+        )
+        messages: list[AgentMessage] = [injected_msg]
+        if case == "quiet_wake":
+            messages.append(
+                CustomMessage(
+                    custom_type=WAKE_PROMPT_MESSAGE_TYPE,
+                    attribution="user",
+                    details={"wake_id": "w-quiet", "notify": False, "text": "check status"},
+                )
+            )
+        elif case == "loud_wake":
+            messages.append(
+                CustomMessage(
+                    custom_type=WAKE_PROMPT_MESSAGE_TYPE,
+                    attribution="user",
+                    details={"wake_id": "w-loud", "notify": True, "text": "alert me"},
+                )
+            )
+        elif case in {"job_result", "peer_message", "unknown_internal"}:
+            messages.append(
+                CustomMessage(
+                    custom_type=case,
+                    attribution="system",
+                    details={"text": "update"},
+                )
+            )
+        elif case == "untyped_internal":
+            # A non-user row with custom_type=None records the "" sentinel and fails loud.
+            messages.append(Message(role="assistant", content=[TextContent(text="untyped")]))
+        elif case == "consumed_user":
+            messages.append(
+                Message(
+                    role="user",
+                    content=[TextContent(text="check us-east-1 now")],
+                    provider_payload={INPUT_SURFACE_KEY: "desktop"},
+                )
+            )
+
+        await session._prompt_messages(messages)
+        state = await session.refresh_attention()
+        assert state["kind"] == ("error" if case == "provider_error" else "complete")
+        assert state["unseen"] is True
+        assert state["notify"] is expected
+        assert bool(state["human_unread"]) is (case == "consumed_user")
+        assert "injected" in session._run_triggers
+        assert ("user" in session._run_triggers) is (case == "consumed_user")
+        ends = _ends(events)
+        assert len(ends) == 1
+        assert ends[0].notify is expected
+        await _assert_completion_candidates(
+            monkeypatch, session, expected, lane=lane, origin="desktop"
+        )
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_injected_run_opening_an_ask_stays_quiet_while_needs_user_is_routable(
+    tmp_path: Path,
+) -> None:
+    """An ``ask(...)`` opened during a goal continuation keeps completion
+    ``notify=False`` while stamping ``needs_user=True`` so routing still surfaces it."""
+    from local_operator.notifications.routing import row_is_routable
+    from local_operator.session.goal_judge import goal_continuation_prompt
+
+    stream = ScriptedStream(
+        [
+            [
+                StreamToolCallDelta(
+                    index=0,
+                    id="a1",
+                    name="ask",
+                    argument_delta=json.dumps(
+                        {
+                            "questions": [
+                                {
+                                    "id": "q1",
+                                    "question": "Approve NAT gateway cleanup?",
+                                    "options": [
+                                        {"label": "yes"},
+                                        {"label": "no"},
+                                    ],
+                                }
+                            ]
+                        }
+                    ),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ],
+            [
+                StreamTextDelta(delta="no structured verdict here"),
+                StreamEndEvent(stop_reason="stop"),
+            ],
+            [
+                StreamTextDelta(delta="waiting on approval"),
+                StreamEndEvent(stop_reason="stop"),
+            ],
+        ]
+    )
+    session = make_session(tmp_path, stream)
+
+    async def _never_answered(_questions):
+        return None  # pragma: no cover — queued arm enqueues without the hook
+
+    session.set_ask_handler(_never_answered)
+    events: list[Any] = []
+    session.subscribe(events.append)
+    try:
+        await session.prompt(
+            goal_continuation_prompt("Review AWS cost increase"),
+            harness_injected=True,
+        )
+        assert session._run_triggers == {"injected"}
+        ends = _ends(events)
+        assert len(ends) == 1
+        assert ends[0].notify is False
+        assert ends[0].needs_user is True
+        state = await session.refresh_attention()
+        assert state["unseen"] is True
+        assert state["notify"] is False
+        assert state["needs_user"] is True
+        assert state["human_unread"] is None
+        assert row_is_routable(state) is True
+        queue = session.ask_queue()
+        assert queue is not None
+        open_records = [record for record in queue.open_records() if record["status"] == "open"]
+        assert len(open_records) == 1
+        assert open_records[0]["questions"][0]["question"] == "Approve NAT gateway cleanup?"
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_injected_run_high_priority_notify_persists_inbox_while_completion_stays_quiet(
+    tmp_path: Path,
+) -> None:
+    """Explicit ``notify(priority='high')`` during a goal continuation persists
+    the inbox item on its independent path while the completion row keeps ``notify=False``."""
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.session.goal_judge import goal_continuation_prompt
+
+    stream = ScriptedStream(
+        [
+            [
+                StreamToolCallDelta(
+                    index=0,
+                    id="n1",
+                    name="notify",
+                    argument_delta=json.dumps(
+                        {
+                            "title": "AWS cost spike identified",
+                            "body": "NAT gateway spend increased 4x in us-east-1.",
+                            "priority": "high",
+                            "key": "aws-cost-spike",
+                        }
+                    ),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ],
+            [
+                StreamTextDelta(delta="Alerted operator about NAT gateway spike."),
+                StreamEndEvent(stop_reason="stop"),
+            ],
+        ]
+    )
+    session = _quiet_session(tmp_path, stream)
+    session._config_dir = tmp_path / "config"
+    events: list[Any] = []
+    session.subscribe(events.append)
+    try:
+        assert any(tool.name == "notify" for tool in session._tools)
+        await session.prompt(
+            goal_continuation_prompt("Review AWS cost increase"),
+            harness_injected=True,
+        )
+        assert session._run_triggers == {"injected"}
+        assert session._run_notified is True
+        items, _ = NotificationStore(session._config_dir).list_items()
+        assert len(items) == 1
+        assert items[0]["key"] == "aws-cost-spike"
+        assert items[0]["priority"] == "high"
+        ends = _ends(events)
+        assert len(ends) == 1
+        assert ends[0].notify is False
+        state = await session.refresh_attention()
+        assert state["kind"] == "complete"
+        assert state["unseen"] is True
+        assert state["notify"] is False
+        assert state["human_unread"] is None
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_queued_harness_injected_steer_never_counts_as_awaiting_user(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A queued ``steer(..., harness_injected=True)`` is not a waiting person
+    and must not flip a quiet wake, peer, or injected turn loud."""
+    from local_operator.session.goal_judge import goal_continuation_prompt
+
+    session = make_session(tmp_path, _complete_stream())
+    try:
+        session.steer(
+            goal_continuation_prompt("Review AWS cost increase"),
+            harness_injected=True,
+        )
+        assert session._has_awaiting_user() is False
+
+        # Quiet wake + queued injected steer -> silent.
+        session._run_triggers = {"wake_prompt"}
+        session._run_input_types = set()
+        session._run_notify_requested = False
+        assert session._finalize_attention_notify(AgentEndEvent(messages=[])) is False
+
+        # Peer turn + queued injected steer -> silent.
+        session._run_triggers = {"internal"}
+        session._run_input_types = {"peer_message"}
+        assert session._finalize_attention_notify(AgentEndEvent(messages=[])) is False
+
+        # Injected turn + queued injected steer -> silent.
+        session._run_triggers = {"injected"}
+        session._run_input_types = set()
+        assert session._finalize_attention_notify(AgentEndEvent(messages=[])) is False
+
+        # A real human steer queued alongside it still counts as awaiting_user.
+        session.steer("actually pause and summarize")
+        assert session._has_awaiting_user() is True
+        assert session._finalize_attention_notify(AgentEndEvent(messages=[])) is True
+    finally:
+        await session.dispose()
+
+    # End-to-end: an injected steer queued at the finalization seam stays silent.
+    stream = _complete_stream()
+    live = make_session(tmp_path / "live", stream)
+    events: list[Any] = []
+    live.subscribe(events.append)
+    original_emit = live._emit
+
+    async def emit_with_injected_steer(event):
+        if isinstance(event, AgentEndEvent):
+            live.steer(
+                goal_continuation_prompt("Review AWS cost increase"),
+                harness_injected=True,
+            )
+        await original_emit(event)
+
+    monkeypatch.setattr(live, "_emit", emit_with_injected_steer)
+    try:
+        await live.prompt(
+            goal_continuation_prompt("Review AWS cost increase"),
+            harness_injected=True,
+        )
+        assert live._has_awaiting_user() is False
+        ends = _ends(events)
+        assert len(ends) == 1
+        assert ends[0].notify is False
+        state = await live.refresh_attention()
+        assert state["notify"] is False
+    finally:
+        await live.dispose()
+
+
+@pytest.mark.asyncio
+async def test_active_goal_with_injected_prompt_uses_goal_refusal_and_keeps_wordless_stop_recovery(
+    tmp_path: Path,
+) -> None:
+    """An active standing goal + ``harness_injected=True`` refuses ``no_reply``
+    with the active-goal sentence (not the person-asked sentence), retains
+    wordless-stop recovery, and still stamps ``notify=False`` on completion."""
+    from local_operator.session.goal_judge import goal_continuation_prompt
+
+    stream = ScriptedStream(
+        [
+            [
+                StreamToolCallDelta(index=0, id="q1", name="no_reply", argument_delta="{}"),
+                StreamEndEvent(stop_reason="toolUse"),
+            ],
+            [
+                StreamTextDelta(delta="Still investigating NAT gateway logs."),
+                StreamEndEvent(stop_reason="stop"),
+            ],
+        ]
+    )
+    session = _quiet_session(tmp_path, stream)
+    session.arm_goal("Review AWS cost increase")
+    events: list[Any] = []
+    session.subscribe(events.append)
+    try:
+        await session.prompt(
+            goal_continuation_prompt("Review AWS cost increase"),
+            harness_injected=True,
+        )
+        assert session._run_triggers == {"injected"}
+        refusal = await session._quiet_end_refusal()
+        assert (
+            refusal == "The active runtime goal still requires work; continue or settle that goal."
+        )
+        assert "A person asked this turn" not in refusal
+        assert await session._silent_end_is_a_failure() is True
+
+        # Verify the refusal actually reached the model and bought the text turn.
+        assert len(stream.requests) == 2
+        tool_results = [
+            msg for msg in session._context.messages if getattr(msg, "role", None) == "tool"
+        ]
+        assert tool_results and tool_results[-1].is_error
+        assert "active runtime goal" in tool_results[-1].text
+        assert "A person asked this turn" not in tool_results[-1].text
+
+        ends = _ends(events)
+        assert len(ends) == 1
+        assert ends[0].notify is False
+        state = await session.refresh_attention()
+        assert state["kind"] == "complete"
+        assert state["unseen"] is True
+        assert state["notify"] is False
+        assert state["human_unread"] is None
+
+        # Once the goal settles, the injected run is no longer held by a fake "user" trigger.
+        session.mark_goal_done()
+        assert await session._quiet_end_refusal() is None
+        assert await session._silent_end_is_a_failure() is False
+    finally:
+        await session.dispose()
