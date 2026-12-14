@@ -4905,6 +4905,15 @@ class TestMatchedEvaluationHooks:
         assert "Combine independent shell/Python checks into one call" in kickoff
         assert "batch contiguous GUI steps in one `mcp__desktop_actions` call" not in kickoff
         assert "verify every requirement on the final saved state" in kickoff
+        assert "converge early" not in kickoff
+        assert "Avoid multi-minute brute-force" not in kickoff
+        assert (
+            "Compare relevant options and constraints before committing to a choice "
+            "rather than taking the first partial match" in kickoff
+        )
+        assert "zoomed region inspection" in kickoff
+        assert "cross-check every requirement against primary source files" in kickoff
+        assert "avoid blind trial-and-error loops by inspecting state directly" in kickoff
         assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff
 
