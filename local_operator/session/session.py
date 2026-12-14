@@ -4992,8 +4992,8 @@ class Session:
         self._quiet_requested_by_body = False
         self._attention_run_token: str | None = None
         #: §14's per-run trigger record: which origins this run's inputs had
-        #: ("user" / "wake_prompt" / "monitor_prompt" / "internal") and
-        #: whether any wake/monitor delivery asked to notify. Reset at the
+        #: ("user" / "injected" / "wake_prompt" / "monitor_prompt" / "internal")
+        #: and whether any wake/monitor delivery asked to notify. Reset at the
         #: pipeline head, populated at admission and by ``_drain_steering``,
         #: consumed exactly once by ``_finalize_attention_notify``.
         self._run_triggers: set[str] = set()
@@ -5033,23 +5033,30 @@ class Session:
         self._pending_item_banners: list[asyncio.Task[Any]] = []
         self._item_banner_generation = 0
         #: The raw ``custom_type`` of every INTERNAL-class input this run
-        #: consumed, beside the trigger record and reset with it. The class
-        #: vocabulary deliberately collapses all of them into "internal", and
-        #: its other readers depend on the exact four names — so the
-        #: peer-quiet rule in ``_finalize_attention_notify`` reads this finer
-        #: record instead of learning a new class. ``""`` records an internal
-        #: row with no custom type: a sentinel that can never match the peer
-        #: family, so an unclassifiable input keeps the loud default.
+        #: consumed, beside the trigger record and reset with it. The trigger
+        #: vocabulary deliberately collapses all non-wake/monitor custom inputs
+        #: into "internal" (keeping the top-level classes small: "user",
+        #: "injected", "wake_prompt", "monitor_prompt", "internal") — so the
+        #: peer/routine-quiet rule in ``_finalize_attention_notify`` reads this
+        #: finer record instead of minting a class per custom type. ``""``
+        #: records an internal row with no custom type: a sentinel that can
+        #: never match the quiet families, so an unclassifiable input keeps the
+        #: loud default.
         self._run_input_types: set[str] = set()
-        #: TURN SUPPLEMENTS' provenance (docs/design/turn-supplements.md §2.1/§2.2). The
-        #: trigger set above is insufficient for "a person asked": goal-loop continuations
-        #: and spooled owner chrome call ``prompt(harness_injected=True)`` and classify as
-        #: "user" there. ``_run_typed_user`` is True once a typed (non-injected) user row
-        #: joined the run; ``_run_last_trigger`` is the class of the LAST non-internal
-        #: input (``supplements.trigger.TRIGGER_TYPED``, ``"injected"`` or a wake/monitor
-        #: custom type) so a courtesy wake folded in AFTER the user's message makes the run
-        #: ineligible. Reset at the pipeline head beside ``_run_triggers``, written by
-        #: ``_note_run_input``, frozen onto ``_last_run_provenance`` by ``_emit``.
+        #: TURN SUPPLEMENTS' provenance (docs/design/turn-supplements.md §2.1/§2.2).
+        #: Even though harness-injected rows (goal/judge continuations, loop
+        #: iterations, spooled owner chrome) now classify as ``"injected"`` rather
+        #: than ``"user"`` in ``_run_triggers``, the trigger set alone is still
+        #: insufficient for "a person asked": answered asks stay ``"internal"`` in
+        #: ``_run_triggers`` (for quiet completions) yet count as typed user turns
+        #: here, and the set carries no arrival order. ``_run_typed_user`` is True
+        #: once a typed (non-injected) user row or answered ask joined the run;
+        #: ``_run_last_trigger`` is the class of the LAST non-internal input
+        #: (``supplements.trigger.TRIGGER_TYPED``, ``TRIGGER_INJECTED`` or a
+        #: wake/monitor custom type) so a courtesy wake or injected row folded in
+        #: AFTER the user's message makes the run ineligible. Reset at the pipeline
+        #: head beside ``_run_triggers``, written by ``_note_run_input``, frozen
+        #: onto ``_last_run_provenance`` by ``_emit``.
         self._run_typed_user: bool = False
         # Unlike the supplement's typed-user bit this excludes a delegating
         # agent. Unlike the notification origin it never carries across runs.
@@ -23668,16 +23675,20 @@ class Session:
     def _note_run_input(self, message: AgentMessage) -> None:
         """Record one of the run's inputs for §14.2's trigger set.
 
-        THE DISCRIMINATOR IS ``custom_type``, never ``attribution``: wake and
-        monitor deliveries ride ``attribution="user"`` by design, so only the
-        custom type separates a delivery from a person. The trigger domain is
-        exactly three classes — "user" for a plain user message,
-        "wake_prompt"/"monitor_prompt" for the two deliveries (whose own
-        ``notify`` is OR'd into the run from their ``details``), and one
-        "internal" class for ANY other custom/system input (peer message, job
-        result, resume catch-up, incident notice, harness chrome). Called from
-        the pipeline head for the opening messages and from ``_drain_steering``
-        for messages that folded in mid-turn — both are the run's inputs.
+        THE DISCRIMINATOR IS ``custom_type`` plus the harness-injection stamp,
+        never ``attribution``: wake and monitor deliveries ride
+        ``attribution="user"`` by design, and harness-minted continuations
+        (goal-judge / loop continuations, spooled owner chrome) are plain
+        user-role rows stamped ``harness_injected=True``. The trigger domain
+        has five classes — ``"user"`` for a real human user message,
+        ``"injected"`` (``TRIGGER_INJECTED``) for a harness-injected user-role
+        row, ``"wake_prompt"``/``"monitor_prompt"`` for the two deliveries
+        (whose own ``notify`` is OR'd into the run from their ``details``), and
+        one ``"internal"`` class for ANY other custom/system input (peer
+        message, job result, ask response, resume catch-up, incident notice).
+        Called from the pipeline head for the opening messages and from
+        ``_drain_steering`` for messages that folded in mid-turn — both are
+        the run's inputs.
 
         The delivery's ``wake_id`` (and, for a resume catch-up, the folded
         ``wake_ids`` list its builder stamps) is recorded into
@@ -23758,13 +23769,19 @@ class Session:
                 )
                 self._advance_input_epoch()
         else:
-            self._run_triggers.add("user")
-            # Turn supplements (§2.2 rules 1-2): a user-role row is "typed" only if the
-            # harness did not mint it. ``is_harness_injection`` reads the stamp every
-            # injection site writes (goal/judge continuations, spooled owner chrome).
+            # Harness-minted user-role rows (goal/judge continuations, loop
+            # iterations, spooled owner chrome) carry ``harness_injected=True``
+            # and are NOT a person speaking. Classify them as ``TRIGGER_INJECTED``
+            # rather than ``"user"`` so routine autonomous progress stays silent
+            # in ``_finalize_attention_notify`` unless a person joins, an error
+            # occurs, or the agent explicitly notifies/asks. Turn supplements
+            # (§2.2 rules 1-2) read the same distinction via ``_run_typed_user``
+            # and ``_run_last_trigger``.
             if is_harness_injection(message):
+                self._run_triggers.add(TRIGGER_INJECTED)
                 self._run_last_trigger = TRIGGER_INJECTED
             else:
+                self._run_triggers.add("user")
                 self._run_typed_user = True
                 self._run_last_trigger = TRIGGER_TYPED
                 self._run_user_text = str(getattr(message, "text", "") or "")[:USER_TEXT_MAX_CHARS]
@@ -23836,12 +23853,14 @@ class Session:
           originating run's verdict;
         * the ask answer: ``_note_run_input`` sets ``_run_typed_user`` for it.
 
-        DELIBERATELY NOT ``'user' in _run_triggers``: harness-minted rows (goal
-        loop and judge continuations, spooled owner chrome) land in that class
-        but are no person speaking, and excluding them would starve a body
-        behind a long goal loop. A PEER message (``lop send``, another
-        session's agent) is also not this session's operator, so a peer-opened
-        run may still serve a body.
+        DELIBERATELY NOT ``'user' in _run_triggers``: an answered ask stays in
+        ``"internal"`` in ``_run_triggers`` (to keep its completion quiet) yet
+        still sets ``_run_typed_user`` because a person answered, whereas
+        harness-minted rows (goal-loop and judge continuations, spooled owner
+        chrome) classify as ``"injected"`` and leave ``_run_typed_user`` False
+        so they never starve a body behind a long goal loop. A PEER message
+        (``lop send``, another session's agent) is also not this session's
+        operator, so a peer-opened run may still serve a body.
         """
         return self._run_typed_user or self._person_is_waiting()
 
@@ -23868,10 +23887,12 @@ class Session:
         """Whether a PERSON's row sits on the steering queue, unconsumed.
 
         A typed or spooled ``SOURCE_USER`` steer, or an answered ask parked by
-        its busy arm. Harness-injected rows are NOT a person
-        (``is_harness_injection``: spooled owner chrome, goal continuations),
-        which is why this does not reuse ``_has_awaiting_user`` -- that one
-        feeds the notify rule, where any queued user-role row must count.
+        its busy arm. Both this predicate and ``_has_awaiting_user`` exclude
+        harness-injected rows (``is_harness_injection``: spooled owner chrome,
+        goal continuations), which are not a person speaking; this still does
+        not reuse ``_has_awaiting_user`` because an answered ask counts as a
+        person waiting for body-turn priority here while ``_has_awaiting_user``
+        keeps answered asks quiet for completion notifications.
         """
         return any(
             ask_answer_is_person(message)
@@ -24048,15 +24069,20 @@ class Session:
             logger.debug("bridge: body follow-up re-arm failed", exc_info=True)
 
     def _has_awaiting_user(self) -> bool:
-        """§14.2's ``awaiting_user``: a plain user message queued, unconsumed.
+        """§14.2's ``awaiting_user``: a plain human user message queued, unconsumed.
 
         Read off the steering queue's non-destructive snapshot, which is where
-        a typed message goes while a turn is already streaming. A wake/monitor
-        delivery is a ``CustomMessage`` and never counts here.
+        a typed message goes while a turn is already streaming. Wake/monitor
+        deliveries and answered asks are ``CustomMessage`` rows and never count
+        here (answered asks stay quiet under the routine-internal policy).
+        Harness-injected rows (``is_harness_injection``: goal continuations,
+        spooled owner chrome) are excluded too so a queued internal continuation
+        never triggers an OS completion notification.
         """
         return any(
             getattr(message, "custom_type", None) is None
             and getattr(message, "role", None) == "user"
+            and not is_harness_injection(message)
             for message in self.queued_steering()
         )
 
@@ -24068,9 +24094,19 @@ class Session:
         and read back by ``_publish_attention_outcome`` — no consumer, and no
         later code path, re-derives it. The rule (R15/R15a):
 
-        * user semantics win: a consumed user message, or a queued-but-
-          unconsumed one (``awaiting_user``), notifies, and a mixed run keeps
-          that behaviour with EXACTLY one publication (one row per turn);
+        * user semantics win: a consumed real human user message, or a
+          queued-but-unconsumed one (``awaiting_user``), notifies, and a mixed
+          run keeps that behaviour with EXACTLY one publication (one row per
+          turn);
+        * harness-injected turns (``TRIGGER_INJECTED``: goal-judge / goal-loop
+          continuations, spooled owner chrome) represent routine autonomous
+          progress rather than a person's request and stay SILENT by default —
+          alone or alongside quiet wake/monitor deliveries and quiet
+          peer/routine internal inputs — unless a real user joins (consumed or
+          queued), a delivery requested notification, an unknown internal input
+          joins, or the run errors. Explicit ``notify(...)`` inbox items and
+          open ``ask(...)`` prompts (``needs_user``) keep their independent
+          surfacing paths;
         * routine ask answers, background-job results and known system notices
           stay silent on EVERY surface. The operator's decision (ask a-91bd,
           2026-11-16) was "No, stay quiet everywhere unless it errors or needs
@@ -24082,11 +24118,11 @@ class Session:
         * EXCEPT a PEER-ONLY run: a run whose non-user inputs are exclusively
           peer-family — a ``peer_message`` from another local session, or a
           defensive ``hub_message`` (``PEER_FAMILY_INPUT_TYPES``) — optionally
-          alongside quiet wake/monitor deliveries, stays SILENT by default:
-          a peer is another session's agent (or a person at the other end of
-          ``lop send``), not the operator this session's notifications belong
-          to, and the sender reads the reply as the turn's own outcome. It
-          notifies again the moment a typed or queued user joins the run, a
+          alongside quiet wake/monitor/injected inputs, stays SILENT by
+          default: a peer is another session's agent (or a person at the other
+          end of ``lop send``), not the operator this session's notifications
+          belong to, and the sender reads the reply as the turn's own outcome.
+          It notifies again the moment a typed or queued user joins the run, a
           delivery asked to be told, or the run errors; peer mixed with any
           other internal input keeps that input's semantics — fail loud for
           every class the policy has not explicitly quieted;
@@ -24113,8 +24149,9 @@ class Session:
         # One shared eligibility decision prevents desktop and phone policy
         # drift. Use an explicit vocabulary, not a session_* prefix: a future
         # input requiring attention must fail loud until deliberately classified.
-        # Wake/monitor inputs have no raw type here; their notify request still
-        # wins below, as do a real user (including mixed runs) and actual errors.
+        # Wake/monitor/injected inputs have no raw type here; a delivery's
+        # notify request still wins below, as do a real user (including mixed
+        # runs) and actual errors.
         routine_input_types = {
             ASK_RESPONSE_MESSAGE_TYPE,
             JOB_RESULT_MESSAGE_TYPE,
@@ -24127,6 +24164,11 @@ class Session:
             SESSION_BINDING_NOTICE_MESSAGE_TYPE,
             SESSION_SEND_NOTICE_MESSAGE_TYPE,
         }
+        quiet_triggers = {
+            WAKE_PROMPT_MESSAGE_TYPE,
+            MONITOR_PROMPT_MESSAGE_TYPE,
+            TRIGGER_INJECTED,
+        }
         quiet_internal = (
             "internal" in non_user
             and bool(self._run_input_types)
@@ -24138,12 +24180,8 @@ class Session:
             or not (
                 non_user
                 and (
-                    non_user <= {WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE}
-                    or (
-                        non_user
-                        <= {"internal", WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE}
-                        and quiet_internal
-                    )
+                    non_user <= quiet_triggers
+                    or (non_user <= quiet_triggers | {"internal"} and quiet_internal)
                 )
             )
             or self._run_notify_requested
