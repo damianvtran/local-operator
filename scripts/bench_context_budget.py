@@ -2227,7 +2227,17 @@ BUDGET_BILLED_TOKENS = 32_217
 # tools, so the R4 guide pointers cost it +192 chars (76,507 -> 76,699 =
 # ~27,590 billed); it has no ``ask_withdraw``. 144 of headroom stays, so the
 # ceiling keeps its wave-2 value rather than loosening.
-BUDGET_CHILD_BILLED_TOKENS = 27_734
+# RAISED 27,734 -> 27,815 (Gen 9 PR 1): positive upfront ``todo`` activation
+# inside ``{{#if has_todo}}`` (+66 chars), compact ``op='init', items=[...]``
+# hint in ``build_todo_tool`` (+13 chars), and the 1-sentence irreversible-verb
+# verification rule inside ``{{#if no_ask}}{{#if has_workspace}}`` (+148 chars).
+# Measured locally, isolated HOME:
+#   origin/main b72d1efe   77,016 chars = ~27,704 billed / 30 headroom
+#   this branch            77,243 chars = ~27,785 billed
+#     = +227 chars = ~+81 billed; raised by the exact delta so main's 30-token
+#     headroom stands. Top arm stays at 32,217 (158 headroom) and no_workspace
+#     sessions (automation_pipeline) receive 0 extra bytes.
+BUDGET_CHILD_BILLED_TOKENS = 27_815
 
 #: How much slack is allowed before the guard demands the ratchet be TIGHTENED.
 #:

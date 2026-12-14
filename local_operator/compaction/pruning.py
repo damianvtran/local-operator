@@ -190,6 +190,15 @@ STALE_FRAME_NOTICE = "[screenshot omitted: superseded by a more recent view of t
 #: so the guard is where the fix belongs.
 OVERSIZED_SUPERSEDE_TOKENS = 8000
 
+#: Minimum superseded victim size before breaking a warm sent prefix mid-turn
+#: on high-discount prompt-cache routes (``cache_read_to_write_ratio <= 0.10``,
+#: i.e. >=10x-25x write-to-read pricing such as Sonnet 5.5 / GPT-6.2 Sol).
+#: On a 25x write-to-read route, rewriting ``suffix_tokens`` costs 25x per
+#: token while keeping the victim costs 1x/turn; requiring
+#: ``max(64_000, int(suffix_tokens[i] * 0.5 / ratio))`` avoids mid-turn full
+#: prefix wipes that cannot repay their cache-write penalty.
+OVERSIZED_SUPERSEDE_HIGH_DISCOUNT_MIN_TOKENS = 64_000
+
 #: How many of the newest frame-bearing messages the session-side stale-frame
 #: sweep always keeps (see :func:`prune_stale_frames_in_place`). Two, not one:
 #: a before/after capture pair — the flow the sweep must not break — is exactly
@@ -354,10 +363,11 @@ STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES = 512_000
 
 #: Minimum stale image count before the economic breakeven flush check
 #: evaluates whether blanking stale images repays rewriting the uncached
-#: conversation history. Set to 64 so normal visual/inspection sessions stay
-#: prefix-stable without visual amnesia or repeated full-history rewrites,
-#: while extreme 70+ frame GUI sessions can still shed dead screenshots once.
-STALE_FLUSH_ECONOMIC_MIN_FRAMES = 64
+#: conversation history. Set to 80 (raised from 64 based on measured 25x
+#: write-to-read cache economics on long visual runs) so normal and medium-long
+#: visual sessions stay prefix-stable without premature cache wipes, while
+#: extreme 80+ frame GUI sessions can still shed dead screenshots once.
+STALE_FLUSH_ECONOMIC_MIN_FRAMES = 80
 
 #: Minimum estimated image tokens freed (``stale_images * IMAGE_TOKEN_ESTIMATE``)
 #: before an economic stale-image flush may fire.
@@ -368,8 +378,10 @@ STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 70_000
 #: Blanking stale images deletes their ~1,200-token image payload BEFORE cache
 #: rewrite, while leaving all surviving uncached messages (and any server-side
 #: retained thinking tokens captured in ``measured_conversation_tokens``) to be
-#: rewritten at the cache-write rate.
-STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 10.0
+#: rewritten at the cache-write rate. Tightened from 10.0 to 8.0 so late-run
+#: visual episodes do not trigger unprofitable full-prefix rewrites on 25x
+#: write-to-read routes.
+STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 8.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, bounding extreme visual
@@ -2012,6 +2024,7 @@ def prune_tool_outputs(
     idle_flush_ms: int = IDLE_FLUSH_MS,
     *,
     flush: bool = False,
+    cache_read_to_write_ratio: float | None = None,
 ) -> tuple[list[Message], bool]:
     """Blank superseded and useless tool outputs in place.
 
@@ -2073,6 +2086,18 @@ def prune_tool_outputs(
     suffix_tokens = compute_suffix_tokens(messages) if (superseded or useless) else []
     sent_end = _sent_prefix_end(messages)
 
+    high_discount_ratio: float | None = (
+        cache_read_to_write_ratio
+        if (
+            cache_read_to_write_ratio is not None
+            and math.isfinite(cache_read_to_write_ratio)
+            and 0.0
+            < cache_read_to_write_ratio
+            <= STALE_FLUSH_HIGH_DISCOUNT_RATIO + _STALE_FLUSH_RATIO_EPSILON
+        )
+        else None
+    )
+
     changed = False
     # WHY the two passes do not share the oversized exception (R2): the
     # exception's arithmetic is supersede-specific — a superseded victim is
@@ -2095,17 +2120,26 @@ def prune_tool_outputs(
                 # invalidates every entry written since (see the module
                 # docstring for the measured collapse). Leave it for the idle
                 # flush or for compaction, which rebuilds the cache anyway — UNLESS this
-                # is a superseded victim that alone outweighs that suffix
-                # (see OVERSIZED_SUPERSEDE_TOKENS): then the re-write is
-                # repaid by not re-billing the victim on the very next
-                # request. Both halves are required: the floor keeps the
-                # exception off victims the guard calls small, and the
-                # suffix comparison is the repayment invariant itself.
-                oversized_supersede = (
-                    is_superseded_pass
-                    and victim_tokens >= OVERSIZED_SUPERSEDE_TOKENS
-                    and victim_tokens >= suffix_tokens[i]
-                )
+                # is a superseded victim that alone outweighs the rewrite cost
+                # (see OVERSIZED_SUPERSEDE_TOKENS /
+                # OVERSIZED_SUPERSEDE_HIGH_DISCOUNT_MIN_TOKENS). On high-discount
+                # routes (ratio <= 0.10, i.e. 10x-25x write/read), breaking a warm
+                # prefix mid-turn requires a much larger victim so the rewrite
+                # premium is genuinely repaid.
+                if is_superseded_pass:
+                    if high_discount_ratio is not None:
+                        min_victim = max(
+                            OVERSIZED_SUPERSEDE_HIGH_DISCOUNT_MIN_TOKENS,
+                            int(suffix_tokens[i] * 0.5 / high_discount_ratio),
+                        )
+                        oversized_supersede = victim_tokens >= min_victim
+                    else:
+                        oversized_supersede = (
+                            victim_tokens >= OVERSIZED_SUPERSEDE_TOKENS
+                            and victim_tokens >= suffix_tokens[i]
+                        )
+                else:
+                    oversized_supersede = False
                 if not oversized_supersede:
                     continue
             _blank(message, notice)

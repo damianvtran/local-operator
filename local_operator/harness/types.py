@@ -4787,6 +4787,10 @@ class LoopConfig(BaseModel):
     # reserving the final request for a concise handoff). Returning a string
     # refuses the call with that cue instead of executing the tool.
     tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
+    #: Enable high-step strategic checkpoint nudges (``AUTONOMOUS_CHECKPOINT_STEPS``)
+    #: for long autonomous turns without a human in the loop. Off by default so
+    #: interactive TUI/Desktop turns and direct loop embedders are unaffected.
+    autonomous_checkpoints: bool = False
 
 
 # ---------------------------------------------------------------------------

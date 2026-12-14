@@ -1827,9 +1827,12 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
     from local_operator.compaction import pruning as pruning_mod
 
     expected = {
-        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
+        # Gen 9 PR 1: raised min_frames 64 -> 80 and tightened breakeven
+        # 10.0 -> 8.0 to match measured 25x write/read cache economics on long
+        # visual runs (preventing premature mid-episode full-prefix wipes).
+        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 80,
         "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70_000,
-        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
+        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 8.0,
         "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
         "STALE_TOOL_READ_IMAGES_KEEP": 8,
     }
@@ -1950,9 +1953,9 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
     mixed_long_reads = [
         _frame(f"/docs/slide-{i}.png") for i in range(STALE_TOOL_READ_IMAGES_TRIGGER)
     ]
-    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(30)]
+    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(42)]
     mixed_long = [user_paste, *mixed_long_reads, *mixed_long_caps]
-    # 40 excess reads (48 - 8) + 28 stale captures (30 - 2) = 68 >= 64 frames.
+    # 40 excess reads (48 - 8) + 40 stale captures (42 - 2) = 80 >= 80 frames.
     assert (
         stale_flush_reason(
             mixed_long,
@@ -2044,8 +2047,8 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
     # Hidden server-retained thinking tokens (captured via
     # ``measured_conversation_tokens``) floor surviving rewrite tokens so an
     # expensive thinking-heavy history defers instead of triggering unprofitable
-    # cache rewrites (e.g. 48 stale frames = 57,600 freed vs 120,000 wire growth
-    # -> 62,400 surviving * 25 / 57,600 = 27.1 turns > 10.0).
+    # cache rewrites (80 stale frames = 96,000 freed vs 140,000 wire growth
+    # -> 44,000 surviving * 25 / 96,000 = 11.46 turns > 8.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2053,12 +2056,12 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=120_000,
+            measured_conversation_tokens=140_000,
         )
         is None
     )
     # A thin pure-GUI history with matching low wire growth still flushes cleanly
-    # (75,000 wire - 57,600 freed = 17,400 surviving * 25 / 57,600 = 7.55 <= 10.0).
+    # (115,000 wire - 96,000 freed = 19,000 surviving * 25 / 96,000 = 4.95 <= 8.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2066,7 +2069,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=75_000,
+            measured_conversation_tokens=115_000,
         )
         == "stale_frames_economic"
     )
@@ -2143,3 +2146,75 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         )
         == "stale_frames"
     )
+
+
+def test_oversized_supersede_respects_high_discount_cache_ratio() -> None:
+    """On high-discount prompt-cache routes (``cache_read_to_write_ratio <= 0.10``),
+    ``prune_tool_outputs`` refuses to break a warm sent prefix mid-turn unless
+    ``victim_tokens >= max(64_000, int(suffix_tokens[i] * 0.5 / ratio))``, while
+    preserving legacy behavior when the ratio is omitted or > 0.10."""
+    from local_operator.compaction.pruning import (
+        OVERSIZED_SUPERSEDE_HIGH_DISCOUNT_MIN_TOKENS,
+    )
+
+    assert OVERSIZED_SUPERSEDE_HIGH_DISCOUNT_MIN_TOKENS == 64_000
+
+    def _history(victim_words: int, suffix_words: int) -> list[Message]:
+        victim = Message(
+            role="tool",
+            tool_call_id="read-1",
+            tool_name="read",
+            content=[TextContent(text="token " * victim_words)],
+            provider_payload={"details": {"path": "/repo/big.log"}},
+        )
+        tail_msg = Message.assistant("word " * suffix_words)
+        newer = Message(
+            role="tool",
+            tool_call_id="read-2",
+            tool_name="read",
+            content=[TextContent(text="fresh short")],
+            provider_payload={"details": {"path": "/repo/big.log"}},
+        )
+        # Trailing assistant message puts ``victim`` inside the sent prefix.
+        return [Message.user("inspect"), victim, tail_msg, newer, Message.assistant("ack")]
+
+    # 1. ~15k-token victim over ~4k-token suffix:
+    #    - Legacy (ratio=None) and low-discount (ratio=0.25): supersedes warm prefix.
+    #    - High-discount 25x (ratio=0.04): requires max(64_000, int(4k * 12.5)) = 64_000.
+    for ratio in (None, 0.25):
+        msgs = _history(victim_words=15_000, suffix_words=4_000)
+        _, changed = prune_tool_outputs(msgs, NOW, ACTIVE, cache_read_to_write_ratio=ratio)
+        assert changed is True
+        assert msgs[1].text == SUPERSEDED_NOTICE
+
+    msgs_hd_small = _history(victim_words=15_000, suffix_words=4_000)
+    _, changed_hd_small = prune_tool_outputs(
+        msgs_hd_small, NOW, ACTIVE, cache_read_to_write_ratio=0.04
+    )
+    assert changed_hd_small is False
+    assert msgs_hd_small[1].text != SUPERSEDED_NOTICE
+
+    # 2. ~70k-token victim over ~4k-token suffix on 25x route (threshold 64_000): supersedes!
+    msgs_hd_huge = _history(victim_words=70_000, suffix_words=4_000)
+    _, changed_hd_huge = prune_tool_outputs(
+        msgs_hd_huge, NOW, ACTIVE, cache_read_to_write_ratio=0.04
+    )
+    assert changed_hd_huge is True
+    assert msgs_hd_huge[1].text == SUPERSEDED_NOTICE
+
+    # 3. ~70k-token victim over ~10k-token suffix on 25x route
+    #    (threshold = max(64_000, int(10_000 * 0.5 / 0.04)) = 125_000): preserved!
+    msgs_hd_heavy_suffix = _history(victim_words=70_000, suffix_words=10_000)
+    _, changed_heavy = prune_tool_outputs(
+        msgs_hd_heavy_suffix, NOW, ACTIVE, cache_read_to_write_ratio=0.04
+    )
+    assert changed_heavy is False
+    assert msgs_hd_heavy_suffix[1].text != SUPERSEDED_NOTICE
+
+    # 4. Invalid ratios degrade safely to legacy threshold without dividing by zero.
+    for bad_ratio in (0.0, -0.05, float("nan"), float("inf")):
+        msgs_bad = _history(victim_words=15_000, suffix_words=4_000)
+        _, changed_bad = prune_tool_outputs(
+            msgs_bad, NOW, ACTIVE, cache_read_to_write_ratio=bad_ratio
+        )
+        assert changed_bad is True

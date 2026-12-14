@@ -17146,7 +17146,7 @@ def build_todo_tool() -> AgentTool:
         name="todo",
         label="Todo",
         description=(
-            "Track a visible task list (init / add / done / block / drop / view), "
+            "Track a visible task list: op='init', items=[...] (or add/done/block/drop/view), "
             "optionally grouped into named phases."
         ),
         parameters=TodoParams.model_json_schema(),
