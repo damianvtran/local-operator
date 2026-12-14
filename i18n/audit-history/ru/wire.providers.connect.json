@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.providers.connect",
-  "history_sha256": "6b0b3362496e8e9dec5adcaa68dd32d80e741a4f01153d43448d8c49a6a149d4",
+  "history_sha256": "8f08ce14616e2ab83b6ab1fb3896dbd6e734e5885ae46f2e92ed93ca03f3f04c",
   "entries": [
     {
       "locale": "ru",
@@ -74,6 +74,29 @@
       },
       "status": "passed",
       "note": "Independent audit of ru/wire.providers.connect (1 added key) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.providers.connect",
+      "source_sha256": "576d6cd1b4d1e7bcf3e1ced1cc5d3f81f67dd8ff2a766ed2a987b5657516e6c7",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent delta audit of ru/wire.providers.connect (key_rejected_cta: 0 {reason}, {label}x2, {command}x1) at bed4004d8c8f (unchanged at f0f38b57129d) by i18n-auditor (anthropic/claude-opus-4-6): clean pass."
     }
   ]
 }

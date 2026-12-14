@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.app",
-  "history_sha256": "d49cd0a98115e2aef809752ed1c4d35bca2bfdfa9feb99e708591557eacb7f12",
+  "history_sha256": "3d8d09f1bb08dcac4233c68dc714355c2c8a768aa17a4036c88b51305fcb4d57",
   "entries": [
     {
       "locale": "vi",
@@ -211,6 +211,29 @@
       },
       "status": "passed",
       "note": "Independent audit of vi/tui.app (23 added keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, not_chat_config fits 68/74 cells, 0 blocker/major, 2 nits (AUD-vi-2, AUD-vi-3)."
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.app",
+      "source_sha256": "508ebeeef9dae253739571fea260e777203bf278e794b8232c192a27605d5865",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent Wave 2 delta audit of vi/tui.app at f0f38b57129d by i18n-auditor (anthropic/claude-opus-4-6): clean pass, DELTA-vi-1 resolved (waking_splash 66/74), NFC exact; all 6 maxCells=74 keys fit (62-71/74)."
     }
   ]
 }

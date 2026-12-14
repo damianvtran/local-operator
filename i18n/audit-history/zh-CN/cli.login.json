@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.login",
-  "history_sha256": "8f49a8307c353de758efacba65dbbd6efb22f0afab8af622de0633781ed65f61",
+  "history_sha256": "84b62d73da2805cef439e75cb1c223217c3e3880eaa89c4ea736bdf88540fe7a",
   "entries": [
     {
       "locale": "zh-CN",
@@ -26,6 +26,29 @@
       },
       "status": "passed",
       "note": "Independent audit of zh-CN/cli.login (7 new keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 你/请/full-width punctuation/zero CJK-Latin spacing exact, 0 findings."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.login",
+      "source_sha256": "629b8140df87f7af5f874463f9a3e323dfe6e71455ea2dd55b0e662b1d9cb16f",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent delta audit of zh-CN/cli.login (local_setup_failed_cta) at bed4004d8c8f (unchanged at f0f38b57129d) by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
     }
   ]
 }

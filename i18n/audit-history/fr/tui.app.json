@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "tui.app",
-  "history_sha256": "15d12484fca09d35e3a9633b86ab6b069c046bef0b89226ce8217b8fe8476cc6",
+  "history_sha256": "8353bc206bf268f0e8eae4385c35473c4a6b894136e450138c19aeea242d3d93",
   "entries": [
     {
       "locale": "fr",
@@ -133,6 +133,29 @@
       },
       "status": "passed",
       "note": "Independent audit of fr/tui.app (23 added keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, 0 blocker/major, 1 minor (AUD-fr-1 intransitive 'pour récupérer' in boot_failed_cta); not_chat_config fits 70/74 cells."
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.app",
+      "source_sha256": "508ebeeef9dae253739571fea260e777203bf278e794b8232c192a27605d5865",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent Wave 2 delta audit of fr/tui.app at f0f38b57129d by i18n-auditor (anthropic/claude-opus-4-6): clean pass, DELTA-fr-1 & DELTA-fr-2 resolved (waking_paused 66/74, waking_retry 66/74); all 6 maxCells=74 keys fit."
     }
   ]
 }

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "cli.login",
-  "history_sha256": "ac8c7066cd20080a889dd3b0e5a000c3d82aad4dde686f8304a9da02ae80f996",
+  "history_sha256": "c0fc75086d72a97baa6a04b53462aa904d534feff796688436b5d4d3ac4b19a8",
   "entries": [
     {
       "locale": "ru",
@@ -26,6 +26,29 @@
       },
       "status": "passed",
       "note": "Independent audit of ru/cli.login (7 new keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, ё/quotes exact, 0 blocker/major, 1 minor (AUD-ru-1 'входа у провайдеров' in unavailable_build)."
+    },
+    {
+      "locale": "ru",
+      "namespace": "cli.login",
+      "source_sha256": "629b8140df87f7af5f874463f9a3e323dfe6e71455ea2dd55b0e662b1d9cb16f",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent delta audit of ru/cli.login (local_setup_failed_cta) at bed4004d8c8f (unchanged at f0f38b57129d) by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
     }
   ]
 }
