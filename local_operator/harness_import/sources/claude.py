@@ -111,26 +111,36 @@ def _plain_text(record: dict[str, Any]) -> str:
 
 
 def _collect_titles(info: dict[str, Any], record: dict[str, Any]) -> None:
+    if record.get("sessionId") not in (None, "", info["session_id"]):
+        return
     titles = info["titles"]
     kind = record.get("type")
     if kind == "custom-title" and isinstance(record.get("customTitle"), str):
         titles["custom"] = record["customTitle"]
     elif kind == "ai-title" and isinstance(record.get("aiTitle"), str):
         titles["ai"] = record["aiTitle"]
-    elif (
-        kind == "user"
-        and not titles.get("topic")
-        and not (_is_meta(record) or _is_sidechain(record) or _is_boundary(record))
-        and json_object(record.get("message")).get("role", "user") == "user"
-        and not any(block.get("type") == "tool_result" for block in _blocks(record))
-    ):
-        if heading := topic_title(_plain_text(record), info["session_id"] or ""):
-            titles["topic"] = heading
+
+
+def _active_topic(records: list[dict[str, Any]], sid: str) -> str:
+    # A prompt is eligible only on the same session and compacted ancestry
+    # replay uses. Never assemble events or retain message bodies in the index.
+    for segment, path_ids, _ in _active_segments(_session_records(records, sid)):
+        for record in segment:
+            if (
+                record.get("type") == "user"
+                and _uuid(record) in path_ids
+                and not (_is_meta(record) or _is_sidechain(record))
+                and json_object(record.get("message")).get("role", "user") == "user"
+                and not any(block.get("type") == "tool_result" for block in _blocks(record))
+            ):
+                if heading := topic_title(_plain_text(record), sid):
+                    return heading
+    return ""
 
 
 def _scan_title(scan: dict[str, Any], sid: str) -> str | None:
     # Merged sessions can obtain their native name from a different file.
-    for key in ("custom", "ai", "topic"):
+    for key in ("custom", "ai"):
         if title := usable_title(scan["titles"].get(key), sid):
             return title
     return None
@@ -212,7 +222,9 @@ def _record_cost(record: dict[str, Any]) -> int:
 
 def _scan_group(path: Path) -> dict[str, Any]:
     """Light scan of one file: session id, title, times, counts, cwd, model."""
-    return _summarize(store.iter_jsonl(path))
+    return _summarize(
+        store.iter_jsonl(path), collect_topic=path.stat().st_size <= _BROWSE_FULL_THRESHOLD
+    )
 
 
 def _decode_head_tail(
@@ -308,8 +320,14 @@ def _merge_message_counts(a: int | None, b: int | None) -> int | None:
 
 
 def _summarize(
-    records: Iterator[tuple[int, dict[str, Any]]], cancelled: threading.Event | None = None
+    records: Iterator[tuple[int, dict[str, Any]]],
+    cancelled: threading.Event | None = None,
+    *,
+    collect_topic: bool = True,
 ) -> dict[str, Any]:
+    # Only a complete small file can prove a branch within the browse budget.
+    # The full validation path streams larger files without buffering them.
+    sample: list[dict[str, Any]] = []
     info: dict[str, Any] = {
         "session_id": None,
         "titles": {},
@@ -324,6 +342,8 @@ def _summarize(
     for ordinal, record in records:
         if cancelled is not None and cancelled.is_set():
             return {}
+        if collect_topic:
+            sample.append(record)
         sid = record.get("sessionId")
         if isinstance(sid, str) and sid and info["session_id"] is None:
             info["session_id"] = sid
@@ -348,6 +368,9 @@ def _summarize(
             info["legacy_summaries"] += 1
         if ordinal > MAX_RECORDS:
             break
+    else:
+        if sample and (sid := info["session_id"]) and not _scan_title(info, sid):
+            info["topic"] = _active_topic(sample, sid)
     if not info["compactions"]:
         info["compactions"] = info["legacy_summaries"]
     return info
@@ -849,6 +872,7 @@ class ClaudeAdapter(SourceAdapter):
                             alternate_paths=[p for p in alternates if p != primary],
                             fork_parent_source_id=job.get("forkParentSessionId"),
                             title=title,
+                            topic=scan.get("topic", "") if len(alternates) == 1 else "",
                             cwd=scan["cwd"] or job.get("cwd"),
                             created_ts=scan["created"] or parse_ts(job.get("createdAt")),
                             updated_ts=scan["updated"] or parse_ts(job.get("updatedAt")),
@@ -880,6 +904,7 @@ class ClaudeAdapter(SourceAdapter):
                             },
                         )
                         lg["canonical"] = path
+                        lg["scan"]["topic"] = scan.get("topic", "")
                         if comp := project_component(root, path, sid):
                             lg["project_claims"].add(comp)
                         current = lg["scan"]
@@ -926,6 +951,7 @@ class ClaudeAdapter(SourceAdapter):
                                 alternate_paths=alternates,
                                 fork_parent_source_id=job.get("forkParentSessionId"),
                                 title=title,
+                                topic=merged.get("topic", "") if not alternates else "",
                                 cwd=merged["cwd"] or job.get("cwd"),
                                 created_ts=merged["created"] or parse_ts(job.get("createdAt")),
                                 updated_ts=merged["updated"] or parse_ts(job.get("updatedAt")),
@@ -1116,6 +1142,7 @@ class ClaudeAdapter(SourceAdapter):
                 job = _job_state(path, root)
                 if path.is_relative_to(projects):
                     group["canonical"] = path
+                    group["scan"]["topic"] = scan.get("topic", "")
                     if component := project_component(root, path, sid):
                         group["project_claims"].add(component)
                 else:
@@ -1178,6 +1205,7 @@ class ClaudeAdapter(SourceAdapter):
                     alternate_paths=other_paths,
                     fork_parent_source_id=job.get("forkParentSessionId"),
                     title=title,
+                    topic=scan.get("topic", "") if not other_paths else "",
                     cwd=scan["cwd"] or job.get("cwd"),
                     created_ts=scan["created"] or parse_ts(job.get("createdAt")),
                     updated_ts=scan["updated"] or parse_ts(job.get("updatedAt")),
@@ -1302,6 +1330,7 @@ class ClaudeAdapter(SourceAdapter):
                 # Keep legacy transcript precedence, but remember *all* top-level
                 # claims before that precedence collapses them to one session.
                 group["canonical"] = path
+                group["scan"]["topic"] = scan.get("topic", "")
                 if component := project_component(root, path, sid):
                     group["project_claims"].add(component)
             else:
@@ -1335,6 +1364,7 @@ class ClaudeAdapter(SourceAdapter):
                     alternate_paths=other_paths,
                     fork_parent_source_id=job.get("forkParentSessionId"),
                     title=title,
+                    topic=scan.get("topic", "") if not other_paths else "",
                     cwd=scan["cwd"] or job.get("cwd"),
                     created_ts=scan["created"] or parse_ts(job.get("createdAt")),
                     updated_ts=scan["updated"] or parse_ts(job.get("updatedAt")),
@@ -1397,16 +1427,8 @@ class ClaudeAdapter(SourceAdapter):
             )
         if not records:
             return
-        segments, compactions = _segment(records)
         previous_model: str | None = None
-        for index, segment in enumerate(segments):
-            leaf = None
-            if index < len(compactions):
-                marker = compactions[index]
-                logical = marker.get("boundary", {}).get("logicalParentUuid")
-                if isinstance(logical, str):
-                    leaf = logical
-            path_ids = _active_path(segment, leaf)
+        for index, (segment, path_ids, marker) in enumerate(_active_segments(records)):
             call_ids = {
                 str(block.get("id"))
                 for record in segment
@@ -1492,8 +1514,8 @@ class ClaudeAdapter(SourceAdapter):
                             thinking=thinking,
                             tool_calls=tool_calls,
                         )
-            if index < len(compactions):
-                event = _compaction_event(compactions[index])
+            if marker is not None:
+                event = _compaction_event(marker)
                 if event is not None:
                     yield event
 
@@ -1622,24 +1644,32 @@ def _memory_dir(
 def _load_records(
     session: SourceSession, stats: dict[str, int] | None = None
 ) -> list[dict[str, Any]]:
+    return _session_records(
+        (
+            record
+            for path in (session.path, *session.alternate_paths)
+            if path.exists()
+            for _, record in store.iter_jsonl(path, stats=stats)
+        ),
+        session.source_id,
+    )
+
+
+def _session_records(rows: Iterable[dict[str, Any]], sid: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for path in (session.path, *session.alternate_paths):
-        if not path.exists():
+    for record in rows:
+        rid = _uuid(record)
+        if rid and rid in seen:
             continue
-        for _, record in store.iter_jsonl(path, stats=stats):
-            rid = _uuid(record)
-            if rid and rid in seen:
-                continue
-            sid = record.get("sessionId")
-            if sid not in (None, "", session.source_id) and not _is_boundary(record):
-                continue
-            if rid:
-                seen.add(rid)
-            records.append(record)
-            if len(records) > MAX_RECORDS:
-                return records
-    return _include_branch_ancestors(records, session.source_id)
+        if record.get("sessionId") not in (None, "", sid) and not _is_boundary(record):
+            continue
+        if rid:
+            seen.add(rid)
+        records.append(record)
+        if len(records) > MAX_RECORDS:
+            return records
+    return _include_branch_ancestors(records, sid)
 
 
 def _include_branch_ancestors(records: list[dict[str, Any]], sid: str) -> list[dict[str, Any]]:
@@ -1706,6 +1736,17 @@ def _segment(
         index += 1
     segments.append(current)
     return segments, compactions
+
+
+def _active_segments(
+    records: list[dict[str, Any]],
+) -> Iterator[tuple[list[dict[str, Any]], set[str], dict[str, Any] | None]]:
+    segments, compactions = _segment(records)
+    for index, segment in enumerate(segments):
+        marker = compactions[index] if index < len(compactions) else None
+        logical = marker["boundary"].get("logicalParentUuid") if marker else None
+        leaf = logical if isinstance(logical, str) else None
+        yield segment, _active_path(segment, leaf), marker
 
 
 def _active_path(segment: list[dict[str, Any]], explicit_leaf: str | None) -> set[str]:

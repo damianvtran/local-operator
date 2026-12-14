@@ -485,7 +485,6 @@ def _quick_browse_meta(
             return None
 
         title: str | None = None
-        topics = _BranchTopics(pi)
         model: str | None = None
         created = parse_ts(header.get("timestamp"))
         updated = created
@@ -494,6 +493,7 @@ def _quick_browse_meta(
         sid = str(header.get("id") or path.stem)
 
         if covered:
+            topics = _BranchTopics(pi)
             messages = 0
             compactions = 0
             parents: dict[str, str | None] = {}
@@ -556,10 +556,10 @@ def _quick_browse_meta(
                 "parent": parent,
             }
 
-        # Large file (> 96 KiB): extract header/title/model/timestamps from head + tail.
+        # A gap can hide a reset, the final leaf, or a cursor's target. Only
+        # explicit names survive sampling; never infer a branch from two windows.
         for chunk in (head_lines, tail_lines):
             for _number, record in _decode_jsonl_lines(chunk):
-                topics.observe(record, sid)
                 kind = record.get("type")
                 if pi and kind == "session_info":
                     name = record.get("name")
@@ -579,7 +579,6 @@ def _quick_browse_meta(
             "id": sid,
             "cwd": cwd,
             "title": title,
-            "topic": topics.heading,
             "model": model,
             "messages": None,
             "compactions": 0,

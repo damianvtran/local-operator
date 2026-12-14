@@ -368,19 +368,29 @@ def _db_stamp(database: Path) -> tuple[tuple[int, ...] | None, ...]:
     )
 
 
-def _thread_metadata(root: Path, thread: dict[str, Any]) -> SourceSession:
-    # The index already supplies the first user message. Use the same projection
-    # for search and display, without opening a rollout for a non-matching row.
+def _thread_metadata(root: Path, thread: dict[str, Any], archived_index_fn: Any) -> SourceSession:
+    # A rollback can invalidate first_user_message without updating the index.
+    # Only use it for index-only rows with no rollout reference or archived
+    # body. Search and display must agree without opening a rollout to check.
     sid = str(thread.get("id") or "")
     value = thread.get("title")
     title = usable_title(value, sid) if isinstance(value, str) else ""
     first = thread.get("first_user_message")
+    topic = ""
+    if (
+        not title
+        and isinstance(first, str)
+        and first
+        and not thread.get("rollout_path")
+        and _archived_body_indexed(archived_index_fn(), sid) is None
+    ):
+        topic = topic_title(first, sid)
     return SourceSession(
         source="codex",
         source_id=sid,
         path=root,
         title=title or None,
-        topic=topic_title(first, sid) if not title and isinstance(first, str) else "",
+        topic=topic,
         created_ts=parse_ts(thread.get("created_at")),
         updated_ts=parse_ts(thread.get("updated_at")),
     )
@@ -415,7 +425,7 @@ def _thread_to_session(
     elif body.suffix == ".zst" and _zstd_decoder() is None:
         availability = "unsupported"
         warning = _ZSTD_UNAVAILABLE
-    row = _thread_metadata(root, thread)
+    row = _thread_metadata(root, thread, archived_index_fn)
     row.path = body or Path(rollout or root)
     row.cwd = str(thread.get("cwd") or "") or None
     row.message_count = 0
@@ -771,6 +781,13 @@ class CodexAdapter(SourceAdapter):
         candidates.sort(key=lambda item: (-item[0], item[1]))
         total_unfiltered = len(candidates)
 
+        archived_cache: list[tuple[dict[str, Path], list[Path]]] = []
+
+        def get_archived_index() -> tuple[dict[str, Path], list[Path]]:
+            if not archived_cache:
+                archived_cache.append(_archived_index(root))
+            return archived_cache[0]
+
         # Filter by cursor and query BEFORE resolving body paths on disk.
         selected: list[tuple[int, str, dict[str, Any] | SourceSession]] = []
         need = limit + 1 if limit is not None else None
@@ -778,7 +795,11 @@ class CodexAdapter(SourceAdapter):
             if cursor_key is not None and (-rank_key_ns, cid) <= cursor_key:
                 continue
             if needle:
-                row = item if isinstance(item, SourceSession) else _thread_metadata(root, item)
+                row = (
+                    item
+                    if isinstance(item, SourceSession)
+                    else _thread_metadata(root, item, get_archived_index)
+                )
                 if not matches_query(row, needle):
                     continue
             selected.append((rank_key_ns, cid, item))
@@ -793,13 +814,6 @@ class CodexAdapter(SourceAdapter):
             next_cursor = encode_cursor(page_items[-1][0], page_items[-1][1])
         else:
             page_items = selected
-
-        archived_cache: list[tuple[dict[str, Path], list[Path]]] = []
-
-        def get_archived_index() -> tuple[dict[str, Path], list[Path]]:
-            if not archived_cache:
-                archived_cache.append(_archived_index(root))
-            return archived_cache[0]
 
         page_sessions: list[SourceSession] = []
         for _rank_key_ns, _source_id, item in page_items:

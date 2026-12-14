@@ -1185,7 +1185,8 @@ class HarnessImportService:
         title = (
             native_title
             or titles.usable_title(session.title, session.source_id)
-            or session.topic
+            # A discovery topic is only a hint. Prefer the actual active turn
+            # after replay has resolved forks, rollbacks and alternate files.
             or titles.topic_title(mapped.first_user_text, session.source_id)
             or session.display_title
         )

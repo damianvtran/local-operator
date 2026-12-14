@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from local_operator.harness_import import store
+from local_operator.harness_import.mapping import MappedSession
 from local_operator.harness_import.service import HarnessImportService
 from local_operator.harness_import.sources import (
     antigravity,
@@ -552,6 +553,136 @@ def test_untitled_topics_match_across_browse_check_search_and_preview(desktop_cl
     (projected,) = preview.json()["result"]["sessions"]
     assert projected["title"] == listed["title"] and projected["source_id"] == sid
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+async def _assert_active_title(config, source, sid, *, listed, saved):
+    service = HarnessImportService(config)
+    (row,) = (await service.browse_page(source, limit=1)).sessions
+    assert row.source_id == sid and row.availability == "full"
+    if listed.endswith(" · "):
+        assert row.display_title.startswith(listed)
+    else:
+        assert row.display_title == listed
+    assert not (await service.browse_page(source, query="Discarded")).sessions
+    (match,) = (await service.browse_page(source, query=row.display_title)).sessions
+    (checked,), complete = await service.resolve_sessions(source, [sid])
+    (unpaged,) = (await service.browse_page(source)).sessions
+    assert complete
+    for found in (match, checked, unpaged):
+        assert (found.source_id, found.display_title) == (sid, row.display_title)
+    request = ImportRequest(session_ids={source: [sid]}, include_memory=False)
+    (preview,) = (await service.preview(request)).sessions
+    assert "Discarded" not in preview["title"]
+    (result,) = (await service.import_sessions(request)).sessions
+    assert result.outcome == "imported"
+    target = config / "sessions" / result.target_session_id
+    assert json.loads((target / "title.json").read_text())["text"] == saved
+    assert "Discarded" not in (target / "transcript.jsonl").read_text()
+
+
+def test_mapped_user_outranks_a_tentative_topic_when_saving(isolated):
+    home, config = isolated
+    session = SourceSession(source="claude", source_id="fork", path=home, topic="Stale hint")
+    mapped = MappedSession(first_user_text="Active heading\nNot the title")
+    target = config / "sessions" / "synthetic"
+    HarnessImportService(config)._materialise_target(target, session, mapped)
+    assert json.loads((target / "title.json").read_text())["text"] == "Active heading"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["fork", "mixed", "compacted", "sampled", "alternate"])
+async def test_claude_topic_requires_the_selected_sessions_active_branch(isolated, case):
+    home, config = isolated
+    sid = "claude-branch"
+    path = _write_claude_session(home, sid, "", mtime_ns=1_700_000_000_000_000_000)
+    old = dict(type="user", sessionId=sid, uuid="a", timestamp=1, message={"content": "Discarded"})
+    current = dict(old, uuid="b", timestamp=2, message={"content": "Final request"})
+    records = [old, current]
+    if case == "mixed":
+        old["sessionId"] = "other"
+        records[:0] = [
+            dict(type="system", sessionId=sid),
+            dict(type="custom-title", sessionId="other", customTitle="Discarded name"),
+        ]
+    elif case == "compacted":
+        # The boundary picks the older leaf despite the newer sibling.
+        old["timestamp"] = 3
+        records.append(dict(type="system", subtype="compact_boundary", logicalParentUuid="b"))
+    elif case == "sampled":
+        records.insert(1, dict(type="system", padding="x" * claude._BROWSE_FULL_THRESHOLD))
+    elif case == "alternate":
+        job = home / ".claude" / "jobs" / "copy" / "tmp" / path.name
+        job.parent.mkdir(parents=True)
+        job.write_text(json.dumps(records.pop()) + "\n")
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    listed = "Claude Code · " if case in ("sampled", "alternate") else "Final request"
+    await _assert_active_title(config, "claude", sid, listed=listed, saved="Final request")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,cursor_gap", [("omp", False), ("omp", True), ("pi", False)])
+async def test_sampled_branch_never_advertises_an_unverified_leaf(isolated, source, cursor_gap):
+    home, config = isolated
+    sid = "large-branch"
+    writer = _write_pi_session if source == "pi" else _write_omp_session
+    path = writer(home, sid, "", mtime_ns=1_700_000_000_000_000_000)
+    header = json.loads(path.read_text().splitlines()[0])
+
+    def message(rid, role, text, parent=None, **kwargs):
+        return dict(
+            type="message", id=rid, parentId=parent, message=dict(role=role, content=text), **kwargs
+        )
+
+    # Hide the branch switch between the 64 KiB head and the 32 KiB tail.
+    records = [
+        header,
+        message("old", "user", "Discarded"),
+        message("a", "assistant", "x" * 67000, "old"),
+    ]
+    if source == "omp":
+        records.append(dict(type="reset_boundary", id="reset", parentId="a"))
+    records.extend(
+        [
+            message("current", "user", "New branch", "reset" if source == "omp" else None),
+            message("b", "assistant", "y" * 40000, "current"),
+        ]
+    )
+    if cursor_gap:
+        records.append(message("c", "assistant", "Inactive", activeLeafId="current"))
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    label = "Pi · " if source == "pi" else "omp (oh-my-pi) · "
+    await _assert_active_title(config, source, sid, listed=label, saved="New branch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archived,title", [(False, ""), (True, ""), (False, "Custom heading")])
+async def test_codex_rollback_never_uses_indexed_first_message(isolated, archived, title):
+    home, config = isolated
+    sid = "codex-undo"
+    body = (
+        home / ".codex" / ("archived_sessions" if archived else "sessions") / f"rollout-{sid}.jsonl"
+    )
+    body.parent.mkdir(parents=True)
+
+    def prompt(text):
+        content = [{"type": "input_text", "text": text}]
+        return dict(
+            type="response_item", payload=dict(type="message", role="user", content=content)
+        )
+
+    records = [
+        dict(type="session_meta", payload={"id": sid}),
+        prompt("Discarded"),
+        dict(type="event_msg", payload=dict(type="thread_rolled_back", num_turns=1)),
+        prompt("Updated plan"),
+    ]
+    body.write_text("".join(json.dumps(record) + "\n" for record in records))
+    path = _write_codex_db(home, [(sid, "" if archived else str(body), 1_700_000_000, title)])
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE threads SET first_user_message='Discarded'")
+    await _assert_active_title(
+        config, "codex", sid, listed=title or "Codex · ", saved=title or "Updated plan"
+    )
 
 
 def test_codex_query_uses_only_the_redacted_clipped_label(desktop_client):
