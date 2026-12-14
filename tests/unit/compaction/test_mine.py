@@ -779,6 +779,28 @@ def test_mine_filters_first_person_tool_narration_but_keeps_commitments():
     ]
 
 
+def test_mine_filters_curly_apostrophe_and_continuation_narration():
+    block = (
+        "[Assistant]\n"
+        "I\u2019ll check whether someone already owns this regression\n"
+        "I\u2019ll look for savings we can actually implement now\n"
+        "I'll continue pursuing the larger compute and storage opportunities\n"
+        "I\u2019m continuing with the remaining work and I\u2019ll update the tracker\n"
+        "I\u2019m keeping a watch on promotion and I\u2019ll report back once it lands\n"
+        "I\u2019ll keep the legacy reader until Friday\n"
+        "We\u2019ll keep the storage cap at 128 MiB\n"
+        "Don\u2019t touch prod without explicit approval\n"
+        "I\u2019ll check the build \u2014 do not merge yet\n"
+    )
+    carry = mine_carry(block)
+    assert carry.decisions == [
+        "I\u2019ll keep the legacy reader until Friday",
+        "We\u2019ll keep the storage cap at 128 MiB",
+        "Don\u2019t touch prod without explicit approval",
+        "I\u2019ll check the build \u2014 do not merge yet",
+    ]
+
+
 def test_mine_closes_four_backtick_fences_cleanly():
     """MINOR 2: a 4+-backtick closing fence toggles fenced back to False."""
     block = (

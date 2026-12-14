@@ -747,11 +747,45 @@ def _residue(body: str) -> list[str]:
 
 
 _CARRY_MD_TABLE_SEP_RE = re.compile(r"^\|?[\s:-]+\|[\s|:-]+$")
+# Collapsed multi-column GFM separator inside a single line (e.g. a summary table
+# flattened onto one line with spaces, extra dashes, or alignment colons). Paired
+# with a >=6 pipe count in _is_markdown_table so prose mentioning `|---|` survives.
+_COLLAPSED_MD_TABLE_SEP_RE = re.compile(r"\|\s*:?-{2,}:?\s*\|\s*:?-{2,}:?\s*\|")
 _CARRY_MD_HEADING_RE = re.compile(r"^#{1,6}\s")
 _CARRY_GUIDE_URI_RE = re.compile(r"\bguide://[a-z0-9_-]+\b", re.IGNORECASE)
+# Harness-minted recovery, continuation, and elision notices that can appear
+# clipped to ASK_ITEM_CHARS in carry digests (so exact-match is_harness_chrome
+# alone would miss a truncated tail) or in raw transcripts. Never factual memory.
+_HARNESS_SYNTHETIC_PREFIX_RE = re.compile(
+    r"^(?:\[resume context\b|\[launch brief repeated:|"
+    r"\[\d+\s+(?:harness-injected message\(s\)|"
+    r"older user message\(s\) you wrote were dropped\b)|"
+    r"harness (?:recovery notice|observation):|"
+    r"\[system\] (?:your previous response was cut off mid-sentence|a tool call \())",
+    re.IGNORECASE,
+)
+# Machine-generated restart/continuation nudges injected as user turns on
+# bulk-resume, transient connect failure, or reboot; carry-only so curated
+# summary headings are never affected. Bare continuation stems are anchored to
+# end-of-string or their exact synthetic follow-up tails so genuine operator
+# asks ("Continue from there and ship X") are never dropped.
+_CARRY_RESUME_NUDGE_RE = re.compile(
+    r"^(?:\*{1,2})?(?:"
+    r"continue (?:the task )?from where (?:it|you) left off"
+    r"(?:[\s.!]*\Z|\.\s*(?:your session was restarted\b|"
+    r"tool approvals are set to auto\b))|"
+    r"continue (?:from there|where you left off)"
+    r"(?:[\s.!]*\Z|[;.]\s*(?:do not repeat completed steps\b|"
+    r"then,\s*before ending this turn:))|"
+    r"you stopped mid-workstream\b|"
+    r"you were interrupted by a transient provider connection failure\b|"
+    r"the machine rebooted and your session was interrupted\b"
+    r")",
+    re.IGNORECASE,
+)
 _CARRY_FILLER_RE = re.compile(
     r"^(?:ok(?:ay)?|sure|thanks|thank you|sounds good|go ahead|looks good|lgtm|"
-    r"yes|no|yep|nope|please do|let'?s do (?:it|that)|got it|makes sense|"
+    r"yes|no|yep|nope|please do|let['’]?s do (?:it|that)|got it|makes sense|"
     r"great|awesome|cool|perfect|sgtm)"
     r"(?:[\s,!.]+(?:please|thanks|thank you|go ahead|sounds good|looks good)){0,3}"
     r"[\s!.]*\Z",
@@ -763,45 +797,57 @@ _CARRY_QUESTION_RE = re.compile(
 )
 
 
+def _is_markdown_table(stripped: str) -> bool:
+    """True for a markdown pipe-table row, separator, or collapsed table blob."""
+    return (
+        (stripped.startswith("|") and stripped.count("|") >= 2)
+        or bool(_CARRY_MD_TABLE_SEP_RE.match(stripped))
+        or (stripped.count("|") >= 6 and bool(_COLLAPSED_MD_TABLE_SEP_RE.search(stripped)))
+    )
+
+
 def _debris(body: str, *, floor: bool) -> bool:
     """Whether ``body`` is capture debris that must never become a memory fact.
 
-    Three deterministic rules, all value-free (the caller counts a refusal in
+    Deterministic rules, all value-free (the caller counts a refusal in
     ``skipped`` and never logs the body):
 
     - it STARTS with a serialized transcript header (``[Assistant tool calls]``,
-      ``[Tool result: …]``, ``[peer_message]`` …) or a harness notice head
-      (``[session-state]``, ``[session warning]`` …): a transcript line or an
-      injected notice, never knowledge. The grammar is the miner's own
-      (:func:`~local_operator.compaction.mine.is_role_header`) so the two cannot
-      drift.
-    - it contains a serializer TRUNCATION marker: a clipped fragment.
-    - with ``floor`` (carry arm only): markdown table rows/headings, internal
-      ``guide://`` directives, short conversational filler (<80 chars), pure
-      conversational modal questions (<160 chars, no locator), or sub-floor
-      fragments under ``_DEBRIS_MIN_CHARS`` characters / ``_DEBRIS_MIN_WORDS``
-      words after locators are removed. Dense scripts are weighted so the floor
-      is about MEANING, not byte count, in every script.
+      ``[Tool result: …]``, ``[peer_message]`` …), a harness notice head
+      (``[session-state]``, ``[session warning]`` …), a harness chrome prompt
+      (:func:`~local_operator.harness.rows.is_harness_chrome`), or a clipped
+      harness synthetic prefix (``[resume context …]``, ``Harness recovery notice:`` …).
+    - it contains a serializer TRUNCATION marker or is a markdown pipe table.
+    - with ``floor`` (carry arm only): markdown headings, internal ``guide://``
+      directives, synthetic resume/restart nudges, short conversational filler
+      (<80 chars), pure conversational modal questions (<160 chars, no locator),
+      or sub-floor fragments under ``_DEBRIS_MIN_CHARS`` characters /
+      ``_DEBRIS_MIN_WORDS`` words after locators are removed. Dense scripts are
+      weighted so the floor is about MEANING, not byte count, in every script.
 
     The carry-only filters leave curated summary sections untouched: model-written
     short constraints (``Do not touch `/home/…/ui*`.``, ``Tempo chart must be `>=3.2.0`.``)
     and one-character CJK progress lines remain admitted.
     """
     from local_operator.compaction.mine import is_role_header
-    from local_operator.harness.rows import is_harness_notice_text
+    from local_operator.harness.rows import is_harness_chrome, is_harness_notice_text
 
-    if is_role_header(body) or is_harness_notice_text(body):
+    stripped = body.strip()
+    if (
+        is_role_header(body)
+        or is_harness_notice_text(body)
+        or is_harness_chrome(body)
+        or _HARNESS_SYNTHETIC_PREFIX_RE.match(stripped)
+    ):
         return True
-    if _TRUNCATION_MARKER.search(body):
+    if _TRUNCATION_MARKER.search(body) or _is_markdown_table(stripped):
         return True
     if not floor:
         return False
-    stripped = body.strip()
     if (
-        (stripped.startswith("|") and stripped.count("|") >= 2)
-        or _CARRY_MD_TABLE_SEP_RE.match(stripped)
-        or _CARRY_MD_HEADING_RE.match(stripped)
+        _CARRY_MD_HEADING_RE.match(stripped)
         or _CARRY_GUIDE_URI_RE.search(stripped)
+        or _CARRY_RESUME_NUDGE_RE.match(stripped)
     ):
         return True
     if len(stripped) < 80 and not _LOCATOR.search(stripped) and _CARRY_FILLER_RE.match(stripped):
@@ -944,6 +990,15 @@ def _knowledge_rows(
             if fenced:
                 continue
             if not stripped:
+                flush()
+                continue
+            if (stripped.startswith("|") and stripped.count("|") >= 2) or (
+                _CARRY_MD_TABLE_SEP_RE.match(stripped)
+            ):
+                # Markdown status tables under a heading collapse into unreadable
+                # pipe-delimited blobs when joined as a paragraph; drop bare table
+                # lines without disturbing adjacent bullets or prose (bullet-wrapped
+                # tables still flow through _emit -> _debris so skipped is counted).
                 flush()
                 continue
             if stripped.startswith(("- ", "* ")):
@@ -2103,7 +2158,17 @@ async def _session_tail(session: Any, *, tool_context: Any | None = None) -> str
     store = store_for(ctx)
     marker = session._transcript.latest_entry("compaction")
     memory_hint = ""
-    if enabled["capture"] and marker is not None:
+    # Mirror Session._begin_memory_capture's suppression gate: skipped sessions
+    # (subagent, agent-shell, temporary, harness-import) intentionally leave no
+    # capture watermark, so without this guard recovery would fire on the next
+    # turn and capture their transcript into durable memory anyway. Offload the
+    # sidecar reads via to_thread alongside hint() to keep the event loop clear.
+    session_dir = getattr(session._transcript, "directory", None)
+    if (
+        enabled["capture"]
+        and marker is not None
+        and not await asyncio.to_thread(auto_capture_skipped, session_dir)
+    ):
         memory_hint = await asyncio.to_thread(hint, store, marker.id)
         if not memory_hint and getattr(session, "_memory_terminal", None) == (marker.id, "failed"):
             memory_hint = (

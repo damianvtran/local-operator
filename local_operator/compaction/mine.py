@@ -152,8 +152,8 @@ _LOCATOR = re.compile(LOCATOR_PATTERN)
 #: states one. Deliberately conservative: a false positive spends carry budget
 #: on prose, which is the tier the eviction policy exists to shed first.
 _DECISION_CUE = re.compile(
-    r"\b(decided|decision|we(?:'ll| will| should| must)|i(?:'ll| will)|going with|"
-    r"instead of|do not|don't|never|must not|avoid|constraint|blocker|blocked|"
+    r"\b(decided|decision|we(?:['’]ll| will| should| must)|i(?:['’]ll| will)|going with|"
+    r"instead of|do not|don['’]t|never|must not|avoid|constraint|blocker|blocked|"
     r"in flight|in-progress|next step|open question|hold off|deferred)\b",
     re.IGNORECASE,
 )
@@ -161,17 +161,22 @@ _DECISION_CUE = re.compile(
 #: pure immediate tool narration ("I'll check the logs") from real commitments
 #: ("I'll check the build — do not merge yet").
 _STRONG_DECISION_CUE = re.compile(
-    r"\b(decided|decision|we(?:'ll| will| should| must)|going with|"
-    r"instead of|do not|don't|never|must not|avoid|constraint|blocker|blocked|"
+    r"\b(decided|decision|we(?:['’]ll| will| should| must)|going with|"
+    r"instead of|do not|don['’]t|never|must not|avoid|constraint|blocker|blocked|"
     r"in flight|in-progress|next step|open question|hold off|deferred)\b",
     re.IGNORECASE,
 )
-#: First-person immediate tool/inspection narration: rejected as a decision
-#: unless another non-``I'll``/``I will`` decision cue also matches the line.
+#: First-person immediate tool/inspection/continuation narration (accepting both
+#: ASCII and typographic apostrophes): rejected as a decision unless another
+#: non-``I'll``/``I will`` decision cue also matches the line.
 _NARRATION_RE = re.compile(
-    r"^(?:[-*+]\s+)?(?:now\s+)?(?:i(?:'ll| will)|let me|i'm going to)\s+"
+    r"^(?:[-*+]\s+)?(?:now\s+)?(?:"
+    r"(?:i(?:['’]ll| will)|let me|i['’]m going to)\s+"
     r"(?:check|read|run|inspect|look|search|open|grep|verify|test|start|spawn|wait|"
-    r"list|pull|fetch|print|query|scan|trace|review|update|edit|re-run|retry|take a look)\b",
+    r"list|pull|fetch|print|query|scan|trace|review|update|edit|re-run|retry|take a look|"
+    r"continue|relay|pursue|compare|proceed|follow|monitor|watch)"
+    r"|i['’]m\s+(?:continuing|keeping a watch|covering|monitoring|watching)"
+    r")\b",
     re.IGNORECASE,
 )
 #: Structural markdown lines skipped when mining asks/decisions.
