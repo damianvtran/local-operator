@@ -5652,9 +5652,13 @@ class DesktopSessionBridge:
     ) -> dict[str, Any]:
         """Serve one condensed page via ``session.condensed_reader.read_condensed_page``.
 
-        Schedules background v9 index refresh whenever the read took the cold
+        Schedules background index refresh whenever the read took the cold
         streaming fallback or an append-prefix hybrid; ``transcript_index``
-        automatically defers that refresh past any active ``hold_paint``.
+        automatically defers that refresh past any active ``hold_paint``. When
+        ``journal_order`` is requested and the cold read returns ``building``,
+        routes served entries, collapsed-segment ``span_start_id``s, and extra
+        ``order_ids`` through :meth:`_schedule_order_correction` so SSE clients
+        receive ``journal_order_ready`` once the index lands.
         """
         remote = self.remote
         if remote is not None and getattr(remote, "is_cold", False):
@@ -5684,8 +5688,6 @@ class DesktopSessionBridge:
             opening_cut.source_is_plain = result.source_is_plain
             opening_cut.signature = result.source_signature
             opening_cut.archive_generation = result.archive_generation
-        if result.needs_index_refresh:
-            transcript_index.start_refresh(self.root, self.session_id)
         answer: dict[str, Any] = {
             "entries": result.entries,
             "has_more": result.has_more,
@@ -5700,14 +5702,52 @@ class DesktopSessionBridge:
             answer["runs"] = []
             answer["runs_state"] = "ready" if result.condensed_state == "indexed" else "building"
             answer["head_cut"] = False
+        scheduled_correction = False
         if journal_order:
-            answer["journal_order_state"] = result.journal_order_state or "building"
+            state = result.journal_order_state or "building"
+            answer["journal_order_state"] = state
             if result.journal_generation is not None:
                 answer["journal_generation"] = result.journal_generation
             if result.journal_ordinals is not None:
                 answer["journal_ordinals"] = result.journal_ordinals
             if result.journal_missing_ids is not None:
                 answer["journal_missing_ids"] = result.journal_missing_ids
+            if state == "building":
+                if result.source_absent:
+                    # A draft session with no transcript yet has no index to
+                    # build; match raw ``history()`` by skipping correction so
+                    # an empty open cannot loop on ``reconcile: True``.
+                    answer["journal_order_state"] = "unavailable"
+                else:
+                    # Cold condensed pages arrive without ``journal_seq`` on
+                    # entries or ``first_seq`` on collapsed segments. Queue
+                    # both served entries and every segment's ``span_start_id``
+                    # (plus any requested ``order_ids``) on the same coalesced
+                    # correction path raw ``_journal_page`` uses, so SSE
+                    # clients receive ``journal_order_ready`` once the
+                    # background refresh lands instead of staying stuck in
+                    # ``building``.
+                    extra_ids: list[str] = [
+                        seg["span_start_id"]
+                        for seg in result.collapsed_segments
+                        if isinstance(seg, Mapping)
+                        and isinstance(seg.get("span_start_id"), str)
+                        and seg["span_start_id"]
+                    ]
+                    if order_ids:
+                        extra_ids.extend(id_ for id_ in order_ids if isinstance(id_, str) and id_)
+                    scheduled_correction = self._schedule_order_correction(
+                        answer,
+                        source=result.source_signature,
+                        extra_ids=extra_ids,
+                    )
+        # Warm the index when the reader requested a refresh and no
+        # ``_order_correction`` flight already owns it (e.g. ``journal_order``
+        # is False, an append-prefix hybrid already answered ``ready``, or an
+        # overflow cleared ``_order_pending`` and asked the client to
+        # reconcile).
+        if result.needs_index_refresh and not scheduled_correction and not self._closing:
+            transcript_index.start_refresh(self.root, self.session_id)
         if result.inline_ui is not None:
             answer["inline_ui"] = result.inline_ui
         return answer
@@ -6907,22 +6947,48 @@ class DesktopSessionBridge:
         the resident scan once a projection has served the page. This one keeps
         its own policy for what a page with no provable source answers.
         """
-        from local_operator.session import transcript_index
-
         ids = list(dict.fromkeys(ids))
         sources = [page.source_signature for page in pages]
         source = sources[0] if sources and all(s == sources[0] for s in sources) else None
         if self._apply_journal_order(answer, source, ids):
             return answer
+        self._schedule_order_correction(answer, source=source, extra_ids=ids)
+        return answer
+
+    def _schedule_order_correction(
+        self,
+        answer: dict[str, Any],
+        *,
+        source: tuple[int, int, float] | None,
+        extra_ids: Sequence[str],
+    ) -> bool:
+        """Set fallback ``journal_order_state`` and arm coalesced correction.
+
+        Shared by raw :meth:`_journal_page` and condensed
+        :meth:`_condensed_history` when a page cannot carry final coordinates
+        on the first response. Sets ``journal_order_state`` to ``"building"``
+        when ``source`` proves what was read or ``"unavailable"`` otherwise,
+        queues served entries plus ``extra_ids`` under that witness, enforces
+        the 4096-entry overflow bound, and starts the singleflight
+        ``_order_correction`` task unless the bridge is already closing.
+
+        Returns ``True`` when ``_order_correction`` owns the background refresh
+        (newly started or already in flight), and ``False`` when no correction
+        task was armed (closing or overflowed to ``reconcile: True``).
+        """
+        from local_operator.session import transcript_index
+
         answer["journal_order_state"] = "building" if source is not None else "unavailable"
+        if self._closing:
+            return False
         for row in answer["entries"]:
             self._order_pending[row["id"]] = (self._order_descriptor(row), source)
-        for id_ in ids:
+        for id_ in dict.fromkeys(extra_ids):
             self._order_pending.setdefault(id_, ({"id": id_}, source))
         if len(self._order_pending) > 4096:
             self._order_pending.clear()
             self.publish("event", {"type": JOURNAL_ORDER_EVENT, "reconcile": True})
-            return answer
+            return False
         if self._order_correction is None or self._order_correction.done():
 
             async def correct() -> None:
@@ -6978,7 +7044,7 @@ class DesktopSessionBridge:
                         self.publish("event", {"type": JOURNAL_ORDER_EVENT, "reconcile": True})
 
             self._order_correction = asyncio.create_task(correct())
-        return answer
+        return True
 
     async def _companion_order_correction(self) -> bool:
         """Publish the pending journal-order coordinates from the companion.
