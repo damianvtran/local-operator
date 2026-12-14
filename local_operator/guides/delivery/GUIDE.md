@@ -12,8 +12,12 @@ adopted, even if older roles say otherwise. Never relax required validation.
 
 ## Allocate once, inspect narrowly
 
-- Own routine choices in your scope, not shared resources or peers' decisions.
-  Escalate security/access, destructive actions, preferences and scope changes.
+- A top-session manager is the authorized release owner in your approved scope
+  (not shared resources or peers' decisions): own reversible implementation,
+  test leases, library/layout/lane choices, protected merges, CI/IaC applies,
+  rollouts, and verified signed-in profiles end-to-end (no per-step asks;
+  report real API/policy refusals). Escalate unapproved destructive/irreversible
+  actions, new trust boundaries, preferences, or material scope changes.
   Authorization to fix is not authorization to delete.
 - Give each slice one owner (stable session ID), scope, acceptance criteria and
   a durable receipt (project or linked task/PR). Address the owner directly; no
@@ -33,10 +37,7 @@ adopted, even if older roles say otherwise. Never relax required validation.
 
 ## Delegate so the child can land
 
-Briefs name file:line, failure and acceptance check; do not delegate rediscovery.
-Coder children edit within ~10 calls; after ~40 without an edit, return the
-blocker. A repeat "explored, nothing landed" needs a smaller brief after checking
-for a harness cut-off.
+Briefs name file:line, failure and acceptance check; no rediscovery. Coders edit within ~10 calls (return blocker after ~40); repeat "explored, nothing landed" gets a smaller brief after checking harness cut-off.
 
 Your lane's review/QA/design/UX are `task` subagents, on mesh nodes too; when
 to `spawn` a session instead, and tier refusals: `guide://sessions`.
@@ -64,7 +65,8 @@ Harness browser only. Follow AGENTS.md for HOME/config isolation, stripping
 
 **Budget costly evidence.** A native, simulator, device or hosted E2E lane gets
 3 failed-or-cancelled attempts OR 6 h from first dispatch (local-operator-mobile
-PR #156: 36 failures, 118 min median cadence); harness-lost attempts count.
+PR #156: 36 failures, 118 min median cadence); harness-lost attempts count, but
+distinct verified root-cause build/config fixes (e.g. OOM, missing var) do not.
 Spent, stop and escalate with each option's consequence: merge on unit/contract
 tests plus manual device QA; split the harness out; drop the row; or extend by a
 stated amount for a stated reason. No new mechanism or retry meanwhile. A lane
@@ -203,13 +205,9 @@ never waives correctness, security or regression risk.
   tests/docs/CI/comments alone need delta code review, no QA/design/UX round
   unless they affect that surface. `tests/` is product here, never harness-only.
   Re-test prior FAIL and changed surfaces; mark others `retained (<sha>)`.
-- **Hygiene.** Rounds only on pushed heads; one comment per stream per round; no
-  `re-pin`/`addendum` comments. Amend your own round (`gh api -X PATCH`) only
-  for provenance/typos, before any remediation reply; never change `Scope:`.
-- **Tone.** Collaborative: problem, evidence, suggested fix. Disagree once, with
-  evidence, then settle.
-- **Stop.** Past 3 waves or ~2x review-driven diff growth, split follow-on scope
-  into another PR; never an open BLOCKER/MAJOR.
+- **Hygiene.** Pushed heads only; one comment/stream/round; no `re-pin`/`addendum`. Amend own round (`gh api -X PATCH`) only for provenance/typos pre-remediation; never alter `Scope:`.
+- **Tone.** Problem, evidence, fix; disagree once with evidence, then settle.
+- **Stop.** Past 3 waves or ~2x review diff growth, split follow-on PR; never an open BLOCKER/MAJOR.
 
 ## Model provenance
 

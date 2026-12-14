@@ -643,6 +643,31 @@ def test_team_manager_preamble_carries_domain_expert_autonomy_and_zero_offload()
     assert "passive-click confirmations" in preamble
     assert "naming apps/service accounts/owners" in preamble
     assert "legwork/manual QA" in preamble
+    assert "authorized release owner" in preamble
+    assert "no per-step asks" in preamble
+
+
+def test_system_md_release_ownership_and_irreversible_scope_ride_ask_arm_only() -> None:
+    """Concrete destructive examples, narrow trust-boundary phrasing, and
+    end-to-end reversible delivery guidance stay inside ``{{#if has_ask}}`` so
+    child subagents (``no_ask``) pay 0 extra wire bytes."""
+    top = " ".join(render_template("system.md", {"has_ask": True, "no_ask": False}).split())
+    for phrase in (
+        "(delete, stateful replace, pay, external submit)",
+        "(a missing credential, a new trust boundary)",
+        "An authorized ship, deploy, migration, or cleanup covers its reversible in-model steps",
+        "no per-step asks; stop only for unapproved destructive steps or real API/policy refusals",
+    ):
+        assert phrase in top
+
+    child = " ".join(render_template("system.md", {"has_ask": False, "no_ask": True}).split())
+    for phrase in (
+        "(delete, stateful replace, pay, external submit)",
+        "(a missing credential, a new trust boundary)",
+        "An authorized ship, deploy, migration, or cleanup covers its reversible in-model steps",
+        "no per-step asks",
+    ):
+        assert phrase not in child
 
 
 def test_compaction_summary_renders_optional_sections() -> None:

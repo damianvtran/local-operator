@@ -535,6 +535,23 @@ def test_system_tools_guide_agrees_with_the_console_guide_on_approval() -> None:
     assert "ask first, then relay the password by `secret_ref`" in console
 
 
+def test_system_tools_guide_allows_ephemeral_checksum_verified_scratchpad_binaries() -> None:
+    """Ephemeral, checksum-verified standalone CLI binaries unpacked into
+    ``$LOCAL_OPERATOR_SCRATCHPAD`` make zero persistent machine change and need
+    no ``ask``, while persistent installs still require explicit approval and
+    separate browser engines stay banned."""
+    resolver = make_guide_resolver({guide.name: guide for guide in discover_guides()})
+    body = resolver("guide://system-tools")
+    assert body is not None
+    flat = " ".join(body.split())
+    assert "Never install anything silently" in flat
+    assert "$LOCAL_OPERATOR_SCRATCHPAD" in flat
+    assert "shasum -a 256 --check" in flat
+    assert "sha256sum -c" in flat
+    assert "no browser engine (never Playwright/Chromium)" in flat
+    assert "makes zero persistent change to the machine and does not need approval" in flat
+
+
 def test_installing_a_missing_tool_is_reachable_from_the_console_surfaces() -> None:
     """The install playbook has to be reachable from the surfaces that lead to it.
 
