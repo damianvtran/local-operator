@@ -41,7 +41,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -1282,6 +1282,17 @@ def _is_routing_chrome(payload: dict[str, Any], text: str) -> bool:
     )
 
 
+def _routing_user(transcript: Any) -> Any:
+    """Look behind a notice for the actual task owner, even before the anchor."""
+    from local_operator.session.transcript import user_entries_newest_first
+
+    for entry in user_entries_newest_first(transcript):
+        payload = entry.payload
+        if not _is_routing_chrome(payload, _payload_user_text(payload)):
+            return entry
+    return None
+
+
 def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
     """Resolve advisory ownership without changing the transcript's raw user index."""
     if indexed_user is None:
@@ -1293,16 +1304,10 @@ def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
         # The latest raw user row can be a durable continuation or notice. Look
         # behind it, not just at the last cached owner: a real user can have arrived
         # between provider steps before this chrome was appended.
-        from local_operator.session.transcript import entries_newest_first
-
-        for entry in entries_newest_first(transcript):
-            payload = getattr(entry, "payload", None) or {}
-            if getattr(entry, "type", None) == "message" and payload.get("role") == "user":
-                if not _is_routing_chrome(payload, _payload_user_text(payload)):
-                    return entry.id
+        owner = _routing_user(transcript)
+        return owner.id if owner is not None else None
     except Exception:  # noqa: BLE001 — a malformed journal falls back to the indexed identity
         return indexed_user.id
-    return None
 
 
 def _image_routing_context(transcript: Any) -> str | None:
@@ -1316,12 +1321,10 @@ def _image_routing_context(transcript: Any) -> str | None:
     """
     try:
         users = []
-        from local_operator.session.transcript import entries_newest_first
+        from local_operator.session.transcript import user_entries_newest_first
 
-        for entry in entries_newest_first(transcript):
-            payload = getattr(entry, "payload", None) or {}
-            if getattr(entry, "type", None) != "message" or payload.get("role") != "user":
-                continue
+        for entry in user_entries_newest_first(transcript):
+            payload = entry.payload
             text = _payload_user_text(payload)
             if is_harness_notice_row(payload) or is_harness_chrome(text):
                 continue
@@ -1373,25 +1376,30 @@ def _latest_user_query(transcript: Any) -> str:
         indexed = hasattr(transcript, "latest_user_entry")
         if indexed:
             newest_user = transcript.latest_user_entry()
-            candidates: Any = [transcript.latest_entry("compaction"), newest_user]
+            compaction = transcript.latest_entry("compaction")
             newest_payload = getattr(newest_user, "payload", None) or {}
             if newest_user is not None and _is_routing_chrome(
                 newest_payload, _payload_user_text(newest_payload)
             ):
-                # The indexed path names ONE user row, so a notice OR a chrome
-                # prompt there would end the scan with nothing to select on.
-                # Fall back to the journal and walk back to the newest row the
-                # operator wrote.
-                candidates = transcript.entries()
-            entries = [entry for entry in candidates if entry is not None]
-        else:
-            entries = transcript.entries()
+                # The old chrome fallback walked the whole journal for BOTH
+                # the newest real user and the newest nonempty summary. A blank
+                # marker can expose an older summary, so retain that lazy walk.
+                if compaction is None or not str(compaction.payload.get("summary", "")).strip():
+                    from local_operator.session.transcript import entries_newest_first
+
+                    return _query_from_newest(entries_newest_first(transcript), indexed=True)
+                newest_user = _routing_user(transcript)
+            return _query_from_newest((newest_user, compaction), indexed=True)
+        return _query_from_newest(reversed(transcript.entries()), indexed=False)
     except Exception:  # noqa: BLE001 — degradation is the contract
         return ""
+
+
+def _query_from_newest(entries: Iterable[Any], *, indexed: bool) -> str:
     user_text = ""
     found_user = False
     summary = ""
-    for entry in reversed(entries):
+    for entry in entries:
         entry_type = getattr(entry, "type", None)
         payload = getattr(entry, "payload", None) or {}
         if not summary and entry_type == "compaction":
