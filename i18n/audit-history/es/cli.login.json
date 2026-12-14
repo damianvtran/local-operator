@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "cli.login",
+  "history_sha256": "196fec628c577ca40229af30ce3855dfca9359bbf9bcfe3f99ed1008aebc95e1",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "cli.login",
+      "source_sha256": "2a9759bdcad65765ba7615470469cfe5f1e1a282ec83197c0af2d17a6bdab283",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of es/cli.login (7 new keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, 0 blocker/major, 1 minor (AUD-es-1 phrasing polish in unavailable_build)."
+    }
+  ]
+}

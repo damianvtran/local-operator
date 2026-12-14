@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "tui.app",
-  "history_sha256": "69f27fe8cb0fd4a11f9288a9575a382f5ffb37f52245c755cf103a695e6521de",
+  "history_sha256": "f0b276497379ec42e52ef9c230dd184805dcd919fcb7e2de67a977397efa78e0",
   "entries": [
     {
       "locale": "hi",
@@ -148,6 +148,29 @@
       "round": "tr1-binding",
       "evidence": "i18n/audits/evidence/hi/tui.app/tr1-binding/record.json",
       "note": "tr1-binding: evidence binding of the passed PR #4508 audit row(s) tr1 (auditor session(s) 3c9b77a26ab4); same audit, same verdict, re-appended so the cg1 byte pin moves to a committed record. Source 44dc6cf98063b8f95afec332e3ec08fa3ce4e3876a126c01ea65f40c3975a584 and target 17f80be3cf4ed47e67c7848cbf6e7577b4652f354cbe80170eecdb585e4505e0 recomputed from the shipped files at fc8bbf20939f. Evidence: i18n/audits/evidence/hi/tui.app/tr1-binding/record.json"
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.app",
+      "source_sha256": "599d15a9cd71d1dbf8169f16d26c1f869b07f3c05c644a967d777bb6fa9e117a",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of hi/tui.app (23 added keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, not_chat_config fits 63/74 cells, 0 findings."
     }
   ]
 }

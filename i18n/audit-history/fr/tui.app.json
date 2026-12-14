@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "tui.app",
-  "history_sha256": "97fe5e85cc3e2ed4f1fd429a57a961d7d1f0a965bc0f863551838b8b812c5fb9",
+  "history_sha256": "15d12484fca09d35e3a9633b86ab6b069c046bef0b89226ce8217b8fe8476cc6",
   "entries": [
     {
       "locale": "fr",
@@ -110,6 +110,29 @@
       "note": "tr1: independent i18n-auditor 877b8e089118 (anthropic/claude-opus-5-5, no fallback observed) of translator 17b81fee8ed1 input sha256 0593719b684d5b1c1b1174b5004d07ea9bf4e3e2b6e03488dab7e60af074483a: clean for tui.app (0 blocker, 0 major, 0 minor, 0 nit). Keys: settings team facts / start-picker team detail added at c3ba6a516c6a. Record i18n/audits/evidence/fr/tui.app/tr1/record.json. Native-speaker review and rendered-frame certification not claimed.",
       "evidence": "i18n/audits/evidence/fr/tui.app/tr1/record.json",
       "round": "tr1"
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.app",
+      "source_sha256": "599d15a9cd71d1dbf8169f16d26c1f869b07f3c05c644a967d777bb6fa9e117a",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of fr/tui.app (23 added keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, 0 blocker/major, 1 minor (AUD-fr-1 intransitive 'pour récupérer' in boot_failed_cta); not_chat_config fits 70/74 cells."
     }
   ]
 }

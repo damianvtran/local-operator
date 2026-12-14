@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "cli.login",
+  "history_sha256": "dbd0a4ee7c3929db5f301ea27ed1d7e81484ad147eea83590a2685f083bf8636",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "cli.login",
+      "source_sha256": "2a9759bdcad65765ba7615470469cfe5f1e1a282ec83197c0af2d17a6bdab283",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of hi/cli.login (7 new keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, polite register/danda/nuktas exact, 0 findings."
+    }
+  ]
+}

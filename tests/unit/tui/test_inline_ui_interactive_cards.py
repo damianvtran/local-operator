@@ -70,7 +70,11 @@ def test_actions_card_accepts_all_allowlisted_targets_and_prompts() -> None:
 @pytest.mark.parametrize(
     "bad_card",
     [
-        {"type": "actions", "title": "Bad target", "items": [{"label": "Evil", "target": "https://x"}]},
+        {
+            "type": "actions",
+            "title": "Bad target",
+            "items": [{"label": "Evil", "target": "https://x"}],
+        },
         {
             "type": "actions",
             "title": "Extra top field",
@@ -196,6 +200,54 @@ def test_preferences_card_validates_all_field_kinds_and_lowers_to_terminal() -> 
         },
         {
             "type": "preferences",
+            "title": "Duplicate id with whitespace",
+            "fields": [
+                {"id": "x", "label": "A", "kind": "text"},
+                {"id": " x ", "label": "B", "kind": "text"},
+            ],
+        },
+        {
+            "type": "preferences",
+            "title": "Duplicate single options",
+            "fields": [
+                {"id": "a", "label": "A", "kind": "single", "options": ["One", "One"]},
+            ],
+        },
+        {
+            "type": "preferences",
+            "title": "Duplicate trimmed multi options",
+            "fields": [
+                {"id": "a", "label": "A", "kind": "multi", "options": ["One", " One "]},
+            ],
+        },
+        {
+            "type": "preferences",
+            "title": "Duplicate multi defaults",
+            "fields": [
+                {
+                    "id": "a",
+                    "label": "A",
+                    "kind": "multi",
+                    "options": ["One", "Two"],
+                    "default": ["One", "One"],
+                }
+            ],
+        },
+        {
+            "type": "preferences",
+            "title": "Oversized multi defaults",
+            "fields": [
+                {
+                    "id": "a",
+                    "label": "A",
+                    "kind": "multi",
+                    "options": ["One", "Two"],
+                    "default": ["One", "Two", "One"],
+                }
+            ],
+        },
+        {
+            "type": "preferences",
             "title": "Too many fields",
             "fields": [{"id": f"f{i}", "label": f"F{i}", "kind": "text"} for i in range(7)],
         },
@@ -203,4 +255,31 @@ def test_preferences_card_validates_all_field_kinds_and_lowers_to_terminal() -> 
 )
 def test_preferences_card_rejects_malformed_shapes(bad_card: dict[str, Any]) -> None:
     projected = _project(_fence(bad_card))
+    assert "inline_ui" not in projected
+
+
+@pytest.mark.parametrize(
+    "reserved_id",
+    [
+        "__proto__",
+        "constructor",
+        "prototype",
+        "toString",
+        "valueOf",
+        "hasOwnProperty",
+        "__defineGetter__",
+        "__defineSetter__",
+        "__lookupGetter__",
+        "__lookupSetter__",
+        " __proto__ ",
+        " constructor ",
+    ],
+)
+def test_preferences_card_rejects_reserved_js_prototype_field_ids(reserved_id: str) -> None:
+    card = {
+        "type": "preferences",
+        "title": "Prototype collision",
+        "fields": [{"id": reserved_id, "label": "Injected", "kind": "text"}],
+    }
+    projected = _project(_fence(card))
     assert "inline_ui" not in projected

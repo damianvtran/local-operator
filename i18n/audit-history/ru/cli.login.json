@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "cli.login",
+  "history_sha256": "ac8c7066cd20080a889dd3b0e5a000c3d82aad4dde686f8304a9da02ae80f996",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "cli.login",
+      "source_sha256": "2a9759bdcad65765ba7615470469cfe5f1e1a282ec83197c0af2d17a6bdab283",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of ru/cli.login (7 new keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, ё/quotes exact, 0 blocker/major, 1 minor (AUD-ru-1 'входа у провайдеров' in unavailable_build)."
+    }
+  ]
+}

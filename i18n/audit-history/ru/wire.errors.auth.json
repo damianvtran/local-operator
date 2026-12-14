@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.errors.auth",
+  "history_sha256": "199bf01f4d8bb79c5099753f58ecf04b0423b17fb0ddc76548bbbc728314fc91",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "wire.errors.auth",
+      "source_sha256": "b684f0815f239f834041ca8572e96cc643946a1eb7a365f4283e58e5c4771e20",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of ru/wire.errors.auth (1 added, 3 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, ё exact, 0 findings."
+    }
+  ]
+}

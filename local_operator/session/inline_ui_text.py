@@ -37,6 +37,23 @@ _SHORT_OPENER = re.compile(r"( {0,3})(`{1,2}|~{1,2})")
 _CATEGORY_TYPES = ("bar", "line", "pie", "histogram")
 _GRID_TYPES = ("table", "spreadsheet", "heatmap")
 _PREFERENCE_KINDS = ("text", "single", "multi")
+# Reject JS Object.prototype and legacy accessor property names as preference
+# field IDs so the desktop renderer (which stores answers on plain objects)
+# cannot suffer prototype collisions or shadow inherited properties.
+_RESERVED_PREFERENCE_IDS = frozenset(
+    {
+        "__proto__",
+        "constructor",
+        "prototype",
+        "toString",
+        "valueOf",
+        "hasOwnProperty",
+        "__defineGetter__",
+        "__defineSetter__",
+        "__lookupGetter__",
+        "__lookupSetter__",
+    }
+)
 # Closed allowlist of desktop navigation targets synchronized with
 # local-operator-ui (inline-ui-parts.ts). Unknown targets are rejected so a
 # card can never invent arbitrary URLs or routes.
@@ -78,7 +95,11 @@ def _label(value: object) -> TypeGuard[str]:
 
 
 def _short_label(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and _utf16_length(value) <= _MAX_SHORT_TEXT and bool(value.strip())
+    return (
+        isinstance(value, str)
+        and _utf16_length(value) <= _MAX_SHORT_TEXT
+        and bool(value.strip())
+    )
 
 
 def _number(value: object) -> TypeGuard[int | float]:
@@ -296,14 +317,15 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
         field_id = raw.get("id")
         label = raw.get("label")
         kind = raw.get("kind")
-        if (
-            not _short_label(field_id)
-            or field_id in seen_ids
-            or not _label(label)
-            or kind not in _PREFERENCE_KINDS
-        ):
+        if not _short_label(field_id) or not _label(label) or kind not in _PREFERENCE_KINDS:
             return None
-        seen_ids.add(field_id)
+        # Normalize before checking uniqueness and JS prototype collisions so
+        # whitespace-padded IDs (which the desktop decoder trims) cannot slip
+        # past either guard.
+        normalized_id = field_id.strip()
+        if normalized_id in _RESERVED_PREFERENCE_IDS or normalized_id in seen_ids:
+            return None
+        seen_ids.add(normalized_id)
         entry: dict[str, Any] = {"id": field_id, "label": label, "kind": kind}
         if kind == "text":
             if set(raw) - {"id", "label", "kind", "placeholder", "default"}:
@@ -330,16 +352,27 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
                 or not all(map(_label, options))
             ):
                 return None
+            # Reject duplicate options (including whitespace-only variants) to
+            # match the desktop renderer's strict unique-option check.
+            normalized_options = [option.strip() for option in options]
+            if len(set(normalized_options)) != len(options):
+                return None
+            option_set = set(options)
             entry["options"] = list(options)
             if "default" in raw:
                 default = raw["default"]
                 if kind == "single":
-                    if not isinstance(default, str) or default not in options:
+                    if not isinstance(default, str) or default not in option_set:
                         return None
                     entry["default"] = default
                 else:
-                    if not isinstance(default, list) or not all(
-                        isinstance(choice, str) and choice in options for choice in default
+                    if (
+                        not isinstance(default, list)
+                        or len(default) > len(options)
+                        or not all(
+                            isinstance(choice, str) and choice in option_set for choice in default
+                        )
+                        or len(set(default)) != len(default)
                     ):
                         return None
                     entry["default"] = list(default)
