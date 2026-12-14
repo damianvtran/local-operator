@@ -528,20 +528,37 @@ def _split_shell_tokens(rest: str) -> list[str]:
         return [_unquote_shell_token(t) for t in _words(rest)]
 
 
+#: Explicit SQL DDL override phrase for multi-turn carry-over (avoids treating
+#: bare prose nouns like ``"before the traffic drop"`` as lifecycle directives
+#: while still recognizing ``"Actually drop the table"`` / ``"drop table"`` /
+#: ``"truncate the table"``).
+_SQL_DDL_OVERRIDE_RE = re.compile(
+    r"\b(?:"
+    r"drop\s+(?:[a-z0-9_]+\s+){0,3}(?:table|database|schema|index|view)"
+    r"|truncate(?:\s+(?:[a-z0-9_]+\s+){0,2}table)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 def prompt_specifies_lifecycle_verb(prompt: str) -> bool:
-    """Return True when ``prompt`` already mentions a reversible or irreversible lifecycle verb.
+    """Return True when ``prompt`` specifies a reversible or UNNEGATED irreversible verb.
 
     Used by multi-turn carry-over so a self-contained Turn 2 (e.g.
     ``"Now stop the EC2 instance, do not terminate it."`` or ``"Actually
-    terminate it"``) is evaluated on its own words rather than inheriting an
-    unrelated verb like ``"Remove"`` from an earlier turn.
+    terminate it"`` or ``"Actually drop the table"``) is evaluated on its own
+    words rather than inheriting an unrelated verb like ``"Remove"`` from an
+    earlier turn — while negated confirmations (``"Do not terminate it,
+    proceed."``, ``"Yes, go ahead, just don't delete it."``) and bare nouns
+    (``"Yes, do it before the traffic drop."``) still return ``False`` so
+    Turn-1 reversible constraints carry over cleanly.
     """
     if not prompt or not prompt.strip():
         return False
     return bool(
         _UI_REVERSIBLE_RE.search(prompt)
-        or _CLOUD_IRREVERSIBLE_VERBS_RE.search(prompt)
-        or _SQL_IRREVERSIBLE_VERBS_RE.search(prompt)
+        or _has_unnegated_irreversible_verb(prompt, _CLOUD_IRREVERSIBLE_VERBS_RE)
+        or _has_unnegated_irreversible_verb(prompt, _SQL_DDL_OVERRIDE_RE)
     )
 
 
