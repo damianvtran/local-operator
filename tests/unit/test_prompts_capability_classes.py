@@ -162,7 +162,7 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
         "only when observable;"
     ) in flat
     assert "cross-check other sources" not in flat
-    # Verify results candidate-comparison, raw-source diff, and visual checks stay gated on workspace.
+    # Verify results candidate-comparison, raw-source diff, and visual checks stay workspace-gated.
     assert (
         "On selection/optimization, compare all viable candidates before committing; "
         "fully diff saved deliverables against raw sources; inspect rendered visuals."

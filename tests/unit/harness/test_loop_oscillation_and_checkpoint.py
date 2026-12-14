@@ -202,7 +202,7 @@ async def test_read_and_non_gui_desktop_helpers_never_trigger_gui_steps_or_oscil
         res = ToolResult(tool_call_id="c1", tool_name=excluded_tool, content=sample_img)
         assert not _is_gui_tool_step([call], [res]), excluded_tool
 
-    # Mixed batch with read PNG + bash -> False; mixed batch with read PNG + desktop_actions -> True.
+    # Mixed batch: read PNG + bash -> False; read PNG + desktop_actions -> True.
     read_call = ToolCall(id="r1", name="read", arguments={"path": "sheet.png"})
     read_res = ToolResult(tool_call_id="r1", tool_name="read", content=sample_img)
     bash_call = ToolCall(id="b1", name="bash", arguments={"command": "ls"})
