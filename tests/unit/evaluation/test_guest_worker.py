@@ -257,10 +257,10 @@ class TestConfigAndSurface:
         assert loaded.provider == "openai"
         assert loaded.model == "gpt-5.4"
         assert loaded.max_usd == 2.5
-        assert loaded.verifier_wall_s == 300.0
-        assert loaded.verifier_max_commands == 3
+        assert loaded.verifier_wall_s == 135.0
+        assert loaded.verifier_max_commands == 5
         assert loaded.verifier_challenge_on_inconclusive is False
-        assert loaded.verifier_reasoning_effort == "medium"
+        assert loaded.verifier_reasoning_effort == "adaptive"
         assert loaded.verifier_rounds == 2
         assert loaded.warm_audit_rounds == 0
         # Explicit verifier_rounds > 0 without explicit completion_verification
@@ -3050,7 +3050,7 @@ class TestMatchedEvaluationHooks:
         )
         assert cfg.verifier_rounds == 1
         assert cfg.completion_verification == "off"
-        assert cfg.verifier_max_commands == 3
+        assert cfg.verifier_max_commands == 5
         assert cfg.verifier_challenge_on_inconclusive is False
         assert cfg.verifier_reasoning_effort is None
         assert cfg.verifier_repair_max_requests == 18
@@ -3070,9 +3070,9 @@ class TestMatchedEvaluationHooks:
         assert fake._subagent_max_requests == 20
         assert len(fake.verify_calls) == 1
         call = fake.verify_calls[0]
-        assert call["limits"].max_commands == 3
+        assert call["limits"].max_commands == 5
         assert call["limits"].local_tool_allowance == 0
-        assert call["limits"].max_requests == 5
+        assert call["limits"].max_requests == 7
         assert call["reasoning_effort"] is None
         # ONE repair pass ran, NO second verifier inspection, Round-1 FAIL retained honestly.
         assert len(fake.prompts) == 2
@@ -3273,6 +3273,8 @@ class TestMatchedEvaluationHooks:
         assert cfg_inherit.verifier_reasoning_effort is None
         cfg_medium = _base_config(tmp_path, verifier_reasoning_effort="medium")
         assert cfg_medium.verifier_reasoning_effort == "medium"
+        cfg_adaptive = _base_config(tmp_path, verifier_reasoning_effort=" ADAPTIVE ")
+        assert cfg_adaptive.verifier_reasoning_effort == "adaptive"
         kickoff = build_kickoff_prompt(cfg_inherit)
         assert "hub, jobs" not in kickoff
         assert "agent, team" not in kickoff
@@ -3527,7 +3529,9 @@ class TestMatchedEvaluationHooks:
         assert cfg_defaults.warm_audit_rounds == 0
         assert cfg_defaults.verifier_rounds == 0
         assert cfg_defaults.completion_verification == "auto"
-        assert cfg_defaults.verifier_reasoning_effort == "medium"
+        assert cfg_defaults.verifier_reasoning_effort == "adaptive"
+        assert cfg_defaults.verifier_max_commands == 5
+        assert cfg_defaults.verifier_wall_s == 135.0
         assert cfg_defaults.warm_audit_only_on_caveats is False
         assert cfg_defaults.warm_audit_require_tool_check is True
         assert cfg_defaults.warm_audit_max_requests == 14
@@ -5971,12 +5975,12 @@ class TestMatchedEvaluationHooks:
             "on",
         ]
         assert [c.verifier_reasoning_effort for c in seen_configs] == [
-            "medium",
-            "medium",
+            "adaptive",
+            "adaptive",
             "high",
             None,
-            "medium",
-            "medium",
+            "adaptive",
+            "adaptive",
         ]
 
         # Config-level model validator also guards warm_audit_rounds > 0 unless opted in.
@@ -6161,6 +6165,10 @@ class TestMatchedEvaluationHooks:
                     "wall_s": 14.2,
                     "repair_attempted": True,
                     "repair_cache_read_share": 0.9412,
+                    "challenge_kind": "fail_repair",
+                    "critic_effort_resolved": "inherit",
+                    "unverified_check_attempted": False,
+                    "unverified_check_requests": 0,
                     "ledger_mutation_count": 4,
                     "todo_calls": 2,
                 }
@@ -6168,6 +6176,11 @@ class TestMatchedEvaluationHooks:
             "repair_attempted": True,
             "repair_budget_hit": False,
             "repair_cache_read_share": 0.9412,
+            "unverified_check_attempted": False,
+            "unverified_check_budget_hit": False,
+            "unverified_check_requests": 0,
+            "challenge_kinds": ["fail_repair"],
+            "critic_efforts": ["inherit"],
             "artifact_ledger_mutation_count": 4,
             "todo_calls": 2,
         }
@@ -6198,7 +6211,7 @@ class TestMatchedEvaluationHooks:
         assert len(seen_specs) == 1
         spec = seen_specs[0]
         assert spec.completion_verification == "auto"
-        assert spec.completion_verification_effort == "medium"
+        assert spec.completion_verification_effort == "adaptive"
         assert callable(spec.completion_screenshot_provider)
         assert callable(captured_context.get("remaining_wall_s_provider"))
         assert callable(captured_context.get("remaining_usd_provider"))
@@ -6210,7 +6223,7 @@ class TestMatchedEvaluationHooks:
         assert isinstance(lazy_shot, ImageContent)
         assert screen_captures == before_lazy + 1
 
-        # Verify structured Gen 9 telemetry persisted to outcome.json.
+        # Verify structured Gen 9 + Gen 10 telemetry persisted to outcome.json.
         persisted = json.loads((tmp_path / "out_tel" / "outcome.json").read_text(encoding="utf-8"))
         for target in (outcome, persisted):
             assert target["completion_verification_mode"] == "auto"
@@ -6221,7 +6234,171 @@ class TestMatchedEvaluationHooks:
             assert target["completion_verification_repair_cache_read_share"] == pytest.approx(
                 0.9412
             )
+            assert target["completion_verification_unverified_check_attempted"] is False
+            assert target["completion_verification_unverified_check_requests"] == 0
+            assert target["completion_verification_unverified_check_cache_read_share"] is None
+            assert target["completion_verification_challenge_kinds"] == ["fail_repair"]
+            assert target["completion_verification_critic_efforts"] == ["inherit"]
             assert target["artifact_ledger_mutation_count"] == 4
             assert target["todo_calls"] == 2
             assert target["warm_audit_rounds_completed"] == 0
             assert target["verifier_verdicts"] == []
+
+    @pytest.mark.asyncio
+    async def test_gen10_unverified_check_telemetry_and_budget_hit_in_outcome(
+        self, tmp_path: Path
+    ) -> None:
+        """Gen 10 unverified-check telemetry fields surface cleanly in ``outcome.json``
+        and ``unverified_check_budget_hit`` yields ``status='completed'`` with
+        ``terminal_reason='unverified-check-request-budget'``."""
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Stopped at unverified check cap.")],
+                stop_reason="budget_cap",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=on_prompt)
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "effort": "adaptive",
+            "triggered": True,
+            "verdicts": [
+                {
+                    "round": 1,
+                    "status": "INCONCLUSIVE",
+                    "summary": "UNVERIFIED: Check Slack channel",
+                    "challenge_kind": "inconclusive_verify",
+                    "critic_effort_resolved": "medium",
+                    "repair_attempted": False,
+                    "unverified_check_attempted": True,
+                    "unverified_check_requests": 8,
+                    "unverified_check_budget_hit": True,
+                    "unverified_check_cache_read_share": 0.9615,
+                }
+            ],
+            "repair_attempted": False,
+            "repair_budget_hit": False,
+            "repair_cache_read_share": None,
+            "unverified_check_attempted": True,
+            "unverified_check_budget_hit": True,
+            "unverified_check_requests": 8,
+            "unverified_check_cache_read_share": 0.9615,
+            "challenge_kinds": ["inconclusive_verify"],
+            "critic_efforts": ["medium"],
+            "artifact_ledger_mutation_count": 3,
+            "todo_calls": 0,
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Verify Slack post",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g10_unv"),
+                "config_dir": str(tmp_path / "cfg_g10_unv"),
+                "wall_s": 600.0,
+            }
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener)
+        persisted = json.loads(
+            (tmp_path / "out_g10_unv" / "outcome.json").read_text(encoding="utf-8")
+        )
+        for target in (outcome, persisted):
+            assert target["status"] == "completed"
+            assert target["terminal_reason"] == "unverified-check-request-budget"
+            assert target["completion_verification_repair_attempted"] is False
+            assert target["completion_verification_repair_cache_read_share"] is None
+            assert target["completion_verification_unverified_check_attempted"] is True
+            assert target["completion_verification_unverified_check_requests"] == 8
+            assert target["completion_verification_unverified_check_cache_read_share"] == (
+                pytest.approx(0.9615)
+            )
+            assert target["completion_verification_challenge_kinds"] == ["inconclusive_verify"]
+            assert target["completion_verification_critic_efforts"] == ["medium"]
+            assert target["artifact_ledger_mutation_count"] == 3
+            assert target["todo_calls"] == 0
+
+    @pytest.mark.asyncio
+    async def test_wave1_minor1_legacy_verifier_rounds_resolves_adaptive_effort(
+        self, tmp_path: Path
+    ) -> None:
+        """Wave 1 MINOR-1 regression: legacy ``verifier_rounds > 0`` resolves
+        ``verifier_reasoning_effort='adaptive'`` to ``'medium'`` on simple runs
+        and ``None`` (inherit) on complex/caveated runs instead of passing raw
+        ``'adaptive'`` into ``session.verify_completion``."""
+        seen_efforts: list[str | None] = []
+
+        async def _run_case(name: str, final_reply: str) -> str | None:
+            def on_prompt(
+                sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+            ) -> None:
+                del text, images
+                msg = Message(
+                    role="assistant",
+                    content=[TextContent(text=final_reply)],
+                    stop_reason="stop",
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+
+            def on_verify(**_kwargs: Any) -> VerifierVerdict:
+                return VerifierVerdict(
+                    status="PASS",
+                    findings="MET: verified",
+                    ended_by="verdict",
+                    commands=1,
+                )
+
+            fake = FakeSession(on_prompt=on_prompt, on_verify=on_verify)
+
+            @asynccontextmanager
+            async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+                del spec, roots, mode
+                yield fake
+
+            cfg = GuestWorkerConfig.model_validate(
+                {
+                    "instruction": "Build report.txt",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-5-5",
+                    "cwd": str(tmp_path),
+                    "output_dir": str(tmp_path / f"out_legacy_eff_{name}"),
+                    "config_dir": str(tmp_path / f"cfg_legacy_eff_{name}"),
+                    "wall_s": 600.0,
+                    "verifier_rounds": 1,
+                    "verifier_reasoning_effort": "adaptive",
+                }
+            )
+            outcome = await run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(64, 48),
+            )
+            assert outcome["status"] == "completed"
+            assert len(fake.verify_calls) == 1
+            effort = fake.verify_calls[0]["reasoning_effort"]
+            seen_efforts.append(effort)
+            return effort
+
+        # Simple run -> resolved to "medium" (never raw "adaptive").
+        assert await _run_case("simple", "Completed report.txt cleanly.") == "medium"
+        # Caveated run -> escalated to None (inherit parent effort).
+        assert (
+            await _run_case(
+                "caveat",
+                "Wrote report.txt, though I could not verify the rendered layout.",
+            )
+            is None
+        )
+        assert "adaptive" not in seen_efforts

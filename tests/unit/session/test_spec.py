@@ -488,8 +488,17 @@ def test_include_resources_catalog_defaults_true_and_stays_off_exec_namespace() 
 def test_completion_verification_fields_default_off_and_stay_off_exec_namespace() -> None:
     default = SessionSpec()
     assert default.completion_verification == "off"
-    assert default.completion_verification_effort == "medium"
+    assert default.completion_verification_effort == "adaptive"
     assert default.completion_screenshot_provider is None
+
+    for ok_effort in ("adaptive", "ADAPTIVE", "low", "medium", "high", "inherit", "", None):
+        spec_ok = SessionSpec(completion_verification_effort=ok_effort)
+        assert spec_ok.completion_verification_effort == ok_effort
+
+    for bad_effort in ("bogus", True, False, 123):
+        bad_eff: Any = bad_effort
+        with pytest.raises(SessionSpecError, match="completion_verification_effort"):
+            SessionSpec(completion_verification_effort=bad_eff)
 
     def provider() -> str | None:
         return None

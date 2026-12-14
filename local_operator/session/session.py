@@ -5210,7 +5210,7 @@ class Session:
         # auxiliary calls); ``lop exec`` and autonomous workspace SDK workers
         # enable ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
-        self._completion_verification_effort: str | None = "medium"
+        self._completion_verification_effort: str | None = "adaptive"
         self._completion_screenshot_provider: Callable[[], Any] | None = None
         self._completion_remaining_wall_s_provider: Callable[[], float | None] | None = None
         self._completion_remaining_usd_provider: Callable[[], float | None] | None = None
@@ -6681,6 +6681,8 @@ class Session:
         self._todo_accounted: dict[_TodoKey, _TodoBlock] = {}
         self._todo_continuation_discarded = False
         self._todo_terminal_guard_refused = False
+        self._turn_hard_human_denial: bool = False
+        self._turn_unrecovered_denial: bool = False
         self._todo_terminal_parked = False
         # The todo snapshot that was last WRITTEN to the transcript, so the
         # post-turn snapshot only appends when the list actually moved. Seeded
@@ -6726,6 +6728,9 @@ class Session:
         self._turn_completion_r1_is_visual: bool = False
         self._turn_completion_recheck_eligible: bool = False
         self._turn_in_completion_repair: bool = False
+        self._turn_completion_followup_kind: (
+            Literal["fail_repair", "inconclusive_verify"] | None
+        ) = None
         self._turn_completion_repair_budget: Any = None
         self._turn_completion_repair_uninstall: Callable[[], None] | None = None
         self._turn_repair_prompt_tokens: int = 0
@@ -20260,7 +20265,7 @@ class Session:
                     raise ValueError("completion_verification_effort must be a string or None")
                 stripped = effort.strip()
                 if stripped and stripped.lower() != "inherit":
-                    normalized_effort = stripped
+                    normalized_effort = "adaptive" if stripped.lower() == "adaptive" else stripped
             self._completion_verification_effort = normalized_effort
         if not isinstance(screenshot_provider, _UnsetType):
             if screenshot_provider is not None and not callable(screenshot_provider):
@@ -20324,7 +20329,7 @@ class Session:
 
         verdicts = [dict(row) for row in self._completion_verification_verdicts]
         live_share: float | None = None
-        if self._turn_in_completion_repair:
+        if self._turn_in_completion_repair and self._turn_completion_followup_kind == "fail_repair":
             # While a repair pass is actively running, report ONLY the active
             # turn's live share (None until the first repair receipt arrives) so
             # we never leak a prior turn's stale repair_cache_read_share.
@@ -20340,6 +20345,32 @@ class Session:
                     if share is not None:
                         live_share = float(share)
                         break
+
+        live_unverified_share: float | None = None
+        active_unverified_requests = 0
+        if (
+            self._turn_in_completion_repair
+            and self._turn_completion_followup_kind == "inconclusive_verify"
+        ):
+            live_unverified_share = compute_cache_read_share(
+                0,
+                self._turn_repair_cache_read_tokens,
+                total_prompt_tokens=self._turn_repair_prompt_tokens,
+            )
+            active_budget_used = (
+                int(getattr(self._turn_completion_repair_budget, "used", 0) or 0)
+                if self._turn_completion_repair_budget is not None
+                else 0
+            )
+            active_unverified_requests = max(active_budget_used, self._turn_repair_requests)
+        else:
+            for row in reversed(verdicts):
+                if row.get("unverified_check_attempted"):
+                    share = row.get("unverified_check_cache_read_share")
+                    if share is not None:
+                        live_unverified_share = float(share)
+                        break
+
         current_turn_mutations = (
             int(getattr(self._turn_artifact_ledger, "mutation_count", 0))
             if self._turn_artifact_ledger is not None and not self._turn_ledger_folded
@@ -20353,6 +20384,25 @@ class Session:
             "repair_attempted": any(bool(row.get("repair_attempted")) for row in verdicts),
             "repair_budget_hit": any(bool(row.get("repair_budget_hit")) for row in verdicts),
             "repair_cache_read_share": live_share,
+            "unverified_check_attempted": any(
+                bool(row.get("unverified_check_attempted")) for row in verdicts
+            ),
+            "unverified_check_budget_hit": any(
+                bool(row.get("unverified_check_budget_hit")) for row in verdicts
+            ),
+            "unverified_check_requests": (
+                sum(int(row.get("unverified_check_requests") or 0) for row in verdicts)
+                + active_unverified_requests
+            ),
+            "unverified_check_cache_read_share": live_unverified_share,
+            "challenge_kinds": [
+                str(row["challenge_kind"]) for row in verdicts if row.get("challenge_kind")
+            ],
+            "critic_efforts": [
+                str(row["critic_effort_resolved"])
+                for row in verdicts
+                if row.get("critic_effort_resolved")
+            ],
             "artifact_ledger_mutation_count": (
                 self._completed_turns_mutation_count + current_turn_mutations
             ),
@@ -26823,6 +26873,8 @@ class Session:
         self._todo_presented.clear()
         self._todo_continuation_discarded = False
         self._todo_terminal_guard_refused = False
+        self._turn_hard_human_denial = False
+        self._turn_unrecovered_denial = False
         self._todo_terminal_parked = False
         # The project guardrail's latch and its worked-turn counter share this
         # site for twin reasons: the user's next message may be the update the
@@ -29011,6 +29063,35 @@ class Session:
                         # The terminal producer must not ask the model to find a
                         # different route around a gate that refused this work.
                         self._todo_terminal_guard_refused = True
+                        # Completion verification distinguishes hard human/credential
+                        # denials (sticky for the turn) from recoverable built-in
+                        # guardrail refusals (cleared once a subsequent non-bookkeeping
+                        # tool succeeds) so recovered work is still audited.
+                        self._turn_unrecovered_denial = True
+                        from local_operator.guardrails.check import (
+                            GUARD_CREDENTIAL_RULE,
+                        )
+
+                        raw_guard_rule = details.get("__guardrail")
+                        guard_rule_str = str(raw_guard_rule).strip() if raw_guard_rule else ""
+                        if not guard_rule_str or guard_rule_str == GUARD_CREDENTIAL_RULE:
+                            self._turn_hard_human_denial = True
+                        if guard_rule_str and self._turn_artifact_ledger is not None:
+                            try:
+                                target_summary = self._guardrail_block_target_summary(
+                                    event.tool_name, tool_args, event.result.text
+                                )
+                                self._turn_artifact_ledger.record_guardrail_block(
+                                    guard_rule_str, target_summary
+                                )
+                            except Exception:  # noqa: BLE001 — ledger tracking never fails a step
+                                logger.debug("guardrail block ledger record failed", exc_info=True)
+                    elif (
+                        not event.is_error
+                        and event.tool_name not in ("todo", "no_reply")
+                        and not self._turn_hard_human_denial
+                    ):
+                        self._turn_unrecovered_denial = False
                     if (
                         event.tool_name == "sessions"
                         and not event.is_error
@@ -31095,12 +31176,23 @@ class Session:
         if evidence is None:
             # Read before launch, from this session's own context: the worker
             # is parked (the caller awaits the verdict), so the list is stable.
-            # When a deterministic Artifact Manifest is provided, drop the
-            # redundant raw recent_tool_evidence block (~2k cold prompt tokens).
+            # When a deterministic Artifact Manifest is provided, preserve a
+            # compact tail of recent tool calls alongside it (up to 3 calls /
+            # 350 chars each / 1,200 chars total) so late command outputs and
+            # check results remain visible without duplicating full history.
             if has_manifest:
-                evidence = ""
+                evidence = recent_tool_evidence(
+                    list(self._context.messages),
+                    max_calls=3,
+                    per_call_chars=350,
+                    total_chars=1_200,
+                )
             else:
                 evidence = recent_tool_evidence(list(self._context.messages))
+            if evidence:
+                from local_operator.redaction_shapes import scrub_secrets
+
+                evidence = scrub_secrets(evidence, self._verification_secrets())
         prompt = build_verifier_prompt(
             request=request,
             claim=claim,
@@ -34681,6 +34773,24 @@ class Session:
             or self._todo_terminal_parked
         )
 
+    def _completion_verify_forbidden(self) -> bool:
+        """Whether completion verification must be suppressed for this turn.
+
+        Unlike :meth:`_todo_retry_forbidden`, recoverable built-in guardrail
+        refusals that the worker subsequently recovered from via a non-error tool
+        call do not permanently disable Critic; only hard human/credential
+        denials, unrecovered denials, deliberate stops, aborts, disposal, and
+        self-park suppress completion verification.
+        """
+        return (
+            self._turn_hard_human_denial
+            or self._turn_unrecovered_denial
+            or self._deliberate_stop_noted
+            or self._abort_requested
+            or self._disposed
+            or self._todo_terminal_parked
+        )
+
     def _todo_unchecked_blocks(
         self, blocks: dict[_TodoKey, _TodoBlock]
     ) -> dict[_TodoKey, _TodoBlock]:
@@ -35008,12 +35118,15 @@ class Session:
         self._turn_completion_r1_is_visual = False
         self._turn_completion_recheck_eligible = False
         self._turn_in_completion_repair = False
+        self._turn_completion_followup_kind = None
         self._turn_completion_repair_budget = None
         self._turn_completion_repair_uninstall = None
         self._turn_repair_prompt_tokens = 0
         self._turn_repair_cache_read_tokens = 0
         self._turn_repair_requests = 0
         self._turn_completion_verdict_record = None
+        self._turn_hard_human_denial = False
+        self._turn_unrecovered_denial = False
 
     def _verification_secrets(self) -> tuple[str, ...]:
         """Collect secret values to scrub from manifests and verifier tool output."""
@@ -35075,6 +35188,48 @@ class Session:
         except Exception:  # noqa: BLE001 — ledger tracking must never fail a tool step
             logger.debug("artifact ledger tool tracking failed", exc_info=True)
 
+    def _guardrail_block_target_summary(
+        self,
+        tool_name: str,
+        tool_args: Mapping[str, Any],
+        result_text: str,
+    ) -> str:
+        """Extract a compact, secret-scrubbed target summary for a guardrail block."""
+        from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+        from local_operator.redaction_shapes import scrub_secrets
+
+        raw_hint = ""
+        if isinstance(tool_args, Mapping):
+            for key in (
+                "command",
+                "cmd",
+                "path",
+                "file_path",
+                "url",
+                "target",
+                "selector",
+                "code",
+                "script",
+            ):
+                val = tool_args.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_hint = val.strip()
+                    break
+        if not raw_hint and result_text:
+            for line in result_text.splitlines():
+                stripped = line.strip()
+                if stripped:
+                    raw_hint = stripped
+                    break
+        summary = f"{tool_name}: {raw_hint}" if raw_hint else str(tool_name or "")
+        collapsed = " ".join(summary.split())
+        secrets = self._verification_secrets()
+        # Scrub embedded URLs (userinfo / auth query params) AND secrets BEFORE
+        # slicing so sensitive query tokens straddling char 160 never leak.
+        url_scrubbed = ExecutionArtifactLedger._scrub_embedded_urls(collapsed, secrets)
+        scrubbed = scrub_secrets(url_scrubbed, secrets)
+        return scrubbed[:160].strip()
+
     def _record_completion_repair_turn_usage(self, usage: Any) -> None:
         """Accumulate provider-normalized prompt and cache-read receipts during repair.
 
@@ -35119,22 +35274,33 @@ class Session:
             or self._turn_repair_requests > 0
             or self._turn_repair_prompt_tokens > 0
         )
+        followup_kind = self._turn_completion_followup_kind
         record = self._turn_completion_verdict_record
         # Clear record pointer after folding so subsequent cleanup calls
         # (e.g. prompt() finally after Round-2 skip, or next-turn reset)
-        # cannot overwrite finalized repair telemetry with zeros.
+        # cannot overwrite finalized repair/unverified-check telemetry with zeros.
         self._turn_completion_verdict_record = None
-        if was_active and record is not None and record.get("repair_attempted"):
+        if was_active and record is not None:
             budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
-            record["repair_requests"] = max(budget_used, self._turn_repair_requests)
-            record["repair_budget_hit"] = exhausted
-            record["repair_cache_read_share"] = compute_cache_read_share(
+            total_requests = max(budget_used, self._turn_repair_requests)
+            cache_share = compute_cache_read_share(
                 0,
                 self._turn_repair_cache_read_tokens,
                 total_prompt_tokens=self._turn_repair_prompt_tokens,
             )
+            if followup_kind == "inconclusive_verify" or (
+                followup_kind is None and record.get("unverified_check_attempted")
+            ):
+                record["unverified_check_requests"] = total_requests
+                record["unverified_check_budget_hit"] = exhausted
+                record["unverified_check_cache_read_share"] = cache_share
+            elif record.get("repair_attempted"):
+                record["repair_requests"] = total_requests
+                record["repair_budget_hit"] = exhausted
+                record["repair_cache_read_share"] = cache_share
 
         self._turn_in_completion_repair = False
+        self._turn_completion_followup_kind = None
         self._turn_repair_prompt_tokens = 0
         self._turn_repair_cache_read_tokens = 0
         self._turn_repair_requests = 0
@@ -35194,7 +35360,7 @@ class Session:
     def _completion_turn_ended_cleanly(self) -> bool:
         """Whether the current turn reached yield cleanly (no abort, error, truncation, or cap)."""
         if (
-            self._todo_retry_forbidden()
+            self._completion_verify_forbidden()
             or self._quiet_requested_by_body
             or self._side_conversation
             or self._owned_work_closing
@@ -35245,6 +35411,224 @@ class Session:
                 if text:
                     return text
         return (self._run_user_text or "").strip()
+
+    def _verification_request_context(self, max_chars: int = 8_000) -> str:
+        """Synthesize multi-turn user requests plus answered ask/ask_user Q&A for Critic.
+
+        Single-turn sessions with no user clarifications return the verbatim user
+        request unchanged. Multi-turn sessions preserve the latest user turn in
+        full plus earlier non-injected, non-chrome user turns from newest backward
+        within ``max_chars``. Answered ``ask``, ``mcp__desktop_ask_user``,
+        ``*_ask_user``, and ``ask_withdraw(reason="answered_in_chat")`` exchanges
+        are appended in a secret-scrubbed clarifications section capped at 2,000
+        chars without ever truncating the latest user turn.
+        """
+        from local_operator.harness.rows import is_harness_chrome
+        from local_operator.redaction_shapes import scrub_secrets
+        from local_operator.tools.builtin import (
+            ASK_SECRET_UNANSWERED_TEXT,
+            ASK_UNANSWERED_TEXT,
+        )
+
+        clarifications_header = "USER CLARIFICATIONS (authoritative answers during execution):"
+        clarifications_max_chars = 2_000
+        per_clarification_cap = 600
+
+        user_turns: list[str] = []
+        tool_results: dict[str, Message] = {}
+        for message in self._context.messages:
+            if not isinstance(message, Message):
+                continue
+            if message.role == "user" and not is_harness_injection(message):
+                text = str(getattr(message, "text", "") or "").strip()
+                if text and not is_harness_chrome(text):
+                    user_turns.append(text)
+            elif message.role == "tool" and getattr(message, "tool_call_id", None):
+                tool_results[str(message.tool_call_id)] = message
+
+        if not user_turns:
+            fallback = (self._run_user_text or "").strip()
+            if fallback and not is_harness_chrome(fallback):
+                user_turns.append(fallback)
+
+        secrets = self._verification_secrets()
+        clarifications: list[str] = []
+        for message in self._context.messages:
+            if (
+                isinstance(message, CustomMessage)
+                and message.custom_type == ASK_RESPONSE_MESSAGE_TYPE
+                and isinstance(message.details, Mapping)
+                and str(message.details.get("status") or "").strip().lower() in ("answered", "late")
+            ):
+                # ``AskQueue._response_message()`` writes the rendered answer
+                # into ``details["text"]`` (``CustomMessage`` has no ``.text``
+                # attribute and ``content`` holds image blocks when present).
+                raw_detail_text = message.details.get("text")
+                resp_text = raw_detail_text.strip() if isinstance(raw_detail_text, str) else ""
+                if not resp_text:
+                    resp_text = str(getattr(message, "text", "") or "").strip()
+                raw_content = getattr(message, "content", None)
+                if not resp_text and isinstance(raw_content, str):
+                    resp_text = raw_content.strip()
+                if resp_text:
+                    collapsed = " ".join(f"- [ask_response] {resp_text}".split())
+                    scrubbed = scrub_secrets(collapsed, secrets).strip()
+                    if len(scrubbed) > per_clarification_cap:
+                        scrubbed = scrubbed[: per_clarification_cap - 3].rstrip() + "..."
+                    if scrubbed:
+                        clarifications.append(scrubbed)
+                continue
+            if not isinstance(message, Message) or message.role != "assistant":
+                continue
+            for call in getattr(message, "tool_calls", None) or ():
+                call_id = str(getattr(call, "id", "") or "")
+                call_name = str(getattr(call, "name", "") or "")
+                result = tool_results.get(call_id)
+                if result is None or getattr(result, "is_error", False):
+                    continue
+                raw_args = getattr(call, "arguments", None)
+                args = raw_args if isinstance(raw_args, Mapping) else {}
+                result_text = str(getattr(result, "text", "") or "").strip()
+                # ``Message.tool_result`` stores ``ToolResult.details`` inside
+                # ``provider_payload["details"]`` (not as a top-level attribute).
+                provider_payload = getattr(result, "provider_payload", None)
+                raw_details = (
+                    provider_payload.get("details")
+                    if isinstance(provider_payload, Mapping)
+                    else getattr(result, "details", None)
+                )
+                details_map = raw_details if isinstance(raw_details, Mapping) else {}
+
+                entry = ""
+                if call_name == "ask_withdraw":
+                    if str(args.get("reason") or "").strip() != "answered_in_chat":
+                        continue
+                    raw_answers = args.get("answers")
+                    if isinstance(raw_answers, Mapping):
+                        parts: list[str] = []
+                        for qid, chosen in raw_answers.items():
+                            if isinstance(chosen, str):
+                                vals = [chosen.strip()] if chosen.strip() else []
+                            elif isinstance(chosen, Sequence) and not isinstance(
+                                chosen, (str, bytes)
+                            ):
+                                vals = [str(v).strip() for v in chosen if str(v).strip()]
+                            else:
+                                vals = []
+                            if vals:
+                                parts.append(f"{qid}: {', '.join(vals)}")
+                        answer_body = "; ".join(parts)
+                    else:
+                        answer_body = result_text
+                    if answer_body:
+                        entry = f"- [answered_in_chat] {answer_body}"
+                elif call_name == "ask":
+                    if str(details_map.get("status") or "").strip().lower() == "queued":
+                        continue
+                    if not result_text or result_text in (
+                        ASK_UNANSWERED_TEXT,
+                        ASK_SECRET_UNANSWERED_TEXT,
+                    ):
+                        continue
+                    raw_questions = args.get("questions")
+                    q_text = ""
+                    if isinstance(raw_questions, Sequence) and not isinstance(
+                        raw_questions, (str, bytes)
+                    ):
+                        q_parts: list[str] = []
+                        for q_item in raw_questions:
+                            if isinstance(q_item, Mapping):
+                                label = str(
+                                    q_item.get("question")
+                                    or q_item.get("prompt")
+                                    or q_item.get("id")
+                                    or ""
+                                ).strip()
+                                if label:
+                                    q_parts.append(label)
+                        q_text = "; ".join(q_parts)
+                    if not q_text:
+                        q_text = str(args.get("question") or args.get("prompt") or "").strip()
+                    entry = f"- Q: {q_text} | A: {result_text}" if q_text else f"- A: {result_text}"
+                elif (
+                    call_name == "mcp__desktop_ask_user"
+                    or call_name == "ask_user"
+                    or call_name.endswith("_ask_user")
+                ):
+                    if not result_text:
+                        continue
+                    q_text = str(args.get("question") or args.get("prompt") or "").strip()
+                    entry = f"- Q: {q_text} | A: {result_text}" if q_text else f"- A: {result_text}"
+                else:
+                    continue
+
+                if not entry:
+                    continue
+                collapsed = " ".join(entry.split())
+                scrubbed = scrub_secrets(collapsed, secrets).strip()
+                if len(scrubbed) > per_clarification_cap:
+                    scrubbed = scrubbed[: per_clarification_cap - 3].rstrip() + "..."
+                if scrubbed:
+                    clarifications.append(scrubbed)
+
+        if len(user_turns) <= 1 and not clarifications:
+            return user_turns[0] if user_turns else ""
+
+        latest_raw = user_turns[-1] if user_turns else ""
+        multi_turn = len(user_turns) > 1
+        latest_block = f"[Latest user turn]\n{latest_raw}" if multi_turn else latest_raw
+
+        effective_max = max(0, int(max_chars))
+        sep_cost = 2 if latest_block else 0
+        clarif_cap = min(
+            clarifications_max_chars,
+            max(0, effective_max - len(latest_block) - sep_cost),
+        )
+        clarif_block = ""
+        if clarifications and clarif_cap > len(clarifications_header) + 4:
+            body_budget = clarif_cap - len(clarifications_header) - 1
+            kept_clarifs: list[str] = []
+            used_clarif = 0
+            for item in reversed(clarifications):
+                line_cost = len(item) + (1 if kept_clarifs else 0)
+                if line_cost <= body_budget - used_clarif:
+                    kept_clarifs.append(item)
+                    used_clarif += line_cost
+                elif not kept_clarifs and body_budget >= 8:
+                    kept_clarifs.append(item[: body_budget - 3].rstrip() + "...")
+                    break
+                else:
+                    break
+            if kept_clarifs:
+                clarif_block = f"{clarifications_header}\n" + "\n".join(reversed(kept_clarifs))
+
+        kept_earlier: list[str] = []
+        if multi_turn:
+            used_so_far = len(latest_block) + (len(clarif_block) + 2 if clarif_block else 0)
+            earlier_budget = max(0, effective_max - used_so_far)
+            prefix = "[Earlier user turn]\n"
+            for earlier_turn in reversed(user_turns[:-1]):
+                full_block = f"{prefix}{earlier_turn}"
+                needed = len(full_block) + 2
+                if needed <= earlier_budget:
+                    kept_earlier.append(full_block)
+                    earlier_budget -= needed
+                else:
+                    avail = earlier_budget - len(prefix) - 2 - 3
+                    if avail >= 40:
+                        kept_earlier.append(f"{prefix}{earlier_turn[:avail].rstrip()}...")
+                    break
+
+        if multi_turn and not kept_earlier:
+            # No earlier turn fit inside budget; omit redundant [Latest user turn] wrapper.
+            latest_block = latest_raw
+
+        blocks: list[str] = [*reversed(kept_earlier)]
+        if latest_block:
+            blocks.append(latest_block)
+        if clarif_block:
+            blocks.append(clarif_block)
+        return "\n\n".join(blocks)
 
     def _format_todo_state_for_manifest(self) -> str | None:
         """Compact summary of session todos for the verifier's Artifact Manifest."""
@@ -35486,17 +35870,22 @@ class Session:
         return None
 
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
-        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v2.2 check.
+        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v3 check.
 
         Runs ONLY after ``_todo_continuation`` and ``_project_continuation``
         return ``[]``, with at most TWO rounds per turn (hard-latched):
 
-        * **Round 1:** Runs when :func:`should_verify_completion` approves.
-          Attaches ``frame:final_screen`` when ``screenshot_provider`` is
-          configured and GUI/browser calls occurred (or no visual deliverable
-          files exist). Challenges ONLY on ``FAIL`` verdicts carrying concrete
-          ``UNMET`` findings, bounded by
-          ``ScopedRequestBudget(18, scope="verifier-repair")``.
+        * **Round 1:** Runs when :func:`should_verify_completion` approves,
+          using :data:`CRITIC_V3_LIMITS` (5 cmds / 0 local / 8 reqs / 135 s),
+          strict ``allow_minor_unverified=False``, adaptive effort (``medium`` on
+          simple turns, inheriting parent effort on complex/recovered turns),
+          source-grounded manifest with pre-listed loopback CDP tabs on
+          GUI/localhost turns, and ``frame:final_screen`` ONLY on GUI/app-launch
+          turns. Challenges on ``FAIL`` verdicts with concrete ``UNMET`` items
+          (``ScopedRequestBudget(18, scope="verifier-repair")``) OR on evidenced
+          Round-1 ``INCONCLUSIVE`` verdicts with concrete ``UNVERIFIED`` items
+          (``ScopedRequestBudget(8, scope="verifier-unverified")``, hard-latched
+          with NO Round-2 cold Critic recheck).
         * **Selective Round 2:** Fires ONLY after a Round-1 ``FAIL`` repair
           when ``(len(r1_unmet) >= 2 or is_visual_unmet)`` AND remaining
           budgets satisfy ``remaining_wall_s >= 90.0`` and
@@ -35509,20 +35898,27 @@ class Session:
         """
         if self._completion_verification_mode == "off":
             return []
+        from local_operator.harness.completion_gate import detect_self_reported_caveats
         from local_operator.harness.verifier import (
             COMPLETION_RECHECK_MIN_USD,
             COMPLETION_RECHECK_MIN_WALL_S,
             COMPLETION_REPAIR_MAX_REQUESTS,
             COMPLETION_REPAIR_R2_MAX_REQUESTS,
+            COMPLETION_UNVERIFIED_MAX_REQUESTS,
             COMPLETION_VERIFY_MAX_ROUNDS,
-            CRITIC_V2_LIMITS,
             CRITIC_V2_RECHECK_LIMITS,
+            CRITIC_V3_LIMITS,
+            MAX_REQUEST_CHARS,
             VerifierLimits,
+            build_unverified_verification_challenge,
             build_verdict_challenge,
             is_visual_unmet_finding,
+            should_challenge_inconclusive_verdict,
+            should_escalate_critic_effort,
             should_verify_completion,
             summarize_verdict_findings,
             unmet_requirements,
+            unverified_requirements,
         )
 
         if self._turn_completion_rounds >= COMPLETION_VERIFY_MAX_ROUNDS:
@@ -35531,6 +35927,7 @@ class Session:
         is_round_2 = self._turn_completion_rounds == 1
         has_workspace = self.has_workspace_tools()
         final_text = self._last_turn_assistant_text()
+        caveats = detect_self_reported_caveats(final_text or "")
         remaining_wall_s = self._remaining_wall_s()
         remaining_usd = self._remaining_usd()
 
@@ -35590,7 +35987,7 @@ class Session:
             round_num = 1
             r1_unmet = ()
             r1_is_visual = False
-            base_limits = CRITIC_V2_LIMITS
+            base_limits = CRITIC_V3_LIMITS
 
         from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
         from local_operator.harness.request_admission import ScopedRequestBudget
@@ -35615,9 +36012,35 @@ class Session:
             except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
                 logger.debug("workspace delta snapshot failed", exc_info=True)
 
+        gui_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        has_gui_app_launch = bool(getattr(ledger, "has_gui_app_launch", False))
+        has_localhost_url = bool(getattr(ledger, "has_localhost_url", False))
+        open_tabs: list[dict[str, str]] = []
+        # Gate CDP tab pre-listing on ``has_workspace and self._cwd`` (matching
+        # ``build_local_verifier_inspector`` below) so no-workspace sessions in
+        # ``mode="on"`` never probe loopback CDP or advertise ``browser_inspect``
+        # when no inspector host tool is attached.
+        if (
+            has_workspace
+            and bool(self._cwd)
+            and (gui_calls > 0 or has_gui_app_launch or has_localhost_url)
+        ):
+            from local_operator.harness.verifier_browser import fetch_loopback_cdp_tabs
+
+            try:
+                open_tabs = await asyncio.to_thread(
+                    fetch_loopback_cdp_tabs,
+                    timeout_s=1.0,
+                    secrets=secrets,
+                )
+            except Exception:  # noqa: BLE001 — CDP tab pre-listing fails open
+                logger.debug("loopback CDP tab snapshot failed", exc_info=True)
+                open_tabs = []
+
         artifact_manifest = ledger.render_manifest(
             secrets=secrets,
             todo_state=self._format_todo_state_for_manifest(),
+            open_browser_tabs=open_tabs or None,
         )
 
         effective_limits = base_limits
@@ -35642,17 +36065,14 @@ class Session:
                 )
             )
 
-        # Attach ``frame:final_screen`` on GUI/browser turns (or when no visual
-        # file deliverables exist and a desktop screenshot provider is wired),
-        # while staying zero-overhead on non-GUI CLI/code runs (provider is None).
+        # Attach ``frame:final_screen`` ONLY on GUI/browser turns, GUI app-launch
+        # turns, or visual Round-2 rechecks — never on pure CLI/code/file turns.
         evidence_items: list[VerifierEvidenceItem] = []
         captured_final_screen: ImageContent | None = None
-        gui_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
-        has_visual_files = bool(getattr(ledger, "visual_deliverables", ()))
         if (
             self._completion_screenshot_provider is not None
             and self._can_send_verifier_images()
-            and (gui_calls > 0 or not has_visual_files or (is_round_2 and r1_is_visual))
+            and (gui_calls > 0 or has_gui_app_launch or (is_round_2 and r1_is_visual))
         ):
             captured_final_screen = await self._invoke_completion_screenshot_provider()
             if captured_final_screen is not None:
@@ -35667,28 +36087,44 @@ class Session:
         typed_evidence = VerifierEvidence(
             items=tuple(evidence_items),
             required_modalities=frozenset(),
-            allow_minor_unverified=True,
+            allow_minor_unverified=False,
         )
-        base_request_text = self._last_turn_user_request()
         if is_round_2:
             listed_unmet = "\n".join(f"{idx}. {item}" for idx, item in enumerate(r1_unmet, 1))
-            request_text = (
+            recheck_prefix = (
                 "ROUND-2 UNMET-ONLY RECHECK: Verify ONLY whether the worker's repair "
                 "resolved each previously UNMET item listed below (do NOT re-audit "
                 "unrelated already-passing requirements; emit one JSON row per listed item):\n"
                 f"{listed_unmet}\n\n"
                 "Original user request (reference for exact values/constraints "
                 "of the items above):\n"
-                f"{base_request_text}"
             )
+            base_request_text = self._verification_request_context(
+                max_chars=max(2_000, MAX_REQUEST_CHARS - len(recheck_prefix))
+            )
+            request_text = f"{recheck_prefix}{base_request_text}"
             verify_label = "Verify completion (round 2 recheck)"
         else:
-            request_text = base_request_text
+            request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
             verify_label = "Verify completion"
 
-        # Preserve None so explicit effort=None / "inherit" genuinely inherits
-        # the parent model's reasoning effort in _resolve_verifier_model.
-        effort = self._completion_verification_effort
+        # Resolve Critic effort with strict same-model parity:
+        # - "adaptive" -> "medium" on simple turns, None (inherit parent effort)
+        #   on complex/caveated/guardrail-recovered turns.
+        # - Explicit pins ("low"/"medium"/"high") and None/"inherit" are honored verbatim.
+        ledger_mutation_count = int(getattr(ledger, "mutation_count", 0))
+        configured_effort = self._completion_verification_effort
+        if configured_effort == "adaptive":
+            escalate = should_escalate_critic_effort(
+                mutation_count=ledger_mutation_count,
+                turn_tool_calls=self._turn_executed_tool_calls,
+                caveats=bool(caveats),
+                guardrail_blocks=len(getattr(ledger, "guardrail_blocks", ()) or ()),
+            )
+            resolved_effort: str | None = None if escalate else "medium"
+        else:
+            resolved_effort = configured_effort
+        critic_effort_resolved = "inherit" if resolved_effort is None else str(resolved_effort)
 
         try:
             verdict = await self.verify_completion(
@@ -35698,7 +36134,7 @@ class Session:
                 host_tools=host_tools,
                 typed_evidence=typed_evidence,
                 limits=effective_limits,
-                reasoning_effort=effort,
+                reasoning_effort=resolved_effort,
                 label=verify_label,
             )
         except asyncio.CancelledError:
@@ -35708,15 +36144,35 @@ class Session:
             return []
 
         unmet_items = unmet_requirements(verdict.findings) if verdict.status == "FAIL" else []
+        unverified_items = (
+            unverified_requirements(verdict.findings) if verdict.status == "INCONCLUSIVE" else []
+        )
         unmet_count, met_count, unverified_count, summary = summarize_verdict_findings(
             verdict.findings
         )
         verifier_cost = self._verdict_cost_usd(verdict)
-        aborted_during_check = self._todo_retry_forbidden() or (
+        aborted_during_check = self._completion_verify_forbidden() or (
             self._signal is not None and self._signal.aborted
         )
-        # FAIL-only repair: NEVER challenge INCONCLUSIVE or PASS.
         should_repair = not aborted_during_check and verdict.status == "FAIL" and bool(unmet_items)
+        remaining_wall_after = self._remaining_wall_s()
+        remaining_usd_after = self._remaining_usd()
+        should_unverified_check = (
+            not should_repair
+            and not aborted_during_check
+            and should_challenge_inconclusive_verdict(
+                verdict,
+                unverified_items=unverified_items,
+                is_round_2=is_round_2,
+                remaining_wall_s=remaining_wall_after,
+                remaining_usd=remaining_usd_after,
+            )
+        )
+        challenge_kind: str | None = (
+            "fail_repair"
+            if should_repair
+            else ("inconclusive_verify" if should_unverified_check else None)
+        )
         is_visual_unmet = bool(
             should_repair and is_visual_unmet_finding(verdict.findings, unmet_items)
         )
@@ -35754,17 +36210,54 @@ class Session:
             "cost_usd": verifier_cost,
             "usage": verdict.usage,
             "trigger_reason": trigger_reason,
+            "challenge_kind": challenge_kind,
+            "critic_effort_resolved": critic_effort_resolved,
             "repair_attempted": should_repair,
             "repair_requests": 0,
             "repair_budget_hit": False,
             "repair_cache_read_share": None,
             "repair_attached_screenshot": bool(repair_images),
+            "unverified_check_attempted": should_unverified_check,
+            "unverified_check_requests": 0,
+            "unverified_check_budget_hit": False,
+            "unverified_check_cache_read_share": None,
             "verifier_attached_final_screen": captured_final_screen is not None,
-            "ledger_mutation_count": int(getattr(ledger, "mutation_count", 0)),
+            "ledger_mutation_count": ledger_mutation_count,
             "todo_calls": self._turn_todo_calls,
         }
         self._completion_verification_verdicts.append(verdict_record)
         self._turn_completion_verdict_record = verdict_record
+
+        if should_unverified_check:
+            # Hard-latch so an INCONCLUSIVE warm check NEVER triggers a Round-2
+            # cold Critic recheck.
+            self._turn_completion_rounds = COMPLETION_VERIFY_MAX_ROUNDS
+            self._turn_completion_recheck_eligible = False
+
+            unverified_budget = ScopedRequestBudget(
+                COMPLETION_UNVERIFIED_MAX_REQUESTS,
+                scope="verifier-unverified",
+            )
+            uninstall = self.install_scoped_request_budget(unverified_budget)
+            self._turn_completion_repair_budget = unverified_budget
+            self._turn_completion_repair_uninstall = uninstall
+            self._turn_in_completion_repair = True
+            self._turn_completion_followup_kind = "inconclusive_verify"
+            self._turn_repair_prompt_tokens = 0
+            self._turn_repair_cache_read_tokens = 0
+            self._turn_repair_requests = 0
+
+            unverified_challenge_text = build_unverified_verification_challenge(
+                verdict.findings,
+                unverified_items,
+                met_count=met_count,
+            )
+            return [
+                Message.user(
+                    unverified_challenge_text,
+                    provider_payload={RENDERED_INJECTION_KEY: True},
+                )
+            ]
 
         if not should_repair:
             return []
@@ -35783,6 +36276,7 @@ class Session:
         self._turn_completion_repair_budget = repair_budget
         self._turn_completion_repair_uninstall = uninstall
         self._turn_in_completion_repair = True
+        self._turn_completion_followup_kind = "fail_repair"
         self._turn_repair_prompt_tokens = 0
         self._turn_repair_cache_read_tokens = 0
         self._turn_repair_requests = 0

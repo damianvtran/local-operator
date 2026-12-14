@@ -152,6 +152,17 @@ class SessionIsolationError(SessionSpecError):
 #: duplication cannot drift.
 _OUTPUT_FORMATS: tuple[str, ...] = ("markdown", "json", "yaml", "toml")
 _COMPLETION_VERIFICATION_MODES: tuple[str, ...] = ("off", "auto", "on")
+_COMPLETION_VERIFICATION_EFFORTS: tuple[str, ...] = (
+    "adaptive",
+    "inherit",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
 
 
 def _validate_completion_verification(mode: object) -> None:
@@ -165,6 +176,24 @@ def _validate_completion_verification(mode: object) -> None:
         allowed = ", ".join(_COMPLETION_VERIFICATION_MODES)
         msg = f"completion_verification must be one of {allowed} (got {mode!r})"  # i18n: ignore
         raise SessionSpecError(msg)  # i18n: ignore sdk mode validation
+
+
+def _validate_completion_verification_effort(effort: object) -> None:
+    """Fail-fast stdlib-only validation for ``SessionSpec.completion_verification_effort``."""
+    if effort is None:
+        return
+    if not isinstance(effort, str):
+        msg = (  # i18n: ignore
+            "completion_verification_effort must be a string or None " f"(got {effort!r})"
+        )
+        raise SessionSpecError(msg)  # i18n: ignore sdk effort validation
+    stripped = effort.strip().lower()
+    if stripped and stripped not in _COMPLETION_VERIFICATION_EFFORTS:
+        allowed = ", ".join(_COMPLETION_VERIFICATION_EFFORTS)
+        msg = (  # i18n: ignore
+            f"completion_verification_effort must be one of {allowed} or None " f"(got {effort!r})"
+        )
+        raise SessionSpecError(msg)  # i18n: ignore sdk effort validation
 
 
 # ---------------------------------------------------------------------------
@@ -598,9 +627,11 @@ class SessionSpec:
     #: ``"on"`` (verify every clean turn end whose remaining budget permits).
     completion_verification: Literal["off", "auto", "on"] = "off"
     #: Reasoning effort passed to the fresh-context completion verifier child
-    #: (defaults to ``"medium"`` for fast, cache-preserving checks; ``None``
-    #: inherits the parent model's effort).
-    completion_verification_effort: str | None = "medium"
+    #: (defaults to ``"adaptive"``: ``"medium"`` on simple turns, escalating to
+    #: inherit the parent model's effort on complex/recovered turns; explicit
+    #: rungs like ``"low"``/``"medium"``/``"high"`` pin that rung, while
+    #: ``None``/``"inherit"`` always inherit the parent model's effort).
+    completion_verification_effort: str | None = "adaptive"
     #: Optional lazy callback supplying a fresh screenshot (file path, bytes,
     #: data URI, or ``ImageContent``) ONLY when completion verification reports
     #: a ``FAIL`` verdict with a visual ``UNMET`` finding.
@@ -704,6 +735,7 @@ class SessionSpec:
                 spec_refusal_text(wire_errors_sdk_spec.mcp_ready_timeout_invalid())
             )
         _validate_completion_verification(self.completion_verification)
+        _validate_completion_verification_effort(self.completion_verification_effort)
 
     def to_namespace(self) -> argparse.Namespace:
         """The narrow session-factory namespace, field-for-field as exec builds it.

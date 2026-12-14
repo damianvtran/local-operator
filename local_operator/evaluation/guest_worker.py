@@ -372,9 +372,9 @@ class GuestWorkerConfig(BaseModel):
     warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
     warm_audit_clean_max_requests: int = Field(default=10, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
-    verifier_max_commands: int = Field(default=3, ge=1)
-    verifier_wall_s: float = Field(default=300.0, gt=0.0)
-    verifier_reasoning_effort: str | None = Field(default="medium")
+    verifier_max_commands: int = Field(default=5, ge=1)
+    verifier_wall_s: float = Field(default=135.0, gt=0.0)
+    verifier_reasoning_effort: str | None = Field(default="adaptive")
     verifier_repair_max_requests: int | None = Field(default=18, ge=1)
     subagent_max_requests: int | None = Field(default=20, ge=1)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
@@ -479,6 +479,8 @@ class GuestWorkerConfig(BaseModel):
         stripped = value.strip()
         if not stripped or stripped.lower() == "inherit":
             return None
+        if stripped.lower() == "adaptive":
+            return "adaptive"
         return stripped
 
     @field_validator(
@@ -2207,6 +2209,7 @@ async def run_guest_worker(
             )
             kickoff = build_kickoff_prompt(config)
             repair_stopped_at_budget = False
+            unverified_check_stopped_at_budget = False
             warm_audit_stopped_at_budget = False
             try:
                 await _prompt_with_recovery(
@@ -2441,6 +2444,18 @@ async def run_guest_worker(
                         secrets=secrets,
                         deadline=time.monotonic() + round_wall_s,
                     )
+                    legacy_verifier_effort = config.verifier_reasoning_effort
+                    if legacy_verifier_effort == "adaptive":
+                        from local_operator.harness.verifier import (
+                            should_escalate_critic_effort,
+                        )
+
+                        escalate_legacy = should_escalate_critic_effort(
+                            mutation_count=len(touched_paths),
+                            turn_tool_calls=executed_tool_calls,
+                            caveats=bool(detect_self_reported_caveats(final_text)),
+                        )
+                        legacy_verifier_effort = None if escalate_legacy else "medium"
                     # Host-inspector-only surface withdraws local tools
                     # (``verifier_ceiling``), so set ``local_tool_allowance=0``
                     # instead of padding the request cap for unavailable tools.
@@ -2456,7 +2471,7 @@ async def run_guest_worker(
                                 local_tool_allowance=0,
                                 wall_s=round_wall_s,
                             ),
-                            reasoning_effort=config.verifier_reasoning_effort,
+                            reasoning_effort=legacy_verifier_effort,
                         ),
                         timeout_s=round_wall_s + wall_abort_grace_s,
                     )
@@ -2544,6 +2559,8 @@ async def run_guest_worker(
                                 verifier_transcript_dirs[str(jid)] = str(tdir)
                     if core_cv_telemetry.get("repair_budget_hit"):
                         repair_stopped_at_budget = True
+                    if core_cv_telemetry.get("unverified_check_budget_hit"):
+                        unverified_check_stopped_at_budget = True
                 if convergence_timer is not None:
                     convergence_timer.cancel()
                     convergence_timer = None
@@ -2606,6 +2623,9 @@ async def run_guest_worker(
         elif repair_stopped_at_budget:
             status = "completed"
             terminal_reason = "repair-request-budget"
+        elif unverified_check_stopped_at_budget:
+            status = "completed"
+            terminal_reason = "unverified-check-request-budget"
         elif warm_audit_stopped_at_budget:
             status = "completed"
             terminal_reason = "warm-audit-request-budget"
@@ -2683,6 +2703,56 @@ async def run_guest_worker(
                 if isinstance(raw_share, (int, float)) and not isinstance(raw_share, bool)
                 else None
             )
+            core_unverified_check_attempted = bool(
+                core_cv_telemetry.get(
+                    "unverified_check_attempted",
+                    any(bool(row.get("unverified_check_attempted")) for row in core_verdicts),
+                )
+            )
+            raw_unverified_reqs = core_cv_telemetry.get("unverified_check_requests")
+            if isinstance(raw_unverified_reqs, int) and not isinstance(raw_unverified_reqs, bool):
+                core_unverified_check_requests = raw_unverified_reqs
+            else:
+                core_unverified_check_requests = sum(
+                    int(row.get("unverified_check_requests") or 0)
+                    for row in core_verdicts
+                    if isinstance(row.get("unverified_check_requests"), int)
+                    and not isinstance(row.get("unverified_check_requests"), bool)
+                )
+            raw_unverified_share = core_cv_telemetry.get("unverified_check_cache_read_share")
+            if raw_unverified_share is None:
+                for row in reversed(core_verdicts):
+                    if row.get("unverified_check_attempted"):
+                        candidate_share = row.get("unverified_check_cache_read_share")
+                        if candidate_share is not None:
+                            raw_unverified_share = candidate_share
+                            break
+            core_unverified_check_cache_read_share = (
+                float(raw_unverified_share)
+                if isinstance(raw_unverified_share, (int, float))
+                and not isinstance(raw_unverified_share, bool)
+                else None
+            )
+            raw_challenge_kinds = core_cv_telemetry.get("challenge_kinds")
+            if isinstance(raw_challenge_kinds, Sequence) and not isinstance(
+                raw_challenge_kinds, (str, bytes)
+            ):
+                core_challenge_kinds = [str(item) for item in raw_challenge_kinds if item]
+            else:
+                core_challenge_kinds = [
+                    str(row["challenge_kind"]) for row in core_verdicts if row.get("challenge_kind")
+                ]
+            raw_critic_efforts = core_cv_telemetry.get("critic_efforts")
+            if isinstance(raw_critic_efforts, Sequence) and not isinstance(
+                raw_critic_efforts, (str, bytes)
+            ):
+                core_critic_efforts = [str(item) for item in raw_critic_efforts if item]
+            else:
+                core_critic_efforts = [
+                    str(row["critic_effort_resolved"])
+                    for row in core_verdicts
+                    if row.get("critic_effort_resolved")
+                ]
             raw_mutations = core_cv_telemetry.get("artifact_ledger_mutation_count", 0)
             core_ledger_mutation_count = (
                 int(raw_mutations)
@@ -2722,6 +2792,17 @@ async def run_guest_worker(
                 "completion_verification_verdicts": core_verdicts,
                 "completion_verification_repair_attempted": core_repair_attempted,
                 "completion_verification_repair_cache_read_share": core_repair_cache_read_share,
+                "completion_verification_unverified_check_attempted": (
+                    core_unverified_check_attempted
+                ),
+                "completion_verification_unverified_check_requests": (
+                    core_unverified_check_requests
+                ),
+                "completion_verification_unverified_check_cache_read_share": (
+                    core_unverified_check_cache_read_share
+                ),
+                "completion_verification_challenge_kinds": core_challenge_kinds,
+                "completion_verification_critic_efforts": core_critic_efforts,
                 "artifact_ledger_mutation_count": core_ledger_mutation_count,
                 "todo_calls": total_todo_calls,
                 "warm_audit_triggered": warm_audit_triggered,
@@ -2820,8 +2901,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "Override config.verifier_reasoning_effort (default 'medium'; pass "
-            "'inherit' to inherit the parent model's effort)."
+            "Override config.verifier_reasoning_effort (default 'adaptive'; pass "
+            "'medium'/'low'/'high' to pin a rung, or 'inherit' to inherit the "
+            "parent model's effort)."
         ),
     )
     parser.add_argument(
