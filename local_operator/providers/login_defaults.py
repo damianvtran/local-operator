@@ -73,8 +73,10 @@ class LoginDefaults:
 
 
 def is_unusable_hosting(hosting: str | None) -> bool:
-    """True when ``hosting`` is set but names no provider the engine accepts.
+    """True when ``hosting`` is set but cannot serve a chat session.
 
+    Covers both unknown registry IDs AND non-chat providers (decision-only,
+    speech-only, media-only) that can never serve chat completions.
     Asked of the registry rather than a hardcoded id list, for the same reason
     the startup resolver does it that way: ``get_provider_definition`` resolves
     legacy aliases (``noop`` -> ``test``), so a membership test against ids
@@ -82,7 +84,12 @@ def is_unusable_hosting(hosting: str | None) -> bool:
     user's default. Empty hosting is not "unusable" — it is the separate
     nothing-configured case, which has its own first-run handling.
     """
-    return bool(hosting) and get_provider_definition(str(hosting)) is None
+    if not hosting:
+        return False
+    definition = get_provider_definition(str(hosting))
+    if definition is None:
+        return True
+    return bool(definition.decision_only or definition.speech_only or definition.media_only)
 
 
 def plan_login_defaults(
@@ -93,6 +100,7 @@ def plan_login_defaults(
     oauth: bool | None = None,
     accessible: Collection[str] | None = None,
     config_dir: Path | None = None,
+    surface: str = "tui",
 ) -> LoginDefaults:
     """Decide what a just-completed login for ``provider_id`` should write.
 
@@ -261,6 +269,11 @@ def plan_login_defaults(
         if hosting and not is_unusable_hosting(hosting):
             serving = f"{hosting}/{model_name}" if model_name else str(hosting)
             receipt = f"Nothing changed — chats keep running on {serving}."
+        elif surface == "cli":
+            from local_operator.i18n.keys import cli_login as _cli_login_keys
+            from local_operator.i18n.text import tr as _tr
+
+            receipt = _tr("cli.login")(_cli_login_keys.non_chat_unchanged())
         else:
             receipt = "Nothing changed — pick a chat model with /model first."
         return LoginDefaults(

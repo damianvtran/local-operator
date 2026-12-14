@@ -110,7 +110,13 @@ async def test_chat_completions_keeps_a_strict_template_user_tail(provider: str)
     # Strict templates (e.g. Mistral Instruct) reject another user row after
     # the ordinary user turn, even if the client speaks Chat Completions.
     assert [message["role"] for message in hinted["messages"]] == ["system", "user"]
-    assert hinted == plain
+    if provider == "radient":
+        # Radient folds the inline-UI hint into the leading system message so
+        # strict role alternation stays intact while advertising inline UI.
+        assert hinted["messages"][1:] == plain["messages"][1:]
+        assert INSTRUCTIONS in json.dumps(hinted["messages"][0])
+    else:
+        assert hinted == plain
 
 
 @asynccontextmanager
@@ -184,10 +190,11 @@ async def test_local_http_adapter_hint_receipt_matches_posted_wire(
                 call = request.model_copy(update={"inline_ui_hint": hint})
                 capture = WireHintCapture()
                 result = []
+                expect_receipt = 1 if hint and (suffix is not None or route == "radient") else None
                 async for event in capture_wire_stream(
                     client.stream(call, "synthetic-key", access), capture
                 ):
-                    assert capture.inline_ui_source_version == (1 if hint and suffix else None)
+                    assert capture.inline_ui_source_version == expect_receipt
                     result.append(event)
                 starts = [event for event in result if isinstance(event, StreamStartEvent)]
                 if route == "anthropic-no-start":
@@ -207,13 +214,24 @@ async def test_local_http_adapter_hint_receipt_matches_posted_wire(
     assert path_before == path_after
     if suffix is not None:
         assert after[rows].pop() == suffix
-    assert after == before  # system, tools, cache points and tool-result shape are unchanged
+        assert after == before  # system, tools, cache points and tool-result shape are unchanged
+    elif route == "radient":
+        # Radient folds the inline-UI hint into the last leading system message
+        # while preserving earlier system blocks, message role order, tool rows,
+        # and cache_control markers.
+        assert [m["role"] for m in after[rows]] == [m["role"] for m in before[rows]]
+        assert after[rows][0] == before[rows][0]
+        assert after[rows][2:] == before[rows][2:]
+        assert INSTRUCTIONS in json.dumps(after[rows][1])
+        assert '"cache_control"' in json.dumps(after[rows])
+    else:
+        assert after == before
     if anthropic or route == "radient":
         assert '"cache_control"' in json.dumps(before[rows])
     if route == "anthropic-oauth":
         assert headers["authorization"] == "Bearer synthetic-token"
         assert before["system"][0]["text"] == AnthropicClient.CLAUDE_CODE_IDENTITY
-    print(f"{route}: {path_after} 200; exact original prefix; hint={suffix is not None}")
+    print(f"{route}: {path_after} 200; exact original prefix; hint={suffix is not None or route == 'radient'}")
 
 
 async def test_gemini_diagnostics_distinguish_hint_movement_from_history_change() -> None:

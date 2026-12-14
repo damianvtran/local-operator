@@ -745,6 +745,7 @@ export type MessageParams = {
   "wire.errors.auth.input_invalid": undefined;
   "wire.errors.auth.key_not_accepted": undefined;
   "wire.errors.auth.key_rejected": undefined;
+  "wire.errors.auth.local_probe_unreachable": undefined;
   "wire.errors.auth.local_server_only": undefined;
   "wire.errors.auth.provider_refusal": { "error": string };
   "wire.errors.auth.server_address_missing": undefined;
@@ -1290,6 +1291,7 @@ export type MessageParams = {
   "wire.phone_access.title": undefined;
   "wire.providers.connect.key_invalid_characters": undefined;
   "wire.providers.connect.key_rejected": { "label": string };
+  "wire.providers.connect.key_rejected_cta": { "reason": string; "label": string; "command": string };
   "wire.providers.connect.key_unreachable": { "label": string };
   "wire.providers.connect.key_unverified": { "label": string; "status": string };
   "wire.providers.connect.suggested_automatic": undefined;

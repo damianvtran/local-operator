@@ -18,7 +18,12 @@ _MAX_SOURCE = 16 * 1024
 _MAX_ROWS = 32
 _MAX_COLUMNS = 8
 _MAX_TEXT = 256
+_MAX_SHORT_TEXT = 64
 _MAX_SERIES = 4
+_MAX_ACTION_ITEMS = 8
+_MAX_PREFERENCE_FIELDS = 6
+_MIN_PREFERENCE_OPTIONS = 2
+_MAX_PREFERENCE_OPTIONS = 10
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 # 60 terminal cells less the transcript gutter, row inset and scrollbar.
 # Fit with natural column widths or use wrapping field/value rows instead of
@@ -31,6 +36,33 @@ _MAYBE_OPENER = re.compile(r" {0,3}(?:`{3,}|~{3,})[ \t]*([a-z-]*)[ \t]*")
 _SHORT_OPENER = re.compile(r"( {0,3})(`{1,2}|~{1,2})")
 _CATEGORY_TYPES = ("bar", "line", "pie", "histogram")
 _GRID_TYPES = ("table", "spreadsheet", "heatmap")
+_PREFERENCE_KINDS = ("text", "single", "multi")
+# Closed allowlist of desktop navigation targets synchronized with
+# local-operator-ui (inline-ui-parts.ts). Unknown targets are rejected so a
+# card can never invent arbitrary URLs or routes.
+_ACTION_TARGETS = frozenset(
+    {
+        "agents",
+        "agent-hub",
+        "schedules",
+        "projects",
+        "browser",
+        "library",
+        "notifications",
+        "team-bridge",
+        "settings:general",
+        "settings:models",
+        "settings:integrations",
+        "settings:imports",
+        "settings:instructions",
+        "settings:notifications",
+        "settings:appearance",
+        "settings:voice",
+        "settings:shortcuts",
+        "settings:account",
+        "settings:privacy",
+    }
+)
 
 
 def _utf16_length(text: str) -> int:
@@ -43,6 +75,10 @@ def _text(value: object) -> TypeGuard[str]:
 
 def _label(value: object) -> TypeGuard[str]:
     return _text(value) and bool(value.strip())
+
+
+def _short_label(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _utf16_length(value) <= _MAX_SHORT_TEXT and bool(value.strip())
 
 
 def _number(value: object) -> TypeGuard[int | float]:
@@ -179,10 +215,157 @@ def _decode(source: str) -> _Widget | None:
     return _validate_widget(value)
 
 
+def _validate_actions(value: dict[str, Any]) -> _Widget | None:
+    if set(value) - {"type", "title", "description", "items"}:
+        return None
+    if "description" in value and not _text(value["description"]):
+        return None
+    items = value.get("items")
+    if not isinstance(items, list) or not 0 < len(items) <= _MAX_ACTION_ITEMS:
+        return None
+    clean_items: list[dict[str, Any]] = []
+    lines = [f"**{_safe(value['title'])}**"]
+    if value.get("description"):
+        lines.extend(["", _safe(value["description"])])
+    lines.append("")
+    for raw in items:
+        if not isinstance(raw, dict):
+            return None
+        if set(raw) - {"label", "description", "target", "prompt"}:
+            return None
+        if not _label(raw.get("label")):
+            return None
+        if "description" in raw and not _text(raw["description"]):
+            return None
+        has_target = "target" in raw
+        has_prompt = "prompt" in raw
+        if has_target == has_prompt:
+            return None
+        entry: dict[str, Any] = {"label": raw["label"]}
+        if "description" in raw:
+            entry["description"] = raw["description"]
+        bullet = f"- **{_safe(raw['label'])}**"
+        if raw.get("description"):
+            bullet += f" — {_safe(raw['description'])}"
+        if has_target:
+            target = raw["target"]
+            if not isinstance(target, str) or target not in _ACTION_TARGETS:
+                return None
+            entry["target"] = target
+            # `target` is already validated against the closed ASCII allowlist
+            # `_ACTION_TARGETS`; rendering `:` as ` > ` keeps terminal output
+            # readable without `_safe` turning colons into HTML entities.
+            bullet += f" (open {target.replace(':', ' > ')})"
+        else:
+            prompt = raw["prompt"]
+            if not _label(prompt):
+                return None
+            entry["prompt"] = prompt
+            bullet += f' (reply: "{_safe(prompt)}")'
+        clean_items.append(entry)
+        lines.append(bullet)
+    payload: dict[str, Any] = {
+        "type": "actions",
+        "title": value["title"],
+        "items": clean_items,
+    }
+    if "description" in value:
+        payload["description"] = value["description"]
+    return {"payload": payload, "terminal": "\n".join(lines)}
+
+
+def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
+    if set(value) - {"type", "title", "description", "submitLabel", "fields"}:
+        return None
+    if "description" in value and not _text(value["description"]):
+        return None
+    if "submitLabel" in value and not _short_label(value["submitLabel"]):
+        return None
+    fields = value.get("fields")
+    if not isinstance(fields, list) or not 0 < len(fields) <= _MAX_PREFERENCE_FIELDS:
+        return None
+    clean_fields: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    lines = [f"**{_safe(value['title'])}**"]
+    if value.get("description"):
+        lines.extend(["", _safe(value["description"])])
+    lines.append("")
+    for raw in fields:
+        if not isinstance(raw, dict):
+            return None
+        field_id = raw.get("id")
+        label = raw.get("label")
+        kind = raw.get("kind")
+        if (
+            not _short_label(field_id)
+            or field_id in seen_ids
+            or not _label(label)
+            or kind not in _PREFERENCE_KINDS
+        ):
+            return None
+        seen_ids.add(field_id)
+        entry: dict[str, Any] = {"id": field_id, "label": label, "kind": kind}
+        if kind == "text":
+            if set(raw) - {"id", "label", "kind", "placeholder", "default"}:
+                return None
+            if "placeholder" in raw:
+                if not _text(raw["placeholder"]):
+                    return None
+                entry["placeholder"] = raw["placeholder"]
+            if "default" in raw:
+                if not _text(raw["default"]):
+                    return None
+                entry["default"] = raw["default"]
+            bullet = f"- **{_safe(label)}**"
+            if raw.get("placeholder"):
+                bullet += f" ({_safe(raw['placeholder'])})"
+            lines.append(bullet)
+        else:
+            if set(raw) - {"id", "label", "kind", "options", "default"}:
+                return None
+            options = raw.get("options")
+            if (
+                not isinstance(options, list)
+                or not _MIN_PREFERENCE_OPTIONS <= len(options) <= _MAX_PREFERENCE_OPTIONS
+                or not all(map(_label, options))
+            ):
+                return None
+            entry["options"] = list(options)
+            if "default" in raw:
+                default = raw["default"]
+                if kind == "single":
+                    if not isinstance(default, str) or default not in options:
+                        return None
+                    entry["default"] = default
+                else:
+                    if not isinstance(default, list) or not all(
+                        isinstance(choice, str) and choice in options for choice in default
+                    ):
+                        return None
+                    entry["default"] = list(default)
+            rendered_options = ", ".join(_safe(option) for option in options)
+            lines.append(f"- **{_safe(label)}:** {rendered_options}")
+        clean_fields.append(entry)
+    payload: dict[str, Any] = {
+        "type": "preferences",
+        "title": value["title"],
+        "fields": clean_fields,
+    }
+    if "description" in value:
+        payload["description"] = value["description"]
+    if "submitLabel" in value:
+        payload["submitLabel"] = value["submitLabel"]
+    return {"payload": payload, "terminal": "\n".join(lines)}
+
+
 def _validate_widget(value: object) -> _Widget | None:
     if not isinstance(value, dict) or not _label(value.get("title")):
         return None
     kind = value.get("type")
+    if kind == "actions":
+        return _validate_actions(value)
+    if kind == "preferences":
+        return _validate_preferences(value)
     if kind in (*_CATEGORY_TYPES, "heatmap", "series") and "unit" in value:
         if not _text(value["unit"]):
             return None

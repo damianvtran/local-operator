@@ -17868,7 +17868,10 @@ def login_command(args: argparse.Namespace) -> int:
     try:
         from local_operator.providers.auth_cli import run_login
     except ImportError:
-        print("\n\033[1;31mError: provider login support is not available in this build\033[0m")
+        from local_operator.i18n.keys import cli_login as _cli_login_keys
+        from local_operator.i18n.text import tr as _tr
+
+        print(f"\n\033[1;31m{_tr('cli.login')(_cli_login_keys.unavailable_build())}\033[0m")
         return 1
     auth_store, config_dir_path = _build_auth_stack(config_dir())
     try:
@@ -17888,7 +17891,10 @@ def logout_command(args: argparse.Namespace) -> int:
     try:
         from local_operator.providers.auth_cli import run_logout
     except ImportError:
-        print("\n\033[1;31mError: provider login support is not available in this build\033[0m")
+        from local_operator.i18n.keys import cli_login as _cli_login_keys
+        from local_operator.i18n.text import tr as _tr
+
+        print(f"\n\033[1;31m{_tr('cli.login')(_cli_login_keys.unavailable_build())}\033[0m")
         return 1
     auth_store, _config_dir = _build_auth_stack(config_dir())
     try:
@@ -17907,7 +17913,10 @@ def login_status_command() -> int:
     try:
         from local_operator.providers.auth_cli import list_logins
     except ImportError:
-        print("\n\033[1;31mError: provider login support is not available in this build\033[0m")
+        from local_operator.i18n.keys import cli_login as _cli_login_keys
+        from local_operator.i18n.text import tr as _tr
+
+        print(f"\n\033[1;31m{_tr('cli.login')(_cli_login_keys.unavailable_build())}\033[0m")
         return 1
     auth_store, config_dir_path = _build_auth_stack(config_dir())
     try:
@@ -18884,6 +18893,7 @@ def _preflight_hosting_model(
     imports stay lazy so this never weights down parser-only paths.
     """
     from local_operator.session_factory import (
+        HostingNotChatError,
         HostingNotConfiguredError,
         HostingUnknownError,
         ModelNotConfiguredError,
@@ -18892,6 +18902,22 @@ def _preflight_hosting_model(
 
     try:
         hosting, _model_name = resolve_hosting_model(current_agent, args, config_manager)
+    except HostingNotChatError as exc:
+        # Hosting names a real provider that cannot serve chat turns (decision-,
+        # speech-, or media-only). Matched BEFORE HostingNotConfiguredError so
+        # non-interactive paths print the exact diagnosis + source-aware remedy
+        # instead of claiming nothing is configured, while interactive TUI enters
+        # its guided setup state with the dedicated non-chat message.
+        if allow_setup_state:
+            return None
+        from local_operator.cli_style import ERROR, paint
+        from local_operator.i18n.keys import cli_login as _cli_login_keys
+        from local_operator.i18n.text import tr as _tr
+
+        print(paint(f"Error: {exc}", ERROR, stream=sys.stderr), file=sys.stderr)
+        if getattr(exc, "source", "config") == "config":
+            print(_tr("cli.login")(_cli_login_keys.not_chat_hint()), file=sys.stderr)
+        return 1
     except ModelNotConfiguredError as exc:
         # Hosting is a real provider but has no resolvable model -- the state
         # `/login <provider-with-no-default>` writes on purpose. Recoverable on
@@ -19700,6 +19726,16 @@ def _dispatch_serve(args: argparse.Namespace, idle_update_control: IdleUpdateCha
             idle_update_control=idle_update_control,
         )
     return serve_command(args.host, args.port, args.reload, listener_fd=args.listener_fd)
+
+
+def _has_explicit_tui_target(args: argparse.Namespace) -> bool:
+    """Whether launch flags explicitly target a session/agent/team/temporary chat."""
+    return bool(
+        getattr(args, "temporary", False)
+        or getattr(args, "agent_name", None)
+        or getattr(args, "team", None)
+        or getattr(args, "resume", None)
+    )
 
 
 def main() -> int:
@@ -21245,6 +21281,12 @@ def main() -> int:
                 # against that call keeps working.
                 if getattr(args, "temporary", False):
                     tui_entry = functools.partial(tui_entry, start_temporary=True)
+                # Explicit target launches (``--temporary``, ``--agent``,
+                # ``--team``, ``--resume``) must never be hijacked by fresh-install
+                # Aida first-run boot routing. Bound only when set so plain
+                # ``lop`` starts and test stand-ins keep their exact call shape.
+                if _has_explicit_tui_target(args):
+                    tui_entry = functools.partial(tui_entry, explicit_target=True)
 
                 # ``/resume <id>`` in the TUI needs a factory that boots an
                 # ARBITRARY session, not just the one the launch args named.

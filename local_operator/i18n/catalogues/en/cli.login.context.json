@@ -1,0 +1,37 @@
+{
+  "cli.login.unknown_provider": {
+    "role": "CLI error line",
+    "tone": "plain, actionable",
+    "note": "Printed when `lop login <provider>` gets an unrecognized provider ID. {provider} is the typed ID. Keep `lop login` and `lop login radient` untranslated."
+  },
+  "cli.login.no_interactive": {
+    "role": "CLI error line",
+    "tone": "plain, actionable",
+    "note": "Printed when `lop login <provider>` targets a provider with neither interactive login nor local server setup. {provider} is the provider ID; keep `lop login` untranslated."
+  },
+  "cli.login.failed_cta": {
+    "role": "CLI error message with retry command",
+    "tone": "plain, actionable",
+    "note": "Printed when a cloud provider CLI login fails. {error} is the underlying error; {provider} is the provider ID; keep `lop login {provider}` untranslated."
+  },
+  "cli.login.local_setup_failed_cta": {
+    "role": "CLI error message with retry command",
+    "tone": "plain, actionable",
+    "note": "Printed when local server setup via `lop login <local-provider>` fails. {error} is the error; {label} is the server name (e.g. Ollama); {provider} is the provider ID; keep `lop login {provider}` untranslated."
+  },
+  "cli.login.unavailable_build": {
+    "role": "CLI error line",
+    "tone": "plain, actionable",
+    "note": "Printed when provider login modules cannot be imported from the CLI. Keep `lop-update` and `pip install -e '.[all]'` untranslated."
+  },
+  "cli.login.non_chat_unchanged": {
+    "role": "CLI receipt line",
+    "tone": "plain, actionable",
+    "note": "Printed after `lop login` for a non-chat provider (decision-only, speech-only, or media-only) when no chat hosting is configured yet. Keep `lop login <provider>` and `lop config edit hosting <provider>` untranslated."
+  },
+  "cli.login.not_chat_hint": {
+    "role": "CLI recovery hint",
+    "tone": "plain, actionable",
+    "note": "Printed after a non-chat hosting preflight error when hosting came from config.yml. Keep `lop login radient` and `lop config edit hosting <provider>` untranslated."
+  }
+}

@@ -636,10 +636,13 @@ async def probe_provider(provider_id: str, host: DesktopAuth = Depends(get_deskt
             response = await client.get(base_url.rstrip("/") + "/models")
     except httpx.HTTPError:
         # The exception text can carry the resolved endpoint and proxy details.
-        # The user needs the verdict and the address they configured, which the
-        # grid already shows, not a transport dump.
+        # The user needs the verdict and an actionable local-server CTA, not a
+        # transport dump.
         return _reply(
-            {"reachable": False, "detail": "No server answered at this address."},
+            {
+                "reachable": False,
+                "detail": w.local_probe_unreachable().envelope()["text"],
+            },
             "Provider not reachable.",
         )
     # Any HTTP answer proves something is listening and speaking HTTP, which is

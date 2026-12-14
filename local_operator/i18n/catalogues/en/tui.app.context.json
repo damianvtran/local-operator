@@ -343,5 +343,121 @@
     "tone": "terse",
     "maxCells": 32,
     "note": "Why a temporary chat is not being deleted yet (hold code 'cannot_verify')."
+  },
+  "tui.app.aida.waking_activity": {
+    "role": "working indicator label",
+    "tone": "calm, active",
+    "note": "Animated working-line label shown while Aida's first-run greeting wake is starting up. {name} is the assistant's configured display name (default Aida)."
+  },
+  "tui.app.aida.waking_headline": {
+    "role": "splash toast headline",
+    "tone": "calm, active",
+    "note": "Short toast headline shown when opening Aida's first-run conversation while she wakes up. {name} is the assistant's display name."
+  },
+  "tui.app.aida.waking_splash": {
+    "role": "splash status notice",
+    "tone": "warm, reassuring",
+    "note": "Splash line shown while Aida's first-run greeting is waking up so the user knows she is about to speak and can reply anytime. {name} is the assistant's display name."
+  },
+  "tui.app.aida.waking_paused": {
+    "role": "splash status notice",
+    "tone": "plain, actionable",
+    "note": "Shown on first-run open when Aida is paused. Keep '/aida resume' untranslated. {name} is the assistant's display name."
+  },
+  "tui.app.aida.waking_retry": {
+    "role": "splash warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when Aida's greeting could not be armed right away. Keep '/aida' and '/login' untranslated. {name} is the assistant's display name."
+  },
+  "tui.app.aida.waking_no_provider": {
+    "role": "splash warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when Aida's greeting cannot run because no AI provider credential is connected. Keep '/login radient' and '/login' untranslated. {name} is the assistant's display name."
+  },
+  "tui.app.aida.waking_failed_notice": {
+    "role": "transcript warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when Aida's first-run greeting failed before completing. {name} is the assistant's display name; {reason} is a short error detail. Keep '/aida' and '/login' untranslated."
+  },
+  "tui.app.aida.ensure_failed": {
+    "role": "transcript warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /aida cannot create or open Aida's session. {marker} is the identity glyph; {name} is the assistant's display name; {error} is the underlying error. Keep '/aida' untranslated."
+  },
+  "tui.app.aida.disabled_env": {
+    "role": "transcript notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /aida is invoked while LOCAL_OPERATOR_NO_AIDA is set in the environment. {marker} is the identity glyph; {name} is the assistant's display name. Keep 'LOCAL_OPERATOR_NO_AIDA' untranslated."
+  },
+  "tui.app.aida.disabled_config": {
+    "role": "transcript notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /aida is invoked while aida.enabled is false in config.yml. {marker} is the identity glyph; {name} is the assistant's display name. Keep 'aida.enabled', '/settings', and '`lop config edit aida.enabled true`' untranslated."
+  },
+  "tui.app.aida.no_launcher": {
+    "role": "transcript warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /aida is run in an embedded TUI with no session resume factory. {name} is the assistant's display name. Keep '`lop`' untranslated."
+  },
+  "tui.app.setup.not_chat_headline": {
+    "role": "splash toast headline",
+    "tone": "plain, concise",
+    "note": "Toast headline when configured hosting is a real non-chat provider (decision-only, speech-only, or media-only). {hosting} is the provider ID."
+  },
+  "tui.app.setup.not_chat_config": {
+    "role": "splash warning notice",
+    "tone": "plain, action-first",
+    "maxCells": 74,
+    "note": "Action-first splash line when config.yml hosting is not a chat provider. {command} is a slash command such as '/login radient'; {hosting} is the provider ID. Keep '/model' untranslated."
+  },
+  "tui.app.setup.not_chat_source": {
+    "role": "splash warning notice",
+    "tone": "plain, concise",
+    "note": "Splash line when a non-chat hosting came from --hosting, an agent, or a team rather than config.yml. {hosting} is the provider ID; {origin} is '--hosting', 'the agent', or 'the team'."
+  },
+  "tui.app.setup.boot_failed_cta": {
+    "role": "transcript error notice",
+    "tone": "plain, actionable",
+    "note": "Shown when session boot fails with a non-setup error. Keep the leading 'session failed to start:' phrasing and keep '/login', '/model', '/reload' untranslated. {error} is the failure message."
+  },
+  "tui.app.login.none_available": {
+    "role": "transcript warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /login finds no interactive login providers in the registry. Keep '/settings' untranslated."
+  },
+  "tui.app.login.unknown_provider": {
+    "role": "transcript warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /login receives an unrecognized provider ID. Keep 'unknown provider: {provider}' leading phrasing and keep '/login' and '/login radient' untranslated."
+  },
+  "tui.app.login.no_interactive": {
+    "role": "transcript warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /login targets a provider without interactive login or local setup. {provider} is the provider ID; keep '/login' untranslated."
+  },
+  "tui.app.login.status_unavailable": {
+    "role": "transcript error notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /login status cannot read the credential store. {error} is the error detail; keep '/login status' untranslated."
+  },
+  "tui.app.login.failed_cta": {
+    "role": "transcript error notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /login fails for a cloud provider. {error} is the failure message; {provider} is the provider ID; keep '/login {provider}' untranslated."
+  },
+  "tui.app.login.local_setup_failed_cta": {
+    "role": "transcript error notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /login fails for a local-server provider (Ollama, LM Studio, vLLM, etc.). {error} is the failure message; {provider} is the provider ID; keep '/login {provider}' untranslated."
+  },
+  "tui.app.logout.usage": {
+    "role": "transcript warning notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /logout is run without a provider argument. Keep '/logout <provider>' and '/login status' untranslated."
+  },
+  "tui.app.logout.failed": {
+    "role": "transcript error notice",
+    "tone": "plain, actionable",
+    "note": "Shown when /logout fails. {error} is the failure message; keep '/login status' untranslated."
   }
 }

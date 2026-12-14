@@ -507,6 +507,46 @@ def create_api_key_login(
             # LoginError (not ValueError) because every host already renders
             # that as a one-line "Login failed: …" rather than a stack trace.
             raise LoginError(refusal)
+        validate_key = _kwargs.get("validate_key", True)
+        check_provider = _kwargs.get("provider_id") or getattr(login, "__lo_provider_id__", None)
+        if validate_key and isinstance(check_provider, str) and check_provider:
+            from local_operator.i18n.keys import wire_providers_connect as _wc
+            from local_operator.i18n.text import tr as _tr
+            from local_operator.providers import key_check
+
+            verdict = await key_check.check_api_key(check_provider, key)
+            if verdict.valid is False:
+                retry_provider = str(
+                    _kwargs.get("retry_provider")
+                    or getattr(login, "__lo_retry_provider_id__", None)
+                    or check_provider
+                )
+                surface = str(_kwargs.get("surface") or "")
+                command = (
+                    f"/login {retry_provider}"
+                    if surface == "tui"
+                    else f"lop login {retry_provider}"
+                )
+                reason = verdict.reason or _tr("wire.providers.connect")(
+                    _wc.key_rejected(label=provider_label)
+                )
+                raise LoginError(
+                    _tr("wire.providers.connect")(
+                        _wc.key_rejected_cta(
+                            reason=reason,
+                            label=provider_label,
+                            command=command,
+                        )
+                    )
+                )
+            if verdict.valid is None and verdict.reason:
+                # Offline / proxy / rate-limit / unsupported probe: fail open so
+                # we never block a valid key when verification cannot reach the
+                # provider, while warning the user plainly.
+                if callbacks.on_warning is not None:
+                    await maybe_await(callbacks.on_warning(verdict.reason))
+                elif callbacks.on_progress is not None:
+                    await maybe_await(callbacks.on_progress(verdict.reason))
         return key
 
     setattr(login, PASTE_PROMPT_ATTR, True)
@@ -1193,6 +1233,10 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
 ]
 
 _BY_ID: dict[str, ProviderDefinition] = {p.id: p for p in PROVIDER_REGISTRY}
+for _entry in PROVIDER_REGISTRY:
+    if _entry.login is not None and getattr(_entry.login, "__lo_api_key_login__", False):
+        setattr(_entry.login, "__lo_provider_id__", _entry.store_credentials_as or _entry.id)
+        setattr(_entry.login, "__lo_retry_provider_id__", _entry.id)
 
 # Legacy ``--hosting`` aliases (noop behaved like the mock host).
 _ALIASES: dict[str, str] = {"noop": "test"}

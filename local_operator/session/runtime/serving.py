@@ -1397,6 +1397,7 @@ class ServingSessionHandle(SessionHandle):
         self._goal_recovery_queued = False
         self._aida_trigger_drain_queued = False
         self._aida_trigger_seen_stat: tuple[int, int, int] | None = None
+        self._aida_onboarding_seen_stat: tuple[int, int, int] | None = None
         self._active_prompt_command_id: str | None = None
         self._desktop_mcp: Any = None
         self._desktop_cwd = cwd
@@ -5729,16 +5730,51 @@ class ServingSessionHandle(SessionHandle):
         )
         if root is None or not session_id:
             return
+        from local_operator.aida import onboarding as aida_onboarding
+        from local_operator.aida import state as aida_state
         from local_operator.wakes import triggers
 
-        path = triggers.pending_path(Path(root), session_id)
+        root_path = Path(root)
+        path = triggers.pending_path(root_path, session_id)
         try:
             st = path.stat()
+            trigger_stat_key: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             self._aida_trigger_seen_stat = None
-            return
-        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
-        if stat_key == self._aida_trigger_seen_stat:
+            trigger_stat_key = None
+
+        onboarding_path = aida_state.onboarding_path(root_path)
+        try:
+            ob_st = onboarding_path.stat()
+            onboarding_stat_key: tuple[int, int, int] | None = (
+                ob_st.st_mtime_ns,
+                ob_st.st_size,
+                ob_st.st_ino,
+            )
+        except OSError:
+            self._aida_onboarding_seen_stat = None
+            onboarding_stat_key = None
+
+        trigger_changed = (
+            trigger_stat_key is not None and trigger_stat_key != self._aida_trigger_seen_stat
+        )
+        onboarding_changed = (
+            onboarding_stat_key is not None
+            and onboarding_stat_key != self._aida_onboarding_seen_stat
+        )
+        onboarding_armable_now = False
+        if onboarding_stat_key is not None:
+            attended_fn = getattr(session, "_aida_greeting_may_land", None)
+            may_check = onboarding_changed or (callable(attended_fn) and attended_fn())
+            if may_check:
+                try:
+                    onboarding_armable_now = aida_onboarding.greeting_armable(root_path)
+                except Exception:  # noqa: BLE001
+                    onboarding_armable_now = False
+
+        if not (trigger_changed or onboarding_armable_now):
+            if onboarding_changed and onboarding_stat_key is not None:
+                self._aida_onboarding_seen_stat = onboarding_stat_key
             return
         reconcile: Callable[[], Awaitable[Any]] | None = getattr(
             session, "_aida_reconcile_now", None
@@ -5759,13 +5795,24 @@ class ServingSessionHandle(SessionHandle):
                 result = await reconcile()
                 if result is False:
                     return
-                try:
-                    post = path.stat()
-                except OSError:
-                    self._aida_trigger_seen_stat = None
-                else:
-                    post_key = (post.st_mtime_ns, post.st_size, post.st_ino)
-                    self._aida_trigger_seen_stat = stat_key if post_key == stat_key else None
+                if trigger_stat_key is not None:
+                    try:
+                        post = path.stat()
+                    except OSError:
+                        self._aida_trigger_seen_stat = None
+                    else:
+                        post_key = (post.st_mtime_ns, post.st_size, post.st_ino)
+                        self._aida_trigger_seen_stat = (
+                            trigger_stat_key if post_key == trigger_stat_key else None
+                        )
+                if onboarding_stat_key is not None:
+                    try:
+                        ob_post = onboarding_path.stat()
+                    except OSError:
+                        self._aida_onboarding_seen_stat = None
+                    else:
+                        ob_post_key = (ob_post.st_mtime_ns, ob_post.st_size, ob_post.st_ino)
+                        self._aida_onboarding_seen_stat = ob_post_key
             except Exception:  # noqa: BLE001 — trigger drain must never break serving
                 logger.debug("aida trigger heartbeat drain failed", exc_info=True)
             finally:
@@ -8698,6 +8745,7 @@ class ServingSessionHandle(SessionHandle):
         # which the operator named as places the greeting must NOT land.
         try:
             self._session._aida_attended_probe = lambda: bool(self._attended_surfaces())
+            self._session._aida_inline_ui_probe = self._attended_inline_ui_surface
         except Exception:  # noqa: BLE001 — a session without the slot keeps its default
             logger.debug("could not install the attended probe", exc_info=True)
         # R2-2: the item ladder's rung-4 stand-down reads the same surface table,
@@ -8770,6 +8818,38 @@ class ServingSessionHandle(SessionHandle):
         except Exception:  # noqa: BLE001 — unreadable means "cannot tell"
             logger.debug("could not read the attended surfaces", exc_info=True)
             return frozenset()
+
+    def _attended_inline_ui_surface(self) -> tuple[str, bool] | None:
+        """Attended surface and inline-UI capability for Aida's first-run wake."""
+        reader = getattr(self._registrant, "attended_inline_ui_surface", None)
+        if not callable(reader):
+            return None
+        try:
+            return cast("tuple[str, bool] | None", reader())
+        except Exception:  # noqa: BLE001
+            logger.debug("could not read attended inline-UI surface", exc_info=True)
+            return None
+
+    def aida_onboarding_needs_nudge(self) -> bool:
+        """Cheap stat check for desktop lease beats: True when onboarding.json changed
+        or holds an armable greeting request for Aida's live runtime."""
+        session = self._session
+        if not getattr(session, "_aida_duty", False) or self._disposing:
+            return False
+        root = self._config_dir or getattr(session, "_config_dir", None)
+        if root is None:
+            return False
+        try:
+            from local_operator.aida import onboarding as aida_onboarding
+            from local_operator.aida import state as aida_state
+
+            root_path = Path(root)
+            ob_path = aida_state.onboarding_path(root_path)
+            if not ob_path.exists():
+                return False
+            return aida_onboarding.greeting_armable(root_path)
+        except Exception:  # noqa: BLE001
+            return False
 
     def aida_attended(self) -> None:
         """A local human surface arrived: let a withheld greeting re-arm now.

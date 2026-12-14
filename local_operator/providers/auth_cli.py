@@ -317,6 +317,22 @@ def _callbacks_interactive(definition: ProviderDefinition) -> LoginCallbacks:
         race["over"] = True
         return await on_manual_code_input()
 
+    async def on_local_setup_input(field: str, default: str, secret: bool) -> str | None:
+        import getpass
+
+        prompt_text = f"{field} [{default}]: " if default else f"{field}: "
+        if secret:
+            if not sys.stdin.isatty():
+                raw = await _read_on_daemon(lambda: input(prompt_text))
+            else:
+                raw = await _read_on_daemon(lambda: getpass.getpass(prompt_text))
+        else:
+            raw = await _read_on_daemon(lambda: input(prompt_text))
+        if raw is None:
+            return None
+        trimmed = raw.strip()
+        return trimmed if trimmed else default
+
     def on_input_rejected() -> None:
         race["over"] = False
 
@@ -327,11 +343,10 @@ def _callbacks_interactive(definition: ProviderDefinition) -> LoginCallbacks:
     return LoginCallbacks(
         on_auth_url=on_auth_url,
         on_progress=on_progress,
+        on_warning=on_progress,
         on_input_rejected=on_input_rejected,
         on_manual_code_input=manual_input,
-        # Keep local-server setup's existing host support unchanged. This hook
-        # is for required post-auth fields, not a new endpoint setup wizard.
-        on_setup_input=on_setup_input if not definition.local_setup else None,
+        on_setup_input=on_local_setup_input if definition.local_setup else on_setup_input,
         displays_warnings=True,
     )
 
@@ -431,7 +446,9 @@ def _aws_callbacks(
     )
 
 
-async def _login_or_cancel(login: Any, callbacks: LoginCallbacks, aborted: Any) -> Any:
+async def _login_or_cancel(
+    login: Any, callbacks: LoginCallbacks, aborted: Any, **extra: Any
+) -> Any:
     """Run a login, and give up on it the moment the abort signal fires.
 
     The signal is passed down as well, because a provider that WATCHES it can
@@ -452,7 +469,7 @@ async def _login_or_cancel(login: Any, callbacks: LoginCallbacks, aborted: Any) 
     task is cancelled and reaped so no login continues detached from the
     command that started it.
     """
-    login_task = asyncio.ensure_future(login(callbacks, signal=aborted))
+    login_task = asyncio.ensure_future(login(callbacks, signal=aborted, **extra))
     abort_task = asyncio.ensure_future(aborted.wait())
     try:
         done, _pending = await asyncio.wait(
@@ -843,12 +860,45 @@ def run_login(
         )
         return 0
 
+    from local_operator.i18n.keys import cli_login as _cli_login_keys
+    from local_operator.i18n.text import tr as _tr
+
+    _t_cli = _tr("cli.login")
+
     definition = get_provider_definition(provider_id)
     if definition is None:
-        print(f"Unknown provider: {provider_id}")
+        print(_t_cli(_cli_login_keys.unknown_provider(provider=provider_id)))
         return 1
+    if definition.local_setup:
+        from local_operator.providers.controller import ProviderController
+
+        controller = ProviderController(
+            auth_store, _config_dir, login_callbacks=_callbacks_interactive
+        )
+        try:
+            with _terminal_state_restored():
+                message = asyncio.run(controller.login(definition.id))
+        except LoginCancelledError:
+            print(_cancelled_message(definition))
+            return 130
+        except KeyboardInterrupt:
+            print(_cancelled_message(definition))
+            return 130
+        except (ValueError, LoginError) as exc:
+            print(
+                _t_cli(
+                    _cli_login_keys.local_setup_failed_cta(
+                        error=str(exc),
+                        label=definition.name,
+                        provider=definition.id,
+                    )
+                )
+            )
+            return 1
+        print(message)
+        return 0
     if definition.login is None:
-        print(f"Provider '{provider_id}' has no interactive login.")
+        print(_t_cli(_cli_login_keys.no_interactive(provider=provider_id)))
         return 1
 
     login = definition.login
@@ -861,6 +911,16 @@ def run_login(
         # redirects to a loopback port on a machine they are not sitting at,
         # and finds out only at the 300 s timeout (audit Q8).
         print(hint)
+
+    api_key_extra: dict[str, Any] = (
+        {
+            "provider_id": credential_provider_id(definition.id),
+            "retry_provider": definition.id,
+            "surface": "cli",
+        }
+        if getattr(login, "__lo_api_key_login__", False)
+        else {}
+    )
 
     async def _run() -> str | dict[str, Any]:
         # A Ctrl+C during a PENDING login has to cancel the login, not merely
@@ -889,7 +949,7 @@ def run_login(
             # tidy about the teardown.
             pass
         try:
-            result = await _login_or_cancel(login, callbacks, aborted)
+            result = await _login_or_cancel(login, callbacks, aborted, **api_key_extra)
             # Profile verification adds an await after exchange. A completion
             # that arrived after abandonment must not reach persistence.
             if aborted.aborted:
@@ -925,7 +985,7 @@ def run_login(
         if isinstance(exc, LoginCancelledError):
             print(_cancelled_message(definition))
             return 130
-        print(f"Login failed: {exc}")
+        print(_t_cli(_cli_login_keys.failed_cta(error=str(exc), provider=definition.id)))
         return 1
     except KeyboardInterrupt:
         # The fallback for a host where the loop-level handler could not be
@@ -961,7 +1021,7 @@ def run_login(
         if isinstance(exc, LoginCancelledError):
             print(_cancelled_message(definition))
             return 130
-        print(f"Login failed: {exc}")
+        print(_t_cli(_cli_login_keys.failed_cta(error=str(exc), provider=definition.id)))
         return 1
     if storage_provider == "radient":
         # This process exits right after sign-in, which would kill the org Agent
@@ -1177,6 +1237,7 @@ def _apply_login_defaults(provider_id: str, *, oauth: bool | None = None) -> Non
             oauth=oauth,
             accessible=accessible,
             config_dir=manager.config_dir,
+            surface="cli",
         )
         # The write is shared too (``apply_login_defaults``): a plan may set only
         # the model, which a hosting-gated write here used to drop.

@@ -1,4 +1,4 @@
-"""Deferred model surface for the two curated native plugin installs."""
+"""Deferred model surface for curated plugin discovery and native plugin setup."""
 
 from __future__ import annotations
 
@@ -19,18 +19,20 @@ from local_operator.harness.types import (
     ToolContext,
     ToolResult,
 )
+from local_operator.plugins.manifest import PluginCategory, PluginManifest
 from local_operator.tools.builtin import _error, _invalid_arguments, _text
 
 logger = logging.getLogger(__name__)
 _NAME = "plugins"
+_DEFAULT_CATALOG_LIMIT = 20
 
 
 class PluginsParams(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    op: Literal["list", "install", "connect"]
+    op: Literal["list", "catalog", "install", "connect"]
     plugin: Literal["google-workspace", "microsoft-365"] | None = Field(
-        default=None, description="Required for install/connect. Omit for list."
+        default=None, description="Required for install/connect. Omit for list/catalog."
     )
     add_account: bool = Field(
         default=False,
@@ -41,6 +43,24 @@ class PluginsParams(BaseModel):
     ] = Field(
         default_factory=list,
         description="Connect only: opt-in bundles from op=list. Omit for default mail access.",
+    )
+    query: str | None = Field(
+        default=None,
+        description="Catalog only: search curated plugins by name, id, publisher, or tag.",
+    )
+    category: PluginCategory | None = Field(
+        default=None,
+        description="Catalog only: filter curated plugins by category.",
+    )
+    featured: bool | None = Field(
+        default=None,
+        description="Catalog only: filter to featured curated plugins.",
+    )
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=50,
+        description="Catalog only: maximum entries to return (default 20, max 50).",
     )
 
 
@@ -66,7 +86,7 @@ async def _open_browser(url: str) -> bool:
 
 
 def _approval_tier(args: dict[str, Any]) -> Literal["read", "write"]:
-    return "read" if args.get("op") == "list" else "write"
+    return "read" if args.get("op") in ("list", "catalog") else "write"
 
 
 def _describe_approval(args: dict[str, Any], _cwd: str) -> str:
@@ -74,8 +94,80 @@ def _describe_approval(args: dict[str, Any], _cwd: str) -> str:
         p = PluginsParams.model_validate({key: val for key, val in args.items() if key != "i"})
     except ValidationError:
         return "plugins"
+    if p.op == "catalog":
+        parts = [_NAME, "catalog"]
+        if p.query:
+            parts.append(p.query)
+        elif p.category:
+            parts.append(p.category)
+        return " ".join(parts)
     options = [*(["add_account"] if p.add_account else []), *p.optional_bundles]
     return " ".join([_NAME, p.op, p.plugin or "", *options]).strip()
+
+
+def _installed_catalog_ids(root: Path) -> set[str]:
+    """Return curated catalog ids currently installed/enabled on this config root."""
+    installed: set[str] = set()
+    try:
+        from local_operator.plugins.store import PluginStore
+
+        store = PluginStore(root)
+        for item in store.list_installed():
+            if item.enabled:
+                installed.add(item.id)
+    except Exception:  # noqa: BLE001 — discovery degrades to empty
+        pass
+    try:
+        from local_operator.plugins.catalog import match_server_to_catalog
+
+        mcp_path = root / "mcp.json"
+        if mcp_path.is_file():
+            raw = json.loads(mcp_path.read_text(encoding="utf-8"))
+            servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+            if isinstance(servers, dict):
+                for name, cfg in servers.items():
+                    if not isinstance(name, str) or not isinstance(cfg, dict):
+                        continue
+                    if cfg.get("disabled") is True:
+                        continue
+                    matched = match_server_to_catalog(
+                        name=name,
+                        url=cfg.get("url") if isinstance(cfg.get("url"), str) else None,
+                        command=cfg.get("command") if isinstance(cfg.get("command"), str) else None,
+                        args=cfg.get("args") if isinstance(cfg.get("args"), list) else None,
+                    )
+                    if matched is not None:
+                        installed.add(matched.id)
+    except Exception:  # noqa: BLE001
+        pass
+    return installed
+
+
+def _catalog_setup_hint(plugin: PluginManifest) -> str:
+    """Concise, surface-aware setup instruction for a curated catalog entry."""
+    if plugin.kind == "builtin" and plugin.id in {"google-workspace", "microsoft-365"}:
+        return (
+            f"Built-in integration: use plugins(op='connect', plugin='{plugin.id}') after "
+            "explicit owner confirmation, or open Settings > Integrations in Desktop."
+        )
+    if plugin.kind == "mcp" and plugin.mcp is not None:
+        spec = plugin.mcp
+        if spec.transport in {"http", "sse"} and spec.url:
+            if plugin.auth_mode == "mcp_oauth" or spec.oauth:
+                return (
+                    f"Install from Desktop Settings > Integrations, or run: "
+                    f"lop mcp add {spec.server_name} --url {spec.url} && "
+                    f"lop mcp login {spec.server_name}"
+                )
+            return (
+                f"Install from Desktop Settings > Integrations, or run: "
+                f"lop mcp add {spec.server_name} --url {spec.url}"
+            )
+        return (
+            f"Install from Desktop Settings > Integrations, or configure "
+            f"'{spec.server_name}' in mcp.json (see guide://mcp)."
+        )
+    return "Install from Desktop Settings > Integrations (see guide://plugins)."
 
 
 def _result(tool_call_id: str, payload: dict[str, Any]) -> ToolResult:
@@ -102,14 +194,22 @@ async def _execute(
         return _invalid_arguments(
             tool_call_id, _NAME, "Expected a supported plugins operation, plugin and bundle names."
         )
-    if (p.op == "list") != (p.plugin is None) or (
-        p.op != "connect" and (p.add_account or p.optional_bundles)
+    has_catalog_args = (
+        p.query is not None
+        or p.category is not None
+        or p.featured is not None
+        or p.limit is not None
+    )
+    if (
+        (p.op in {"list", "catalog"}) != (p.plugin is None)
+        or (p.op != "connect" and (p.add_account or p.optional_bundles))
+        or (p.op != "catalog" and has_catalog_args)
     ):
         return _invalid_arguments(
             tool_call_id,
             _NAME,
-            "Use list alone, or install/connect with a built-in plugin id. "
-            "Only connect takes account and bundle options.",
+            "Use list alone, catalog with optional search filters, or install/connect with a "
+            "built-in plugin id. Only connect takes account and bundle options.",
         )
     if (
         context is None
@@ -140,6 +240,41 @@ async def _execute(
         )
 
         root = Path(context.memory_config_dir)
+        if p.op == "catalog":
+            from local_operator.plugins.catalog import search_curated_catalog
+
+            limit = p.limit if p.limit is not None else _DEFAULT_CATALOG_LIMIT
+            matches = search_curated_catalog(
+                query=p.query,
+                category=p.category,
+                featured=p.featured,
+            )
+            installed_ids = _installed_catalog_ids(root)
+            entries = [
+                {
+                    "id": plugin.id,
+                    "name": plugin.name,
+                    "kind": plugin.kind,
+                    "category": plugin.category,
+                    "description": plugin.tagline or plugin.description,
+                    "featured": plugin.featured,
+                    "installed": plugin.id in installed_ids,
+                    "setup_hint": _catalog_setup_hint(plugin),
+                }
+                for plugin in matches[:limit]
+            ]
+            return _result(
+                tool_call_id,
+                {
+                    "state": "listed",
+                    "message": (
+                        f"Showing {len(entries)} of {len(matches)} curated plugins "
+                        "(read-only catalog lookup)."
+                    ),
+                    "total": len(matches),
+                    "plugins": entries,
+                },
+            )
         if p.op == "list":
             return _result(
                 tool_call_id,
@@ -224,10 +359,11 @@ def build_plugins_tool(context: ToolContext) -> AgentTool | None:
         name=_NAME,
         label="Plugins",
         description=(
-            "List, enable or connect the curated Gmail/Google Workspace and Outlook/Microsoft 365 "
-            "built-ins. Read guide://plugins first. Install enables without signing in; connect "
-            "opens the operator's local browser if an account is needed. Tell the operator to "
-            "finish consent in their browser before calling; never ask for URLs, codes or secrets. "
+            "Discover curated plugins (op='catalog', read-only) and list, enable or connect the "
+            "curated Gmail/Google Workspace and Outlook/Microsoft 365 built-ins. Read "
+            "guide://plugins first. Install enables without signing in; connect opens the "
+            "operator's local browser if an account is needed. Tell the operator to finish "
+            "consent in their browser before calling; never ask for URLs, codes or secrets. "
             "Only for the owner's explicit setup request. No third-party install, reset or reauth."
         ),
         parameters=PluginsParams.model_json_schema(),

@@ -1445,8 +1445,8 @@ class ProviderController:
             value = setup_input(label, default, secret)
             return await value if inspect.isawaitable(value) else value
 
-        manager = ConfigManager(config_dir())
-        previous = resolve_base_url(definition.id)
+        manager = ConfigManager(self.config_dir or config_dir())
+        previous = resolve_base_url(definition.id, values=manager.get_config().values)
         endpoint_input = await prompt(
             "Server URL", previous if definition.id != "openai-compatible" else "", False
         )
@@ -1559,6 +1559,7 @@ class ProviderController:
         *,
         open_browser: Callable[[str], None] | None = None,
         signal: AbortSignal | None = None,
+        validate_api_key: bool = True,
     ) -> str:
         """Run the provider's login flow and report a human summary.
 
@@ -1607,6 +1608,11 @@ class ProviderController:
             definition.callback_port is not None or provider_id == "meta-muse"
         ):
             options["open_browser"] = open_browser
+        if getattr(definition.login, "__lo_api_key_login__", False):
+            options["provider_id"] = definition.store_credentials_as or provider_id
+            options["retry_provider"] = provider_id
+            options["surface"] = "tui"
+            options["validate_key"] = validate_api_key
         # Passed UNCONDITIONALLY, including when it is None, so there is exactly
         # one call shape. Every login callable in the registry takes it: the
         # lazy OAuth thunks name it explicitly, and `create_api_key_login`'s

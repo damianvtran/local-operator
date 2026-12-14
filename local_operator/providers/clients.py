@@ -2336,6 +2336,34 @@ def _inline_ui_hint_tokens(request: ChatRequest) -> int:
     return (len(hint) + 3) // 4 if hint is not None else 0
 
 
+def _fold_radient_inline_ui_hint(messages: list[dict[str, Any]], hint: str) -> None:
+    """Fold ``hint`` into the leading system message for Radient Chat Completions.
+
+    Preserves strict ``system -> user`` role alternation (no trailing user row,
+    no mid-thread developer role) and leaves ``cache_control`` markers on
+    earlier cached system blocks intact. Combined with
+    :func:`inline_ui_hint_binds_head`, the system prefix stays byte-stable
+    across turns for upstream Anthropic prompt caching and signed thinking.
+    """
+    last_system_idx = -1
+    for idx, entry in enumerate(messages):
+        if entry.get("role") == "system":
+            last_system_idx = idx
+        else:
+            break
+    if last_system_idx < 0:
+        messages.insert(0, {"role": "system", "content": hint})
+        return
+    target = messages[last_system_idx]
+    content = target.get("content")
+    if isinstance(content, list):
+        target["content"] = [*content, {"type": "text", "text": f"\n\n{hint}"}]
+    elif isinstance(content, str) and content:
+        target["content"] = f"{content}\n\n{hint}"
+    else:
+        target["content"] = hint
+
+
 def thinking_binds_prefix(model: ModelSpec) -> bool:
     """Whether a request for ``model`` turns thinking on (signed blocks follow).
 
@@ -2351,14 +2379,22 @@ def thinking_binds_prefix(model: ModelSpec) -> bool:
 def inline_ui_hint_binds_head(model: ModelSpec) -> bool:
     """Whether the inline-UI hint must ride a FIXED head row for ``model``.
 
-    True on the Anthropic Messages body (first party and Bedrock invoke) with
-    thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
-    ``messages[0]``, and every signed thinking block is bound to all content
-    before it, so the head row is part of each signature's prefix. The session
-    therefore latches the hint per conversation for these models
+    True on:
+    - the Anthropic Messages body (first party and Bedrock invoke) with
+      thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
+      ``messages[0]``, and every signed thinking block is bound to all content
+      before it, so the head row is part of each signature's prefix.
+    - Radient (``model.provider == "radient"``): ``OpenAICompatClient`` folds
+      the hint into the initial system message so strict chat templates keep
+      ``["system", "user", ...]`` alternation and upstream prompt caches and
+      Anthropic signed thinking stay byte-stable across turns.
+
+    The session therefore latches the hint per conversation for these models
     (``Session._inline_ui_head_hint``). Bedrock Converse never encodes the hint
     (``bedrock/converse.py``), so a latched hint reaching it is inert.
     """
+    if model.provider == "radient":
+        return True
     from local_operator.providers.registry import (
         get_provider_definition,
         is_anthropic_messages_wire,
@@ -4786,6 +4822,16 @@ class OpenAICompatClient:
         )
         chat_document_budget = document_budget_for_request(chat_document_form, request)
         messages = self._system_messages(request)
+        # Radient routes over Chat Completions; folding the latched inline-UI
+        # discovery hint into the leading system block preserves strict
+        # ``system -> user`` alternation and leaves existing ``cache_control``
+        # markers on earlier system blocks untouched. Non-Radient Chat
+        # Completions gateways keep their wire body unchanged.
+        radient_inline_ui = (
+            request.model.provider == "radient" and request.inline_ui_hint is not None
+        )
+        if radient_inline_ui and request.inline_ui_hint is not None:
+            _fold_radient_inline_ui_hint(messages, request.inline_ui_hint)
         wire_messages = request.wire_messages()
         renderable_messages = _without_unrenderable_tool_calls(wire_messages)
 
@@ -4978,7 +5024,8 @@ class OpenAICompatClient:
             _estimate_slope(request.model),
             extra_native_tokens=echo_turns * reasoning_echo_placeholder_tokens()
             + google_boundary_tokens
-            + (_continuation_tokens() if relay_continuation else 0),
+            + (_continuation_tokens() if relay_continuation else 0)
+            + (_inline_ui_hint_tokens(request) if radient_inline_ui else 0),
         )
         if direct_deepseek:
             messages = _deepseek_tool_images(messages)
@@ -5850,6 +5897,11 @@ class OpenAICompatClient:
                 if response.status_code >= 400:
                     await response.aread()
                     raise_for_status(response, provider=request.model.provider)
+                record_inline_ui_wire_receipt(
+                    1
+                    if (request.model.provider == "radient" and request.inline_ui_hint is not None)
+                    else None
+                )
                 if is_radient_provider:
                     if response.status_code != 200:
                         meta_header_invalid = True

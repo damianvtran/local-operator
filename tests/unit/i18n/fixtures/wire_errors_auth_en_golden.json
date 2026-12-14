@@ -17,7 +17,7 @@
     "site": 2,
     "line": 142,
     "status": 503,
-    "text": "The credential store could not be read — the provider census needs it.",
+    "text": "The credential store could not be read — the provider census needs it. Check permissions on your Local Operator config folder or run `lop login status`, then try again.",
     "reason": null
   },
   {
@@ -52,7 +52,7 @@
     "site": 7,
     "line": 397,
     "status": 422,
-    "text": "The provider rejected this API key.",
+    "text": "The provider rejected this API key. Check for typos, extra spaces, revocation, or account billing and permissions on the provider dashboard, then try again.",
     "reason": null
   },
   {
@@ -73,14 +73,14 @@
     "site": 10,
     "line": 446,
     "status": 422,
-    "text": "This provider does not accept an API key.",
+    "text": "This provider does not accept an API key. Connect with browser sign-in or choose another provider instead.",
     "reason": null
   },
   {
     "site": 11,
     "line": 450,
     "status": 422,
-    "text": "The provider rejected this API key.",
+    "text": "The provider rejected this API key. Check for typos, extra spaces, revocation, or account billing and permissions on the provider dashboard, then try again.",
     "reason": null
   },
   {
