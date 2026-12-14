@@ -308,6 +308,59 @@ class CondensedWindowSelection:
     covered_last_id: str
     total_runs: int
     selected_positions: tuple[int, ...]
+    #: Older selected runs held UNDECODED (``defer_older_runs=True`` only). When set,
+    #: ``runs`` holds just the newest selected run and ``node_ranges`` only its rows;
+    #: ``selected_positions``/``has_more``/``has_newer`` still describe the WHOLE
+    #: selection, so a caller that never needs the older runs pays nothing for them.
+    deferred_older: DeferredOlderRuns | None = None
+
+
+@dataclass(frozen=True)
+class PublicationWitness:
+    """Proof that a later read opens the very publication a selection came from.
+
+    A publication is an immutable SQLite file (opened ``mode=ro&immutable=1``),
+    replaced only by renaming a NEW file into place. So the same path with the
+    same ``(st_dev, st_ino, st_size, st_mtime_ns)``, carrying the same journal
+    signature and generation in its metadata, holds the same bytes the first read
+    saw: reading it later answers exactly what reading it then would have.
+    """
+
+    pub: Publication
+    path: Path
+    signature: tuple[int, int, float]
+    journal_generation: str
+    st_dev: int
+    st_ino: int
+    st_size: int
+    st_mtime_ns: int
+
+
+@dataclass(frozen=True)
+class DeferredOlderRuns:
+    """The older runs of one tail-direction selection, not yet decoded or fetched.
+
+    ``rows`` are the ``(position, payload)`` rows the selection's single SQL query
+    already returned (ascending), so holding them costs only the blob references;
+    decoding them and fetching their visible/media byte ranges is the work this
+    defers. ``cursor_seq``/``target_seq``/``display_mode`` are the selection's own,
+    so :func:`materialize_deferred_runs` fetches exactly what the eager path did.
+    """
+
+    witness: PublicationWitness
+    rows: tuple[tuple[int, Any], ...]
+    cursor_seq: int | None
+    target_seq: int | None
+    display_mode: str
+    covered_end: int
+
+
+class DeferredWitnessLost(Exception):
+    """The publication a deferred selection came from can no longer be read as-is.
+
+    The caller must not mix it with any other publication or source: it redoes the
+    whole indexed read eagerly from a fresh source stat.
+    """
 
 
 def _token_for(values: dict[str, Any], schema: int | None = None) -> str:
@@ -2232,6 +2285,89 @@ def cold_tail_facts(
     return _read(root, sid, select, prefix_ok=prefix_ok)
 
 
+def _fetch_run_ranges(
+    db: sqlite3.Connection,
+    runs: Iterable[CondensedRunSummary],
+    *,
+    cursor_seq: int | None,
+    target_seq: int | None,
+    display_mode: str,
+    covered_end: int,
+) -> tuple[dict[int, tuple[str, int, int]], list[str]]:
+    """Byte ranges (and around-id pre-expanded span ids) for the rows ``runs`` paint.
+
+    The ONE per-run fetch used both by :func:`condensed_window`'s eager path and by
+    :func:`materialize_deferred_runs`, so a deferred selection can never fetch a
+    different row set than the eager one would have. Unsettled and mid-cursor runs
+    fetch their whole ``[first..hi]`` range; settled runs fetch only their visible,
+    narration (by-response) and media seqs, in bounded ``IN`` chunks.
+    """
+    node_ranges: dict[int, tuple[str, int, int]] = {}
+    needed_seqs: set[int] = set()
+    pre_expand_span_ids: list[str] = []
+
+    def _fetch_seq_range(seq_lo: int, seq_hi: int) -> None:
+        for nid, nseq, bstart, bend in db.execute(
+            "SELECT id, seq, byte_start, byte_end FROM nodes "
+            "WHERE seq BETWEEN ? AND ? ORDER BY seq ASC",
+            (seq_lo, seq_hi),
+        ):
+            s_i, e_i = int(bstart), int(bend)
+            if not (0 <= s_i < e_i <= covered_end):
+                raise ValueError("node byte range outside covered journal")
+            node_ranges[int(nseq)] = (str(nid), s_i, e_i)
+
+    for run in runs:
+        hi_seq = (
+            cursor_seq - 1
+            if (cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq)
+            else run.last_seq
+        )
+        if not run.settled:
+            # Honor ``cursor_seq`` even on an unsettled run: ``before_id`` is
+            # strictly exclusive, so rows ``>= cursor_seq`` must never be
+            # loaded or emitted when paging backward inside an unsettled run.
+            _fetch_seq_range(run.first_seq, hi_seq)
+            continue
+        if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
+            # Mid-run cursor: fetch the prefix `< cursor_seq` so caller can re-project cleanly.
+            _fetch_seq_range(run.first_seq, hi_seq)
+            continue
+        needed_seqs.update(run.visible_seqs_by_turn)
+        if display_mode == "by-response":
+            needed_seqs.update(run.narration_seqs)
+        segs = (
+            run.segments_by_response
+            if (display_mode == "by-response" and run.segments_by_response is not None)
+            else run.segments_by_turn
+        )
+        for seg in segs:
+            needed_seqs.update(seg.media_seqs)
+            if (
+                target_seq is not None
+                and seg.first_seq is not None
+                and seg.last_seq is not None
+                and seg.first_seq <= target_seq <= seg.last_seq
+            ):
+                pre_expand_span_ids.append(seg.id)
+                _fetch_seq_range(seg.first_seq, seg.last_seq)
+
+    # Fetch remaining discrete visible/media seqs in bounded chunks
+    missing_seqs = sorted(s for s in needed_seqs if s not in node_ranges)
+    for idx in range(0, len(missing_seqs), 128):
+        chunk = missing_seqs[idx : idx + 128]
+        slots = ",".join("?" for _ in chunk)
+        for nid, nseq, bstart, bend in db.execute(
+            f"SELECT id, seq, byte_start, byte_end FROM nodes WHERE seq IN ({slots})",
+            chunk,
+        ):
+            s_i, e_i = int(bstart), int(bend)
+            if not (0 <= s_i < e_i <= covered_end):
+                raise ValueError("node byte range outside covered journal")
+            node_ranges[int(nseq)] = (str(nid), s_i, e_i)
+    return node_ranges, pre_expand_span_ids
+
+
 def condensed_window(
     root: str | Path,
     sid: str,
@@ -2242,12 +2378,22 @@ def condensed_window(
     display_mode: str = "by-turn",
     source: tuple[int, int, float] | None = None,
     prefix_ok: bool = False,
+    defer_older_runs: bool = False,
 ) -> Result:
     """Select ``limit_turns`` condensed runs and their visible/media row byte ranges in O(limit).
 
     Never reads the journal itself; returns the exact ``(id, byte_start, byte_end)``
     coordinates for every row the caller must ``pread`` so the caller touches only
     the visible rows and media-bearing attachment refs.
+
+    ``defer_older_runs`` (tail/``before_id`` reads only): when the newest selected
+    run is unsettled and the read is exact (not append-prefix), decode and fetch
+    ONLY that run and hand the older rows back undecoded in
+    :attr:`CondensedWindowSelection.deferred_older`, witnessed to this publication.
+    A reader whose newest raw run already fills the wire budget never looks at the
+    older runs, and decoding them was most of a ``before_id`` page's selector
+    cost; a reader that does need them calls :func:`materialize_deferred_runs`.
+    The SQL and the selected positions are identical either way.
     """
     limit_clamped = max(1, min(int(limit_turns), 50))
 
@@ -2341,78 +2487,47 @@ def condensed_window(
             desc.reverse()
             rows_fetched = desc
 
-        positions: list[int] = []
-        runs: list[CondensedRunSummary] = []
-        for pos, blob in rows_fetched:
-            positions.append(int(pos))
-            runs.append(_condensed_run(blob))
-
-        node_ranges: dict[int, tuple[str, int, int]] = {}
-        needed_seqs: set[int] = set()
-        pre_expand_span_ids: list[str] = []
-
-        def _fetch_seq_range(seq_lo: int, seq_hi: int) -> None:
-            for nid, nseq, bstart, bend in db.execute(
-                "SELECT id, seq, byte_start, byte_end FROM nodes "
-                "WHERE seq BETWEEN ? AND ? ORDER BY seq ASC",
-                (seq_lo, seq_hi),
-            ):
-                s_i, e_i = int(bstart), int(bend)
-                if not (0 <= s_i < e_i <= covered_end):
-                    raise ValueError("node byte range outside covered journal")
-                node_ranges[int(nseq)] = (str(nid), s_i, e_i)
-
-        for run in runs:
-            hi_seq = (
-                cursor_seq - 1
-                if (cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq)
-                else run.last_seq
-            )
-            if not run.settled:
-                # Honor ``cursor_seq`` even on an unsettled run: ``before_id`` is
-                # strictly exclusive, so rows ``>= cursor_seq`` must never be
-                # loaded or emitted when paging backward inside an unsettled run.
-                _fetch_seq_range(run.first_seq, hi_seq)
-                continue
-            if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
-                # Mid-run cursor: fetch the prefix `< cursor_seq` so caller can re-project cleanly.
-                _fetch_seq_range(run.first_seq, hi_seq)
-                continue
-            needed_seqs.update(run.visible_seqs_by_turn)
-            if display_mode == "by-response":
-                needed_seqs.update(run.narration_seqs)
-            segs = (
-                run.segments_by_response
-                if (display_mode == "by-response" and run.segments_by_response is not None)
-                else run.segments_by_turn
-            )
-            for seg in segs:
-                needed_seqs.update(seg.media_seqs)
-                if (
-                    target_seq is not None
-                    and seg.first_seq is not None
-                    and seg.last_seq is not None
-                    and seg.first_seq <= target_seq <= seg.last_seq
-                ):
-                    pre_expand_span_ids.append(seg.id)
-                    _fetch_seq_range(seg.first_seq, seg.last_seq)
-
-        # Fetch remaining discrete visible/media seqs in bounded chunks
-        missing_seqs = sorted(s for s in needed_seqs if s not in node_ranges)
-        for idx in range(0, len(missing_seqs), 128):
-            chunk = missing_seqs[idx : idx + 128]
-            slots = ",".join("?" for _ in chunk)
-            for nid, nseq, bstart, bend in db.execute(
-                f"SELECT id, seq, byte_start, byte_end FROM nodes WHERE seq IN ({slots})",
-                chunk,
-            ):
-                s_i, e_i = int(bstart), int(bend)
-                if not (0 <= s_i < e_i <= covered_end):
-                    raise ValueError("node byte range outside covered journal")
-                node_ranges[int(nseq)] = (str(nid), s_i, e_i)
-
+        positions: list[int] = [int(pos) for pos, _blob in rows_fetched]
         has_more = bool(positions and positions[0] > 0)
         has_newer = bool(positions and positions[-1] < total_runs - 1)
+
+        runs: list[CondensedRunSummary] = []
+        deferred: DeferredOlderRuns | None = None
+        if defer_older_runs and around_id is None and not is_prefix and len(rows_fetched) > 1:
+            newest = _condensed_run(rows_fetched[-1][1])
+            if not newest.settled:
+                # Capture the witness HERE, while this publication's handle is open:
+                # it is what proves a later materialization reads these same bytes.
+                st = os.stat(pub.path)
+                deferred = DeferredOlderRuns(
+                    witness=PublicationWitness(
+                        pub=pub,
+                        path=pub.path,
+                        signature=pub.signature,
+                        journal_generation=generation,
+                        st_dev=st.st_dev,
+                        st_ino=st.st_ino,
+                        st_size=st.st_size,
+                        st_mtime_ns=st.st_mtime_ns,
+                    ),
+                    rows=tuple((int(pos), blob) for pos, blob in rows_fetched[:-1]),
+                    cursor_seq=cursor_seq,
+                    target_seq=target_seq,
+                    display_mode=display_mode,
+                    covered_end=covered_end,
+                )
+                runs = [newest]
+        if deferred is None:
+            runs = [_condensed_run(blob) for _pos, blob in rows_fetched]
+
+        node_ranges, pre_expand_span_ids = _fetch_run_ranges(
+            db,
+            runs,
+            cursor_seq=cursor_seq,
+            target_seq=target_seq,
+            display_mode=display_mode,
+            covered_end=covered_end,
+        )
         return CondensedWindowSelection(
             runs=runs,
             node_ranges=node_ranges,
@@ -2429,12 +2544,80 @@ def condensed_window(
             covered_last_id=covered_last_id,
             total_runs=total_runs,
             selected_positions=tuple(positions),
+            deferred_older=deferred,
         )
 
     result = _read(root, sid, select, prefix_ok=prefix_ok)
     if result.state == "ready" and result.value is None:
         return Result("missing")
     return result
+
+
+def _witnessed_meta(db: sqlite3.Connection) -> tuple[tuple[Any, Any, Any], str]:
+    """``(journal signature, generation)`` as this file's metadata states them.
+
+    A read/parse error here propagates like any other materialization error.
+    """
+    row = db.execute("SELECT payload FROM meta LIMIT 1").fetchone()
+    meta = json.loads(row[0])
+    sig = meta["sig"]
+    return (sig["inode"], sig["size"], sig["mtime"]), str(meta["journal_generation"])
+
+
+def materialize_deferred_runs(
+    deferred: DeferredOlderRuns,
+) -> tuple[list[CondensedRunSummary], dict[int, tuple[str, int, int]]]:
+    """Decode and fetch the older runs a deferred selection held back.
+
+    Re-opens the SAME publication file and proves it is unchanged (stat identity,
+    journal signature, generation) before decoding the held blobs and running the
+    shared :func:`_fetch_run_ranges` with the selection's own cursor/target/mode,
+    so the result is exactly what the eager ``condensed_window`` would have
+    returned for those runs. Returns ``(older_runs, their node_ranges)``.
+
+    Raises :class:`DeferredWitnessLost` when that proof fails, or when a read error
+    happens on a publication that is no longer current (``_read`` would have
+    retried that from the top). Any other error propagates: the caller maps it to
+    the route an eager select error takes (``_read`` -> ``Result("corrupt")``).
+    """
+    wit = deferred.witness
+    try:
+        st = os.stat(wit.path)
+    except OSError as exc:
+        raise DeferredWitnessLost(f"publication gone: {exc}") from exc
+    if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+        wit.st_dev,
+        wit.st_ino,
+        wit.st_size,
+        wit.st_mtime_ns,
+    ):
+        raise DeferredWitnessLost("publication file replaced")
+    pub = wit.pub
+    try:
+        with closing(sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            # Signature and generation first, so a different publication is reported
+            # as a lost witness (redo) and never as corruption of this one.
+            if _witnessed_meta(db) != (wit.signature, wit.journal_generation):
+                raise DeferredWitnessLost("publication signature/generation moved")
+            _meta(db, pub)
+            runs = [_condensed_run(blob) for _pos, blob in deferred.rows]
+            node_ranges, _pre_expand = _fetch_run_ranges(
+                db,
+                runs,
+                cursor_seq=deferred.cursor_seq,
+                target_seq=deferred.target_seq,
+                display_mode=deferred.display_mode,
+                covered_end=deferred.covered_end,
+            )
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
+        # Mirror ``_read``: an error on a publication that moved is a retry from the
+        # top (here: the caller's eager redo), on a current one it is corruption.
+        if not (_current(pub) or _prefix_current(pub)):
+            raise DeferredWitnessLost(f"publication moved during read: {exc}") from exc
+        raise
+    return runs, node_ranges
 
 
 def schedule_materialize(root: str | Path, sid: str, index: ti.TranscriptIndex) -> None:
