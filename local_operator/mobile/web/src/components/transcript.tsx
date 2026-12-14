@@ -490,6 +490,20 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
 					<AssistantContent messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
+					{entry.final && !!entry.images?.length && (
+						<div className="flex flex-wrap gap-1.5 pt-2">
+							{entry.images.map((img) => (
+								<figure key={img.index} className="max-w-full">
+									<AttachmentImage pid={pid} entryId={entry.id} index={img.index} name={img.name} />
+									{img.name && (
+										<figcaption dir="auto" className="w-0 min-w-full truncate pt-1 text-meta text-ink-dim">
+											{img.name}
+										</figcaption>
+									)}
+								</figure>
+							))}
+						</div>
+					)}
 				</div>
 			);
 		case "tool": {

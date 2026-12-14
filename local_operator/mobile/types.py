@@ -926,8 +926,8 @@ class TranscriptEntry:
     elapsed_s: float = 0.0
     error: str = ""
     details: dict[str, Any] = field(default_factory=dict)  # expand payload
-    # Image attachments on a user turn, as lightweight REFERENCES not bytes:
-    # each is ``{"index": int, "mime_type": str}``. The bytes are fetched
+    # Lightweight REFERENCES, not bytes: ``{"index": int, "mime_type": str}``
+    # plus an optional ``name`` for assistant photos. The bytes are fetched
     # lazily from ``/api/sessions/{pid}/image?entry=<id>&i=<index>`` (which
     # reads them from the on-disk transcript), NEVER inlined here — a
     # projection repaint fires on every streaming token, and a few hundred KB

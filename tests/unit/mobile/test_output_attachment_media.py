@@ -76,6 +76,13 @@ def test_refs_count_inline_and_artifact_images_on_one_index():
         {"index": 1, "mime_type": "image/jpeg"},
     ]
     assert _image_refs(Message(role="tool", content=content)) == refs
+    artifact.name = "Blue"
+    assert _image_refs(Message(role="assistant", content=content)) == [
+        {**refs[0], "name": "Blue"},
+        refs[1],
+    ]
+    for role in ("user", "tool"):
+        assert _image_refs(Message(role=role, content=content)) == refs
 
 
 def test_history_fold_attaches_artifact_refs_to_the_settled_row():
