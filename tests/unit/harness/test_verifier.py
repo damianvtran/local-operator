@@ -18,6 +18,7 @@ from local_operator.harness.verifier import (
     CRITIC_V2_RECHECK_LIMITS,
     CRITIC_V3_LIMITS,
     EVIDENCE_BEGIN,
+    EVIDENCE_END,
     MANIFEST_BEGIN,
     MANIFEST_END,
     MAX_FINDINGS_CHARS,
@@ -525,8 +526,9 @@ async def test_verify_completion_uses_typed_instructions_drops_redundant_evidenc
     stream = TreeStream(reply)
     parent = make_parent(tmp_path, stream)
 
-    # Seed verbose parent tool calls (10 calls x 2000 chars) to prove raw
-    # recent_tool_evidence is DROPPED when an Artifact Manifest is present!
+    # Seed verbose parent tool calls (10 calls x ~1,800 chars) to prove
+    # recent_tool_evidence is capped to a compact recent tail (max_calls=3,
+    # per_call_chars=350, total_chars=1_200) when an Artifact Manifest is present.
     for idx in range(10):
         call = ToolCall(id=f"seed-{idx}", name="bash", arguments={"command": f"echo step-{idx}"})
         parent._context.messages.append(Message(role="assistant", tool_calls=[call]))
@@ -561,9 +563,19 @@ async def test_verify_completion_uses_typed_instructions_drops_redundant_evidenc
     prompt_text = first_user_text(first_req)
     assert MANIFEST_BEGIN in prompt_text
     assert "- source.csv" in prompt_text
-    # Redundant raw WORKER TOOL RECORD is completely omitted when manifest is present!
-    assert EVIDENCE_BEGIN not in prompt_text
-    assert "output-9-" not in prompt_text
+    # With an Artifact Manifest present, verify_completion keeps only a compact
+    # recent-tool tail (max_calls=3, per_call_chars=350, total_chars=1_200) so
+    # late check outputs stay visible without duplicating verbose history (#5261).
+    assert EVIDENCE_BEGIN in prompt_text
+    assert EVIDENCE_END in prompt_text
+    evidence_section = prompt_text.split(EVIDENCE_BEGIN, 1)[1].split(EVIDENCE_END, 1)[0]
+    assert len(evidence_section) <= 1_300
+    for idx in range(7):
+        assert f"output-{idx}-" not in prompt_text
+    assert "output-9-" in evidence_section
+    assert "more characters omitted" in evidence_section
+    assert ("z" * 1800) not in prompt_text
+    assert ("z" * 400) not in evidence_section
     # Typed claim is trimmed to MAX_TYPED_CLAIM_CHARS (1,500 chars)!
     assert "CLAIM_HEAD_" in prompt_text
     assert "_CLAIM_TAIL_SHOULD_TRUNCATE" not in prompt_text
