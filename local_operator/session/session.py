@@ -5067,6 +5067,7 @@ class Session:
         # agent. Unlike the notification origin it never carries across runs.
         self._run_direct_input: bool = False
         self._run_control_input = False
+        self._run_loop_iteration = False
         #: The owner's own typed words in THIS run (see ``_note_run_input``):
         #: the only input that can authorize an account profile save without a
         #: card (``_authorize_account_profile_write``). Reset at the pipeline head.
@@ -13468,6 +13469,7 @@ class Session:
         producer_command_id: str | None = None,
         admitted: asyncio.Future[None] | None = None,
         harness_injected: bool = False,
+        _loop_iteration: bool = False,
         input_mode: str | None = None,
         input_path: str | None = None,
         audio: Sequence[AudioContent] | None = None,
@@ -13786,6 +13788,7 @@ class Session:
                 if inline_ui is True or (inline_ui is None and input_surface == "tui"):
                     user._inline_ui_viewer_capable = True
             if harness_injected:
+                user._loop_iteration = _loop_iteration
                 # The stamp goes on the row THIS call mints, at the one place
                 # the row is born, so no caller can mint a chrome row without
                 # it. `provider_payload` is invisible to the model and to every
@@ -23840,6 +23843,12 @@ class Session:
         # Ask rows currently omit answered_by, so phone answers cannot be
         # distinguished: they require the approval card rather than granting.
         # The assistant/tool rows a session appends itself never reach here.
+        # Automation authority follows the last DELIVERED input, not the
+        # presence of a person somewhere in this turn. A peer, machine or
+        # internal steer can neither inherit a human grant nor stop an
+        # iteration in its own right. Only a new direct request restores it.
+        self._run_control_input = False
+        self._run_loop_iteration = False
         input_class = _profile_input_class(message)
         self._note_run_input_surface(message)
         if input_class == "untrusted":
@@ -23910,6 +23919,7 @@ class Session:
             # (§2.2 rules 1-2) read the same distinction via ``_run_typed_user``
             # and ``_run_last_trigger``.
             if is_harness_injection(message):
+                self._run_loop_iteration = isinstance(message, Message) and message._loop_iteration
                 self._run_triggers.add(TRIGGER_INJECTED)
                 self._run_last_trigger = TRIGGER_INJECTED
             else:
@@ -27042,6 +27052,7 @@ class Session:
         self._run_typed_user = False
         self._run_direct_input = False
         self._run_control_input = False
+        self._run_loop_iteration = False
         self._run_owner_texts = []
         self._run_owner_text_bindings = []
         self._run_owner_entry_ids = []

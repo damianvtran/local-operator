@@ -52711,6 +52711,7 @@ class OperatorApp(App[None]):
         source = record if record is not None else state
         panel.show(
             goal=getattr(session, "goal", "") or "",
+            owner_record=record,
             token=getattr(record, "goal_token", ""),
             status=getattr(source, "goal_status", "") or "",
             judge=getattr(source, "goal_judge", None),
@@ -52730,12 +52731,28 @@ class OperatorApp(App[None]):
         else:
             self._editor().focus()
 
+    def _goal_action_record(self, message: GoalDelete | GoalMarkDone) -> Any:
+        # Textual posts asynchronously. A tool can replace the goal, or a
+        # sidebar switch can change the owner, even after the final keypress.
+        # A done chip may retain the active goal's token but permits only dismissal.
+        record = self._goal_record()
+        if (
+            record is None
+            or record is not message.record
+            or record.goal_token != message.token
+            or record.goal_status != message.status
+            or getattr(record, "goal", "") != message.goal
+        ):
+            self._refresh_goal_panel()
+            return None
+        return record
+
     def on_goal_mark_done(self, message: GoalMarkDone) -> None:
         """`d` in the card — the same call `/goal --done` makes, same receipt."""
         from local_operator.session.goal import goal_done_answer
 
         message.stop()
-        record = self._goal_record()
+        record = self._goal_action_record(message)
         if record is None:
             return
         entry = record.mark_goal_done()
@@ -52756,7 +52773,7 @@ class OperatorApp(App[None]):
         )
 
         message.stop()
-        record = self._goal_record()
+        record = self._goal_action_record(message)
         if record is None:
             return
         if record.goal_status == "done":
@@ -52909,7 +52926,7 @@ class OperatorApp(App[None]):
             self._publish_loop(source, status="failed")
             raise
 
-    def _cmd_loop(self, arg: str, notice: NoticeFn) -> None:
+    def _cmd_loop(self, arg: str, notice: NoticeFn, *, routed: bool = False) -> None:
         """``/loop [n]`` — iterate toward the goal; ``/loop --stop`` cancels.
 
         Each iteration is a real turn that asks the agent to advance the
@@ -52919,7 +52936,11 @@ class OperatorApp(App[None]):
         As on the routed path, a clear dismisses a finished snapshot or
         cooperatively stops this terminal's running loop.
         """
+        # A routed request has no local composer to preserve. Return every
+        # receipt (including count typos) to its invoker, not the owner pane.
+        system_notice: NoticeFn = notice if routed else self._system_notice
         session = self._session
+        arg = arg.strip()
         if arg.lower() in LOOP_STOP_ARGS or arg.lower() in LOOP_CLEAR_ARGS:
             clearing = arg.lower() in LOOP_CLEAR_ARGS
             self._stop_loop(self._interaction, clear=clearing)
@@ -52928,6 +52949,10 @@ class OperatorApp(App[None]):
                     "loop cleared — stopping after the current turn"
                     if clearing
                     else "loop will stop after the current turn"
+                )
+            elif routed:
+                notice(
+                    "nothing to clear — no loop is running" if clearing else "no loop is running"
                 )
             else:
                 # Scope the idle receipt to this terminal, not other writers.
@@ -52950,7 +52975,7 @@ class OperatorApp(App[None]):
             # A rejected command changed nothing, so the conversation has not
             # started: `_system_notice` keeps the boot composition intact where
             # `notice` would collapse it for a typo.
-            self._system_notice("session is still starting…", "warning")
+            system_notice("session is still starting…", "warning")
             return
         if self._loop_running:
             notice("a loop is already running — /loop --stop to cancel", "warning")
@@ -52971,7 +52996,7 @@ class OperatorApp(App[None]):
                 # happens to begin with a digit (`2fa work`) is written as more
                 # than one token and so is not caught here.
                 if _looks_like_botched_count(arg):
-                    self._system_notice(
+                    system_notice(
                         f"'{arg.strip()}' looks like a mistyped count — "
                         f"use /loop <n> (1..{MAX_LOOP_ITERATIONS}) for a bounded run, "
                         "or /loop <goal in words> for a goal",
@@ -52984,9 +53009,7 @@ class OperatorApp(App[None]):
                 self._start_goal_loop(arg, notice)
                 return
             if iterations < 1 or iterations > MAX_LOOP_ITERATIONS:
-                self._system_notice(
-                    f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}", "warning"
-                )
+                system_notice(f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}", "warning")
                 return
         else:
             iterations = DEFAULT_LOOP_ITERATIONS
@@ -53064,7 +53087,9 @@ class OperatorApp(App[None]):
                 await asyncio.sleep(_GOAL_CONTINUATION_ADMISSION_RETRY_S)
 
     @staticmethod
-    async def _prompt_loop_turn(session: SessionProtocol, prompt: str, **kwargs: Any) -> None:
+    async def _prompt_loop_turn(
+        session: SessionProtocol, prompt: str, *, iteration: bool = False, **kwargs: Any
+    ) -> None:
         """Admit ONE harness-authored turn — the ONE route all three of them use.
 
         ``/loop``'s next iteration, the goal-mode loop's working turn and the goal
@@ -53093,8 +53118,13 @@ class OperatorApp(App[None]):
         # Local Session.prompt already awaits the pipeline. Remote interactive
         # prompt only admits it; a loop needs its explicit terminal-outcome API.
         complete = getattr(session, "prompt_and_wait", session.prompt)
-        if "harness_injected" in inspect.signature(complete).parameters:
+        parameters = inspect.signature(complete).parameters
+        if "harness_injected" in parameters:
             kwargs.setdefault("harness_injected", True)
+        # Standing-judge continuations share this helper, not the driver's
+        # permission to stop its own loop.
+        if iteration and "_loop_iteration" in parameters:
+            kwargs["_loop_iteration"] = True
         await cast(Callable[..., Awaitable[None]], complete)(prompt, **kwargs)
 
     @staticmethod
@@ -53173,7 +53203,9 @@ class OperatorApp(App[None]):
                 )
                 loop_error: str | None = None
                 try:
-                    await self._prompt_loop_turn(session, LOOP_PROMPT, **echo.prompt_kwargs())
+                    await self._prompt_loop_turn(
+                        session, LOOP_PROMPT, iteration=True, **echo.prompt_kwargs()
+                    )
                 except Exception as error:  # surface and stop; never spin
                     loop_error = str(error)
                     # Same pipeline, same reason as the composer's turn — the
@@ -53622,7 +53654,9 @@ class OperatorApp(App[None]):
                     source, prompt, message_id=self._echo_message_id(session.prompt)
                 )
                 try:
-                    await self._prompt_loop_turn(session, prompt, **echo.prompt_kwargs())
+                    await self._prompt_loop_turn(
+                        session, prompt, iteration=True, **echo.prompt_kwargs()
+                    )
                 except Exception as error:  # surface and stop; never spin
                     if self._is_current(source):
                         self._retire_turn_band(session)
@@ -63710,76 +63744,16 @@ class OperatorApp(App[None]):
         return SlashResult(kind="notice", text=text, style="info")
 
     def _loop_slash_result(self, arg: str, SlashResult: Any) -> Any:
-        """The routed ``/loop``: start/stop the owner's goal loop for real.
+        """Run the same parser and single owner worker as a local submission."""
+        receipt = None
 
-        The loop drives provider turns through the session, which lives here;
-        a follower-local loop would either drive nothing (its own facade has
-        no loop worker worth running — each iteration's prompt must cross the
-        socket anyway) or double-drive the session. The stop and validation
-        branches mirror ``_cmd_loop`` but return a transport receipt.
-        """
-        session = self._session
-        # Strip ONCE, as `_goal_slash_result` does: the flags below are matched as
-        # the WHOLE argument, and a routed control frame carries the CLIENT's
-        # string verbatim — so `/loop --stop ` with a trailing space used to fall
-        # through to the count parser and report a bad count while the loop kept
-        # running (round 1, reviewer MAJOR-2; the same fix in `serving.py`).
-        arg = arg.strip()
-        if arg.lower() in LOOP_STOP_ARGS or arg.lower() in LOOP_CLEAR_ARGS:
-            clearing = arg.lower() in LOOP_CLEAR_ARGS
-            self._stop_loop(self._interaction, clear=clearing)
-            if self._loop_running:
-                return SlashResult(
-                    kind="notice",
-                    text=(
-                        "loop cleared — stopping after the current turn"
-                        if clearing
-                        else "loop will stop after the current turn"
-                    ),
-                    style="info",
-                )
-            return SlashResult(
-                kind="notice",
-                text="nothing to clear — no loop is running" if clearing else "no loop is running",
-                style="info",
-            )
-        refusal = unknown_flag_refusal("loop", arg)
-        if refusal is not None:
-            return SlashResult(kind="notice", text=refusal, style="warning")
-        if session is None:
-            return SlashResult(kind="notice", text="session is still starting…", style="warning")
-        if self._loop_running:
-            return SlashResult(
-                kind="notice",
-                text="a loop is already running — /loop --stop to cancel",
-                style="warning",
-            )
-        if not getattr(session, "goal", ""):
-            return SlashResult(
-                kind="notice", text="set a goal first: /goal <text>", style="warning"
-            )
-        iterations = DEFAULT_LOOP_ITERATIONS
-        if arg:
-            try:
-                iterations = int(arg)
-            except ValueError:
-                return SlashResult(
-                    kind="notice",
-                    text=f"usage: /loop [n] (1..{MAX_LOOP_ITERATIONS})",
-                    style="warning",
-                )
-        if iterations < 1 or iterations > MAX_LOOP_ITERATIONS:
-            return SlashResult(
-                kind="notice",
-                text=f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}",
-                style="warning",
-            )
-        self._launch_loop(self._interaction, "", iterations)
-        return SlashResult(
-            kind="notice",
-            text=f"looping toward the goal ({iterations} iteration(s)) — /loop --stop to cancel",
-            style="info",
-        )
+        def capture(body: str, kind: NoticeKind = "info") -> None:
+            nonlocal receipt
+            receipt = SlashResult(kind="notice", text=body, style=kind)
+
+        self._cmd_loop(arg, capture, routed=True)
+        assert receipt is not None
+        return receipt
 
     def _compact_slash_result(self, SlashResult: Any) -> Any:
         """The routed ``/compact``: kick the owner's real pass, honestly.

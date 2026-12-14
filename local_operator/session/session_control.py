@@ -66,10 +66,9 @@ def turn_control(
         if not current() or not session.is_streaming:
             raise ValueError("Session controls require the current live owner turn.")
         if action != "status":
-            if action in {"set", "start"} and not session._run_control_input:
-                raise ValueError(
-                    "Setting a goal or starting a loop requires a direct user request."
-                )
+            self_stop = kind == "loop" and action == "stop" and session._run_loop_iteration
+            if not session._run_control_input and not self_stop:
+                raise ValueError("Changing a goal or loop requires a direct user request.")
             if revision() != expected or not expected[0]:
                 raise ValueError("Goal or loop changed during this turn. Respect the newer state.")
         if action in {"status", "stop"} and (prompt is not None or iterations is not None):

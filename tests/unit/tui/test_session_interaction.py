@@ -141,6 +141,51 @@ async def test_owner_tools_reserve_one_loop_then_stop_from_inside_its_iteration(
 
 
 @pytest.mark.asyncio
+async def test_tui_stop_holds_verdict_through_reserving_turn_end(tmp_path):
+    from collections.abc import AsyncIterator
+
+    from local_operator.harness.types import StreamEvent
+    from tests.e2e.harness import ScriptedStream, text_turn
+    from tests.unit.session.test_session import make_session
+    from tests.unit.tui.test_app_pilot import _await_pilot_condition
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    tape = ScriptedStream([text_turn("Reserved.")])
+
+    async def provider(request, signal=None) -> AsyncIterator[StreamEvent]:
+        events = tape(request, signal)
+        context = session._context.tool_context
+        assert context is not None and context.session_control is not None
+        await context.session_control("goal", "set", prompt="Verify staging")
+        await context.session_control("loop", "start", iterations=2)
+        entered.set()
+        await release.wait()
+        async for event in events:
+            yield event
+
+    session = make_session(tmp_path, provider)
+    session.disable_goal_recovery()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await wait_for_adoption(app, pilot)
+        job = asyncio.create_task(session.prompt("Set a goal and loop twice."))
+        try:
+            await _await_pilot_condition(pilot, entered.is_set)
+            await app.run_slash_authoritative("loop", "--stop")
+            assert session.is_streaming
+        finally:
+            release.set()
+            await job
+        await _await_pilot_condition(pilot, lambda: not app._loop_running)
+        await pilot.pause()  # drain the posted TurnEnded after the worker exits
+        assert not app._interaction.goal.judge_in_flight
+        assert session.goal_status == "active" and len(tape.requests) == 1
+        loop = session.frontend_state.loop
+        assert loop and loop["status"] == "cancelled" and loop["completed"] == 0
+    await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_loop_gate_is_bound_to_the_source_not_sidebar_selection():
     from local_operator.session.goal_loop import LOOP_GOAL_PROMPT
     from tests.unit.tui.test_app_pilot import (
@@ -254,6 +299,57 @@ async def test_attached_loop_routes_even_with_legacy_or_empty_capabilities():
         await pilot.pause()
         assert routed == [("loop", "inspect staging"), ("loop", "--stop")]
         assert not app._loop_running and not viewer.prompts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("standing", ["", "Keep my existing objective"])
+async def test_attached_temporary_loop_runs_once_on_tui_owner(standing):
+    from local_operator.mobile.tui_handle import TuiSessionHandle
+    from local_operator.session.frontend_state import (
+        FrontendSessionState,
+        _slash_capabilities,
+    )
+    from tests.unit.tui.test_app_pilot import GoalSession, _await_pilot_condition
+    from tests.unit.tui.test_cold_slash_binds import _paste_and_enter
+
+    owner = GoalSession()
+    if standing:
+        owner.arm_goal(standing)
+    host = OperatorApp(lambda: _factory(owner))
+    async with host.run_test(size=(80, 24)) as hp:
+        await wait_for_adoption(host, hp)
+        handle = TuiSessionHandle(host)
+        routed = []
+
+        class Viewer(GoalSession):
+            frontend_state: FrontendSessionState
+            runtime_locality = "this-machine"
+            owns_runtime = False
+
+            async def route_shared_slash(self, command, args, images=()):
+                result = await handle.run_slash_authoritative(command, args, list(images))
+                routed.append((command, args, result))
+                return result
+
+        viewer = Viewer()
+        viewer.frontend_state = FrontendSessionState(
+            session_id=viewer.session_id, epoch="owner", slash_capabilities=_slash_capabilities()
+        )
+        view = OperatorApp(lambda: _factory(viewer))
+        async with view.run_test(size=(80, 24)) as vp:
+            await wait_for_adoption(view, vp)
+            await _paste_and_enter(view, vp, "/loop verify staging")
+            await _await_pilot_condition(vp, lambda: bool(routed))
+            assert len(routed) == 1 and routed[0][:2] == ("loop", "verify staging")
+            assert "looping toward: verify staging" in routed[0][2]["text"], routed
+            await _await_pilot_condition(hp, lambda: not host._loop_running)
+            assert len(owner.prompts) == owner.judge_calls == 1
+            assert "verify staging" in owner.prompts[0]
+            assert owner.goal == standing and not view._loop_running and not viewer.prompts
+            for typo in ("--stopx", "3e", "0"):
+                refusal = await handle.run_slash_authoritative("loop", typo, [])
+                assert refusal["style"] == "warning" and not host._loop_running
+            assert len(owner.prompts) == 1
 
 
 @pytest.mark.asyncio

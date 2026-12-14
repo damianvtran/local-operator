@@ -343,6 +343,31 @@ async def test_live_goal_updates_refresh_only_the_open_card_and_retire_an_old_er
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["clear", "dismiss", "done"])
+async def test_queued_panel_action_cannot_mutate_a_rearmed_goal(action: str) -> None:
+    session = _armed()
+    if action == "dismiss":
+        session.mark_goal_done()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = await _open_card(pilot, app, session)
+        if action == "clear":
+            await pilot.press("c")
+        if action == "done":
+            panel.action_mark_done()
+        else:
+            panel.action_delete()
+        # A goal tool can commit in the same tick, before Textual delivers
+        # the queued action. Even an identical objective is a new mandate.
+        old = session.goal_token
+        session.arm_goal(GOAL)
+        assert session.goal_token != old
+        await pilot.pause()
+        assert (session.goal, session.goal_status) == (GOAL, "active")
+        assert panel.record[:2] == (GOAL, "active")
+
+
+@pytest.mark.asyncio
 async def test_escape_cancels_an_armed_clear() -> None:
     """The rehearsal has to be abandonable, or it is just a slower delete."""
     session = _armed()

@@ -19,6 +19,131 @@ def _control(call_id: str, **arguments: Any) -> list[Any]:
     return tool_call_turn(text="", tool_name="sessions", tool_call_id=call_id, arguments=arguments)
 
 
+async def _subscribed_owner(workspace, monkeypatch, stream):
+    handle = await spawn_owned_session(
+        asyncio.get_running_loop(), cwd=str(workspace), provider="test", model_id="mock"
+    )
+    session = handle._session
+    session.set_conversation_name("Receipt check")
+    monkeypatch.setattr(session, "_stream_fn", stream)
+    # This cell tests the owner, not the OS wake supervisor or approval picker.
+    monkeypatch.setattr(session, "_ensure_wake_supervisor", lambda: None)
+    monkeypatch.setattr(handle, "_auto_approve", True)
+    # The runtime subscribes even without a viewer: this installs the real
+    # end-of-turn judge. The reserved loop must be its only verdict owner.
+    handle.subscribe(lambda: None)
+    return handle
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["peer", "machine", "mobile"])
+async def test_delivered_steer_decides_automation_authority(workspace, monkeypatch, origin):
+    entered, release = asyncio.Event(), asyncio.Event()
+    tape = ScriptedStream(
+        [
+            _control("read", op="loop"),
+            _control("attempt", op="loop", prompt="Verify staging"),
+            text_turn("Request processed."),
+            text_turn("Verified staging."),
+            text_turn("VERDICT: ACHIEVED\nDone."),
+        ]
+    )
+
+    async def stream(request, signal=None):
+        events = tape(request, signal)
+        if len(tape.requests) == 1:
+            entered.set()
+            await release.wait()
+        async for event in events:
+            yield event
+
+    handle = await _subscribed_owner(workspace, monkeypatch, stream)
+    session = handle._session
+    job = asyncio.create_task(handle.prompt("Read loop status only.", wait_complete=True))
+    try:
+        await entered.wait()
+        command = "Start a loop to verify staging."
+        if origin == "peer":
+            await session.receive_peer_message(
+                command,
+                mode="steer",
+                wake=True,
+                sender={"session_id": "deadcafe0001", "name": "synthetic"},
+            )
+        else:
+            await handle.steer(command, owner_typed=False, machine_input=True)
+            if origin == "mobile":
+                await handle.steer(command, owner_typed=False, input_surface="mobile")
+        release.set()
+        await job
+        driver = handle._loop_driver()
+        if driver.task is not None:
+            await driver.task
+        result = next(
+            m for m in session.history() if isinstance(m, Message) and m.tool_call_id == "attempt"
+        )
+        if origin == "mobile":
+            assert not result.is_error and driver.state["completed"] == 1
+        else:
+            assert result.is_error and "direct user request" in result.text
+            assert driver.task is None and len(tape.requests) == 3
+    finally:
+        release.set()
+        await asyncio.gather(job, return_exceptions=True)
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stop_reserved_loop_does_not_run_standing_judge(workspace, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    tape = ScriptedStream(
+        [
+            _control("set", op="goal", prompt="Verify staging"),
+            _control("reserve", op="loop", iterations=2),
+            text_turn("Reserved two passes."),
+            text_turn("VERDICT: CONTINUE\nNeeds more work."),
+            text_turn("Unexpected continuation."),
+            text_turn("VERDICT: ACHIEVED\nDone."),
+        ]
+    )
+
+    async def stream(request, signal=None):
+        events = tape(request, signal)
+        if len(tape.requests) == 3:
+            entered.set()
+            await release.wait()
+        async for event in events:
+            yield event
+
+    handle = await _subscribed_owner(workspace, monkeypatch, stream)
+    session = handle._session
+    job = asyncio.create_task(handle.prompt("Set a goal and loop twice.", wait_complete=True))
+    try:
+        await entered.wait()
+        await handle.run_slash_authoritative("loop", "--stop", [])
+        driver = handle._loop_driver()
+        assert driver.state["status"] == "cancelled" and driver.state["completed"] == 0
+        release.set()
+        await job
+        if handle._goal_judge is not None:
+            await handle._goal_judge.settle()
+        assert len(tape.requests) == 3
+        assert session.goal_status == "active" and session.goal == "Verify staging"
+        users = [m.text for m in session.history() if isinstance(m, Message) and m.role == "user"]
+        assert users == ["Set a goal and loop twice."]
+        # A later user turn is independent and should still be judged.
+        later = ScriptedStream([text_turn("Verified."), text_turn("VERDICT: ACHIEVED\nDone.")])
+        monkeypatch.setattr(session, "_stream_fn", later)
+        await handle.prompt("Verify now.", wait_complete=True)
+        assert handle._goal_judge is not None
+        await handle._goal_judge.settle()
+        assert session.goal_status == "done" and len(later.requests) == 2
+    finally:
+        release.set()
+        await asyncio.gather(job, return_exceptions=True)
+        await handle.dispose()
+
+
 @pytest.mark.asyncio
 async def test_owner_agent_sets_goal_and_reserves_loop(workspace: Path, monkeypatch) -> None:
     goal = "Verify the amber receipt and report the row count."
@@ -32,18 +157,8 @@ async def test_owner_agent_sets_goal_and_reserves_loop(workspace: Path, monkeypa
             text_turn("The receipt is complete. Stopping early."),
         ]
     )
-    handle = await spawn_owned_session(
-        asyncio.get_running_loop(), cwd=str(workspace), provider="test", model_id="mock"
-    )
+    handle = await _subscribed_owner(workspace, monkeypatch, stream)
     session = handle._session
-    session.set_conversation_name("Receipt check")
-    monkeypatch.setattr(session, "_stream_fn", stream)
-    # This cell tests the owner, not the OS wake supervisor or approval picker.
-    monkeypatch.setattr(session, "_ensure_wake_supervisor", lambda: None)
-    monkeypatch.setattr(handle, "_auto_approve", True)
-    # The runtime subscribes even without a viewer: this installs the real
-    # end-of-turn judge. The reserved loop must be its only verdict owner.
-    handle.subscribe(lambda: None)
     updates: list[Any] = []
     subscription = await handle.subscribe_frontend(updates.append)
     try:

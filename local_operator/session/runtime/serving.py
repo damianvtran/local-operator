@@ -1385,6 +1385,7 @@ class ServingSessionHandle(SessionHandle):
         self._session = session
         self._goal_loop: Any = None
         self._loop_command_id: str | None = None
+        self._loop_reservation_generation: int | None = None
         #: The edge-triggered goal judge (see ``_goal_judge_driver``), built on
         #: first use. Typed ``Any`` for the same reason ``_goal_loop`` is: the
         #: driver's module is imported lazily so this module stays importable
@@ -5345,7 +5346,7 @@ class ServingSessionHandle(SessionHandle):
                 # A count is attached to this goal's life, not just its words.
                 # Completing it retains the token; re-arming it mints a new one.
                 identity = self._session.goal_token, self._session.goal_status
-                return driver.start(
+                state = driver.start(
                     str(iterations) if iterations is not None else "",
                     self._session.goal,
                     goal_override=prompt,
@@ -5356,6 +5357,11 @@ class ServingSessionHandle(SessionHandle):
                         or identity == (self._session.goal_token, self._session.goal_status)
                     ),
                 )
+                # The reservation owns this turn's verdict even if /loop --stop
+                # cancels its task before AgentEnd. Never fall back to a paid
+                # standing-goal continuation on the very turn the user stopped.
+                self._loop_reservation_generation = self._session.goal_turn_serial
+                return state
             if action == "stop":
                 driver.request_stop()
             return dict(driver.state)
@@ -5630,6 +5636,8 @@ class ServingSessionHandle(SessionHandle):
 
         try:
             if quiet_completion_accepted(event) or not owns_the_session(self._session):
+                return
+            if event.generation and event.generation == self._loop_reservation_generation:
                 return
             driver = self._goal_judge_driver()
             if driver is None:
@@ -6448,6 +6456,13 @@ class ServingSessionHandle(SessionHandle):
                         # keyword's whole job is to stamp a marker those hosts
                         # never read.
                         fields["harness_injected"] = command.harness_injected
+                    # The queue can also contain human turns and unrelated
+                    # harness continuations while an iteration waits its turn.
+                    if (
+                        command.command_id == self._loop_command_id
+                        and "_loop_iteration" in parameters
+                    ):
+                        fields["_loop_iteration"] = True
                     if "_file_capture" in parameters:
                         fields["_file_capture"] = command._file_capture
                     if "owner_typed" in parameters and not command.owner_typed:

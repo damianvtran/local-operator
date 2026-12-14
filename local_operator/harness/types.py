@@ -1229,6 +1229,9 @@ class Message(BaseModel):
 
     # Admitted input intent only; replay must not reauthorize a future run.
     _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # Only the live driver's own prompt may self-stop. The durable harness
+    # injection stamp also covers unrelated continuations and replayed rows.
+    _loop_iteration: bool = PrivateAttr(default=False)
     # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
     # a child's launch prompt): not a person's message, plus the sender's own
     # person stamp (``intent.DelegatedInput``). In memory only, for the same

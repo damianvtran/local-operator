@@ -79,11 +79,18 @@ async def test_only_user_owned_sessions_receive_controls(tmp_path, origin):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interrupt", ["clear", "replace", "done", "queued-stop"])
+@pytest.mark.parametrize(
+    "interrupt", ["clear", "replace", "done", "queued-stop", "remote", "machine", "injected"]
+)
 async def test_counted_loop_rechecks_at_each_admission(tmp_path, interrupt):
     entered, release = asyncio.Event(), asyncio.Event()
     manual, resume = asyncio.Event(), asyncio.Event()
-    stream = ScriptedStream([text_turn("Progress.")] * 3)
+    unrelated = {
+        "remote": {"owner_typed": False, "input_surface": "remote"},
+        "machine": {"owner_typed": False, "machine_input": True},
+        "injected": {"harness_injected": True},
+    }
+    stream = ScriptedStream([text_turn("Progress.")] * (4 if interrupt in unrelated else 3))
 
     async def provider(request, signal=None) -> AsyncIterator[StreamEvent]:
         events = stream(request, signal)
@@ -112,16 +119,22 @@ async def test_counted_loop_rechecks_at_each_admission(tmp_path, interrupt):
         driver = handle._loop_driver()
         assert driver.task is not None
         await until(entered.is_set)
-        if interrupt == "queued-stop":
-            # Put the user's turn ahead of iteration two. The stop tool runs
-            # only once the driver has actually queued the next iteration.
-            user = asyncio.create_task(handle.prompt("Stop the loop.", wait_complete=True))
+        if interrupt == "queued-stop" or interrupt in unrelated:
+            # Put a different turn ahead of iteration two. Even though the
+            # driver is awaiting an iteration, this is NOT an iteration itself.
+            user = asyncio.create_task(
+                handle.prompt("Stop the loop.", wait_complete=True, **unrelated.get(interrupt, {}))
+            )
             await until(lambda: len(handle._prompt_queue) == 2)
             release.set()
             await until(lambda: manual.is_set() and len(handle._prompt_queue) == 2)
             context = session._context.tool_context
             assert context is not None and context.session_control is not None
-            await context.session_control("loop", "stop")
+            if interrupt in unrelated:
+                with pytest.raises(ValueError, match="direct user request"):
+                    await context.session_control("loop", "stop")
+            else:
+                await context.session_control("loop", "stop")
             resume.set()
             await user
         elif interrupt == "done":
@@ -133,8 +146,13 @@ async def test_counted_loop_rechecks_at_each_admission(tmp_path, interrupt):
         release.set()
         resume.set()
         await driver.task
-        assert driver.state["status"] == "cancelled" and driver.state["completed"] == 1
-        assert len(stream.requests) == (3 if user else 2) and stream.exhausted_at is None
+        if interrupt in unrelated:
+            assert driver.state["status"] == "completed" and driver.state["completed"] == 2
+            assert len(stream.requests) == 4
+        else:
+            assert driver.state["status"] == "cancelled" and driver.state["completed"] == 1
+            assert len(stream.requests) == (3 if user else 2)
+        assert stream.exhausted_at is None
     finally:
         release.set()
         resume.set()
@@ -188,6 +206,8 @@ async def test_status_but_no_new_automation_on_non_user_turns(tmp_path, origin):
         assert (await control("goal", "status"))["status"] == "idle"
         with pytest.raises(ValueError, match="direct user request"):
             await control("loop", "start", prompt="Start more work")
+        with pytest.raises(ValueError, match="direct user request"):
+            await control("loop", "stop")
         assert not handle._loop_driver().running
 
 
