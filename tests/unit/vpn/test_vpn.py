@@ -109,7 +109,7 @@ def test_vpn_settings_defaults_are_strictly_off() -> None:
     assert settings.enabled is False
     assert DEFAULT_VPN_ENABLED is False
     assert settings.profiles == DEFAULT_VPN_PROFILES == ""
-    assert settings.defer_while_active_s == DEFAULT_VPN_DEFER_WHILE_ACTIVE_S == 20
+    assert settings.defer_while_active_s == DEFAULT_VPN_DEFER_WHILE_ACTIVE_S == 3
     assert settings.prevent_idle_sleep is DEFAULT_VPN_PREVENT_IDLE_SLEEP is False
     assert settings.profile_list() == ()
     assert settings.is_active() is False
@@ -689,6 +689,49 @@ def test_focus_deferral_cap_bounds_unknown_idle(tmp_path: Path) -> None:
     assert "idle_s=None focus_escalation=cap deferred_s=300" in rig.last_connect_event()
 
 
+@pytest.mark.parametrize(
+    ("threshold", "idle", "busy_peer", "connect"),
+    [
+        (None, 0.1, False, False),
+        (None, 2.99, False, False),
+        (None, 3.0, False, True),
+        (None, 3.9, False, True),
+        (None, 3.9, True, False),
+        (20, 3.9, False, False),
+        (45, 20.0, False, False),
+        (0, 0.0, False, True),
+    ],
+)
+def test_service_first_poll_respects_input_pause_and_busy_peer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    threshold: int | None,
+    idle: float,
+    busy_peer: bool,
+    connect: bool,
+) -> None:
+    # Exercise the real settings path, not _FocusRig.ensure's explicit 20s threshold.
+    cfg = ConfigManager(tmp_path / "cfg")
+    profiles = "Corp Prod, Sibling" if busy_peer else "Corp Prod"
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.profiles"], profiles)
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.enabled"], True)
+    if threshold is not None:
+        settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.defer_while_active_s"], threshold)
+    monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
+    rig = _FocusRig(tmp_path / "state", idle=idle)
+    if busy_peer:
+        rig.state["Sibling"] = "Connecting"
+
+    assert vpn_service.run_service(tmp_path / "cfg", iterations=1, coordinator=rig.coord) == 0
+    assert rig.connect_calls == (["Corp Prod"] if connect else [])
+    if connect:
+        assert "focus_escalation" not in rig.last_connect_event()
+    elif busy_peer:
+        assert rig.episode() is None
+    else:
+        assert rig.episode() == 0.0
+
+
 def test_service_reuses_coordinator_so_focus_cap_spans_polls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -714,7 +757,7 @@ def test_service_reuses_coordinator_so_focus_cap_spans_polls(
     assert rig.connect_calls == ["Corp Prod"]
     assert caplog.messages == [
         "vpn [disconnected] Corp Prod (NotConnected): "
-        f"{_FOCUS_DETAIL} (user active 0.4s ago < 20s threshold)",
+        f"{_FOCUS_DETAIL} (user active 0.4s ago < 3s threshold)",
         "vpn [connected_unverified] Corp Prod (Connected): Reconnecting after 300s focus "
         f"deferral cap (deferred 300s; user active 0.4s ago); {_CONNECTED_DETAIL}",
     ]
@@ -1728,6 +1771,8 @@ def test_service_logs_changed_sanitized_vendor_errors_once(
     cfg = ConfigManager(tmp_path)
     settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.profiles"], "Example VPN, Focus VPN")
     settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.enabled"], True)
+    # Keep the focus profile deferred for all four reads (idle varies from 1s to 4s).
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.defer_while_active_s"], 20)
     monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
     req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
     cli_bin = tmp_path / "synthetic-vpn-client"
