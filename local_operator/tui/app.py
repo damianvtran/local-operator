@@ -57637,7 +57637,7 @@ class OperatorApp(App[None]):
         if self._conversation_id() == session_id:
             if text:
                 self._submit_command_prompt(text, attachments)
-            else:
+            elif not await self._aida_retry_greeting_in_place(session_id, name):
                 notice(f"{AIDA_MARKER} This conversation is {name}'s — already open.")
             return
         if text:
@@ -57745,6 +57745,90 @@ class OperatorApp(App[None]):
         # return value is how it tells this route's rebind from a `/resume`'s.
         return await self._open_aida_first_run(self._notice)
 
+    def _announce_aida_waking_outcome(self, outcome: str, name: str) -> None:
+        """Paint the single-line waking status/warning splash with a state-carrying toast."""
+        if outcome == "paused":
+            self._announce_on_splash(
+                _t(_x.aida_waking_paused(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_paused_headline(name=name)),
+            )
+        elif outcome == "no-provider":
+            self._announce_on_splash(
+                _t(_x.aida_waking_no_provider(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_no_provider_headline(name=name)),
+            )
+        elif outcome in ("failed", "busy"):
+            self._announce_on_splash(
+                _t(_x.aida_waking_retry(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_failed_headline(name=name)),
+            )
+        else:
+            self._announce_on_splash(
+                _t(_x.aida_waking_splash(name=name)),
+                "info",
+                headline=_t(_x.aida_waking_headline(name=name)),
+            )
+
+    async def _aida_retry_greeting_in_place(self, session_id: str, name: str) -> bool:
+        """Retry an unsettled or failed greeting when ``/aida`` runs in her open session.
+
+        Returns ``True`` when the command acted on a pending/failed greeting
+        (so the caller should not print the generic "already open" receipt).
+        """
+        if self._turn_open:
+            return False
+        try:
+            from local_operator.aida import onboarding
+            from local_operator.paths import config_dir
+
+            root = config_dir()
+            record = onboarding.greeting_record(root)
+            state = record.get("state")
+            failed = record.get("failed_at") is not None
+            if not failed and state not in (
+                onboarding.GREETING_OWED,
+                onboarding.GREETING_REQUESTED,
+                onboarding.GREETING_ARMED,
+            ):
+                return False
+            try:
+                outcome = await onboarding.greet(root, session_id, surface=onboarding.SURFACE_TUI)
+            except Exception:  # noqa: BLE001
+                logger.warning("aida: in-place greeting retry failed", exc_info=True)
+                outcome = "failed"
+            if outcome in ("skipped", "disabled"):
+                return False
+            if outcome in ("paused", "no-provider", "failed", "busy"):
+                self._announce_aida_waking_outcome(outcome, name)
+                return True
+            session = self._session
+            if session is not None:
+                reconcile: Any = getattr(session, "_aida_reconcile_now", None)
+                if callable(reconcile):
+                    try:
+                        result = reconcile()
+                        if isinstance(result, Awaitable):
+                            await result
+                    except Exception:  # noqa: BLE001
+                        logger.debug("aida: in-place reconcile failed", exc_info=True)
+                else:
+                    attended: Any = getattr(session, "aida_attended", None)
+                    if callable(attended):
+                        try:
+                            attended()
+                        except Exception:  # noqa: BLE001
+                            logger.debug("aida: in-place attended doorbell failed", exc_info=True)
+                self._maybe_start_aida_waking_indicator(session)
+            else:
+                self._announce_aida_waking_outcome(outcome, name)
+            return True
+        except Exception:  # noqa: BLE001 — never fail /aida open
+            logger.debug("aida: in-place greeting retry check failed", exc_info=True)
+            return False
+
     async def _open_aida_first_run(self, notice: NoticeFn) -> bool:
         """R26: on a fresh install, bind the post-setup rebuild to her session.
 
@@ -57764,6 +57848,8 @@ class OperatorApp(App[None]):
         from local_operator.aida import onboarding
         from local_operator.paths import config_dir
 
+        if self._temporary_pending is not None or self._explicit_target:
+            return False
         if self._resume_factory is None:
             return False
         try:
@@ -57794,33 +57880,10 @@ class OperatorApp(App[None]):
         from local_operator.aida import naming as aida_naming
 
         name = aida_naming.display_name()
-        if outcome == "paused":
-            self._announce_on_splash(
-                _t(_x.aida_waking_paused(name=name)),
-                "warning",
-                headline=name,
-            )
-        elif outcome == "no-provider":
-            self._announce_on_splash(
-                _t(_x.aida_waking_no_provider(name=name)),
-                "warning",
-                headline=name,
-            )
-        elif outcome in ("failed", "busy"):
-            self._announce_on_splash(
-                _t(_x.aida_waking_retry(name=name)),
-                "warning",
-                headline=name,
-            )
-        else:
-            # Do not collapse the splash with an ordinary transcript notice
-            # before adoption: `_maybe_start_aida_waking_indicator` paints the
-            # waking status and animated working line once her session adopts.
-            self._announce_on_splash(
-                _t(_x.aida_waking_splash(name=name)),
-                "info",
-                headline=_t(_x.aida_waking_headline(name=name)),
-            )
+        # Do not collapse the splash with an ordinary transcript notice before
+        # adoption: `_maybe_start_aida_waking_indicator` paints the waking
+        # status and animated working line once her session adopts.
+        self._announce_aida_waking_outcome(outcome, name)
         return True
 
     def _stop_aida_waking_indicator(self) -> None:
@@ -57863,27 +57926,19 @@ class OperatorApp(App[None]):
             if prior is not None and prior[0] == sid:
                 outcome = prior[1]
                 self._aida_first_run_outcome = None
-            if outcome == "paused":
-                self._announce_on_splash(
-                    _t(_x.aida_waking_paused(name=name)), "warning", headline=name
-                )
-                return
-            if outcome == "no-provider":
-                self._announce_on_splash(
-                    _t(_x.aida_waking_no_provider(name=name)), "warning", headline=name
-                )
-                return
-            if outcome in ("failed", "busy"):
-                self._announce_on_splash(
-                    _t(_x.aida_waking_retry(name=name)), "warning", headline=name
-                )
+            if outcome in ("paused", "no-provider", "failed", "busy"):
+                self._announce_aida_waking_outcome(outcome, name)
                 return
             if self._turn_open or aida_proactive.policy(root).paused:
                 return
-            history_fn = getattr(session, "history", None)
+            history_fn: Any = getattr(session, "history", None)
             if callable(history_fn):
                 try:
-                    if history_fn():
+                    # Only skip when the operator already sent a user turn; a
+                    # failed greeting attempt can leave an error/empty assistant
+                    # row that must not suppress retrying the waking indicator.
+                    rows: Any = history_fn() or ()
+                    if any(getattr(msg, "role", None) == "user" for msg in rows):
                         return
                 except Exception:  # noqa: BLE001
                     pass
@@ -57893,11 +57948,10 @@ class OperatorApp(App[None]):
                 return
             if record.get("failed_at") is not None:
                 reason = str(record.get("last_error") or "provider error")
-                self._announce_on_splash(
-                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)),
-                    "warning",
-                    headline=name,
+                self._system_notice(
+                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)), "warning"
                 )
+                self._announce_aida_waking_outcome("failed", name)
                 return
             self._aida_waking_greeting = True
             self._aida_waking_deadline = time.monotonic() + 30.0
@@ -57905,11 +57959,7 @@ class OperatorApp(App[None]):
             self._start_working_block(ends_empty_state=False)
             if self._status is not None:
                 self._status.update(streaming=True)
-            self._announce_on_splash(
-                _t(_x.aida_waking_splash(name=name)),
-                "info",
-                headline=_t(_x.aida_waking_headline(name=name)),
-            )
+            self._announce_aida_waking_outcome("greeted", name)
             self._aida_waking_timer = self.set_interval(1.0, self._poll_aida_waking_state)
         except Exception:  # noqa: BLE001 — indicator is best-effort
             logger.debug("aida: could not start waking indicator", exc_info=True)
@@ -57926,7 +57976,6 @@ class OperatorApp(App[None]):
             from local_operator.aida import naming as aida_naming
             from local_operator.aida import onboarding
             from local_operator.aida import proactive as aida_proactive
-            from local_operator.aida import state as aida_state
             from local_operator.paths import config_dir
 
             root = config_dir()
@@ -57936,28 +57985,32 @@ class OperatorApp(App[None]):
             failed_at = record.get("failed_at")
             if failed_at is not None:
                 reason = str(record.get("last_error") or "provider error")
+                self._stop_aida_waking_indicator()
                 self._dismiss_working_block()
                 if self._status is not None:
                     self._status.update(streaming=False)
-                msg = _t(_x.aida_waking_failed_notice(name=name, reason=reason))
-                self._system_notice(msg, "warning")
-                self._announce_on_splash(msg, "warning", headline=name)
+                # Emit the unbounded failure detail ONCE in a wrapped transcript
+                # NoticeBlock and keep the single-line splash concise (<=74 cells).
+                self._system_notice(
+                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)), "warning"
+                )
+                self._announce_aida_waking_outcome("failed", name)
                 return
             if aida_proactive.policy(root).paused or state in (
                 onboarding.GREETING_DELIVERED,
                 onboarding.GREETING_SKIPPED,
             ):
+                self._stop_aida_waking_indicator()
                 self._dismiss_working_block()
                 if self._status is not None:
                     self._status.update(streaming=False)
                 return
             if self._aida_waking_deadline and time.monotonic() >= self._aida_waking_deadline:
+                self._stop_aida_waking_indicator()
                 self._dismiss_working_block()
                 if self._status is not None:
                     self._status.update(streaming=False)
-                self._announce_on_splash(
-                    _t(_x.aida_waking_retry(name=name)), "warning", headline=name
-                )
+                self._announce_aida_waking_outcome("failed", name)
         except Exception:  # noqa: BLE001
             logger.debug("aida: waking watchdog check failed", exc_info=True)
 
@@ -61457,12 +61510,16 @@ class OperatorApp(App[None]):
                 "warning",
             )
         except Exception as error:
-            local = getattr(self._providers.provider(provider), "local_setup", False)
-            msg = (
-                _t(_x.login_local_setup_failed_cta(error=str(error), provider=provider))
-                if local
-                else _t(_x.login_failed_cta(error=str(error), provider=provider))
-            )
+            if getattr(error, "has_cta", False):
+                msg = str(error)
+            else:
+                local = getattr(self._providers.provider(provider), "local_setup", False)
+                err_text = str(error).rstrip(".")
+                msg = (
+                    _t(_x.login_local_setup_failed_cta(error=err_text, provider=provider))
+                    if local
+                    else _t(_x.login_failed_cta(error=err_text, provider=provider))
+                )
             await notice(msg, "error")
         finally:
             self._login_lock.release()

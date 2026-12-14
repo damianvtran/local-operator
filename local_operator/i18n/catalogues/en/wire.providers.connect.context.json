@@ -12,7 +12,7 @@
   "wire.providers.connect.key_rejected_cta": {
     "role": "error sentence with retry command",
     "tone": "plain, actionable",
-    "note": "Shown in the CLI and TUI when a pasted API key is definitively rejected before saving; the key was NOT saved. {reason} is the localized rejection sentence, {label} is the provider's name (never translated), and {command} is the exact retry command such as '/login deepseek' or 'lop login deepseek' (never translated)."
+    "note": "Shown in the CLI and TUI when a pasted API key is definitively rejected before saving; the key was NOT saved. {label} is the provider's name (never translated), and {command} is the exact retry command such as '/login deepseek' or 'lop login deepseek' (never translated)."
   },
   "wire.providers.connect.key_unreachable": {
     "role": "warning sentence",

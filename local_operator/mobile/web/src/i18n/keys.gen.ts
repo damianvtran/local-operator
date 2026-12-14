@@ -1291,7 +1291,7 @@ export type MessageParams = {
   "wire.phone_access.title": undefined;
   "wire.providers.connect.key_invalid_characters": undefined;
   "wire.providers.connect.key_rejected": { "label": string };
-  "wire.providers.connect.key_rejected_cta": { "reason": string; "label": string; "command": string };
+  "wire.providers.connect.key_rejected_cta": { "label": string; "command": string };
   "wire.providers.connect.key_unreachable": { "label": string };
   "wire.providers.connect.key_unverified": { "label": string; "status": string };
   "wire.providers.connect.suggested_automatic": undefined;

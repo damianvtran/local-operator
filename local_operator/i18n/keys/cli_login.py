@@ -13,10 +13,10 @@ def failed_cta(*, error: str, provider: str) -> Msg:
     return Msg("cli.login.failed_cta", {"error": error, "provider": provider})
 
 
-def local_setup_failed_cta(*, error: str, label: str, provider: str) -> Msg:
+def local_setup_failed_cta(*, label: str, error: str, provider: str) -> Msg:
     return Msg(
         "cli.login.local_setup_failed_cta",
-        {"error": error, "label": label, "provider": provider},
+        {"label": label, "error": error, "provider": provider},
     )
 
 

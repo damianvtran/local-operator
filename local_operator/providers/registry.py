@@ -527,18 +527,24 @@ def create_api_key_login(
                     if surface == "tui"
                     else f"lop login {retry_provider}"
                 )
-                reason = verdict.reason or _tr("wire.providers.connect")(
-                    _wc.key_rejected(label=provider_label)
+                base_def = get_provider_definition(credential_provider_id(check_provider))
+                check_label = (
+                    base_def.name.split(" (", 1)[0] if base_def is not None else provider_label
                 )
-                raise LoginError(
-                    _tr("wire.providers.connect")(
-                        _wc.key_rejected_cta(
-                            reason=reason,
-                            label=provider_label,
-                            command=command,
-                        )
+                generic_rejected = _tr("wire.providers.connect")(
+                    _wc.key_rejected(label=check_label)
+                )
+                if not verdict.reason or verdict.reason == generic_rejected:
+                    raise LoginError(
+                        _tr("wire.providers.connect")(
+                            _wc.key_rejected_cta(
+                                label=provider_label,
+                                command=command,
+                            )
+                        ),
+                        has_cta=True,
                     )
-                )
+                raise LoginError(verdict.reason)
             if verdict.valid is None and verdict.reason:
                 # Offline / proxy / rate-limit / unsupported probe: fail open so
                 # we never block a valid key when verification cannot reach the

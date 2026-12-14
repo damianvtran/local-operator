@@ -65,7 +65,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sqlite3
 import time
 from pathlib import Path
@@ -409,7 +408,7 @@ def _has_global_memory(config_dir: Path) -> bool:
     if db_path.exists():
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.2)
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.2)
             row = conn.execute("SELECT 1 FROM current WHERE scope = 'global' LIMIT 1").fetchone()
             if row is not None:
                 return True
@@ -422,7 +421,11 @@ def _has_global_memory(config_dir: Path) -> bool:
                 except Exception:  # noqa: BLE001
                     pass
     try:
-        from local_operator.aida.profile import SECTION_END, SECTION_START, instruction_file
+        from local_operator.aida.profile import (
+            SECTION_END,
+            SECTION_START,
+            instruction_file,
+        )
 
         prompt_path = instruction_file(config_dir)
         if prompt_path.exists():
@@ -724,18 +727,25 @@ def _greeting_failed_pending_retry(config_dir: Path | str) -> bool:
 
 
 def greeting_armable(config_dir: Path | str) -> bool:
-    """Whether an engine path may arm the row now: requested, unfailed, and a provider.
+    """Whether an engine path may arm the row now: requested, unfailed, not held, and a provider.
 
-    The ONE gate ``proactive.reconcile`` and ``resume`` ask. ``owed`` never
-    arms — that is the whole headless-runtime fix. A greeting with a recorded
+    The ONE gate ``proactive.reconcile``, ``resume``, runtime ticks, and desktop
+    lease nudges ask. ``owed`` never arms — that is the whole headless-runtime
+    fix. A paused or disabled install (``proactive.hold_active``) short-circuits
+    before touching provider/auth checks so paused fresh installs never spin
+    into reconcile on lease beats or heartbeats. A greeting with a recorded
     ``failed_at`` waits for an explicit ``greet()`` retry rather than spinning
     on background ticks while a provider is broken.
     """
-    return (
-        greeting_state(config_dir) == GREETING_REQUESTED
-        and not _greeting_failed_pending_retry(config_dir)
-        and provider_configured(config_dir)
-    )
+    from local_operator.aida import proactive
+
+    if greeting_state(config_dir) != GREETING_REQUESTED:
+        return False
+    if _greeting_failed_pending_retry(config_dir):
+        return False
+    if proactive.hold_active(config_dir):
+        return False
+    return provider_configured(config_dir)
 
 
 def _settles_the_greeting(config_dir: Path | str, others: list[str]) -> bool:
@@ -1012,11 +1022,13 @@ def her_conversation_has_user_message(config_dir: Path | str) -> bool:
     hers = state.session_id_of(config_dir)
     if not hers:
         return False
-    transcript_path = _sessions_root(config_dir) / hers / "transcript.jsonl"
-    if not transcript_path.is_file():
-        return False
+    from local_operator.session import compression
+
     try:
-        with open(transcript_path, "r", encoding="utf-8", errors="replace") as handle:
+        path = compression.transcript_for_read(_sessions_root(config_dir) / hers)
+        if path is None:
+            return False
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
             for row in handle:
                 try:
                     entry = json.loads(row)
@@ -1031,21 +1043,22 @@ def her_conversation_has_user_message(config_dir: Path | str) -> bool:
                     continue
                 if payload.get("role") == "user":
                     return True
-    except OSError:
+    except (OSError, compression.ArchiveError):
         return False
     return False
 
 
 def _provider_has_local_credential(hosting: str, config_dir: Path) -> bool:
-    """Check synchronously (no network calls) whether ``hosting`` has usable credentials.
+    """Check synchronously (no network calls, no disk writes) whether ``hosting`` has credentials.
 
     Keyless / local-server providers (``allows_missing_api_key`` or mock wire,
     e.g. ``ollama``, ``lmstudio``, ``vllm``, ``test``) return ``True`` because
     resolving hosting + model is all they need. Cloud providers (including
     OAuth-only providers whose ``env_keys`` is ``None``) require at least one
-    stored credential row (including mesh-borrowed credentials via
-    ``build_auth_store``) or a matching environment variable so we never arm a
-    doomed greeting on an unauthenticated config.
+    stored credential row in ``config_dir / "auth.db"``, a mesh-borrowed
+    placement entry for ``config_dir``, or a matching environment/Bedrock
+    ambient credential so we never arm a doomed greeting on an unauthenticated
+    config — and never create ``auth.db`` or read another root's store.
     """
     from local_operator.providers.registry import (
         credential_provider_id,
@@ -1059,27 +1072,65 @@ def _provider_has_local_credential(hosting: str, config_dir: Path) -> bool:
         return False
     if definition.allows_missing_api_key or definition.wire == "mock":
         return True
-    try:
-        if resolve_env_key(canonical):
-            return True
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from local_operator.network.credentials import build_auth_store
-        from local_operator.providers.bedrock.connection import (
-            configure_invocation_auth,
-        )
-
-        auth_store = build_auth_store(config_dir)
+    if canonical == "bedrock":
+        # Routing already selected Bedrock for this config_dir: check bearer
+        # token, AWS compute/env markers, AWS_PROFILE/AWS_ACCESS_KEY_ID, and
+        # this root's own `providers.bedrock.auth` (never ambient config_dir).
         try:
-            configure_invocation_auth(auth_store, canonical)
-            storage_provider = credential_provider_id(canonical)
-            if auth_store.list_credentials(provider=storage_provider):
+            from local_operator.config import read_config_values
+            from local_operator.providers.bedrock.profiles import ambient_sources
+
+            cfg_values = read_config_values(config_dir) or {}
+            enabled, sources = ambient_sources(values=cfg_values)
+            if enabled or sources:
                 return True
-        finally:
-            auth_store.close()
-    except Exception:  # noqa: BLE001 — unreadable store degrades safely to False
-        logger.debug("aida: could not verify credentials for %s", canonical, exc_info=True)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            if resolve_env_key(canonical):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+
+    storage_provider = credential_provider_id(canonical)
+    # Read ONLY `config_dir / "auth.db"` in read-only mode when it already
+    # exists: never fall back to ambient default_db_path() and never create an
+    # empty auth.db inside a read-only predicate.
+    db_path = config_dir / "auth.db"
+    if db_path.is_file():
+        try:
+            from local_operator.providers.auth_store import AuthStore
+
+            auth_store = AuthStore.open_read_only(db_path)
+            try:
+                if auth_store.list_credentials(provider=storage_provider):
+                    return True
+            finally:
+                auth_store.close()
+        except Exception:  # noqa: BLE001 — unreadable store degrades safely to False
+            logger.debug("aida: could not verify credentials for %s", canonical, exc_info=True)
+
+    # Check mesh-borrowed credentials scoped to `config_dir` without creating
+    # auth.db on disk.
+    try:
+        from local_operator.network.credentials.client import MeshCredentialClient
+        from local_operator.network.credentials.types import is_mcp_key
+
+        mesh_client = MeshCredentialClient.for_this_device(config_dir, include_bridged=True)
+        if mesh_client is not None:
+            try:
+                placement = mesh_client.placement
+                if placement is not None:
+                    for key in placement.borrowable_keys(mesh_client.self_device):
+                        if is_mcp_key(key):
+                            continue
+                        if key == storage_provider and placement.entry(key) is not None:
+                            return True
+            finally:
+                mesh_client.close()
+    except Exception:  # noqa: BLE001 — unavailable mesh degrades safely to False
+        logger.debug("aida: could not check mesh credentials for %s", canonical, exc_info=True)
     return False
 
 

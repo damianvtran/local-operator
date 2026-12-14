@@ -41,8 +41,7 @@ def test_actions_card_accepts_all_allowlisted_targets_and_prompts() -> None:
             "title": "Quick navigation",
             "description": "Jump straight to a section.",
             "items": [
-                {"label": f"Open {t}", "description": f"Go to {t}", "target": t}
-                for t in batch
+                {"label": f"Open {t}", "description": f"Go to {t}", "target": t} for t in batch
             ],
         }
         projected = _project(_fence(card))
@@ -64,7 +63,20 @@ def test_actions_card_accepts_all_allowlisted_targets_and_prompts() -> None:
     assert "**Starter prompts**" in text
     assert "**Connect plugins**" in text
     assert '(reply: "Help me connect my daily tools")' in text
-    assert "(open settings > imports)" in text
+    assert "(Desktop: Settings → Imports)" in text
+    assert "(open settings > imports)" not in text
+
+    top_level_card = {
+        "type": "actions",
+        "title": "Desktop views",
+        "items": [
+            {"label": "Browse agents", "target": "agents"},
+            {"label": "Open Agent Hub", "target": "agent-hub"},
+        ],
+    }
+    top_text = terminal_inline_ui(_fence(top_level_card), streaming=False)
+    assert "(Desktop: Agents)" in top_text
+    assert "(Desktop: Agent Hub)" in top_text
 
 
 @pytest.mark.parametrize(
@@ -145,9 +157,41 @@ def test_preferences_card_validates_all_field_kinds_and_lowers_to_terminal() -> 
 
     rendered = terminal_inline_ui(_fence(card), streaming=False)
     assert "**Personalize Local Operator**" in rendered
-    assert "**Role or main focus**" in rendered
-    assert "Concise, Detailed" in rendered
-    assert "GitHub, Linear, Slack" in rendered
+    assert "**Role or main focus** (e&#46;g&#46; Staff engineer; default: Engineer)" in rendered
+    assert "**Response style:** Concise, Detailed (default: Concise)" in rendered
+    assert "**Daily tools:** GitHub, Linear, Slack (default: GitHub, Slack)" in rendered
+
+    punctuated = {
+        "type": "preferences",
+        "title": "Quick check",
+        "fields": [
+            {
+                "id": "q1",
+                "label": "How should I reply?",
+                "kind": "single",
+                "options": ["Brief", "Detailed"],
+            },
+            {
+                "id": "q2",
+                "label": "Pick a tone:",
+                "kind": "single",
+                "options": ["Warm", "Neutral"],
+            },
+            {
+                "id": "q3",
+                "label": "Ready to start!",
+                "kind": "single",
+                "options": ["Yes", "Later"],
+            },
+        ],
+    }
+    punct_rendered = terminal_inline_ui(_fence(punctuated), streaming=False)
+    assert "**How should I reply&#63;** Brief, Detailed" in punct_rendered
+    assert "**Pick a tone&#58;** Warm, Neutral" in punct_rendered
+    assert "**Ready to start&#33;** Yes, Later" in punct_rendered
+    assert "&#63;:**" not in punct_rendered
+    assert "&#58;:**" not in punct_rendered
+    assert "&#33;:**" not in punct_rendered
 
 
 @pytest.mark.parametrize(
@@ -265,8 +309,11 @@ def test_preferences_card_rejects_malformed_shapes(bad_card: dict[str, Any]) -> 
         "constructor",
         "prototype",
         "toString",
+        "toLocaleString",
         "valueOf",
         "hasOwnProperty",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
         "__defineGetter__",
         "__defineSetter__",
         "__lookupGetter__",

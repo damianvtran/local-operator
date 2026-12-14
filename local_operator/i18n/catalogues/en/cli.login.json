@@ -2,7 +2,7 @@
   "cli.login.unknown_provider": "Unknown provider: {provider}. Run `lop login` to see all supported providers, or `lop login radient` to get started.",
   "cli.login.no_interactive": "Provider ''{provider}'' has no interactive login. Set its API key in your environment, or run `lop login` to choose another provider.",
   "cli.login.failed_cta": "Login failed: {error}\nVerify your credentials or network connection and retry with: lop login {provider}",
-  "cli.login.local_setup_failed_cta": "Local setup failed: {error}\nMake sure {label} is running, verify the URL and port, and retry with: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "Local setup failed for {label}: {error}\nRetry with: lop login {provider}",
   "cli.login.unavailable_build": "Error: provider login support is not available in this build. Reinstall with `lop-update` or `pip install -e '.[all]'` and try again.",
   "cli.login.non_chat_unchanged": "Nothing changed — connect a chat provider with `lop login <provider>` or `lop config edit hosting <provider>`.",
   "cli.login.not_chat_hint": "Run `lop login radient` to connect a chat provider, or `lop config edit hosting <provider>`."

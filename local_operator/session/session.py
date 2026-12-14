@@ -46146,7 +46146,10 @@ class Session:
                 logger.debug("aida: could not revert unsettled greeting state", exc_info=True)
 
     def _stamp_aida_greeting_delivered(self, due: DueWake) -> None:
-        """Retained helper for direct callers; production settles in ``_settle_aida_greeting_turn``."""
+        """Retained helper for direct callers.
+
+        Production settles via ``_settle_aida_greeting_turn``.
+        """
         try:
             from local_operator.aida import onboarding
 

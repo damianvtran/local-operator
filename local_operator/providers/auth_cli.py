@@ -877,7 +877,7 @@ def run_login(
         )
         try:
             with _terminal_state_restored():
-                message = asyncio.run(controller.login(definition.id))
+                message = asyncio.run(controller.login(definition.id, surface="cli"))
         except LoginCancelledError:
             print(_cancelled_message(definition))
             return 130
@@ -985,7 +985,10 @@ def run_login(
         if isinstance(exc, LoginCancelledError):
             print(_cancelled_message(definition))
             return 130
-        print(_t_cli(_cli_login_keys.failed_cta(error=str(exc), provider=definition.id)))
+        if getattr(exc, "has_cta", False):
+            print(str(exc))
+        else:
+            print(_t_cli(_cli_login_keys.failed_cta(error=str(exc), provider=definition.id)))
         return 1
     except KeyboardInterrupt:
         # The fallback for a host where the loop-level handler could not be
@@ -1021,7 +1024,10 @@ def run_login(
         if isinstance(exc, LoginCancelledError):
             print(_cancelled_message(definition))
             return 130
-        print(_t_cli(_cli_login_keys.failed_cta(error=str(exc), provider=definition.id)))
+        if getattr(exc, "has_cta", False):
+            print(str(exc))
+        else:
+            print(_t_cli(_cli_login_keys.failed_cta(error=str(exc), provider=definition.id)))
         return 1
     if storage_provider == "radient":
         # This process exits right after sign-in, which would kill the org Agent

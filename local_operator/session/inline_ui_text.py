@@ -46,8 +46,11 @@ _RESERVED_PREFERENCE_IDS = frozenset(
         "constructor",
         "prototype",
         "toString",
+        "toLocaleString",
         "valueOf",
         "hasOwnProperty",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
         "__defineGetter__",
         "__defineSetter__",
         "__lookupGetter__",
@@ -57,29 +60,28 @@ _RESERVED_PREFERENCE_IDS = frozenset(
 # Closed allowlist of desktop navigation targets synchronized with
 # local-operator-ui (inline-ui-parts.ts). Unknown targets are rejected so a
 # card can never invent arbitrary URLs or routes.
-_ACTION_TARGETS = frozenset(
-    {
-        "agents",
-        "agent-hub",
-        "schedules",
-        "projects",
-        "browser",
-        "library",
-        "notifications",
-        "team-bridge",
-        "settings:general",
-        "settings:models",
-        "settings:integrations",
-        "settings:imports",
-        "settings:instructions",
-        "settings:notifications",
-        "settings:appearance",
-        "settings:voice",
-        "settings:shortcuts",
-        "settings:account",
-        "settings:privacy",
-    }
-)
+_ACTION_TARGET_LABELS: dict[str, str] = {
+    "agents": "Agents",
+    "agent-hub": "Agent Hub",
+    "schedules": "Schedules",
+    "projects": "Projects",
+    "browser": "Browser",
+    "library": "Library",
+    "notifications": "Notifications",
+    "team-bridge": "Team Bridge",
+    "settings:general": "Settings → General",
+    "settings:models": "Settings → Models",
+    "settings:integrations": "Settings → Integrations",
+    "settings:imports": "Settings → Imports",
+    "settings:instructions": "Settings → Instructions",
+    "settings:notifications": "Settings → Notifications",
+    "settings:appearance": "Settings → Appearance",
+    "settings:voice": "Settings → Voice",
+    "settings:shortcuts": "Settings → Shortcuts",
+    "settings:account": "Settings → Account",
+    "settings:privacy": "Settings → Privacy",
+}
+_ACTION_TARGETS = frozenset(_ACTION_TARGET_LABELS)
 
 
 def _utf16_length(text: str) -> int:
@@ -96,9 +98,7 @@ def _label(value: object) -> TypeGuard[str]:
 
 def _short_label(value: object) -> TypeGuard[str]:
     return (
-        isinstance(value, str)
-        and _utf16_length(value) <= _MAX_SHORT_TEXT
-        and bool(value.strip())
+        isinstance(value, str) and _utf16_length(value) <= _MAX_SHORT_TEXT and bool(value.strip())
     )
 
 
@@ -274,9 +274,9 @@ def _validate_actions(value: dict[str, Any]) -> _Widget | None:
                 return None
             entry["target"] = target
             # `target` is already validated against the closed ASCII allowlist
-            # `_ACTION_TARGETS`; rendering `:` as ` > ` keeps terminal output
-            # readable without `_safe` turning colons into HTML entities.
-            bullet += f" (open {target.replace(':', ' > ')})"
+            # `_ACTION_TARGETS`; render the Desktop section label explicitly so
+            # terminal users know it refers to a Desktop navigation view.
+            bullet += f" (Desktop: {_ACTION_TARGET_LABELS[target]})"
         else:
             prompt = raw["prompt"]
             if not _label(prompt):
@@ -339,8 +339,13 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
                     return None
                 entry["default"] = raw["default"]
             bullet = f"- **{_safe(label)}**"
+            hints: list[str] = []
             if raw.get("placeholder"):
-                bullet += f" ({_safe(raw['placeholder'])})"
+                hints.append(_safe(raw["placeholder"]))
+            if raw.get("default"):
+                hints.append(f"default: {_safe(raw['default'])}")
+            if hints:
+                bullet += f" ({'; '.join(hints)})"
             lines.append(bullet)
         else:
             if set(raw) - {"id", "label", "kind", "options", "default"}:
@@ -359,12 +364,14 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
                 return None
             option_set = set(options)
             entry["options"] = list(options)
+            default_note = ""
             if "default" in raw:
                 default = raw["default"]
                 if kind == "single":
                     if not isinstance(default, str) or default not in option_set:
                         return None
                     entry["default"] = default
+                    default_note = f" (default: {_safe(default)})"
                 else:
                     if (
                         not isinstance(default, list)
@@ -376,8 +383,16 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
                     ):
                         return None
                     entry["default"] = list(default)
+                    if default:
+                        default_note = f" (default: {', '.join(_safe(c) for c in default)})"
             rendered_options = ", ".join(_safe(option) for option in options)
-            lines.append(f"- **{_safe(label)}:** {rendered_options}")
+            safe_label = _safe(label)
+            heading = (
+                f"**{safe_label}**"
+                if label.rstrip().endswith(("?", ":", "!"))
+                else f"**{safe_label}:**"
+            )
+            lines.append(f"- {heading} {rendered_options}{default_note}")
         clean_fields.append(entry)
     payload: dict[str, Any] = {
         "type": "preferences",

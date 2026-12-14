@@ -76,6 +76,8 @@ async def test_catalog_returns_compact_curated_entries_and_installed_status(tmp_
     assert linear["installed"] is True
     assert "Settings > Integrations" in linear["setup_hint"]
     assert "lop mcp add" in linear["setup_hint"]
+    assert "--oauth" in linear["setup_hint"]
+    assert "lop mcp login" in linear["setup_hint"]
 
 
 @pytest.mark.asyncio

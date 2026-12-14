@@ -231,7 +231,8 @@ async def test_local_http_adapter_hint_receipt_matches_posted_wire(
     if route == "anthropic-oauth":
         assert headers["authorization"] == "Bearer synthetic-token"
         assert before["system"][0]["text"] == AnthropicClient.CLAUDE_CODE_IDENTITY
-    print(f"{route}: {path_after} 200; exact original prefix; hint={suffix is not None or route == 'radient'}")
+    has_hint = suffix is not None or route == "radient"
+    print(f"{route}: {path_after} 200; exact original prefix; hint={has_hint}")
 
 
 async def test_gemini_diagnostics_distinguish_hint_movement_from_history_change() -> None:

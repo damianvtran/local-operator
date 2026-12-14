@@ -354,30 +354,49 @@
     "tone": "calm, active",
     "note": "Short toast headline shown when opening Aida's first-run conversation while she wakes up. {name} is the assistant's display name."
   },
+  "tui.app.aida.waking_paused_headline": {
+    "role": "splash toast headline",
+    "tone": "plain, concise",
+    "note": "Short state-carrying toast headline shown when Aida's first-run greeting is held because she is paused. {name} is the assistant's display name."
+  },
+  "tui.app.aida.waking_no_provider_headline": {
+    "role": "splash toast headline",
+    "tone": "plain, concise",
+    "note": "Short state-carrying toast headline shown when Aida's first-run greeting cannot run because no AI provider credential is connected. {name} is the assistant's display name."
+  },
+  "tui.app.aida.waking_failed_headline": {
+    "role": "splash toast headline",
+    "tone": "plain, concise",
+    "note": "Short state-carrying toast headline shown when Aida's first-run greeting fails or times out before starting. {name} is the assistant's display name."
+  },
   "tui.app.aida.waking_splash": {
     "role": "splash status notice",
     "tone": "warm, reassuring",
+    "maxCells": 74,
     "note": "Splash line shown while Aida's first-run greeting is waking up so the user knows she is about to speak and can reply anytime. {name} is the assistant's display name."
   },
   "tui.app.aida.waking_paused": {
     "role": "splash status notice",
     "tone": "plain, actionable",
+    "maxCells": 74,
     "note": "Shown on first-run open when Aida is paused. Keep '/aida resume' untranslated. {name} is the assistant's display name."
   },
   "tui.app.aida.waking_retry": {
     "role": "splash warning notice",
-    "tone": "plain, actionable",
-    "note": "Shown when Aida's greeting could not be armed right away. Keep '/aida' and '/login' untranslated. {name} is the assistant's display name."
+    "tone": "plain, action-first",
+    "maxCells": 74,
+    "note": "Single-line splash warning (<=74 cells at 80 columns) shown when Aida's greeting could not start or finish waking up. Keep '/aida' and '/login' untranslated. {name} is the assistant's display name."
   },
   "tui.app.aida.waking_no_provider": {
     "role": "splash warning notice",
-    "tone": "plain, actionable",
-    "note": "Shown when Aida's greeting cannot run because no AI provider credential is connected. Keep '/login radient' and '/login' untranslated. {name} is the assistant's display name."
+    "tone": "plain, action-first",
+    "maxCells": 74,
+    "note": "Single-line splash warning (<=74 cells at 80 columns) shown when Aida's greeting cannot run because no AI provider credential is connected. Keep '/login radient' and '/login' untranslated. {name} is the assistant's display name."
   },
   "tui.app.aida.waking_failed_notice": {
     "role": "transcript warning notice",
     "tone": "plain, actionable",
-    "note": "Shown when Aida's first-run greeting failed before completing. {name} is the assistant's display name; {reason} is a short error detail. Keep '/aida' and '/login' untranslated."
+    "note": "Wrapped transcript NoticeBlock emitted once when Aida's first-run greeting fails before completing (never placed on the single-line splash). {name} is the assistant's display name; {reason} is a short error detail. Keep '/aida' and '/login' untranslated."
   },
   "tui.app.aida.ensure_failed": {
     "role": "transcript warning notice",
@@ -412,8 +431,9 @@
   },
   "tui.app.setup.not_chat_source": {
     "role": "splash warning notice",
-    "tone": "plain, concise",
-    "note": "Splash line when a non-chat hosting came from --hosting, an agent, or a team rather than config.yml. {hosting} is the provider ID; {origin} is '--hosting', 'the agent', or 'the team'."
+    "tone": "plain, action-first",
+    "maxCells": 74,
+    "note": "Single-line splash warning (<=74 cells at 80 columns) when a non-chat hosting came from --hosting, the environment, or an agent rather than config.yml. {hosting} is the provider ID; {origin} is '--hosting', 'the environment', or 'the agent'."
   },
   "tui.app.setup.boot_failed_cta": {
     "role": "transcript error notice",

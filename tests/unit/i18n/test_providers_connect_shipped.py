@@ -90,10 +90,8 @@ def _render_every_key() -> dict[str, str]:
 
     async def rejected_login_cta() -> str:
         async def rejected(_provider: str, _key: str, **_kwargs: object) -> key_check.KeyCheck:
-            # Use a fixed locale-invariant reason so the en vs. fr negative
-            # control proves key_rejected_cta itself translated rather than
-            # relying solely on a localized nested reason.
-            return key_check.KeyCheck(False, "Rejected.")
+            # Generic 401 verdict so create_api_key_login renders key_rejected_cta.
+            return key_check.classify(google, 401, "")
 
         with patch.object(key_check, "check_api_key", rejected):
             try:
@@ -120,7 +118,6 @@ def test_shipped_fr_renders_every_provider_connect_key(shipped_locale) -> None:
     params = {
         f"{NS}.key_rejected": {"label": "Google"},
         f"{NS}.key_rejected_cta": {
-            "reason": "Rejected.",
             "label": "Google AI Studio",
             "command": "lop login google",
         },

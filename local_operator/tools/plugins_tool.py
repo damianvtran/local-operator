@@ -156,7 +156,7 @@ def _catalog_setup_hint(plugin: PluginManifest) -> str:
             if plugin.auth_mode == "mcp_oauth" or spec.oauth:
                 return (
                     f"Install from Desktop Settings > Integrations, or run: "
-                    f"lop mcp add {spec.server_name} --url {spec.url} && "
+                    f"lop mcp add {spec.server_name} --url {spec.url} --oauth && "
                     f"lop mcp login {spec.server_name}"
                 )
             return (

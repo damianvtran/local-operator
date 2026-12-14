@@ -37,6 +37,10 @@ def aida_waking_activity(*, name: str) -> Msg:
     return Msg("tui.app.aida.waking_activity", {"name": name})
 
 
+def aida_waking_failed_headline(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_failed_headline", {"name": name})
+
+
 def aida_waking_failed_notice(*, name: str, reason: str) -> Msg:
     return Msg("tui.app.aida.waking_failed_notice", {"name": name, "reason": reason})
 
@@ -49,8 +53,16 @@ def aida_waking_no_provider(*, name: str) -> Msg:
     return Msg("tui.app.aida.waking_no_provider", {"name": name})
 
 
+def aida_waking_no_provider_headline(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_no_provider_headline", {"name": name})
+
+
 def aida_waking_paused(*, name: str) -> Msg:
     return Msg("tui.app.aida.waking_paused", {"name": name})
+
+
+def aida_waking_paused_headline(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_paused_headline", {"name": name})
 
 
 def aida_waking_retry(*, name: str) -> Msg:
