@@ -2493,6 +2493,10 @@ def condensed_window(
 
         runs: list[CondensedRunSummary] = []
         deferred: DeferredOlderRuns | None = None
+        # The newest run, once decoded to test ``settled``, is reused below so a
+        # settled tail (the ordinary case, and every page past a raw tail) costs
+        # exactly the eager path's decodes, never one more (review round 1).
+        newest: CondensedRunSummary | None = None
         if defer_older_runs and around_id is None and not is_prefix and len(rows_fetched) > 1:
             newest = _condensed_run(rows_fetched[-1][1])
             if not newest.settled:
@@ -2518,7 +2522,10 @@ def condensed_window(
                 )
                 runs = [newest]
         if deferred is None:
-            runs = [_condensed_run(blob) for _pos, blob in rows_fetched]
+            if newest is not None:
+                runs = [_condensed_run(blob) for _pos, blob in rows_fetched[:-1]] + [newest]
+            else:
+                runs = [_condensed_run(blob) for _pos, blob in rows_fetched]
 
         node_ranges, pre_expand_span_ids = _fetch_run_ranges(
             db,
@@ -2581,6 +2588,11 @@ def materialize_deferred_runs(
     the route an eager select error takes (``_read`` -> ``Result("corrupt")``).
     """
     wit = deferred.witness
+    # No ``fstat`` after the open is needed: the path is content-addressed
+    # (``_token_for`` hashes schema, version, signature, scan and generation),
+    # publishes swap via ``os.replace`` (a new inode), and publication id,
+    # signature and generation are re-checked inside the file below, so a
+    # stat-then-open race cannot serve another publication's bytes.
     try:
         st = os.stat(wit.path)
     except OSError as exc:

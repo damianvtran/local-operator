@@ -6316,6 +6316,43 @@ def test_defer_older_runs_unchanged_paths_never_defer(
     _both(sdir2, sid2, live=True)
 
 
+def test_defer_older_runs_settled_newest_decodes_exactly_like_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1 (#5270): a settled newest run must not be decoded twice.
+
+    Asking to defer decodes the newest run to test ``settled``; when it IS settled
+    (every ordinary settled-tail open, and every page past a raw tail) that decode
+    must be reused, so the read costs exactly the eager path's decodes (N, not N+1).
+    """
+    sid = "sess-defer-settled-count"
+    sdir = _write_session_journal(tmp_path, sid, _defer_lines(settled_turns=14, tail_pairs=0))
+    _build_index_and_companion(tmp_path, sid)
+    counters = _DeferCounters(monkeypatch)
+
+    def _decodes(**kw: Any) -> tuple[int, str]:
+        counters.reset()
+        page = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, **kw)
+        return counters.decodes, _page_json(page)
+
+    for kw in ({}, {"live": True}):
+        deferred_n, deferred_json = _decodes(**kw)
+        with monkeypatch.context() as m:
+            _force_eager(m)
+            eager_n, eager_json = _decodes(**kw)
+        assert deferred_json == eager_json
+        assert eager_n == 12 and deferred_n == eager_n, (kw, deferred_n, eager_n)
+
+    snap = condensed_reader.read_condensed_page(sdir, limit_turns=2, session_id=sid)
+    assert snap.next_before_id is not None
+    deferred_n, deferred_json = _decodes(before_id=snap.next_before_id)
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        eager_n, eager_json = _decodes(before_id=snap.next_before_id)
+    assert deferred_json == eager_json
+    assert deferred_n == eager_n, (deferred_n, eager_n)
+
+
 @pytest.mark.parametrize("variant", ["adj", "corrupt_line"])
 def test_defer_older_runs_replay_and_corrupt_holes_match_eager(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
