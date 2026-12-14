@@ -162,10 +162,15 @@ def test_office_preview_uses_isolated_profile_copies_file_and_cleans_tempdir(
     seen_temp_dirs: list[Path] = []
 
     monkeypatch.setattr(preview_mod, "_find_soffice", lambda: "/usr/bin/soffice")
+    real_which = shutil.which
     monkeypatch.setattr(
         preview_mod.shutil,
         "which",
-        lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None,
+        lambda name, *a, **kw: (
+            "/usr/bin/pdftoppm"
+            if name == "pdftoppm"
+            else (None if name == "gs" else real_which(name, *a, **kw))
+        ),
     )
 
     def fake_run(
@@ -291,10 +296,15 @@ def test_pdftoppm_fallback_matches_exact_page_number_never_page_10(
     pdf_path = tmp_path / "multi.pdf"
     _write_multipage_pdf(pdf_path, num_pages=10)
 
+    real_which = shutil.which
     monkeypatch.setattr(
         preview_mod.shutil,
         "which",
-        lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None,
+        lambda name, *a, **kw: (
+            "/usr/bin/pdftoppm"
+            if name == "pdftoppm"
+            else (None if name == "gs" else real_which(name, *a, **kw))
+        ),
     )
 
     def fake_run(
@@ -470,10 +480,15 @@ def test_native_resolution_crop_on_raster_and_single_page_pdf_plus_validation(
 
     # Single-page PDF crop renders at 200 DPI before cropping and bounding.
     seen_dpi: list[str] = []
+    real_which = shutil.which
     monkeypatch.setattr(
         preview_mod.shutil,
         "which",
-        lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None,
+        lambda name, *a, **kw: (
+            "/usr/bin/pdftoppm"
+            if name == "pdftoppm"
+            else (None if name == "gs" else real_which(name, *a, **kw))
+        ),
     )
 
     def fake_run(
@@ -770,3 +785,84 @@ def test_video_preview_timeout_kills_process_group_and_cleans_tempdir(
     else:
         assert popen_kwargs_seen[0].get("start_new_session") is True
     assert created_cwd and not created_cwd[0].exists()
+
+
+def test_gen11_preview_edge_bounds_1024_default_vs_1280_contact_sheet_and_crop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.imaging import IMAGE_INGEST_MAX_EDGE, IMAGE_SCREEN_MAX_EDGE
+
+    # 1) bound_preview_image defaults to 1024px (IMAGE_INGEST_MAX_EDGE).
+    big_png = tmp_path / "big.png"
+    _write_png(big_png, (2400, 1600), color=(30, 120, 200))
+    bounded, bw, bh = preview_mod.bound_preview_image(big_png.read_bytes())
+    assert bounded.data
+    assert max(bw, bh) == IMAGE_INGEST_MAX_EDGE == 1024
+
+    # 2) Single raster preview without crop caps at 1024px, while explicit crop preserves 1280px!
+    res_single = render_deliverable_preview(big_png)
+    assert res_single.ok is True
+    sw, sh = _decode_size(res_single.images[0].data)
+    assert max(sw, sh) == IMAGE_INGEST_MAX_EDGE == 1024
+
+    res_crop = render_deliverable_preview(big_png, crop=(0.0, 0.0, 0.75, 0.75))
+    assert res_crop.ok is True
+    cw, ch = _decode_size(res_crop.images[0].data)
+    assert max(cw, ch) == IMAGE_SCREEN_MAX_EDGE == 1280
+
+    # 3) Multi-page 2x3 contact sheet keeps 1280px, while single PDF page uses 1024px.
+    pdf = tmp_path / "deck6.pdf"
+    _write_multipage_pdf(pdf, num_pages=6)
+    real_which = shutil.which
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name, *a, **kw: (
+            "/usr/bin/pdftoppm"
+            if name == "pdftoppm"
+            else (None if name == "gs" else real_which(name, *a, **kw))
+        ),
+    )
+
+    def fake_run(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        del env, timeout_s
+        prefix = Path(argv[-1])
+        if "-singlefile" in argv:
+            _write_png(Path(f"{prefix}.png"), (1800, 1200), color=(20, 160, 100))
+        else:
+            for p in range(1, 7):
+                _write_png(Path(f"{prefix}-{p}.png"), (1200, 800), color=(20, 160, 100))
+        return 0, b"", b"", False
+
+    monkeypatch.setattr(preview_mod, "_run_isolated_subprocess", fake_run)
+    p1 = render_deliverable_preview(pdf, pages=[1])
+    assert p1.ok is True
+    assert max(_decode_size(p1.images[0].data)) == IMAGE_INGEST_MAX_EDGE == 1024
+
+    sheet = render_deliverable_preview(pdf, pages="all")
+    assert sheet.ok is True
+    assert max(_decode_size(sheet.images[0].data)) > IMAGE_INGEST_MAX_EDGE
+    assert max(_decode_size(sheet.images[0].data)) <= IMAGE_SCREEN_MAX_EDGE == 1280
+
+    # 4) Missing binaries set preview_unavailable=True on PreviewRenderResult.
+    real_which = shutil.which
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name, *a, **kw: (
+            None if name in ("pdftoppm", "gs", "ffmpeg", "ffprobe") else real_which(name, *a, **kw)
+        ),
+    )
+    monkeypatch.setattr(preview_mod, "_find_soffice", lambda: None)
+    no_pdf = render_deliverable_preview(pdf)
+    assert no_pdf.preview_unavailable is True
+    pptx = tmp_path / "deck.pptx"
+    pptx.write_bytes(b"PK\x03\x04")
+    no_office = render_deliverable_preview(pptx)
+    assert no_office.preview_unavailable is True
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+    no_vid = render_deliverable_preview(clip)
+    assert no_vid.preview_unavailable is True

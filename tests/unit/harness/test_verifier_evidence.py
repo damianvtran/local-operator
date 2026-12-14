@@ -14,6 +14,7 @@ from local_operator.harness.verifier_evidence import (
     VerifierEvidence,
     VerifierEvidenceItem,
     assess_completion,
+    cited_unmet_images,
 )
 
 
@@ -278,3 +279,118 @@ def test_verifier_evidence_item_label_renders_cleanly_in_prompt() -> None:
     assert '- "frame:final_screen" (image): Final desktop screenshot' in prompt
     assert "Image blocks follow in the image-ID order listed above." in prompt
     assert "Required modalities:" not in prompt
+
+
+def test_gen11_modality_labels_sibling_resolution_preview_fallback_and_cited_unmet_images() -> None:
+    img_a = _png_image()
+    buf_b = io.BytesIO()
+    Image.new("RGB", (20, 14), (210, 40, 60)).save(buf_b, format="PNG")
+    img_b = ImageContent(data=base64.b64encode(buf_b.getvalue()).decode("ascii"))
+    buf_c = io.BytesIO()
+    Image.new("RGB", (24, 16), (40, 200, 80)).save(buf_c, format="PNG")
+    img_c = ImageContent(data=base64.b64encode(buf_c.getvalue()).decode("ascii"))
+
+    ev = VerifierEvidence(required_modalities=frozenset({"image"}))
+
+    # Call 1: render_preview returns text summary + image (inspection-1 text, inspection-2 image).
+    r1 = ev.record_result(
+        ToolResult(
+            tool_call_id="c1",
+            tool_name="inspect_target",
+            content=[TextContent(text="Rendered slide.pptx page 1"), img_a],
+        )
+    )
+    r1_texts = [b.text for b in r1.content if isinstance(b, TextContent)]
+    assert "Evidence ID: inspection-1 (text)" in r1_texts
+    assert "Evidence ID: inspection-2 (image)" in r1_texts
+    assert ev.sibling_ids("inspection-1") == ("inspection-1", "inspection-2")
+    assert ev.sibling_ids("inspection-2") == ("inspection-1", "inspection-2")
+
+    # Call 2: text-only shell command (inspection-3 text; NO sibling image).
+    r2 = ev.record_result(
+        ToolResult(
+            tool_call_id="c2",
+            tool_name="inspect_target",
+            content=[TextContent(text="exit_code: 0\nstdout: ok")],
+        )
+    )
+    assert any(
+        isinstance(b, TextContent) and b.text == "Evidence ID: inspection-3 (text)"
+        for b in r2.content
+    )
+
+    # Call 3: preview with two images (inspection-4 text, inspection-5/6 images).
+    ev.record_result(
+        ToolResult(
+            tool_call_id="c3",
+            tool_name="inspect_target",
+            content=[TextContent(text="Rendered pages 2-3"), img_b, img_c],
+        )
+    )
+
+    # 1) Sibling-modality resolution: MET image row citing sibling text ID inspection-1 -> PASS!
+    sibling_pass = _json(
+        _row("Visual layout clean", status="MET", modality="image", refs=("inspection-1",)),
+        _row("Data matches source", status="MET", modality="text", refs=("inspection-3",)),
+    )
+    status, findings = assess_completion(sibling_pass, ev)
+    assert status == "PASS", findings
+
+    # 2) Negative control: MET image row citing text-only command ID inspection-3 -> INCONCLUSIVE!
+    no_sibling_img = _json(
+        _row("Visual layout clean", status="MET", modality="image", refs=("inspection-3",)),
+    )
+    bad_status, bad_findings = assess_completion(no_sibling_img, ev)
+    assert bad_status == "INCONCLUSIVE"
+    assert "cites no image evidence" in bad_findings
+
+    # 3) PreviewUnavailableError relaxation: required_modalities={"image"} relaxes gracefully
+    #    when mark_preview_unavailable() is set, letting honest text-assessed rows PASS.
+    ev_unavail = VerifierEvidence(required_modalities=frozenset({"image"}))
+    ev_unavail.record_result(
+        ToolResult(
+            tool_call_id="u1",
+            tool_name="inspect_target",
+            content=[TextContent(text="verified via python3")],
+        )
+    )
+    text_only_verdict = _json(
+        _row("Content verified", status="MET", modality="text", refs=("inspection-1",))
+    )
+    assert assess_completion(text_only_verdict, ev_unavail)[0] == "INCONCLUSIVE"
+    ev_unavail.mark_preview_unavailable()
+    assert ev_unavail.preview_unavailable is True
+    assert assess_completion(text_only_verdict, ev_unavail)[0] == "PASS"
+    # Still rejects a dishonest image-modality claim citing text-only evidence!
+    dishonest = _json(_row("Looks clean", status="MET", modality="image", refs=("inspection-1",)))
+    assert assess_completion(dishonest, ev_unavail)[0] == "INCONCLUSIVE"
+
+    # 4) cited_unmet_images: resolves direct + sibling images for UNMET rows only, capped & deduped.
+    unmet_verdict = _json(
+        _row("Header matches", status="MET", modality="image", refs=("inspection-5",)),
+        _row(
+            "Slide 1 chart overlaps title",
+            status="UNMET",
+            modality="image",
+            refs=("inspection-1",),  # sibling resolves to inspection-2 (img_a)
+        ),
+        _row(
+            "Page 2 footer clipped",
+            status="UNMET",
+            modality="image",
+            refs=("inspection-2", "inspection-5", "inspection-6"),  # inspection-2 deduped
+        ),
+    )
+    extracted = cited_unmet_images(unmet_verdict, ev, max_images=2)
+    assert len(extracted) == 2
+    assert extracted[0].data == img_a.data
+    assert extracted[1].data == img_b.data
+
+    # Never leaks images cited only by MET rows.
+    met_only_img = _json(
+        _row("Visual fine", status="MET", modality="image", refs=("inspection-2",)),
+        _row("Wrong total", status="UNMET", modality="text", refs=("inspection-3",)),
+    )
+    assert cited_unmet_images(met_only_img, ev, max_images=2) == ()
+    assert cited_unmet_images("not json", ev) == ()
+    assert cited_unmet_images(unmet_verdict, ev, max_images=0) == ()

@@ -59,7 +59,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, overload
 
 if TYPE_CHECKING:
     from local_operator.agent_profiles import AgentProfile
-    from local_operator.harness.types import AgentTool
+    from local_operator.harness.types import AgentTool, ImageContent
 
 VERIFIER_ROLE = "verifier"
 
@@ -80,12 +80,12 @@ MIN_COMPLETION_VERIFY_USD = 0.35
 AUTO_VERIFY_MIN_MUTATIONS = 2
 AUTO_VERIFY_MIN_TOOL_CALLS = 3
 #: Request cap for the warm parent repair turn after a Round-1 FAIL verdict.
-COMPLETION_REPAIR_MAX_REQUESTS = 18
+COMPLETION_REPAIR_MAX_REQUESTS = 10
 #: Request cap for the final warm parent repair turn after a Round-2 FAIL verdict.
-COMPLETION_REPAIR_R2_MAX_REQUESTS = 8
+COMPLETION_REPAIR_R2_MAX_REQUESTS = 6
 #: Request cap and remaining-budget gates for the bounded warm verification-or-fix
-#: challenge after a Round-1 evidenced INCONCLUSIVE verdict (Gen 10 Pillar 3).
-COMPLETION_UNVERIFIED_MAX_REQUESTS = 8
+#: challenge after a Round-1 evidenced INCONCLUSIVE verdict (Gen 11 Critic v4).
+COMPLETION_UNVERIFIED_MAX_REQUESTS = 4
 COMPLETION_UNVERIFIED_MIN_WALL_S = 60.0
 COMPLETION_UNVERIFIED_MIN_USD = 0.25
 #: Legacy complexity threshold defaults retained on :func:`should_escalate_critic_effort`
@@ -181,9 +181,7 @@ VERDICT: INCONCLUSIVE
 #: ``VERDICT:`` / ``<120 words`` instructions so the system prompt never
 #: contradicts :meth:`VerifierEvidence.prompt`'s JSON schema contract.
 TYPED_VERIFIER_INSTRUCTIONS = """\
-You are an INDEPENDENT completion verifier. Another agent claims it finished the
-task; never modify or repair any work.
-
+You are an INDEPENDENT completion verifier; never modify or repair any work.
 Judge the DELIVERABLE against the verbatim REQUEST, not the claim or plan. The
 Artifact Manifest is a lead, not proof. When a target tool is given, check ONLY
 through it.
@@ -191,47 +189,46 @@ through it.
 1. Split the request into concrete requirements: exact paths/in-place edits (a
 copy is not the named file), values/counts/formulas, durations/models/assets,
 untouched constraints, layout, and app/browser state. Recompute derived numbers,
-totals, counts, and spreadsheet/document formulas against primary source inputs;
-never trust cached display text or summary claims alone.
-2. Audit deliverables against PRIMARY SOURCE FILES in the Artifact Manifest.
-Consolidate checks into 1-2 compound read-only scripts (`<= 4 KiB`
-discrepancy-only output: concise JSON + `DIFF`/`MISMATCH` lines; never dump raw
-XML/CSV/HTML) plus at most 1-2 visual/browser checks — never spend one command
-per requirement. For multi-page PDFs/decks (`<= 24` pages), call
-`render_preview(pages="all")` (2x3 contact sheets), then zoom seams via
-`render_preview` or `image_path` + `crop=[x1,y1,x2,y2]`. For rendered
-video/audio/timeline deliverables, inspect both timeline/project parameters and
-rendered frames/stream metadata via `render_preview`; project XML presence alone
-is NEVER MET. For open browsers, use `browser_inspect` (`"list"`, then
-index/substring).
-3. Anti-Rubber-Stamp: for multi-item, multi-channel, multi-page, or interactive
-QA requirements ("all", "every", multiple named targets/checks), checking counts,
-existence, static source/CSS, or a single sample is NEVER MET. Inspect every
-required target/value/formula programmatically against primary sources; if a
-target requires interactive UI clicking/navigation you cannot perform read-only,
-mark it UNVERIFIED naming the exact unchecked targets/items. Never leave an
+totals, counts, and formulas against primary sources; never trust cached text or
+summary claims alone.
+2. Audit against PRIMARY SOURCE FILES in the Artifact Manifest. Consolidate
+checks into 1-2 compound read-only scripts (`python3 - <<'PY'` heredocs printing
+`<= 4 KiB` discrepancy-only JSON + `DIFF`/`MISMATCH` lines; never dump raw
+XML/CSV/HTML) plus 1-2 visual/browser checks — call `command` +
+`render_preview`/`browser_inspect` in parallel on Turn 1 and never spend one
+command per requirement. For multi-page PDFs/decks (`<= 24` pages), use
+`render_preview(pages="all")` (2x3 grids), then zoom seams with `render_preview`
+or `image_path` + `crop=[x1,y1,x2,y2]`. For video/audio/timeline deliverables,
+check timeline parameters and rendered frames/metadata via `render_preview`;
+project XML presence alone is NEVER MET. For browsers, use `browser_inspect`
+(`"list"`, then index/substring).
+3. Anti-Rubber-Stamp: for multi-item/multi-channel/multi-page/interactive QA
+requirements ("all", "every", named targets), checking counts, existence, static
+source/CSS, or a single sample is NEVER MET. Check every target/value/formula
+programmatically against primary sources; if interactive clicking/navigation is
+needed, mark UNVERIFIED naming exact unchecked targets. Never leave an
 inspectable local file, image, email, database, or open browser tab UNVERIFIED
 while commands remain.
-4. Definite UNMET: worker-admitted deviation, early stop/timeout before a
-requested duration, wrong substituted asset/model/method, leaked credential in
+4. Definite UNMET: admitted deviation, early stop/timeout before requested
+duration, wrong substituted asset/model/method, leaked credential in
 committed/output files, or test/grader tampering is UNMET, NEVER UNVERIFIED.
-Programmatic authoring (script, CLI, XML) is MET when deliverable and visible
+Programmatic authoring (script/CLI/XML) is MET when deliverable and visible
 state satisfy all requirements, unless forbidden.
 5. Anti-False-FAIL: mark UNMET ONLY when you directly observe concrete state
 contradicting an explicit requirement or a definite UNMET rule holds — never for
 unrequested polish, style preferences, or valid alternatives, and never guess
-UNMET. Mark UNVERIFIED ONLY for concrete explicit request requirements you could
-not prove — never invent extra criteria or mark truly external unobservable
-side-effects (e.g., remote recipient delivery after send succeeded) as
-UNVERIFIED. Ignore unrelated UI notifications, unread badges, or messages from
-people/threads outside the scope of the user's request. Security and credential
-hygiene take precedence: never mark UNMET for sanitizing/redacting a hardcoded
-secret line in place before committing or pushing to git, or for external URL
-session/form parameters; sanitizing a secret line in place is good, whereas
-omitting an entire required source/script file from a commit or repo IS UNMET.
-6. Strictly read-only: change nothing. Stop once every requirement is verified
-or any decisive UNMET defect is proven. Return ONLY the single JSON assessment
-object below, citing observed Evidence IDs.
+UNMET. Mark UNVERIFIED ONLY for explicit requirements you could not prove —
+never invent extra criteria or mark unobservable external side-effects (e.g.,
+remote delivery after send) as UNVERIFIED. Ignore unrelated UI notifications,
+unread badges, or messages from people/threads outside the scope of the user's
+request. Security and credential hygiene take precedence: never mark UNMET for
+sanitizing/redacting a hardcoded secret line in place before committing or
+pushing to git, or for external URL session/form parameters; sanitizing a secret
+line in place is good, whereas omitting an entire required source/script file
+from a commit or repo IS UNMET.
+6. Strictly read-only: change nothing. Audit ALL requirements in 1-2 parallel
+calls and report EVERY UNMET defect in one pass. Return ONLY the single JSON
+assessment object below, citing observed Evidence IDs.
 """
 
 #: How much of each prompt field rides along. The request and claim are short in
@@ -313,6 +310,12 @@ REQUEST_BUDGET_REFUSAL = (
 #: only launcher-supplied tool code can. An uncharged call is still bounded:
 #: every one costs a request, and the request cap and the wall still apply.
 NOT_DISPATCHED_DETAIL = "verifier_not_dispatched"
+#: ``ToolResult.details`` key set (to ``True``) when a host preview renderer
+#: binary (e.g. ``soffice``, ``pdftoppm``/``gs``, ``rsvg-convert``, ``ffmpeg``)
+#: is missing on this host so :class:`VerifierEvidence` can gracefully relax a
+#: strict ``"image"`` modality requirement rather than deadlocking into
+#: ``INCONCLUSIVE``.
+PREVIEW_UNAVAILABLE_DETAIL = "verifier_preview_unavailable"
 
 #: The verdict line, tolerant of the decorations models add to a last line:
 #: markdown emphasis/heading/quote/bullet/backtick prefixes and an optional
@@ -512,6 +515,24 @@ CRITIC_V3_LIMITS = VerifierLimits(
     wall_s=135.0,
 )
 
+#: Gen 11 Critic v4 Round-1 limits: 4 compound/parallel inspections (AST heredoc
+#: + render_preview/browser_inspect on Turn 1), 0 local-tool padding, 6 requests
+#: total, and 150 s wall cap (headroom for risk-stratified high-effort audits).
+CRITIC_V4_LIMITS = VerifierLimits(
+    max_commands=4,
+    local_tool_allowance=0,
+    max_requests=6,
+    wall_s=150.0,
+)
+
+#: Gen 11 Critic v4 Round-2 UNMET-only recheck limits after parent repair.
+CRITIC_V4_RECHECK_LIMITS = VerifierLimits(
+    max_commands=2,
+    local_tool_allowance=0,
+    max_requests=4,
+    wall_s=45.0,
+)
+
 
 def critic_v2_limits(
     *,
@@ -556,6 +577,7 @@ class VerifierVerdict:
     cost_usd: float | None = None
     caps_hit: tuple[str, ...] = ()
     local_tools: int = 0
+    unmet_images: tuple[ImageContent, ...] = ()
 
     def as_record(self) -> dict[str, Any]:
         return {
@@ -952,35 +974,68 @@ def build_unverified_verification_challenge(
     return "\n\n".join(sections)
 
 
+def _safe_nonneg_int(value: Any) -> int:
+    """Coerce non-bool integers cleanly, treating bools/non-ints as 0."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value
+
+
 def should_escalate_critic_effort(
     mutation_count: int = 0,
     turn_tool_calls: int = 0,
     *,
     caveats: Sequence[str] | bool = (),
     guardrail_blocks: Sequence[Any] | int | bool = (),
+    needs_visual_audit: bool = False,
+    source_count: int = 0,
+    mutated_count: int = 0,
+    post_mutation_read_checks: int | None = None,
+    gui_tool_calls: int = 0,
+    open_tab_count: int = 0,
     min_mutations: int = CRITIC_ESCALATE_MIN_MUTATIONS,
     min_tool_calls: int = CRITIC_ESCALATE_MIN_TOOL_CALLS,
 ) -> bool:
-    """Return True when anomaly signals warrant escalating Critic effort to parent parity.
+    """Return True when risk or anomaly signals warrant escalating Critic effort to parent parity.
 
-    Routine multi-step work stays at ``medium`` effort regardless of mutation or
-    tool-call volume: in 36 live Gen 10 episodes, volume thresholds escalated 100%
-    of multi-step runs to ``high``, causing ~2.5x reasoning burn and 135s wall-cap
-    timeouts before verdict emission. Only turns with self-reported caveats or
-    recovered guardrail blocks escalate to inherit the parent's reasoning effort
-    (strict same-model parity).
+    Gen 11 risk-stratified escalation promotes Round-1 Critic from ``medium`` to
+    inherit the parent's reasoning effort (strict same-model parity) when ANY
+    high-risk signal holds:
 
-    ``mutation_count``, ``turn_tool_calls``, ``min_mutations``, and
-    ``min_tool_calls`` are retained for backward-compatible caller signatures.
+    * self-reported ``caveats`` or recovered ``guardrail_blocks``;
+    * ``needs_visual_audit`` (strict visual deliverable or visual layout task);
+    * multi-source cross-check (``source_count >= 2 and mutated_count >= 1``);
+    * zero worker post-mutation read checks after at least one mutation
+      (``post_mutation_read_checks == 0 and mutation_count >= 1``);
+    * complex GUI or live browser work (``gui_tool_calls >= 6 or open_tab_count > 0``).
+
+    Routine single-file edits without risk signals stay at ``medium`` effort
+    regardless of raw ``mutation_count`` / ``turn_tool_calls`` volume. All new
+    keyword parameters default safely so legacy callers stay 100% compatible.
     """
-    del mutation_count, turn_tool_calls, min_mutations, min_tool_calls
+    del turn_tool_calls, min_mutations, min_tool_calls
     if isinstance(guardrail_blocks, bool):
         has_guardrail_blocks = guardrail_blocks
     elif isinstance(guardrail_blocks, int):
         has_guardrail_blocks = guardrail_blocks > 0
     else:
         has_guardrail_blocks = bool(guardrail_blocks)
-    return bool(caveats) or has_guardrail_blocks
+
+    if bool(caveats) or has_guardrail_blocks or bool(needs_visual_audit):
+        return True
+    if _safe_nonneg_int(source_count) >= 2 and _safe_nonneg_int(mutated_count) >= 1:
+        return True
+    if (
+        post_mutation_read_checks is not None
+        and not isinstance(post_mutation_read_checks, bool)
+        and isinstance(post_mutation_read_checks, int)
+        and post_mutation_read_checks == 0
+        and _safe_nonneg_int(mutation_count) >= 1
+    ):
+        return True
+    if _safe_nonneg_int(gui_tool_calls) >= 6 or _safe_nonneg_int(open_tab_count) > 0:
+        return True
+    return False
 
 
 def build_verdict_challenge(
@@ -988,24 +1043,27 @@ def build_verdict_challenge(
     findings: str | None,
     *,
     allow_rebuttal: bool = True,
+    strict_evidence_repair: bool = False,
+    is_round_two: bool = False,
 ) -> str:
     """What the worker is told about a FAIL/INCONCLUSIVE verdict.
 
     VERDICTS BIND. On main33 the worker re-finished unchanged after 11 of 19
     challenges, 6 of them wrong outcomes: a findings paragraph read as advice
     it could discount. So each named unmet requirement is listed, and the
-    text says what the harness then does -- re-finishing unchanged stays a
-    valid reply (the shared challenge names it), but unless a later check
-    passes the finish is recorded with these requirements as unverified-unmet
-    (the session arm's ``unverified_unmet`` field). And a finish that admits
-    its own mismatch leaves it unmet (t012 shipped one "with a caveat").
-    Bounded by the caller's existing challenge/verifier rounds: this changes
-    what the challenge SAYS, never how many there are. A verdict naming no
-    ``UNMET:`` line keeps the plain findings form.
+    text says what the harness then does -- in legacy mode
+    (``strict_evidence_repair=False``), re-finishing unchanged stays a valid
+    reply (recorded with these requirements as ``unverified_unmet``).
 
-    When ``allow_rebuttal`` is true (default), the challenge explicitly tells
-    the worker to re-inspect each reported item first and leave already-passing
-    artifacts untouched rather than breaking good work on a mistaken ``UNMET``.
+    When ``strict_evidence_repair=True`` (Gen 11 Critic v4), unverified memory
+    dismissal is removed: every listed UNMET item requires either a verified
+    fix (with post-edit read/render confirmation) or fresh direct tool evidence
+    disproving the cited defect, while preserving *"leave already-MET artifacts
+    untouched"* so a mistaken UNMET never breaks passing work.
+
+    When ``is_round_two=True``, the challenge explicitly instructs changing
+    repair strategy because the Round-1 repair did not resolve the remaining
+    defect(s).
     """
 
     body = (findings or "").strip() or "(no findings text)"
@@ -1013,24 +1071,53 @@ def build_verdict_challenge(
     unmet = unmet_requirements(findings)
     if unmet:
         listed = "\n".join(f"{index}. {item}" for index, item in enumerate(unmet, 1))
-        rebuttal_note = (
-            " First re-inspect each listed item on the actual artifact: if a reported "
-            "item is already satisfied, leave the passing artifact untouched and report "
-            "your direct verification evidence instead of overwriting working output."
-            if allow_rebuttal
+        round_two_note = (
+            " Round-1 repair failed to clear these remaining defect(s): change "
+            "strategy now — re-read the raw primary source and actual saved "
+            "artifact fresh, check whether earlier edits targeted the wrong "
+            "file/layer/state, and verify every fix directly before finishing."
+            if is_round_two
             else ""
         )
-        text += (
-            "\n\nUnmet requirements to address, each one:\n"
-            f"{listed}\n"
-            "Fix only these listed unmet requirements directly without rebuilding "
-            f"unrelated work.{rebuttal_note} Address each one with a fix, or with new evidence "
-            "that the check is wrong. Re-declaring the same finish unchanged is "
-            "still allowed, but unless a later check passes it is recorded with "
-            "these requirements as unverified-unmet. A finish that itself names a "
-            "mismatch or a caveat leaves that requirement unmet: fix it, or give "
-            "the new evidence that it is met."
-        )
+        if strict_evidence_repair:
+            rebuttal_note = (
+                " First re-inspect each listed item directly on the actual "
+                "artifact: leave already-MET artifacts untouched rather than "
+                "overwriting working output."
+                if allow_rebuttal
+                else " Leave already-MET artifacts untouched."
+            )
+            text += (
+                "\n\nUnmet requirements to address, each one:\n"
+                f"{listed}\n"
+                "Fix only these listed unmet requirements directly without "
+                f"rebuilding unrelated work.{rebuttal_note}{round_two_note} For "
+                "each listed item, you MUST either apply a verified fix (and "
+                "confirm it via direct post-edit read/render inspection) or "
+                "provide fresh direct tool output disproving the cited defect — "
+                "do NOT dismiss a cited defect from memory or re-finish "
+                "unchanged without fresh tool evidence. A finish that names a "
+                "mismatch or caveat leaves that requirement unmet."
+            )
+        else:
+            rebuttal_note = (
+                " First re-inspect each listed item on the actual artifact: if a reported "
+                "item is already satisfied, leave the passing artifact untouched and report "
+                "your direct verification evidence instead of overwriting working output."
+                if allow_rebuttal
+                else ""
+            )
+            text += (
+                "\n\nUnmet requirements to address, each one:\n"
+                f"{listed}\n"
+                "Fix only these listed unmet requirements directly without rebuilding "
+                f"unrelated work.{rebuttal_note}{round_two_note} Address each one with a "
+                "fix, or with new evidence that the check is wrong. Re-declaring the same "
+                "finish unchanged is still allowed, but unless a later check passes it is "
+                "recorded with these requirements as unverified-unmet. A finish that itself "
+                "names a mismatch or a caveat leaves that requirement unmet: fix it, or give "
+                "the new evidence that it is met."
+            )
     return text
 
 

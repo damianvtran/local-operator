@@ -738,3 +738,213 @@ def test_public_scrub_url_and_fetch_loopback_cdp_tabs_manifest_helper() -> None:
     assert "k99" not in malformed
     assert "[redacted]@[::1:bad]" in malformed
     assert "page=2" in malformed
+
+
+@pytest.mark.asyncio
+async def test_gen11_dom_snapshot_js_shadow_dom_iframe_editors_aria_grid_and_1024_shot() -> None:
+    import shutil
+    import subprocess
+
+    from local_operator.imaging import IMAGE_INGEST_MAX_EDGE
+
+    # 1) Verify static JS coverage for Shadow DOM (depth <= 4), iframes, editors, ARIA grids.
+    assert "MAX_SHADOW_DEPTH = 4" in _READ_ONLY_DOM_SNAPSHOT_JS
+    assert "shadowRoot" in _READ_ONLY_DOM_SNAPSHOT_JS
+    assert "contentDocument" in _READ_ONLY_DOM_SNAPSHOT_JS
+    assert ".cm-editor" in _READ_ONLY_DOM_SNAPSHOT_JS
+    assert ".monaco-editor" in _READ_ONLY_DOM_SNAPSHOT_JS
+    assert "contenteditable" in _READ_ONLY_DOM_SNAPSHOT_JS
+    assert '[role="grid"]' in _READ_ONLY_DOM_SNAPSHOT_JS
+    assert '[role="table"]' in _READ_ONLY_DOM_SNAPSHOT_JS
+
+    # 2) Execute the real JS in Node.js (when available) over Shadow DOM + iframe + editors + grid.
+    if shutil.which("node"):
+        harness = """
+class FakeEl {
+  constructor(tag, opts = {}) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.id = opts.id || "";
+    this.name = opts.name || "";
+    this.type = opts.type || "";
+    this.value = opts.value || "";
+    this.checked = opts.checked || false;
+    this.disabled = opts.disabled || false;
+    this.className = opts.className || "";
+    this.innerText = opts.innerText || "";
+    this.textContent = opts.textContent || opts.innerText || "";
+    this.attrs = opts.attrs || {};
+    this.children = opts.children || [];
+    this.shadowRoot = opts.shadowRoot || null;
+    this._contentDocument = opts.contentDocument || null;
+    this._crossOrigin = opts.crossOrigin || false;
+    this.labels = opts.labels || [];
+    this.selectedOptions = opts.selectedOptions || [];
+  }
+  get contentDocument() {
+    if (this._crossOrigin) throw new Error("SecurityError");
+    return this._contentDocument;
+  }
+  get contentWindow() { return globalThis.window; }
+  getAttribute(k) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+  }
+  getBoundingClientRect() { return { width: 100, height: 20 }; }
+  contains(o) { return o === this || this.children.some(c => c.contains && c.contains(o)); }
+  _matches(sel) {
+    sel = sel.trim();
+    if (sel === "*") return true;
+    if (sel.startsWith(".")) return this.className.split(/\\s+/).includes(sel.slice(1));
+    const m = sel.match(/^\\[([^=]+)="([^"]*)"\\]$/);
+    if (m) return this.getAttribute(m[1]) === m[2];
+    return this.tagName.toLowerCase() === sel.toLowerCase();
+  }
+  querySelectorAll(s) {
+    const sels = s.split(",").map(x => x.trim());
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children || []) {
+        if (sels.some(q => c._matches(q))) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+}
+const shadowRoot = new FakeEl("shadow-root", {
+  innerText: "Shadow visible text",
+  children: [
+    new FakeEl("h2", { innerText: "Shadow Heading" }),
+    new FakeEl("div", {
+      attrs: { role: "grid" },
+      children: [
+        new FakeEl("div", {
+          attrs: { role: "row" },
+          children: [
+            new FakeEl("div", { attrs: { role: "columnheader" }, innerText: "Seat" }),
+            new FakeEl("div", { attrs: { role: "columnheader" }, innerText: "Price" }),
+          ],
+        }),
+        new FakeEl("div", {
+          attrs: { role: "row" },
+          children: [
+            new FakeEl("div", { attrs: { role: "gridcell" }, innerText: "Row E" }),
+            new FakeEl("div", { attrs: { role: "gridcell" }, innerText: "$194" }),
+          ],
+        }),
+      ],
+    }),
+  ],
+});
+const iframeBody = new FakeEl("body", {
+  innerText: "Iframe details",
+  children: [new FakeEl("h3", { innerText: "Iframe Title" })],
+});
+const iframeDoc = new FakeEl("#document", { children: [iframeBody] });
+iframeDoc.body = iframeBody;
+const cmContent = new FakeEl("div", {
+  className: "cm-content",
+  attrs: { contenteditable: "true" },
+  innerText: "SELECT 1",
+});
+const cmEl = new FakeEl("div", {
+  className: "cm-editor",
+  attrs: { "aria-label": "Query" },
+  children: [cmContent],
+});
+const monacoEl = new FakeEl("div", {
+  className: "monaco-editor",
+  attrs: { "aria-label": "Code" },
+  children: [new FakeEl("div", { className: "view-lines", innerText: "let v = 7;" })],
+});
+const secretEdit = new FakeEl("div", {
+  attrs: { contenteditable: "true", "aria-label": "API Key" },
+  innerText: "sk-redact-me",
+});
+const body = new FakeEl("body", {
+  innerText: "Main content",
+  children: [
+    new FakeEl("input", { type: "password", name: "pw", value: "topsecret-pw" }),
+    new FakeEl("div", { shadowRoot }),
+    new FakeEl("iframe", { contentDocument: iframeDoc }),
+    new FakeEl("iframe", { crossOrigin: true }),
+    cmEl,
+    monacoEl,
+    secretEdit,
+  ],
+});
+globalThis.document = new FakeEl("#document", { children: [body] });
+globalThis.document.body = body;
+globalThis.document.title = "Complex App";
+globalThis.window = {
+  location: { href: "http://127.0.0.1:3000" },
+  getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+};
+console.log(JSON.stringify(""" + _READ_ONLY_DOM_SNAPSHOT_JS + "));"
+        proc = subprocess.run(["node", "-e", harness], text=True, capture_output=True, check=True)
+        parsed = json.loads(proc.stdout)
+        assert any(h["text"] == "Shadow Heading" for h in parsed["headings"])
+        assert any(h["text"] == "Iframe Title" for h in parsed["headings"])
+        assert [["Seat", "Price"], ["Row E", "$194"]] in parsed["tables"]
+        assert any(f["type"] == "codemirror" and f["value"] == "SELECT 1" for f in parsed["forms"])
+        assert any(f["type"] == "monaco" and f["value"] == "let v = 7;" for f in parsed["forms"])
+        assert any(f["label"] == "API Key" and f["value"] == "[REDACTED]" for f in parsed["forms"])
+        assert "topsecret-pw" not in proc.stdout
+        assert "sk-redact-me" not in proc.stdout
+        assert "[shadow] Shadow visible text" in parsed["text"]
+        assert "[iframe] Iframe details" in parsed["text"]
+
+    # 3) CDP screenshot bounds oversized 2400x1600 screenshots to 1024px (IMAGE_INGEST_MAX_EDGE).
+    big_buf = io.BytesIO()
+    Image.new("RGB", (2400, 1600), (15, 90, 180)).save(big_buf, format="PNG")
+    big_b64 = base64.b64encode(big_buf.getvalue()).decode("ascii")
+
+    async def big_shot_handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg["method"] == "Runtime.evaluate":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": msg["id"],
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": {
+                                        "title": "Wide Page",
+                                        "url": "http://127.0.0.1:3000",
+                                        "headings": [],
+                                        "forms": [],
+                                        "tables": [],
+                                        "text": "ok",
+                                    },
+                                }
+                            },
+                        }
+                    )
+                )
+            elif msg["method"] == "Page.captureScreenshot":
+                await ws.send(json.dumps({"id": msg["id"], "result": {"data": big_b64}}))
+
+    async with ws_serve(big_shot_handler, "127.0.0.1", 0) as ws_server:
+        ws_port = int(ws_server.sockets[0].getsockname()[1])
+        http_server, http_port = _start_http_json_list_server(
+            [
+                {
+                    "type": "page",
+                    "title": "Wide Page",
+                    "url": "http://127.0.0.1:3000",
+                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{ws_port}/devtools/page/w0",
+                }
+            ]
+        )
+        try:
+            res = await inspect_local_browser("0", ports=(http_port,))
+            assert res.ok is True and len(res.images) == 1
+            with Image.open(io.BytesIO(base64.b64decode(res.images[0].data))) as shot:
+                assert max(shot.size) == IMAGE_INGEST_MAX_EDGE == 1024
+        finally:
+            http_server.shutdown()
+            http_server.server_close()

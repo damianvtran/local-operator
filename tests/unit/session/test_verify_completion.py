@@ -1419,7 +1419,7 @@ async def test_usage_line_is_never_registered_as_typed_evidence() -> None:
     )
     result = await tool.execute("c1", {"command": "ls"}, None, None, ToolContext())
     assert _block_texts(result) == [
-        "Evidence ID: inspection-1",
+        "Evidence ID: inspection-1 (text)",
         "B2 = 42",
         "\n[1 of 2 commands used]",
     ]

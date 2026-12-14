@@ -131,12 +131,17 @@ _READ_ONLY_DOM_SNAPSHOT_JS = r"""
   const MAX_TABLES = 10;
   const MAX_TABLE_ROWS = 25;
   const MAX_TABLE_COLS = 12;
-  const SENSITIVE_RE = /passw|pwd|secret|token|api[_-]?key|cvv|cvc|card[_-]?num|ssn/i;
+  const MAX_SHADOW_DEPTH = 4;
+  const MAX_IFRAME_DEPTH = 2;
+  const MAX_ROOTS = 40;
+  const MAX_EDITORS = 20;
+  const SENSITIVE_RE = /passw|pwd|secret|token|api[\s_-]?key|cvv|cvc|card[\s_-]?num|ssn/i;
 
-  const isVisible = (el) => {
+  const isVisible = (el, viewWin) => {
     if (!el || el.nodeType !== 1) return false;
     try {
-      const style = window.getComputedStyle(el);
+      const w = viewWin || window;
+      const style = w.getComputedStyle ? w.getComputedStyle(el) : window.getComputedStyle(el);
       if (!style || style.display === "none" || style.visibility === "hidden") return false;
       const rect = el.getBoundingClientRect();
       return rect.width > 0 || rect.height > 0 || el.tagName === "INPUT";
@@ -150,12 +155,58 @@ _READ_ONLY_DOM_SNAPSHOT_JS = r"""
     return t.length > cap ? t.slice(0, cap - 3) + "..." : t;
   };
 
+  const roots = [];
+  const visitedRoots = new Set();
+  const collectRoots = (root, shadowDepth, iframeDepth, viewWin, kind) => {
+    if (!root || visitedRoots.has(root) || roots.length >= MAX_ROOTS) return;
+    visitedRoots.add(root);
+    roots.push({ root, win: viewWin || window, kind });
+    let all = [];
+    try {
+      all = root.querySelectorAll ? root.querySelectorAll("*") : [];
+    } catch (_e) {
+      return;
+    }
+    for (const el of all) {
+      if (roots.length >= MAX_ROOTS) break;
+      if (shadowDepth < MAX_SHADOW_DEPTH && el.shadowRoot) {
+        collectRoots(el.shadowRoot, shadowDepth + 1, iframeDepth, viewWin, "shadow");
+      }
+      if (iframeDepth < MAX_IFRAME_DEPTH && el.tagName === "IFRAME") {
+        try {
+          const doc = el.contentDocument;
+          const cw = el.contentWindow || viewWin || window;
+          if (doc) {
+            collectRoots(doc, 0, iframeDepth + 1, cw, "iframe");
+          }
+        } catch (_e) {
+          // Cross-origin iframe: skip safely without throwing.
+        }
+      }
+    }
+  };
+  collectRoots(document, 0, 0, window, "document");
+
   const headings = [];
-  for (const el of document.querySelectorAll("h1, h2, h3, h4")) {
+  const seenHeadings = new Set();
+  for (const { root, win } of roots) {
     if (headings.length >= MAX_HEADINGS) break;
-    if (!isVisible(el)) continue;
-    const text = clean(el.innerText || el.textContent || "", 200);
-    if (text) headings.push({ level: el.tagName.toLowerCase(), text });
+    let nodes = [];
+    try {
+      nodes = root.querySelectorAll('h1, h2, h3, h4, [role="heading"]');
+    } catch (_e) {
+      continue;
+    }
+    for (const el of nodes) {
+      if (headings.length >= MAX_HEADINGS) break;
+      if (seenHeadings.has(el) || !isVisible(el, win)) continue;
+      seenHeadings.add(el);
+      const tag = String(el.tagName || "").toLowerCase();
+      const ariaLvl = el.getAttribute ? el.getAttribute("aria-level") : "";
+      const level = /^h[1-6]$/.test(tag) ? tag : ariaLvl ? `h${ariaLvl}` : "heading";
+      const text = clean(el.innerText || el.textContent || "", 200);
+      if (text) headings.push({ level, text });
+    }
   }
 
   const labelFor = (el) => {
@@ -166,80 +217,227 @@ _READ_ONLY_DOM_SNAPSHOT_JS = r"""
         .join(" / ");
       if (joined) return joined;
     }
-    const aria = el.getAttribute("aria-label");
+    const aria = el.getAttribute ? el.getAttribute("aria-label") : "";
     if (aria) return clean(aria, 120);
-    const placeholder = el.getAttribute("placeholder");
+    const placeholder = el.getAttribute ? el.getAttribute("placeholder") : "";
     if (placeholder) return clean(placeholder, 120);
+    const titleAttr = el.getAttribute ? el.getAttribute("title") : "";
+    if (titleAttr) return clean(titleAttr, 120);
     return clean(el.name || el.id || "", 120);
   };
 
   const forms = [];
-  for (const el of document.querySelectorAll("input, textarea, select")) {
+  for (const { root } of roots) {
     if (forms.length >= MAX_FORMS) break;
-    const tag = el.tagName.toLowerCase();
-    const type = tag === "input" ? String(el.type || "text").toLowerCase() : tag;
-    if (type === "hidden") continue;
-    const name = clean(el.name || el.id || "", 100);
-    const label = labelFor(el);
-    const auto = String(el.getAttribute("autocomplete") || "").toLowerCase();
-    const isSensitive =
-      type === "password" ||
-      auto.includes("password") ||
-      auto.includes("cc-") ||
-      SENSITIVE_RE.test(name) ||
-      SENSITIVE_RE.test(label);
-
-    let value = "";
-    let checked = null;
-    if (isSensitive) {
-      value = el.value ? "[REDACTED]" : "";
-    } else if (type === "checkbox" || type === "radio") {
-      checked = Boolean(el.checked);
-      value = clean(el.value || "", 120);
-    } else if (tag === "select") {
-      const selected = Array.from(el.selectedOptions || [])
-        .map((opt) => clean(opt.textContent || opt.value || "", 120))
-        .filter(Boolean);
-      value = selected.join(", ");
-    } else {
-      value = clean(el.value || "", 240);
+    let controls = [];
+    try {
+      controls = root.querySelectorAll("input, textarea, select");
+    } catch (_e) {
+      continue;
     }
+    for (const el of controls) {
+      if (forms.length >= MAX_FORMS) break;
+      const tag = el.tagName.toLowerCase();
+      const type = tag === "input" ? String(el.type || "text").toLowerCase() : tag;
+      if (type === "hidden") continue;
+      const name = clean(el.name || el.id || "", 100);
+      const label = labelFor(el);
+      const auto = String((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();
+      const isSensitive =
+        type === "password" ||
+        auto.includes("password") ||
+        auto.includes("cc-") ||
+        SENSITIVE_RE.test(name) ||
+        SENSITIVE_RE.test(label);
 
-    forms.push({
-      tag,
-      type,
-      name,
-      label,
-      value,
-      checked,
-      disabled: Boolean(el.disabled),
-    });
+      let value = "";
+      let checked = null;
+      if (isSensitive) {
+        value = el.value ? "[REDACTED]" : "";
+      } else if (type === "checkbox" || type === "radio") {
+        checked = Boolean(el.checked);
+        value = clean(el.value || "", 120);
+      } else if (tag === "select") {
+        const selected = Array.from(el.selectedOptions || [])
+          .map((opt) => clean(opt.textContent || opt.value || "", 120))
+          .filter(Boolean);
+        value = selected.join(", ");
+      } else {
+        value = clean(el.value || "", 240);
+      }
+
+      forms.push({
+        tag,
+        type,
+        name,
+        label,
+        value,
+        checked,
+        disabled: Boolean(el.disabled),
+      });
+    }
+  }
+
+  // Capture [contenteditable], CodeMirror (.cm-editor/.CodeMirror), and Monaco (.monaco-editor).
+  const capturedEditors = [];
+  let editorCount = 0;
+  const isInsideCapturedEditor = (el) => {
+    for (const parent of capturedEditors) {
+      if (parent === el) return true;
+      try {
+        if (parent.contains && parent.contains(el)) return true;
+      } catch (_e) {
+        // Ignore cross-boundary containment errors.
+      }
+    }
+    return false;
+  };
+  for (const { root, win } of roots) {
+    if (forms.length >= MAX_FORMS || editorCount >= MAX_EDITORS) break;
+    let editors = [];
+    try {
+      editors = root.querySelectorAll(
+        '.monaco-editor, .cm-editor, .CodeMirror, ' +
+        '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'
+      );
+    } catch (_e) {
+      continue;
+    }
+    for (const el of editors) {
+      if (forms.length >= MAX_FORMS || editorCount >= MAX_EDITORS) break;
+      if (isInsideCapturedEditor(el) || !isVisible(el, win)) continue;
+      capturedEditors.push(el);
+      const cls = String(el.className || "");
+      let edType = "contenteditable";
+      let contentNode = el;
+      if (cls.includes("monaco-editor")) {
+        edType = "monaco";
+        contentNode = (el.querySelector && el.querySelector(".view-lines")) || el;
+      } else if (cls.includes("cm-editor")) {
+        edType = "codemirror";
+        contentNode = (el.querySelector && el.querySelector(".cm-content")) || el;
+      } else if (cls.includes("CodeMirror")) {
+        edType = "codemirror";
+        contentNode = (el.querySelector && el.querySelector(".CodeMirror-code")) || el;
+      }
+      const name = clean(
+        el.id ||
+          (el.getAttribute && (el.getAttribute("data-testid") || el.getAttribute("name"))) ||
+          "",
+        100
+      );
+      const label = labelFor(el) || edType;
+      const isSensitive = SENSITIVE_RE.test(name) || SENSITIVE_RE.test(label);
+      const rawVal = String(contentNode.innerText || contentNode.textContent || "");
+      const value = isSensitive ? (rawVal.trim() ? "[REDACTED]" : "") : clean(rawVal, 480);
+      forms.push({
+        tag: "editor",
+        type: edType,
+        name,
+        label,
+        value,
+        checked: null,
+        disabled: Boolean(el.getAttribute && el.getAttribute("aria-disabled") === "true"),
+      });
+      editorCount += 1;
+    }
   }
 
   const tables = [];
-  for (const tbl of document.querySelectorAll("table")) {
+  const seenTables = new Set();
+  for (const { root, win } of roots) {
     if (tables.length >= MAX_TABLES) break;
-    if (!isVisible(tbl)) continue;
-    const rows = [];
-    for (const tr of tbl.querySelectorAll("tr")) {
-      if (rows.length >= MAX_TABLE_ROWS) break;
-      const cells = [];
-      for (const cell of tr.querySelectorAll("th, td")) {
-        if (cells.length >= MAX_TABLE_COLS) break;
-        cells.push(clean(cell.innerText || cell.textContent || "", 120));
-      }
-      if (cells.some(Boolean)) rows.push(cells);
+    let htmlTables = [];
+    try {
+      htmlTables = root.querySelectorAll("table");
+    } catch (_e) {
+      htmlTables = [];
     }
-    if (rows.length > 0) tables.push(rows);
+    for (const tbl of htmlTables) {
+      if (tables.length >= MAX_TABLES) break;
+      if (seenTables.has(tbl) || !isVisible(tbl, win)) continue;
+      seenTables.add(tbl);
+      const rows = [];
+      for (const tr of tbl.querySelectorAll("tr")) {
+        if (rows.length >= MAX_TABLE_ROWS) break;
+        const cells = [];
+        for (const cell of tr.querySelectorAll("th, td")) {
+          if (cells.length >= MAX_TABLE_COLS) break;
+          cells.push(clean(cell.innerText || cell.textContent || "", 120));
+        }
+        if (cells.some(Boolean)) rows.push(cells);
+      }
+      if (rows.length > 0) tables.push(rows);
+    }
+
+    // ARIA role="grid", role="table", and role="treegrid" structures.
+    let ariaTables = [];
+    try {
+      ariaTables = root.querySelectorAll('[role="grid"], [role="table"], [role="treegrid"]');
+    } catch (_e) {
+      ariaTables = [];
+    }
+    for (const grid of ariaTables) {
+      if (tables.length >= MAX_TABLES) break;
+      if (seenTables.has(grid) || String(grid.tagName || "").toLowerCase() === "table") continue;
+      if (!isVisible(grid, win)) continue;
+      seenTables.add(grid);
+      const rows = [];
+      let rowEls = [];
+      try {
+        rowEls = grid.querySelectorAll('[role="row"]');
+      } catch (_e) {
+        continue;
+      }
+      for (const tr of rowEls) {
+        if (rows.length >= MAX_TABLE_ROWS) break;
+        const cells = [];
+        let cellEls = [];
+        try {
+          cellEls = tr.querySelectorAll(
+            '[role="columnheader"], [role="rowheader"], [role="gridcell"], [role="cell"]'
+          );
+        } catch (_e) {
+          continue;
+        }
+        for (const cell of cellEls) {
+          if (cells.length >= MAX_TABLE_COLS) break;
+          cells.push(clean(cell.innerText || cell.textContent || "", 120));
+        }
+        if (cells.some(Boolean)) rows.push(cells);
+      }
+      if (rows.length > 0) tables.push(rows);
+    }
   }
 
-  let bodyText = "";
+  const textChunks = [];
   try {
-    bodyText = document.body ? String(document.body.innerText || "") : "";
+    const mainText = document.body ? String(document.body.innerText || "") : "";
+    const trimmedMain = mainText.replace(/\r\n/g, "\n").trim();
+    if (trimmedMain) textChunks.push(trimmedMain);
   } catch (_e) {
-    bodyText = "";
+    // Ignore body read failures.
   }
-  bodyText = bodyText.replace(/\r\n/g, "\n").trim();
+  let totalTextLen = textChunks.reduce((acc, s) => acc + s.length, 0);
+  for (const { root, kind } of roots) {
+    if (kind === "document" || totalTextLen >= MAX_TEXT) continue;
+    try {
+      const target = kind === "iframe" ? root.body : root;
+      if (!target) continue;
+      const chunk = String(target.innerText || target.textContent || "")
+        .replace(/\r\n/g, "\n")
+        .trim();
+      if (!chunk) continue;
+      if (textChunks.some((existing) => existing.includes(chunk))) continue;
+      const prefix = kind === "iframe" ? "[iframe] " : "[shadow] ";
+      const piece = prefix + chunk;
+      textChunks.push(piece);
+      totalTextLen += piece.length + 1;
+    } catch (_e) {
+      // Skip unreadable root cleanly.
+    }
+  }
+  let bodyText = textChunks.join("\n").trim();
   if (bodyText.length > MAX_TEXT) {
     bodyText = bodyText.slice(0, MAX_TEXT) + "\n[...DOM text truncated...]";
   }
