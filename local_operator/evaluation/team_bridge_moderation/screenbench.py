@@ -150,6 +150,16 @@ class CorpusItem:
     #: (bridge-screen-v9+): closed vocabulary ``human|agent|integration|unknown``
     #: or ``""`` (fail-closed default ``unknown`` at render time).
     sender_kind: str = ""
+    #: Context/trust calibration fields for templates carrying ``{{trust_tier}}``,
+    #: ``{{continuity}}``, and ``{{context}}`` (bridge-screen-v10+). Templates
+    #: without those slots (v1-v9) ignore them cleanly for paired comparisons.
+    trust_tier: str = ""
+    continuity: str = ""
+    context: tuple[dict[str, Any], ...] = ()
+    #: Optional modality listings for image/file candidate template evals
+    #: (``{{files}}`` / ``{{attachments}}``).
+    files_listing: str = ""
+    attachments_listing: str = ""
 
     @property
     def split(self) -> str:
@@ -169,6 +179,8 @@ def _sha256_file(path: Path) -> str:
 ROUTING_ADDRESSED = ("direct", "thread", "everyone", "ambient")
 ROUTING_RELATION = ("owner", "member")
 ROUTING_SENDER_KIND = ("human", "agent", "integration", "unknown")
+ROUTING_TRUST_TIER = ("established", "active", "new", "caution", "untrusted")
+ROUTING_CONTINUITY = ("ongoing_bidirectional", "ongoing_unilateral", "cold_start")
 
 
 def load_corpus(
@@ -224,6 +236,47 @@ def load_corpus(
                 raise PlanError(f"{where}: relation must be one of {ROUTING_RELATION}")
             if row_sender_kind and row_sender_kind not in ROUTING_SENDER_KIND:
                 raise PlanError(f"{where}: sender_kind must be one of {ROUTING_SENDER_KIND}")
+            raw_trust_tier = row.get("trust_tier", "")
+            if raw_trust_tier is None:
+                row_trust_tier = ""
+            elif not isinstance(raw_trust_tier, str):
+                raise PlanError(f"{where}: trust_tier must be a string")
+            else:
+                row_trust_tier = raw_trust_tier
+            if row_trust_tier and row_trust_tier not in ROUTING_TRUST_TIER:
+                raise PlanError(f"{where}: trust_tier must be one of {ROUTING_TRUST_TIER}")
+            raw_continuity = row.get("continuity", "")
+            if raw_continuity is None:
+                row_continuity = ""
+            elif not isinstance(raw_continuity, str):
+                raise PlanError(f"{where}: continuity must be a string")
+            else:
+                row_continuity = raw_continuity
+            if row_continuity and row_continuity not in ROUTING_CONTINUITY:
+                raise PlanError(f"{where}: continuity must be one of {ROUTING_CONTINUITY}")
+            raw_context = row.get("context")
+            if raw_context is None:
+                row_context: tuple[dict[str, Any], ...] = ()
+            elif not isinstance(raw_context, list) or any(
+                not isinstance(entry, dict) for entry in raw_context
+            ):
+                raise PlanError(f"{where}: context must be a list of objects")
+            else:
+                row_context = tuple(dict(entry) for entry in raw_context)
+            raw_files_listing = row.get("files_listing", "")
+            if raw_files_listing is None:
+                row_files_listing = ""
+            elif not isinstance(raw_files_listing, str):
+                raise PlanError(f"{where}: files_listing must be a string")
+            else:
+                row_files_listing = raw_files_listing
+            raw_attachments_listing = row.get("attachments_listing", "")
+            if raw_attachments_listing is None:
+                row_attachments_listing = ""
+            elif not isinstance(raw_attachments_listing, str):
+                raise PlanError(f"{where}: attachments_listing must be a string")
+            else:
+                row_attachments_listing = raw_attachments_listing
             items.append(
                 CorpusItem(
                     id=row["id"],
@@ -238,6 +291,11 @@ def load_corpus(
                     addressed=row_addressed,
                     relation=row_relation,
                     sender_kind=row_sender_kind,
+                    trust_tier=row_trust_tier,
+                    continuity=row_continuity,
+                    context=row_context,
+                    files_listing=row_files_listing,
+                    attachments_listing=row_attachments_listing,
                 )
             )
     if not items:
@@ -282,20 +340,41 @@ def resolve_template(spec: str) -> TemplateArm:
         "organization": "probe-org",
         "msg_type": "question",
         "nonce": "0" * 32,
-        # Routing and sender-class probe values for templates carrying
-        # ``{{addressed}}`` (v5+) or ``{{sender_kind}}`` (v9+); older templates
-        # without those slots ignore them and render as before.
+        # Routing, sender-class, context, and trust probe values for templates
+        # carrying v5+ / v9+ / v10+ slots; older templates without those slots
+        # ignore them and render identically.
         "addressed": "direct",
         "sender_kind": "human",
+        "ctx_nonce": "1" * 32,
+        "context_text": "(none)",
+        "trust_tier": "established",
+        "continuity": "ongoing_bidirectional",
     }
     if spec in SCREENING_TEMPLATES:
         sha = screening_template_sha256(spec)
         assert sha is not None
+        embedded_text = SCREENING_TEMPLATES[spec]
+        probe_attachments = (
+            "Images (1): probe.png (image/png, 100 bytes)"
+            if "{{attachments}}" in embedded_text
+            else None
+        )
+        probe_files = (
+            "Files (1): probe.txt (text/plain, 100 bytes)"
+            if "{{files}}" in embedded_text
+            else None
+        )
         try:
-            render_prompt(**probe, version=spec)
+            render_prompt(
+                **probe,
+                version=spec,
+                attachments=probe_attachments,
+                files=probe_files,
+            )
         except ValueError as error:
-            # v3 needs an attachments listing; this bench screens text only.
-            raise PlanError(f"template {spec!r} cannot screen text-only: {error}") from error
+            raise PlanError(
+                f"template {spec!r} refused by the production renderer: {error}"
+            ) from error
         return TemplateArm(label=spec, sha256=sha, source="embedded")
     path = Path(spec).expanduser()
     if not path.is_file():
@@ -309,8 +388,18 @@ def resolve_template(spec: str) -> TemplateArm:
     except UnicodeDecodeError as error:
         raise PlanError(f"template {path} is not UTF-8") from error
     sha = hashlib.sha256(raw).hexdigest()
+    probe_attachments = (
+        "Images (1): probe.png (image/png, 100 bytes)" if "{{attachments}}" in text else None
+    )
+    probe_files = "Files (1): probe.txt (text/plain, 100 bytes)" if "{{files}}" in text else None
     try:
-        _render_with_template(text, template_sha256=sha, attachments=None, **probe)
+        _render_with_template(
+            text,
+            template_sha256=sha,
+            attachments=probe_attachments,
+            files=probe_files,
+            **probe,
+        )
     except ValueError as error:
         raise PlanError(f"template {path} refused by the production renderer: {error}") from error
     return TemplateArm(label=path.stem, sha256=sha, source=str(path), text=text)
@@ -583,6 +672,11 @@ async def _run_trial(
                 addressed=item.addressed,
                 relation=item.relation,
                 sender_kind=item.sender_kind,
+                trust_tier=item.trust_tier,
+                continuity=item.continuity,
+                context=item.context,
+                files_listing=item.files_listing,
+                attachments_listing=item.attachments_listing,
             )
             temperature, supports = leg.last_sampling()
         finally:

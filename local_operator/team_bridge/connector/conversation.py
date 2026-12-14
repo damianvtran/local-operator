@@ -76,7 +76,7 @@ from ..attachments import (
     withheld_marker,
 )
 from ..client import (
-    SCREENING_TEMPLATE_IMAGES_V8_SHA256,
+    SCREENING_CONTEXT_VERSIONS,
     SCREENING_TEMPLATE_V3_SHA256,
     SCREENING_TEMPLATE_V4_SHA256,
     SCREENING_TEMPLATE_V5_PIN,
@@ -84,15 +84,20 @@ from ..client import (
     SCREENING_TEMPLATE_V7_PIN,
     SCREENING_TEMPLATE_V8_PIN,
     SCREENING_TEMPLATE_V9_PIN,
+    SCREENING_TEMPLATE_V10_PIN,
     SCREENING_VERSION_V5,
     SCREENING_VERSION_V6,
     SCREENING_VERSION_V7,
     SCREENING_VERSION_V8,
     SCREENING_VERSION_V9,
+    SCREENING_VERSION_V10,
     BridgeRefusal,
     agent_file_reads_capability,
+    screening_addressed_version,
     screening_file_grant_template_hashes,
-    screening_template_images_v8_usable,
+    screening_files_version,
+    screening_image_grant_template_hashes,
+    screening_images_version,
 )
 from ..hold_release import HOLD_SUPERSEDED, REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
 from ..types import (
@@ -2958,7 +2963,7 @@ def _text_admit_template(result: Any) -> str | None:
     """The ``template_sha256`` a TEXT-ONLY allow carries to the hub's admit.
 
     ``None`` (omitted) is the pre-v5 shape: the hub reads it as the ``screening``
-    slot's template. A screen that actually rendered bridge-screen-v5/v6/v7/v8/v9
+    slot's template. A screen that actually rendered bridge-screen-v5..v10
     must say so, because the hub validates a named template's vocabulary on a
     text-only admit and accepts its pinned hash beside the older text templates
     (agent-server ``admitAttachmentGrant``). Only the exact pinned hash qualifies;
@@ -2967,6 +2972,8 @@ def _text_admit_template(result: Any) -> str | None:
 
     rendered = getattr(result, "rendered_template_sha256", None)
     rendered_version = getattr(result, "rendered_version", None)
+    if rendered_version == SCREENING_VERSION_V10 and rendered == SCREENING_TEMPLATE_V10_PIN:
+        return SCREENING_TEMPLATE_V10_PIN
     if rendered_version == SCREENING_VERSION_V9 and rendered == SCREENING_TEMPLATE_V9_PIN:
         return SCREENING_TEMPLATE_V9_PIN
     if rendered_version == SCREENING_VERSION_V8 and rendered == SCREENING_TEMPLATE_V8_PIN:
@@ -3011,17 +3018,7 @@ def _file_grant_template(result: Any, receipt: Any) -> str | None:
 def _image_grant_template(result: Any, receipt: Any) -> str | None:
     """Validated ``template_sha256`` for an image grant, or ``None`` if unbound (S-11)."""
 
-    valid = frozenset(
-        (
-            *screening_file_grant_template_hashes(),
-            *(
-                (SCREENING_TEMPLATE_IMAGES_V8_SHA256,)
-                if screening_template_images_v8_usable()
-                else ()
-            ),
-            SCREENING_TEMPLATE_V3_SHA256,
-        )
-    )
+    valid = screening_image_grant_template_hashes()
     rendered = getattr(result, "rendered_template_sha256", None)
     if rendered in valid:
         return str(rendered)
@@ -3030,6 +3027,304 @@ def _image_grant_template(result: Any, receipt: Any) -> str | None:
     if _owner_principal(receipt):
         return SCREENING_TEMPLATE_V3_SHA256
     return None
+
+
+#: In-memory negative cache for bounded cold-cache hub context fallback (v10).
+#: Keyed by ``(owner_key, conversation_id, thread_root_id_or_empty)`` -> monotonic
+#: timestamp so cold rooms/threads or hub read faults never trigger repeated reads.
+_CONTEXT_COLD_MISS_TTL_S = 60.0
+_CONTEXT_COLD_MISS_CACHE: dict[tuple[str, str, str], float] = {}
+_CONTEXT_COLD_MISS_MAX_ENTRIES = 1024
+
+
+def _reset_context_cold_miss_cache() -> None:
+    """Clear the v10 context cold-miss negative cache (tests)."""
+
+    _CONTEXT_COLD_MISS_CACHE.clear()
+
+
+def _prompt_sender_kind_from_read(sender: Mapping[str, Any], display: Mapping[str, Any]) -> str:
+    """Closed sender class from a gated classification read (matches ``validate_envelope``)."""
+
+    account_id = str(sender.get("account_id") or "")
+    kind = str(sender.get("kind") or "")
+    if account_id and kind in ("human", "agent"):
+        return kind
+    if display.get("sender_kind") == "integration":
+        return "integration"
+    return "unknown"
+
+
+async def _negotiated_screening_versions(
+    owner: Any,
+    *,
+    config_dir: Path,
+    client: Any = None,
+    access: Any = None,
+    guard: Callable[[], None] | None = None,
+) -> tuple[str, str, str]:
+    """Return ``(addressed_version, images_version, files_version)`` for ``owner``.
+
+    Reads the process-local TTL cache first (populated by every live screening
+    cycle and status read); only on a cold cache with a status-capable client
+    does it perform one fail-soft status read and cache the result.
+    """
+
+    from .. import scheduler as _scheduler
+
+    cached = _scheduler.cached_screening_versions(owner, config_dir=config_dir)
+    if cached is not None:
+        return cached
+    status_fn = getattr(client, "status", None) if client is not None else None
+    if not callable(status_fn):
+        return ("", "", "")
+    try:
+        kwargs: dict[str, Any] = {"access": access}
+        if guard is not None:
+            kwargs["pre_http_guard"] = guard
+        payload = await status_fn(**kwargs)
+    except Exception:  # noqa: BLE001 — fail-soft; screening still verifies live status
+        return ("", "", "")
+    if not isinstance(payload, Mapping):
+        return ("", "", "")
+    versions = (
+        screening_addressed_version(payload),
+        screening_images_version(payload),
+        screening_files_version(payload),
+    )
+    _scheduler.record_negotiated_screening_versions(
+        owner,
+        addressed_version=versions[0],
+        images_version=versions[1],
+        files_version=versions[2],
+    )
+    return versions
+
+
+async def _active_v10_addressed(
+    owner: Any,
+    *,
+    config_dir: Path,
+    client: Any = None,
+    access: Any = None,
+    guard: Callable[[], None] | None = None,
+) -> bool:
+    """Whether the active negotiated text-addressed version is in ``SCREENING_CONTEXT_VERSIONS``."""
+
+    addressed, _images, _files = await _negotiated_screening_versions(
+        owner, config_dir=config_dir, client=client, access=access, guard=guard
+    )
+    return addressed in SCREENING_CONTEXT_VERSIONS
+
+
+def _mark_context_cold_miss(neg_key: tuple[str, str, str], now_mono: float) -> None:
+    if len(_CONTEXT_COLD_MISS_CACHE) >= _CONTEXT_COLD_MISS_MAX_ENTRIES:
+        expired = [
+            key
+            for key, stamp in _CONTEXT_COLD_MISS_CACHE.items()
+            if now_mono - stamp >= _CONTEXT_COLD_MISS_TTL_S
+        ]
+        for key in expired:
+            _CONTEXT_COLD_MISS_CACHE.pop(key, None)
+        if len(_CONTEXT_COLD_MISS_CACHE) >= _CONTEXT_COLD_MISS_MAX_ENTRIES:
+            _CONTEXT_COLD_MISS_CACHE.clear()
+    _CONTEXT_COLD_MISS_CACHE[neg_key] = now_mono
+
+
+def _extract_hub_context_rows(
+    page: Any, *, thread_root_id: str | None
+) -> list[tuple[Mapping[str, Any], str | None]]:
+    """Extract ``(row, thread_root_id)`` pairs from an admitted-only hub history page."""
+
+    if not isinstance(page, Mapping):
+        return []
+    rows: list[tuple[Mapping[str, Any], str | None]] = []
+    if thread_root_id:
+        root = page.get("root")
+        if isinstance(root, Mapping):
+            root_tr = root.get("thread_root_id")
+            rows.append((root, root_tr if isinstance(root_tr, str) and root_tr else None))
+        replies = page.get("replies")
+        if isinstance(replies, list):
+            for entry in replies:
+                if isinstance(entry, Mapping):
+                    entry_tr = entry.get("thread_root_id")
+                    rows.append(
+                        (
+                            entry,
+                            entry_tr if isinstance(entry_tr, str) and entry_tr else thread_root_id,
+                        )
+                    )
+    else:
+        messages = page.get("messages")
+        if isinstance(messages, list):
+            for entry in messages:
+                if isinstance(entry, Mapping):
+                    entry_tr = entry.get("thread_root_id")
+                    norm_tr = entry_tr if isinstance(entry_tr, str) and entry_tr else None
+                    rows.append((entry, norm_tr))
+    return rows
+
+
+async def _resolve_v10_screening_context(
+    owner: Any,
+    ref: ConversationFeedRef,
+    *,
+    store: Any,
+    config_dir: Path,
+    client: Any,
+    access: Any,
+    sender: Mapping[str, Any],
+    display: Mapping[str, Any],
+    item: dict[str, Any],
+    guard: Callable[[], None] | None = None,
+) -> None:
+    """Populate v10 ``trust_tier``, ``continuity``, and prior admitted context on ``item``.
+
+    Only runs when the negotiated screening version for THIS item's modality is
+    in :data:`SCREENING_CONTEXT_VERSIONS`. Local ``DisplayBodyStore`` is read
+    first; on a cold cache, performs at most ONE admitted-only agent-scoped hub
+    read (``endpoint_id=owner.endpoint_id``, never human audit views) guarded by
+    a 60 s in-memory negative cache. Completely fail-soft: a context read fault
+    never blocks screening.
+    """
+
+    addressed_ver, images_ver, files_ver = await _negotiated_screening_versions(
+        owner, config_dir=config_dir, client=client, access=access, guard=guard
+    )
+    if item.get("files") is not None:
+        active_ver = files_ver
+    elif item.get("attachments") is not None:
+        active_ver = images_ver
+    else:
+        active_ver = addressed_ver
+    if active_ver not in SCREENING_CONTEXT_VERSIONS:
+        return
+
+    from ..display_bodies import DisplayBodyStore
+    from ..store import _owner_key
+
+    sender_account_id = str(sender.get("account_id") or "")
+    prompt_sender_kind = _prompt_sender_kind_from_read(sender, display)
+    trust_tier = store.compute_sender_trust_tier(
+        owner,
+        sender_account_id=sender_account_id,
+        prompt_sender_kind=prompt_sender_kind,
+    )
+    owner_key = _owner_key(owner)
+    display_store = DisplayBodyStore(config_dir)
+    target_items = 5 if ref.thread_root_id else 4
+    context_items, continuity = display_store.load_screening_context(
+        owner_key,
+        ref.conversation_id,
+        thread_root_id=ref.thread_root_id,
+        before_seq=ref.conversation_seq,
+        self_account_id=owner.account_id,
+        sender_account_id=sender_account_id,
+    )
+
+    neg_key = (owner_key, ref.conversation_id, ref.thread_root_id or "")
+    now_mono = time.monotonic()
+    last_miss = _CONTEXT_COLD_MISS_CACHE.get(neg_key)
+    negative_cached = last_miss is not None and (now_mono - last_miss) < _CONTEXT_COLD_MISS_TTL_S
+    if len(context_items) < target_items and not negative_cached and client is not None:
+        stored = 0
+        try:
+            call_kwargs: dict[str, Any] = {
+                "tenant_id": owner.tenant_id,
+                "endpoint_id": owner.endpoint_id,
+                "limit": 6,
+                "access": access,
+            }
+            if guard is not None:
+                call_kwargs["pre_http_guard"] = guard
+            if ref.thread_root_id:
+                if ref.conversation_seq >= 1:
+                    call_kwargs["before_seq"] = ref.conversation_seq
+                page = await client.conversation_replies(
+                    ref.conversation_id,
+                    ref.thread_root_id,
+                    **call_kwargs,
+                )
+            else:
+                call_kwargs["before_seq"] = ref.conversation_seq
+                page = await client.conversation_messages(
+                    ref.conversation_id,
+                    **call_kwargs,
+                )
+            for row, row_thread_root in _extract_hub_context_rows(
+                page, thread_root_id=ref.thread_root_id
+            ):
+                row_id = row.get("id")
+                row_body = row.get("body")
+                row_hash = row.get("body_hash")
+                if (
+                    not isinstance(row_id, str)
+                    or not row_id
+                    or not isinstance(row_body, str)
+                    or not isinstance(row_hash, str)
+                    or not row_hash
+                ):
+                    continue
+                row_seq = _int_field(row.get("seq"))
+                if row_seq is None or row_seq >= ref.conversation_seq:
+                    continue
+                row_sender = row.get("sender") if isinstance(row.get("sender"), Mapping) else {}
+                row_kind = (
+                    row_sender.get("kind")
+                    if isinstance(row_sender.get("kind"), str)
+                    else row.get("sender_kind")
+                )
+                if row_kind not in ("human", "agent"):
+                    continue
+                row_account = (
+                    row_sender.get("account_id")
+                    if isinstance(row_sender.get("account_id"), str)
+                    else row.get("sender_account_id")
+                )
+                try:
+                    computed_hash = hashlib.sha256(row_body.encode("utf-8")).hexdigest()
+                except UnicodeEncodeError:
+                    continue
+                if computed_hash != row_hash:
+                    continue
+                if display_store.record(
+                    owner_key,
+                    message_id=row_id,
+                    conversation_id=ref.conversation_id,
+                    body=row_body,
+                    body_sha256=row_hash,
+                    sender_kind=row_kind,
+                    source="hub",
+                    thread_root_id=row_thread_root,
+                    conversation_seq=row_seq,
+                    sender_account_id=(
+                        row_account if isinstance(row_account, str) and row_account else None
+                    ),
+                ):
+                    stored += 1
+        except Exception:  # noqa: BLE001 — fail-soft: never block screening on context read fault
+            logger.debug("bridge: v10 context hub fallback skipped", exc_info=False)
+            _mark_context_cold_miss(neg_key, now_mono)
+        else:
+            if stored > 0:
+                context_items, continuity = display_store.load_screening_context(
+                    owner_key,
+                    ref.conversation_id,
+                    thread_root_id=ref.thread_root_id,
+                    before_seq=ref.conversation_seq,
+                    self_account_id=owner.account_id,
+                    sender_account_id=sender_account_id,
+                )
+            if stored == 0 or len(context_items) < target_items:
+                _mark_context_cold_miss(neg_key, now_mono)
+
+    item["trust_tier"] = trust_tier
+    item["continuity"] = continuity
+    item["screening_context_items"] = context_items
+    item["conversation_id"] = ref.conversation_id
+    if ref.thread_root_id:
+        item["thread_root_id"] = ref.thread_root_id
 
 
 def _has_signed_deliver(store: Any, owner: Any, message_id: str) -> bool:
@@ -3344,6 +3639,14 @@ async def _bind_edit_revision(
     from .. import hold_release
 
     for subject in edit["superseded"]:
+        # Security S-4: edited-away revisions must never linger in local context.
+        try:
+            from ..display_bodies import DisplayBodyStore
+            from ..store import _owner_key
+
+            DisplayBodyStore(config_dir).evict_message(_owner_key(owner), subject)
+        except Exception:  # noqa: BLE001 — eviction is best-effort
+            logger.debug("bridge: edit superseded context evict skipped", exc_info=False)
         # The original's standing review notice goes with its hold; the
         # revision raises its own if it is held for review in turn.
         await asyncio.to_thread(
@@ -3960,6 +4263,30 @@ async def handle_conversation_available(
     ) -> dict[str, Any]:
         nonlocal terminal, failure_phase
         guard()
+        # Seed the local admitted screening context ring (v10) immediately after
+        # confirmed hub ``verdict="allow"`` (never on hold/reject, never failing
+        # delivery, and never downgrading a live ``source="turn"`` row).
+        try:
+            from ..display_bodies import DisplayBodyStore
+            from ..store import _owner_key
+
+            admit_sender_kind = str(
+                display.get("sender_kind") or sender.get("kind") or "unknown"
+            )
+            DisplayBodyStore(config_dir).record(
+                _owner_key(owner),
+                message_id=message_id,
+                conversation_id=ref.conversation_id,
+                body=body_text,
+                body_sha256=served_digest,
+                sender_kind=admit_sender_kind,
+                source="admit",
+                thread_root_id=ref.thread_root_id,
+                conversation_seq=ref.conversation_seq,
+                sender_account_id=str(sender.get("account_id") or "") or None,
+            )
+        except Exception:  # noqa: BLE001 — context cache is best-effort
+            logger.debug("bridge: admit context record skipped", exc_info=False)
         # THE ADMISSION POINT (seam design, Revision 5): the hub has accepted
         # this message for this endpoint/member/consent tuple, so one
         # designated session now owes it a body. Recorded BEFORE the card —
@@ -4191,6 +4518,15 @@ async def handle_conversation_available(
             return await held("body_hash_mismatch")
         edit_review = False
         if ref.edit_of is not None:
+            # Security S-4: retract any edited-away original body from the local
+            # screening context ring before screening or superseding the revision.
+            try:
+                from ..display_bodies import DisplayBodyStore
+                from ..store import _owner_key
+
+                DisplayBodyStore(config_dir).evict_message(_owner_key(owner), ref.edit_of)
+            except Exception:  # noqa: BLE001 — eviction is best-effort
+                logger.debug("bridge: edit context evict skipped", exc_info=False)
             failure_phase = "edit_supersede"
             edit_review, stop = await _bind_edit_revision(
                 store, owner, ref, display, fetched, config_dir=config_dir, designation=designation
@@ -4426,6 +4762,18 @@ async def handle_conversation_available(
         prior_hold = take_prior_hold(ref) or prior_delay_hold(store, owner, message_id)
         result = take_result(ref, body_hash) if fetched.body_only else None
         if result is None:
+            await _resolve_v10_screening_context(
+                owner,
+                ref,
+                store=store,
+                config_dir=config_dir,
+                client=client,
+                access=access,
+                sender=sender,
+                display=display,
+                item=item,
+                guard=guard,
+            )
             if screened_files is not None:
                 guard()
             result = await screen_item(

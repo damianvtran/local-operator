@@ -216,6 +216,14 @@ RELEASE_ELIGIBLE_SCREENERS = frozenset(SCREENING_EVALUATED_MODELS)
 SENDER_BUDGET = 8
 SENDER_BUDGET_WINDOW_S = 24 * 3600.0
 
+#: Per-sender 24h click-fatigue budget on ``model_hold`` review decisions (v10):
+#: established/active senders get headroom for genuine ambiguous messages, while
+#: low-trust/new/caution/untrusted/unattributed senders are capped tightly so a
+#: probing or untrusted sender cannot flood the owner's review queue.
+MODEL_HOLD_BUDGET_ESTABLISHED = 6
+MODEL_HOLD_BUDGET_LOW_TRUST = 2
+MODEL_HOLD_BUDGET_WINDOW_S = 24 * 3600.0
+
 #: Deliver is offered for this long after the hold was written (DESIGN §3.5,
 #: the hub's recipient feed window). After it only Discard is offered.
 DELIVER_WINDOW_S = 7 * 24 * 3600.0
@@ -237,6 +245,7 @@ WORDS = ("deliver", "discard")
 #: Ineligibility reasons stored on a decision row: a closed vocabulary.
 INELIGIBLE_SCREENER = "screener_not_allowlisted"
 INELIGIBLE_BUDGET = "sender_budget"
+INELIGIBLE_MODEL_HOLD_BUDGET = "model_hold_budget_exceeded"
 
 #: The screener verdict a decision row records (code review #3443 m3): a
 #: Discard and a setting-off settlement must reproduce what the screener
@@ -663,6 +672,48 @@ def sender_digest(sender_account_id: str) -> str:
     """A reference to the hub-verified sender for the budget, never a label."""
 
     return hashlib.sha256(f"tb-sender|{sender_account_id}".encode("utf-8")).hexdigest()
+
+
+def model_hold_budget_for_trust(trust_tier: str | None) -> int:
+    """Return the 24h ``model_hold`` click-fatigue budget for ``trust_tier``.
+
+    ``established`` and ``active`` principals receive
+    :data:`MODEL_HOLD_BUDGET_ESTABLISHED`; every other tier (``new``,
+    ``caution``, ``untrusted``, ``None``, or any unknown value) fails closed
+    to :data:`MODEL_HOLD_BUDGET_LOW_TRUST`.
+    """
+
+    if trust_tier in ("established", "active"):
+        return MODEL_HOLD_BUDGET_ESTABLISHED
+    return MODEL_HOLD_BUDGET_LOW_TRUST
+
+
+def model_hold_within_budget(
+    store: Any,
+    owner: Any,
+    *,
+    sender_digest: str,
+    trust_tier: str | None,
+    now: float | None = None,
+) -> bool:
+    """Whether another ``model_hold`` review decision fits this sender's 24h budget.
+
+    An empty ``sender_digest`` (unattributed sender) ALWAYS fails closed to
+    :data:`MODEL_HOLD_BUDGET_LOW_TRUST` regardless of ``trust_tier``, so
+    dropping sender attribution can never buy the higher established budget.
+    """
+
+    effective_tier = trust_tier if sender_digest else None
+    budget = model_hold_budget_for_trust(effective_tier)
+    spent = int(
+        store.recent_model_hold_count(
+            owner,
+            sender_digest=sender_digest or "",
+            window_s=MODEL_HOLD_BUDGET_WINDOW_S,
+            now=now,
+        )
+    )
+    return spent < budget
 
 
 # An old connector cannot validate this domain as a v1 row. The manifest also
@@ -1443,6 +1494,10 @@ def retire_review_notices_once(owner: Any, config_dir: Path) -> str:
 
 __all__ = [
     "DELIVER_WINDOW_S",
+    "INELIGIBLE_MODEL_HOLD_BUDGET",
+    "MODEL_HOLD_BUDGET_ESTABLISHED",
+    "MODEL_HOLD_BUDGET_LOW_TRUST",
+    "MODEL_HOLD_BUDGET_WINDOW_S",
     "OWNER_RELEASE_SHA256",
     "RELEASABLE_CATEGORIES",
     "RELEASABLE_HOLD_CODES",
@@ -1451,6 +1506,8 @@ __all__ = [
     "WORK_SCOPE_HOLD",
     "converts",
     "eligible_screener",
+    "model_hold_budget_for_trust",
+    "model_hold_within_budget",
     "release_payload",
     "verify_row",
 ]
