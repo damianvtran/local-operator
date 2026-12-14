@@ -3536,7 +3536,7 @@ async def _check_tool_call(
             # ``settings.enabled`` or ``ephemeral_sandbox_deletes``, and runs
             # after approval so ``ApprovalPolicy.auto()`` / ``--yolo`` still
             # enforce it. Non-git commands short-circuit in <0.01 ms.
-            if "git" in raw_cmd:
+            if "git" in raw_cmd.lower():
                 secret_started = time.monotonic()
                 secret_hit = await asyncio.to_thread(
                     check_git_secret_leak, raw_cmd, cwd=ctx.cwd, env=ctx.env

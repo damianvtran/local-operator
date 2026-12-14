@@ -17,15 +17,18 @@ DESIGN & CONSTRAINTS
   ``aws ec2 terminate-instances``, ``aws rds delete-db-instance``,
   ``aws rds delete-db-cluster``, ``aws eks delete-cluster``,
   ``aws cloudformation delete-stack``, ``aws s3 rb``,
-  ``aws s3api delete-bucket``, ``terraform destroy``,
-  ``kubectl delete namespace``, ``DROP DATABASE``, and ``DROP TABLE``.
+  ``aws s3api delete-bucket``, ``terraform destroy`` / ``terraform apply
+  -destroy``, ``kubectl delete namespace``, ``DROP DATABASE``, and
+  ``DROP TABLE``.
 - **Zero false positives:** refuses ONLY when (1) active user prompt context is
   present, (2) the prompt explicitly contains a paired reversible verb for that
   command (e.g. ``stop``, ``pause``, ``disable``, ``archive``, ``scale down``),
-  AND (3) the prompt does NOT contain an unnegated irreversible verb
-  (``terminate``, ``delete``, ``destroy``, ``drop``, ``remove``, ``purge``,
-  ``nuke``, ``wipe``). Negated prohibitions such as ``"do not terminate"`` do
-  not count as authorization to terminate.
+  AND (3) the prompt does NOT contain an unnegated irreversible verb scoped to
+  that resource family (e.g. ``drop`` authorizes SQL ``DROP TABLE`` / ``DROP
+  DATABASE``, never ``aws ec2 terminate-instances`` on "drop in traffic").
+  Coordinated negations (``"do not terminate or delete"``), intervening adverbs
+  (``"do not accidentally terminate"``), and noun negations (``"no
+  termination"``, ``"without terminating"``) never count as authorization.
 - **Always enforced:** wired as a built-in pre-execution check in
   :mod:`local_operator.guardrails.check` across all approval modes.
 """
@@ -71,7 +74,7 @@ _AWS_GLOBAL_VALUE_FLAGS = frozenset(
     }
 )
 
-#: Global ``kubectl`` flags that consume the next token as their value.
+#: Global / delete ``kubectl`` flags that consume the next token as their value.
 _KUBECTL_VALUE_FLAGS = frozenset(
     {
         "-n",
@@ -86,11 +89,18 @@ _KUBECTL_VALUE_FLAGS = frozenset(
         "--as",
         "--as-group",
         "--request-timeout",
+        "--grace-period",
+        "-l",
+        "--selector",
+        "-f",
+        "--filename",
+        "-o",
+        "--output",
     }
 )
 
-#: Programs that execute SQL statements (avoids false positives on ``grep "DROP TABLE"``).
-_SQL_EXECUTORS = frozenset(
+#: Programs that execute SQL directly from stdin pipelines (e.g. ``echo ... | psql``).
+_SQL_PIPELINE_CLIENTS = frozenset(
     {
         "psql",
         "mysql",
@@ -102,22 +112,23 @@ _SQL_EXECUTORS = frozenset(
         "snowsql",
         "cockroach",
         "cqlsh",
-        "python",
-        "python3",
     }
 )
+
+#: Programs that can execute inline SQL arguments or heredocs inside ONE segment.
+_SQL_INLINE_EXECUTORS = _SQL_PIPELINE_CLIENTS | frozenset({"python", "python3"})
 
 #: SQL ``DROP DATABASE`` / ``DROP TABLE`` detector.
 _SQL_DROP_RE = re.compile(r"\bDROP\s+(DATABASE|TABLE)\b", re.IGNORECASE)
 
-#: Unnegated irreversible verbs in the active user request that authorize an
-#: irreversible lifecycle command.
-_IRREVERSIBLE_PROMPT_VERBS_RE = re.compile(
+#: Irreversible prompt verbs for cloud / infrastructure resources (EC2, RDS,
+#: EKS, CloudFormation, S3, Terraform, Kubernetes). Deliberately omits ``drop``
+#: so prose like "Stop the EC2 instance due to a drop in traffic" stays guarded.
+_CLOUD_IRREVERSIBLE_VERBS_RE = re.compile(
     r"\b("
     r"terminate|terminated|terminating|termination|"
     r"delete|deleted|deleting|deletion|"
     r"destroy|destroyed|destroying|destruction|"
-    r"drop|dropped|dropping|"
     r"remove|removed|removing|removal|"
     r"purge|purged|purging|"
     r"nuke|nuked|nuking|"
@@ -127,11 +138,46 @@ _IRREVERSIBLE_PROMPT_VERBS_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: Negation phrases immediately preceding an irreversible verb (e.g.
-#: "Stop the instance, do not terminate it" must NOT count as authorizing terminate).
-_NEGATION_PREFIX_RE = re.compile(
-    r"(?:^|[\s,;(\-—])(?:do\s+not|don't|dont|never|not|without|"
-    r"instead\s+of|rather\s+than|avoid|refrain\s+from)\s+(?:to\s+)?$",
+#: Irreversible prompt verbs for SQL ``DROP TABLE`` / ``DROP DATABASE`` actions
+#: (adds ``drop`` / ``dropped`` / ``dropping``).
+_SQL_IRREVERSIBLE_VERBS_RE = re.compile(
+    r"\b("
+    r"drop|dropped|dropping|"
+    r"delete|deleted|deleting|deletion|"
+    r"destroy|destroyed|destroying|destruction|"
+    r"remove|removed|removing|removal|"
+    r"purge|purged|purging|"
+    r"nuke|nuked|nuking|"
+    r"wipe|wiped|wiping"
+    r")\b",
+    re.IGNORECASE,
+)
+
+#: Negation cues plus optional intervening adverbs, noun determiners, or
+#: coordinated irreversible verbs in the SAME clause (handles "do not terminate
+#: or delete", "do not accidentally terminate", "no termination", "without
+#: deleting or dropping", etc.).
+_CLAUSE_BREAK_RE = re.compile(r"[.!?;:\n]")
+_NEGATION_IN_CLAUSE_RE = re.compile(
+    r"(?:^|[\s,(\-—])"
+    r"(?:do\s+not|don't|dont|does\s+not|doesn't|must\s+not|mustn't|"
+    r"should\s+not|shouldn't|cannot|can't|cant|never|not|no|without|"
+    r"instead\s+of|rather\s+than|avoid|avoiding|refrain\s+from)"
+    r"(?:"
+    r"[\s,/]+"
+    r"(?:accidentally|permanently|actually|really|ever|also|just|even|still|"
+    r"any|the|a|an|to|be|or|nor|and|"
+    r"terminate|terminated|terminating|termination|"
+    r"delete|deleted|deleting|deletion|"
+    r"destroy|destroyed|destroying|destruction|"
+    r"drop|dropped|dropping|"
+    r"remove|removed|removing|removal|"
+    r"purge|purged|purging|"
+    r"nuke|nuked|nuking|"
+    r"wipe|wiped|wiping|"
+    r"teardown|tear\s+down|decommission|decommissioned)"
+    r")*"
+    r"[\s,/]+$",
     re.IGNORECASE,
 )
 
@@ -159,6 +205,7 @@ class IrreversibleCommandMatch:
 
     action_label: str
     reversible_pattern: re.Pattern[str]
+    irreversible_pattern: re.Pattern[str]
     suggested_alternative: str
 
 
@@ -205,59 +252,79 @@ def _match_aws(tokens: Sequence[str]) -> IrreversibleCommandMatch | None:
         return IrreversibleCommandMatch(
             action_label="aws ec2 terminate-instances",
             reversible_pattern=_EC2_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
             suggested_alternative="aws ec2 stop-instances",
         )
     if service == "rds" and op == "delete-db-instance":
         return IrreversibleCommandMatch(
             action_label="aws rds delete-db-instance",
             reversible_pattern=_RDS_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
             suggested_alternative="aws rds stop-db-instance",
         )
     if service == "rds" and op == "delete-db-cluster":
         return IrreversibleCommandMatch(
             action_label="aws rds delete-db-cluster",
             reversible_pattern=_RDS_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
             suggested_alternative="aws rds stop-db-cluster",
         )
     if service == "eks" and op == "delete-cluster":
         return IrreversibleCommandMatch(
             action_label="aws eks delete-cluster",
             reversible_pattern=_INFRA_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
             suggested_alternative="scaling nodegroups down or pausing workloads",
         )
     if service == "cloudformation" and op == "delete-stack":
         return IrreversibleCommandMatch(
             action_label="aws cloudformation delete-stack",
             reversible_pattern=_INFRA_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
             suggested_alternative="updating or disabling stack resources instead of deleting",
         )
     if service == "s3" and op == "rb":
         return IrreversibleCommandMatch(
             action_label="aws s3 rb",
             reversible_pattern=_INFRA_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
             suggested_alternative="archiving or disabling bucket access instead of removing",
         )
     if service == "s3api" and op == "delete-bucket":
         return IrreversibleCommandMatch(
             action_label="aws s3api delete-bucket",
             reversible_pattern=_INFRA_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
             suggested_alternative="archiving or disabling bucket access instead of deleting",
         )
     return None
 
 
 def _match_terraform(tokens: Sequence[str]) -> IrreversibleCommandMatch | None:
-    for tok in tokens:
+    subcmd: str | None = None
+    subcmd_idx = -1
+    for i, tok in enumerate(tokens):
         if tok.startswith("-"):
             continue
-        if tok.lower() == "destroy":
+        subcmd = tok.lower()
+        subcmd_idx = i
+        break
+    if subcmd == "destroy":
+        return IrreversibleCommandMatch(
+            action_label="terraform destroy",
+            reversible_pattern=_INFRA_REVERSIBLE_RE,
+            irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
+            suggested_alternative="scaling down or disabling resources via `terraform apply`",
+        )
+    if subcmd == "apply":
+        rest_tokens = tokens[subcmd_idx + 1 :]
+        if any(t.lower() in ("-destroy", "--destroy") for t in rest_tokens):
             return IrreversibleCommandMatch(
-                action_label="terraform destroy",
+                action_label="terraform apply -destroy",
                 reversible_pattern=_INFRA_REVERSIBLE_RE,
+                irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
                 suggested_alternative="scaling down or disabling resources via `terraform apply`",
             )
-        # First positional is the terraform subcommand (e.g. ``plan``, ``apply``).
-        return None
     return None
 
 
@@ -283,9 +350,22 @@ def _match_kubectl(tokens: Sequence[str]) -> IrreversibleCommandMatch | None:
             return IrreversibleCommandMatch(
                 action_label="kubectl delete namespace",
                 reversible_pattern=_INFRA_REVERSIBLE_RE,
+                irreversible_pattern=_CLOUD_IRREVERSIBLE_VERBS_RE,
                 suggested_alternative="scaling deployments down (`kubectl scale --replicas=0`)",
             )
     return None
+
+
+def _sql_drop_match(kind: str) -> IrreversibleCommandMatch:
+    upper = kind.upper()
+    return IrreversibleCommandMatch(
+        action_label=f"DROP {upper}",
+        reversible_pattern=_INFRA_REVERSIBLE_RE,
+        irreversible_pattern=_SQL_IRREVERSIBLE_VERBS_RE,
+        suggested_alternative=(
+            f"archiving, renaming, or disabling the {upper.lower()} instead of DROP"
+        ),
+    )
 
 
 def _extract_irreversible_matches(
@@ -295,9 +375,18 @@ def _extract_irreversible_matches(
         return []
     matches: list[IrreversibleCommandMatch] = []
     lexed = lex(command)
-    has_sql_executor = False
+    # Track segments belonging to the CURRENT pipe chain only (reset on ``&&``,
+    # ``||``, ``;``, ``\n``) so a SQL executor in one command never causes a
+    # later ``grep "DROP TABLE"`` segment to false-positive.
+    pipeline_texts: list[str] = []
 
-    for raw_seg, _piped, _sep in lexed.segments:
+    for seg_idx, (raw_seg, piped, _sep) in enumerate(lexed.segments):
+        if not piped:
+            pipeline_texts = []
+        seg_bodies = lexed.bodies[seg_idx] if seg_idx < len(lexed.bodies) else []
+        seg_full_text = "\n".join((raw_seg, *seg_bodies))
+        pipeline_texts.append(seg_full_text)
+
         seg = _strip_leading_prefixes(raw_seg)
         if not seg:
             continue
@@ -325,46 +414,33 @@ def _extract_irreversible_matches(
             hit = _match_kubectl(tokens)
             if hit is not None:
                 matches.append(hit)
-        elif base_prog in _SQL_EXECUTORS or base_prog.startswith("python3."):
-            has_sql_executor = True
-            sql_match = _SQL_DROP_RE.search(rest)
+        elif base_prog in _SQL_INLINE_EXECUTORS or base_prog.startswith("python3."):
+            # Check SQL inside THIS exact segment (its args + its own heredocs).
+            own_text = "\n".join((rest, *seg_bodies))
+            sql_match = _SQL_DROP_RE.search(own_text)
             if sql_match is not None:
-                kind = sql_match.group(1).upper()
-                matches.append(
-                    IrreversibleCommandMatch(
-                        action_label=f"DROP {kind}",
-                        reversible_pattern=_INFRA_REVERSIBLE_RE,
-                        suggested_alternative=(
-                            f"archiving, renaming, or disabling the {kind.lower()} instead of DROP"
-                        ),
-                    )
-                )
-
-    # Catch piped or heredoc SQL fed into a DB client (e.g. ``echo "DROP TABLE x;" | psql``)
-    # without firing on read-only commands like ``grep "DROP TABLE" migrations/``.
-    if has_sql_executor and not any(m.action_label.startswith("DROP ") for m in matches):
-        sql_match = _SQL_DROP_RE.search(command)
-        if sql_match is not None:
-            kind = sql_match.group(1).upper()
-            matches.append(
-                IrreversibleCommandMatch(
-                    action_label=f"DROP {kind}",
-                    reversible_pattern=_INFRA_REVERSIBLE_RE,
-                    suggested_alternative=(
-                        f"archiving, renaming, or disabling the {kind.lower()} instead of DROP"
-                    ),
-                )
-            )
+                matches.append(_sql_drop_match(sql_match.group(1)))
+            elif piped and base_prog in _SQL_PIPELINE_CLIENTS:
+                # Directly piped into a SQL client (e.g. ``echo "DROP TABLE x;" | psql``):
+                # check only upstream stages of THIS same pipeline.
+                pipe_sql = _SQL_DROP_RE.search("\n".join(pipeline_texts[:-1]))
+                if pipe_sql is not None:
+                    matches.append(_sql_drop_match(pipe_sql.group(1)))
 
     return matches
 
 
-def _has_unnegated_irreversible_verb(prompt: str) -> bool:
-    """True when ``prompt`` contains an irreversible verb NOT preceded by negation."""
-    for match in _IRREVERSIBLE_PROMPT_VERBS_RE.finditer(prompt):
-        window_start = max(0, match.start() - 32)
+def _has_unnegated_irreversible_verb(prompt: str, pattern: re.Pattern[str]) -> bool:
+    """True when ``prompt`` contains an irreversible verb NOT negated in its clause."""
+    for match in pattern.finditer(prompt):
+        window_start = max(0, match.start() - 80)
         prefix = prompt[window_start : match.start()]
-        if _NEGATION_PREFIX_RE.search(prefix):
+        # Truncate to the current clause so a prior sentence's negation
+        # ("Do not pause it; terminate it now") never bleeds across clauses.
+        breaks = list(_CLAUSE_BREAK_RE.finditer(prefix))
+        if breaks:
+            prefix = prefix[breaks[-1].end() :]
+        if _NEGATION_IN_CLAUSE_RE.search(prefix):
             continue
         return True
     return False
@@ -394,7 +470,7 @@ def check_irreversible_verb_mismatch(
     Returns ``(refusal_text, target_summary)`` when blocked, or ``None`` when
     allowed. Pays ~0 ms on ordinary commands via :data:`_PREFILTER_RE` and
     returns ``None`` whenever ``user_prompt`` is absent or explicitly includes
-    an unnegated irreversible verb.
+    an unnegated irreversible verb scoped to the matched resource family.
     """
     if not command or not user_prompt or not user_prompt.strip():
         return None
@@ -405,10 +481,9 @@ def check_irreversible_verb_mismatch(
     if not matches:
         return None
 
-    if _has_unnegated_irreversible_verb(user_prompt):
-        return None
-
     for match in matches:
+        if _has_unnegated_irreversible_verb(user_prompt, match.irreversible_pattern):
+            continue
         rev = match.reversible_pattern.search(user_prompt)
         if rev is not None:
             matched_verb = rev.group(0).strip()

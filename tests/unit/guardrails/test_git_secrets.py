@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from local_operator import redaction_shapes
 from local_operator.guardrails.check import (
     BLOCK_MARKER,
     CallContext,
@@ -18,9 +19,11 @@ from local_operator.guardrails.check import (
     check_tool_call,
 )
 from local_operator.guardrails.git_secrets import (
+    HIGH_PRECISION_CREDENTIAL_SHAPES,
     PRE_PUSH_SECRET_LEAK_RULE,
     check_git_secret_leak,
     is_secret_filename,
+    scan_line_for_secret_shapes,
 )
 from local_operator.harness.loop import AgentLoop, LoopContext
 from local_operator.harness.types import (
@@ -368,3 +371,166 @@ async def test_enforced_under_auto_approval_and_ephemeral_sandbox_and_disabled_u
         assert secret not in sess_tool_msgs[0].text
     finally:
         await session.dispose()
+
+
+def test_high_precision_allowlist_labels_all_exist_in_redaction_shapes() -> None:
+    """Every label in ``HIGH_PRECISION_CREDENTIAL_SHAPES`` must exist in
+    ``redaction_shapes.CREDENTIAL_SHAPES``, and noisy source-code rules must
+    stay excluded."""
+    available = {shape.label for shape in redaction_shapes.CREDENTIAL_SHAPES}
+    missing = HIGH_PRECISION_CREDENTIAL_SHAPES - available
+    assert missing == set(), f"Unknown labels in allowlist: {missing}"
+    assert "cookie-header" not in HIGH_PRECISION_CREDENTIAL_SHAPES
+    assert "credential-assignment" not in HIGH_PRECISION_CREDENTIAL_SHAPES
+
+
+def test_omitted_cwd_fails_open_without_eager_cwd_fallback() -> None:
+    """``check_git_secret_leak`` never falls back to ``os.getcwd()`` when
+    ``cwd`` is omitted."""
+    assert check_git_secret_leak('git commit -m "msg"', cwd=None) is None
+
+
+def test_real_source_code_false_positive_regressions_pass_cleanly() -> None:
+    """Legitimate source patterns (type annotations, SQL state keys, CI
+    templates, shell parameter defaults, cloud ARNs/secret paths, and test
+    fixtures) never trigger, while real secrets stay blocked."""
+    clean_lines = (
+        "def sign_scope(password: str, cookie: str) -> str:",
+        "def _scope_signature(password: str, scope: str, cookie: str) -> str:",
+        "warn = db.execute(\"SELECT value FROM meta WHERE key='quota-warn:global:global'\")",
+        'api_key = "${{secrets.OPENAI_API_KEY}}"',
+        "WANDB_API_KEY=${WANDB_API_KEY:-fallback_val}",
+        'kms_key = "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"',
+        'secret_arn = "arn:aws:secretsmanager:ca-central-1:123456789012:secret:prod/db-AbCdEf"',
+        'secret_path = "projects/my-gcp-project/secrets/db-password/versions/latest"',
+        'api_key = "different-key"',
+        '_SUB_KEY = "LLM|1234|fixture_subscription_key"',
+        'secret = "fictional-bearer-0123456789012345"',
+        'assert not any(line.startswith("cookie:") for line in header_lines)',
+    )
+    for line in clean_lines:
+        assert scan_line_for_secret_shapes(line) == [], line
+
+    # Positive controls: W&B v1 token, 40-char hex key, and high-entropy secret.
+    assert scan_line_for_secret_shapes(
+        'wandb_token = "wandb_v1_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"'
+    )
+    assert scan_line_for_secret_shapes('SECRET_KEY = "k9XmP2vL8nQ4wR7zT5yB3cF6hJ1dG0sA"')
+
+
+def test_chained_git_add_dir_glob_subdir_and_work_tree_bypasses_blocked(tmp_path: Path) -> None:
+    """Regression for Wave 1 MAJOR-3: directory/glob operands, repo-wide
+    ``git add -A`` from a subdirectory, ``--git-dir``/``--work-tree``, and
+    ``.gitignore``d secret files inside a directory."""
+    repo = _init_repo(tmp_path / "repo")
+    secret = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+
+    # 1. ``git add config/ && git commit`` expands directory operands.
+    (repo / "config").mkdir()
+    (repo / "config" / "creds.py").write_text(f'wandb_api_key = "{secret}"\n', encoding="utf-8")
+    hit_dir = check_git_secret_leak('git add config/ && git commit -m "dir"', cwd=str(repo))
+    assert hit_dir is not None
+    assert "config/creds.py:1" in hit_dir[0]
+    assert secret not in hit_dir[0]
+
+    # 2. ``git add *.py && git commit`` expands globs.
+    (repo / "config" / "creds.py").unlink()
+    (repo / "leaky.py").write_text(f'wandb_api_key = "{secret}"\n', encoding="utf-8")
+    hit_glob = check_git_secret_leak('git add *.py && git commit -m "glob"', cwd=str(repo))
+    assert hit_glob is not None
+    assert "leaky.py:1" in hit_glob[0]
+    assert secret not in hit_glob[0]
+
+    # 3. ``git add -A && git commit`` from a subdirectory scans repo-root files!
+    sub = repo / "sub"
+    sub.mkdir()
+    hit_sub = check_git_secret_leak('git add -A && git commit -m "sub"', cwd=str(sub))
+    assert hit_sub is not None
+    assert "leaky.py:1" in hit_sub[0]
+    assert secret not in hit_sub[0]
+
+    # 4. ``.gitignore``d ``.env`` inside ``config/`` does NOT false-positive on ``git add config/``.
+    (repo / "leaky.py").unlink()
+    (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (repo / "config" / ".env").write_text(f"WANDB_API_KEY={secret}\n", encoding="utf-8")
+    (repo / "config" / "ok.py").write_text("X = 1\n", encoding="utf-8")
+    assert check_git_secret_leak('git add config/ && git commit -m "ok"', cwd=str(repo)) is None
+
+    # 5. ``git --git-dir=... --work-tree=... add ... && ... commit`` resolves via work-tree!
+    wt = tmp_path / "ext_worktree"
+    wt.mkdir()
+    gdir = tmp_path / "ext.git"
+    gdir.mkdir()
+    _git(gdir, "init", "--bare")
+    (wt / "init.txt").write_text("hi\n", encoding="utf-8")
+    _git(tmp_path, "--git-dir", str(gdir), "--work-tree", str(wt), "add", "init.txt")
+    _git(tmp_path, "--git-dir", str(gdir), "--work-tree", str(wt), "config", "user.email", "a@b.c")
+    _git(tmp_path, "--git-dir", str(gdir), "--work-tree", str(wt), "config", "user.name", "Dev")
+    _git(tmp_path, "--git-dir", str(gdir), "--work-tree", str(wt), "commit", "-m", "init")
+    (wt / "wt_secret.py").write_text(f'wandb_api_key = "{secret}"\n', encoding="utf-8")
+    hit_wt = check_git_secret_leak(
+        f'git --git-dir="{gdir}" --work-tree="{wt}" add wt_secret.py && '
+        f'git --git-dir="{gdir}" --work-tree="{wt}" commit -m "wt"',
+        cwd=str(tmp_path),
+    )
+    assert hit_wt is not None
+    assert "wt_secret.py:1" in hit_wt[0]
+    assert secret not in hit_wt[0]
+
+
+def test_optional_value_flags_multi_refspec_push_case_insensitive_and_mnemonic_prefix(
+    tmp_path: Path,
+) -> None:
+    """Regression for Wave 1 MAJOR-3 & MINORS: ``-S``/``-u`` on commit,
+    ``--force-with-lease`` and multi-refspec ``git push origin main leaky``,
+    case-insensitive ``GIT`` executable, and ``diff.mnemonicPrefix=true``."""
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare")
+
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", "main")
+    # Enable mnemonicPrefix=true (replaces a/ and b/ with i/ and w/) to prove
+    # _run_git forces diff.mnemonicPrefix=false cleanly.
+    _git(repo, "config", "diff.mnemonicPrefix", "true")
+
+    secret = "f1e2d3c4b5a697887766554433221100aabbccdd"
+    # Track a file first, then modify it unstaged with a secret.
+    (repo / "cfg.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", "cfg.py")
+    _git(repo, "commit", "-m", "add cfg")
+    _git(repo, "push", "origin", "main")
+    (repo / "cfg.py").write_text(f'wandb_api_key = "{secret}"\n', encoding="utf-8")
+
+    # 1. ``git commit -S -a -m "signed"``: -S must NOT consume -a!
+    hit_signed = check_git_secret_leak('git commit -S -a -m "signed"', cwd=str(repo))
+    assert hit_signed is not None
+    assert "cfg.py:1" in hit_signed[0]
+    assert secret not in hit_signed[0]
+
+    # 2. ``git commit -u -a -m "u"``: -u must NOT consume -a!
+    hit_u = check_git_secret_leak('git commit -u -a -m "u"', cwd=str(repo))
+    assert hit_u is not None
+    assert "cfg.py:1" in hit_u[0]
+
+    # 3. Case-insensitive executable basename (``GIT``).
+    hit_upper = check_git_secret_leak('GIT commit -a -m "upper"', cwd=str(repo))
+    assert hit_upper is not None
+
+    # 4. Multi-refspec push & ``--force-with-lease``: put secret on branch ``leaky``
+    #    while checked out on clean ``main``.
+    _git(repo, "checkout", "-b", "leaky")
+    _git(repo, "add", "cfg.py")
+    _git(repo, "commit", "-m", "leaky commit")
+    _git(repo, "checkout", "main")
+
+    hit_fwl = check_git_secret_leak("git push --force-with-lease origin leaky", cwd=str(repo))
+    assert hit_fwl is not None
+    assert "cfg.py:1" in hit_fwl[0]
+    assert secret not in hit_fwl[0]
+
+    hit_multi = check_git_secret_leak("git push origin main leaky", cwd=str(repo))
+    assert hit_multi is not None
+    assert "cfg.py:1" in hit_multi[0]
+    assert secret not in hit_multi[0]

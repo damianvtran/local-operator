@@ -107,6 +107,37 @@ async def test_two_state_visual_oscillation_triggers_bounded_pivot_with_zero_pre
         for m in end_prog.messages
     )
 
+    # 4. A/B oscillation with a blinking 1-px vertical text caret inside the
+    #    content region: ``A_caret_on`` vs ``A_caret_off`` have distinct SHA-256
+    #    digests, yet perceptual similarity against ``_recent_visual_states``
+    #    collapses them to 2 states and triggers oscillation at step 8!
+    def _jittered_state(variant: int, caret_on: bool) -> list[ImageContent]:
+        img = Image.new("RGB", (640, 360), (240, 242, 246))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((40, 36, 600, 320), fill=(255, 255, 255), outline=(180, 186, 196))
+        x0 = 80 if variant == 0 else 280
+        color = (40, 90, 180) if variant == 0 else (180, 70, 50)
+        draw.rectangle((x0, 70, x0 + 180, 220), fill=color, outline=(10, 14, 22))
+        if caret_on:
+            draw.line((500, 245, 500, 261), fill=(20, 24, 32), width=1)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return [
+            ImageContent(
+                data=base64.b64encode(buf.getvalue()).decode("ascii"), mime_type="image/png"
+            )
+        ]
+
+    # Alternate A(on), B(on), A(off), B(off), A(on), B(on), A(off), B(off):
+    # 4 distinct SHA-256 digests, only 2 perceptual UI states!
+    imgs_jittered = [_jittered_state(i % 2, caret_on=((i // 2) % 2 == 0)) for i in range(8)]
+    _, _, _, end_jittered = await run_calls(calls_8, results=imgs_jittered)
+    assert end_jittered.error is None
+    assert any(
+        isinstance(m, Message) and m.text == VISUAL_OSCILLATION_PIVOT_PROMPT
+        for m in end_jittered.messages
+    )
+
 
 @pytest.mark.asyncio
 async def test_autonomous_strategic_checkpoint_fires_at_65_and_110_only_when_enabled() -> None:

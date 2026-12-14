@@ -38081,7 +38081,7 @@ class Session:
                             for block in swept[idx].content
                             if isinstance(block, TextContent)
                         )
-                        >= 8_000
+                        >= 2_000
                         for idx in stale_reads_for_ratio
                         if isinstance(idx, int) and 0 <= idx < len(swept)
                     )

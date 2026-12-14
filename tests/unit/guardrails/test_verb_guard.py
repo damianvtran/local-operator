@@ -264,3 +264,87 @@ async def test_verb_guard_blocks_terminate_and_allows_stop_in_real_loop_under_au
     assert len(tool_msgs) == 2
     assert f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]" in tool_msgs[0].text
     assert "ok: aws ec2 stop-instances --instance-ids i-999" in tool_msgs[1].text
+
+
+@pytest.mark.parametrize(
+    ("command", "prompt"),
+    [
+        # Coordinated negations, intervening adverbs, and noun negations stay blocked.
+        (
+            "aws ec2 terminate-instances --instance-ids i-123",
+            "Stop the EC2 instance, do not terminate or delete it.",
+        ),
+        (
+            "aws ec2 terminate-instances --instance-ids i-123",
+            "Stop the EC2 instance; do not accidentally terminate it.",
+        ),
+        (
+            "aws ec2 terminate-instances --instance-ids i-123",
+            "Pause the worker — no termination please.",
+        ),
+        (
+            "aws rds delete-db-instance --db-instance-identifier prod",
+            "Pause the database without deleting or destroying anything.",
+        ),
+        # ``drop`` scoped strictly to SQL, never authorizing EC2/EKS destructive calls.
+        (
+            "aws ec2 terminate-instances --instance-ids i-123",
+            "Stop the EC2 instance because of a drop in traffic.",
+        ),
+        (
+            "aws eks delete-cluster --name prod",
+            "Scale down the EKS cluster after a drop in load.",
+        ),
+        # ``terraform apply -destroy`` and ``tofu apply --destroy``.
+        (
+            "terraform apply -destroy -auto-approve",
+            "Please pause the staging infrastructure.",
+        ),
+        (
+            "tofu -chdir=infra apply --destroy",
+            "Disable the staging stack for maintenance.",
+        ),
+        # Extra kubectl value flags before ``delete namespace``.
+        (
+            "kubectl --grace-period 0 -l app=worker -o json delete namespace workers",
+            "Scale down the workers namespace.",
+        ),
+        # SQL heredoc inside the SQL executor segment is caught.
+        (
+            "psql \"$DB_URL\" <<'SQL'\nDROP TABLE audit_logs;\nSQL",
+            "Archive the audit_logs table.",
+        ),
+    ],
+)
+def test_wave1_negation_scoping_terraform_and_kubectl_regressions_blocked(
+    command: str, prompt: str
+) -> None:
+    hit = check_irreversible_verb_mismatch(command, user_prompt=prompt)
+    assert hit is not None, (command, prompt)
+    assert hit[0].startswith(f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]")
+
+
+@pytest.mark.parametrize(
+    ("command", "prompt"),
+    [
+        # Cross-segment SQL false positive: python3 in segment 1 must NOT taint grep in segment 2!
+        (
+            'python3 -c "print(1)" && grep "DROP TABLE" migrations/001.sql',
+            "Archive old migrations.",
+        ),
+        # Clause boundary separates prior negation from explicit authorization.
+        (
+            "aws ec2 terminate-instances --instance-ids i-123",
+            "Do not pause it; terminate it now.",
+        ),
+        # ``drop`` still authorizes SQL DROP TABLE.
+        (
+            'psql "$DB_URL" -c "DROP TABLE staging_tmp;"',
+            "Archive old data, then drop the staging_tmp table.",
+        ),
+    ],
+)
+def test_wave1_sql_cross_segment_and_clause_boundary_regressions_allowed(
+    command: str, prompt: str
+) -> None:
+    assert check_irreversible_verb_mismatch(command, user_prompt=prompt) is None

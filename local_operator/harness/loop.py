@@ -2174,6 +2174,11 @@ class _NoProgressGuard:
     _recent_visual_digests: deque[str] = field(
         default_factory=lambda: deque(maxlen=VISUAL_OSCILLATION_WINDOW)
     )
+    #: Bounded cache of up to ``VISUAL_OSCILLATION_MAX_STATES + 1`` unique
+    #: ``(canonical_digest, raw_bytes)`` frames seen in the current oscillation
+    #: window so A/B alternation with 1-px cursor or rendering jitter
+    #: deduplicates ``A1`` vs ``A2`` cleanly.
+    _recent_visual_states: list[tuple[str, bytes]] = field(default_factory=list)
     last_sleep_poll_sig: str | None = None
     sleep_poll_streak: int = 0
 
@@ -2271,7 +2276,31 @@ class _NoProgressGuard:
                 # transitions so a single one-way screen change (AAAA -> BBBB)
                 # or single open/close never triggers a false positive, and
                 # let ``visual_stagnation_warn`` own pure 1-state freezes.
-                self._recent_visual_digests.append(canonical_digest)
+                # Canonicalize against all unique states in the current
+                # oscillation window (bounded to <= 3 cached raw frames) so
+                # A/B oscillation with 1-px cursor/render jitter still collapses
+                # ``A1``/``A2`` and ``B1``/``B2`` into 2 distinct states.
+                osc_digest = canonical_digest
+                matched_cached = False
+                if self._recent_visual_states:
+                    from local_operator.imaging import (
+                        perceptual_screens_similar as _osc_similar,
+                    )
+
+                    for state_digest, state_raw in self._recent_visual_states:
+                        if osc_digest == state_digest:
+                            matched_cached = True
+                            break
+                        similar, _osc_mad = _osc_similar(state_raw, cur_raw)
+                        if similar:
+                            osc_digest = state_digest
+                            matched_cached = True
+                            break
+                if not matched_cached:
+                    self._recent_visual_states.append((osc_digest, cur_raw))
+                    if len(self._recent_visual_states) > VISUAL_OSCILLATION_MAX_STATES + 1:
+                        self._recent_visual_states.pop(0)
+                self._recent_visual_digests.append(osc_digest)
                 if len(self._recent_visual_digests) == VISUAL_OSCILLATION_WINDOW:
                     unique_states = len(set(self._recent_visual_digests))
                     if 1 < unique_states <= VISUAL_OSCILLATION_MAX_STATES:
@@ -2286,6 +2315,7 @@ class _NoProgressGuard:
                         if transitions >= VISUAL_OSCILLATION_MIN_TRANSITIONS:
                             batch.visual_oscillation_warn = True
                             self._recent_visual_digests.clear()
+                            self._recent_visual_states.clear()
             sleep_sigs = [_sleep_poll_signature(call) for call in calls]
             if (
                 sleep_sigs
@@ -2387,6 +2417,7 @@ class _NoProgressGuard:
         self.last_visual_raw = None
         self.visual_stagnation_streak = 0
         self._recent_visual_digests.clear()
+        self._recent_visual_states.clear()
         self.last_sleep_poll_sig = None
         self.sleep_poll_streak = 0
 

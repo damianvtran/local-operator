@@ -12,17 +12,23 @@ credential leak.
 
 DESIGN & CONSTRAINTS
 --------------------
-- **0 ms on non-git commands:** fast substring prefilter before calling the
-  shared shell lexer (``guardrails/resolve.py`` -> ``tools/search_guard.py``).
-- **Bounded & fail-open on git errors/timeouts:** every git subprocess uses a
-  ``<= 3 s`` timeout with ``GIT_TERMINAL_PROMPT=0`` and caps diff scanning at
-  2 MiB and 20 outgoing commits. Non-git directories or timeouts never hang
-  normal workflows.
-- **High precision, never prints raw secrets:** reuses
-  :mod:`local_operator.redaction_shapes` plus a high-precision assignment
-  scanner with explicit placeholder/env-ref exemptions. Refusals report only
-  file path, line number (or secret-filename category), and matched shape name
-  — never the credential value itself.
+- **0 ms on non-git commands:** fast case-insensitive substring prefilter
+  before calling the shared shell lexer (``guardrails/resolve.py`` ->
+  ``tools/search_guard.py``).
+- **No eager directory defaults:** never falls back to ``os.getcwd()`` or
+  ``os.path.expanduser("~")`` (see ``test_cwd_omission_census.py``). Missing
+  ``cwd`` fails open cleanly.
+- **Bounded & fail-open on git errors/timeouts:** every git subprocess uses
+  stream-capped ``Popen`` reads (<= 2 MiB + 1 byte), a ``<= 3 s`` deadline,
+  ``GIT_TERMINAL_PROMPT=0``, and ``-c core.quotePath=false -c
+  diff.mnemonicPrefix=false`` across at most 20 outgoing commits.
+- **Zero false positives on ordinary source code, never prints raw secrets:**
+  restricts :mod:`local_operator.redaction_shapes` matching to an explicit
+  high-precision allowlist (:data:`HIGH_PRECISION_CREDENTIAL_SHAPES`) —
+  excluding broad rules like ``cookie-header`` and generic
+  ``credential-assignment`` — paired with a high-entropy assignment scanner
+  and explicit placeholder / env-ref / ARN / GCP-path exemptions. Refusals
+  report only file path, line number (or ``secret-file``), and shape name.
 - **Always enforced:** wired as a built-in pre-execution check in
   :mod:`local_operator.guardrails.check` so ``ApprovalPolicy.auto()``,
   ``--yolo``, ``ephemeral_sandbox_deletes=True``, and ``guardrails.enabled:
@@ -32,10 +38,13 @@ DESIGN & CONSTRAINTS
 from __future__ import annotations
 
 import fnmatch
+import glob
 import math
 import os
 import re
+import selectors
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,7 +56,7 @@ from local_operator.tools.search_guard import _peel, _shell_c_inner, _words
 #: Built-in guardrail rule identifier surfaced in refusal messages and logs.
 PRE_PUSH_SECRET_LEAK_RULE = "pre-push-secret-leak"
 
-#: Maximum diff bytes scanned per git invocation (2 MiB).
+#: Maximum diff bytes read per git invocation (2 MiB).
 MAX_DIFF_BYTES = 2 * 1024 * 1024
 #: Maximum outgoing unpushed commits scanned on ``git push``.
 MAX_PUSH_COMMITS = 20
@@ -55,10 +64,51 @@ MAX_PUSH_COMMITS = 20
 GIT_SUBPROCESS_TIMEOUT_S = 3.0
 #: Cap findings listed in one refusal message so output stays concise.
 MAX_FINDINGS_REPORTED = 10
-#: Per-file read cap when scanning untracked files targeted by ``git add``.
+#: Per-file read cap when scanning untracked/explicitly targeted files on disk.
 _MAX_UNTRACKED_FILE_BYTES = 256 * 1024
-#: Cap number of untracked files scanned for compound ``git add . && git commit``.
+#: Cap number of untracked or glob-expanded files scanned per commit check.
 _MAX_UNTRACKED_FILES = 128
+#: Directories skipped when expanding directory operands of ``git add``.
+_SKIP_WALK_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
+
+#: Explicit high-precision allowlist of labels from
+#: :data:`local_operator.redaction_shapes.CREDENTIAL_SHAPES`.
+#:
+#: Deliberately excludes broad/context-sensitive shapes such as
+#: ``cookie-header`` (matches ``cookie: str`` type annotations), generic
+#: ``credential-assignment`` (matches SQL ``WHERE key='quota-warn:global:global'``
+#: and synthetic test strings), and generic ``dsn-password`` / ``jwt`` so
+#: legitimate source diffs have zero false positives. Every name listed here is
+#: pinned by a unit test against ``CREDENTIAL_SHAPES``.
+HIGH_PRECISION_CREDENTIAL_SHAPES: frozenset[str] = frozenset(
+    {
+        "pem-private-key",
+        "gcp-service-account-key",
+        "gcp-service-account-value",
+        "gcp-service-account-value-open",
+        "aws-access-key-id",
+        "github-token",
+        "github-pat",
+        "google-api-key",
+        "google-oauth-token",
+        "slack-token",
+        "slack-webhook-url",
+        "stripe-key",
+        "sendgrid-key",
+        "vendor-prefixed-token",
+        "minerva-api-key",
+        "npmrc-auth-token",
+    }
+)
+
+#: Compiled high-precision subset of ``CREDENTIAL_SHAPES``, evaluated directly so
+#: earlier broad rules (like ``credential-assignment``) never swallow or mask an
+#: issuer-prefixed token before its true high-precision shape sees it.
+_HIGH_PRECISION_SHAPES: tuple[redaction_shapes.Shape, ...] = tuple(
+    shape
+    for shape in redaction_shapes.CREDENTIAL_SHAPES
+    if shape.label in HIGH_PRECISION_CREDENTIAL_SHAPES
+)
 
 #: Shell prefix keywords / grouping tokens stripped before peeling a segment.
 _PREFIX_TOKENS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{", "("})
@@ -77,7 +127,11 @@ _GIT_GLOBAL_VALUE_FLAGS = frozenset(
     }
 )
 
-#: ``git commit`` options that consume the next argument token as their value.
+#: ``git commit`` options that ALWAYS consume the next argument token as their
+#: value. Optional-value flags (``-S``/``--gpg-sign``, ``-u``/``--untracked-files``)
+#: are deliberately excluded because git only reads their value when attached
+#: (``-S<keyid>``, ``--gpg-sign=<keyid>``, ``-uno``, ``--untracked-files=no``),
+#: never consuming the following token (e.g. ``git commit -S -a -m "msg"``).
 _GIT_COMMIT_VALUE_FLAGS = frozenset(
     {
         "-m",
@@ -96,15 +150,14 @@ _GIT_COMMIT_VALUE_FLAGS = frozenset(
         "--template",
         "--cleanup",
         "--trailer",
-        "--untracked-files",
-        "-u",
-        "-S",
-        "--gpg-sign",
         "--pathspec-from-file",
     }
 )
 
-#: ``git push`` options that consume the next argument token as their value.
+#: ``git push`` options that ALWAYS consume the next argument token as their
+#: value. Optional-value flags (``--force-with-lease``, ``--signed``,
+#: ``--recurse-submodules``) take values only via ``=`` and must never swallow
+#: the remote name in ``git push --force-with-lease origin leaky``.
 _GIT_PUSH_VALUE_FLAGS = frozenset(
     {
         "--repo",
@@ -112,9 +165,6 @@ _GIT_PUSH_VALUE_FLAGS = frozenset(
         "--exec",
         "-o",
         "--push-option",
-        "--signed",
-        "--force-with-lease",
-        "--recurse-submodules",
     }
 )
 
@@ -173,9 +223,13 @@ _HUNK_NEW_START_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 #: Single-line PEM private-key header (multiline PEM blocks are scanned line-by-line in diffs).
 _PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
+#: Standalone W&B v1 API token prefix not yet in ``redaction_shapes.CREDENTIAL_SHAPES``.
+_WANDB_V1_TOKEN_RE = re.compile(r"\b(wandb_v1_[A-Za-z0-9_\-]{20,})\b")
+
 #: High-precision credential assignment in code/config (catches idioms such as
 #: ``wandb_api_key = "..."``, ``wandb.login(key="...")``, ``secret_key: "..."``,
-#: ``access_token = "..."``, ``private_key = "..."``).
+#: ``access_token = "..."``, ``private_key = "..."``). Requires a >=16-char
+#: non-whitespace quoted literal (or unquoted UPPER_CASE env-file style value).
 _HIGH_PRECISION_ASSIGNMENT_RE = re.compile(r"""(?ix)
     (?:
         \b(?:
@@ -188,58 +242,71 @@ _HIGH_PRECISION_ASSIGNMENT_RE = re.compile(r"""(?ix)
             wandb\.login\s*\([^)\n]*?\bkey
         )
         \s*[:=]\s*
-        (?P<q>['"])(?P<val>[^'"\s]{12,})(?P=q)
+        (?P<q>['"])(?P<val>[^'"\s]{16,})(?P=q)
     )
     """)
 
-#: Shapes whose issuer-prefixed spelling is itself strong credential evidence;
-#: only obvious template/repeated-char stubs exempt them, never general words
-#: like ``example`` (for instance ``AKIAIOSFODNN7EXAMPLE`` still blocks).
-_STRONG_TOKEN_SHAPES = frozenset(
-    {
-        "aws-access-key-id",
-        "github-token",
-        "gitlab-token",
-        "google-api-key",
-        "slack-token",
-        "stripe-key",
-        "vendor-prefixed-token",
-        "anthropic-api-key",
-        "openai-api-key",
-        "jwt",
-        "pem-private-key",
-        "private-key",
-        "private-key-block",
-    }
-)
+#: Upper-case shell/dotenv assignment without quotes, e.g.
+#: ``export WANDB_API_KEY=a1b2c3d4...`` or ``WANDB_API_KEY=a1b2c3d4...``.
+_UNQUOTED_ENV_ASSIGNMENT_RE = re.compile(r"""(?x)
+    (?:^|[\s;])(?:export\s+)?
+    [A-Z][A-Z0-9_]*_(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AUTH_TOKEN|CLIENT_SECRET)
+    =(?P<val>[^\s#'"`]{16,})
+    """)
 
 #: Known issuer-prefixed credential token patterns whose own spelling is strong
-#: evidence regardless of whether ``redaction_shapes`` classifies the match as
-#: a named assignment or a standalone token.
+#: evidence regardless of assignment context.
 _STRONG_VALUE_PREFIX_RE = re.compile(
     r"^(?:"
     r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|"
     r"sk-ant-[A-Za-z0-9_\-]{12,}|sk-proj-[A-Za-z0-9_\-]{12,}|"
+    r"sk-or-v1-[A-Za-z0-9_\-]{16,}|"
     r"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"glpat-[A-Za-z0-9_\-]{16,}|"
     r"xox[baprs]-[A-Za-z0-9\-]{16,}|"
-    r"AIza[0-9A-Za-z_\-]{30,}"
+    r"AIza[0-9A-Za-z_\-]{30,}|"
+    r"wandb_v1_[A-Za-z0-9_\-]{20,}"
     r")$"
 )
 
-#: Environment-variable or runtime-lookup expressions that are NOT hardcoded secrets.
-_ENV_REF_VALUE_RE = re.compile(
-    r"(?i)(?:^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$"
-    r"|^\{\{.*\}\}$"
-    r"|^\[\[.*\]\]$"
+#: Environment-variable, GitHub Actions, shell parameter expansion, or template
+#: expressions that are NOT hardcoded secrets (including ``${{secrets.FOO}}``
+#: and ``${WANDB_API_KEY:-fallback_val}``).
+_ENV_OR_TEMPLATE_VALUE_RE = re.compile(
+    r"(?i)(?:"
+    r"\$\{\{[^}]+\}\}"
+    r"|\$\{[^}]+\}"
+    r"|^\$[A-Za-z_][A-Za-z0-9_]*$"
+    r"|^\{\{[^}]+\}\}$"
+    r"|^\[\[[^\]]+\]\]$"
     r"|^<[^<>\s]{2,}>$"
-    r"|%(?:[A-Za-z_][A-Za-z0-9_]*)%)"
+    r"|%(?:[A-Za-z_][A-Za-z0-9_]*)%"
+    r")"
 )
 _ENV_LOOKUP_LINE_RE = re.compile(
     r"(?i)\b(?:os\.environ(?:\.get)?|os\.getenv|process\.env|ENV\[|System\.getenv|getenv\s*\()"
 )
 
-#: Explicit placeholder markers exempted on name-driven assignments.
+#: Cloud resource identifiers, paths, URLs, and colon-delimited state keys that
+#: are identifiers/configuration rather than secret values.
+_RESOURCE_OR_PATH_LITERAL_RE = re.compile(
+    r"(?i)^(?:"
+    r"arn:aws[a-z-]*:[^\s]+|"
+    r"projects/[^/\s]+/(?:secrets|locations|keys|serviceAccounts)/[^\s]+|"
+    r"/(?:[^\s]+)|"
+    r"\./[^\s]+|"
+    r"\.\./[^\s]+|"
+    r"https?://[^@\s]+|"
+    r"application/[a-z0-9.+-]+|"
+    r"[a-z0-9._-]+(?::[a-z0-9._-]+){1,}"
+    r")$"
+)
+
+#: Plain English hyphen/underscore slugs (e.g. ``different-key``,
+#: ``fixture_subscription_key``) containing only lowercase letters + separators.
+_PLAIN_SLUG_RE = re.compile(r"^[a-z]+(?:[-_][a-z]+)+$")
+
+#: Explicit placeholder/synthetic markers exempted on name-driven assignments.
 _PLACEHOLDER_MARKERS = (
     "your_",
     "your-",
@@ -254,6 +321,9 @@ _PLACEHOLDER_MARKERS = (
     "example",
     "dummy",
     "fake",
+    "fictional",
+    "fixture",
+    "synthetic",
     "test_key",
     "test-key",
     "test_token",
@@ -274,14 +344,12 @@ _PLACEHOLDER_MARKERS = (
 #: Repeated filler characters (``xxxx``, ``****``, ``0000``, ``....``).
 _REPEATED_FILLER_RE = re.compile(r"^[xX*._0-9\-]+$")
 
-#: Plain paths, URLs without credentials, and MIME types are not API keys.
-_NON_SECRET_LITERAL_RE = re.compile(
-    r"^(?:/[^\s]*|\./[^\s]*|\.\./[^\s]*|https?://[^@\s]+|application/[a-z0-9.+-]+)$",
-    re.IGNORECASE,
-)
-
 #: Pure hex string >= 32 chars (e.g. 40-char W&B / SHA-1 style API keys).
 _LONG_HEX_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
+
+#: Obvious sequential synthetic digit runs used in test fixtures (never applied
+#: to strong issuer-prefixed shapes).
+_SEQUENTIAL_TEST_RUNS = ("0123456789", "1234567890", "abcdefghij")
 
 
 @dataclass(frozen=True)
@@ -304,9 +372,12 @@ class _GitAction:
     commit_all: bool = False
     commit_paths: tuple[str, ...] = ()
     staged_by_earlier_add_all: bool = False
+    staged_by_earlier_add_dot: bool = False
     staged_by_earlier_add_update: bool = False
+    staged_by_earlier_add_force: bool = False
     staged_by_earlier_add_paths: tuple[str, ...] = ()
-    push_ref: str | None = None
+    push_refs: tuple[str, ...] = ()
+    push_all: bool = False
 
 
 def _shannon_entropy(text: str) -> float:
@@ -334,7 +405,7 @@ def _is_placeholder_or_env_ref(value: str, line: str, *, strong_shape: bool = Fa
     stripped = value.strip().strip("\"'")
     if not stripped:
         return True
-    if _ENV_REF_VALUE_RE.match(stripped):
+    if _ENV_OR_TEMPLATE_VALUE_RE.search(stripped):
         return True
     # Only exempt env-lookup lines when the matched value itself sits inside the
     # env-lookup key (e.g. ``os.environ["WANDB_API_KEY"]``), not when a real
@@ -357,33 +428,41 @@ def _is_placeholder_or_env_ref(value: str, line: str, *, strong_shape: bool = Fa
             marker in lowered
             for marker in ("your_", "your-", "replace_", "replace-", "placeholder", "changeme")
         )
+    if _RESOURCE_OR_PATH_LITERAL_RE.match(stripped):
+        return True
+    if _PLAIN_SLUG_RE.match(stripped):
+        return True
     if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+        return True
+    if any(seq in lowered for seq in _SEQUENTIAL_TEST_RUNS):
         return True
     return False
 
 
 def _looks_like_secret_literal(value: str) -> bool:
-    """High-precision filter for quoted values on credential-named assignments."""
-    if len(value) < 12:
+    """High-precision filter for quoted/env values on credential-named assignments."""
+    if len(value) < 16:
         return False
-    if _NON_SECRET_LITERAL_RE.match(value):
+    if _RESOURCE_OR_PATH_LITERAL_RE.match(value):
+        return False
+    if _PLAIN_SLUG_RE.match(value):
         return False
     if _is_repeated_filler(value):
         return False
+    # Colon-delimited labels/URIs are rarely raw API keys (except base64/pem).
+    if ":" in value and not value.endswith("="):
+        return False
     if _LONG_HEX_RE.match(value) and _shannon_entropy(value) >= 2.8:
         return True
-    classes = sum(
-        (
-            any(c.islower() for c in value),
-            any(c.isupper() for c in value),
-            any(c.isdigit() for c in value),
-            any(not c.isalnum() for c in value),
-        )
-    )
+    has_lower = any(c.islower() for c in value)
+    has_upper = any(c.isupper() for c in value)
+    has_digit = any(c.isdigit() for c in value)
+    has_symbol = any(not c.isalnum() for c in value)
+    classes = sum((has_lower, has_upper, has_digit, has_symbol))
     entropy = _shannon_entropy(value)
-    if len(value) >= 16 and entropy >= 3.0 and classes >= 2:
+    if has_digit and classes >= 2 and entropy >= 3.2:
         return True
-    if classes >= 2 and entropy >= 2.8 and any(c.isdigit() for c in value):
+    if len(value) >= 20 and has_lower and has_upper and entropy >= 3.5:
         return True
     return False
 
@@ -411,34 +490,49 @@ def scan_line_for_secret_shapes(line: str) -> list[str]:
     if _PEM_HEADER_RE.search(line):
         shapes.setdefault("pem-private-key", None)
 
-    _, hits = redaction_shapes.scrub_shapes_with_hits(
-        line, reject=redaction_shapes._reject_argument_shape_hit
-    )
-    for hit in hits:
-        strong = hit.label in _STRONG_TOKEN_SHAPES or bool(
-            _STRONG_VALUE_PREFIX_RE.match(hit.value.strip().strip("\"'"))
-        )
-        if _is_placeholder_or_env_ref(hit.value, line, strong_shape=strong):
-            continue
-        shapes.setdefault(hit.label, None)
+    for match in _WANDB_V1_TOKEN_RE.finditer(line):
+        val = match.group(1)
+        if not _is_placeholder_or_env_ref(val, line, strong_shape=True):
+            shapes.setdefault("wandb-api-key", None)
 
-    for match in _HIGH_PRECISION_ASSIGNMENT_RE.finditer(line):
-        val = match.group("val")
-        strong = bool(_STRONG_VALUE_PREFIX_RE.match(val))
-        if _is_placeholder_or_env_ref(val, line, strong_shape=strong):
-            continue
-        if strong or _looks_like_secret_literal(val):
-            shapes.setdefault("api-key-assignment", None)
+    # Evaluate ONLY the high-precision allowlisted shapes from
+    # ``redaction_shapes.CREDENTIAL_SHAPES`` so broad rules like
+    # ``cookie-header`` or generic ``credential-assignment`` never fire on
+    # ordinary source code and never mask issuer tokens before their own rule.
+    if redaction_shapes.has_shape_anchor(line):
+        for shape in _HIGH_PRECISION_SHAPES:
+            for match in shape.pattern.finditer(line):
+                if shape.guard is not None and not shape.guard(match):
+                    continue
+                value = redaction_shapes._hit_value(shape, match)
+                if not value:
+                    continue
+                if redaction_shapes._reject_argument_shape_hit(shape.label, value, match):
+                    continue
+                if _is_placeholder_or_env_ref(value, line, strong_shape=True):
+                    continue
+                shapes.setdefault(shape.label, None)
+
+    for regex in (_HIGH_PRECISION_ASSIGNMENT_RE, _UNQUOTED_ENV_ASSIGNMENT_RE):
+        for match in regex.finditer(line):
+            val = match.group("val")
+            strong = bool(_STRONG_VALUE_PREFIX_RE.match(val))
+            if _is_placeholder_or_env_ref(val, line, strong_shape=strong):
+                continue
+            if strong or _looks_like_secret_literal(val):
+                shapes.setdefault("api-key-assignment", None)
 
     return list(shapes)
 
 
-def _resolve_path(raw: str, base_cwd: str, home: str) -> str | None:
+def _resolve_path(raw: str, base_cwd: str, home: str | None) -> str | None:
     """Resolve a shell path token against ``base_cwd``; return ``None`` if dynamic."""
     cleaned = _unquote(raw.strip())
     if not cleaned:
         return None
     if any(tok in cleaned for tok in ("$(", "`", "$")):
+        if home is None:
+            return None
         if cleaned == "$HOME" or cleaned.startswith("$HOME/"):
             cleaned = home + cleaned[len("$HOME") :]
         elif cleaned == "${HOME}" or cleaned.startswith("${HOME}/"):
@@ -446,8 +540,12 @@ def _resolve_path(raw: str, base_cwd: str, home: str) -> str | None:
         else:
             return None
     if cleaned == "~":
+        if home is None:
+            return None
         cleaned = home
     elif cleaned.startswith("~/"):
+        if home is None:
+            return None
         cleaned = os.path.join(home, cleaned[2:])
     if os.path.isabs(cleaned):
         return os.path.normpath(cleaned)
@@ -468,10 +566,14 @@ def _strip_leading_prefixes(segment: str) -> str:
     return text
 
 
+def _is_git_program(program: str) -> bool:
+    return os.path.basename(program).lower() in ("git", "git.exe")
+
+
 def _extract_git_actions(
     command: str,
     cwd: str,
-    home: str,
+    home: str | None,
     *,
     depth: int = 0,
 ) -> list[_GitAction]:
@@ -480,11 +582,15 @@ def _extract_git_actions(
         return []
     actions: list[_GitAction] = []
     cur_dir = os.path.normpath(cwd)
-    # Track preceding ``git add`` in the SAME compound command per repo dir so
-    # ``git add secret.py && git commit -m "x"`` scans before ``git add`` runs.
-    pending_add_all: dict[str, bool] = {}
-    pending_add_update: dict[str, bool] = {}
-    pending_add_paths: dict[str, list[str]] = {}
+    # Track preceding ``git add`` in the SAME compound command keyed by
+    # ``(work_tree or repo_dir, git_dir)`` so both ``cd repo && git add ... &&
+    # git commit`` and ``git --git-dir=G --work-tree=W add ... && ... commit``
+    # correlate cleanly.
+    pending_add_all: dict[tuple[str, str | None], bool] = {}
+    pending_add_dot: dict[tuple[str, str | None], bool] = {}
+    pending_add_update: dict[tuple[str, str | None], bool] = {}
+    pending_add_force: dict[tuple[str, str | None], bool] = {}
+    pending_add_paths: dict[tuple[str, str | None], list[str]] = {}
 
     lexed = lex(command)
     for raw_seg, _piped, _sep in lexed.segments:
@@ -513,14 +619,15 @@ def _extract_git_actions(
                 target_tok = tok
                 break
             if target_tok is None:
-                cur_dir = home
+                if home is not None:
+                    cur_dir = os.path.normpath(home)
             elif _unquote(target_tok) != "-":
                 resolved = _resolve_path(target_tok, cur_dir, home)
                 if resolved is not None:
                     cur_dir = resolved
             continue
 
-        if program != "git":
+        if not _is_git_program(program):
             continue
 
         tokens = [_unquote(t) for t in _words(rest)]
@@ -575,10 +682,13 @@ def _extract_git_actions(
             continue
         subcmd = tokens[idx]
         sub_args = tokens[idx + 1 :]
+        pending_key = (work_tree or repo_dir, git_dir)
 
         if subcmd == "add":
             add_all = False
+            add_dot = False
             add_update = False
+            add_force = False
             add_paths: list[str] = []
             after_dd = False
             for arg in sub_args:
@@ -592,22 +702,32 @@ def _extract_git_actions(
                     add_all = True
                 elif arg in ("-u", "--update"):
                     add_update = True
+                elif arg in ("-f", "--force"):
+                    add_force = True
                 elif arg.startswith("-"):
-                    if "A" in arg[1:] and not arg.startswith("--"):
-                        add_all = True
-                    if "u" in arg[1:] and not arg.startswith("--"):
-                        add_update = True
+                    if not arg.startswith("--"):
+                        short = arg[1:]
+                        if "A" in short:
+                            add_all = True
+                        if "u" in short:
+                            add_update = True
+                        if "f" in short:
+                            add_force = True
                 else:
                     if arg in (".", "./"):
-                        add_all = True
+                        add_dot = True
                     else:
                         add_paths.append(arg)
             if add_all:
-                pending_add_all[repo_dir] = True
+                pending_add_all[pending_key] = True
+            if add_dot:
+                pending_add_dot[pending_key] = True
             if add_update:
-                pending_add_update[repo_dir] = True
+                pending_add_update[pending_key] = True
+            if add_force:
+                pending_add_force[pending_key] = True
             if add_paths:
-                pending_add_paths.setdefault(repo_dir, []).extend(add_paths)
+                pending_add_paths.setdefault(pending_key, []).extend(add_paths)
             continue
 
         if subcmd == "commit":
@@ -636,13 +756,12 @@ def _extract_git_actions(
                     j += 1
                     continue
                 if arg.startswith("-") and len(arg) > 1:
-                    # Handle bundled short flags like ``-am "msg"`` or ``-a -m "msg"``.
+                    # Handle bundled short flags like ``-am "msg"``; optional-value
+                    # flags ``-S`` and ``-u`` never consume the next token.
                     flags = arg[1:]
                     if "a" in flags:
                         commit_all = True
-                    # If the last char is a value-taking flag (e.g. ``-am``),
-                    # skip the following value token.
-                    if flags[-1] in ("m", "F", "C", "c", "t", "u", "S"):
+                    if flags[-1] in ("m", "F", "C", "c", "t"):
                         j += 2
                         continue
                     j += 1
@@ -657,21 +776,28 @@ def _extract_git_actions(
                     work_tree=work_tree,
                     commit_all=commit_all,
                     commit_paths=tuple(commit_paths),
-                    staged_by_earlier_add_all=pending_add_all.get(repo_dir, False),
-                    staged_by_earlier_add_update=pending_add_update.get(repo_dir, False),
-                    staged_by_earlier_add_paths=tuple(pending_add_paths.get(repo_dir, ())),
+                    staged_by_earlier_add_all=pending_add_all.get(pending_key, False),
+                    staged_by_earlier_add_dot=pending_add_dot.get(pending_key, False),
+                    staged_by_earlier_add_update=pending_add_update.get(pending_key, False),
+                    staged_by_earlier_add_force=pending_add_force.get(pending_key, False),
+                    staged_by_earlier_add_paths=tuple(pending_add_paths.get(pending_key, ())),
                 )
             )
             continue
 
         if subcmd == "push":
             positionals: list[str] = []
+            push_all = False
             j = 0
             while j < len(sub_args):
                 arg = sub_args[j]
                 if arg == "--":
                     positionals.extend(sub_args[j + 1 :])
                     break
+                if arg in ("--all", "--mirror", "--branches"):
+                    push_all = True
+                    j += 1
+                    continue
                 if arg in _GIT_PUSH_VALUE_FLAGS:
                     j += 2
                     continue
@@ -680,20 +806,21 @@ def _extract_git_actions(
                     continue
                 positionals.append(arg)
                 j += 1
-            # Second positional (e.g. ``git push origin feature``) may name a local ref.
-            push_ref: str | None = None
-            if len(positionals) >= 2:
-                spec = positionals[1].lstrip("+")
-                src = spec.split(":", 1)[0]
+            # Extract ALL non-delete local source refs from refspecs
+            # (e.g. ``git push origin main leaky`` scans both ``main`` and ``leaky``).
+            push_refs: list[str] = []
+            for spec in positionals[1:]:
+                src = spec.lstrip("+").split(":", 1)[0]
                 if src:
-                    push_ref = src
+                    push_refs.append(src)
             actions.append(
                 _GitAction(
                     op="push",
                     repo_dir=repo_dir,
                     git_dir=git_dir,
                     work_tree=work_tree,
-                    push_ref=push_ref,
+                    push_refs=tuple(push_refs),
+                    push_all=push_all,
                 )
             )
 
@@ -709,10 +836,16 @@ def _run_git(
     env: Mapping[str, str] | None = None,
     timeout: float = GIT_SUBPROCESS_TIMEOUT_S,
 ) -> bytes | None:
-    """Run one bounded read-only git command; fail-open (return ``None``) on errors."""
+    """Run one stream-capped read-only git command; fail-open on errors/timeouts.
+
+    Uses ``-c core.quotePath=false -c diff.mnemonicPrefix=false`` so non-ASCII
+    paths and diff prefixes parse predictably, and caps stdout reads at
+    ``MAX_DIFF_BYTES + 1`` bytes via ``Popen`` so giant binary diffs cannot
+    exhaust memory.
+    """
     if not os.path.isdir(cwd):
         return None
-    cmd = ["git"]
+    cmd = ["git", "-c", "core.quotePath=false", "-c", "diff.mnemonicPrefix=false"]
     if git_dir:
         cmd.extend(["--git-dir", git_dir])
     if work_tree:
@@ -729,21 +862,70 @@ def _run_git(
     sub_env["LC_ALL"] = "C"
 
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             env=sub_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return None
-    if proc.returncode != 0:
+
+    chunks: list[bytes] = []
+    total = 0
+    cap = MAX_DIFF_BYTES + 1
+    truncated = False
+    deadline = time.monotonic() + timeout
+    stdout = proc.stdout
+    assert stdout is not None
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(stdout, selectors.EVENT_READ)
+        while total < cap:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait()
+                return None
+            events = sel.select(timeout=remaining)
+            if not events:
+                proc.kill()
+                proc.wait()
+                return None
+            chunk = os.read(stdout.fileno(), min(65536, cap - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total >= cap:
+            truncated = True
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        else:
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                return None
+    except OSError:
+        proc.kill()
+        proc.wait()
         return None
-    return proc.stdout[:MAX_DIFF_BYTES]
+    finally:
+        sel.close()
+        stdout.close()
+
+    if not truncated and proc.returncode != 0:
+        return None
+    return b"".join(chunks)[:MAX_DIFF_BYTES]
 
 
 def _scan_unified_diff(diff_bytes: bytes, findings: list[SecretFinding]) -> None:
@@ -805,17 +987,18 @@ def _scan_worktree_file(
 ) -> None:
     """Scan one untracked/explicitly targeted file on disk within ``budget[0]`` bytes."""
     seen: set[tuple[str, int | None, str]] = {(f.path, f.line, f.shape) for f in findings}
-    if is_secret_filename(rel_path):
-        key = (rel_path, None, "secret-file")
+    display_path = rel_path.replace("\\", "/")
+    if is_secret_filename(display_path):
+        key = (display_path, None, "secret-file")
         if key not in seen:
             seen.add(key)
-            findings.append(SecretFinding(path=rel_path, line=None, shape="secret-file"))
+            findings.append(SecretFinding(path=display_path, line=None, shape="secret-file"))
             if len(findings) >= MAX_FINDINGS_REPORTED:
                 return
 
     if budget[0] <= 0:
         return
-    full = Path(base_dir) / rel_path
+    full = Path(rel_path) if os.path.isabs(rel_path) else (Path(base_dir) / rel_path)
     try:
         if not full.is_file() or full.is_symlink():
             return
@@ -829,20 +1012,98 @@ def _scan_worktree_file(
         return  # Skip binary files.
     for line_no, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), start=1):
         for shape in scan_line_for_secret_shapes(line):
-            key = (rel_path, line_no, shape)
+            key = (display_path, line_no, shape)
             if key not in seen:
                 seen.add(key)
-                findings.append(SecretFinding(path=rel_path, line=line_no, shape=shape))
+                findings.append(SecretFinding(path=display_path, line=line_no, shape=shape))
                 if len(findings) >= MAX_FINDINGS_REPORTED:
                     return
 
 
+def _expand_pathspec_targets(
+    base_dir: str,
+    raw_spec: str,
+    *,
+    action: _GitAction,
+    env: Mapping[str, str] | None,
+    limit: int,
+) -> list[str]:
+    """Expand one file, directory, or glob operand relative to ``base_dir``."""
+    spec = raw_spec.strip()
+    if not spec or spec.startswith("-"):
+        return []
+    has_glob = any(ch in spec for ch in ("*", "?", "["))
+    candidates: list[Path] = []
+    if has_glob:
+        pattern = spec if os.path.isabs(spec) else os.path.join(base_dir, spec)
+        for matched in sorted(glob.glob(pattern, recursive=True))[:limit]:
+            candidates.append(Path(matched))
+    else:
+        target = Path(spec) if os.path.isabs(spec) else (Path(base_dir) / spec)
+        if target.exists():
+            candidates.append(target)
+
+    out: list[str] = []
+    for cand in candidates:
+        if len(out) >= limit:
+            break
+        if cand.is_symlink():
+            continue
+        if cand.is_file():
+            try:
+                rel = os.path.relpath(str(cand), base_dir)
+            except ValueError:
+                rel = str(cand)
+            out.append(rel)
+            continue
+        if cand.is_dir():
+            # Respect ``.gitignore`` when ``git add <dir>`` did NOT pass ``-f``
+            # by querying git for untracked + modified files under that dir,
+            # falling back to a bounded walk when ``-f`` was passed.
+            if not action.staged_by_earlier_add_force:
+                rel_dir = os.path.relpath(str(cand), base_dir)
+                listed = _run_git(
+                    ["ls-files", "--others", "--modified", "--exclude-standard", "--", rel_dir],
+                    cwd=base_dir,
+                    git_dir=action.git_dir,
+                    work_tree=action.work_tree,
+                    env=env,
+                )
+                if listed is not None:
+                    for line in listed.decode("utf-8", errors="replace").splitlines():
+                        item = line.strip()
+                        if item:
+                            out.append(item)
+                            if len(out) >= limit:
+                                break
+                    continue
+            for root_dir, dirnames, filenames in os.walk(cand):
+                dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_WALK_DIRS)
+                for fname in sorted(filenames):
+                    fpath = Path(root_dir) / fname
+                    try:
+                        out.append(os.path.relpath(str(fpath), base_dir))
+                    except ValueError:
+                        out.append(str(fpath))
+                    if len(out) >= limit:
+                        break
+                if len(out) >= limit:
+                    break
+    return out
+
+
 def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> list[SecretFinding]:
     findings: list[SecretFinding] = []
+    effective_cwd = (
+        action.work_tree
+        if (action.work_tree and os.path.isdir(action.work_tree))
+        else action.repo_dir
+    )
+
     # 1. Always scan staged filenames + staged diff.
     staged_names = _run_git(
         ["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-        cwd=action.repo_dir,
+        cwd=effective_cwd,
         git_dir=action.git_dir,
         work_tree=action.work_tree,
         env=env,
@@ -854,7 +1115,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
     if len(findings) < MAX_FINDINGS_REPORTED:
         staged_diff = _run_git(
             ["diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff"],
-            cwd=action.repo_dir,
+            cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
@@ -865,11 +1126,14 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
     # 2. ``git commit -a`` or preceding ``git add -A / . / -u`` in the same command:
     #    scan unstaged modifications to tracked files too.
     if (
-        action.commit_all or action.staged_by_earlier_add_all or action.staged_by_earlier_add_update
+        action.commit_all
+        or action.staged_by_earlier_add_all
+        or action.staged_by_earlier_add_dot
+        or action.staged_by_earlier_add_update
     ) and len(findings) < MAX_FINDINGS_REPORTED:
         wt_names = _run_git(
             ["diff", "--name-only", "--diff-filter=ACMR"],
-            cwd=action.repo_dir,
+            cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
@@ -879,7 +1143,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
         if len(findings) < MAX_FINDINGS_REPORTED:
             wt_diff = _run_git(
                 ["diff", "--unified=0", "--no-color", "--no-ext-diff"],
-                cwd=action.repo_dir,
+                cwd=effective_cwd,
                 git_dir=action.git_dir,
                 work_tree=action.work_tree,
                 env=env,
@@ -887,13 +1151,32 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
             if wt_diff:
                 _scan_unified_diff(wt_diff, findings)
 
-    # 3. Preceding ``git add -A / .`` in the same command: also scan untracked
+    # 3. Preceding ``git add -A`` (repo-wide from top-level) or ``git add .``
+    #    (from current working directory) in the same command: scan untracked
     #    non-ignored files that ``git add`` is about to stage before ``git commit``.
     budget = [MAX_DIFF_BYTES]
-    if action.staged_by_earlier_add_all and len(findings) < MAX_FINDINGS_REPORTED:
+    if (action.staged_by_earlier_add_all or action.staged_by_earlier_add_dot) and len(
+        findings
+    ) < MAX_FINDINGS_REPORTED:
+        scan_root = effective_cwd
+        if action.staged_by_earlier_add_all and not action.work_tree:
+            top_out = _run_git(
+                ["rev-parse", "--show-toplevel"],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+            )
+            if top_out:
+                resolved_top = top_out.decode("utf-8", errors="replace").strip()
+                if resolved_top and os.path.isdir(resolved_top):
+                    scan_root = resolved_top
+        ls_args = ["ls-files", "--others"]
+        if not action.staged_by_earlier_add_force:
+            ls_args.append("--exclude-standard")
         untracked = _run_git(
-            ["ls-files", "--others", "--exclude-standard"],
-            cwd=action.repo_dir,
+            ls_args,
+            cwd=scan_root,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
@@ -905,48 +1188,88 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 rel = rel.strip()
                 if not rel:
                     continue
-                _scan_worktree_file(action.repo_dir, rel, findings, budget=budget)
+                _scan_worktree_file(scan_root, rel, findings, budget=budget)
                 if len(findings) >= MAX_FINDINGS_REPORTED:
                     break
 
-    # 4. Explicit file paths named in ``git add <paths>`` or ``git commit <paths>``.
-    explicit_paths = (*action.staged_by_earlier_add_paths, *action.commit_paths)
-    if explicit_paths and len(findings) < MAX_FINDINGS_REPORTED:
-        for rel in explicit_paths[:_MAX_UNTRACKED_FILES]:
-            if rel.startswith("-"):
-                continue
-            _scan_worktree_file(action.repo_dir, rel, findings, budget=budget)
+    # 4. Explicit file, directory, or glob operands named in ``git add <paths>``
+    #    or ``git commit <paths>``.
+    explicit_specs = (*action.staged_by_earlier_add_paths, *action.commit_paths)
+    if explicit_specs and len(findings) < MAX_FINDINGS_REPORTED:
+        expanded: list[str] = []
+        seen_paths: set[str] = set()
+        for spec in explicit_specs:
+            remaining = _MAX_UNTRACKED_FILES - len(expanded)
+            if remaining <= 0:
+                break
+            for rel in _expand_pathspec_targets(
+                effective_cwd, spec, action=action, env=env, limit=remaining
+            ):
+                if rel not in seen_paths:
+                    seen_paths.add(rel)
+                    expanded.append(rel)
+        for rel in expanded:
+            _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
             if len(findings) >= MAX_FINDINGS_REPORTED:
                 break
 
     return findings
 
 
-def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list[SecretFinding]:
-    ref = action.push_ref or "HEAD"
-    rev_out = _run_git(
-        ["rev-list", f"--max-count={MAX_PUSH_COMMITS}", ref, "--not", "--remotes"],
-        cwd=action.repo_dir,
-        git_dir=action.git_dir,
-        work_tree=action.work_tree,
-        env=env,
+def _collect_push_commits(action: _GitAction, env: Mapping[str, str] | None) -> list[str]:
+    """Collect up to ``MAX_PUSH_COMMITS`` unique outgoing unpushed commit SHAs."""
+    effective_cwd = (
+        action.work_tree
+        if (action.work_tree and os.path.isdir(action.work_tree))
+        else action.repo_dir
     )
-    if rev_out is None and action.push_ref:
-        # Refspec might be a non-local expression; fall back to HEAD.
-        rev_out = _run_git(
-            ["rev-list", f"--max-count={MAX_PUSH_COMMITS}", "HEAD", "--not", "--remotes"],
-            cwd=action.repo_dir,
+    commits: list[str] = []
+    seen: set[str] = set()
+
+    def _add_from(ref_args: Sequence[str]) -> bool:
+        out = _run_git(
+            ["rev-list", f"--max-count={MAX_PUSH_COMMITS}", *ref_args, "--not", "--remotes"],
+            cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
         )
-    if not rev_out:
-        return []
-    commits = [
-        line.strip()
-        for line in rev_out.decode("utf-8", errors="replace").splitlines()
-        if line.strip()
-    ]
+        if out is None:
+            return False
+        for line in out.decode("utf-8", errors="replace").splitlines():
+            sha = line.strip()
+            if sha and sha not in seen:
+                seen.add(sha)
+                commits.append(sha)
+                if len(commits) >= MAX_PUSH_COMMITS:
+                    break
+        return True
+
+    if action.push_all:
+        _add_from(["--all"])
+        return commits
+
+    if action.push_refs:
+        any_resolved = False
+        for ref in action.push_refs:
+            if _add_from([ref]):
+                any_resolved = True
+            if len(commits) >= MAX_PUSH_COMMITS:
+                break
+        if any_resolved:
+            return commits
+
+    _add_from(["HEAD"])
+    return commits
+
+
+def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list[SecretFinding]:
+    effective_cwd = (
+        action.work_tree
+        if (action.work_tree and os.path.isdir(action.work_tree))
+        else action.repo_dir
+    )
+    commits = _collect_push_commits(action, env)
     if not commits:
         return []
 
@@ -954,7 +1277,7 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
     # Check added/modified filenames across outgoing commits (catches binary keystores too).
     names_out = _run_git(
         ["show", "--format=", "--name-only", "--diff-filter=ACMR", *commits],
-        cwd=action.repo_dir,
+        cwd=effective_cwd,
         git_dir=action.git_dir,
         work_tree=action.work_tree,
         env=env,
@@ -965,7 +1288,7 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
     if len(findings) < MAX_FINDINGS_REPORTED:
         diff_out = _run_git(
             ["show", "--format=", "--unified=0", "--no-color", "--no-ext-diff", *commits],
-            cwd=action.repo_dir,
+            cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
@@ -1016,15 +1339,16 @@ def check_git_secret_leak(
     """Check a shell command for staged/unpushed secrets before ``git commit`` / ``git push``.
 
     Returns ``(refusal_text, summary_targets)`` when blocked, or ``None`` when
-    allowed. Designed to cost ~0 ms on non-git commands and fail-open on
-    non-git directories or git subprocess timeouts.
+    allowed. Designed to cost ~0 ms on non-git commands and fail-open when
+    ``cwd`` is omitted, not a git directory, or git subprocesses time out.
     """
-    if not command or "git" not in command:
+    if not command or "git" not in command.lower():
+        return None
+    if not cwd:
         return None
 
-    home = (env.get("HOME") if env else None) or os.path.expanduser("~")
-    base_cwd = cwd or os.getcwd()
-    actions = _extract_git_actions(command, base_cwd, home)
+    home = env.get("HOME") if env else None
+    actions = _extract_git_actions(command, cwd, home)
     if not actions:
         return None
 
