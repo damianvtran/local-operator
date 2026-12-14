@@ -88,6 +88,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
 from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
@@ -1383,6 +1384,13 @@ _PERCEPTUAL_THUMB_CACHE_MAX_ENTRIES = 2048
 _CLOCK_MASKED_DIGEST_CACHE: OrderedDict[tuple[str, float, float], str] = OrderedDict()
 _CLOCK_MASKED_DIGEST_CACHE_MAX_ENTRIES = 2048
 
+#: Bounded LRU cache for :func:`is_clock_only_screen_diff` keyed on
+#: ``(sha256(raw_a), sha256(raw_b), max_clock_w, max_clock_h, top_frac, bottom_frac)``.
+#: Stores only booleans so consecutive screenshot renders resolve in O(1) after
+#: the first full-resolution RGB diff without retaining decoded pixel buffers.
+_CLOCK_ONLY_DIFF_CACHE: OrderedDict[tuple[str, str, int, int, float, float], bool] = OrderedDict()
+_CLOCK_ONLY_DIFF_CACHE_MAX_ENTRIES = 256
+
 
 def _crop_vertical_bounds(src_h: int, top_frac: float, bottom_frac: float) -> tuple[int, int]:
     """Compute ``(top, bottom)`` pixel bounds masking OS top/bottom bars."""
@@ -1557,6 +1565,112 @@ def clock_masked_screen_digest(
         if len(_CLOCK_MASKED_DIGEST_CACHE) > _CLOCK_MASKED_DIGEST_CACHE_MAX_ENTRIES:
             _CLOCK_MASKED_DIGEST_CACHE.popitem(last=False)
     return digest
+
+
+def is_clock_only_screen_diff(
+    raw_a: bytes,
+    raw_b: bytes,
+    *,
+    max_clock_w: int = 160,
+    max_clock_h: int = 32,
+    top_frac: float = 0.04,
+    bottom_frac: float = 0.05,
+) -> bool:
+    """Return ``True`` iff two screenshots differ ONLY inside a tiny OS clock box.
+
+    Lossless, zero-threshold alternative to full-strip bar cropping:
+
+    - Decodes both PNG/JPEG payloads to RGB (fail-closed -> ``False`` on decode
+      error, Pillow absence, pixel-budget overflow, invalid bar fractions, or
+      mismatched dimensions).
+    - Computes exact zero-threshold ``ImageChops.difference(rgb_a, rgb_b).getbbox()``.
+    - Returns ``True`` iff ``bbox is None`` (pixel-identical) OR the entire diff
+      bounding box fits within ``max_clock_w x max_clock_h`` pixels AND lies
+      strictly inside EITHER the top bar (``y2 <= int(height * top_frac)``) OR
+      the bottom bar (``y1 >= height - int(height * bottom_frac)``).
+
+    Any single changed pixel in the workspace, or any wider bar change (browser
+    tab switch, Calc sheet tab, window title update, status bar change), returns
+    ``False``.
+    """
+    if not raw_a or not raw_b:
+        return False
+    if max_clock_w < 0 or max_clock_h < 0:
+        return False
+    top_f = float(top_frac)
+    bottom_f = float(bottom_frac)
+    if (
+        not math.isfinite(top_f)
+        or not math.isfinite(bottom_f)
+        or top_f < 0.0
+        or bottom_f < 0.0
+        or top_f + bottom_f >= 1.0
+    ):
+        return False
+    image_module = _resolve_pillow_image_module()
+    if image_module is None:
+        return False
+
+    cache_key: tuple[str, str, int, int, float, float] | None = None
+    if pillow_image_module is _ORIGINAL_PILLOW_IMAGE_MODULE:
+        cache_key = (
+            hashlib.sha256(raw_a).hexdigest(),
+            hashlib.sha256(raw_b).hexdigest(),
+            max_clock_w,
+            max_clock_h,
+            top_f,
+            bottom_f,
+        )
+        cached = _CLOCK_ONLY_DIFF_CACHE.get(cache_key)
+        if cached is not None:
+            _CLOCK_ONLY_DIFF_CACHE.move_to_end(cache_key)
+            return cached
+
+    try:
+        from PIL import ImageChops
+
+        with (
+            image_module.open(io.BytesIO(raw_a)) as img_a,
+            image_module.open(io.BytesIO(raw_b)) as img_b,
+        ):
+            w_a, h_a = img_a.size
+            if (w_a, h_a) != img_b.size or w_a <= 0 or h_a <= 0 or w_a * h_a > IMAGE_MAX_PIXELS:
+                return False
+            rgb_a: Any = None
+            rgb_b: Any = None
+            diff_img: Any = None
+            try:
+                rgb_a = img_a if img_a.mode == "RGB" else img_a.convert("RGB")
+                rgb_b = img_b if img_b.mode == "RGB" else img_b.convert("RGB")
+                diff_img = ImageChops.difference(rgb_a, rgb_b)
+                bbox = diff_img.getbbox()
+            finally:
+                if diff_img is not None:
+                    diff_img.close()
+                if rgb_a is not None and rgb_a is not img_a:
+                    rgb_a.close()
+                if rgb_b is not None and rgb_b is not img_b:
+                    rgb_b.close()
+    except Exception:  # noqa: BLE001 — fail closed so corrupt or undecodable bytes never elide
+        return False
+
+    if bbox is None:
+        result = True
+    else:
+        x1, y1, x2, y2 = bbox
+        top_limit = int(h_a * top_f)
+        bottom_start = h_a - int(h_a * bottom_f)
+        result = (
+            (x2 - x1) <= max_clock_w
+            and (y2 - y1) <= max_clock_h
+            and (y2 <= top_limit or y1 >= bottom_start)
+        )
+
+    if cache_key is not None:
+        _CLOCK_ONLY_DIFF_CACHE[cache_key] = result
+        while len(_CLOCK_ONLY_DIFF_CACHE) > _CLOCK_ONLY_DIFF_CACHE_MAX_ENTRIES:
+            _CLOCK_ONLY_DIFF_CACHE.popitem(last=False)
+    return result
 
 
 def perceptual_frames_similar(

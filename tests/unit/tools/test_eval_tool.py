@@ -1988,3 +1988,63 @@ async def test_eval_default_timeout_120s_and_timeout_hint(tmp_path) -> None:
     res = await _call(ctx, "import time; time.sleep(5)", timeout=1.0)
     assert res.is_error is True
     assert "timeout=300" in res.text and "background=true" in res.text
+
+
+@pytest.mark.asyncio
+async def test_eval_render_cleans_terminal_output_and_preserves_secret_redaction(
+    tmp_path,
+) -> None:
+    """``eval._render()`` strips ANSI escapes, collapses ``\\r`` progress spinners
+    and 4+ repeated lines on stdout/stderr, AND re-runs secret redaction when
+    cleaning alters the text so ANSI-split secrets never reassemble in plaintext."""
+    from local_operator.variables import VariableStore
+
+    secret_val = "sk-eval-ansi-canary-9876543210abcdef"
+    store = VariableStore()
+    store.store_credential("API_SECRET", secret_val, "vault", trim=False)
+    ctx = ToolContext(cwd=str(tmp_path), session_id="eval-clean-redact", variables=store)
+
+    # 1. Real worker execution emitting ANSI color codes, \r spinner frames,
+    #    5 repeated warning lines, and an ANSI-split secret on stdout & stderr.
+    code = (
+        "import sys\n"
+        f"s = {secret_val!r}\n"
+        "sys.stdout.write('step 10%\\rstep 50%\\rstep 100% done\\n')\n"
+        "sys.stdout.write("
+        "'\\x1b[32mOK\\x1b[0m \\x1b[31m' + s[:10] + '\\x1b[0m' + s[10:] + '\\n')\n"
+        "for _ in range(5):\n"
+        "    print('WARN: retrying connection', file=sys.stderr)\n"
+        "sys.stderr.write('err 1%\\rerr 99% ' + '\\x1b[33m' + s[:8] + '\\x1b[0m' + s[8:] + '\\n')\n"
+    )
+    res = await _call(ctx, code)
+    assert res.is_error is False
+    # ANSI escapes stripped and CR progress lines collapsed to their final frame.
+    assert "\x1b[" not in res.text
+    assert "step 10%" not in res.text
+    assert "step 50%" not in res.text
+    assert "step 100% done" in res.text
+    assert "err 1%" not in res.text
+    assert "err 99%" in res.text
+    # Repeated warning lines collapsed cleanly.
+    assert "WARN: retrying connection" in res.text
+    assert "[... 4 repeated lines omitted ...]" in res.text
+    # ANSI-split secret MUST stay redacted after cleaning (zero plaintext leakage!).
+    assert secret_val not in res.text
+    assert "OK [redacted]" in res.text
+    assert "err 99% [redacted]" in res.text
+
+    # 2. Background summary path uses the same clean+re-redact pipeline.
+    bg_text = eval_tool._background_summary(
+        {
+            "ok": True,
+            "stdout": f"progress 12%\r100% \x1b[31m{secret_val[:12]}\x1b[0m{secret_val[12:]}\n",
+            "stderr": "\x1b[33mwarn\x1b[0m\n",
+            "result": None,
+            "error": None,
+        },
+        ctx,
+    )
+    assert "\x1b[" not in bg_text
+    assert "progress 12%" not in bg_text
+    assert "100% [redacted]" in bg_text
+    assert secret_val not in bg_text

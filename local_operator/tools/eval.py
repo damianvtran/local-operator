@@ -458,6 +458,23 @@ def _redact_for_context(text: str, context: ToolContext | None) -> str:
     return redacted if isinstance(redacted, str) else text
 
 
+def _scrub_eval_stream(raw: str, context: ToolContext | None) -> str:
+    """Redact, clean terminal ANSI/CR/repeat noise, and re-redact if altered.
+
+    Mirrors ``builtin.py``'s bash stream scrubber so ANSI escape sequences,
+    ``\\r`` progress spinners (tqdm, rich, pip), and 4+ consecutive identical
+    lines do not bloat eval tool results, while credentials split across ANSI
+    color codes or adjacent to escape bytes cannot reassemble in plaintext.
+    """
+    from local_operator.tools.result_normalize import clean_terminal_output
+
+    redacted = _redact_for_context(raw, context)
+    cleaned = clean_terminal_output(redacted)
+    if cleaned != redacted:
+        cleaned = _redact_for_context(cleaned, context)
+    return cleaned
+
+
 def _session_dir_of(context: ToolContext | None) -> str | None:
     """The session directory a live tool context carries, or ``None``.
 
@@ -1339,8 +1356,8 @@ def _background_summary(response: dict[str, Any], context: ToolContext | None) -
     through the spill handle, which is the same bargain the foreground path
     already makes.
     """
-    stdout = _redact_for_context(str(response.get("stdout") or ""), context)
-    stderr = _redact_for_context(str(response.get("stderr") or ""), context)
+    stdout = _scrub_eval_stream(str(response.get("stdout") or ""), context)
+    stderr = _scrub_eval_stream(str(response.get("stderr") or ""), context)
     raw_error = response.get("error")
     error = _redact_for_context(str(raw_error), context) if raw_error else None
     raw_result = response.get("result")
@@ -1707,8 +1724,11 @@ async def _render(
     without waiting for the spill/truncate work behind it.
     """
     ok = bool(response.get("ok"))
-    stdout = _redact_for_context(str(response.get("stdout") or ""), context)
-    stderr = _redact_for_context(str(response.get("stderr") or ""), context)
+    # ``stdout`` and ``stderr`` are redacted and terminal-cleaned off the event
+    # loop inside ``_build_render_result`` (via ``asyncio.to_thread``) so large
+    # ANSI/progress-bar streams and cold regex/module work never stall Textual.
+    stdout = str(response.get("stdout") or "")
+    stderr = str(response.get("stderr") or "")
     result_repr = response.get("result")
     result_repr = (
         _redact_for_context(str(result_repr), context) if result_repr is not None else None
@@ -1835,10 +1855,13 @@ def _build_render_result(
     """Assemble the ToolResult body off the event loop.
 
     Synchronous by design — ``asyncio.to_thread`` is the only caller (see
-    :func:`_render`). Everything here — the ``_bash_output_summary`` join and
-    the ``spill_truncate`` that may sweep and rewrite the spill store — is
+    :func:`_render`). Everything here — stream redaction and terminal cleaning
+    (``_scrub_eval_stream``), the ``_bash_output_summary`` join, and the
+    ``spill_truncate`` that may sweep and rewrite the spill store — is
     CPU/disk work that must not run on the render loop.
     """
+    stdout = _scrub_eval_stream(stdout, context)
+    stderr = _scrub_eval_stream(stderr, context)
     # FIRST line of the body in BOTH renderings: the model must read that
     # earlier state is gone before any output or error text it could otherwise
     # interpret against a namespace it built three calls ago. Leading the body
