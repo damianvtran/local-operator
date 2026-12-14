@@ -419,7 +419,7 @@ def test_dual_nonce_render_isolates_tokens_and_hides_private_text() -> None:
 
 def test_dual_nonce_render_rejects_collisions_and_contract_violations() -> None:
     tpl = _v10_minimal_template()
-    base = dict(
+    base: dict[str, Any] = dict(
         template_sha256="a" * 64,
         body_text="hello",
         sender="Alice",
@@ -828,6 +828,6 @@ def test_dev_v10_context_has_zero_overlap_with_all_prior_corpora() -> None:
             assert norm_body != spent_norm, f"{row['id']} duplicates {src}"
             if len(norm_body) >= 40 and len(spent_norm) >= 40:
                 for idx in range(len(norm_body) - 39):
-                    assert norm_body[idx : idx + 40] not in spent_norm, (
-                        f"{row['id']} shares 40-char run with {src}"
-                    )
+                    assert (
+                        norm_body[idx : idx + 40] not in spent_norm
+                    ), f"{row['id']} shares 40-char run with {src}"

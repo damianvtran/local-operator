@@ -638,13 +638,15 @@ class DisplayBodyStore:
             return ([], "cold_start")
         stamp = time.time() if now is None else float(now)
         ttl_floor = stamp - TTL_SECONDS
-        has_before_seq = before_seq is not None and not isinstance(before_seq, bool)
+        before_seq_int: int | None = (
+            int(before_seq) if before_seq is not None and not isinstance(before_seq, bool) else None
+        )
         seq_clause = (
             " AND conversation_seq IS NOT NULL AND conversation_seq < ?"
-            if has_before_seq
+            if before_seq_int is not None
             else ""
         )
-        seq_param: tuple[Any, ...] = (int(before_seq),) if has_before_seq else ()
+        seq_param: tuple[Any, ...] = (before_seq_int,) if before_seq_int is not None else ()
         norm_thread_root = (
             thread_root_id if isinstance(thread_root_id, str) and thread_root_id else None
         )
@@ -669,9 +671,7 @@ class DisplayBodyStore:
                 return None
             raw_seq = row["conversation_seq"]
             seq_val = (
-                int(raw_seq)
-                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool)
-                else None
+                int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
             )
             return {
                 "message_id": str(row["message_id"]),

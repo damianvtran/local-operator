@@ -360,9 +360,7 @@ def resolve_template(spec: str) -> TemplateArm:
             else None
         )
         probe_files = (
-            "Files (1): probe.txt (text/plain, 100 bytes)"
-            if "{{files}}" in embedded_text
-            else None
+            "Files (1): probe.txt (text/plain, 100 bytes)" if "{{files}}" in embedded_text else None
         )
         try:
             render_prompt(

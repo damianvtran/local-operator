@@ -1037,8 +1037,7 @@ def _supersede_receipt(
         raise StoreRefused("state_unavailable", "receipt head vanished before supersession")
     assignments = ", ".join(f"{name} = ?" for name in _RECEIPT_HISTORY_COPIED)
     conn.execute(
-        f"UPDATE screening_receipts SET {assignments} "
-        "WHERE owner_key = ? AND message_id = ?",
+        f"UPDATE screening_receipts SET {assignments} " "WHERE owner_key = ? AND message_id = ?",
         (
             *(head.get(name) for name in _RECEIPT_HISTORY_COPIED),
             key,
@@ -1303,10 +1302,7 @@ def _canonical_proof_digest(registered: Any, attempt_id: Any, turn: Any) -> str 
                         "prompt_trust_tier": registered.get("prompt_trust_tier") or "",
                     }
                 ]
-                if (
-                    registered.get("prompt_context_digest")
-                    or registered.get("prompt_trust_tier")
-                )
+                if (registered.get("prompt_context_digest") or registered.get("prompt_trust_tier"))
                 else []
             ),
         ]
@@ -10522,8 +10518,7 @@ class Store:
                 )
             key = _owner_key(owner)
             attempt_cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(screening_attempts)").fetchall()
+                str(r[1]) for r in conn.execute("PRAGMA table_info(screening_attempts)").fetchall()
             }
             attempt_sender_col = (
                 "sender_account_id"
@@ -10706,9 +10701,7 @@ class Store:
                     else None
                 )
                 fresh_thread_root = (
-                    thread_root_id
-                    if isinstance(thread_root_id, str) and thread_root_id
-                    else None
+                    thread_root_id if isinstance(thread_root_id, str) and thread_root_id else None
                 )
                 fresh_ctx_digest = (
                     prompt_context_digest
@@ -12902,7 +12895,9 @@ class Store:
         if not self._path.exists():
             return "new"
 
-        from local_operator.team_bridge.hold_release import sender_digest as _sender_digest
+        from local_operator.team_bridge.hold_release import (
+            sender_digest as _sender_digest,
+        )
 
         stamp = time.time() if now is None else float(now)
         upper_bound = now is not None
@@ -13004,15 +12999,11 @@ class Store:
                 if "owner_releases" in tables and "work_scope_decisions" in tables:
                     ws_cols = {
                         str(r[1])
-                        for r in conn.execute(
-                            "PRAGMA table_info(work_scope_decisions)"
-                        ).fetchall()
+                        for r in conn.execute("PRAGMA table_info(work_scope_decisions)").fetchall()
                     }
                     attempt_cols = {
                         str(r[1])
-                        for r in conn.execute(
-                            "PRAGMA table_info(screening_attempts)"
-                        ).fetchall()
+                        for r in conn.execute("PRAGMA table_info(screening_attempts)").fetchall()
                     }
                     if "sender_kind" in ws_cols:
                         if "sender_kind" in attempt_cols:

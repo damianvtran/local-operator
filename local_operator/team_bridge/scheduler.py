@@ -808,7 +808,10 @@ def cached_screening_versions(
         return (entry[1], entry[2], entry[3])
     if config_dir is not None:
         try:
-            from local_operator.team_bridge.client import STATE_READY, get_status_discipline
+            from local_operator.team_bridge.client import (
+                STATE_READY,
+                get_status_discipline,
+            )
 
             discipline = get_status_discipline(
                 config_dir, getattr(owner, "canonical_base_url", None)

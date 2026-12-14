@@ -94,9 +94,18 @@ from local_operator.team_bridge.connector import conversation as conversation_mo
 from local_operator.team_bridge.connector import wake as wake_mod
 from local_operator.team_bridge.display_bodies import DisplayBodyStore
 from local_operator.team_bridge.screening import ScreenResult
-from local_operator.team_bridge.store import OwnerReceipt, Store, _owner_key, state_db_path
+from local_operator.team_bridge.store import (
+    OwnerReceipt,
+    Store,
+    _owner_key,
+    state_db_path,
+)
 from local_operator.team_bridge.tool import BridgeRuntime, execute_bridge
-from local_operator.team_bridge.types import ConversationFeedRef, OwnerSnapshot, ScreeningReceipt
+from local_operator.team_bridge.types import (
+    ConversationFeedRef,
+    OwnerSnapshot,
+    ScreeningReceipt,
+)
 from tests.unit.team_bridge.test_client import _make_client, _ok
 from tests.unit.team_bridge.test_hold_release import (  # noqa: F401 — ``rig`` fixture
     DELIVER,
@@ -1082,9 +1091,7 @@ class _V10FakeWire:
         )
         return {"ok": True}
 
-    async def conversation_messages(
-        self, conversation_id: str, **kwargs: Any
-    ) -> dict[str, Any]:
+    async def conversation_messages(self, conversation_id: str, **kwargs: Any) -> dict[str, Any]:
         self.history_calls.append({"conversation_id": conversation_id, **kwargs})
         if self.fail_history:
             raise RuntimeError("transient hub timeout")
@@ -1213,9 +1220,7 @@ async def test_connector_records_admit_only_evicts_edit_of_and_cold_fallback_ttl
 
     seen_items: list[dict[str, Any]] = []
 
-    async def _fake_screen_item(
-        _owner: Any, item: dict[str, Any], **_kw: Any
-    ) -> ScreenResult:
+    async def _fake_screen_item(_owner: Any, item: dict[str, Any], **_kw: Any) -> ScreenResult:
         seen_items.append(dict(item))
         mid = item["message"]["id"]
         raw_body = item["message"]["body"]
@@ -1976,8 +1981,7 @@ def test_s2_r4_v10_batch_fail_closed_and_db_error_caution(
     )
     assert len(results) == len(ineligible_batch)
     assert all(
-        r.disposition == "hold" and r.hold_code == screening.HOLD_BATCH_UNRESOLVED
-        for r in results
+        r.disposition == "hold" and r.hold_code == screening.HOLD_BATCH_UNRESOLVED for r in results
     )
     # Zero model spend and zero mismatched receipts committed!
     assert len(prompts) == 0
@@ -2015,9 +2019,7 @@ def test_s2_r4_v10_batch_fail_closed_and_db_error_caution(
         == "untrusted"
     )
     assert (
-        store.compute_sender_trust_tier(
-            owner, sender_account_id="", prompt_sender_kind="human"
-        )
+        store.compute_sender_trust_tier(owner, sender_account_id="", prompt_sender_kind="human")
         == "untrusted"
     )
 

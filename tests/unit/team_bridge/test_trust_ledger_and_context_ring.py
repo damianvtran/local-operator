@@ -241,9 +241,7 @@ class TestDisplayBodyContextRing:
         conn = sqlite3.connect(db_path)
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(display_bodies)").fetchall()}
-            indexes = {
-                r[1] for r in conn.execute("PRAGMA index_list(display_bodies)").fetchall()
-            }
+            indexes = {r[1] for r in conn.execute("PRAGMA index_list(display_bodies)").fetchall()}
         finally:
             conn.close()
         assert {"thread_root_id", "conversation_seq", "sender_account_id"} <= cols
@@ -804,9 +802,7 @@ class TestTrustLedger:
             == "established"
         )
 
-    def test_multiday_utc_and_non_ambient_anti_flooding_and_90d_decay(
-        self, tmp_path: Path
-    ) -> None:
+    def test_multiday_utc_and_non_ambient_anti_flooding_and_90d_decay(self, tmp_path: Path) -> None:
         store, owner, _ = _setup_store(tmp_path)
         # Anchor at 2025-06-15 12:00:00 UTC so +/- 1h stays within one UTC day.
         now = 1_749_988_800.0
@@ -1365,9 +1361,7 @@ class TestCacheIsolation:
 
         # v10 caller for unseen ctx_c MUST fail closed (never matches NULL/ctx_a/ctx_b)!
         assert store.find_screening_receipt(owner, prompt_context_digest=ctx_c, **common) is None
-        assert (
-            store.consume_screening_receipt(owner, prompt_context_digest=ctx_c, **common) is None
-        )
+        assert store.consume_screening_receipt(owner, prompt_context_digest=ctx_c, **common) is None
 
         # adopt_cached_receipt refuses mismatched context digest, accepts matching digest.
         with pytest.raises(StoreRefused) as exc:
@@ -1812,9 +1806,10 @@ class TestAdmissionJobBinding:
             separators=(",", ":"),
         )
         assert job_legacy.digest == _sha(expected_legacy_payload)
-        assert job_legacy.digest == self._make_job(
-            prompt_context_digest="", prompt_trust_tier=""
-        ).digest
+        assert (
+            job_legacy.digest
+            == self._make_job(prompt_context_digest="", prompt_trust_tier="").digest
+        )
 
         ctx1 = _sha("ctx-1")
         ctx2 = _sha("ctx-2")

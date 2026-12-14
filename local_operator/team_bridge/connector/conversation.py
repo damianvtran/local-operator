@@ -3077,14 +3077,15 @@ async def _negotiated_screening_versions(
     cached = _scheduler.cached_screening_versions(owner, config_dir=config_dir)
     if cached is not None:
         return cached
-    status_fn = getattr(client, "status", None) if client is not None else None
+    status_fn: Any = getattr(client, "status", None) if client is not None else None
     if not callable(status_fn):
         return ("", "", "")
     try:
         kwargs: dict[str, Any] = {"access": access}
         if guard is not None:
             kwargs["pre_http_guard"] = guard
-        payload = await status_fn(**kwargs)
+        raw_call: Any = status_fn(**kwargs)
+        payload = await raw_call
     except Exception:  # noqa: BLE001 — fail-soft; screening still verifies live status
         return ("", "", "")
     if not isinstance(payload, Mapping):
@@ -3325,7 +3326,10 @@ async def _resolve_v10_screening_context(
                 row_seq = _int_field(row.get("seq"))
                 if row_seq is None or row_seq >= ref.conversation_seq:
                     continue
-                row_sender = row.get("sender") if isinstance(row.get("sender"), Mapping) else {}
+                raw_sender = row.get("sender")
+                row_sender: Mapping[str, Any] = (
+                    raw_sender if isinstance(raw_sender, Mapping) else {}
+                )
                 row_kind = (
                     row_sender.get("kind")
                     if isinstance(row_sender.get("kind"), str)
