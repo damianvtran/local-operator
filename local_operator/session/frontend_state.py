@@ -10211,6 +10211,10 @@ class FrontendStateStore:
                 return into(ACTIVITY_PHASE_THINKING)
             return {}
         if isinstance(event, MessageUpdateEvent):
+            # The newest edge wins even if a queue merged the last text into
+            # it. Neither repeated boundaries nor a tool in flight reset a clock.
+            if event.prose_ended and getattr(event.message, "role", None) == "assistant":
+                return into(ACTIVITY_PHASE_THINKING) if phase == ACTIVITY_PHASE_RESPONDING else {}
             if event.delta and phase == ACTIVITY_PHASE_THINKING:
                 return into(ACTIVITY_PHASE_RESPONDING)
             return {}

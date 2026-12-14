@@ -25,6 +25,7 @@ from local_operator.harness.types import (
     Message,
     ModelSpec,
     StreamEndEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -4474,6 +4475,60 @@ async def test_responses_failed_and_top_level_error_raise_provider_errors() -> N
                 )
             )
         assert error.value.message
+
+
+async def test_responses_ends_commentary_or_pauses_on_opaque_reasoning_only_once() -> None:
+    def text(item_id: str) -> dict[str, Any]:
+        return {"type": "response.output_text.delta", "item_id": item_id, "delta": item_id}
+
+    def done(item_id: str, phase: str | None) -> dict[str, Any]:
+        return {
+            "type": "response.output_item.done",
+            "item": {"type": "message", "role": "assistant", "phase": phase, "id": item_id},
+        }
+
+    thinking = {"type": "response.output_item.added", "item": {"type": "reasoning"}}
+    hidden = {"type": "response.reasoning_summary_text.delta", "delta": "not for display"}
+    body = _sse(
+        [
+            thinking,
+            text("ack"),
+            done("ack", "commentary"),
+            done("ack", "commentary"),
+            # This burst follows commentary with no reasoning opener between:
+            # the boundary must already have been sent on the commentary close.
+            text("next"),
+            thinking,
+            hidden,
+            text("more"),
+            hidden,
+            text("answer"),
+            done("ack", "commentary"),  # late close for an older item
+            done("answer", None),
+            done("answer", "final_answer"),
+            {"type": "response.completed", "response": {"id": "resp_1"}},
+        ]
+    )
+
+    def server(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/responses"
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
+        client = OpenAICompatClient(
+            "https://api.openai.com/v1", http_client=http, openai_api="responses"
+        )
+        model = ModelSpec(provider="openai", model_id="gpt-5.4", supports_responses_api=True)
+        events = await _collect(
+            client.stream(ChatRequest(model=model, messages=[Message.user("go")]), "test")
+        )
+    assert [
+        e.delta if isinstance(e, StreamTextDelta) else e.type
+        for e in events
+        if isinstance(e, (StreamTextDelta, StreamProseEndEvent, StreamReasoningDelta))
+    ] == ["ack", "prose_end", "next", "prose_end", "more", "prose_end", "answer"]
+    assert "not for display" not in str(events)
+    assert events[-1].stop_reason == "stop"
 
 
 async def test_responses_incomplete_max_output_maps_to_length() -> None:

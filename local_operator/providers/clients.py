@@ -61,6 +61,7 @@ from local_operator.harness.types import (
     ModelSpec,
     StreamEndEvent,
     StreamEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -6597,6 +6598,10 @@ class OpenAICompatClient:
         # transcript must not read as if the model replied normally.
         refusal_parts: list[str] = []
         streamed_text = False
+        # Unlike streamed_text (ever sent, for terminal reconciliation), this
+        # latch re-arms for each burst of prose in the same Responses call.
+        prose_open = False
+        prose_item_id: str | None = None
         # Output item/call ids -> normalized tool-call index.
         call_indexes: dict[str, int] = {}
         output_items: dict[int, dict[str, Any]] = {}
@@ -6777,10 +6782,18 @@ class OpenAICompatClient:
                         delta = payload.get("delta")
                         if delta:
                             envelope.charge(delta)
+                            # Some compatible streams omit the item opener. Only
+                            # the edge crosses this seam, never the reasoning.
+                            if prose_open:
+                                prose_open = False
+                                yield StreamProseEndEvent()
                     continue
                 if event_type == "response.output_item.added":
                     item = payload.get("item") or {}
                     if item.get("type") == "reasoning":
+                        if prose_open:
+                            prose_open = False
+                            yield StreamProseEndEvent()
                         continue
                     for event in reconcile_item(
                         item, int(payload.get("output_index", tool_call_count))
@@ -6797,6 +6810,17 @@ class OpenAICompatClient:
                             )
                         )
                         output_items[index] = item
+                        # Only commentary promises a mid-call handoff. A final
+                        # answer (or an unphased item) must not flash thinking
+                        # while the provider sends its terminal metadata.
+                        if (
+                            prose_open
+                            and item.get("type") == "message"
+                            and item.get("phase") == "commentary"
+                            and (not prose_item_id or item.get("id") in (None, prose_item_id))
+                        ):
+                            prose_open = False
+                            yield StreamProseEndEvent()
                         for event in reconcile_item(item, index, final=True):
                             yield event
                 elif event_type == "response.function_call_arguments.done":
@@ -6826,6 +6850,8 @@ class OpenAICompatClient:
                     if delta:
                         envelope.charge(delta)
                         streamed_text = True
+                        prose_open = True
+                        prose_item_id = payload.get("item_id")
                         yield StreamTextDelta(delta=delta)
                 elif event_type == "response.refusal.delta":
                     delta = payload.get("delta")
