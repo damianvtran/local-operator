@@ -2281,6 +2281,46 @@ def _format_insight_view(
     return "\n".join(lines)
 
 
+def _format_wait_observations(summary: Mapping[str, Any]) -> str | None:
+    if "wait_observations" not in summary:
+        return None  # A legacy response says nothing about waits.
+    waits = summary["wait_observations"]
+    unknown = "Observed waits: unknown (invalid counts)."
+    if not isinstance(waits, Mapping):
+        return unknown
+
+    # Kinds can overlap on a trace. Use the server's union, not a sum or a
+    # reconstruction from capped daily rows. Guardrail asks count warnings.
+    total = _session_count(summary.get("total_sessions"))
+    timed = _session_count(waits.get("timed_traces"))
+    either = _session_count(waits.get("review_or_external_traces"))
+    review = _session_count(waits.get("review_traces"))
+    external = _session_count(waits.get("external_traces"))
+    ci = _session_count(waits.get("ci_traces"))
+    queue = _session_count(waits.get("queue_traces"))
+    if (
+        total is None
+        or timed is None
+        or either is None
+        or review is None
+        or external is None
+        or ci is None
+        or queue is None
+        or not max(review, external) <= either <= review + external
+        or not max(either, ci, queue) <= timed <= total
+    ):
+        return unknown
+    if not timed:
+        return f"Observed waits: no timed traces among {total} scanned; share unknown."
+    return (
+        f"Observed waits: review or external on {either}/{timed} timed traces "
+        f"(timing coverage: {timed}/{total} scanned); "
+        f"review={review}, external={external}, CI={ci}, queue={queue} (may overlap); "
+        "not proof of human approval or lost time. Check the actual requirement and "
+        "remaining work before changing guidance."
+    )
+
+
 def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
     lines = [f"Personal Guard insights for {_org_label(org_name)}:"]
     lines.extend(_format_coverage(data, label="Scan coverage"))
@@ -2311,6 +2351,8 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             parts.append(f"p95={_fmt_ms(summary['p95_duration_ms'])}")
         if parts:
             lines.append("Summary: " + ", ".join(parts))
+        if wait_line := _format_wait_observations(summary):
+            lines.append(wait_line)
 
     cache_line = _format_cache_breaks_line(data, summary if isinstance(summary, Mapping) else None)
     if cache_line:
@@ -2510,6 +2552,7 @@ def _format_usage_adoption(
         lines.append(f"Window: {window_from or '?'}..{window_to or '?'}")
 
     summary = data.get("summary")
+    wait_line = None
     if isinstance(summary, Mapping):
         # Coverage comes late in the wire DTO. Keep it alongside the amount
         # even when the generic summary display is already full.
@@ -2522,26 +2565,34 @@ def _format_usage_adoption(
             "unattributed_usd_cost",
             "cache_break_breakdown",
             "cache_missed_tokens",
+            "wait_observations",  # Even a malformed scalar must not be echoed.
         }
         for k, v in list(summary.items())[:24]:
             if k in skip_summary_keys or isinstance(v, (Mapping, list)):
                 continue
             if k == "cache_hit_rate":
                 parts.append(f"{k}={_fmt_ratio_pct(v)}")
+            elif k == "guardrail_asks" and "wait_observations" in summary:
+                parts.append(f"guardrail_asks={_diagnostic_count(v)} (warnings)")
             elif k in ("sessions", "active_members") or k.endswith("_sessions"):
                 parts.append(f"{_safe_text(k, cap=48)}={_diagnostic_count(v)}")
             else:
                 parts.append(f"{_safe_text(k, cap=48)}={_safe_text(v, cap=48)}")
         if parts:
             lines.append("Summary: " + ", ".join(parts))
+        if wait_line := _format_wait_observations(summary):
+            lines.append(wait_line)
 
     cache_line = _format_cache_breaks_line(data, summary if isinstance(summary, Mapping) else None)
     if cache_line:
         lines.append(cache_line)
 
+    lead = lines
+    breakdowns: list[_InsightRows] = []
     by_harness = data.get("by_harness")
     if isinstance(by_harness, list) and by_harness:
-        lines.append("By harness:")
+        lines = []
+        breakdowns.append(_InsightRows("By harness:", lines, len(by_harness)))
         for row in by_harness[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
@@ -2564,7 +2615,8 @@ def _format_usage_adoption(
         active_members = (
             _finite_number(summary.get("active_members")) if isinstance(summary, Mapping) else None
         )
-        lines.append("By model:")
+        lines = []
+        breakdowns.append(_InsightRows("By model:", lines, len(by_model)))
         for row in by_model[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
@@ -2591,7 +2643,8 @@ def _format_usage_adoption(
 
     by_member = data.get("by_member")
     if isinstance(by_member, list) and by_member:
-        lines.append(f"By member ({len(by_member)}):")
+        lines = []
+        breakdowns.append(_InsightRows(f"By member ({len(by_member)}):", lines, len(by_member)))
         for row in by_member[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
@@ -2603,7 +2656,13 @@ def _format_usage_adoption(
                 f"last_active={_safe_text(row.get('last_active_at') or 'n/a', cap=32)}"
             )
 
-    return "\n".join(lines)
+    if wait_line:
+        # Budget the observation and caveat ahead of bulky rollups. Usage has
+        # no advisory surface; don't start rendering unrecognized fields here.
+        return _format_insight_view({}, lead, *breakdowns)
+    for section in breakdowns:
+        lead.extend([section.heading, *section.rows])
+    return "\n".join(lead)
 
 
 def _format_diagnostic_member_stats(m: Mapping[str, Any], *, compact: bool = False) -> str:

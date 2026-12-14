@@ -4235,6 +4235,113 @@ def test_guard_usage_adoption_computes_model_adoption_and_p50_with_edge_cases() 
     "action,path",
     [("my_insights", "/v1/guard/me/insights"), ("usage_adoption", "/v1/guard/insights/usage")],
 )
+def test_guard_wait_observations_on_wire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guard_server: _GuardQ1Q4Server,
+    action: str,
+    path: str,
+) -> None:
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore())
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+    # One trace has both kinds; CI and queue can overlap those same traces.
+    waits = {
+        "timed_traces": 5,
+        "review_or_external_traces": 3,
+        "review_traces": 2,
+        "external_traces": 2,
+        "ci_traces": 4,
+        "queue_traces": 1,
+        "extra": "NOT A COUNT",
+    }
+    summary = {
+        "total_sessions": 8,
+        "guardrail_asks": 7,
+        **{f"metric_{i}": i for i in range(24)},
+        "wait_observations": waits,
+    }
+    data: dict[str, Any] = {
+        "summary": summary,
+        "traces_truncated": True,
+        "by_model": [{"model_id": "界" * 96}] * 25,
+    }
+    if action == "my_insights":
+        data["advisories"] = [{"code": "keep_this", "severity": "warning"}]
+    else:
+        # The window summary, not the first 100 sanitized days, is authoritative.
+        data["timeseries"] = [{"sessions": 0}] * 100 + [{"sessions": 8, "wait_observations": waits}]
+    guard_server.get_responses[path] = (200, {"result": data})
+    args = {"action": action, "workflow_class": "coder"}
+    text, replay, stored = asyncio.run(_guard_wire_exchange(tmp_path, args))
+    assert text == replay == _text(stored) == truncate_output(text)
+    assert len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS
+    assert "Display limited." in text and "traces_truncated=true" in text
+    assert "NOT A COUNT" not in text
+    (line,) = [line for line in text.splitlines() if line.startswith("Observed waits:")]
+    assert "review or external on 3/5 timed traces" in line and "5/8 scanned" in line
+    assert "review=2, external=2, CI=4, queue=1" in line
+    assert "not proof of human approval or lost time" in line
+    assert "actual requirement and remaining work before changing guidance" in line
+    if action == "my_insights":
+        assert "[keep_this]" in text
+    else:
+        assert "guardrail_asks=7 (warnings)" in text
+
+    # A scalar must not fall through to the generic org summary, even when early.
+    data["summary"] = {"total_sessions": 8, "wait_observations": "NOT A COUNT"}
+    bad = _run_tool(args)
+    assert not bad.is_error and "Observed waits: unknown" in _text(bad)
+    assert "NOT A COUNT" not in _text(bad) and "wait_observations=" not in _text(bad)
+    assert [request[0] for request in guard_server.get_requests] == [path, path]
+    assert not guard_server.put_requests and not guard_server.ingests and not guard_server.traces
+
+
+def test_guard_wait_observations_require_explicit_consistent_counts() -> None:
+    waits = {
+        "timed_traces": 4,
+        "review_or_external_traces": 0,
+        "review_traces": 0,
+        "external_traces": 0,
+        "ci_traces": 0,
+        "queue_traces": 0,
+    }
+    for formatter in (guard_tool._format_my_insights, guard_tool._format_usage_adoption):
+        legacy = {"total_sessions": 6, "guardrail_asks": 2}
+        assert "Observed waits:" not in formatter("Acme", {"summary": legacy})
+        summary = {**legacy, "wait_observations": waits}
+        assert "review or external on 0/4 timed traces" in formatter("Acme", {"summary": summary})
+        untimed = {**legacy, "wait_observations": {**waits, "timed_traces": 0}}
+        text = formatter("Acme", {"summary": untimed})
+        assert "no timed traces" in text and "0/0" not in text and "0%" not in text
+        bad_waits = [
+            None,
+            {key: 0 for key in waits if key != "ci_traces"},
+            {**waits, "review_or_external_traces": 1},  # More than the sum.
+            {**waits, "review_traces": 1},  # More than the union.
+            {**waits, "external_traces": 1},
+            {**waits, "review_traces": 3, "external_traces": 2, "review_or_external_traces": 5},
+            {**waits, "queue_traces": 5},
+            {**waits, "ci_traces": 5},
+            {**waits, "timed_traces": -1},
+            {**waits, "external_traces": False},
+            {**waits, "ci_traces": 0.0},
+            {**waits, "review_traces": "NOT A COUNT"},
+        ]
+        for row in [
+            {"wait_observations": waits},
+            *[{**summary, "total_sessions": n} for n in (False, 3, 2**53)],
+            *[{**legacy, "wait_observations": bad} for bad in bad_waits],
+        ]:
+            text = formatter("Acme", {"summary": row})
+            assert "Observed waits: unknown" in text
+            assert "NOT A COUNT" not in text and "0/4" not in text
+
+
+@pytest.mark.parametrize(
+    "action,path",
+    [("my_insights", "/v1/guard/me/insights"), ("usage_adoption", "/v1/guard/insights/usage")],
+)
 def test_guard_unpriced_sessions_on_wire(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
