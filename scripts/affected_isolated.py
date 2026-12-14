@@ -110,7 +110,9 @@ def iso_paths(iso: str) -> dict[str, str]:
     }
 
 
-def iso_env(iso: str, host: Mapping[str, str], proof: str, nonce: str) -> dict[str, str]:
+def iso_env(
+    iso: str, host: Mapping[str, str], proof: str, nonce: str, *, python: str | None = None
+) -> dict[str, str]:
     """The selector's whole environment: an allowlist built from nothing."""
     env = iso_paths(iso)
     env.update(
@@ -125,6 +127,13 @@ def iso_env(iso: str, host: Mapping[str, str], proof: str, nonce: str) -> dict[s
         }
     )
     env.update({name: host[name] for name in _COPIED if name in host})
+    # Bare python3 in child scripts should use the selected venv too. Resolving
+    # the executable symlink would put the base interpreter's bin first instead.
+    if python is not None:
+        bindir = os.path.dirname(python)
+        path = env.get("PATH", "")
+        if path.partition(os.pathsep)[0] != bindir:
+            env["PATH"] = bindir + os.pathsep + path if path else bindir
     # The scope's budget, so the selector sizes its guard from it: digits only.
     if re.fullmatch(r"[0-9]+", host.get(RESOLVED_MEMORY_MB_ENV, "")):
         env[RESOLVED_MEMORY_MB_ENV] = host[RESOLVED_MEMORY_MB_ENV]
@@ -578,7 +587,7 @@ def payload_main(argv: Sequence[str]) -> int:
     os.execve(
         args.python,
         [*argv_, args.python, *(["--resume"] if args.resume else [])],
-        iso_env(iso, os.environ, proof, nonce),
+        iso_env(iso, os.environ, proof, nonce, python=args.python),
     )
     return EXIT_REFUSED  # pragma: no cover - execve does not return
 

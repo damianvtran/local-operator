@@ -116,6 +116,23 @@ def test_iso_env_is_an_allowlist_built_from_nothing() -> None:
     assert ai.RESOLVED_MEMORY_MB_ENV not in bad
 
 
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/usr/bin:/bin", "/venv/bin:/usr/bin:/bin"),
+        ("/venv/bin-old:/bin", "/venv/bin:/venv/bin-old:/bin"),
+        ("/venv/bin:/usr/bin", "/venv/bin:/usr/bin"),
+        ("/venv/bin", "/venv/bin"),
+        ("", "/venv/bin"),
+        (None, "/venv/bin"),
+    ],
+)
+def test_iso_env_prefers_selected_python_on_path(path: str | None, expected: str) -> None:
+    host = {} if path is None else {"PATH": path}
+    env = ai.iso_env("/iso", host, "p", "n", python="/venv/bin/python")
+    assert env["PATH"] == expected
+
+
 # --- preflight B: attestation of the HELD lease ---------------------------------------
 
 HOLDER = 4_000_001
@@ -851,14 +868,20 @@ def test_payload_after_attestation_writes_marker_and_execs_the_selector_in_iso_e
     monkeypatch.setenv("LOCAL_OPERATOR_HEAVY_LEASE", "0:5")
     monkeypatch.setenv("GH_TOKEN", "secret")
     monkeypatch.chdir(tmp_path)
+    # Distinguish --python from both the running shim and the symlink's target.
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", "/usr/bin")
     with pytest.raises(Exec):
-        ai.main(_shim(iso, tmp_path)[3:])
+        ai.main(_shim(iso, tmp_path, str(python))[3:])
     assert seen["attest"] == (tmp_path / "host" / "run" / "heavy-jobs", "0:5")
     path, argv, env, cwd = seen["exec"]
-    assert path == sys.executable and cwd == str(REPO_ROOT)
+    assert path == str(python) and cwd == str(REPO_ROOT)
+    assert env["PATH"] == f"{python.parent}:/usr/bin"
     # No -I and no --memory-mb for the selector; exactly the resolved interpreter.
     selector = str(REPO_ROOT / "scripts" / "affected_tests.py")
-    assert argv == [sys.executable, selector, "--since", "base", "--evidence", "--python", path]
+    assert argv == [path, selector, "--since", "base", "--evidence", "--python", path]
     assert env["HOME"] == f"{iso}/home" and "GH_TOKEN" not in env
     assert "LOCAL_OPERATOR_HEAVY_LEASE" not in env
     marker = json.loads((iso / "MARKER").read_text())
