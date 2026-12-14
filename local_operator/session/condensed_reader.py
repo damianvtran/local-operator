@@ -277,15 +277,28 @@ def _pread_entries_by_seq(
     return out
 
 
+def _entry_wire_size(row: Mapping[str, Any], memo: StripMemo) -> int:
+    """Measure a row exactly, encoding its potentially large payload only once.
+
+    The stripped row and its shallow copy share a read-only payload. Only that
+    object is safe to memoize by identity: the copy gains ``journal_seq`` and
+    even a later batch can stamp ``invocation_start``. Always size the current
+    envelope, replacing the one-byte JSON zero with the payload's wire size.
+    Clipping replaces the payload, so it naturally gets a fresh measurement.
+    """
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        return wire_size(row)
+    return wire_size({**row, "payload": 0}) - 1 + memo.wire_size(payload)
+
+
 def _strip_and_clip_entries(
     raw_entries: Sequence[tuple[int | None, TranscriptEntry]],
     *,
     session_id: str | None,
-    supplements: bool,
-    diff_bindings: bool,
     journal_order: bool,
     clip_reason: Literal["open_frame_cap", "history_cap"] = "open_frame_cap",
-    memo: StripMemo | None = None,
+    memo: StripMemo,
 ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]:
     """Convert raw entries to stripped, clipped desktop wire rows.
 
@@ -294,8 +307,6 @@ def _strip_and_clip_entries(
     """
     if not raw_entries:
         return [], [], []
-    binding_view = session_id if diff_bindings and session_id else None
-    strip_memo = memo or StripMemo(supplements=supplements, diff_bindings=binding_view)
     seq_by_id: dict[str, int] = {}
     sort_seq_by_id: dict[str, int] = {}
     raw_by_id: dict[str, TranscriptEntry] = {}
@@ -324,13 +335,10 @@ def _strip_and_clip_entries(
                     continue
             pending_invocation_start = True
             continue
-        stripped = strip_memo(row)
+        stripped = memo(row)
         if stripped is None:
             continue
-        # Measure size on the unmutated memoized dict before copying and adding
-        # ``journal_seq`` / ``invocation_start`` so ``StripMemo._wire_sizes``
-        # never caches a mutated dict.
-        if strip_memo.wire_size(stripped) > OPEN_FRAME_MAX_BYTES:
+        if _entry_wire_size(stripped, memo) > OPEN_FRAME_MAX_BYTES:
             out_row = dict(
                 clip_row(
                     stripped,
@@ -431,6 +439,7 @@ def _condensed_page_base_wire_bytes(
 
 def _bound_condensed_page(
     *,
+    memo: StripMemo,
     entries: Sequence[dict[str, Any]],
     raw_entries: Sequence[TranscriptEntry],
     entry_seqs: Sequence[int],
@@ -488,7 +497,7 @@ def _bound_condensed_page(
                 item_id=eid,
                 payload=row,
                 raw_entry=raw,
-                wire_bytes=wire_size(row) + 1,
+                wire_bytes=_entry_wire_size(row, memo) + 1,
                 ordinal_id=ord_id,
                 ordinal_seq=ord_seq if isinstance(ord_seq, int) else None,
                 ordinal_bytes=ord_bytes,
@@ -1429,7 +1438,7 @@ def _load_and_strip_span_bounded(
         return [], [], [], 0, False, False
 
     def _entry_wire_cost(row: Mapping[str, Any]) -> int:
-        cost = wire_size(row) + 1
+        cost = _entry_wire_size(row, strip_memo) + 1
         if journal_order and isinstance(row.get("journal_seq"), int):
             cost += wire_size(str(row["id"])) + 1 + len(str(row["journal_seq"])) + 1
         return cost
@@ -1504,8 +1513,6 @@ def _load_and_strip_span_bounded(
         w_entries, r_entries, e_seqs = _strip_and_clip_entries(
             pairs,
             session_id=session_id,
-            supplements=supplements,
-            diff_bindings=diff_bindings,
             journal_order=journal_order,
             clip_reason="open_frame_cap",
             memo=strip_memo,
@@ -2266,8 +2273,6 @@ def _assemble_indexed_page(
     settled_entries, settled_raw, settled_seqs = _strip_and_clip_entries(
         settled_raw_pairs,
         session_id=session_id,
-        supplements=supplements,
-        diff_bindings=diff_bindings,
         journal_order=journal_order,
         clip_reason="open_frame_cap",
         memo=strip_memo,
@@ -2338,6 +2343,7 @@ def _assemble_indexed_page(
     # Step 4: Enforce total SSE wire-byte page budget across entries, collapsed
     # segments, journal ordinals, and inline_ui.
     bounded = _bound_condensed_page(
+        memo=strip_memo,
         entries=merged_entries,
         raw_entries=merged_raw,
         entry_seqs=ordered_seqs,
@@ -2962,16 +2968,18 @@ def read_condensed_tail_streaming(
                         ]
                         pre_capped_older = True
                 break
+    binding_view = session_id if diff_bindings and session_id else None
+    strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
     entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
         active_visible,
         session_id=session_id,
-        supplements=supplements,
-        diff_bindings=diff_bindings,
+        memo=strip_memo,
         journal_order=False,
         clip_reason="open_frame_cap",
     )
 
     bounded = _bound_condensed_page(
+        memo=strip_memo,
         entries=entries,
         raw_entries=surviving_raw,
         entry_seqs=entry_seqs,
@@ -2992,15 +3000,16 @@ def read_condensed_tail_streaming(
         # shrank the pre-capped slice below ``wire_budget``. Fall back to the
         # untrimmed visible rows and full collapsed segments for exact parity.
         pre_capped_older = False
+        strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
         entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
             full_visible_raw_pairs,
             session_id=session_id,
-            supplements=supplements,
-            diff_bindings=diff_bindings,
+            memo=strip_memo,
             journal_order=False,
             clip_reason="open_frame_cap",
         )
         bounded = _bound_condensed_page(
+            memo=strip_memo,
             entries=entries,
             raw_entries=surviving_raw,
             entry_seqs=entry_seqs,
