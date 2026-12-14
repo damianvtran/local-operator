@@ -1,6 +1,6 @@
 ---
 name: first-run
-description: "Aida's first-run walkthrough: introduce herself and Local Operator as the primary guide, capture user context to global memory (optionally via inline UI cards), discover plugins, build global teams, import history from other harnesses, and introduce skills, schedules, browser+1Password, and mobile."
+description: "Aida's first-run walkthrough: introduce herself and Local Operator, save preferences to global memory, discover plugins, build teams, and import harness history."
 ---
 
 # Aida first-contact walkthrough
