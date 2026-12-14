@@ -9,6 +9,8 @@ import pytest
 
 from local_operator.harness.types import Message, TextContent, ToolCall
 from local_operator.harness.verifier import (
+    COMPLETION_REPAIR_MAX_REQUESTS,
+    COMPLETION_REPAIR_R2_MAX_REQUESTS,
     CRITIC_V2_LIMITS,
     CRITIC_V2_RECHECK_LIMITS,
     EVIDENCE_BEGIN,
@@ -53,6 +55,10 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
     assert "leaked credential" in flat
     assert "Anti-False-FAIL" in flat
     assert "UNMET ONLY when you directly observe" in flat
+    assert "Security and credential hygiene take precedence" in flat
+    assert "before committing or pushing to git" in flat
+    assert "Consolidate checks into 1-2 compound read-only scripts" in flat
+    assert "never spend one command per requirement" in flat
 
     # Legacy profile stays untouched; typed profile uses TYPED_VERIFIER_INSTRUCTIONS.
     legacy = verifier_profile()
@@ -64,16 +70,19 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
 
 
 def test_critic_v2_limits_constants_and_factory() -> None:
-    assert CRITIC_V2_LIMITS.max_commands == 6
+    assert CRITIC_V2_LIMITS.max_commands == 4
     assert CRITIC_V2_LIMITS.local_tool_allowance == 0
-    assert CRITIC_V2_LIMITS.max_requests == 8
-    assert CRITIC_V2_LIMITS.wall_s == 150.0
+    assert CRITIC_V2_LIMITS.max_requests == 6
+    assert CRITIC_V2_LIMITS.wall_s == 120.0
+    assert critic_v2_limits() == CRITIC_V2_LIMITS
 
     assert CRITIC_V2_RECHECK_LIMITS.max_commands == 2
     assert CRITIC_V2_RECHECK_LIMITS.local_tool_allowance == 0
     assert CRITIC_V2_RECHECK_LIMITS.max_requests == 4
     assert CRITIC_V2_RECHECK_LIMITS.wall_s == 45.0
 
+    assert COMPLETION_REPAIR_MAX_REQUESTS == 18
+    assert COMPLETION_REPAIR_R2_MAX_REQUESTS == 8
     assert MAX_TYPED_CLAIM_CHARS == 1_500
 
     custom = critic_v2_limits(max_commands=3, wall_s=90.0)

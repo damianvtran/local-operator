@@ -35448,7 +35448,7 @@ class Session:
         return None
 
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
-        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v2.1 check.
+        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v2.2 check.
 
         Runs ONLY after ``_todo_continuation`` and ``_project_continuation``
         return ``[]``, with at most TWO rounds per turn (hard-latched):
@@ -35458,7 +35458,7 @@ class Session:
           configured and GUI/browser calls occurred (or no visual deliverable
           files exist). Challenges ONLY on ``FAIL`` verdicts carrying concrete
           ``UNMET`` findings, bounded by
-          ``ScopedRequestBudget(12, scope="verifier-repair")``.
+          ``ScopedRequestBudget(18, scope="verifier-repair")``.
         * **Selective Round 2:** Fires ONLY after a Round-1 ``FAIL`` repair
           when ``(len(r1_unmet) >= 2 or is_visual_unmet)`` AND remaining
           budgets satisfy ``remaining_wall_s >= 90.0`` and

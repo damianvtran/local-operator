@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
@@ -302,6 +304,8 @@ async def test_inspect_local_browser_blocks_websocket_302_cross_origin_redirect_
     trap_port_box: list[int] = []
 
     class RedirectHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/json/list":
                 port_self = trap_port_box[0]
@@ -318,15 +322,20 @@ async def test_inspect_local_browser_blocks_websocket_302_cross_origin_redirect_
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(payload)
                 return
             if self.path == "/hop":
                 self.send_response(302)
                 self.send_header("Location", f"ws://127.0.0.1:{target_port}/ssrf-probe")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 return
             self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
             self.end_headers()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -340,6 +349,7 @@ async def test_inspect_local_browser_blocks_websocket_302_cross_origin_redirect_
     try:
         res = await inspect_local_browser("0", ports=(trap_port,))
         assert res.ok is False and res.not_dispatched is True
+        assert "cannot follow cross-origin redirect" in (res.error or "")
         assert redirect_hits == [], f"SSRF redirect target was contacted: {redirect_hits!r}"
     finally:
         trap_server.shutdown()
@@ -466,6 +476,179 @@ async def test_scrub_url_fragments_and_malformed_screenshot_base64_degrades_to_d
             assert "Invoice #42" in res.summary
             assert "Total due: $125.00" in res.summary
             assert "fragsecret" not in res.summary
+            assert "Screenshot omitted" in res.summary
+            assert "read-only DOM text captured above." in res.summary
         finally:
+            http_server.shutdown()
+            http_server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_inspect_local_browser_preserves_dom_when_screenshot_hangs_on_bg_tab() -> None:
+    """Gen 9.2 regression: when Page.captureScreenshot hangs >3 s on an inactive/background
+    tab while Runtime.evaluate succeeds immediately, DOM-first inspection preserves the
+    full DOM text and returns cleanly in ~2.5 s with ``not_dispatched=False``."""
+    cdp_methods_seen: list[str] = []
+    release_hang = asyncio.Event()
+
+    async def hung_shot_cdp_handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            method = msg["method"]
+            cdp_methods_seen.append(method)
+            if method == "Runtime.evaluate":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": msg["id"],
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": {
+                                        "title": "Background Tab Report",
+                                        "url": "https://app.local/reports/q4?token=secret-tok",
+                                        "headings": [{"level": "h1", "text": "Revenue Q4"}],
+                                        "forms": [
+                                            {
+                                                "tag": "input",
+                                                "type": "text",
+                                                "name": "status",
+                                                "label": "Approval Status",
+                                                "value": "Approved",
+                                                "checked": None,
+                                                "disabled": False,
+                                            }
+                                        ],
+                                        "tables": [[["Quarter", "Total"], ["Q4", "$950,000"]]],
+                                        "text": (
+                                            "Final Q4 total confirmed: $950,000. "
+                                            "Internal=bg-tab-secret"
+                                        ),
+                                    },
+                                }
+                            },
+                        }
+                    )
+                )
+            elif method == "Page.captureScreenshot":
+                # Simulate an inactive/background Chromium tab that refuses to paint for >3 s.
+                try:
+                    await asyncio.wait_for(release_hang.wait(), timeout=8.0)
+                except (TimeoutError, asyncio.TimeoutError):
+                    pass
+
+    async with ws_serve(hung_shot_cdp_handler, "127.0.0.1", 0) as ws_server:
+        ws_port = int(ws_server.sockets[0].getsockname()[1])
+        http_server, http_port = _start_http_json_list_server(
+            [
+                {
+                    "type": "page",
+                    "title": "Background Tab Report",
+                    "url": "https://app.local/reports/q4?token=secret-tok",
+                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{ws_port}/devtools/page/bg0",
+                }
+            ]
+        )
+        try:
+            started = time.monotonic()
+            res = await inspect_local_browser(
+                "0",
+                ports=(http_port,),
+                secrets=("bg-tab-secret",),
+            )
+            elapsed = time.monotonic() - started
+            assert res.ok is True, res.error
+            assert res.not_dispatched is False
+            assert res.images == []
+            assert cdp_methods_seen == ["Runtime.evaluate", "Page.captureScreenshot"]
+            assert "Background Tab Report" in res.summary
+            assert "Revenue Q4" in res.summary
+            assert "Approved" in res.summary
+            assert "$950,000" in res.summary
+            assert "bg-tab-secret" not in res.summary
+            assert "secret-tok" not in res.summary
+            assert (
+                "Screenshot omitted (tab did not paint within 2.5s; likely background tab); "
+                "read-only DOM text captured above."
+            ) in res.summary
+            assert 2.0 <= elapsed < 4.5, f"expected ~2.5s bounded return, took {elapsed:.2f}s"
+        finally:
+            release_hang.set()
+            http_server.shutdown()
+            http_server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_inspect_local_browser_empty_screenshot_and_dom_timeout_edges() -> None:
+    """Empty screenshot data preserves DOM text with an omission note, while a hung
+    Runtime.evaluate fails cleanly at the bounded DOM timeout."""
+    release_dom_hang = asyncio.Event()
+    mode = {"hang_dom": False}
+
+    async def edge_cdp_handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg["method"] == "Runtime.evaluate":
+                if mode["hang_dom"]:
+                    try:
+                        await asyncio.wait_for(release_dom_hang.wait(), timeout=5.0)
+                    except (TimeoutError, asyncio.TimeoutError):
+                        pass
+                    return
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": msg["id"],
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": {
+                                        "title": "Empty Shot Page",
+                                        "url": "https://app.local/empty",
+                                        "headings": [],
+                                        "forms": [],
+                                        "tables": [],
+                                        "text": "DOM survived empty screenshot.",
+                                    },
+                                }
+                            },
+                        }
+                    )
+                )
+            elif msg["method"] == "Page.captureScreenshot":
+                await ws.send(json.dumps({"id": msg["id"], "result": {"data": ""}}))
+
+    async with ws_serve(edge_cdp_handler, "127.0.0.1", 0) as ws_server:
+        ws_port = int(ws_server.sockets[0].getsockname()[1])
+        http_server, http_port = _start_http_json_list_server(
+            [
+                {
+                    "type": "page",
+                    "title": "Empty Shot Page",
+                    "url": "https://app.local/empty",
+                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{ws_port}/devtools/page/e0",
+                }
+            ]
+        )
+        try:
+            empty_shot = await inspect_local_browser("0", ports=(http_port,))
+            assert empty_shot.ok is True, empty_shot.error
+            assert empty_shot.not_dispatched is False
+            assert empty_shot.images == []
+            assert "DOM survived empty screenshot." in empty_shot.summary
+            assert "Screenshot omitted" in empty_shot.summary
+
+            mode["hang_dom"] = True
+            dom_timed_out = await inspect_local_browser(
+                "0",
+                ports=(http_port,),
+                dom_timeout_s=0.3,
+                inspect_timeout_s=2.0,
+            )
+            assert dom_timed_out.ok is False
+            assert dom_timed_out.not_dispatched is False
+            assert "Timed out inspecting local browser tab" in (dom_timed_out.error or "")
+        finally:
+            release_dom_hang.set()
             http_server.shutdown()
             http_server.server_close()

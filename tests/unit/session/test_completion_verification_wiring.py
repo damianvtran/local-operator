@@ -5,7 +5,7 @@ Covers:
 2. ``is_visual_unmet_finding`` visual-only defect gating (ignoring visual keywords inside MET rows).
 3. Real ``Session._guardrail_continuations`` ordering (``_todo_continuation`` before verification),
    1/turn hard latch, single ``AgentEndEvent``, ``ExecutionArtifactLedger`` delta & manifest,
-   ``PASS`` / ``INCONCLUSIVE`` / ``FAIL`` handling, ``ScopedRequestBudget(12)`` bounding & cleanup,
+   ``PASS`` / ``INCONCLUSIVE`` / ``FAIL`` handling, ``ScopedRequestBudget(18)`` bounding & cleanup,
    visual-only ``completion_screenshot_provider`` attachment, and repair ``cache_read_share``.
 4. ``lop exec`` CLI flags (``--verify`` / ``--no-verify``), background worker argv forwarding,
    workspace vs no-workspace defaults, and TUI/SDK default ``"off"``.
@@ -474,7 +474,7 @@ async def test_session_todo_continuation_runs_before_completion_verification_and
 ) -> None:
     """Step 1 (``_todo_continuation``) resolves open todos BEFORE Step 3
     (``_completion_verification_continuation``) runs; on FAIL, warm repair runs
-    bounded by ``ScopedRequestBudget(12)`` inside the SAME turn (1 AgentEndEvent),
+    bounded by ``ScopedRequestBudget(18)`` inside the SAME turn (1 AgentEndEvent),
     cleans up the budget afterward, never verifies twice, and records telemetry."""
     del config_dir
     workspace = tmp_path / "ws"
@@ -862,11 +862,11 @@ async def test_session_never_challenges_pass_or_inconclusive(
 
 
 @pytest.mark.asyncio
-async def test_session_repair_turn_bounded_by_scoped_request_budget_12_and_cleans_up(
+async def test_session_repair_turn_bounded_by_scoped_request_budget_18_and_cleans_up(
     tmp_path: Path, config_dir: Path
 ) -> None:
-    """If repair keeps calling tools, ``ScopedRequestBudget(12, scope='verifier-repair')``
-    gates tools at request 11 so request 12 writes a handoff, and uninstalls at turn end."""
+    """If repair keeps calling tools, ``ScopedRequestBudget(18, scope='verifier-repair')``
+    gates tools at request 17 so request 18 writes a handoff, and uninstalls at turn end."""
     del config_dir
     workspace = tmp_path / "ws_cap"
     workspace.mkdir()
@@ -905,7 +905,7 @@ async def test_session_repair_turn_bounded_by_scoped_request_budget_12_and_clean
         if parent_step == 4:
             return _usage_text_turn("Done.")
 
-        # Inside repair turn: keep calling write until tool_gate refuses at 11/12.
+        # Inside repair turn: keep calling write until tool_gate refuses at 17/18.
         repair_steps += 1
         tool_texts = [m.text or "" for m in request.messages if m.role == "tool"]
         if any("Repair request budget reached" in t for t in tool_texts):
@@ -931,10 +931,10 @@ async def test_session_repair_turn_bounded_by_scoped_request_budget_12_and_clean
         await session.dispose()
 
     assert saw_repair_gate_refusal is True
-    assert repair_steps == COMPLETION_REPAIR_MAX_REQUESTS
+    assert repair_steps == COMPLETION_REPAIR_MAX_REQUESTS == 18
     assert session._scoped_request_budgets == []
     assert stream._scoped_request_budgets == []
-    assert session.completion_verification_telemetry["verdicts"][0]["repair_requests"] == 12
+    assert session.completion_verification_telemetry["verdicts"][0]["repair_requests"] == 18
 
 
 @pytest.mark.asyncio
@@ -1203,7 +1203,7 @@ async def test_automation_pipeline_no_workspace_zero_aux_exact_1to1_receipts_and
     assert session._turn_artifact_ledger is None
     assert session.completion_verification_telemetry["triggered"] is False
     assert session.completion_verification_telemetry["artifact_ledger_mutation_count"] == 0
-    assert CRITIC_V2_LIMITS.wall_s == 150.0
+    assert CRITIC_V2_LIMITS.wall_s == 120.0
 
 
 @pytest.mark.asyncio
@@ -1960,7 +1960,7 @@ async def test_verify_completion_one_shot_child_continuation_turns_lazy_check_in
     nudge = continuation_prompts[0]
     assert "1/4 MET = 25%" in nudge
     assert "total equals 42" in nudge
-    assert "5 command(s) remain" in nudge
+    assert "3 command(s) remain" in nudge
     # All 4 requests ran inside ONE verifier child job (same warm KV cache)!
     assert verdict.job_id is not None
     assert len(stream.by_job[verdict.job_id]) == 4
