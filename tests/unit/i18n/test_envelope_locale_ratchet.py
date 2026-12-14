@@ -75,6 +75,7 @@ UNPINNED_TEXT_SITES: dict[str, int] = {
     "local_operator/hub_sync/skill_adoption_service.py": 1,
     "local_operator/hub_sync/skill_storage.py": 2,
     # Route bodies the desktop paints.
+    "local_operator/server/routes/auth.py": 1,
     "local_operator/server/routes/desktop_tunnel_setup.py": 2,
     "local_operator/server/routes/desktop_sessions.py": 2,
     # A fixed voice phrase is synthesised and spoken to the person at the
