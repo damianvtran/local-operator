@@ -1924,7 +1924,7 @@ async def test_economic_stale_image_flush_fires_on_thin_high_discount_visual_loo
     tmp_path,
 ) -> None:
     """On a verified >=10x large-window route (max_frames=180), a thin visual
-    loop with minimal surviving uncached history flushes economically at ~64
+    loop with minimal surviving uncached history flushes economically at ~80
     stale frames rather than carrying 180 dead frames in cache reads, while an
     identical loop carrying a massive uncached user prompt (``BRIEF``) defers."""
     from local_operator.compaction.pruning import (
@@ -1932,7 +1932,7 @@ async def test_economic_stale_image_flush_fires_on_thin_high_discount_visual_loo
         STALE_FLUSH_ECONOMIC_MIN_FRAMES,
     )
 
-    paths = [f"/scratch/econ-{i}.png" for i in range(135)]
+    paths = [f"/scratch/econ-{i}.png" for i in range(168)]
     _PIXELS.update({path: base64.b64encode(f"png:{path}".encode() * 8).decode() for path in paths})
     stream = RecordingStream(paths)
     session = _session(tmp_path / "econ-1m", stream, model=MODEL)
@@ -1942,12 +1942,12 @@ async def test_economic_stale_image_flush_fires_on_thin_high_discount_visual_loo
         await session.dispose()
 
     broken = _divergences(stream.sent)
-    assert len(broken) >= 2, f"expected periodic economic flushes across 135 frames, got {broken}"
+    assert len(broken) >= 2, f"expected periodic economic flushes across 168 frames, got {broken}"
     assert max(stream.frames_sent) <= STALE_FLUSH_ECONOMIC_MIN_FRAMES + SESSION_KEEP_RECENT_FRAMES
 
     # Same loop with heavy uncached user prompt (BRIEF ~120k tokens) must defer
     # because rewriting messages[0:] exceeds STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS.
-    heavy_paths = paths[:70]
+    heavy_paths = paths[:90]
     heavy_stream = RecordingStream(heavy_paths)
     heavy_session = _session(tmp_path / "econ-1m-heavy", heavy_stream, model=MODEL)
     try:
@@ -1991,7 +1991,7 @@ async def test_session_reclaims_excess_read_images_without_browser_or_captured_f
             ],
             provider_payload={"details": {"path": f"/tmp/page-{i}.png", "mime_type": "image/png"}},
         )
-        for i in range(72)  # 72 >= 48 -> 64 reclaimable (hits economic min 64), 8 kept
+        for i in range(88)  # 88 >= 48 -> 80 reclaimable (hits economic min 80), 8 kept
     ]
     history: list[Message] = [user_msg]
     for i, msg in enumerate(read_msgs):
@@ -2086,7 +2086,7 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
             ],
             provider_payload={"details": {"path": f"/tmp/slice-{i}.png", "mime_type": "image/png"}},
         )
-        for i in range(72)
+        for i in range(88)  # 88 - 8 = 80 reclaimable (96,000 freed tokens)
     ]
     history: list[Message] = [Message.user("Inspect slices")]
     for i, msg in enumerate(read_msgs):
@@ -2112,8 +2112,8 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
         compaction_settings=CompactionSettings(),
     )
     try:
-        # 174,800 - 10,800 = 164,000 wire growth vs 76,800 freed -> 87,200 surviving
-        # (breakeven ~28.4 turns at ratio=0.04 > 10.0) -> MUST defer.
+        # 174,800 - 10,800 = 164,000 wire growth vs 96,000 freed -> 68,000 surviving
+        # (breakeven ~17.7 turns at ratio=0.04 > 8.0) -> MUST defer.
         session._last_usage = Usage(input_tokens=10, context_tokens=174_800)
         session._last_provider_request_ms = int(__import__("time").time() * 1000)
         flushed = await session._sweep_stale_outputs(
@@ -2124,9 +2124,9 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
         )
         assert flushed is False
 
-        # Control: with low wire growth (100,800 - 10,800 = 90,000 -> 13,200 surviving,
-        # breakeven ~4.3 turns <= 10.0), the exact same history flushes cleanly!
-        session._last_usage = Usage(input_tokens=10, context_tokens=100_800)
+        # Control: with low wire growth (120,800 - 10,800 = 110,000 -> 14,000 surviving,
+        # breakeven ~3.65 turns <= 8.0), the exact same history flushes cleanly!
+        session._last_usage = Usage(input_tokens=10, context_tokens=120_800)
         flushed_control = await session._sweep_stale_outputs(
             compaction_api,
             CompactionSettings(),
@@ -2134,5 +2134,69 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
             only_if_due=True,
         )
         assert flushed_control is True
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_session_forwards_cache_ratio_to_prune_tool_outputs_preventing_mid_turn_wipe(
+    tmp_path,
+) -> None:
+    """``Session._sweep_stale_outputs`` forwards the route's
+    ``cache_read_to_write_ratio`` to ``prune_tool_outputs``, preventing a
+    15k-token superseded read inside a warm sent prefix from wiping the cache on
+    a high-discount Sonnet 5.5 route."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.pruning import SUPERSEDED_NOTICE
+    from local_operator.harness.types import Message
+
+    old_read = Message(
+        id="big-read-1",
+        role="tool",
+        tool_call_id="call-big-1",
+        tool_name="read",
+        content=[TextContent(text="token " * 15_000)],
+        provider_payload={"details": {"path": "/repo/app.log"}},
+    )
+    new_read = Message(
+        id="big-read-2",
+        role="tool",
+        tool_call_id="call-big-2",
+        tool_name="read",
+        content=[TextContent(text="fresh summary")],
+        provider_payload={"details": {"path": "/repo/app.log"}},
+    )
+    history: list[Message] = [
+        Message.user("inspect app.log"),
+        old_read,
+        Message.assistant("word " * 4_000),
+        new_read,
+        Message.assistant("reviewed"),
+    ]
+    sonnet_1m = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-5-5",
+        context_window=1_000_000,
+        supports_images=True,
+    )
+    session = Session(
+        model=sonnet_1m,
+        stream_fn=RecordingStream([]),
+        tools=[],
+        transcript=Transcript(tmp_path / "oversized-ratio"),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(),
+    )
+    try:
+        session._last_usage = Usage(input_tokens=20_000, context_tokens=20_000)
+        session._last_provider_request_ms = int(__import__("time").time() * 1000)
+        await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            history,
+            only_if_due=False,
+        )
+        # 15k-token superseded read is preserved (no mid-turn warm prefix wipe on 12.5x/25x route).
+        assert old_read.text != SUPERSEDED_NOTICE
     finally:
         await session.dispose()

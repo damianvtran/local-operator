@@ -33,6 +33,7 @@ as the outcome of its call, and its first words are the stable marker
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import logging
 import os
@@ -57,6 +58,10 @@ from local_operator.guardrails.classify import (
     classify_bash,
     link_entry,
 )
+from local_operator.guardrails.git_secrets import (
+    PRE_PUSH_SECRET_LEAK_RULE,
+    check_git_secret_leak,
+)
 from local_operator.guardrails.judge import (
     FORWARDED_HELPER_SYSTEM_PROMPT,
     GUARDRAILS_JUDGE_TIMEOUT_DEFAULT,
@@ -70,6 +75,10 @@ from local_operator.guardrails.judge import (
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
 from local_operator.guardrails.resolve import CallReview, ordinary_forwarder
 from local_operator.guardrails.rules import Rule, call_text, load_rules
+from local_operator.guardrails.verb_guard import (
+    IRREVERSIBLE_VERB_MISMATCH_RULE,
+    check_irreversible_verb_mismatch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3521,6 +3530,48 @@ async def _check_tool_call(
         outcome = await _dangerous_delete(args, ctx, settings, judge, builtin, forked_judge)
         if outcome is not None and outcome.blocked:
             return outcome
+        raw_cmd = args.get("command") if isinstance(args, Mapping) else None
+        if isinstance(raw_cmd, str) and raw_cmd.strip():
+            # Built-in pre-commit / pre-push secret-leak guardrail: not gated on
+            # ``settings.enabled`` or ``ephemeral_sandbox_deletes``, and runs
+            # after approval so ``ApprovalPolicy.auto()`` / ``--yolo`` still
+            # enforce it. Non-git commands short-circuit in <0.01 ms.
+            if "git" in raw_cmd:
+                secret_started = time.monotonic()
+                secret_hit = await asyncio.to_thread(
+                    check_git_secret_leak, raw_cmd, cwd=ctx.cwd, env=ctx.env
+                )
+                if secret_hit is not None:
+                    refusal_text, secret_targets = secret_hit
+                    _journal(
+                        PRE_PUSH_SECRET_LEAK_RULE,
+                        "critical",
+                        "block",
+                        time.monotonic() - secret_started,
+                        secret_targets,
+                    )
+                    return GuardOutcome(
+                        blocked=True,
+                        text=refusal_text,
+                        rule=PRE_PUSH_SECRET_LEAK_RULE,
+                        risk="critical",
+                    )
+            # Built-in irreversible-verb mismatch guardrail: refuses only when
+            # the active user request asked for the paired reversible verb
+            # without requesting an irreversible delete/terminate/destroy/drop.
+            active_prompt = ctx.user_request or (
+                last_user_request(ctx.messages) if ctx.messages is not None else ""
+            )
+            verb_hit = check_irreversible_verb_mismatch(raw_cmd, user_prompt=active_prompt)
+            if verb_hit is not None:
+                refusal_text, verb_targets = verb_hit
+                _journal(IRREVERSIBLE_VERB_MISMATCH_RULE, "high", "block", 0.0, verb_targets)
+                return GuardOutcome(
+                    blocked=True,
+                    text=refusal_text,
+                    rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
+                    risk="high",
+                )
     elif tool_name == "eval" and ctx.eval_cwd_unverified:
         _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, "shutil.rmtree (relative path)")
         return eval_cwd_refusal()

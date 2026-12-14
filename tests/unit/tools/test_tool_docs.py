@@ -1001,7 +1001,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1574 -> 1646 (+72), the same params and notes line as ``agent``.
     "team": 1646,
     "team_delete": 86,
-    "todo": 536,
+    # RE-MEASURED (Gen 9 PR 1): 536 -> 541 (+5), showing the compact
+    # ``op='init', items=[...]`` call shape in ``build_todo_tool`` description.
+    "todo": 541,
     # NEW (video phase, 2026-10-10): the ``video_status`` doc — the cold-safe
     # read side: states, the at-most-once registration and the watcher handoff.
     "video_status": 202,

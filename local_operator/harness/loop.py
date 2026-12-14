@@ -913,8 +913,16 @@ NO_PROGRESS_MAX_PERIOD = 3
 # run while leaving hard-abort limits conservative.
 VISUAL_STAGNATION_WARNING = 6
 MAX_VISUAL_STAGNATION_NUDGES = 2
+VISUAL_OSCILLATION_WINDOW = 8
+VISUAL_OSCILLATION_MAX_STATES = 2
+VISUAL_OSCILLATION_MIN_TRANSITIONS = 3
+MAX_VISUAL_OSCILLATION_NUDGES = 2
 SLEEP_POLL_WARNING = 4
 MAX_SLEEP_POLL_NUDGES = 2
+#: Step counts at which long autonomous turns receive a compact strategic
+#: checkpoint injection (appended as ``RENDERED_INJECTION_KEY`` user message;
+#: zero prefix wipe; zero fires on turns shorter than 65 steps).
+AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 110)
 
 VISUAL_STAGNATION_PIVOT_PROMPT = (
     "Screen state has not visibly changed across the last 6 steps. "
@@ -922,11 +930,28 @@ VISUAL_STAGNATION_PIVOT_PROMPT = (
     "shell/accessibility tree, try a different mechanism, or switch "
     "to a direct programmatic approach."
 )
+VISUAL_OSCILLATION_PIVOT_PROMPT = (
+    "Screen state is oscillating between the same 2 views across the last 8 steps. "
+    "Stop toggling this UI sequence; inspect the root blocker via shell or "
+    "accessibility/DOM tools, try a different mechanism, or switch to a direct "
+    "programmatic approach."
+)
 SLEEP_POLL_PIVOT_PROMPT = (
     "Detected repeated short sleep/poll turns. Wait cleanly in a single "
     "bounded command or check whether the background process is "
     "stuck/finished instead of polling turn-by-turn."
 )
+
+
+def autonomous_checkpoint_prompt(step: int) -> str:
+    """Compact (~45-token) strategic checkpoint for long autonomous runs."""
+    return (
+        f"Strategic checkpoint (step {step}): pause and assess progress against the "
+        "original request. If a UI or command loop is not converging, switch to a "
+        "direct scripted or programmatic path. Focus only on remaining unmet "
+        "requirements, verify deliverables, and finish cleanly."
+    )
+
 
 #: How many times ONE run re-asks the model after a tool call arrived with no
 #: NAME at all. ``_model_turn`` drops such calls before anything executes them
@@ -2124,6 +2149,7 @@ class _BatchProgress:
     warn: bool = False
     limit: tuple[int, int] | None = None
     visual_stagnation_warn: bool = False
+    visual_oscillation_warn: bool = False
     sleep_poll_warn: bool = False
 
 
@@ -2145,6 +2171,9 @@ class _NoProgressGuard:
     last_visual_digest: str | None = None
     last_visual_raw: bytes | None = None
     visual_stagnation_streak: int = 0
+    _recent_visual_digests: deque[str] = field(
+        default_factory=lambda: deque(maxlen=VISUAL_OSCILLATION_WINDOW)
+    )
     last_sleep_poll_sig: str | None = None
     sleep_poll_streak: int = 0
 
@@ -2225,15 +2254,38 @@ class _NoProgressGuard:
                         )
                 if is_same_screen:
                     self.visual_stagnation_streak += 1
+                    canonical_digest = self.last_visual_digest or cur_digest
                 else:
                     self.last_visual_digest = cur_digest
                     self.last_visual_raw = cur_raw
                     self.visual_stagnation_streak = 1
+                    canonical_digest = cur_digest
                 if (
                     self.visual_stagnation_streak >= VISUAL_STAGNATION_WARNING
                     and self.visual_stagnation_streak % VISUAL_STAGNATION_WARNING == 0
                 ):
                     batch.visual_stagnation_warn = True
+                # Track recent clock-masked visual states to detect 2-state
+                # UI toggle/scroll oscillation (e.g. A/B/A/B) that resets
+                # ``visual_stagnation_streak`` every step. Require >= 3 state
+                # transitions so a single one-way screen change (AAAA -> BBBB)
+                # or single open/close never triggers a false positive, and
+                # let ``visual_stagnation_warn`` own pure 1-state freezes.
+                self._recent_visual_digests.append(canonical_digest)
+                if len(self._recent_visual_digests) == VISUAL_OSCILLATION_WINDOW:
+                    unique_states = len(set(self._recent_visual_digests))
+                    if 1 < unique_states <= VISUAL_OSCILLATION_MAX_STATES:
+                        transitions = sum(
+                            1
+                            for prev, nxt in zip(
+                                self._recent_visual_digests,
+                                list(self._recent_visual_digests)[1:],
+                            )
+                            if prev != nxt
+                        )
+                        if transitions >= VISUAL_OSCILLATION_MIN_TRANSITIONS:
+                            batch.visual_oscillation_warn = True
+                            self._recent_visual_digests.clear()
             sleep_sigs = [_sleep_poll_signature(call) for call in calls]
             if (
                 sleep_sigs
@@ -2334,6 +2386,7 @@ class _NoProgressGuard:
         self.last_visual_digest = None
         self.last_visual_raw = None
         self.visual_stagnation_streak = 0
+        self._recent_visual_digests.clear()
         self.last_sleep_poll_sig = None
         self.sleep_poll_streak = 0
 
@@ -3357,7 +3410,10 @@ class AgentLoop:
         contract_advised = False
         no_progress_recoveries = 0
         visual_stagnation_nudges = 0
+        visual_oscillation_nudges = 0
         sleep_poll_nudges = 0
+        tool_steps = 0
+        checkpoint_steps_fired: set[int] = set()
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
         nameless_call_recoveries = 0
@@ -4831,6 +4887,8 @@ class AgentLoop:
                         message=public_turn_message,
                         tool_results=public_tool_results,
                     )
+                    if assistant.tool_calls:
+                        tool_steps += 1
                     progress = no_progress.observe_batch(
                         assistant.tool_calls,
                         tool_results,
@@ -4923,6 +4981,23 @@ class AgentLoop:
                         new_messages.append(recovery)
                         yield MessageStartEvent(message=recovery)
                         yield MessageEndEvent(message=recovery)
+                    elif (
+                        progress.visual_oscillation_warn
+                        and visual_oscillation_nudges < MAX_VISUAL_OSCILLATION_NUDGES
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        visual_oscillation_nudges += 1
+                        recovery = Message.user(
+                            VISUAL_OSCILLATION_PIVOT_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(recovery)
+                        new_messages.append(recovery)
+                        yield MessageStartEvent(message=recovery)
+                        yield MessageEndEvent(message=recovery)
                     elif progress.sleep_poll_warn and sleep_poll_nudges < MAX_SLEEP_POLL_NUDGES:
                         from local_operator.compaction.cutpoint import (
                             RENDERED_INJECTION_KEY,
@@ -4958,6 +5033,25 @@ class AgentLoop:
                         )
                     )
                     has_more_tool_calls = bool(assistant.tool_calls) and not context.quiet_candidate
+                    if (
+                        has_more_tool_calls
+                        and config.autonomous_checkpoints
+                        and tool_steps in AUTONOMOUS_CHECKPOINT_STEPS
+                        and tool_steps not in checkpoint_steps_fired
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        checkpoint_steps_fired.add(tool_steps)
+                        checkpoint = Message.user(
+                            autonomous_checkpoint_prompt(tool_steps),
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(checkpoint)
+                        new_messages.append(checkpoint)
+                        yield MessageStartEvent(message=checkpoint)
+                        yield MessageEndEvent(message=checkpoint)
                     if has_more_tool_calls and progress.unchanged:
                         from local_operator.compaction.cutpoint import (
                             RENDERED_INJECTION_KEY,

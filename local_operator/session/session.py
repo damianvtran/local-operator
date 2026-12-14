@@ -28514,6 +28514,13 @@ class Session:
                 # session — enforces the same thing the host installed via
                 # ``set_output_contract``.
                 final_response_gate=self._output_contract,
+                # Strategic checkpoint nudges (steps 65, 110) only on autonomous
+                # non-ask turns (``lop exec``, headless SDK workers, subagents),
+                # never on interactive human-in-the-loop sessions.
+                autonomous_checkpoints=(
+                    self._ask_user is None
+                    and (self.interactivity() is not True or bool(self._parent_session_id))
+                ),
             )
 
             # Install process-boundary C4 work-session sinks (O(1) no-op for
@@ -37814,6 +37821,7 @@ class Session:
         idle_flush_ms = int(resolved_idle)
         flush = False
         stale: Any = None
+        cache_ratio: float | None = None
         compute: Any = getattr(compaction_api, "stale_set", None)
         due: Any = getattr(compaction_api, "stale_flush_due", None)
         if callable(compute) and callable(due):
@@ -37838,7 +37846,6 @@ class Session:
                 compaction_api, "wire_bytes_settings_are_default", None
             )
             due_extra: dict[str, Any] = {}
-            cache_ratio: float | None = None
             if callable(route_resolver):
                 # Skip price lookup on small text-only boundaries (zero stale
                 # images and stale text still under the model's base ceiling):
@@ -38062,6 +38069,29 @@ class Session:
                 prune_outputs, "idle_flush_ms"
             ):
                 prune_extra["idle_flush_ms"] = idle_flush_ms
+            if _accepts_kwarg(prune_outputs, "cache_read_to_write_ratio"):
+                if cache_ratio is None and not flush:
+                    # Resolve the route cache ratio lazily when a potentially
+                    # oversized superseded read exists (skipping small/empty
+                    # sweeps so text-only fast paths incur zero lookup cost).
+                    stale_reads_for_ratio: Any = getattr(stale, "reads", ())
+                    has_large_superseded_read = any(
+                        sum(
+                            len(block.text)
+                            for block in swept[idx].content
+                            if isinstance(block, TextContent)
+                        )
+                        >= 8_000
+                        for idx in stale_reads_for_ratio
+                        if isinstance(idx, int) and 0 <= idx < len(swept)
+                    )
+                    if has_large_superseded_read:
+                        ratio_lookup = getattr(self, "_stale_flush_cache_ratio", None)
+                        if callable(ratio_lookup):
+                            ratio_awaitable = ratio_lookup()
+                            cache_ratio = await ratio_awaitable
+                if cache_ratio is not None:
+                    prune_extra["cache_read_to_write_ratio"] = cache_ratio
             try:
                 prune_outputs(swept, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):
