@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from local_operator.harness_import.titles import fallback_title, usable_title
 from local_operator.i18n import resolve
 from local_operator.i18n.keys import wire_harness_import_detail as _detail_keys
 from local_operator.i18n.messages import Msg, render, render_resolved
@@ -197,6 +198,17 @@ class SourceSession:
     #: Private content identity for staged archives; appendable journals leave
     #: this unset. Do not serialize it in listings, previews, or results.
     snapshot_digest: str | None = field(default=None, repr=False)
+    # A derived heading is display-only. In particular the raw ChatGPT title
+    # participates in the snapshot hash; never overwrite it with a suggestion.
+    topic: str = ""
+
+    @property
+    def display_title(self) -> str:
+        return (
+            usable_title(self.title, self.source_id)
+            or self.topic
+            or fallback_title(self.source, self.source_id, self.updated_ts or self.created_ts)
+        )
 
     def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
@@ -205,7 +217,7 @@ class SourceSession:
             "path": str(self.path),
             "alternate_paths": [str(p) for p in self.alternate_paths],
             "fork_parent_source_id": self.fork_parent_source_id,
-            "title": self.title,
+            "title": self.display_title,
             "cwd": self.cwd,
             "created_ts": self.created_ts,
             "updated_ts": self.updated_ts,

@@ -36,7 +36,7 @@ from textual.message import Message
 from textual.widgets import Static
 
 from local_operator.harness_import.jobs import JOBS, ImportJobBusy
-from local_operator.harness_import.service import HarnessImportService, normalise_title
+from local_operator.harness_import.service import HarnessImportService
 from local_operator.harness_import.sources.grokbot import snapshot_label
 from local_operator.harness_import.types import (
     ImportDiagnostic,
@@ -629,8 +629,8 @@ class HarnessImportView(Vertical):
         for index, row in enumerate(self._sessions):
             selected = index == self._session_index
             checked = row.source_id in self._selected
-            title = normalise_title(row.title) or row.source_id
-            if self._source == "grokbot" and title != snapshot_label(row.source_id):
+            title = row.display_title
+            if self._source == "grokbot" and row.title:
                 # Titles can repeat, and a reattached result has only source IDs.
                 # Keep the same handle visible even when the title is clipped.
                 title = f"{row.source_id[:8]} · {title}"

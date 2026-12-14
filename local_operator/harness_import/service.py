@@ -24,7 +24,6 @@ import re
 import shutil
 import threading
 import time
-import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from functools import partial
@@ -33,9 +32,8 @@ from typing import Any
 
 from local_operator.harness_import import manifest as manifest_store
 from local_operator.harness_import import memory as memory_import
-from local_operator.harness_import import store
+from local_operator.harness_import import store, titles
 from local_operator.harness_import.mapping import MappedSession, build_mapped_session
-from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.sources.antigravity import AntigravityAdapter
 from local_operator.harness_import.sources.base import (
     SnapshotSourceAdapter,
@@ -71,7 +69,9 @@ from local_operator.session.transcript import ENTRY_COMPACTION, Transcript
 #: anchor that lands later, so replay never sees a dangling ``first_kept_entry_id``.
 BATCH_ROWS = 200
 BATCH_BYTES = 4 * 1024 * 1024
-TITLE_MAX = 120
+# Keep the existing service API for tool callers; adapters share the same rules.
+TITLE_MAX = titles.TITLE_MAX
+normalise_title = titles.normalise_title
 #: Only legacy counted discovery uses this cache. Desktop presence probes and
 #: selected-source listings recheck the filesystem on every request.
 SOURCE_CACHE_SECONDS = 30.0
@@ -79,17 +79,6 @@ SOURCE_CACHE_SECONDS = 30.0
 
 class _ImportCancelled(RuntimeError):
     """Raised between write batches when the operator cancelled the job."""
-
-
-def normalise_title(text: str | None) -> str:
-    if not text:
-        return ""
-    # Drop control/format/private-use/surrogate characters: omp titles can
-    # begin with a private-use glyph that renders as tofu in lop's pickers.
-    text = "".join(char for char in str(text) if unicodedata.category(char)[0] != "C")
-    text = " ".join(text.split())
-    text, _ = redact_text(text)
-    return text[:TITLE_MAX].strip()
 
 
 def target_session_id(source: str, source_id: str) -> str:
@@ -433,10 +422,6 @@ class HarnessImportService:
                     session.snapshot_digest,
                 )
             row = session.to_dict()
-            # Titles are a result surface too: credential-shaped text must not
-            # reach the agent from preview while `sessions` redacts it, and
-            # private-use glyphs render as tofu in lop's pickers.
-            row["title"] = normalise_title(session.title)
             row["target_session_id"] = target_session_id(adapter.source, session.source_id)
             manifests = self._existing_manifests(session, adapter.source)
             row["already_imported"] = any(
@@ -953,7 +938,7 @@ class HarnessImportService:
         # with committed rows keeps its manifest so a resume can continue.
         created_here = not directory.exists()
         try:
-            self._materialise_target(directory, session, mapped, adapter.source)
+            self._materialise_target(directory, session, mapped)
             manifest_store.write_manifest(
                 directory,
                 self._manifest(
@@ -1193,19 +1178,23 @@ class HarnessImportService:
         directory: Path,
         session: SourceSession,
         mapped: MappedSession,
-        source: str,
     ) -> None:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         ensure_session_created_at(directory, session.created_ts or 0.0)
+        native_title = titles.usable_title(mapped.title, session.source_id)
         title = (
-            normalise_title(mapped.title)
-            or normalise_title(session.title)
-            or normalise_title(mapped.first_user_text)
-            or f"{source} {session.source_id}"[:TITLE_MAX]
+            native_title
+            or titles.usable_title(session.title, session.source_id)
+            # A discovery topic is only a hint. Prefer the actual active turn
+            # after replay has resolved forks, rollbacks and alternate files.
+            or titles.topic_title(mapped.first_user_text, session.source_id)
+            or session.display_title
         )
         from local_operator.resume import write_session_title
 
-        write_session_title(directory, title, user_set=mapped.title_user_set, past_names=[])
+        write_session_title(
+            directory, title, user_set=bool(native_title) and mapped.title_user_set, past_names=[]
+        )
 
     def _manifest(
         self,

@@ -25,7 +25,6 @@ from typing import Any, Literal, TypeGuard
 
 from local_operator.ansi import strip_control_sequences
 from local_operator.harness_import import store
-from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.sources.base import (
     ArchiveScan,
     UnsupportedBody,
@@ -36,6 +35,7 @@ from local_operator.harness_import.sources.base import (
     matches_query,
     paginate_sessions,
 )
+from local_operator.harness_import.titles import SOURCE_LABELS, topic_title
 from local_operator.harness_import.types import (
     ImportDiagnostic,
     ImportWarning,
@@ -48,7 +48,7 @@ from local_operator.harness_import.types import (
 from local_operator.i18n.keys import wire_harness_import_detail as _copy
 from local_operator.redaction_shapes import REDACTION_MARKER
 
-_LABEL = "Grok Bot"
+_LABEL = SOURCE_LABELS["grokbot"]
 _INBOX = ("imports", "inbox", "grokbot")
 _NATIVE = (_LABEL, "sand-client-persistence")
 _KEY = re.compile(
@@ -81,8 +81,7 @@ _MAX_INT = 2**53 - 1  # Exact integer range of the Electron writer.
 
 
 def snapshot_label(sid: str) -> str:
-    # Only the digest is public. Use the same short handle in listings and
-    # diagnostics, even if the snapshot has no trustworthy human title.
+    # Only the digest is public. Never include the account or filename in diagnostics.
     return f"{_LABEL} · {sid[:8]}"
 
 
@@ -522,7 +521,6 @@ class GrokBotAdapter:
             "grokbot",
             sid,
             Path(sid),
-            title=snapshot_label(sid),
             filename=name,
             snapshot_digest="",
             directory_id=dir_id,
@@ -744,7 +742,6 @@ class GrokBotAdapter:
                         "grokbot",
                         sid,
                         Path(sid),
-                        title=snapshot_label(sid),
                         filename=name,
                         snapshot_digest="",
                         directory_id=(parent.st_dev, parent.st_ino),
@@ -825,12 +822,11 @@ class GrokBotAdapter:
         # surface its counts, but don't write an empty completed chat.
         row.availability = "full" if replay else "metadata_only"
         row.message_count = replay
-        # There is no title in the replica. Use only actual human chat, never
-        # a roster, handoff or background task. Redact before folding lines.
-        from local_operator.harness_import.service import normalise_title
-
-        first = next((entry.text for entry in entries if entry.role == "user"), "")
-        row.title = normalise_title(redact_text(first)[0]) or row.title
+        # Never use handoffs, drafts, notices or Bot output as a human topic.
+        for entry in entries:
+            if entry.role == "user" and (heading := topic_title(entry.text, sid)):
+                row.title = heading
+                break
         if not replay:
             report("grokbot_no_chat", diagnostic(_copy.grokbot_no_chat))
         report("grokbot_snapshot", diagnostic(_copy.grokbot_snapshot))

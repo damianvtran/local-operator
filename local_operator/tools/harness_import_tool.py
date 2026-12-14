@@ -61,7 +61,10 @@ _BLOCKED_KEYS = frozenset(
 # roots outside the common macOS/Linux home directories.
 _PATH_START = r"(?:file://)?(?:(?:~[\w.-]*|[A-Za-z]:)?/|[A-Za-z]:\\|\\\\)"
 _ABS_PATH = re.compile(
-    rf"(?P<quote>[\"']){_PATH_START}[^\r\n]*?(?P=quote)" rf"|(?<![\w./\\]){_PATH_START}[^\s\"'<>]+"
+    # The shared display heading may have clipped off a closing quote. Treat
+    # that path as extending to the end, not just to its first space.
+    rf"(?P<quote>[\"']){_PATH_START}[^\r\n]*?(?:(?P=quote)|$)"
+    rf"|(?<![\w./\\]){_PATH_START}[^\s\"'<>]+"
 )
 _PAGEABLE_OPS = frozenset({"sessions", "preview", "status"})
 
@@ -226,7 +229,7 @@ def _public_session(session: SourceSession) -> dict[str, Any]:
     return {
         "source": session.source,
         "source_id": _strip_paths(session.source_id),
-        "title": _public_title(session.title),
+        "title": _public_title(session.display_title),
         "created_ts": session.created_ts,
         "updated_ts": session.updated_ts,
         "message_count": session.message_count,

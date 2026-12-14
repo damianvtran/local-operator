@@ -40,6 +40,7 @@ from local_operator.harness_import.sources.base import (
     matches_query,
     parse_ts,
 )
+from local_operator.harness_import.titles import SOURCE_LABELS, topic_title
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
     Availability,
@@ -167,6 +168,56 @@ def _parent_id(record: dict[str, Any]) -> str | None:
     return parent if isinstance(parent, str) and parent else None
 
 
+class _BranchTopics:
+    """Propagate only a bounded heading, not messages, along observed parent links."""
+
+    def __init__(self, pi: bool) -> None:
+        self.pi = pi
+        self.topics: dict[str, str] = {}
+        self.leaf: str | None = None
+        self.last_self_selected = ""
+
+    def observe(self, record: dict[str, Any], sid: str) -> None:
+        rid = _entry_id(record)
+        kind = record.get("type")
+        if not rid or kind == "session" or (not self.pi and kind == "title"):
+            return
+        # A reset, explicit null cursor, or jump to another branch must not
+        # advertise a cleared or off-branch request in the session picker.
+        leaf = rid if self.pi else record.get("activeLeafId", rid)
+        self.leaf = leaf if isinstance(leaf, str) else None
+        if leaf == rid:
+            self.last_self_selected = rid
+        topic = self.topics.get(_parent_id(record) or "", "")
+        if kind == "reset_boundary":
+            topic = ""
+        if not topic and kind == "message":
+            message = json_object(record.get("message"))
+            if message.get("role") == "user":
+                content = message.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        block if isinstance(block, str) else block["text"]
+                        for block in content
+                        if isinstance(block, str)
+                        or (
+                            isinstance(block, dict)
+                            and block.get("type") == "text"
+                            and isinstance(block.get("text"), str)
+                        )
+                    )
+                if isinstance(content, str):
+                    topic = topic_title(content, sid)
+        self.topics[rid] = topic
+
+    @property
+    def heading(self) -> str:
+        if self.leaf is None:
+            return ""
+        # Same missing-cursor fallback as _omp_leaf; an explicit null stays clear.
+        return self.topics.get(self.leaf, self.topics.get(self.last_self_selected, ""))
+
+
 def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
     """Light scan for listing: title, model, counts, timestamps, parent."""
     result = {
@@ -183,14 +234,18 @@ def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
     parents: dict[str, str | None] = {}
     models: dict[str, str] = {}
     leaf = ""
+    topics = _BranchTopics(pi)
+    sid = path.stem
     for ordinal, record in store.iter_jsonl(path):
         kind = record.get("type")
         if kind == "session" and not result["header"]:
+            sid = str(record.get("id") or path.stem)
             result["header"] = record
             result["created"] = parse_ts(record.get("timestamp"))
             result["parent"] = record.get("parentSession")
             result["updated"] = max(result["updated"], parse_ts(record.get("timestamp")))
             continue
+        topics.observe(record, sid)
         rid = _entry_id(record)
         if pi and rid:
             parents[rid] = _parent_id(record)
@@ -227,6 +282,7 @@ def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
         result["updated"] = max(result["updated"], parse_ts(record.get("timestamp")))
         if ordinal > _MAX_RECORDS:
             break
+    result["topic"] = topics.heading
     if pi and models:
         active, _ = _path_ids(parents, leaf)
         result["model"] = next((models[rid] for rid in reversed(active) if rid in models), None)
@@ -437,6 +493,7 @@ def _quick_browse_meta(
         sid = str(header.get("id") or path.stem)
 
         if covered:
+            topics = _BranchTopics(pi)
             messages = 0
             compactions = 0
             parents: dict[str, str | None] = {}
@@ -449,6 +506,7 @@ def _quick_browse_meta(
                     header_seen = True
                     updated = max(updated, parse_ts(record.get("timestamp")))
                     continue
+                topics.observe(record, sid)
                 rid = _entry_id(record)
                 if pi and rid:
                     parents[rid] = _parent_id(record)
@@ -489,6 +547,7 @@ def _quick_browse_meta(
                 "id": sid,
                 "cwd": cwd,
                 "title": title,
+                "topic": topics.heading,
                 "model": model,
                 "messages": messages,
                 "compactions": compactions,
@@ -497,7 +556,8 @@ def _quick_browse_meta(
                 "parent": parent,
             }
 
-        # Large file (> 96 KiB): extract header/title/model/timestamps from head + tail.
+        # A gap can hide a reset, the final leaf, or a cursor's target. Only
+        # explicit names survive sampling; never infer a branch from two windows.
         for chunk in (head_lines, tail_lines):
             for _number, record in _decode_jsonl_lines(chunk):
                 kind = record.get("type")
@@ -536,6 +596,7 @@ def _browse_meta_bytes(path: Path, meta: dict[str, Any] | None) -> int:
         base
         + len(str(meta.get("id") or ""))
         + len(str(meta.get("title") or "").encode("utf-8", errors="ignore"))
+        + len(str(meta.get("topic") or "").encode("utf-8"))
         + len(str(meta.get("cwd") or ""))
         + len(str(meta.get("model") or ""))
         + len(str(meta.get("parent") or ""))
@@ -688,6 +749,7 @@ class PiFamilyAdapter:
             path=path,
             fork_parent_source_id=fork_parent,
             title=meta.get("title"),
+            topic=meta.get("topic") or "",
             cwd=meta.get("cwd"),
             created_ts=meta.get("created") or float(meta.get("updated") or 0.0),
             updated_ts=meta.get("updated") or 0.0,
@@ -1026,6 +1088,7 @@ class PiFamilyAdapter:
                 source_id=sid,
                 path=path,
                 title=meta.get("title"),
+                topic=meta.get("topic") or "",
                 cwd=header.get("cwd") if isinstance(header.get("cwd"), str) else None,
                 created_ts=meta.get("created") or float(meta.get("updated") or 0.0),
                 updated_ts=meta.get("updated") or 0.0,
@@ -1166,6 +1229,7 @@ class PiFamilyAdapter:
                 source_id=str(header.get("id") or path.stem),
                 path=path,
                 title=meta.get("title"),
+                topic=meta.get("topic") or "",
                 cwd=header.get("cwd") if isinstance(header.get("cwd"), str) else None,
                 created_ts=meta.get("created") or float(meta.get("updated") or 0.0),
                 updated_ts=meta.get("updated") or 0.0,
@@ -1472,7 +1536,7 @@ class PiFamilyAdapter:
 
 class OmpAdapter(PiFamilyAdapter):
     source = "omp"
-    label = "omp (oh-my-pi)"
+    label = SOURCE_LABELS["omp"]
 
     def _agent_dir(self) -> Path | None:
         return resolve_agent_dir()

@@ -498,7 +498,9 @@ def test_counted_discovery_and_non_importable_reasons(
     assert info.detail == "imports/inbox/grokbot"
     scan = adapter.scan(snapshot_ids=set())
     (session,) = scan.sessions
-    assert session.updated_ts == 2 and session.title == f"Grok Bot · {_ID[:8]}"
+    assert session.updated_ts == 2
+    assert session.display_title == f"Grok Bot · {_ID[:8]} · 1970-01-01 00:00 UTC"
+    assert _ID not in session.display_title
     assert session.availability == availability and scan.warnings[0].code == code
     assert all(w.session_id == _ID and _ID not in w.message for w in scan.warnings)
 

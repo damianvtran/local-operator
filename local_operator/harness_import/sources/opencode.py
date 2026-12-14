@@ -33,6 +33,11 @@ from local_operator.harness_import.sources.base import (
     json_object,
     paginate_sessions,
 )
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
+)
 from local_operator.harness_import.types import (
     CompactionInfo,
     ImportWarning,
@@ -228,6 +233,14 @@ def _session(path: Path, digest: str, document: dict[str, Any]) -> SourceSession
     except _ExportError as exc:
         _unsupported(session, str(exc))
         return session
+    # Use the post-revert timeline, and only the prompt itself. Skills and
+    # attachments can also be replayed in a user event but are not requests.
+    if not usable_title(session.title, sid):
+        for row in active:
+            if row.get("type") == "user":
+                session.topic = topic_title(_text(row.get("text")), sid)
+                if session.topic:
+                    break
     session.message_count = sum(
         row.get("type") in ("user", "assistant", "synthetic", "skill", "shell") for row in active
     )
@@ -277,6 +290,7 @@ def _cache_entry_bytes(name: str, entry: SourceSession | str) -> int:
         len(name)
         + len(entry.source_id)
         + len(str(entry.title or "").encode("utf-8", errors="ignore"))
+        + len(entry.topic.encode("utf-8"))
         + sum(len(str(w)) for w in entry.warnings)
         + 256
     )
@@ -284,7 +298,7 @@ def _cache_entry_bytes(name: str, entry: SourceSession | str) -> int:
 
 class OpenCodeAdapter:
     source = "opencode"
-    label = "OpenCode"
+    label = SOURCE_LABELS["opencode"]
 
     def __init__(self, config: Path):
         self.config = Path(config)
@@ -420,7 +434,7 @@ class OpenCodeAdapter:
         full = any(row.availability == "full" for row in rows)
         info = SourceInfo(
             source="opencode",
-            label="OpenCode",
+            label=self.label,
             root=self.root,
             detected=detected,
             session_count=len(rows),
@@ -540,7 +554,7 @@ class OpenCodeAdapter:
         full = any(row.availability == "full" for row in rows)
         info = SourceInfo(
             source="opencode",
-            label="OpenCode",
+            label=self.label,
             root=self.root,
             detected=detected,
             session_count=len(rows),
