@@ -332,6 +332,9 @@ class DisplayBodyStore:
                     "ELSE excluded.source END, "
                     "admitted_at = CASE WHEN display_bodies.source = 'turn' "
                     "AND display_bodies.admitted_at >= ? THEN display_bodies.admitted_at "
+                    "WHEN display_bodies.source = 'outbound' "
+                    "AND display_bodies.admitted_at >= ? "
+                    "AND excluded.source IN ('hub', 'admit') THEN display_bodies.admitted_at "
                     "ELSE excluded.admitted_at END, "
                     "conversation_id = excluded.conversation_id, body = excluded.body, "
                     "body_sha256 = excluded.body_sha256, "
@@ -370,6 +373,7 @@ class DisplayBodyStore:
                         norm_thread_root,
                         norm_seq,
                         norm_sender_account,
+                        ttl_floor,
                         ttl_floor,
                         ttl_floor,
                         ttl_floor,
@@ -565,11 +569,20 @@ class DisplayBodyStore:
         row_sender_kind: str,
         self_account_id: str,
     ) -> str | None:
-        """Map verified row provenance to a closed context speaker role (Security S-6)."""
+        """Map verified row provenance to a closed context speaker role (Security S-6).
+
+        Every non-``outbound`` row MUST carry a non-empty ``row_sender_account_id``
+        (Security S-3 / Review R-5): an unattributed row never enters screening
+        context as ``teammate_human``/``teammate_agent`` or upgrades continuity.
+        """
 
         if row_sender_kind not in _ADMISSIBLE_CONTEXT_KINDS:
             return None
-        if row_source == "outbound" or (
+        if row_source == "outbound":
+            return "self_agent"
+        if not isinstance(row_sender_account_id, str) or not row_sender_account_id.strip():
+            return None
+        if (
             self_account_id
             and row_sender_account_id == self_account_id
             and row_sender_kind == "agent"

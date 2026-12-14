@@ -5080,6 +5080,8 @@ class Store:
                 (_TRUST_LEDGER_BACKFILL_META_KEY,),
             ).fetchone()
             if done is not None and done[0] == "1":
+                if started_tx and conn.in_transaction:
+                    conn.commit()
                 return
             self._ensure_receipt_rendered_template_column(conn)
             self._backfill_receipt_trust_metadata(conn)
@@ -5087,10 +5089,16 @@ class Store:
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, '1')",
                 (_TRUST_LEDGER_BACKFILL_META_KEY,),
             )
+            if started_tx and conn.in_transaction:
+                conn.commit()
         except sqlite3.OperationalError as error:
             if started_tx and conn.in_transaction:
                 conn.rollback()
             raise StoreRefused("busy", str(error)) from error
+        except BaseException:
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            raise
 
     @staticmethod
     def _ensure_policy_serving_column(conn: sqlite3.Connection) -> None:
@@ -8081,6 +8089,7 @@ class Store:
         envelope_digest: str,
         rendered_template_sha256: str | Collection[str] | None = None,
         prompt_sender_kind: str | None = None,
+        record_prompt_sender_kind: str | None = None,
         prompt_context_digest: str | None = None,
         sender_account_id: str | None = None,
         conversation_id: str | None = None,
@@ -8204,6 +8213,15 @@ class Store:
                     )
                     raise StoreRefused("write_once_conflict", "this message has another verdict")
             else:
+                adopted_sender_kind = (
+                    record_prompt_sender_kind
+                    if isinstance(record_prompt_sender_kind, str) and record_prompt_sender_kind
+                    else (
+                        prompt_sender_kind
+                        if isinstance(prompt_sender_kind, str) and prompt_sender_kind
+                        else source["prompt_sender_kind"]
+                    )
+                )
                 adopted_sender = (
                     sender_account_id
                     if isinstance(sender_account_id, str) and sender_account_id
@@ -8259,7 +8277,7 @@ class Store:
                         # as the verdict it copies (the consumer only ever
                         # hands a preferred one here).
                         source["screener_preferred"],
-                        source["prompt_sender_kind"],
+                        adopted_sender_kind,
                         adopted_sender,
                         adopted_conv,
                         adopted_thread,
@@ -12575,6 +12593,8 @@ class Store:
         trust_tier: str | None = None,
         eligible: bool | None = None,
         ineligible_reason: str | None = None,
+        max_model_holds: int | None = None,
+        model_hold_window_s: float | None = None,
     ) -> dict[str, Any]:
         """Write the decision row ONCE; a re-drive keeps the first (eligibility is fixed).
 
@@ -12617,12 +12637,40 @@ class Store:
             code = hold_code or hr.WORK_SCOPE_HOLD
             if code not in hr.RELEASABLE_HOLD_CODES:
                 raise StoreRefused("invalid_decision", "hold code is not releasable")
+            norm_sender_kind = sender_kind if sender_kind in ("human", "agent") else None
             reason: str | None = None
             if code in hr.REVIEW_HOLD_CODES:
-                # Security S-10: click-fatigue budget can mark a ``model_hold``
-                # review row ineligible (no owner notice, no Deliver button).
+                # Security S-10 / Review R-3 / Security S-6: enforce the
+                # principal-scoped ``model_hold`` click-fatigue budget ATOMICALLY
+                # inside this BEGIN IMMEDIATE transaction, counting ONLY
+                # ``eligible = 1`` rows for ``(owner_key, sender_digest,
+                # sender_kind)`` so concurrent passes cannot race past the cap
+                # and human/agent principals sharing an account never starve
+                # each other.
                 if eligible is False:
                     reason = ineligible_reason or hr.INELIGIBLE_MODEL_HOLD_BUDGET
+                elif code == "model_hold" and max_model_holds is not None:
+                    window = (
+                        hr.MODEL_HOLD_BUDGET_WINDOW_S
+                        if model_hold_window_s is None
+                        else max(0.0, float(model_hold_window_s))
+                    )
+                    if norm_sender_kind is None:
+                        mh_spent = conn.execute(
+                            "SELECT COUNT(*) FROM work_scope_decisions WHERE owner_key = ? "
+                            "AND sender_digest = ? AND sender_kind IS NULL "
+                            "AND hold_code = 'model_hold' AND eligible = 1 AND created_at > ?",
+                            (key, sender_digest, float(now) - window),
+                        ).fetchone()[0]
+                    else:
+                        mh_spent = conn.execute(
+                            "SELECT COUNT(*) FROM work_scope_decisions WHERE owner_key = ? "
+                            "AND sender_digest = ? AND sender_kind = ? "
+                            "AND hold_code = 'model_hold' AND eligible = 1 AND created_at > ?",
+                            (key, sender_digest, norm_sender_kind, float(now) - window),
+                        ).fetchone()[0]
+                    if int(mh_spent) >= max(0, int(max_model_holds)):
+                        reason = ineligible_reason or hr.INELIGIBLE_MODEL_HOLD_BUDGET
             elif not screener_preferred:
                 # Amendment 2: only trusted PREFERRED-stage provenance is releasable;
                 # a later preferred Opus qualifies, an ordinary cascade Opus does not.
@@ -12672,7 +12720,7 @@ class Store:
                     int(screener_hop),
                     1 if screener_preferred else 0,
                     capped_screener_reason(screener_reason),
-                    sender_kind if sender_kind in ("human", "agent") else None,
+                    norm_sender_kind,
                     (
                         trust_tier
                         if isinstance(trust_tier, str) and trust_tier in _TRUST_TIERS
@@ -12761,30 +12809,74 @@ class Store:
             (_owner_key(owner), owner.enrollment_generation),
         )
 
+    _UNSET_MODEL_HOLD_KIND: object = object()
+
     def recent_model_hold_count(
         self,
         owner: OwnerSnapshot,
         *,
         sender_digest: str,
+        sender_kind: Any = _UNSET_MODEL_HOLD_KIND,
         window_s: float = 24 * 3600.0,
         now: float | None = None,
     ) -> int:
-        """Count recent ``model_hold`` review decisions for one sender within ``window_s``.
+        """Count recent ``eligible = 1`` ``model_hold`` decisions for one principal.
 
         Read-only over an existing store; an absent table or store reads ``0``.
-        Used by :func:`hold_release.model_hold_within_budget` to bound
-        click-fatigue review holds per sender based on their trust tier.
+        Always filters ``eligible = 1`` so over-budget / unnotified rows never
+        consume future budget (Review R-3). When ``sender_kind`` is supplied,
+        scopes strictly to ``sender_kind = ?`` for ``human``/``agent`` and
+        ``sender_kind IS NULL`` for unknown/integration/unattributed rows so
+        principals sharing an ``account_id`` never starve each other (S-6).
         """
 
         stamp = time.time() if now is None else float(now)
         cutoff = stamp - max(0.0, float(window_s))
-        rows = self._work_scope_rows(
-            "SELECT COUNT(*) AS n FROM work_scope_decisions "
-            "WHERE owner_key = ? AND sender_digest = ? AND hold_code = 'model_hold' "
-            "AND created_at > ?",
-            (_owner_key(owner), str(sender_digest or ""), cutoff),
-        )
-        return int(rows[0]["n"]) if rows else 0
+        owner_key = _owner_key(owner)
+        digest_str = str(sender_digest or "")
+        if sender_kind is self._UNSET_MODEL_HOLD_KIND:
+            rows = self._work_scope_rows(
+                "SELECT COUNT(*) AS n FROM work_scope_decisions "
+                "WHERE owner_key = ? AND sender_digest = ? AND hold_code = 'model_hold' "
+                "AND eligible = 1 AND created_at > ?",
+                (owner_key, digest_str, cutoff),
+            )
+            return int(rows[0]["n"]) if rows else 0
+        norm_kind = sender_kind if sender_kind in ("human", "agent") else None
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return 0
+            try:
+                cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(work_scope_decisions)").fetchall()
+                }
+                if not cols:
+                    return 0
+                if "sender_kind" not in cols:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM work_scope_decisions "
+                        "WHERE owner_key = ? AND sender_digest = ? AND hold_code = 'model_hold' "
+                        "AND eligible = 1 AND created_at > ?",
+                        (owner_key, digest_str, cutoff),
+                    ).fetchone()
+                elif norm_kind is None:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM work_scope_decisions "
+                        "WHERE owner_key = ? AND sender_digest = ? AND sender_kind IS NULL "
+                        "AND hold_code = 'model_hold' AND eligible = 1 AND created_at > ?",
+                        (owner_key, digest_str, cutoff),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM work_scope_decisions "
+                        "WHERE owner_key = ? AND sender_digest = ? AND sender_kind = ? "
+                        "AND hold_code = 'model_hold' AND eligible = 1 AND created_at > ?",
+                        (owner_key, digest_str, norm_kind, cutoff),
+                    ).fetchone()
+                return int(row["n"]) if row is not None else 0
+            except sqlite3.OperationalError:
+                return 0
 
     def compute_sender_trust_tier(
         self,
@@ -12985,7 +13077,16 @@ class Store:
                     return "active"
                 return "new"
         except (sqlite3.Error, StoreRefused):
-            return "new"
+            # Fail closed on DB/lock error (Security S-2): never silently admit
+            # an unverified sender into ``"new"`` / v10 batching when history
+            # (72h hard-security rejects / owner discards) could not be read.
+            return (
+                "caution"
+                if isinstance(sender_account_id, str)
+                and sender_account_id.strip()
+                and prompt_sender_kind in ("human", "agent")
+                else "untrusted"
+            )
 
     def _mark_work_scope(
         self, owner: OwnerSnapshot, message_id: str, assignments: str, stamps: tuple[float, ...]
@@ -13301,7 +13402,12 @@ class Store:
                 ).fetchone()
             )
             if replaced is not None:
-                return {"stale": True, "force_review": False, "superseded": ()}
+                return {
+                    "stale": True,
+                    "force_review": False,
+                    "superseded": (),
+                    "prior_subjects": (),
+                }
             subjects = [original_id] + [
                 str(row["message_id"])
                 for row in conn.execute(
@@ -13378,7 +13484,12 @@ class Store:
                 )
                 superseded.append(subject)
                 force_review = True
-            return {"stale": False, "force_review": force_review, "superseded": tuple(superseded)}
+            return {
+                "stale": False,
+                "force_review": force_review,
+                "superseded": tuple(superseded),
+                "prior_subjects": tuple(subjects),
+            }
 
     def edit_supersession(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
         """The write-once supersession of ``message_id`` under the live generation."""

@@ -674,6 +674,16 @@ def sender_digest(sender_account_id: str) -> str:
     return hashlib.sha256(f"tb-sender|{sender_account_id}".encode("utf-8")).hexdigest()
 
 
+#: Digest of an empty/unattributed sender account id (Review R-3 / Security S-6):
+#: treated identically to ``""`` so unattributed rows never buy the higher budget.
+_EMPTY_SENDER_DIGEST = sender_digest("")
+_UNSET_SENDER_KIND: object = object()
+
+
+def _is_unattributed_sender_digest(digest: str) -> bool:
+    return not digest or digest == _EMPTY_SENDER_DIGEST
+
+
 def model_hold_budget_for_trust(trust_tier: str | None) -> int:
     """Return the 24h ``model_hold`` click-fatigue budget for ``trust_tier``.
 
@@ -688,31 +698,72 @@ def model_hold_budget_for_trust(trust_tier: str | None) -> int:
     return MODEL_HOLD_BUDGET_LOW_TRUST
 
 
+def model_hold_budget_for_principal(
+    *,
+    sender_digest: str,
+    trust_tier: str | None,
+    sender_kind: str | None = None,
+) -> int:
+    """Return the fail-closed 24h ``model_hold`` budget for one sender principal.
+
+    Unattributed senders (``sender_digest in ("", sender_digest(""))``) and
+    classes outside ``{"human", "agent"}`` (when stated) ALWAYS clamp to
+    :data:`MODEL_HOLD_BUDGET_LOW_TRUST` regardless of ``trust_tier``.
+    """
+
+    if _is_unattributed_sender_digest(sender_digest):
+        return MODEL_HOLD_BUDGET_LOW_TRUST
+    if sender_kind is not None and sender_kind not in ("human", "agent"):
+        return MODEL_HOLD_BUDGET_LOW_TRUST
+    return model_hold_budget_for_trust(trust_tier)
+
+
 def model_hold_within_budget(
     store: Any,
     owner: Any,
     *,
     sender_digest: str,
     trust_tier: str | None,
+    sender_kind: Any = _UNSET_SENDER_KIND,
     now: float | None = None,
 ) -> bool:
-    """Whether another ``model_hold`` review decision fits this sender's 24h budget.
+    """Whether another ``model_hold`` review decision fits this principal's 24h budget.
 
-    An empty ``sender_digest`` (unattributed sender) ALWAYS fails closed to
+    An empty or unattributed ``sender_digest`` (including ``sender_digest("")``)
+    or a sender class outside ``{"human", "agent"}`` ALWAYS fails closed to
     :data:`MODEL_HOLD_BUDGET_LOW_TRUST` regardless of ``trust_tier``, so
     dropping sender attribution can never buy the higher established budget.
     """
 
-    effective_tier = trust_tier if sender_digest else None
-    budget = model_hold_budget_for_trust(effective_tier)
-    spent = int(
-        store.recent_model_hold_count(
-            owner,
-            sender_digest=sender_digest or "",
-            window_s=MODEL_HOLD_BUDGET_WINDOW_S,
-            now=now,
+    if sender_kind is _UNSET_SENDER_KIND:
+        budget = model_hold_budget_for_principal(
+            sender_digest=sender_digest,
+            trust_tier=trust_tier,
         )
-    )
+        spent = int(
+            store.recent_model_hold_count(
+                owner,
+                sender_digest=sender_digest or "",
+                window_s=MODEL_HOLD_BUDGET_WINDOW_S,
+                now=now,
+            )
+        )
+    else:
+        norm_kind = sender_kind if isinstance(sender_kind, str) else ""
+        budget = model_hold_budget_for_principal(
+            sender_digest=sender_digest,
+            trust_tier=trust_tier,
+            sender_kind=norm_kind,
+        )
+        spent = int(
+            store.recent_model_hold_count(
+                owner,
+                sender_digest=sender_digest or "",
+                sender_kind=norm_kind,
+                window_s=MODEL_HOLD_BUDGET_WINDOW_S,
+                now=now,
+            )
+        )
     return spent < budget
 
 
@@ -1506,6 +1557,7 @@ __all__ = [
     "WORK_SCOPE_HOLD",
     "converts",
     "eligible_screener",
+    "model_hold_budget_for_principal",
     "model_hold_budget_for_trust",
     "model_hold_within_budget",
     "release_payload",

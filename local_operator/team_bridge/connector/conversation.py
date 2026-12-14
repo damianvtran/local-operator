@@ -38,11 +38,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, fields, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -3131,6 +3133,52 @@ def _mark_context_cold_miss(neg_key: tuple[str, str, str], now_mono: float) -> N
     _CONTEXT_COLD_MISS_CACHE[neg_key] = now_mono
 
 
+def _hub_row_deleted(row: Mapping[str, Any]) -> bool:
+    """Whether an admitted-history hub row carries a deletion marker (Security S-5)."""
+
+    state = row.get("body_state")
+    return (
+        row.get("deleted") is True
+        or bool(row.get("deleted_at"))
+        or (isinstance(state, Mapping) and state.get("state") == "deleted")
+    )
+
+
+def _parse_hub_row_timestamp(row: Mapping[str, Any], *, now_wall: float) -> float | None:
+    """Parse a hub history row's ``created_at``/``sent_at`` timestamp, clamped to ``now_wall``.
+
+    Returns ``None`` (fail closed) when missing, non-finite, non-positive, or
+    unparseable so stale/unverified hub history rows can never be stamped with
+    wall-clock ``now`` and bypass ``room_max_age_s`` (Security S-5).
+    """
+
+    raw = row.get("created_at")
+    if raw is None:
+        raw = row.get("sent_at")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        return min(val, now_wall)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = f"{text[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        val = parsed.timestamp()
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        return min(val, now_wall)
+    return None
+
+
 def _extract_hub_context_rows(
     page: Any, *, thread_root_id: str | None
 ) -> list[tuple[Mapping[str, Any], str | None]]:
@@ -3252,9 +3300,17 @@ async def _resolve_v10_screening_context(
                     ref.conversation_id,
                     **call_kwargs,
                 )
+            from ..display_bodies import TTL_SECONDS as _DISPLAY_TTL_S
+
+            now_wall = time.time()
+            room_max_age_s = 72 * 3600.0
             for row, row_thread_root in _extract_hub_context_rows(
                 page, thread_root_id=ref.thread_root_id
             ):
+                if row.get("conversation_id", ref.conversation_id) != ref.conversation_id:
+                    continue
+                if _hub_row_deleted(row):
+                    continue
                 row_id = row.get("id")
                 row_body = row.get("body")
                 row_hash = row.get("body_hash")
@@ -3282,6 +3338,20 @@ async def _resolve_v10_screening_context(
                     if isinstance(row_sender.get("account_id"), str)
                     else row.get("sender_account_id")
                 )
+                # Security S-3 / Review R-5: unattributed rows never enter context.
+                if not isinstance(row_account, str) or not row_account.strip():
+                    continue
+                # Security S-5: stamp the message's actual hub timestamp (clamped
+                # <= now_wall) rather than wall-clock now, and fail closed on
+                # missing/unparseable or stale (>72h room / >30d TTL) rows.
+                row_ts = _parse_hub_row_timestamp(row, now_wall=now_wall)
+                if row_ts is None:
+                    continue
+                age_s = now_wall - row_ts
+                if age_s > _DISPLAY_TTL_S:
+                    continue
+                if ref.thread_root_id is None and age_s > room_max_age_s:
+                    continue
                 try:
                     computed_hash = hashlib.sha256(row_body.encode("utf-8")).hexdigest()
                 except UnicodeEncodeError:
@@ -3296,11 +3366,10 @@ async def _resolve_v10_screening_context(
                     body_sha256=row_hash,
                     sender_kind=row_kind,
                     source="hub",
+                    now=row_ts,
                     thread_root_id=row_thread_root,
                     conversation_seq=row_seq,
-                    sender_account_id=(
-                        row_account if isinstance(row_account, str) and row_account else None
-                    ),
+                    sender_account_id=row_account,
                 ):
                     stored += 1
         except Exception:  # noqa: BLE001 — fail-soft: never block screening on context read fault
@@ -3638,15 +3707,21 @@ async def _bind_edit_revision(
 
     from .. import hold_release
 
-    for subject in edit["superseded"]:
-        # Security S-4: edited-away revisions must never linger in local context.
+    # Security S-4: retract ALL prior revisions (including already-admitted
+    # intermediate revisions such as ``m1`` in ``m0 -> m1 -> m2``) from local
+    # screening context once binding/stale validation passes.
+    evict_ids = tuple(
+        dict.fromkeys((ref.edit_of, *edit.get("prior_subjects", ()), *edit["superseded"]))
+    )
+    if evict_ids:
         try:
             from ..display_bodies import DisplayBodyStore
             from ..store import _owner_key
 
-            DisplayBodyStore(config_dir).evict_message(_owner_key(owner), subject)
+            DisplayBodyStore(config_dir).delete(_owner_key(owner), evict_ids)
         except Exception:  # noqa: BLE001 — eviction is best-effort
-            logger.debug("bridge: edit superseded context evict skipped", exc_info=False)
+            logger.debug("bridge: edit prior revisions context evict skipped", exc_info=False)
+    for subject in edit["superseded"]:
         # The original's standing review notice goes with its hold; the
         # revision raises its own if it is held for review in turn.
         await asyncio.to_thread(
@@ -4270,9 +4345,7 @@ async def handle_conversation_available(
             from ..display_bodies import DisplayBodyStore
             from ..store import _owner_key
 
-            admit_sender_kind = str(
-                display.get("sender_kind") or sender.get("kind") or "unknown"
-            )
+            admit_sender_kind = _prompt_sender_kind_from_read(sender, display)
             DisplayBodyStore(config_dir).record(
                 _owner_key(owner),
                 message_id=message_id,

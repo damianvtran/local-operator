@@ -652,6 +652,11 @@ class Envelope:
     #: for cache isolation and ``AdmissionJob`` binding (Security S-7). All kept OUT
     #: of :attr:`envelope_digest` so existing signed ``owner_releases`` never break.
     prompt_trust_tier: str = ""
+    #: Whether the caller explicitly supplied a valid closed ``trust_tier`` (non-digest).
+    #: Distinguishes v10 envelopes (whose tier was computed upfront) from pre-v10
+    #: envelopes (e.g., ``bridge-screen-v9`` / legacy image/file fallbacks) where
+    #: ``trust_tier`` was omitted and click-fatigue budgets resolve live from ``Store``.
+    prompt_trust_tier_stated: bool = False
     prompt_continuity: str = ""
     prompt_context_digest: str = ""
     #: Optional conversation/thread metadata for the v10 receipt ledger (non-digest).
@@ -944,10 +949,11 @@ def validate_envelope(
     # v10 fail-closed trust tier, continuity, and private formatted context
     # (Security S-4..S-7). Kept out of ``envelope_digest`` so existing signed
     # ``owner_releases`` stay byte-identical.
+    raw_trust = item.get("trust_tier")
+    prompt_trust_tier_stated = isinstance(raw_trust, str) and raw_trust in _TRUST_TIER_SET
     if prompt_sender_kind in ("integration", "unknown") or not sender_account:
         prompt_trust_tier = "untrusted"
     else:
-        raw_trust = item.get("trust_tier")
         prompt_trust_tier = _effective_trust_tier(
             raw_trust if isinstance(raw_trust, str) else "",
             sender_kind=prompt_sender_kind,
@@ -1055,6 +1061,7 @@ def validate_envelope(
         routing_stated=routing_stated,
         prompt_sender_kind=prompt_sender_kind,
         prompt_trust_tier=prompt_trust_tier,
+        prompt_trust_tier_stated=prompt_trust_tier_stated,
         prompt_continuity=prompt_continuity,
         prompt_context_digest=prompt_context_digest,
         conversation_id=conversation_id,
@@ -1696,6 +1703,22 @@ def _cache_prompt_sender_kind(
     return None
 
 
+def _normalized_prompt_sender_kind(envelope: "Envelope") -> str:
+    """Return ``envelope.prompt_sender_kind`` clamped to the closed sender class vocabulary.
+
+    Persisted onto ``screening_receipts`` across ALL templates (including pre-v9,
+    legacy ``images-v3``/``v8``, ``files-v4``/``v8``, and pair-lane screens) so
+    hard-security rejects on any template feed ``Store.compute_sender_trust_tier``'s
+    72h ``caution`` tripwire and 90d reject-rate gate (Security S-1).
+    """
+
+    return (
+        envelope.prompt_sender_kind
+        if envelope.prompt_sender_kind in SENDER_KIND_VALUES
+        else "unknown"
+    )
+
+
 def _v9_cache_sender_kind_for_rendered(
     envelope: "Envelope", rendered_template_sha256: str | None
 ) -> str | None:
@@ -1709,11 +1732,7 @@ def _v9_cache_sender_kind_for_rendered(
         SCREENING_TEMPLATE_FILES_V10_PIN,
         SCREENING_BATCH_TEMPLATE_V10_SHA256,
     ):
-        return (
-            envelope.prompt_sender_kind
-            if envelope.prompt_sender_kind in SENDER_KIND_VALUES
-            else "unknown"
-        )
+        return _normalized_prompt_sender_kind(envelope)
     return None
 
 
@@ -3120,6 +3139,7 @@ def _screen_prepare_steps(
                     envelope_digest=envelope.envelope_digest,
                     rendered_template_sha256=expected_rendered_sha256,
                     prompt_sender_kind=expected_prompt_sender_kind,
+                    record_prompt_sender_kind=_normalized_prompt_sender_kind(envelope),
                     prompt_context_digest=expected_prompt_context_digest or None,
                     sender_account_id=envelope.sender_account or None,
                     conversation_id=envelope.conversation_id or _conversation_of(item) or None,
@@ -5261,7 +5281,7 @@ def _conclude_parsed(
             turn=turn,
             verify=lambda: snapshot.matches_live(policy),
             rendered_template_sha256=prompt_template_sha256,
-            prompt_sender_kind=_v9_cache_sender_kind_for_rendered(envelope, rendered_sha),
+            prompt_sender_kind=_normalized_prompt_sender_kind(envelope),
             sender_account_id=envelope.sender_account or None,
             conversation_id=prepared.conversation_id or envelope.conversation_id or None,
             thread_root_id=envelope.thread_root_id or None,
@@ -5516,7 +5536,7 @@ def _admit_owner_principal(
             sender_account_id=envelope.sender_account or None,
             conversation_id=envelope.conversation_id or None,
             thread_root_id=envelope.thread_root_id or None,
-            prompt_sender_kind=envelope.prompt_sender_kind or None,
+            prompt_sender_kind=_normalized_prompt_sender_kind(envelope),
             prompt_addressed=envelope.addressed or None,
         )
     except StoreRefused as failure:
@@ -5624,7 +5644,7 @@ def _commit_release_receipt(
             sender_account_id=envelope.sender_account or None,
             conversation_id=envelope.conversation_id or None,
             thread_root_id=envelope.thread_root_id or None,
-            prompt_sender_kind=envelope.prompt_sender_kind or None,
+            prompt_sender_kind=_normalized_prompt_sender_kind(envelope),
             prompt_addressed=envelope.addressed or None,
         )
     except StoreRefused as failure:
@@ -5784,7 +5804,7 @@ def _settle_without_release(
                 sender_account_id=envelope.sender_account or None,
                 conversation_id=envelope.conversation_id or None,
                 thread_root_id=envelope.thread_root_id or None,
-                prompt_sender_kind=envelope.prompt_sender_kind or None,
+                prompt_sender_kind=_normalized_prompt_sender_kind(envelope),
                 prompt_addressed=envelope.addressed or None,
             )
         except StoreRefused as failure:
@@ -5800,6 +5820,41 @@ def _settle_without_release(
     _persist_hold(store, owner, message_id, "model_hold")
     hr.log_release("settled_off verdict=hold")
     return ScreenResult("hold", hold_code="model_hold")
+
+
+def _decision_trust_tier(
+    store: Store,
+    owner: OwnerSnapshot,
+    envelope: "Envelope",
+    *,
+    sender_account_id: str,
+    now: float,
+) -> str | None:
+    """Resolve the sender's live trust tier for ``work_scope_decisions`` and S-10 budgets.
+
+    When the caller explicitly supplied a valid ``trust_tier`` (v10 screening),
+    preserve the envelope's clamped ``prompt_trust_tier``. When ``trust_tier``
+    was omitted (pre-v10 hubs such as ``bridge-screen-v9`` or legacy image/file
+    fallbacks ``v3``/``v4``/``images-v8``/``files-v8``), compute the live
+    principal-scoped tier from ``store`` so ``established``/``active`` teammates
+    retain their full 6-hold click-fatigue budget instead of being throttled to
+    2 (Review R-2), without altering pre-v10 prompt/cache digests. Unattributed
+    senders return ``None`` (clamping to ``MODEL_HOLD_BUDGET_LOW_TRUST``).
+    """
+
+    if not sender_account_id:
+        return None
+    if envelope.prompt_trust_tier_stated:
+        return _envelope_effective_trust_tier(envelope)
+    kind = _normalized_prompt_sender_kind(envelope)
+    if kind not in ("human", "agent"):
+        return "untrusted"
+    return store.compute_sender_trust_tier(
+        owner,
+        sender_account_id=sender_account_id,
+        prompt_sender_kind=kind,
+        now=now,
+    )
 
 
 def _copy_work_scope_decision(
@@ -5850,18 +5905,18 @@ def _copy_work_scope_decision(
     _persist_hold(store, owner, envelope.message_id, code, failure_class=failure_class)
     now = _time.time()
     s_digest = hr.sender_digest(envelope.sender_account)
-    budget_trust = envelope.prompt_trust_tier if envelope.sender_account else None
-    copy_eligible: bool | None = None
-    copy_ineligible_reason: str | None = None
-    if code == "model_hold" and not hr.model_hold_within_budget(
-        store,
-        owner,
-        sender_digest=s_digest,
-        trust_tier=budget_trust,
-        now=now,
-    ):
-        copy_eligible = False
-        copy_ineligible_reason = hr.INELIGIBLE_MODEL_HOLD_BUDGET
+    decision_trust = _decision_trust_tier(
+        store, owner, envelope, sender_account_id=envelope.sender_account, now=now
+    )
+    max_mh = (
+        hr.model_hold_budget_for_principal(
+            sender_digest=s_digest,
+            trust_tier=decision_trust,
+            sender_kind=envelope.sender_kind,
+        )
+        if code == "model_hold"
+        else None
+    )
     try:
         store.record_work_scope_decision(
             owner,
@@ -5887,9 +5942,9 @@ def _copy_work_scope_decision(
             # THIS message's sender class, never the source row's: the same
             # bytes can be re-sent by a different class of sender.
             sender_kind=envelope.sender_kind,
-            trust_tier=envelope.prompt_trust_tier or None,
-            eligible=copy_eligible,
-            ineligible_reason=copy_ineligible_reason,
+            trust_tier=decision_trust,
+            max_model_holds=max_mh,
+            model_hold_window_s=hr.MODEL_HOLD_BUDGET_WINDOW_S,
         )
     except StoreRefused:
         pass
@@ -5991,22 +6046,24 @@ def _record_review_decision(
         )
     now = _time.time()
     s_digest = hr.sender_digest(prepared.sender_account_id)
-    # Security S-10: per-sender 24h click-fatigue budget on ``model_hold`` review
-    # decisions (6 established/active vs 2 low-trust/unattributed). Over-budget
+    # Security S-10 / Review R-2 / R-3 / Security S-6: resolve live principal
+    # trust tier (including on pre-v10 hubs) and enforce the 24h click-fatigue
+    # budget ATOMICALLY inside ``record_work_scope_decision``'s BEGIN IMMEDIATE
+    # transaction (6 established/active vs 2 low-trust/unattributed). Over-budget
     # rows persist as ``eligible=False, ineligible_reason="model_hold_budget_exceeded"``
     # so they never alert or offer a Deliver button.
-    budget_trust = envelope.prompt_trust_tier if prepared.sender_account_id else None
-    review_eligible: bool | None = None
-    review_ineligible_reason: str | None = None
-    if code == "model_hold" and not hr.model_hold_within_budget(
-        store,
-        owner,
-        sender_digest=s_digest,
-        trust_tier=budget_trust,
-        now=now,
-    ):
-        review_eligible = False
-        review_ineligible_reason = hr.INELIGIBLE_MODEL_HOLD_BUDGET
+    decision_trust = _decision_trust_tier(
+        store, owner, envelope, sender_account_id=prepared.sender_account_id, now=now
+    )
+    max_mh = (
+        hr.model_hold_budget_for_principal(
+            sender_digest=s_digest,
+            trust_tier=decision_trust,
+            sender_kind=envelope.sender_kind,
+        )
+        if code == "model_hold"
+        else None
+    )
     try:
         store.record_work_scope_decision(
             owner,
@@ -6038,9 +6095,9 @@ def _record_review_decision(
             # Owner audit only (finding d): stored capped, never logged or sent.
             screener_reason=screener_reason,
             sender_kind=envelope.sender_kind,
-            trust_tier=envelope.prompt_trust_tier or None,
-            eligible=review_eligible,
-            ineligible_reason=review_ineligible_reason,
+            trust_tier=decision_trust,
+            max_model_holds=max_mh,
+            model_hold_window_s=hr.MODEL_HOLD_BUDGET_WINDOW_S,
         )
     except StoreRefused:
         logger.info("bridge: review decision unrecorded code=store_refused")
@@ -6328,6 +6385,10 @@ def _commit_work_scope_hold(
         current_epoch=epoch,
         current_template_sha256=snapshot.template_sha256,
     )
+    now = _time.time()
+    decision_trust = _decision_trust_tier(
+        store, owner, envelope, sender_account_id=prepared.sender_account_id, now=now
+    )
     try:
         store.record_work_scope_decision(
             owner,
@@ -6344,7 +6405,7 @@ def _commit_work_scope_hold(
             # An older hub states no sender: such messages share ONE bucket
             # rather than escaping the budget (fail closed, S-6).
             sender_digest=hold_release.sender_digest(prepared.sender_account_id),
-            now=_time.time(),
+            now=now,
             screener_verdict=screener_verdict,
             screener_hop=-1 if served_hop is None else int(served_hop),
             screener_preferred=hold_release.preferred_answer(
@@ -6353,7 +6414,7 @@ def _commit_work_scope_hold(
             # Owner audit only (finding d): stored capped, never logged or sent.
             screener_reason=screener_reason,
             sender_kind=envelope.sender_kind,
-            trust_tier=envelope.prompt_trust_tier or None,
+            trust_tier=decision_trust,
         )
     except StoreRefused:
         pass
@@ -7018,10 +7079,26 @@ def render_batch_prompt(
                 raw_sender_kind if raw_sender_kind in SENDER_KIND_VALUES else "unknown"
             )
         if is_v10:
-            values["trust_tier"] = _envelope_effective_trust_tier(envelope)
-            values["continuity"] = _effective_continuity(
-                getattr(envelope, "prompt_continuity", "")
-            )
+            # Security S-8 / Review R-4: SCREENING_BATCH_TEMPLATE_V10 is strictly
+            # context-free (no ``{{context}}`` slot). Refuse any entry that needs
+            # solo v10 context or is direct/thread/caution/untrusted so a batch
+            # prompt can never silently drop context or commit a mismatched
+            # ``prompt_context_digest``.
+            effective_tier = _envelope_effective_trust_tier(envelope)
+            effective_cont = _effective_continuity(getattr(envelope, "prompt_continuity", ""))
+            if (
+                addressed not in ("ambient", "everyone")
+                or bool(getattr(envelope, "thread_root_id", ""))
+                or envelope.private_context_text() != _CONTEXT_EMPTY
+                or effective_cont != "cold_start"
+                or effective_tier not in ("established", "active", "new")
+            ):
+                raise ValueError(
+                    "v10 batch screening only accepts cold-start ambient/everyone "
+                    "messages without prior context from trusted/new senders"
+                )
+            values["trust_tier"] = effective_tier
+            values["continuity"] = effective_cont
         if any(token in value for value in values.values()):
             raise ValueError("a substituted value contains the batch nonce")
         if is_v10:
@@ -7277,6 +7354,45 @@ async def _screen_batch_core(
     ]
 
 
+def _v10_batch_ineligible(
+    store: Store, owner: OwnerSnapshot, envelope: "Envelope"
+) -> bool:
+    """Whether ``envelope`` must be held out of a v10 context-free batch (S-8 / R-4).
+
+    ``SCREENING_BATCH_TEMPLATE_V10`` carries no ``{{context}}`` slot and is
+    permitted ONLY for cold-start ambient/everyone room bursts from attributed
+    senders with an explicitly stated, non-caution/non-untrusted trust tier.
+    Anything else — direct/thread routing, thread replies, warm continuity,
+    attached prior context, omitted/invalid ``trust_tier`` (e.g., during a
+    ``v9 -> v10`` status cache skew), ``caution``/``untrusted`` tier, or a live
+    ``caution``/``untrusted`` state in ``store`` — fails closed to
+    :data:`HOLD_BATCH_UNRESOLVED` without model spend so the solo handler screens
+    it with live trust and ``<context-{{ctx_nonce}}>``.
+    """
+
+    if envelope.addressed not in ("ambient", "everyone"):
+        return True
+    if bool(envelope.thread_root_id):
+        return True
+    if envelope.private_context_text() != _CONTEXT_EMPTY:
+        return True
+    if _effective_continuity(envelope.prompt_continuity) != "cold_start":
+        return True
+    if not envelope.prompt_trust_tier_stated:
+        return True
+    if _envelope_effective_trust_tier(envelope) not in ("established", "active", "new"):
+        return True
+    if envelope.sender_account and envelope.prompt_sender_kind in ("human", "agent"):
+        live_tier = store.compute_sender_trust_tier(
+            owner,
+            sender_account_id=envelope.sender_account,
+            prompt_sender_kind=envelope.prompt_sender_kind,
+        )
+        if live_tier not in ("established", "active", "new"):
+            return True
+    return False
+
+
 async def _screen_batch_pass(
     owner: OwnerSnapshot,
     items: "Sequence[Mapping[str, Any]]",
@@ -7334,6 +7450,16 @@ async def _screen_batch_pass(
             # ordinary re-drive screens it alone.
             _persist_hold(store, owner, prepared.envelope.message_id, "retry_later")
             results[index] = ScreenResult("hold", hold_code="retry_later")
+        elif (
+            prepared.snapshot.addressed_version in SCREENING_CONTEXT_VERSIONS
+            and _v10_batch_ineligible(store, owner, prepared.envelope)
+        ):
+            # Security S-8 / Review R-4: never batch v10 direct/thread/warm/
+            # context-bearing/caution/untrusted/unstated-trust items. Holding
+            # ``HOLD_BATCH_UNRESOLVED`` without spend hands them straight back
+            # to the solo handler in the same wake with live trust & context.
+            _persist_hold(store, owner, prepared.envelope.message_id, HOLD_BATCH_UNRESOLVED)
+            results[index] = ScreenResult("hold", hold_code=HOLD_BATCH_UNRESOLVED)
         else:
             pending.append((index, prepared))
             if prepared_at is not None:
