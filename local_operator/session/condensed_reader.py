@@ -1248,9 +1248,11 @@ def _witness_adjacent_replay_hole(
       larger than its twin plus :data:`_ADJACENT_REPLAY_SLACK_BYTES`.
     * Both lines parse to JSON objects with the same ``id``, which the index
       holds at ``hole_seq + 1`` (unique ``nodes.id`` / resident ``journal_rows``).
-    * Both are ``type:"message"`` custom cards in :data:`_ADJACENT_REPLAY_CUSTOM_TYPES`.
-    * After popping ONLY top-level ``ts``, canonical ``json.dumps`` of both are
-      equal (type-strict: ``1``, ``1.0`` and ``true`` serialize differently).
+    * Both are ``type:"message"`` custom cards in :data:`_ADJACENT_REPLAY_CUSTOM_TYPES`
+      (a non-string ``custom_type`` fails closed, never raises).
+    * Both carry a numeric top-level ``ts`` (not bool), and after popping ONLY
+      that ``ts``, canonical ``json.dumps`` of both are equal (type-strict:
+      ``1``, ``1.0`` and ``true`` serialize differently).
 
     Anything else (distinct payload, non-adjacent duplicate, other row type,
     corrupt/moved/truncated/blank source, out-of-bounds range) returns
@@ -1314,15 +1316,25 @@ def _witness_adjacent_replay_hole(
     if hole_obj.get("id") != canon_id or canon_obj.get("id") != canon_id:
         return False
     payload = canon_obj.get("payload")
+    custom_type = payload.get("custom_type") if isinstance(payload, dict) else None
     if not (
         canon_obj.get("type") == "message"
         and isinstance(payload, dict)
         and payload.get("kind") == "custom"
-        and payload.get("custom_type") in _ADJACENT_REPLAY_CUSTOM_TYPES
+        # A malformed list/object ``custom_type`` is unhashable: check ``str``
+        # first so it fails closed instead of raising ``TypeError`` past
+        # ``read_condensed_page`` (which only catches ``_CompanionMismatch``).
+        and isinstance(custom_type, str)
+        and custom_type in _ADJACENT_REPLAY_CUSTOM_TYPES
     ):
         return False
-    hole_obj.pop("ts", None)
-    canon_obj.pop("ts", None)
+    # Scope is "only the journal ts differs": both lines must carry the
+    # journal's numeric ``ts``. An absent, null, string, bool or nested ``ts``
+    # is not that shape, so it fails closed to the existing route.
+    for obj in (hole_obj, canon_obj):
+        ts_val = obj.pop("ts", None)
+        if isinstance(ts_val, bool) or not isinstance(ts_val, (int, float)):
+            return False
     try:
         return json.dumps(hole_obj, sort_keys=True, separators=(",", ":")) == json.dumps(
             canon_obj, sort_keys=True, separators=(",", ":")

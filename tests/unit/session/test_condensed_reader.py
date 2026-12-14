@@ -3242,6 +3242,29 @@ def _replay_hole_lines(
         ]
         lines = base[:pos] + inserted + base[pos:]
         return lines, pos - 1, unsettled
+    elif variant.startswith(("ct_", "ts_")):
+        # Malformed shapes written as raw JSON (``TranscriptEntry`` would
+        # normalise them): an unhashable ``custom_type`` must fail closed, never
+        # raise, and an absent/non-numeric ``ts`` is outside "only ts differs".
+        hole_obj, twin_obj = json.loads(first), json.loads(twin)
+        if variant in ("ct_list_both", "ct_dict_both", "ct_list_hole_only"):
+            bad_ct: Any = ["peer_message"] if "list" in variant else {"t": "peer_message"}
+            hole_obj["payload"]["custom_type"] = bad_ct
+            if variant != "ct_list_hole_only":
+                twin_obj["payload"]["custom_type"] = bad_ct
+        elif variant in ("ts_absent_hole", "ts_absent_both"):
+            del hole_obj["ts"]
+            if variant == "ts_absent_both":
+                del twin_obj["ts"]
+        else:
+            bad_ts: dict[str, Any] = {
+                "ts_null_hole": None,
+                "ts_str_hole": "1765.5",
+                "ts_bool_hole": True,
+                "ts_nested_hole": {"t": 1.0},
+            }
+            hole_obj["ts"] = bad_ts[variant]
+        inserted = [_raw_json_line(hole_obj), _raw_json_line(twin_obj)]
     else:  # pragma: no cover - test helper misuse
         raise AssertionError(variant)
     lines = base[:pos] + inserted + base[pos:]
@@ -3252,6 +3275,10 @@ def _replay_hole_lines(
         extra = [_REPLAY_PEER_ID] + ([f"{_REPLAY_PEER_ID}-r"] if variant == "control" else [])
         expected[anchor_idx:anchor_idx] = extra
     return lines, pos, expected
+
+
+def _raw_json_line(obj: dict[str, Any]) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def _node_seqs(root: Path, sid: str) -> dict[int, str]:
@@ -3309,14 +3336,23 @@ def test_adjacent_ts_only_replay_hole_stays_on_indexed_path(
     monkeypatch.setattr(condensed_reader, "_witness_adjacent_replay_hole", _spy)
     monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
 
+    # Typed (journal_order, order_ids) pairs rather than a ``**kwargs`` dict, so
+    # pyright checks each argument against ``read_condensed_page``'s signature.
+    order_modes: tuple[tuple[bool, list[str] | None], ...] = (
+        (False, None),
+        (True, None),
+        (True, [_REPLAY_PEER_ID]),
+    )
     for hide in (False, True):
-        for order_kw in (
-            {},
-            {"journal_order": True},
-            {"journal_order": True, "order_ids": [_REPLAY_PEER_ID]},
-        ):
+        for journal_order, order_ids in order_modes:
             tail = condensed_reader.read_condensed_page(
-                sdir, limit_turns=12, live=True, session_id=sid, hide_cross_session=hide, **order_kw
+                sdir,
+                limit_turns=12,
+                live=True,
+                session_id=sid,
+                hide_cross_session=hide,
+                journal_order=journal_order,
+                order_ids=order_ids,
             )
             assert tail.condensed_state == "indexed"
             assert tail.needs_index_refresh is False
@@ -3327,13 +3363,13 @@ def test_adjacent_ts_only_replay_hole_stays_on_indexed_path(
             else:
                 assert ids.count(_REPLAY_PEER_ID) == 1
                 row = tail.entries[ids.index(_REPLAY_PEER_ID)]
-                if order_kw:
+                if journal_order:
                     assert tail.journal_order_state == "ready"
                     assert row["journal_seq"] == hole + 1
                 else:
                     assert "journal_seq" not in row
                 assert ids[ids.index(_REPLAY_PEER_ID) - 1] == json.loads(lines[hole - 1])["id"]
-            if "order_ids" in order_kw:
+            if order_ids is not None:
                 assert tail.journal_ordinals is not None
                 assert tail.journal_ordinals[_REPLAY_PEER_ID] == hole + 1
             assert len(ids) == len(set(ids))
@@ -3465,6 +3501,16 @@ def test_adjacent_replay_hole_on_raw_batch_boundary(
         "truncated_line",
         "blank_line",
         "boundary_shift",
+        # Review round 1: malformed custom_type (unhashable) and ts shapes.
+        "ct_list_both",
+        "ct_dict_both",
+        "ct_list_hole_only",
+        "ts_absent_hole",
+        "ts_absent_both",
+        "ts_null_hole",
+        "ts_str_hole",
+        "ts_bool_hole",
+        "ts_nested_hole",
     ],
 )
 def test_unwitnessed_replay_hole_still_falls_back_to_streaming(
