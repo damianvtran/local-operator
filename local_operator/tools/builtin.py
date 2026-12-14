@@ -39214,7 +39214,16 @@ async def execute_jobs(
         # there is no cross-session id to reach in the first place.
         comms = context.subagent_comms if context else None
         target = params.job_id
-        canonical_id, _err = _resolve_job_target(target, jobs, comms)
+        if (
+            params.op == "cancel"
+            and isinstance(jobs, AsyncJobManager)
+            and jobs.is_scoped_id(target.strip())
+        ):
+            # A retired scope id is not a label for another job. Do not let
+            # comms or label resolution turn a stale stop into a different one.
+            canonical_id = target.strip()
+        else:
+            canonical_id, _err = _resolve_job_target(target, jobs, comms)
         job = jobs.get(canonical_id) if canonical_id else None
         if job is None:
             return _error(tool_call_id, "jobs", f"unknown job {params.job_id}")

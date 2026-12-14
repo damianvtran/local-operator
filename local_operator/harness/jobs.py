@@ -1004,6 +1004,12 @@ class AsyncJobManager:
         self._on_job_change = on_job_change
         self._job_listeners: set[Callable[[], None]] = set()
         self._jobs: dict[str, AsyncJob] = {}
+        # A job id can be saved long past row retention. Reserve every issued
+        # id for this manager's lifetime (ordinary ids must not become scopes
+        # either). Keep only the id and whether it requires exact resolution,
+        # never a row, a receipt, or a handle to a retired runner.
+        self._issued_ids: dict[str, bool] = {}
+        self._unresolved_scopes: set[str] = set()
         self._projection_revision = _ProjectionRevision()
         # Historical attempt ids remain valid after a resume replaces the
         # visible row. Values point directly at the current attempt; flattening
@@ -1040,6 +1046,14 @@ class AsyncJobManager:
         self._settled_events: dict[str, asyncio.Event] = {}
 
     # -- queries ------------------------------------------------------------
+
+    def is_scoped_id(self, job_id: str) -> bool:
+        """Even a swept scope id must never resolve as a task alias or label."""
+        return self._issued_ids.get(job_id, False)
+
+    def unresolved_scope_ids(self) -> tuple[str, ...]:
+        """Entered scopes still awaiting proof, including permanently lost proof."""
+        return tuple(sorted(self._unresolved_scopes))
 
     def get(self, job_id: str, *, registrant_id: str | None = None) -> AsyncJob | None:
         job = self._jobs.get(self._aliases.get(job_id, job_id))
@@ -1397,7 +1411,11 @@ class AsyncJobManager:
             # the durable copy off this process's live and settlement totals.
             current.prior_attempt_usage_owned = True
             self._jobs.pop(prior.id, None)
-        aliases = list(dict.fromkeys(alias for alias in inherited if alias != job_id))
+        aliases = list(
+            dict.fromkeys(
+                alias for alias in inherited if alias != job_id and not self.is_scoped_id(alias)
+            )
+        )
         current.attempt_aliases = aliases
         for alias in aliases:
             self._aliases[alias] = job_id
@@ -1478,7 +1496,7 @@ class AsyncJobManager:
                 seen_logical.add(logical_id)
             restored.append(row)
         for row in reversed(restored):
-            if row.id in self._jobs:
+            if row.id in self._jobs or self.is_scoped_id(row.id):
                 continue
             if row.status == "running":
                 if row.queued:
@@ -1494,6 +1512,7 @@ class AsyncJobManager:
                 # spinner forever and invite a cancel that finds nothing.
                 row.status = "interrupted"
             row.restored = True
+            row.attempt_aliases = [a for a in row.attempt_aliases if not self.is_scoped_id(a)]
             row._projection_source = self._projection_revision
             self._jobs[row.id] = row
             for alias in row.attempt_aliases:
@@ -1540,7 +1559,7 @@ class AsyncJobManager:
         if not queued and self.at_capacity():
             raise RuntimeError(f"at most {self._max_running} background jobs may run concurrently")
         job_id = uuid.uuid4().hex[:12]
-        if job_id in self._jobs or job_id in self._aliases:
+        if job_id in self._issued_ids or job_id in self._jobs or job_id in self._aliases:
             raise RuntimeError("background job id collision")
         job = AsyncJob(
             id=job_id,
@@ -1570,6 +1589,7 @@ class AsyncJobManager:
                 )
         signal = AbortSignal()
         job._bash_scope = bash_scope
+        self._issued_ids[job_id] = bash_scope is not None
         job._projection_source = self._projection_revision
         self._jobs[job_id] = job
         self._signals[job_id] = signal
@@ -1910,6 +1930,12 @@ class AsyncJobManager:
         # reads it. Stamping it later would leave a window where the coroutine
         # is running and the row still says it never started.
         job.started_at = time.time()
+        if job._bash_scope is not None:
+            # cancel() marks the row cancelled and removes the task BEFORE
+            # joining the runner. A concurrent dispose must not mistake that
+            # window (or an interrupted join) for proof of a stop. A runner
+            # cancelled before entry never sent a payload and owes no proof.
+            self._unresolved_scopes.add(job.id)
         _qspans = getattr(self, "_guard_queue_spans", None)
         if _qspans is not None:
             _qentry = _qspans.pop(job.id, None)
@@ -2050,6 +2076,13 @@ class AsyncJobManager:
         """
         if job.settled_at is None:
             job.settled_at = time.time()
+            # Settle before retention can erase the row. A lost acknowledgement
+            # stays unresolved across dispose and sweeps, even on a failed job.
+            if job._bash_scope is not None and job._bash_scope.stop in (
+                "not started",
+                "group signalled",
+            ):
+                self._unresolved_scopes.discard(job.id)
             # Same transition as the settle stamp: after this line retention may
             # erase the row immediately without erasing its financial history.
             self._record_settled_accounting(job)

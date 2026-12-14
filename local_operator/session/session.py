@@ -49037,6 +49037,10 @@ class Session:
             # session already knows is unverified.
             complete = False
             errors.extend(descendant_failures)
+        scope_failures = self._scoped_cleanup_errors()
+        if scope_failures:
+            complete = False
+            errors.extend(scope_failures)
         pending_jobs = tuple(job.id for job in self.jobs.list() if job.status == "running")
         in_flight = bool(getattr(self._stream_fn, "child_model_requests_in_flight", False))
         if complete and pending_jobs:
@@ -49115,6 +49119,18 @@ class Session:
                 raise
             return
 
+    def _scoped_cleanup_errors(self) -> tuple[str, ...]:
+        # Only the native manager admits scoped bash. Settlement, even if the
+        # job row still exists, cannot stand in for the keeper's stop proof.
+        jobs = getattr(self, "jobs", None)
+        if not isinstance(jobs, AsyncJobManager):
+            return ()
+        return tuple(
+            # i18n: ignore structured eval-harness error (no product UI)
+            f"scoped bash job {job_id} teardown unverified"
+            for job_id in jobs.unresolved_scope_ids()
+        )
+
     def _cleanup_verdict_errors(self) -> tuple[str, ...]:
         """Proven-reason lines for cleanup this session cannot certify.
 
@@ -49124,10 +49140,9 @@ class Session:
         recorded hook failure reaches the ancestor's terminal receipt instead
         of dying with the child object (review round 2, R7-descendant; QA
         Q5). Deliberately reports only PROVEN states -- the cancelled/failed
-        canonical task and the two failure lists are exactly the ways the
-        cleanup is known not to have completed; nothing here invents an
-        "unverified" claim from a missing task, which cannot occur at the
-        read site (the finalizer has just awaited the disposal).
+        canonical task, recorded failures and unresolved scoped stops.
+        Nothing here invents an "unverified" claim from a missing task, which
+        cannot occur at the read site (the finalizer just awaited disposal).
         """
         reasons: list[str] = []
         task = self._disposal_task
@@ -49145,6 +49160,7 @@ class Session:
                     )
         reasons.extend(self._disposal_hook_failures)
         reasons.extend(self._descendant_cleanup_failures)
+        reasons.extend(self._scoped_cleanup_errors())
         return tuple(reasons)
 
     def _record_descendant_cleanup_failures(self, session_id: str, errors: tuple[str, ...]) -> None:

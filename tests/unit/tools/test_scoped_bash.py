@@ -15,8 +15,11 @@ from types import SimpleNamespace
 import pytest
 
 from local_operator import memory_guard
-from local_operator.harness.jobs import AsyncJobManager, BashScopeReceipt
-from local_operator.harness.types import AbortSignal, ToolContext, ToolResult
+from local_operator.harness import jobs as jobs_module
+from local_operator.harness.jobs import AsyncJob, AsyncJobManager, BashScopeReceipt
+from local_operator.harness.types import AbortSignal, ModelSpec, ToolContext, ToolResult
+from local_operator.session.session import Session
+from local_operator.session.transcript import Transcript
 from local_operator.tools import builtin, group_reaper, scoped_bash
 
 pytestmark = [
@@ -197,6 +200,194 @@ async def test_missing_acknowledgement_is_not_signal_proof(ctx, monkeypatch):
         result = await _cancel(ctx, target)
         assert result.is_error and _details(result)["scope_stop"] == "unverified"
         assert await reader.read() == b""
+
+
+def _owner(tmp_path, name):
+    return Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=100_000),
+        stream_fn=lambda *_: pytest.fail("unexpected model request"),
+        tools=[],
+        cwd=str(tmp_path),
+        transcript=Transcript(tmp_path / name),
+        system_blocks_provider=lambda: [],
+    )
+
+
+def _expire(jobs, target, monkeypatch):
+    late = jobs.get(target).settled_at + jobs_module.DEFAULT_RETENTION_MS / 1000 + 1
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs_module, "time", SimpleNamespace(time=lambda: late))
+        jobs.list()
+    assert jobs.get(target) is None
+
+
+@pytest.fixture
+def keepers(monkeypatch):
+    processes = []
+    spawn = scoped_bash.Lease.spawn
+
+    async def capture(*args):
+        proc = await spawn(*args)
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr(scoped_bash.Lease, "spawn", capture)
+    return processes
+
+
+@pytest.mark.parametrize("case", ["verified", "missing", "swept", "unstarted"])
+async def test_owned_shutdown_requires_scope_proof(ctx, tmp_path, monkeypatch, keepers, case):
+    owner = _owner(tmp_path, "owner")
+    ctx = ctx.model_copy(update={"session_id": owner.session_id, "jobs": owner.jobs})
+    if case in {"missing", "swept"}:
+        monkeypatch.setattr(scoped_bash.Lease, "poll", lambda self: None)
+    try:
+        async with _workers(ctx) as accept:
+            target = await _start(ctx, f"exec {_PYTHON} qa")
+            row = owner.jobs.get(target)
+            assert row is not None and row._bash_scope is not None
+            reader = None
+            if case == "unstarted":
+                assert _details(await _cancel(ctx, target))["scope_stop"] == "not started"
+            else:
+                _, reader, _ = await accept()
+            if case == "swept":
+                assert (await _cancel(ctx, target)).is_error
+                await owner.dispose()
+                _expire(owner.jobs, target, monkeypatch)
+            receipt = await owner.shutdown_owned_work("fixture")
+            (keeper,) = keepers
+            if case == "unstarted":
+                assert await keeper.wait() == 0
+            else:
+                assert reader is not None and await reader.read() == b""
+            assert row.status == "cancelled"
+            if case in {"verified", "unstarted"}:
+                assert receipt.complete and not receipt.errors
+                assert not owner._cleanup_verdict_errors()
+                assert await owner.shutdown_owned_work("again") is receipt
+                return
+            assert row._bash_scope.stop == "unverified"
+            assert not receipt.complete and owner._owned_shutdown_result is None
+            assert any(target in e and "unverified" in e for e in receipt.errors)
+            assert owner._cleanup_verdict_errors() == receipt.errors
+            assert not (await owner.shutdown_owned_work("again")).complete
+            if case == "swept":
+                # Same handoff as the child finalizer, after disposal and eviction.
+                parent = _owner(tmp_path, "parent")
+                parent._record_descendant_cleanup_failures(
+                    owner.session_id, owner._cleanup_verdict_errors()
+                )
+                ancestor = await parent.shutdown_owned_work("tree")
+                assert not ancestor.complete and parent._owned_shutdown_result is None
+                assert any(owner.session_id in e and target in e for e in ancestor.errors)
+    finally:
+        await owner.dispose()
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+async def test_shutdown_during_scoped_cancel_waits_for_proof(tmp_path, interrupt):
+    owner = _owner(tmp_path, "owner")
+    scope = BashScopeReceipt(owner.session_id)
+    launched, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def run(*_):
+        scope.stop = "unverified"
+        launched.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopping.set()
+            await release.wait()
+            scope.stop = "group signalled"
+
+    target = owner.jobs.register("bash", "fixture", run, bash_scope=scope)
+    await launched.wait()
+    cancel = asyncio.create_task(owner.jobs.cancel(target))
+    try:
+        await stopping.wait()
+        row = owner.jobs.get(target)
+        assert row is not None and row.status == "cancelled"
+        first = await owner.shutdown_owned_work("pending")
+        assert not first.complete and owner._owned_shutdown_result is None
+        assert any(target in e and "unverified" in e for e in first.errors)
+        if interrupt:
+            cancel.cancel()
+    finally:
+        release.set()
+        await asyncio.gather(cancel, return_exceptions=True)
+        await owner.dispose()
+    final = await owner.shutdown_owned_work("rejoin")
+    assert final.complete is not interrupt
+    assert bool(owner._cleanup_verdict_errors()) is interrupt
+
+
+async def test_expired_scope_cannot_retarget_a_new_launch(ctx, monkeypatch, keepers):
+    async with _workers(ctx) as accept:
+        stale = await _start(ctx, f"exec {_PYTHON} original")
+        _, original, _ = await accept()
+        assert not (await _cancel(ctx, stale)).is_error
+        assert await original.read() == b""
+        _expire(ctx.jobs, stale, monkeypatch)
+
+        with monkeypatch.context() as patch:
+            duplicate = SimpleNamespace(hex=stale + "0" * 20)
+            patch.setattr(jobs_module, "uuid", SimpleNamespace(uuid4=lambda: duplicate))
+            args = {"command": f"exec {_PYTHON} rejected", "background": True, "scoped": True}
+            result = await builtin.execute_bash("launch", args, None, None, ctx)
+            assert result.is_error and "collision" in result.text
+            _, keeper = keepers
+            assert await keeper.wait() == 0  # no launch frame, no orphan
+            with pytest.raises(RuntimeError, match="collision"):
+                ctx.jobs.register("bash", "ordinary", lambda *_: asyncio.sleep(0))
+        assert not ctx.jobs.list()
+        fresh = await _start(ctx, f"exec {_PYTHON} replacement")
+        _, reader, writer = await accept()
+        assert fresh != stale and len(fresh) == len(stale) == 12
+        assert (await _cancel(ctx, stale)).is_error
+        await _pulse(reader, writer)
+        assert not (await _cancel(ctx, fresh)).is_error
+        assert await reader.read() == b""
+
+
+async def test_retired_scope_cannot_be_rebound_as_task_id_alias_or_label(ctx, monkeypatch):
+    jobs = ctx.jobs
+
+    async def pending(*_):
+        await asyncio.Future()
+
+    stale = jobs.register("bash", "scope", pending, bash_scope=BashScopeReceipt(ctx.session_id))
+    assert await jobs.cancel(stale)
+    _expire(jobs, stale, monkeypatch)
+    older = "fedcba987654"
+    previous = AsyncJob(
+        id="previous",
+        type="task",
+        label="task",
+        start_time=1,
+        status="completed",
+        logical_id="child",
+        attempt_aliases=[older, stale],
+    )
+    jobs.restore([previous, previous.model_copy(update={"id": stale, "logical_id": None})])
+    assert jobs.get(stale) is None
+    try:
+        current = jobs.register("task", stale, pending)
+        jobs.bind_logical_identity(current, "child")
+        assert jobs.get(older) is jobs.get(current)
+        assert not await jobs.cancel(stale)
+        assert (await _cancel(ctx, stale)).is_error
+        assert jobs.get(current).status == "running"
+        assert not (await _cancel(ctx, older)).is_error
+        _expire(jobs, current, monkeypatch)
+        # A new scoped runner must not inherit an expired ordinary id or alias.
+        for reserved in (current, older):
+            duplicate = SimpleNamespace(hex=reserved + "0" * 20)
+            monkeypatch.setattr(jobs_module, "uuid", SimpleNamespace(uuid4=lambda: duplicate))
+            with pytest.raises(RuntimeError, match="collision"):
+                jobs.register("bash", "scope", pending, bash_scope=BashScopeReceipt(ctx.session_id))
+    finally:
+        await jobs.dispose()
 
 
 async def test_owner_eof_stops_worker_without_a_cancel_claim(ctx):
