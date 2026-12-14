@@ -418,15 +418,70 @@ _READ_ONLY_DOM_SNAPSHOT_JS = r"""
   } catch (_e) {
     // Ignore body read failures.
   }
+  const SKIP_TEXT_TAGS = new Set(["STYLE", "SCRIPT", "NOSCRIPT", "TEMPLATE"]);
+  function extractVisibleText(node, win, budget) {
+    if (!node || budget.left <= 0) return "";
+    // Real browser ShadowRoot (DocumentFragment) has no .innerText; walk child
+    // nodes and skip STYLE/SCRIPT/NOSCRIPT/TEMPLATE so raw shadow CSS never
+    // floods bodyText.
+    const kids =
+      node.childNodes && node.childNodes.length ? node.childNodes : node.children;
+    if (kids && kids.length) {
+      const parts = [];
+      for (const child of kids) {
+        if (budget.left <= 0) break;
+        if (!child) continue;
+        if (child.nodeType === 3) {
+          const txt = String(child.nodeValue || child.textContent || "").trim();
+          if (txt) {
+            parts.push(txt);
+            budget.left -= txt.length + 1;
+          }
+          continue;
+        }
+        if (child.nodeType === 8) continue;
+        const tag = String(child.tagName || "").toUpperCase();
+        if (SKIP_TEXT_TAGS.has(tag)) continue;
+        if (tag && !isVisible(child, win)) continue;
+        let sub = "";
+        if (typeof child.innerText === "string") {
+          sub = child.innerText.replace(/\r\n/g, "\n").trim();
+          if (sub) budget.left -= sub.length + 1;
+        } else {
+          sub = extractVisibleText(child, win, budget);
+        }
+        if (sub) parts.push(sub);
+      }
+      return parts.join("\n").trim();
+    }
+    const tag = String(node.tagName || "").toUpperCase();
+    if (SKIP_TEXT_TAGS.has(tag)) return "";
+    if (typeof node.innerText === "string") {
+      const txt = node.innerText.replace(/\r\n/g, "\n").trim();
+      if (txt) budget.left -= txt.length + 1;
+      return txt;
+    }
+    const raw =
+      node.nodeType === 3
+        ? String(node.nodeValue || node.textContent || "")
+        : String(node.textContent || "");
+    const txt = raw.replace(/\r\n/g, "\n").trim();
+    if (txt) budget.left -= txt.length + 1;
+    return txt;
+  }
+
   let totalTextLen = textChunks.reduce((acc, s) => acc + s.length, 0);
-  for (const { root, kind } of roots) {
+  for (const { root, win, kind } of roots) {
     if (kind === "document" || totalTextLen >= MAX_TEXT) continue;
     try {
       const target = kind === "iframe" ? root.body : root;
       if (!target) continue;
-      const chunk = String(target.innerText || target.textContent || "")
-        .replace(/\r\n/g, "\n")
-        .trim();
+      let chunk = "";
+      if (typeof target.innerText === "string") {
+        chunk = target.innerText.replace(/\r\n/g, "\n").trim();
+      } else {
+        chunk = extractVisibleText(target, win, { left: MAX_TEXT - totalTextLen });
+      }
       if (!chunk) continue;
       if (textChunks.some((existing) => existing.includes(chunk))) continue;
       const prefix = kind === "iframe" ? "[iframe] " : "[shadow] ";

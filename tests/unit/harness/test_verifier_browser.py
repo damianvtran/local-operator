@@ -896,6 +896,59 @@ console.log(JSON.stringify(""" + _READ_ONLY_DOM_SNAPSHOT_JS + "));"
         assert "[shadow] Shadow visible text" in parsed["text"]
         assert "[iframe] Iframe details" in parsed["text"]
 
+        # 2b) MAJOR-3 regression: realistic ShadowRoot (no .innerText, raw .textContent
+        #     containing <style> CSS + <script> code) must NEVER leak CSS/script into bodyText!
+        shadow_style_harness = """
+const styleEl = {
+  tagName: "STYLE",
+  nodeType: 1,
+  textContent: ":host { display: block; color: red; }",
+};
+const scriptEl = { tagName: "SCRIPT", nodeType: 1, textContent: "window.__leak = 1;" };
+const hiddenEl = { tagName: "DIV", nodeType: 1, hidden: true, textContent: "Hidden Shadow" };
+const visibleEl = {
+  tagName: "DIV",
+  nodeType: 1,
+  textContent: "Visible Shadow Copy",
+  childNodes: [{ nodeType: 3, nodeValue: "Visible Shadow Copy" }],
+};
+const realLikeShadow = {
+  nodeType: 11,
+  innerText: undefined,
+  textContent:
+    ":host { display: block; color: red; } window.__leak = 1; Hidden Shadow Visible Shadow Copy",
+  childNodes: [styleEl, scriptEl, hiddenEl, visibleEl],
+  children: [styleEl, scriptEl, hiddenEl, visibleEl],
+  querySelectorAll: () => [],
+};
+const hostEl = { tagName: "MY-WIDGET", nodeType: 1, shadowRoot: realLikeShadow, children: [] };
+const docBody = {
+  tagName: "BODY",
+  nodeType: 1,
+  innerText: "Host Page",
+  children: [hostEl],
+  querySelectorAll: (sel) => (sel === "*" ? [hostEl] : []),
+};
+globalThis.document = {
+  title: "Shadow CSS Guard",
+  body: docBody,
+  querySelectorAll: (sel) => (sel === "*" ? [docBody, hostEl] : []),
+};
+globalThis.window = {
+  location: { href: "http://127.0.0.1:3000/shadow" },
+  getComputedStyle: (el) => ({ display: el.hidden ? "none" : "block", visibility: "visible" }),
+};
+console.log(JSON.stringify(""" + _READ_ONLY_DOM_SNAPSHOT_JS + "));"
+        proc2 = subprocess.run(
+            ["node", "-e", shadow_style_harness], text=True, capture_output=True, check=True
+        )
+        parsed2 = json.loads(proc2.stdout)
+        assert "[shadow] Visible Shadow Copy" in parsed2["text"]
+        assert ":host" not in parsed2["text"]
+        assert "display: block" not in parsed2["text"]
+        assert "__leak" not in parsed2["text"]
+        assert "Hidden Shadow" not in parsed2["text"]
+
     # 3) CDP screenshot bounds oversized 2400x1600 screenshots to 1024px (IMAGE_INGEST_MAX_EDGE).
     big_buf = io.BytesIO()
     Image.new("RGB", (2400, 1600), (15, 90, 180)).save(big_buf, format="PNG")

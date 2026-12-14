@@ -122,7 +122,7 @@ _WINDOWS_GIT_BASH_RELPATHS: tuple[tuple[str, tuple[str, ...]], ...] = (
 # ---------------------------------------------------------------------------
 
 _MAX_SHELL_INSPECT_DEPTH = 4
-_HEREDOC_PLACEHOLDER_PREFIX = "__LOP_HEREDOC_"
+_HEREDOC_SENTINEL_TAG = "__LOP_HEREDOC_"
 _HEREDOC_PLACEHOLDER_RE = re.compile(r"^__LOP_HEREDOC_(\d+)__$")
 _SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PYTHON_BIN_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy3?)$")
@@ -183,6 +183,7 @@ _MUTATING_SHELL_BINS: frozenset[str] = frozenset(
         "parted",
         "zip",
         "sudoedit",
+        "osascript",
     }
 )
 
@@ -250,7 +251,10 @@ _MUTATING_GIT_SUBCMDS: frozenset[str] = frozenset(
     }
 )
 _GIT_VALUE_GLOBAL_FLAGS: frozenset[str] = frozenset(
-    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+    {"-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+)
+_GIT_SAFE_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"color.ui", "core.quotepath", "diff.algorithm", "log.date"}
 )
 _AWK_WRITE_RE = re.compile(r"""(?:\bsystem\s*\(|\b(?:print|printf)\b[^;\n{}]*(?:>>?|\|)\s*['"(])""")
 
@@ -260,10 +264,16 @@ _AWK_WRITE_RE = re.compile(r"""(?:\bsystem\s*\(|\b(?:print|printf)\b[^;\n{}]*(?:
 _PY_DENIED_MODULES: frozenset[str] = frozenset(
     {
         "subprocess",
+        "_posixsubprocess",
         "ctypes",
+        "_ctypes",
         "pty",
         "multiprocessing",
         "importlib",
+        "_imp",
+        "_frozen_importlib",
+        "_frozen_importlib_external",
+        "inspect",
         "builtins",
         "webbrowser",
         "runpy",
@@ -276,11 +286,79 @@ _PY_DENIED_MODULES: frozenset[str] = frozenset(
         "ftplib",
         "smtplib",
         "telnetlib",
+        "_winapi",
+        "_osx_support",
+        "resource",
+        "signal",
+        "socketserver",
+        "xmlrpc",
     }
 )
 #: Modules whose star-imports (``from X import *``) are denied to stay fail-closed.
 _PY_DENIED_STAR_IMPORT_MODULES: frozenset[str] = _PY_DENIED_MODULES | frozenset(
-    {"os", "posix", "nt", "shutil", "tempfile", "io", "_io", "codecs", "socket", "sqlite3"}
+    {
+        "os",
+        "posix",
+        "nt",
+        "shutil",
+        "tempfile",
+        "io",
+        "_io",
+        "codecs",
+        "socket",
+        "sqlite3",
+        "sys",
+        "operator",
+        "logging",
+        "gzip",
+        "bz2",
+        "lzma",
+        "tarfile",
+        "zipfile",
+        "pathlib",
+    }
+)
+#: Modules that must never be passed as bare objects or re-exported via another module
+#: (e.g. ``pathlib.os``, ``[os][0].remove(...)``, ``[sys][0].modules``).
+_PY_RESTRICTED_DIRECT_ATTR_MODULES: frozenset[str] = frozenset(
+    {"os", "posix", "nt", "shutil", "tempfile", "sys", "operator"}
+)
+#: Module attributes that expose privileged/sandboxed modules on another module (``pathlib.os``).
+_PY_REEXPORT_DENIED_ATTRS: frozenset[str] = frozenset(
+    {
+        "os",
+        "posix",
+        "nt",
+        "shutil",
+        "tempfile",
+        "sys",
+        "subprocess",
+        "ctypes",
+        "builtins",
+        "importlib",
+        "_io",
+        "io",
+        "socket",
+    }
+)
+#: Sensitive attributes on ``sys`` that expose module tables or execution frames.
+_PY_SYS_DENIED_ATTRS: frozenset[str] = frozenset(
+    {"modules", "_getframe", "addaudithook", "settrace", "setprofile", "meta_path", "path_hooks"}
+)
+#: Logging handler classes that create/write files or send network traffic.
+_PY_LOGGING_MUTATORS: frozenset[str] = frozenset(
+    {
+        "FileHandler",
+        "RotatingFileHandler",
+        "TimedRotatingFileHandler",
+        "WatchedFileHandler",
+        "HTTPHandler",
+        "SMTPHandler",
+        "SocketHandler",
+        "DatagramHandler",
+        "SysLogHandler",
+        "NTEventLogHandler",
+    }
 )
 #: Dynamic execution / reflection builtins denied anywhere in Python AST.
 _PY_DENIED_BUILTINS: frozenset[str] = frozenset(
@@ -299,7 +377,7 @@ _PY_DENIED_BUILTINS: frozenset[str] = frozenset(
         "open_code",
     }
 )
-#: Dunder attributes denied on any object to block reflection sandbox escapes.
+#: Dunder / reflection attributes denied on any object to block sandbox escapes.
 _PY_DENIED_DUNDER_ATTRS: frozenset[str] = frozenset(
     {
         "__import__",
@@ -312,7 +390,35 @@ _PY_DENIED_DUNDER_ATTRS: frozenset[str] = frozenset(
         "__setattr__",
         "__delattr__",
         "_getframe",
+        "attrgetter",
+        "methodcaller",
     }
+)
+#: File/archive opener symbols allowed ONLY as direct validated ``ast.Call.func`` targets.
+_PY_OPENER_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "builtins.open",
+        "io.open",
+        "_io.open",
+        "io.FileIO",
+        "_io.FileIO",
+        "codecs.open",
+        "gzip.open",
+        "gzip.GzipFile",
+        "bz2.open",
+        "bz2.BZ2File",
+        "lzma.open",
+        "lzma.LZMAFile",
+        "zipfile.ZipFile",
+        "tarfile.open",
+        "tarfile.TarFile",
+        "tarfile.TarFile.open",
+        "shelve.open",
+        "dbm.open",
+    }
+)
+_PY_OPENER_ATTR_CLASSES: frozenset[str] = frozenset(
+    {"FileIO", "GzipFile", "BZ2File", "LZMAFile", "ZipFile", "TarFile"}
 )
 #: Mutating functions on ``os`` / ``posix`` / ``nt``.
 _PY_OS_MUTATORS: frozenset[str] = frozenset(
@@ -391,42 +497,82 @@ _PY_TEMPFILE_MUTATORS: frozenset[str] = frozenset(
 )
 #: Filesystem / document / DB mutating method names denied unconditionally.
 #: Deliberately EXCLUDES ``replace`` (so ``str.replace()`` works cleanly;
-#: ``os.replace`` and ``Path.replace`` are enforced separately).
-_PY_MUTATING_METHODS: frozenset[str] = frozenset(
-    {
-        "write_text",
-        "write_bytes",
-        "save",
-        "savefig",
-        "to_csv",
-        "to_excel",
-        "to_json",
-        "to_parquet",
-        "to_sql",
-        "to_feather",
-        "to_pickle",
-        "to_hdf",
-        "to_stata",
-        "unlink",
-        "rmdir",
-        "mkdir",
-        "touch",
-        "rename",
-        "chmod",
-        "lchmod",
-        "chown",
-        "symlink_to",
-        "hardlink_to",
-        "commit",
-        "truncate",
-        "dump",
-        "extract",
-        "extractall",
-        "write_videofile",
-        "write_audiofile",
-        "imsave",
-        "imwrite",
-    }
+#: ``os.replace`` and ``Path.replace`` are enforced separately), ``rename``
+#: (pandas ``df.rename(columns=...)`` allowed; ``os.rename``/``Path.rename``
+#: denied), and ``extract``/``extractall`` (pandas ``.str.extract(...)`` allowed;
+#: archive extraction denied).
+_PY_MUTATING_METHODS: frozenset[str] = (
+    frozenset(
+        {
+            "write_text",
+            "write_bytes",
+            "save",
+            "savefig",
+            "to_csv",
+            "to_excel",
+            "to_json",
+            "to_parquet",
+            "to_sql",
+            "to_feather",
+            "to_pickle",
+            "to_hdf",
+            "to_stata",
+            "unlink",
+            "rmdir",
+            "mkdir",
+            "makedirs",
+            "removedirs",
+            "renames",
+            "touch",
+            "chmod",
+            "lchmod",
+            "fchmod",
+            "chown",
+            "lchown",
+            "fchown",
+            "symlink_to",
+            "hardlink_to",
+            "commit",
+            "backup",
+            "truncate",
+            "ftruncate",
+            "dump",
+            "write_videofile",
+            "write_audiofile",
+            "imsave",
+            "imwrite",
+            "rmtree",
+            "copytree",
+            "copyfile",
+            "copyfileobj",
+            "copymode",
+            "copystat",
+            "make_archive",
+            "unpack_archive",
+            "popen",
+            "killpg",
+            "fork",
+            "forkpty",
+            "posix_spawn",
+            "posix_spawnp",
+            "startfile",
+            "putenv",
+            "unsetenv",
+            "mkfifo",
+            "mknod",
+            "chroot",
+            "setuid",
+            "setgid",
+            "NamedTemporaryFile",
+            "TemporaryFile",
+            "SpooledTemporaryFile",
+            "TemporaryDirectory",
+            "mkstemp",
+            "mkdtemp",
+            "mktemp",
+        }
+    )
+    | _PY_LOGGING_MUTATORS
 )
 _PY_WRITE_STREAM_METHODS: frozenset[str] = frozenset({"write", "writelines"})
 _PY_HTTP_MUTATING_METHODS: frozenset[str] = frozenset({"post", "put", "delete", "patch"})
@@ -438,7 +584,25 @@ _PY_PATH_CTORS: frozenset[str] = frozenset(
 )
 #: Modules/classes whose ``.open(path, mode='r', ...)`` takes path as arg 0 and mode as arg 1.
 _PY_PATH_FIRST_OPEN_MODULES: frozenset[str] = frozenset(
-    {"io", "_io", "codecs", "gzip", "bz2", "lzma", "tarfile", "Image", "PIL"}
+    {
+        "io",
+        "_io",
+        "codecs",
+        "gzip",
+        "bz2",
+        "lzma",
+        "tarfile",
+        "Image",
+        "PIL",
+        "PIL.Image",
+        "pdfplumber",
+        "fitz",
+        "pymupdf",
+        "wave",
+        "aifc",
+        "soundfile",
+        "h5py",
+    }
 )
 #: SQL keywords forbidden anywhere in SQLite queries (case-insensitive word match).
 _SQL_WRITE_KEYWORD_RE = re.compile(
@@ -456,6 +620,17 @@ _SQL_READONLY_START_RE = re.compile(
     r"^\s*(?:(?:--[^\n]*\n|/\*[\s\S]*?\*/)\s*)*(?:SELECT|WITH|EXPLAIN|PRAGMA|VALUES)\b",
     re.IGNORECASE,
 )
+_SQL_PRAGMA_START_RE = re.compile(
+    r"^\s*(?:(?:--[^\n]*\n|/\*[\s\S]*?\*/)\s*)*PRAGMA\b",
+    re.IGNORECASE,
+)
+_SQL_SAFE_PRAGMA_FSTRING_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:--[^\n]*\n|/\*[\s\S]*?\*/)\s*)*"
+    r"PRAGMA\s+(?:table_info|table_xinfo|index_list|index_info|foreign_key_list)"
+    r"\s*\(\s*['\"]?$",
+    re.IGNORECASE,
+)
+_SQL_SAFE_PRAGMA_FSTRING_SUFFIX_RE = re.compile(r"^['\"]?\s*\)\s*$")
 _SQL_DOT_MUTATOR_RE = re.compile(
     r"^\s*\.(?:save|backup|restore|import|output|once|open|shell|system|clone)\b",
     re.IGNORECASE | re.MULTILINE,
@@ -477,6 +652,12 @@ class _ShellTok:
     is_op: bool = False
     was_quoted: bool = False
     adjacent_prev: bool = False
+    has_shell_var_expansion: bool = False
+
+
+def _is_shell_var_start(ch: str) -> bool:
+    """Return True if ``$<ch>`` triggers POSIX/bash parameter expansion."""
+    return ch.isalpha() or ch.isdigit() or ch in "_{@*#?-$!"
 
 
 def _has_unescaped_cmd_sub(text: str) -> bool:
@@ -495,6 +676,27 @@ def _has_unescaped_cmd_sub(text: str) -> bool:
         if ch == "`":
             return True
         if ch == "$" and idx + 1 < length and text[idx + 1] == "(":
+            return True
+        idx += 1
+    return False
+
+
+def _has_unescaped_shell_expansion(text: str) -> bool:
+    """Return True if ``text`` contains unescaped ``$VAR``/``${...}``/``$(``/backticks."""
+    idx = 0
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == "`":
+            return True
+        if (
+            ch == "$"
+            and idx + 1 < length
+            and (text[idx + 1] == "(" or _is_shell_var_start(text[idx + 1]))
+        ):
             return True
         idx += 1
     return False
@@ -619,7 +821,7 @@ def _extract_heredocs(command: str) -> tuple[str, list[_ExtractedHeredoc], str |
                     return "", [], "malformed heredoc delimiter"
                 hd_index = len(heredocs) + len(pending)
                 pending.append((hd_index, delim, strip_tabs, quoted))
-                out_chars.append(f" << {_HEREDOC_PLACEHOLDER_PREFIX}{hd_index}__ ")
+                out_chars.append(f" << {_HEREDOC_SENTINEL_TAG}{hd_index}__ ")
                 prev_space_or_op = True
                 i = j
                 continue
@@ -748,18 +950,17 @@ def _scan_shell_substitutions(shell_text: str, *, depth: int) -> str | None:
                 i = j + 1
                 continue
             if ch == "$" and i + 1 < n and shell_text[i + 1] == "(":
-                if i + 2 < n and shell_text[i + 2] == "(":
-                    inner, end_idx = _extract_balanced_parens(shell_text, i + 1)
-                    if inner is None:
-                        return "unterminated arithmetic expansion"
-                    if _has_unescaped_cmd_sub(inner):
-                        return "command substitution inside arithmetic expansion"
-                    i = end_idx
-                    continue
-                inner, end_idx = _extract_balanced_parens(shell_text, i + 1)
-                if inner is None:
+                outer_inner, end_idx = _extract_balanced_parens(shell_text, i + 1)
+                if outer_inner is None:
                     return "unterminated command substitution"
-                reason = _inspect_command_write_reason_impl(inner, depth + 1)
+                if outer_inner.startswith("("):
+                    arith_inner, arith_end = _extract_balanced_parens(outer_inner, 0)
+                    if arith_inner is not None and arith_end == len(outer_inner):
+                        if _has_unescaped_cmd_sub(arith_inner):
+                            return "command substitution inside arithmetic expansion"
+                        i = end_idx
+                        continue
+                reason = _inspect_command_write_reason_impl(outer_inner, depth + 1)
                 if reason is not None:
                     return reason
                 i = end_idx
@@ -805,19 +1006,18 @@ def _scan_shell_substitutions(shell_text: str, *, depth: int) -> str | None:
             i = j + 1
             continue
         if ch == "$" and i + 1 < n and shell_text[i + 1] == "(":
-            if i + 2 < n and shell_text[i + 2] == "(":
-                inner, end_idx = _extract_balanced_parens(shell_text, i + 1)
-                if inner is None:
-                    return "unterminated arithmetic expansion"
-                if _has_unescaped_cmd_sub(inner):
-                    return "command substitution inside arithmetic expansion"
-                prev_space_or_op = False
-                i = end_idx
-                continue
-            inner, end_idx = _extract_balanced_parens(shell_text, i + 1)
-            if inner is None:
+            outer_inner, end_idx = _extract_balanced_parens(shell_text, i + 1)
+            if outer_inner is None:
                 return "unterminated command substitution"
-            reason = _inspect_command_write_reason_impl(inner, depth + 1)
+            if outer_inner.startswith("("):
+                arith_inner, arith_end = _extract_balanced_parens(outer_inner, 0)
+                if arith_inner is not None and arith_end == len(outer_inner):
+                    if _has_unescaped_cmd_sub(arith_inner):
+                        return "command substitution inside arithmetic expansion"
+                    prev_space_or_op = False
+                    i = end_idx
+                    continue
+            reason = _inspect_command_write_reason_impl(outer_inner, depth + 1)
             if reason is not None:
                 return reason
             prev_space_or_op = False
@@ -826,15 +1026,7 @@ def _scan_shell_substitutions(shell_text: str, *, depth: int) -> str | None:
         if ch == ">" and i + 1 < n and shell_text[i + 1] == "(":
             return "process substitution output redirection ('>(...)')"
         if ch == "<" and i + 1 < n and shell_text[i + 1] == "(":
-            inner, end_idx = _extract_balanced_parens(shell_text, i + 1)
-            if inner is None:
-                return "unterminated process substitution"
-            reason = _inspect_command_write_reason_impl(inner, depth + 1)
-            if reason is not None:
-                return reason
-            prev_space_or_op = False
-            i = end_idx
-            continue
+            return "process substitution ('<(...)') is disallowed"
 
         prev_space_or_op = ch in " \t\r\n;|&<>(){"
         i += 1
@@ -893,6 +1085,7 @@ def _tokenize_shell_for_audit(shell_text: str) -> tuple[list[_ShellTok], str | N
         adjacent_prev = not prev_was_space
         buf: list[str] = []
         was_quoted = False
+        has_var_exp = False
         while i < n:
             c = shell_text[i]
             if c in " \t\r\n" or c in one_ops:
@@ -937,6 +1130,12 @@ def _tokenize_shell_for_audit(shell_text: str) -> tuple[list[_ShellTok], str | N
                             buf.append("\\" + nxt)
                         i += 2
                     else:
+                        if (
+                            shell_text[i] == "$"
+                            and i + 1 < n
+                            and _is_shell_var_start(shell_text[i + 1])
+                        ):
+                            has_var_exp = True
                         buf.append(shell_text[i])
                         i += 1
                 if i >= n:
@@ -951,10 +1150,18 @@ def _tokenize_shell_for_audit(shell_text: str) -> tuple[list[_ShellTok], str | N
                 else:
                     return [], "trailing backslash escape"
             else:
+                if c == "$" and i + 1 < n and _is_shell_var_start(shell_text[i + 1]):
+                    has_var_exp = True
                 buf.append(c)
                 i += 1
         tokens.append(
-            _ShellTok("".join(buf), is_op=False, was_quoted=was_quoted, adjacent_prev=adjacent_prev)
+            _ShellTok(
+                "".join(buf),
+                is_op=False,
+                was_quoted=was_quoted,
+                adjacent_prev=adjacent_prev,
+                has_shell_var_expansion=has_var_exp,
+            )
         )
         prev_was_space = False
 
@@ -1016,6 +1223,72 @@ def _inspect_python_code(code: str) -> str | None:
     zipfile_vars: set[str] = set()
     mem_io_vars: set[str] = set()
     string_vars: dict[str, str] = {}
+    poisoned_string_vars: set[str] = set()
+    assign_counts: dict[str, int] = {}
+    direct_call_func_ids: set[int] = set()
+    direct_attr_value_ids: set[int] = set()
+
+    def _collect_target_names(target: ast.AST, out: list[str]) -> None:
+        if isinstance(target, ast.Name):
+            out.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                _collect_target_names(elt, out)
+        elif isinstance(target, ast.Starred):
+            _collect_target_names(target.value, out)
+
+    # Pre-pass: record direct call/attribute positions and detect multi-assigned or
+    # dynamically bound variables so ``string_vars`` can never be bypassed by overwrite.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            direct_call_func_ids.add(id(node.func))
+        elif isinstance(node, ast.Attribute):
+            direct_attr_value_ids.add(id(node.value))
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assign_counts[target.id] = assign_counts.get(target.id, 0) + 1
+                else:
+                    names: list[str] = []
+                    _collect_target_names(target, names)
+                    poisoned_string_vars.update(names)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.target, ast.Name):
+                assign_counts[node.target.id] = assign_counts.get(node.target.id, 0) + 1
+            else:
+                names = []
+                _collect_target_names(node.target, names)
+                poisoned_string_vars.update(names)
+        elif isinstance(node, ast.AugAssign):
+            names = []
+            _collect_target_names(node.target, names)
+            poisoned_string_vars.update(names)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            names = []
+            _collect_target_names(node.target, names)
+            poisoned_string_vars.update(names)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    names = []
+                    _collect_target_names(item.optional_vars, names)
+                    poisoned_string_vars.update(names)
+        elif isinstance(node, ast.NamedExpr):
+            poisoned_string_vars.add(node.target.id)
+        elif isinstance(node, ast.arg):
+            poisoned_string_vars.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            poisoned_string_vars.add(node.name)
+        elif isinstance(node, ast.comprehension):
+            names = []
+            _collect_target_names(node.target, names)
+            poisoned_string_vars.update(names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            poisoned_string_vars.add(node.name)
+
+    for var_name, count in assign_counts.items():
+        if count != 1:
+            poisoned_string_vars.add(var_name)
 
     def _is_path_expr(expr: ast.AST) -> bool:
         if isinstance(expr, ast.Name):
@@ -1088,26 +1361,38 @@ def _inspect_python_code(code: str) -> str | None:
             elif value.id in module_aliases:
                 module_aliases[name] = module_aliases[value.id]
         elif isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name):
-            mod = module_aliases.get(value.value.id, value.value.id)
+            mod = module_aliases.get(
+                value.value.id, symbol_aliases.get(value.value.id, value.value.id)
+            )
             symbol_aliases[name] = f"{mod}.{value.attr}"
-        resolved_str = _resolve_constant_string(value, string_vars)
-        if resolved_str is not None:
-            string_vars[name] = resolved_str
+        if name not in poisoned_string_vars:
+            resolved_str = _resolve_constant_string(value, string_vars)
+            if resolved_str is not None:
+                string_vars[name] = resolved_str
+            else:
+                poisoned_string_vars.add(name)
+                string_vars.pop(name, None)
 
     # Pass 1: validate imports and collect alias / variable bindings.
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root_mod = alias.name.split(".", 1)[0]
-                if root_mod in _PY_DENIED_MODULES:
+                parts = alias.name.split(".")
+                if any(part in _PY_DENIED_MODULES for part in parts):
                     return f"disallowed Python import {alias.name!r}"
-                bound = alias.asname or root_mod
-                module_aliases[bound] = alias.name
+                if alias.asname is not None:
+                    module_aliases[alias.asname] = alias.name
+                else:
+                    # Python binds the top-level package name on ``import os.path`` (binds ``os``).
+                    module_aliases[parts[0]] = parts[0]
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            root_mod = mod.split(".", 1)[0]
-            if root_mod in _PY_DENIED_MODULES:
+            parts = mod.split(".") if mod else []
+            root_mod = parts[0] if parts else ""
+            if any(part in _PY_DENIED_MODULES for part in parts):
                 return f"disallowed Python import from {mod!r}"
+            if mod == "logging.handlers":
+                return "disallowed Python import from 'logging.handlers'"
             for alias in node.names:
                 if alias.name == "*":
                     if root_mod in _PY_DENIED_STAR_IMPORT_MODULES:
@@ -1116,7 +1401,9 @@ def _inspect_python_code(code: str) -> str | None:
                 bound = alias.asname or alias.name
                 full = f"{mod}.{alias.name}" if mod else alias.name
                 symbol_aliases[bound] = full
-                # Immediately reject importing os/shutil/tempfile mutator symbols directly.
+                # Reject re-exported privileged modules (e.g. ``from pathlib import os``).
+                if alias.name in _PY_REEXPORT_DENIED_ATTRS and root_mod != alias.name:
+                    return f"disallowed Python import {full!r}"
                 if root_mod in {"os", "posix", "nt"} and (
                     alias.name in _PY_OS_MUTATORS or alias.name.startswith(_PY_OS_MUTATOR_PREFIXES)
                 ):
@@ -1124,6 +1411,12 @@ def _inspect_python_code(code: str) -> str | None:
                 if root_mod == "shutil" and alias.name in _PY_SHUTIL_MUTATORS:
                     return f"disallowed Python import {full!r}"
                 if root_mod == "tempfile" and alias.name in _PY_TEMPFILE_MUTATORS:
+                    return f"disallowed Python import {full!r}"
+                if root_mod == "sys" and alias.name in _PY_SYS_DENIED_ATTRS:
+                    return f"disallowed Python import {full!r}"
+                if root_mod == "operator" and alias.name in {"attrgetter", "methodcaller"}:
+                    return f"disallowed Python import {full!r}"
+                if root_mod == "logging" and alias.name in _PY_LOGGING_MUTATORS:
                     return f"disallowed Python import {full!r}"
                 if root_mod in {"urllib", "urllib.request"} and alias.name == "urlretrieve":
                     return f"disallowed Python import {full!r}"
@@ -1151,7 +1444,11 @@ def _inspect_python_code(code: str) -> str | None:
 
     def _resolve_root_module(expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Name):
-            return module_aliases.get(expr.id, expr.id)
+            if expr.id in module_aliases:
+                return module_aliases[expr.id]
+            if expr.id in symbol_aliases:
+                return symbol_aliases[expr.id]
+            return expr.id
         if isinstance(expr, ast.Attribute):
             parent = _resolve_root_module(expr.value)
             if parent:
@@ -1208,14 +1505,28 @@ def _inspect_python_code(code: str) -> str | None:
             return None
 
         if isinstance(sql_node, ast.JoinedStr) and sql_node.values:
-            # Allow read-only f-string queries like ``f"SELECT count(*) FROM {tbl}"``
-            # ONLY when the leading literal starts with SELECT/WITH/EXPLAIN/PRAGMA
-            # and no literal part or resolvable variable introduces write keywords or ';'.
+            # Never permit dynamic f-strings in multi-statement ``.executescript()``.
+            if method_name == "executescript":
+                return "dynamic f-string SQL query in .executescript()"
+            # Allow read-only single-statement f-strings like ``f"SELECT count(*) FROM {tbl}"``
+            # ONLY when the leading literal starts with SELECT/WITH/EXPLAIN/VALUES or an
+            # allowlisted read-only ``PRAGMA table_info(...)`` form.
             first_part = sql_node.values[0]
             if not (isinstance(first_part, ast.Constant) and isinstance(first_part.value, str)):
                 return f"dynamic SQL verb in .{method_name}()"
             if not _SQL_READONLY_START_RE.match(first_part.value):
                 return f"non-read-only SQL f-string in .{method_name}()"
+            if _SQL_PRAGMA_START_RE.match(first_part.value):
+                last_part = sql_node.values[-1]
+                if not (
+                    len(sql_node.values) == 3
+                    and _SQL_SAFE_PRAGMA_FSTRING_PREFIX_RE.match(first_part.value)
+                    and isinstance(sql_node.values[1], ast.FormattedValue)
+                    and isinstance(last_part, ast.Constant)
+                    and isinstance(last_part.value, str)
+                    and _SQL_SAFE_PRAGMA_FSTRING_SUFFIX_RE.match(last_part.value)
+                ):
+                    return f"dynamic PRAGMA SQL f-string in .{method_name}()"
             literal_combined = "".join(
                 part.value
                 for part in sql_node.values
@@ -1231,7 +1542,7 @@ def _inspect_python_code(code: str) -> str | None:
                     val_str = _resolve_constant_string(part.value, string_vars)
                     if val_str is not None:
                         val_err = _check_sql_text_readonly(val_str)
-                        if val_err is not None or ";" in val_str:
+                        if val_err is not None or ";" in val_str or "=" in val_str:
                             return f"mutating SQL interpolation in .{method_name}()"
             return None
 
@@ -1245,40 +1556,91 @@ def _inspect_python_code(code: str) -> str | None:
             for tgt in targets:
                 if isinstance(tgt, ast.Subscript):
                     mod_path = _resolve_root_module(tgt.value)
-                    if mod_path in {"os.environ", "posix.environ", "nt.environ"}:
+                    if mod_path and (
+                        mod_path in {"os.environ", "posix.environ", "nt.environ"}
+                        or mod_path.endswith((".os.environ", ".posix.environ", ".nt.environ"))
+                    ):
                         return "mutating os.environ"
 
-        # Block disallowed reflection / dynamic execution names anywhere.
+        # Block disallowed reflection / dynamic execution names and indirect opener/module refs.
         if isinstance(node, ast.Name):
             if node.id in _PY_DENIED_BUILTINS:
                 return f"disallowed Python builtin {node.id!r}"
             if node.id in _PY_DENIED_DUNDER_ATTRS:
                 return f"disallowed Python reflection identifier {node.id!r}"
+            resolved_sym = symbol_aliases.get(node.id)
+            is_tarfile_cls_attr = (
+                resolved_sym == "tarfile.TarFile" and id(node) in direct_attr_value_ids
+            )
+            if (
+                (node.id == "open" or resolved_sym in _PY_OPENER_SYMBOLS)
+                and id(node) not in direct_call_func_ids
+                and not is_tarfile_cls_attr
+            ):
+                return (
+                    f"indirect reference to file opener {node.id!r} "
+                    "(call directly with a read-only mode)"
+                )
+            resolved_mod = module_aliases.get(node.id)
+            if (
+                resolved_mod is not None
+                and resolved_mod.split(".")[-1] in _PY_RESTRICTED_DIRECT_ATTR_MODULES
+                and id(node) not in direct_attr_value_ids
+            ):
+                return f"indirect reference to restricted module {node.id!r}"
 
         # Block disallowed attributes even when bound without immediate call.
         if isinstance(node, ast.Attribute):
             attr = node.attr
+            mod_path = _resolve_root_module(node.value)
+            mod_tail = mod_path.split(".")[-1] if mod_path else None
             if attr in _PY_DENIED_DUNDER_ATTRS:
                 return f"disallowed Python reflection attribute '.{attr}'"
+            if attr in (_PY_DENIED_BUILTINS - {"compile"}):
+                return f"disallowed Python execution/reflection attribute '.{attr}'"
+            if attr == "compile" and mod_tail not in {"re", "regex"}:
+                return "disallowed Python attribute '.compile'"
+            if attr == "system" and mod_tail != "platform":
+                return f"mutating Python attribute '.{attr}'"
+            if (
+                attr in _PY_REEXPORT_DENIED_ATTRS
+                and mod_path is not None
+                and mod_path.split(".", 1)[0] in module_aliases
+            ):
+                return f"disallowed module re-export '{mod_path}.{attr}'"
             if attr in _PY_MUTATING_METHODS:
                 return f"mutating Python method '.{attr}()'"
-            mod_path = _resolve_root_module(node.value)
-            if mod_path in {"os", "posix", "nt"} and (
+            if attr in {"extract", "extractall", "rename"} and id(node) not in direct_call_func_ids:
+                return f"mutating Python method '.{attr}()'"
+            if mod_tail == "sys" and attr in _PY_SYS_DENIED_ATTRS:
+                return f"disallowed Python attribute 'sys.{attr}'"
+            if mod_tail in {"os", "posix", "nt"} and (
                 attr in _PY_OS_MUTATORS or attr.startswith(_PY_OS_MUTATOR_PREFIXES)
             ):
                 return f"mutating Python call '{mod_path}.{attr}()'"
-            if mod_path == "shutil" and attr in _PY_SHUTIL_MUTATORS:
+            if mod_tail == "shutil" and attr in _PY_SHUTIL_MUTATORS:
                 return f"mutating Python call 'shutil.{attr}()'"
-            if mod_path == "tempfile" and attr in _PY_TEMPFILE_MUTATORS:
+            if mod_tail == "tempfile" and attr in _PY_TEMPFILE_MUTATORS:
                 return f"mutating Python call 'tempfile.{attr}()'"
-            if mod_path in {"os.environ", "posix.environ", "nt.environ"} and attr in {
-                "update",
-                "pop",
-                "popitem",
-                "clear",
-                "setdefault",
-            }:
+            if (
+                mod_path
+                and (
+                    mod_path in {"os.environ", "posix.environ", "nt.environ"}
+                    or mod_path.endswith((".os.environ", ".posix.environ", ".nt.environ"))
+                )
+                and attr in {"update", "pop", "popitem", "clear", "setdefault"}
+            ):
                 return f"mutating Python call 'os.environ.{attr}()'"
+            full_attr = f"{mod_path}.{attr}" if mod_path else None
+            if id(node) not in direct_call_func_ids and (
+                (full_attr is not None and full_attr in _PY_OPENER_SYMBOLS)
+                or attr in _PY_OPENER_ATTR_CLASSES
+                or (attr == "open" and (_is_path_expr(node.value) or _is_zipfile_expr(node.value)))
+            ):
+                return (
+                    f"indirect reference to file opener '.{attr}' "
+                    "(call directly with a read-only mode)"
+                )
 
         if not isinstance(node, ast.Call):
             continue
@@ -1297,8 +1659,11 @@ def _inspect_python_code(code: str) -> str | None:
                 "_io.FileIO",
                 "codecs.open",
                 "gzip.open",
+                "gzip.GzipFile",
                 "bz2.open",
+                "bz2.BZ2File",
                 "lzma.open",
+                "lzma.LZMAFile",
                 "zipfile.ZipFile",
             }:
                 err = _check_open_call(node, mode_pos_idx=1, label=raw_name)
@@ -1310,6 +1675,11 @@ def _inspect_python_code(code: str) -> str | None:
                     return err
             elif resolved_sym in {"shelve.open", "dbm.open"}:
                 return f"mutating Python call '{resolved_sym}()'"
+            elif resolved_sym == "logging.basicConfig":
+                if node.args or any(
+                    kw.arg in {"filename", "handlers"} or kw.arg is None for kw in node.keywords
+                ):
+                    return "mutating Python call 'logging.basicConfig(filename=...)'"
             elif resolved_sym == "sqlite3.connect":
                 if (
                     node.args
@@ -1353,11 +1723,12 @@ def _inspect_python_code(code: str) -> str | None:
             attr = fn.attr
             recv = fn.value
             mod_path = _resolve_root_module(recv)
+            mod_tail = mod_path.split(".")[-1] if mod_path else None
 
             # ``.replace()``: allow ``str.replace(old, new)`` / ``dt.replace(hour=0)`` /
             # ``df.replace({...})`` while blocking ``os.replace`` and ``Path.replace``.
             if attr == "replace":
-                if mod_path in {"os", "posix", "nt"}:
+                if mod_tail in {"os", "posix", "nt"}:
                     return f"mutating Python call '{mod_path}.replace()'"
                 if _is_path_expr(recv):
                     return "mutating Python call 'Path.replace()'"
@@ -1368,6 +1739,37 @@ def _inspect_python_code(code: str) -> str | None:
                     and not isinstance(node.args[0], ast.Dict)
                 ):
                     return "mutating Python call '.replace(target)'"
+
+            # ``.rename()``: allow pandas ``df.rename(columns=...)`` / ``df.rename(index=...)`` /
+            # ``df.rename({...})`` while blocking ``os.rename`` and ``Path.rename``.
+            elif attr == "rename":
+                if mod_tail in {"os", "posix", "nt"} or _is_path_expr(recv):
+                    return "mutating Python call '.rename()'"
+                has_unsafe_kw = any(kw.arg == "target" or kw.arg is None for kw in node.keywords)
+                has_starred = any(isinstance(a, ast.Starred) for a in node.args)
+                is_pandas_kw = len(node.args) == 0 and any(
+                    kw.arg in {"columns", "index", "mapper"} for kw in node.keywords
+                )
+                is_pandas_dict = len(node.args) == 1 and isinstance(node.args[0], ast.Dict)
+                if has_unsafe_kw or has_starred or not (is_pandas_kw or is_pandas_dict):
+                    return "mutating Python call '.rename()'"
+
+            # ``.extract()`` / ``.extractall()``: allow pandas ``df['c'].str.extract(...)``
+            # while blocking ZipFile/TarFile archive extraction to disk.
+            elif attr in {"extract", "extractall"}:
+                is_pandas_str_accessor = (
+                    isinstance(recv, ast.Attribute)
+                    and recv.attr == "str"
+                    and not _is_zipfile_expr(recv)
+                )
+                has_archive_kw = any(
+                    kw.arg in {"path", "members", "pwd", "filter", "numeric_owner"}
+                    or kw.arg is None
+                    for kw in node.keywords
+                )
+                has_starred = any(isinstance(a, ast.Starred) for a in node.args)
+                if not is_pandas_str_accessor or has_archive_kw or has_starred:
+                    return f"mutating Python method '.{attr}()'"
 
             # ``.write()`` / ``.writelines()``: allow sys.stdout/sys.stderr and in-memory
             # StringIO/BytesIO buffers; deny file/archive/XML/PDF handle writes.
@@ -1393,7 +1795,9 @@ def _inspect_python_code(code: str) -> str | None:
                     err = _check_open_call(node, mode_pos_idx=1, label=f"{mod_path}.open")
                     if err is not None:
                         return err
-                elif isinstance(recv, ast.Name) and recv.id in zipfile_vars:
+                elif _is_zipfile_expr(recv) or (
+                    isinstance(recv, ast.Name) and recv.id in zipfile_vars
+                ):
                     err = _check_open_call(node, mode_pos_idx=1, label="ZipFile.open")
                     if err is not None:
                         return err
@@ -1407,7 +1811,7 @@ def _inspect_python_code(code: str) -> str | None:
                     if err is not None:
                         return err
 
-            elif attr in {"ZipFile", "FileIO"}:
+            elif attr in {"ZipFile", "FileIO", "GzipFile", "BZ2File", "LZMAFile"}:
                 err = _check_open_call(node, mode_pos_idx=1, label=attr)
                 if err is not None:
                     return err
@@ -1415,13 +1819,18 @@ def _inspect_python_code(code: str) -> str | None:
                 err = _check_open_call(node, mode_pos_idx=1, is_tarfile=True, label="TarFile")
                 if err is not None:
                     return err
+            elif attr == "basicConfig" and mod_tail == "logging":
+                if node.args or any(
+                    kw.arg in {"filename", "handlers"} or kw.arg is None for kw in node.keywords
+                ):
+                    return "mutating Python call 'logging.basicConfig(filename=...)'"
 
             # SQLite / DB execution methods.
             elif attr in {"execute", "executescript", "executemany"}:
                 err = _check_sql_call(node, attr)
                 if err is not None:
                     return err
-            elif attr == "connect" and mod_path == "sqlite3":
+            elif attr == "connect" and mod_tail == "sqlite3":
                 if (
                     node.args
                     and isinstance(node.args[0], ast.Constant)
@@ -1487,6 +1896,17 @@ def _check_pip_args(args: Sequence[str]) -> str | None:
     return None
 
 
+def _check_git_config_kv(kv: str) -> str | None:
+    """Allow only explicitly safe display-only ``git -c key=val`` overrides."""
+    key_raw, sep, val = kv.partition("=")
+    key = key_raw.strip().lower()
+    if sep and val.lstrip().startswith("!"):
+        return f"disallowed shell-executing 'git -c {key_raw}'"
+    if key not in _GIT_SAFE_CONFIG_KEYS:
+        return f"disallowed 'git -c' config override ({key_raw!r})"
+    return None
+
+
 def _check_git_args(args: Sequence[str]) -> str | None:
     idx = 0
     n = len(args)
@@ -1495,6 +1915,22 @@ def _check_git_args(args: Sequence[str]) -> str | None:
         if tok == "--":
             idx += 1
             break
+        if tok == "-c":
+            if idx + 1 >= n:
+                return "missing argument to 'git -c'"
+            cfg_err = _check_git_config_kv(args[idx + 1])
+            if cfg_err is not None:
+                return cfg_err
+            idx += 2
+            continue
+        if tok.startswith("-c") and len(tok) > 2:
+            cfg_err = _check_git_config_kv(tok[2:])
+            if cfg_err is not None:
+                return cfg_err
+            idx += 1
+            continue
+        if tok == "--config-env" or tok.startswith("--config-env="):
+            return "disallowed 'git --config-env' override"
         if tok in _GIT_VALUE_GLOBAL_FLAGS:
             idx += 2
             continue
@@ -1508,6 +1944,11 @@ def _check_git_args(args: Sequence[str]) -> str | None:
     rest = list(args[idx + 1 :])
     if sub in _MUTATING_GIT_SUBCMDS:
         return f"mutating 'git {sub}'"
+    if sub in {"diff", "log", "show"}:
+        if any(a == "--output" or a.startswith("--output=") or a == "--ext-diff" for a in rest):
+            return f"mutating 'git {sub}' file output or external diff"
+    if sub == "format-patch" and "--stdout" not in rest:
+        return "mutating 'git format-patch' file output"
     if sub == "stash":
         sub_action = next((a.lower() for a in rest if not a.startswith("-")), "")
         if sub_action not in {"list", "show"}:
@@ -1567,7 +2008,7 @@ def _check_segment_command(
     cmd_tokens: list[_ShellTok],
     *,
     seg_heredocs: list[_ExtractedHeredoc],
-    seg_herestrings: list[str],
+    seg_herestrings: list[_ShellTok],
     preceded_by_pipe: bool,
     depth: int,
 ) -> str | None:
@@ -1589,22 +2030,67 @@ def _check_segment_command(
         if cmd_bin == "env":
             idx += 1
             while idx < n:
-                arg = cmd_tokens[idx].value
+                env_tok = cmd_tokens[idx]
+                arg = env_tok.value
                 if arg == "--":
                     idx += 1
                     break
+                if arg.startswith("--split-string="):
+                    if env_tok.has_shell_var_expansion:
+                        return "shell variable expansion in 'env --split-string'"
+                    inner_err = _inspect_command_write_reason_impl(arg.split("=", 1)[1], depth + 1)
+                    if inner_err is not None:
+                        return inner_err
+                    idx += 1
+                    continue
                 if arg in {"-S", "--split-string"}:
-                    if idx + 1 < n:
-                        inner_err = _inspect_command_write_reason_impl(
-                            cmd_tokens[idx + 1].value, depth + 1
-                        )
-                        if inner_err is not None:
-                            return inner_err
+                    if idx + 1 >= n:
+                        return f"missing argument to 'env {arg}'"
+                    if cmd_tokens[idx + 1].has_shell_var_expansion:
+                        return f"shell variable expansion in 'env {arg}'"
+                    inner_err = _inspect_command_write_reason_impl(
+                        cmd_tokens[idx + 1].value, depth + 1
+                    )
+                    if inner_err is not None:
+                        return inner_err
                     idx += 2
                     continue
                 if arg in {"-u", "--unset", "-C", "--chdir", "-P"}:
                     idx += 2
                     continue
+                if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
+                    # Handle attached ``-S'cmd'`` and bundled flags like ``-iS 'cmd'``.
+                    consumed_env_flag = False
+                    for j in range(1, len(arg)):
+                        ch = arg[j]
+                        if ch == "S":
+                            tail = arg[j + 1 :]
+                            if tail:
+                                if env_tok.has_shell_var_expansion:
+                                    return "shell variable expansion in 'env -S'"
+                                inner_err = _inspect_command_write_reason_impl(tail, depth + 1)
+                                if inner_err is not None:
+                                    return inner_err
+                                idx += 1
+                            elif idx + 1 < n:
+                                if cmd_tokens[idx + 1].has_shell_var_expansion:
+                                    return "shell variable expansion in 'env -S'"
+                                inner_err = _inspect_command_write_reason_impl(
+                                    cmd_tokens[idx + 1].value, depth + 1
+                                )
+                                if inner_err is not None:
+                                    return inner_err
+                                idx += 2
+                            else:
+                                return "missing argument to 'env -S'"
+                            consumed_env_flag = True
+                            break
+                        if ch in {"u", "C", "P"}:
+                            idx += 1 if j + 1 < len(arg) else 2
+                            consumed_env_flag = True
+                            break
+                    if consumed_env_flag:
+                        continue
                 if arg.startswith("-") or _SHELL_ENV_ASSIGN_RE.match(arg):
                     idx += 1
                     continue
@@ -1731,9 +2217,13 @@ def _check_segment_command(
     if idx >= n:
         return None
 
+    if cmd_tokens[idx].has_shell_var_expansion:
+        return "shell variable expansion in command position"
+
     cmd_word = cmd_tokens[idx].value
     cmd_bin = os.path.basename(cmd_word).lower()
-    args = [tok.value for tok in cmd_tokens[idx + 1 :]]
+    arg_toks = cmd_tokens[idx + 1 :]
+    args = [tok.value for tok in arg_toks]
 
     if cmd_bin == "eval":
         return "shell 'eval' builtin"
@@ -1745,6 +2235,7 @@ def _check_segment_command(
     if _PYTHON_BIN_RE.match(cmd_bin):
         p_idx = 0
         code_arg: str | None = None
+        code_has_var_exp = False
         module_arg: str | None = None
         module_rest: list[str] = []
         script_path: str | None = None
@@ -1757,59 +2248,94 @@ def _check_segment_command(
                 if p_idx + 1 < len(args):
                     script_path = args[p_idx + 1]
                 break
-            if a == "-c":
-                if p_idx + 1 >= len(args):
-                    return "missing argument to python -c"
-                code_arg = args[p_idx + 1]
-                break
-            if a.startswith("-") and not a.startswith("--") and len(a) > 2:
-                # Handle bundled short flags like ``-uc`` or attached ``-cprint(1)``.
-                c_pos = a.find("c", 1)
-                if c_pos != -1:
-                    tail = a[c_pos + 1 :]
-                    if tail:
-                        code_arg = tail
-                    elif p_idx + 1 < len(args):
-                        code_arg = args[p_idx + 1]
-                    else:
-                        return "missing argument to python -c"
-                    break
-            if a == "-m":
-                if p_idx + 1 < len(args):
-                    module_arg = args[p_idx + 1]
-                    module_rest = args[p_idx + 2 :]
-                break
-            if a in {"-W", "-X"}:
+            if a == "--check-hash-based-pycs":
                 p_idx += 2
                 continue
-            if a.startswith("-"):
+            if a.startswith("--"):
                 p_idx += 1
+                continue
+            if a.startswith("-") and len(a) >= 2:
+                # Walk short flags left-to-right matching CPython option grammar:
+                # -W / -X consume attached tail or next arg; -c / -m terminate options.
+                consumed_term = False
+                advanced = False
+                for j in range(1, len(a)):
+                    ch = a[j]
+                    if ch in {"W", "X"}:
+                        p_idx += 1 if j + 1 < len(a) else 2
+                        advanced = True
+                        break
+                    if ch == "c":
+                        tail = a[j + 1 :]
+                        if tail:
+                            code_arg = tail
+                            code_has_var_exp = arg_toks[p_idx].has_shell_var_expansion
+                        elif p_idx + 1 < len(args):
+                            code_arg = args[p_idx + 1]
+                            code_has_var_exp = arg_toks[p_idx + 1].has_shell_var_expansion
+                        else:
+                            return "missing argument to python -c"
+                        consumed_term = True
+                        break
+                    if ch == "m":
+                        tail = a[j + 1 :]
+                        if tail:
+                            module_arg = tail
+                            module_rest = args[p_idx + 1 :]
+                        elif p_idx + 1 < len(args):
+                            module_arg = args[p_idx + 1]
+                            module_rest = args[p_idx + 2 :]
+                        else:
+                            return "missing argument to python -m"
+                        consumed_term = True
+                        break
+                if consumed_term:
+                    break
+                if not advanced:
+                    p_idx += 1
                 continue
             script_path = a
             break
 
         if code_arg is not None:
+            if code_has_var_exp:
+                return (
+                    "shell variable expansion in python -c argument "
+                    "(use single quotes or <<'PY' heredoc)"
+                )
             return _inspect_python_code(code_arg)
         if module_arg is not None:
             mod_low = module_arg.lower()
-            if mod_low == "pip" or mod_low.startswith("pip."):
+            if mod_low in {"pip", "pip3"} or mod_low.startswith("pip."):
                 return _check_pip_args(module_rest)
-            if mod_low in {
-                "venv",
-                "ensurepip",
-                "compileall",
-                "py_compile",
-                "http.server",
-                "webbrowser",
-                "pdb",
-                "shutil",
-            }:
-                return f"mutating python -m module {module_arg!r}"
-            if mod_low in {"zipfile", "tarfile"} and any(
-                a in {"-c", "--create", "-e", "--extract"} for a in module_rest
-            ):
-                return f"mutating python -m {module_arg} operation"
-            return None
+            if mod_low == "json.tool":
+                jt_pos: list[str] = []
+                jt_i = 0
+                while jt_i < len(module_rest):
+                    jt_a = module_rest[jt_i]
+                    if jt_a == "--":
+                        jt_pos.extend(module_rest[jt_i + 1 :])
+                        break
+                    if jt_a == "--indent":
+                        jt_i += 2
+                        continue
+                    if jt_a.startswith("-"):
+                        jt_i += 1
+                        continue
+                    jt_pos.append(jt_a)
+                    jt_i += 1
+                if len(jt_pos) > 1:
+                    return "mutating python -m json.tool output file"
+                return None
+            if mod_low in {"zipfile", "tarfile"}:
+                has_ro = any(a in {"-l", "--list", "-t", "--test"} for a in module_rest)
+                has_rw = any(a in {"-c", "--create", "-e", "--extract"} for a in module_rest)
+                if has_rw or not has_ro:
+                    return f"mutating python -m {module_arg} operation"
+                return None
+            if mod_low in {"site", "sysconfig", "platform", "calendar", "dis", "tokenize"}:
+                return None
+            return f"disallowed python -m module {module_arg!r}"
         if seg_heredocs:
             for hd in seg_heredocs:
                 err = _inspect_python_code(hd.body)
@@ -1818,7 +2344,9 @@ def _check_segment_command(
             return None
         if seg_herestrings:
             for hs in seg_herestrings:
-                err = _inspect_python_code(hs)
+                if hs.has_shell_var_expansion:
+                    return "shell variable expansion in python here-string"
+                err = _inspect_python_code(hs.value)
                 if err is not None:
                     return err
             return None
@@ -1829,24 +2357,42 @@ def _check_segment_command(
     # Nested shell interpreter -> recurse into -c / heredoc / here-string.
     if cmd_bin in _SHELL_INTERPRETER_BINS:
         s_idx = 0
-        shell_code: str | None = None
+        shell_code_tok: _ShellTok | None = None
         while s_idx < len(args):
             a = args[s_idx]
             if a == "--":
                 break
-            if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
-                if s_idx + 1 < len(args):
-                    shell_code = args[s_idx + 1]
-                break
-            if a == "-o":
+            if a in {"--rcfile", "--init-file"} or a.startswith(("--rcfile=", "--init-file=")):
+                return f"disallowed shell startup file option ({a})"
+            if a in {"-o", "+o", "-O", "+O"}:
                 s_idx += 2
                 continue
-            if a.startswith("-"):
+            if a.startswith("--"):
                 s_idx += 1
                 continue
+            if a.startswith(("-", "+")) and len(a) >= 2:
+                has_c = False
+                skip_next = False
+                for j in range(1, len(a)):
+                    ch = a[j]
+                    if ch in {"o", "O"}:
+                        if j + 1 == len(a):
+                            skip_next = True
+                        break
+                    if a.startswith("-") and ch == "c":
+                        has_c = True
+                if has_c:
+                    if s_idx + 1 >= len(args):
+                        return f"missing argument to '{cmd_bin} -c'"
+                    shell_code_tok = arg_toks[s_idx + 1]
+                    break
+                s_idx += 2 if skip_next else 1
+                continue
             break
-        if shell_code is not None:
-            return _inspect_command_write_reason_impl(shell_code, depth + 1)
+        if shell_code_tok is not None:
+            if shell_code_tok.has_shell_var_expansion:
+                return f"shell variable expansion in '{cmd_bin} -c' argument (use single quotes)"
+            return _inspect_command_write_reason_impl(shell_code_tok.value, depth + 1)
         if seg_heredocs:
             for hd in seg_heredocs:
                 err = _inspect_command_write_reason_impl(hd.body, depth + 1)
@@ -1855,7 +2401,9 @@ def _check_segment_command(
             return None
         if seg_herestrings:
             for hs in seg_herestrings:
-                err = _inspect_command_write_reason_impl(hs, depth + 1)
+                if hs.has_shell_var_expansion:
+                    return f"shell variable expansion in '{cmd_bin}' here-string"
+                err = _inspect_command_write_reason_impl(hs.value, depth + 1)
                 if err is not None:
                     return err
             return None
@@ -1863,64 +2411,138 @@ def _check_segment_command(
             return f"piping into shell interpreter {cmd_bin!r}"
         return None
 
-    # sed / perl in-place edits.
+    # sed in-place edits (skipping -e/-f expression/script values).
     if cmd_bin == "sed":
-        for a in args:
+        s_idx = 0
+        while s_idx < len(args):
+            a = args[s_idx]
             if a == "--":
                 break
+            if a in {"-e", "-f"}:
+                s_idx += 2
+                continue
+            if a.startswith(("-e", "-f", "--expression=", "--file=")):
+                s_idx += 1
+                continue
             if a == "-i" or a.startswith(("-i", "--in-place")):
                 return "in-place 'sed -i' edit"
-            if (
-                a.startswith("-")
-                and not a.startswith("--")
-                and "i" in a[1:]
-                and a not in {"-e", "-f"}
-            ):
-                return "in-place 'sed -i' edit"
+            if a.startswith("-") and not a.startswith("--"):
+                for ch in a[1:]:
+                    if ch in {"e", "f"}:
+                        break
+                    if ch == "i":
+                        return "in-place 'sed -i' edit"
+            s_idx += 1
         return None
 
+    # Non-Python inline scripting interpreters (fail-closed on inline code/stdin).
     if cmd_bin == "perl":
+        if seg_heredocs or seg_herestrings or preceded_by_pipe:
+            return "inline/piped perl code execution"
         for a in args:
             if a == "--":
                 break
-            if (
-                a == "-i"
-                or a.startswith("-i")
-                or (a.startswith("-") and not a.startswith("--") and "i" in a[1:])
-            ):
-                return "in-place 'perl -i' edit"
+            if a.startswith("-") and not a.startswith("--"):
+                for ch in a[1:]:
+                    if ch == "i":
+                        return "in-place 'perl -i' edit"
+                    if ch in {"e", "E"}:
+                        return "inline 'perl -e' code execution"
         return None
 
-    # awk: allow pure reads (``awk '$3 > 5'``), deny ``system(...)`` or file redirection.
+    if cmd_bin in {"node", "nodejs"}:
+        if seg_heredocs or seg_herestrings or preceded_by_pipe:
+            return f"inline/piped {cmd_bin} code execution"
+        for a in args:
+            if a == "--":
+                break
+            if a in {"-e", "--eval", "-p", "--print"} or a.startswith(
+                ("-e", "-p", "--eval=", "--print=")
+            ):
+                return f"inline '{cmd_bin} -e' code execution"
+        return None
+
+    if cmd_bin == "ruby":
+        if seg_heredocs or seg_herestrings or preceded_by_pipe:
+            return "inline/piped ruby code execution"
+        for a in args:
+            if a == "--":
+                break
+            if a.startswith("-") and not a.startswith("--"):
+                for ch in a[1:]:
+                    if ch == "i":
+                        return "in-place 'ruby -i' edit"
+                    if ch == "e":
+                        return "inline 'ruby -e' code execution"
+        return None
+
+    if cmd_bin == "php":
+        if seg_heredocs or seg_herestrings or preceded_by_pipe:
+            return "inline/piped php code execution"
+        for a in args:
+            if a == "--":
+                break
+            if a in {"-r", "--run", "-B", "-R", "-F", "-E"} or a.startswith(
+                ("-r", "--run=", "-B", "-R", "-F", "-E")
+            ):
+                return "inline 'php -r' code execution"
+        return None
+
+    # awk: allow pure reads (``awk '$3 > 5'``), deny ``system(...)`` / file redirection / inplace.
     if cmd_bin in {"awk", "gawk", "mawk", "nawk"}:
         a_idx = 0
-        prog: str | None = None
+        progs: list[str] = []
         while a_idx < len(args):
             a = args[a_idx]
-            if a in {"-i", "--include"} and a_idx + 1 < len(args) and "inplace" in args[a_idx + 1]:
+            if a in {"-i", "--include"}:
+                if a_idx + 1 < len(args) and "inplace" in args[a_idx + 1]:
+                    return "in-place 'gawk -i inplace' edit"
+                a_idx += 2
+                continue
+            if a.startswith("-i") and "inplace" in a[2:]:
+                return "in-place 'gawk -i inplace' edit"
+            if a.startswith("--include=") and "inplace" in a.split("=", 1)[1]:
                 return "in-place 'gawk -i inplace' edit"
             if a in {"-F", "-v", "-f"}:
                 a_idx += 2
                 continue
-            if a == "-e" and a_idx + 1 < len(args):
-                prog = args[a_idx + 1]
+            if a in {"-e", "--source"}:
+                if a_idx + 1 < len(args):
+                    progs.append(args[a_idx + 1])
+                a_idx += 2
+                continue
+            if a.startswith("-e") and len(a) > 2:
+                progs.append(a[2:])
+                a_idx += 1
+                continue
+            if a.startswith("--source="):
+                progs.append(a.split("=", 1)[1])
+                a_idx += 1
+                continue
+            if a == "--":
+                if not progs and a_idx + 1 < len(args):
+                    progs.append(args[a_idx + 1])
                 break
             if a.startswith("-"):
                 a_idx += 1
                 continue
-            prog = a
+            if not progs:
+                progs.append(a)
             break
-        if prog and _AWK_WRITE_RE.search(prog):
-            return "mutating awk program (system() or file output)"
+        for prog in progs:
+            if _AWK_WRITE_RE.search(prog):
+                return "mutating awk program (system() or file output)"
         return None
 
-    # sqlite3 CLI: allow SELECT / read-only PRAGMA, deny SQL write keywords / dot-mutators.
+    # sqlite3 CLI: allow SELECT / read-only PRAGMA, deny SQL write keywords / dot-mutators / pipes.
     if cmd_bin in {"sqlite3", "sqlite"}:
         positionals: list[str] = []
         sq_idx = 0
         while sq_idx < len(args):
             a = args[sq_idx]
-            if a in {"-cmd", "-init", "-separator", "-newline", "-nullvalue"}:
+            if a == "-init":
+                return "disallowed 'sqlite3 -init' script execution"
+            if a in {"-cmd", "-separator", "-newline", "-nullvalue"}:
                 if a == "-cmd" and sq_idx + 1 < len(args):
                     err = _check_sql_text_readonly(args[sq_idx + 1], allow_dot_commands=True)
                     if err is not None:
@@ -1942,9 +2564,13 @@ def _check_segment_command(
             if err is not None:
                 return err
         for hs in seg_herestrings:
-            err = _check_sql_text_readonly(hs, allow_dot_commands=True)
+            if hs.has_shell_var_expansion:
+                return "shell variable expansion in sqlite3 here-string"
+            err = _check_sql_text_readonly(hs.value, allow_dot_commands=True)
             if err is not None:
                 return err
+        if preceded_by_pipe and len(positionals) <= 1 and not seg_heredocs and not seg_herestrings:
+            return "piping arbitrary SQL into sqlite3 stdin"
         return None
 
     if cmd_bin in {"soffice", "libreoffice"}:
@@ -2009,38 +2635,92 @@ def _check_segment_command(
         return None
 
     if cmd_bin == "curl":
+        curl_file_long = {
+            "--output",
+            "--remote-name",
+            "--remote-name-all",
+            "--upload-file",
+            "--cookie-jar",
+            "--trace",
+            "--trace-ascii",
+        }
+        curl_http_write_long = {
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-urlencode",
+            "--data-ascii",
+            "--form",
+            "--form-string",
+            "--json",
+        }
+        curl_ro_val_short = {"H", "A", "e", "m", "w", "x", "u", "b", "r", "z"}
         c_idx = 0
         while c_idx < len(args):
             a = args[c_idx]
-            if a in {
-                "-o",
-                "--output",
-                "-O",
-                "--remote-name",
-                "--remote-name-all",
-                "-T",
-                "--upload-file",
-            } or a.startswith(("--output=", "--upload-file=")):
-                return f"mutating curl file output ({a})"
-            if a in {
-                "-d",
-                "--data",
-                "--data-raw",
-                "--data-binary",
-                "--data-urlencode",
-                "-F",
-                "--form",
-            } or a.startswith(("--data=", "--form=")):
-                return f"mutating curl HTTP write ({a})"
-            if a in {"-X", "--request"} and c_idx + 1 < len(args):
-                if args[c_idx + 1].upper() not in {"GET", "HEAD", "OPTIONS"}:
-                    return f"mutating curl HTTP method {args[c_idx + 1]!r}"
-                c_idx += 2
-                continue
-            if a.startswith("-") and not a.startswith("--") and len(a) > 2:
-                # Combined short flags such as ``-sSo`` / ``-ofile`` / ``-O``.
-                if "o" in a[1:] or "O" in a[1:] or "T" in a[1:]:
+            if a == "--":
+                break
+            if a.startswith("--"):
+                flag_name, has_eq, flag_val = a.partition("=")
+                if flag_name in curl_file_long:
                     return f"mutating curl file output ({a})"
+                if flag_name == "--dump-header":
+                    target = (
+                        flag_val if has_eq else (args[c_idx + 1] if c_idx + 1 < len(args) else "")
+                    )
+                    if target != "-":
+                        return f"mutating curl file output ({a})"
+                    c_idx += 1 if has_eq else 2
+                    continue
+                if flag_name in curl_http_write_long:
+                    return f"mutating curl HTTP write ({a})"
+                if flag_name == "--request":
+                    method = (
+                        flag_val if has_eq else (args[c_idx + 1] if c_idx + 1 < len(args) else "")
+                    )
+                    if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+                        return f"mutating curl HTTP method {method!r}"
+                    c_idx += 1 if has_eq else 2
+                    continue
+                c_idx += 1
+                continue
+            if a.startswith("-") and len(a) >= 2:
+                advanced = False
+                for j in range(1, len(a)):
+                    ch = a[j]
+                    if ch in {"o", "O", "T", "c"}:
+                        return f"mutating curl file output ({a})"
+                    if ch in {"d", "F"}:
+                        return f"mutating curl HTTP write ({a})"
+                    if ch == "D":
+                        target = (
+                            a[j + 1 :]
+                            if j + 1 < len(a)
+                            else (args[c_idx + 1] if c_idx + 1 < len(args) else "")
+                        )
+                        if target != "-":
+                            return f"mutating curl file output ({a})"
+                        c_idx += 1 if j + 1 < len(a) else 2
+                        advanced = True
+                        break
+                    if ch == "X":
+                        method = (
+                            a[j + 1 :]
+                            if j + 1 < len(a)
+                            else (args[c_idx + 1] if c_idx + 1 < len(args) else "")
+                        )
+                        if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+                            return f"mutating curl HTTP method {method!r}"
+                        c_idx += 1 if j + 1 < len(a) else 2
+                        advanced = True
+                        break
+                    if ch in curl_ro_val_short:
+                        c_idx += 1 if j + 1 < len(a) else 2
+                        advanced = True
+                        break
+                if not advanced:
+                    c_idx += 1
+                continue
             c_idx += 1
         return None
 
@@ -2134,13 +2814,19 @@ def _inspect_command_write_reason_impl(command: str, depth: int) -> str | None:
     if hd_err is not None:
         return hd_err
 
-    # Step 2: Reject shell command substitution inside *unquoted* heredocs!
+    # Step 2: Reject shell command/variable expansion inside *unquoted* heredocs!
     for hd in heredocs:
-        if not hd.quoted and _has_unescaped_cmd_sub(hd.body):
-            return (
-                f"command substitution inside unquoted heredoc <<{hd.delimiter} "
-                f"(quote delimiter as <<'{hd.delimiter}' to disable shell expansion)"
-            )
+        if not hd.quoted:
+            if _has_unescaped_cmd_sub(hd.body):
+                return (
+                    f"command substitution inside unquoted heredoc <<{hd.delimiter} "
+                    f"(quote delimiter as <<'{hd.delimiter}' to disable shell expansion)"
+                )
+            if _has_unescaped_shell_expansion(hd.body):
+                return (
+                    f"shell variable expansion inside unquoted heredoc <<{hd.delimiter} "
+                    f"(quote delimiter as <<'{hd.delimiter}' to disable shell expansion)"
+                )
 
     # Step 3: Recursively inspect $(...), backticks, and process substitutions in shell_text.
     sub_err = _scan_shell_substitutions(shell_text, depth=depth)
@@ -2155,7 +2841,7 @@ def _inspect_command_write_reason_impl(command: str, depth: int) -> str | None:
     heredoc_by_id = {hd.index: hd for hd in heredocs}
     seg_tokens: list[_ShellTok] = []
     seg_heredocs: list[_ExtractedHeredoc] = []
-    seg_herestrings: list[str] = []
+    seg_herestrings: list[_ShellTok] = []
     preceded_by_pipe = False
 
     def _flush_segment() -> str | None:
@@ -2200,7 +2886,7 @@ def _inspect_command_write_reason_impl(command: str, depth: int) -> str | None:
 
         if tok.is_op and tok.value == "<<<":
             if idx + 1 < n and not tokens[idx + 1].is_op:
-                seg_herestrings.append(tokens[idx + 1].value)
+                seg_herestrings.append(tokens[idx + 1])
                 idx += 2
                 continue
             idx += 1
@@ -2757,8 +3443,8 @@ def build_local_verifier_inspector(
             "screenshot; passwords redacted; fails open without using a command slot if no local "
             "CDP browser is listening).\n"
             "Never modify files or state. Successful calls return Evidence IDs labeled with their "
-            "modality (`inspection-N (text)` / `inspection-N (image)`) to cite in your JSON "
-            "assessment."
+            'modality (`inspection-N` labeled `(text)` or `(image)`; cite only `"inspection-N"`) '
+            "to cite in your JSON assessment."
         ),
         parameters={
             "type": "object",

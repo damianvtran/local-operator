@@ -955,3 +955,42 @@ def test_gen11_skip_dirs_two_tier_bfs_and_manifest_sizes_read_checks_git_diff_st
     assert "- out.txt (5 B)" in plain_manifest
     assert "Worker post-mutation read checks: 0" in plain_manifest
     assert "Git activity:" not in plain_manifest
+
+
+def test_git_diff_stat_filters_sensitive_paths_across_git_renames(tmp_path: Path) -> None:
+    """Round-1 MINOR-1 regression: ``git mv .env safe.txt`` and braced renames
+    ``config/{.env => safe.txt}`` must never leak sensitive source paths into
+    ``diff_stat`` or ``render_manifest()``, while safe renames remain visible."""
+    repo = tmp_path / "repo_rename"
+    repo.mkdir()
+    (repo / ".env").write_text("SECRET=123\n", encoding="utf-8")
+    (repo / "config").mkdir()
+    (repo / "config" / ".env").write_text("SECRET2=456\n", encoding="utf-8")
+    (repo / "old_mod.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", ".env", "config/.env", "old_mod.py")
+    _git(repo, "commit", "-m", "init")
+    start_head = _git(repo, "rev-parse", "HEAD")
+
+    time.sleep(0.02)
+    start_ns = time.time_ns()
+    time.sleep(0.02)
+
+    _git(repo, "mv", ".env", "safe.txt")
+    _git(repo, "mv", "config/.env", "config/safe.txt")
+    _git(repo, "mv", "old_mod.py", "new_mod.py")
+
+    ledger = ExecutionArtifactLedger(cwd=repo)
+    ledger.snapshot_workspace_delta(
+        repo,
+        turn_start_ns=start_ns,
+        git_start_head=start_head,
+    )
+    assert ledger.git_activity is not None
+    diff_stat = ledger.git_activity.diff_stat or ""
+    assert ".env" not in diff_stat
+    assert "safe.txt" not in diff_stat
+    assert "old_mod.py => new_mod.py" in diff_stat
+    manifest = ledger.render_manifest()
+    assert ".env" not in manifest
+    assert "old_mod.py => new_mod.py" in manifest

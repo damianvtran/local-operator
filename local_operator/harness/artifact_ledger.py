@@ -1661,6 +1661,39 @@ def _run_git(cwd: Path, args: Sequence[str], *, timeout_s: float) -> str | None:
     return completed.stdout.decode("utf-8", errors="replace")
 
 
+_GIT_BRACE_RENAME_RE = re.compile(
+    r"^(?P<prefix>[^{]*)\{(?P<old>[^{}]*)\s+=>\s+(?P<new>[^{}]*)\}(?P<suffix>.*)$"
+)
+
+
+def _expand_git_stat_paths(path_part: str) -> tuple[str, ...]:
+    """Expand ``git diff --stat`` path specs (including ``a => b`` and ``{a => b}`` renames)."""
+    cleaned = path_part.strip()
+    if not cleaned:
+        return ()
+
+    def _norm(p: str) -> str:
+        s = p.strip().strip('"').strip("'")
+        while "//" in s:
+            s = s.replace("//", "/")
+        return s.strip("/") if s.startswith("/") and not path_part.startswith("/") else s
+
+    m = _GIT_BRACE_RENAME_RE.match(cleaned)
+    if m is not None:
+        prefix = m.group("prefix")
+        suffix = m.group("suffix")
+        old_p = _norm(f"{prefix}{m.group('old')}{suffix}")
+        new_p = _norm(f"{prefix}{m.group('new')}{suffix}")
+        return tuple(p for p in (old_p, new_p) if p)
+    if " => " in cleaned:
+        old_raw, new_raw = cleaned.split(" => ", 1)
+        old_p = _norm(old_raw)
+        new_p = _norm(new_raw)
+        return tuple(p for p in (old_p, new_p) if p)
+    normed = _norm(cleaned)
+    return (normed,) if normed else ()
+
+
 def _collect_git_diff_stat(
     cwd: Path,
     *,
@@ -1695,11 +1728,12 @@ def _collect_git_diff_stat(
             continue
         if "|" in stripped:
             path_part = stripped.split("|", 1)[0].strip()
-            if (
-                not path_part
-                or _has_skipped_path_segment(path_part)
-                or _is_sensitive_candidate(str(git_root / path_part), cwd)
-                or _is_sensitive_path(path_part)
+            candidates = _expand_git_stat_paths(path_part)
+            if not candidates or any(
+                _has_skipped_path_segment(cand)
+                or _is_sensitive_candidate(str(git_root / cand), cwd)
+                or _is_sensitive_path(cand)
+                for cand in candidates
             ):
                 continue
         safe_lines.append(scrub_secrets(stripped, secrets))
