@@ -2538,10 +2538,9 @@ def test_todo_prompt_surfaces_an_operator_block_once(has_ask: bool, has_wake: bo
         },
     )
     todo = " ".join(rendered.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0].split())
-    assert "for requests with 3+ distinct requirements" in todo
-    assert 'initialize `todo` (`op="init"`, `items=[…]`)' in todo
-    assert "use `todo` only for complex multi-phase work" not in todo
-    assert "never spend a solo turn on `todo` alone" in todo
+    assert "use `todo` only when tracking 6+ items or long multi-stage work" in todo
+    assert "(never a solo turn)" in todo
+    assert "for requests with 3+ distinct requirements" not in todo
     assert "operator-only decision not yet raised with the operator" in todo
     assert "Do not repeat an unchanged decision already raised with the operator." in todo
     assert "Re-check each `block`ed item" in todo

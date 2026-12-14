@@ -178,15 +178,15 @@ _NARRATION_RE = re.compile(
 _MD_TABLE_SEP_RE = re.compile(r"^\|?[\s:-]+\|[\s|:-]+$")
 _MD_HEADING_RE = re.compile(r"^#{1,6}\s")
 _LIST_BULLET_RE = re.compile(r"^(?:[-*•]\s+|\d+[.)]\s+)")
-#: Per-``[User]``-turn ask caps: prevents a 40-line pasted brief or instruction
-#: checklist from exploding into 40 independent asks while preserving normal
-#: 1–4 line operator prompts in full.
-_MAX_ASKS_PER_USER_TURN = 4
-_MAX_BULLET_ASKS_PER_USER_TURN = 2
+#: Per-``[User]``-turn ask caps: prevents a huge pasted brief or log dump
+#: from flooding the carry while preserving multi-bullet and table-structured
+#: operator prompts (up to 12 asks, 10 bullets per turn).
+_MAX_ASKS_PER_USER_TURN = 12
+_MAX_BULLET_ASKS_PER_USER_TURN = 10
 
 
 def _is_markdown_structural(line: str) -> bool:
-    """True for markdown table rows/separators and headings (not asks/decisions)."""
+    """True for markdown table rows/separators and headings (assistant filtering)."""
     return (
         (line.startswith("|") and line.count("|") >= 2)
         or bool(_MD_TABLE_SEP_RE.match(line))
@@ -482,9 +482,13 @@ def mine_carry(text: str) -> Carry:
                 if "/" not in identifier and not any(c.isdigit() for c in identifier):
                     continue
             identifiers[value] += 1
-        if fenced or _is_markdown_structural(line):
+        if fenced:
             continue
         if role == "user":
+            # Keep user headings and markdown table content rows (they often carry
+            # structured requirements/constraints); skip only pure table separator rows.
+            if _MD_TABLE_SEP_RE.match(line):
+                continue
             if turn_asks >= _MAX_ASKS_PER_USER_TURN:
                 continue
             is_bullet = bool(_LIST_BULLET_RE.match(line))
@@ -498,6 +502,7 @@ def mine_carry(text: str) -> Carry:
                     turn_bullets += 1
         elif (
             role == "assistant"
+            and not _is_markdown_structural(line)
             and _DECISION_CUE.search(line)
             and not (_NARRATION_RE.match(line) and not _STRONG_DECISION_CUE.search(line))
         ):

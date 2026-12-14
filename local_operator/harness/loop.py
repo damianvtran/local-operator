@@ -914,32 +914,50 @@ NO_PROGRESS_MAX_PERIOD = 3
 # run while leaving hard-abort limits conservative.
 VISUAL_STAGNATION_WARNING = 6
 MAX_VISUAL_STAGNATION_NUDGES = 2
-VISUAL_OSCILLATION_WINDOW = 8
+VISUAL_OSCILLATION_WINDOW = 10
 VISUAL_OSCILLATION_MAX_STATES = 2
-VISUAL_OSCILLATION_MIN_TRANSITIONS = 3
+VISUAL_OSCILLATION_MIN_TRANSITIONS = 5
 MAX_VISUAL_OSCILLATION_NUDGES = 2
 SLEEP_POLL_WARNING = 4
 MAX_SLEEP_POLL_NUDGES = 2
 #: Step counts at which long autonomous turns receive a compact strategic
 #: checkpoint injection (appended as ``RENDERED_INJECTION_KEY`` user message;
-#: zero prefix wipe; zero fires on turns shorter than 65 steps).
-AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 110)
+#: zero prefix wipe; zero fires on turns shorter than 80 steps).
+AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (80, 140)
 #: Fraction of tool steps spent on GUI/browser driving at or above which an
 #: autonomous strategic checkpoint switches to a GUI-runaway pivot prompt.
 AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
-#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (30+/35).
+#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (42+/50).
 #: Fires at most once per run when ``config.autonomous_checkpoints`` is enabled
 #: and workspace/shell tools are available so click-heavy loops batch or pivot
-#: before burning 65 screenshots.
-AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 35
-AUTONOMOUS_GUI_EARLY_MIN_STEPS = 30
+#: before burning 80 screenshots.
+AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 50
+AUTONOMOUS_GUI_EARLY_MIN_STEPS = 42
 #: Lowercase workspace/shell tool names that make a GUI-to-shell pivot viable.
 _WORKSPACE_OR_SHELL_TOOL_NAMES = frozenset(
     {"bash", "shell", "eval", "read", "read_file", "write", "write_file", "edit", "edit_file"}
 )
+#: Lowercase file-read tool names whose ``ImageContent`` results (local PNGs,
+#: contact sheets, rendered previews) must never count as GUI clicks or feed
+#: visual oscillation/stagnation detectors.
+_FILE_READ_TOOL_NAMES = frozenset({"read", "read_file"})
+#: Lowercase non-GUI shell/file-write tool names whose execution between GUI
+#: frames signals real workspace progress and clears visual-oscillation history
+#: so legitimate A/B side-by-side comparisons never trigger false nudges.
+_VISUAL_OSCILLATION_RESET_TOOL_NAMES = frozenset(
+    {"bash", "shell", "eval", "write", "write_file", "edit", "edit_file"}
+)
 
-#: Lowercase non-GUI desktop MCP helpers excluded from GUI-step counting.
-_NON_GUI_DESKTOP_TOOL_NAMES = frozenset({"desktop_start_service", "desktop_ask_user"})
+#: Lowercase non-GUI desktop MCP helpers excluded from GUI-step counting and
+#: GUI visual-oscillation/stagnation tracking.
+_NON_GUI_DESKTOP_TOOL_NAMES = frozenset(
+    {
+        "desktop_start_service",
+        "desktop_ask_user",
+        "desktop_inspect_region",
+        "desktop_ui_tree",
+    }
+)
 #: Exact lowercase tool names (after stripping any ``mcp__`` prefix) that drive
 #: a GUI or browser surface even when a call returns text rather than an image.
 _GUI_TOOL_EXACT_NAMES = frozenset({"browser", "computer", "gui_actions"})
@@ -948,16 +966,48 @@ _GUI_TOOL_EXACT_NAMES = frozenset({"browser", "computer", "gui_actions"})
 _GUI_TOOL_PREFIXES = ("desktop_", "browser_", "browser.")
 
 
-def _is_gui_tool_name(name: str) -> bool:
-    """Return True when ``name`` identifies a GUI or browser driving tool."""
+def _normalize_tool_name(name: str) -> str:
+    """Return lowercase tool name with any leading ``mcp__`` prefix stripped."""
     lowered = name.strip().lower()
-    if not lowered:
-        return False
     if lowered.startswith("mcp__"):
         lowered = lowered[len("mcp__") :]
+    return lowered
+
+
+def _is_gui_tool_name(name: str) -> bool:
+    """Return True when ``name`` identifies a GUI or browser driving tool."""
+    lowered = _normalize_tool_name(name)
+    if not lowered:
+        return False
     if lowered in _NON_GUI_DESKTOP_TOOL_NAMES:
         return False
     return lowered in _GUI_TOOL_EXACT_NAMES or lowered.startswith(_GUI_TOOL_PREFIXES)
+
+
+def _is_non_gui_image_tool(name: str) -> bool:
+    """Return True for tools whose ``ImageContent`` output is not a GUI-driving screen frame."""
+    lowered = _normalize_tool_name(name)
+    return lowered in _FILE_READ_TOOL_NAMES or lowered in _NON_GUI_DESKTOP_TOOL_NAMES
+
+
+def _is_gui_driving_visual_call(name: str) -> bool:
+    """Return True when an image-bearing call from ``name`` drives a GUI screen.
+
+    Excludes file-read tools (``read``, ``read_file``), read-only desktop MCP
+    helpers (``desktop_inspect_region``, ``desktop_ui_tree``,
+    ``desktop_start_service``, ``desktop_ask_user``), and non-GUI shell/file
+    tools (``bash``, ``shell``, ``eval``, ``write``, ``edit``) so reading PNGs
+    or zooming regions never feeds GUI stagnation or oscillation detectors while
+    third-party GUI MCP servers still qualify.
+    """
+    lowered = _normalize_tool_name(name)
+    if not lowered:
+        return False
+    if lowered in _FILE_READ_TOOL_NAMES or lowered in _NON_GUI_DESKTOP_TOOL_NAMES:
+        return False
+    if lowered in _VISUAL_OSCILLATION_RESET_TOOL_NAMES:
+        return False
+    return True
 
 
 def _is_gui_tool_step(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
@@ -965,12 +1015,28 @@ def _is_gui_tool_step(calls: Sequence[ToolCall], results: Sequence[ToolResult]) 
 
     Counts steps whose tool call drives a GUI/browser surface (such as
     ``desktop_actions``, ``mcp__desktop_actions``, or ``browser``) or whose
-    result carries an ``ImageContent`` block (e.g. screenshots returned by any
-    third-party GUI MCP server).
+    non-excluded result carries an ``ImageContent`` block (e.g. screenshots
+    returned by any third-party GUI MCP server). File-read tools (``read``,
+    ``read_file``) and read-only desktop helpers (``desktop_inspect_region``,
+    ``desktop_ui_tree``, ``desktop_start_service``, ``desktop_ask_user``) are
+    excluded from the ``ImageContent`` fallback so reading PNGs / contact sheets
+    or inspecting screen regions never increments ``gui_tool_steps``.
     """
     if any(_is_gui_tool_name(call.name) for call in calls):
         return True
-    return any(isinstance(block, ImageContent) for result in results for block in result.content)
+    call_name_by_id = {call.id: call.name for call in calls}
+    for index, result in enumerate(results):
+        if not any(isinstance(block, ImageContent) for block in result.content):
+            continue
+        source_name = (
+            call_name_by_id.get(result.tool_call_id)
+            or result.tool_name
+            or (calls[index].name if index < len(calls) else "")
+        )
+        if _is_non_gui_image_tool(source_name):
+            continue
+        return True
+    return False
 
 
 VISUAL_STAGNATION_PIVOT_PROMPT = (
@@ -980,7 +1046,8 @@ VISUAL_STAGNATION_PIVOT_PROMPT = (
     "to a direct programmatic approach."
 )
 VISUAL_OSCILLATION_PIVOT_PROMPT = (
-    "Screen state is oscillating between the same 2 views across the last 8 steps. "
+    f"Screen state is oscillating between the same 2 views across the last "
+    f"{VISUAL_OSCILLATION_WINDOW} steps. "
     "Stop toggling this UI sequence; inspect the root blocker via shell or "
     "accessibility/DOM tools, try a different mechanism, or switch to a direct "
     "programmatic approach."
@@ -1004,7 +1071,7 @@ def autonomous_gui_early_checkpoint_prompt(
     *,
     gui_steps: int = AUTONOMOUS_GUI_EARLY_MIN_STEPS,
 ) -> str:
-    """Compact (~50-token) early GUI-runaway efficiency nudge injected at step 35."""
+    """Compact (~50-token) early GUI-runaway efficiency nudge injected at step 50."""
     return (
         f"GUI efficiency check (step {step}): {gui_steps}/{step} steps were GUI clicks. "
         "Batch predictable UI actions per call instead of single-clicking turn-by-turn, "
@@ -1018,16 +1085,15 @@ def autonomous_checkpoint_prompt(step: int, *, gui_steps: int = 0) -> str:
 
     When GUI/browser actions dominate (``>= 75%`` of steps), emits a specialized
     GUI-pivot checkpoint citing the exact ``gui_steps/step`` ratio so runaway
-    click loops immediately shift to direct shell/CLI/file/DOM/script inspection
-    or finalize and verify completed work.
+    click loops shift to direct shell/CLI/file/DOM/script inspection rather than
+    repeating stuck GUI clicks.
     """
     if step > 0 and gui_steps >= AUTONOMOUS_GUI_CHECKPOINT_RATIO * step:
         return (
             f"Strategic checkpoint (step {step}): {gui_steps}/{step} steps have been "
             "GUI/browser actions without finishing. Stop clicking step-by-step — "
             "switch immediately to direct shell/CLI, file, DOM, or script inspection "
-            "to diagnose state or apply remaining changes, or finalize and verify "
-            "completed work against the original request."
+            "to diagnose state or apply remaining changes."
         )
     return (
         f"Strategic checkpoint (step {step}): pause and assess progress against the "
@@ -2287,6 +2353,7 @@ class _NoProgressGuard:
         errors = hashlib.sha256() if all(r.is_error for r in results) else None
         had_abort_or_skip = False
         batch_visual: tuple[str, bytes] | None = None
+        had_non_gui_work_call = False
         for call, result, injected in zip(calls, results, injected_intents, strict=True):
             if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
                 self.reset()
@@ -2294,10 +2361,16 @@ class _NoProgressGuard:
                 errors = None
                 had_abort_or_skip = True
                 batch_visual = None
+                had_non_gui_work_call = False
                 continue
             action = _action_digest(call, injected)
             value, visual_sample = self._result_digest_and_visual_sample(result)
-            if visual_sample is not None:
+            if _normalize_tool_name(call.name) in _VISUAL_OSCILLATION_RESET_TOOL_NAMES:
+                had_non_gui_work_call = True
+            # Feed only GUI-driving tool frames into visual stagnation and
+            # oscillation tracking — never file reads (``read``/``read_file``)
+            # or read-only desktop helpers (``desktop_inspect_region``).
+            if visual_sample is not None and _is_gui_driving_visual_call(call.name):
                 batch_visual = visual_sample
             if errors is not None:
                 errors.update(action)
@@ -2329,6 +2402,12 @@ class _NoProgressGuard:
                 self.warned = True
                 batch.warn = True
         if not had_abort_or_skip:
+            # A non-GUI shell or file mutation (``bash``/``eval``/``write``/``edit``)
+            # between GUI frames marks real workspace progress; reset the oscillation
+            # window so legitimate A/B side-by-side comparisons never trip false nudges.
+            if had_non_gui_work_call:
+                self._recent_visual_digests.clear()
+                self._recent_visual_states.clear()
             if batch_visual is not None:
                 cur_digest, cur_raw = batch_visual
                 is_same_screen = False
@@ -2354,12 +2433,13 @@ class _NoProgressGuard:
                     and self.visual_stagnation_streak % VISUAL_STAGNATION_WARNING == 0
                 ):
                     batch.visual_stagnation_warn = True
-                # Track recent clock-masked visual states to detect 2-state
-                # UI toggle/scroll oscillation (e.g. A/B/A/B) that resets
-                # ``visual_stagnation_streak`` every step. Require >= 3 state
-                # transitions so a single one-way screen change (AAAA -> BBBB)
-                # or single open/close never triggers a false positive, and
-                # let ``visual_stagnation_warn`` own pure 1-state freezes.
+                # Track recent clock-masked GUI-driving visual states to detect
+                # 2-state UI toggle/scroll oscillation (e.g. A/B/A/B) that resets
+                # ``visual_stagnation_streak`` every step. Require >=
+                # VISUAL_OSCILLATION_MIN_TRANSITIONS (5) state transitions over
+                # VISUAL_OSCILLATION_WINDOW (10) frames so one-way screen changes
+                # or short A/B checks never trigger a false positive, and let
+                # ``visual_stagnation_warn`` own pure 1-state freezes.
                 # Canonicalize against all unique states in the current
                 # oscillation window (bounded to <= 3 cached raw frames) so
                 # A/B oscillation with 1-px cursor/render jitter still collapses

@@ -21,6 +21,8 @@ from pydantic import ValidationError
 from local_operator.atomic_files import unique_temp
 from local_operator.evaluation.desktop_mcp import SERVER_NAME as DESKTOP_SERVER_NAME
 from local_operator.evaluation.guest_worker import (
+    _CONVERGENCE_STEER_PROMPT,
+    CONVERGENCE_STEER_LEAD_S,
     GUEST_WORKER_NATIVE_TOOLS,
     MAX_ARTIFACT_ERROR_MESSAGE_CHARS,
     MAX_RECOVERABLE_ERROR_RETRIES,
@@ -4903,20 +4905,35 @@ class TestMatchedEvaluationHooks:
     def test_kickoff_prompt_keeps_lean_native_desktop_and_batching_guidance(
         self, tmp_path: Path
     ) -> None:
+        assert CONVERGENCE_STEER_LEAD_S == 360.0
+        assert (
+            "stop open-ended search or parameter-tuning loops now" not in _CONVERGENCE_STEER_PROMPT
+        )
+        assert "~6 min left" in _CONVERGENCE_STEER_PROMPT
+
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
         assert "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`" in kickoff
         assert "Combine independent shell/Python checks into one call" in kickoff
         assert "batch contiguous GUI steps in one `mcp__desktop_actions` call" not in kickoff
-        assert "verify every requirement on the final saved state" in kickoff
+        assert "(avoid standalone screenshot-only turns)" not in kickoff
+        assert "Keep scripts and printed outputs concise" not in kickoff
+        assert "Verify every requirement on the final saved state" in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
         assert (
-            "Compare relevant options and constraints before committing to a choice "
+            "enumerate and compare all viable candidates and constraints before committing "
             "rather than taking the first partial match" in kickoff
         )
+        assert (
+            "inspect rendered visuals directly rather than relying on metadata or XML alone"
+            in kickoff
+        )
         assert "zoomed region inspection" in kickoff
-        assert "cross-check every requirement against primary source files" in kickoff
+        assert (
+            "re-read raw primary source files fresh to programmatically diff every item, "
+            "count, and formula against final saved deliverables" in kickoff
+        )
         assert "avoid blind trial-and-error loops by inspecting state directly" in kickoff
         assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff

@@ -191,18 +191,18 @@ WALL_ABORT_GRACE_S = 30.0
 TEARDOWN_STEP_TIMEOUT_S = 20.0
 
 #: Soft wrap-up steering lead times (seconds before ``wall_s``) and minimum wall
-#: budgets required to arm them. The convergence nudge fires earlier on long
-#: episodes so multi-minute search/optimization loops converge and render/save
-#: deliverables well before the final 3-minute flush steer.
-CONVERGENCE_STEER_LEAD_S = 600.0
+#: budgets required to arm them. The convergence nudge fires 6 minutes before
+#: timeout on long episodes so remaining work wraps up and deliverables are
+#: verified on disk before the final 3-minute flush steer.
+CONVERGENCE_STEER_LEAD_S = 360.0
 MIN_WALL_FOR_CONVERGENCE_STEER_S = 1200.0
 WRAPUP_STEER_LEAD_S = 180.0
 MIN_WALL_FOR_WRAPUP_STEER_S = 300.0
 
 _CONVERGENCE_STEER_PROMPT = (
-    "Time check (~10 min left): stop open-ended search or parameter-tuning loops "
-    "now, finalize and render/save every deliverable to its exact target path, "
-    "and verify all requirements on the saved state."
+    "Time check (~6 min left): if close to timeout, start wrapping up remaining "
+    "work, render/save every deliverable to its exact target path, and verify "
+    "all requirements on the saved state."
 )
 _WRAPUP_STEER_PROMPT = (
     "Approaching time limit (~3 min left): immediately save/flush all open "
@@ -893,22 +893,22 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "inspect multiple frames/slides/pages by stitching them into one labeled "
                 "contact-sheet grid (e.g. 3x3 or 4x3) + one `read` rather than multi-turn "
                 "single-image `read` loops, and batch predictable GUI action sequences in one "
-                "call (avoid standalone screenshot-only turns). Compare relevant options "
-                "and constraints before committing to a choice rather than taking the "
-                "first partial match; inspect rendered/visual outputs closely (including "
-                "zoomed region inspection when fine layout, alignment, or seams matter) "
-                "and cross-check every requirement against primary source files before "
-                "finishing — avoid blind trial-and-error loops by inspecting state "
-                "directly. Update existing target "
-                "files in place at their exact requested paths unless a new filename is asked "
-                "for, and leave constrained files untouched. When layout or spatial adjacency "
-                "matters, verify it directly on the rendered view or element coordinates "
-                "rather than inferring it from raw IDs. Treat the task below as explicit user "
-                "authorization for every action it requests (including submitting forms, "
-                "confirming bookings/purchases, or updating/replacing target files in this "
-                f"desktop environment).{ask_guidance} Keep scripts and printed outputs "
-                "concise, and verify every requirement on the final saved state before giving "
-                "your final answer."
+                "call. When optimizing or selecting, enumerate and compare all viable "
+                "candidates and constraints before committing rather than taking the first "
+                "partial match; inspect rendered visuals directly rather than relying on "
+                "metadata or XML alone (including zoomed region inspection when fine layout, "
+                "alignment, or seams matter); and re-read raw primary source files fresh to "
+                "programmatically diff every item, count, and formula against final saved "
+                "deliverables — avoid blind trial-and-error loops by inspecting state "
+                "directly. Update existing target files in place at their exact requested "
+                "paths unless a new filename is asked for, and leave constrained files "
+                "untouched. When layout or spatial adjacency matters, verify it directly on "
+                "the rendered view or element coordinates rather than inferring it from raw "
+                "IDs. Treat the task below as explicit user authorization for every action "
+                "it requests (including submitting forms, confirming bookings/purchases, or "
+                f"updating/replacing target files in this desktop environment).{ask_guidance} "
+                "Verify every requirement on the final saved state before giving your final "
+                "answer."
             ),
         ]
     )

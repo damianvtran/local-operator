@@ -162,8 +162,11 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
         "only when observable;"
     ) in flat
     assert "cross-check other sources" not in flat
-    # Verify results warm-context end-of-task check stays gated on workspace.
-    assert "End multi-step tasks with one fast warm-context check" in flat
+    # Verify results candidate-comparison, raw-source diff, and visual checks stay gated on workspace.
+    assert (
+        "On selection/optimization, compare all viable candidates before committing; "
+        "fully diff saved deliverables against raw sources; inspect rendered visuals."
+    ) in flat
     assert "combine dependent shell/file steps into one compound script/`eval` call" in flat
     assert "keep sequential or single-target work in warm context" in flat
     for marker in _CLASS_GATED_MARKERS:
@@ -855,6 +858,10 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
     for absent in (
         'initialize `todo` (`op="init"',
         "for requests with 3+ distinct requirements",
+        "6+ items or long multi-stage work",
+        "compare all viable candidates before committing",
+        "fully diff saved deliverables against raw sources",
+        "inspect rendered visuals",
         "Before irreversible actions (terminate/delete/submit/pay)",
         "`stop` vs `terminate`",
     ):
@@ -873,7 +880,15 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
             host_has_console=False,
         )[0].split()
     )
-    assert 'for requests with 3+ distinct requirements, initialize `todo` (`op="init"' in ws_head
+    assert (
+        "use `todo` only when tracking 6+ items or long multi-stage work (never a solo turn)"
+        in ws_head
+    )
+    assert "for requests with 3+ distinct requirements" not in ws_head
+    assert (
+        "On selection/optimization, compare all viable candidates before committing; "
+        "fully diff saved deliverables against raw sources; inspect rendered visuals."
+    ) in ws_head
     assert (
         "Before irreversible actions (terminate/delete/submit/pay), verify exact user "
         "constraints and verb (`stop` vs `terminate`) against the request."

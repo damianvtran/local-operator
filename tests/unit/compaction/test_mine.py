@@ -713,51 +713,73 @@ def test_last_role_header_names_the_section_the_text_ends_in():
     assert any("reconcile the finance report" in ask for ask in mined.asks)
 
 
-def test_mine_skips_code_fences_tables_headings_and_caps_user_turn_asks():
+def test_mine_skips_code_fences_table_seps_and_caps_user_turn_asks():
     block = (
         "[User]\n"
         "## Implementation Brief\n"
         "| col | val |\n"
         "| --- | --- |\n"
+        "|---|---| \n"
         "First ask line for the migration\n"
-        "- bullet one of the pasted brief\n"
-        "- bullet two of the pasted brief\n"
-        "- bullet three should be capped out\n"
-        "1. numbered bullet four should also be capped out\n"
-        "```python\n"
-        "we decided inside a fenced block should never be mined\n"
-        "```\n"
-        "```inline-snippet```\n"
-        "Second prose ask line after fence\n"
-        "Third prose ask line exceeds turn cap of 4\n"
-        "[User]\n"
-        "Fresh turn resets the per-turn ask and bullet caps\n"
-        "- fresh bullet one\n"
-        "[Assistant]\n"
-        "### Summary Table\n"
-        "| check | decision |\n"
-        "| --- | --- |\n"
-        "```bash\n"
-        "we will never run this fenced decision\n"
-        "```\n"
-        "we decided to ship after the fence closes\n"
+        + "".join(f"- bullet {i} of the pasted brief\n" for i in range(1, 10))
+        + "10. numbered bullet ten stays within the 10-bullet cap\n"
+        + "11. numbered bullet eleven should be capped out\n"
+        + "```python\n"
+        + "we decided inside a fenced block should never be mined\n"
+        + "```\n"
+        + "```inline-snippet```\n"
+        + "Extra prose line exceeds the 12-ask per-turn cap\n"
+        + "[User]\n"
+        + "Fresh turn resets the per-turn ask and bullet caps\n"
+        + "- fresh bullet one\n"
+        + "[Assistant]\n"
+        + "### Summary Table\n"
+        + "| check | we decided to ignore table rows |\n"
+        + "| --- | --- |\n"
+        + "```bash\n"
+        + "we will never run this fenced decision\n"
+        + "```\n"
+        + "we decided to ship after the fence closes\n"
     )
     carry = mine_carry(block)
-    assert "## Implementation Brief" not in carry.asks
-    assert "| col | val |" not in carry.asks
+    # User headings and markdown table content rows survive compaction, while
+    # pure separator rows and fenced code blocks are skipped.
+    assert "## Implementation Brief" in carry.asks
+    assert "| col | val |" in carry.asks
+    assert "| --- | --- |" not in carry.asks
+    assert "|---|---|" not in carry.asks
     assert "we decided inside a fenced block should never be mined" not in carry.asks
-    assert "- bullet three should be capped out" not in carry.asks
-    assert "1. numbered bullet four should also be capped out" not in carry.asks
-    assert "Third prose ask line exceeds turn cap of 4" not in carry.asks
-    assert carry.asks == [
-        "First ask line for the migration",
-        "- bullet one of the pasted brief",
-        "- bullet two of the pasted brief",
-        "Second prose ask line after fence",
-        "Fresh turn resets the per-turn ask and bullet caps",
-        "- fresh bullet one",
-    ]
+    # Turn 1 holds: heading + table header + 1 prose + 9 bullets = 12 asks (cap=12).
+    assert "- bullet 9 of the pasted brief" in carry.asks
+    assert "10. numbered bullet ten stays within the 10-bullet cap" not in carry.asks
+    assert "11. numbered bullet eleven should be capped out" not in carry.asks
+    assert "Extra prose line exceeds the 12-ask per-turn cap" not in carry.asks
+    # Fresh turn resets both per-turn caps.
+    assert "Fresh turn resets the per-turn ask and bullet caps" in carry.asks
+    assert "- fresh bullet one" in carry.asks
+    # Assistant markdown headings, tables, and fenced blocks remain excluded.
     assert carry.decisions == ["we decided to ship after the fence closes"]
+
+
+def test_mine_preserves_ten_bullet_asks_and_markdown_table_constraints():
+    """Gen 11 PR 11-A: up to 10 bullet requirements and markdown table rows in
+    a user prompt survive compaction while table separator rows are omitted."""
+    block = (
+        "[User]\n"
+        "| Field | Requirement |\n"
+        "| --- | --- |\n"
+        "| Total | Exact sum of Q1-Q4 |\n"
+        + "".join(f"- requirement {i}: keep exact column order\n" for i in range(1, 12))
+    )
+    carry = mine_carry(block)
+    assert "| Field | Requirement |" in carry.asks
+    assert "| Total | Exact sum of Q1-Q4 |" in carry.asks
+    assert "| --- | --- |" not in carry.asks
+    for i in range(1, 11):
+        assert f"- requirement {i}: keep exact column order" in carry.asks
+    # 11th bullet exceeds _MAX_BULLET_ASKS_PER_USER_TURN (10) AND _MAX_ASKS_PER_USER_TURN (12).
+    assert "- requirement 11: keep exact column order" not in carry.asks
+    assert len(carry.asks) == 12
 
 
 def test_mine_filters_first_person_tool_narration_but_keeps_commitments():
