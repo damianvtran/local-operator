@@ -175,6 +175,8 @@ def test_delivery_authority_keeps_cost_and_safety_controls_together():
     flat = " ".join(policy.split())
     assert "review/QA/design/UX are `task` subagents, on mesh nodes too" in flat
     assert "`guide://sessions`" in flat
+    assert "authorized release owner" in flat
+    assert "distinct verified root-cause build/config fixes" in flat
 
 
 def test_root_instructions_link_detail_instead_of_duplicating_it():
