@@ -43,10 +43,21 @@ def validate_required_image(image: ImageContent) -> None:
         raise ValueError("required image evidence is missing or corrupt") from error
 
 
+#: Minimum verified-requirement coverage and maximum UNVERIFIED rows allowed
+#: for ``PASS`` when ``allow_minor_unverified=True`` (Critic v2.1 mode).
+#: Keeps ``3/4`` (75%), ``4/5`` (80%), and ``7/8`` (87.5%) passing while
+#: rejecting low-coverage rubber-stamps such as ``1/4`` (25%) or ``6/8`` with
+#: 2 ``UNVERIFIED`` rows into ``INCONCLUSIVE``.
+CRITIC_V2_MIN_COVERAGE_NUM = 3
+CRITIC_V2_MIN_COVERAGE_DEN = 4
+CRITIC_V2_MAX_UNVERIFIED = 1
+
+
 @dataclass(frozen=True)
 class VerifierEvidenceItem:
     evidence_id: str
     content: TextContent | ImageContent
+    label: str | None = None
 
     def __post_init__(self) -> None:
         if not self.evidence_id or not self.evidence_id.strip():
@@ -61,10 +72,10 @@ class VerifierEvidenceItem:
 class VerifierEvidence:
     items: tuple[VerifierEvidenceItem, ...] = ()
     required_modalities: frozenset[Modality] = frozenset()
-    # When true (Critic v2 mode), peripheral ``UNVERIFIED`` rows do not poison
-    # an otherwise verified check into ``INCONCLUSIVE`` as long as zero ``UNMET``
-    # rows exist, every ``MET`` row has valid citations, all required modalities
-    # are assessed, and at least one evidenced ``MET`` row is present.
+    # When true (Critic v2.1 mode), at most one peripheral ``UNVERIFIED`` row
+    # may remain for ``PASS`` provided zero ``UNMET`` rows exist, every ``MET``
+    # row has valid citations, all required modalities are assessed, at least
+    # one evidenced ``MET`` row exists, AND ``met_verified / total_reqs >= 0.75``.
     allow_minor_unverified: bool = False
     # Only results actually delivered through this check's counted host tools
     # enter the registry. Mutable state is per verification, not global/session.
@@ -133,46 +144,42 @@ class VerifierEvidence:
             ]
         }
         rows = [
-            "TYPED EVIDENCE (IDs refer only to the supplied content, never controller paths; "
-            "cite an ID exactly as quoted, the modality in brackets is not part of it):",
-            *[
-                f"- {json.dumps(item.evidence_id)} ({item.modality})"
-                + (f"\n{item.content.text}" if isinstance(item.content, TextContent) else "")
-                for item in self.items
-            ],
-            "Image blocks follow in the image-ID order listed above.",
-            "Required modalities: " + ", ".join(sorted(self.required_modalities)),
-            "Return ONE JSON object and nothing else: no markdown fence, no VERDICT line, "
-            "no prose before or after it.",
-            'Schema: the object has exactly one key, "requirements": a non-empty array of rows. '
-            'Each row has exactly five keys: "requirement" (string, one requirement from the '
-            'request), "status" ("MET", "UNMET" or "UNVERIFIED"), "modality" ("text" or '
-            '"image", the kind of evidence the row rests on), "evidence_ids" (array of '
-            'Evidence ID strings) and "findings" (string, what you observed).',
-            'Do not add "verdict", "verdict_line", a summary or any other key at either level: '
-            "the overall verdict is computed from the rows alone and any other key is ignored.",
-            "Example: " + json.dumps(example, separators=(",", ":")),
-            # The example's status is a placeholder (see above); say so, or
-            # the one concrete row in the prompt anchors answers on it.
-            "The example shows the shape only: give each row the status your own "
-            "observation of the evidence supports.",
-            "Assess each requirement you identify independently. UNMET means observed failure; "
-            "UNVERIFIED means insufficient evidence. "
-            # Two row rules that RAISE the bar, each from recorded checks. A
-            # row went UNMET because its source could not be read (an
-            # unreadable PDF) -- a failure of the check, not of the work -- and
-            # rows went MET on a filename or a mean-colour statistic, which
-            # say a file exists, not that its content is right; those were the
-            # rows that were actually wrong.
-            "UNMET requires an observed failure; a missing justification or an unreadable "
-            "source is UNVERIFIED. MET requires observed content, not a filename, size or "
-            "summary statistic. "
-            "A MET row must cite at least one Evidence "
-            "ID of its own modality (an image row cites an image ID, not only text ones). "
-            "Required modalities must actually be used. Do not infer unseen pixels from text. "
-            "Successful inspections return additional Evidence IDs you may cite. "
-            "This structured response replaces the role's legacy VERDICT-line format.",
+            "TYPED EVIDENCE (cite IDs exactly as quoted; modality in parentheses "
+            "is not part of the ID):",
         ]
+        for item in self.items:
+            header = f"- {json.dumps(item.evidence_id)} ({item.modality})"
+            if item.label and item.label.strip():
+                header += f": {item.label.strip()}"
+            if isinstance(item.content, TextContent):
+                header += f"\n{item.content.text}"
+            rows.append(header)
+        if self.images:
+            rows.append("Image blocks follow in the image-ID order listed above.")
+        if self.required_modalities:
+            rows.append("Required modalities: " + ", ".join(sorted(self.required_modalities)))
+        rows.extend(
+            [
+                "Return ONE JSON object only (no markdown fence, no VERDICT line, "
+                "no surrounding prose).",
+                'Schema: the object has exactly one key, "requirements": a non-empty array of '
+                'rows, each with five keys: "requirement" (string), "status" ("MET", "UNMET", or '
+                '"UNVERIFIED"), "modality" ("text" or "image"), "evidence_ids" (array of cited '
+                'Evidence IDs), and "findings" (string). Do not add "verdict", "verdict_line", or '
+                "other keys; the verdict is computed from the rows and extra keys are ignored.",
+                "Example: " + json.dumps(example, separators=(",", ":")),
+                # The example's status is a placeholder (see above); say so, or
+                # the one concrete row in the prompt anchors answers on it.
+                "The example shows the shape only: assign each row the status your own "
+                "evidence supports.",
+                # Two row rules that RAISE the bar, each from recorded checks.
+                "UNMET requires an observed failure; a missing justification or an unreadable "
+                "source is UNVERIFIED. MET requires observed content, not a filename, size or "
+                "summary statistic. Each MET row must cite an Evidence ID of its own modality "
+                "(do not infer unseen pixels from text); successful inspections return new "
+                "Evidence IDs you may cite.",
+            ]
+        )
         return "\n".join(rows)
 
 
@@ -358,11 +365,11 @@ def assess_completion(
     outward findings shape used by completion challenges.
 
     When ``allow_minor_unverified`` is enabled (either explicitly or on
-    ``evidence.allow_minor_unverified``), peripheral ``UNVERIFIED`` rows do not
-    downgrade an otherwise verified run into ``INCONCLUSIVE`` provided that
-    zero ``UNMET`` rows exist, every ``MET`` row has valid citations, all
-    ``required_modalities`` are covered, and at least one evidenced ``MET`` row
-    exists.
+    ``evidence.allow_minor_unverified`` — Critic v2.1 mode), ``PASS`` requires:
+    zero ``UNMET`` rows, valid citations on every ``MET`` row, all
+    ``required_modalities`` covered, at least one evidenced ``MET`` row,
+    at most one ``UNVERIFIED`` row (``unverified_count <= 1``), AND at least
+    75% verified coverage (``met_verified / total_reqs >= 0.75``).
     """
 
     minor_unverified_ok = (
@@ -392,6 +399,7 @@ def assess_completion(
     # (an ID it mistyped, an image claim resting on text receipts).
     gaps: list[str] = []
     unverified_gaps: list[str] = []
+    unverified_named: list[str] = []
     met_verified = 0
     for number, row in enumerate(assessment.requirements, 1):
         unknown = [ref for ref in row.evidence_ids if ref not in registry]
@@ -399,6 +407,10 @@ def assess_completion(
             note = f"requirement {number} is {row.status}"
             if minor_unverified_ok:
                 unverified_gaps.append(note)
+                req_short = " ".join(row.requirement.split())
+                if len(req_short) > 90:
+                    req_short = req_short[:87] + "..."
+                unverified_named.append(f"requirement {number} ({_quoted(req_short)})")
             else:
                 gaps.append(note)
         elif not row.evidence_ids:
@@ -421,13 +433,31 @@ def assess_completion(
     if gaps:
         reason = "Required evidence was not verified: " + "; ".join(gaps) + "."
         return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
+    total_reqs = len(assessment.requirements)
+    unverified_count = len(unverified_gaps)
     if minor_unverified_ok and met_verified == 0:
-        reason = "Required evidence was not verified: " + "; ".join(unverified_gaps) + "."
+        reason = (
+            f"Required evidence was not verified (0/{total_reqs} MET = 0%): "
+            + "; ".join(unverified_gaps)
+            + "."
+        )
         return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
     if missing := sorted(evidence.required_modalities - used):
         reason = (
             "Required media was not assessed: no MET requirement cites "
             f"{' or '.join(missing)} evidence."
+        )
+        return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
+    if minor_unverified_ok and (
+        unverified_count > CRITIC_V2_MAX_UNVERIFIED
+        or met_verified * CRITIC_V2_MIN_COVERAGE_DEN < total_reqs * CRITIC_V2_MIN_COVERAGE_NUM
+    ):
+        pct = round(100.0 * met_verified / total_reqs)
+        reason = (
+            f"Insufficient verification coverage ({met_verified}/{total_reqs} MET = {pct}%, "
+            f"{unverified_count} UNVERIFIED; require >=75% MET and <=1 UNVERIFIED): "
+            + "; ".join(unverified_named)
+            + "."
         )
         return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
     return "PASS", _bounded(rows, MAX_FINDINGS_CHARS)

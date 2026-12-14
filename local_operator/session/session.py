@@ -6714,6 +6714,10 @@ class Session:
         self._turn_executed_tool_calls: int = 0
         self._turn_todo_calls: int = 0
         self._turn_completion_verified: bool = False
+        self._turn_completion_rounds: int = 0
+        self._turn_completion_r1_unmet: tuple[str, ...] = ()
+        self._turn_completion_r1_is_visual: bool = False
+        self._turn_completion_recheck_eligible: bool = False
         self._turn_in_completion_repair: bool = False
         self._turn_completion_repair_budget: Any = None
         self._turn_completion_repair_uninstall: Callable[[], None] | None = None
@@ -30812,7 +30816,8 @@ class Session:
         from local_operator.harness.verifier import (
             CANCEL_JOIN_S,
             COMMAND_BUDGET_REFUSAL,
-            MAX_EVIDENCE_WITH_MANIFEST_CHARS,
+            MAX_CLAIM_CHARS,
+            MAX_TYPED_CLAIM_CHARS,
             REQUEST_BUDGET_REFUSAL,
             VERIFIER_ROLE,
             VerdictStatus,
@@ -30901,6 +30906,10 @@ class Session:
             "answer": None,
             "local_tools": 0,
             "caps": [],
+            # Per-request usage receipts observed on this verifier child's job,
+            # summed into ``VerifierVerdict.cost_usd`` so OpenRouter/aggregator
+            # verdicts always retain exact dollar spend.
+            "request_usages": [],
         }
         # Set only when a request PAST the cap asks for more tools: the child
         # did not take its last request to answer, so it is cancelled now. A
@@ -30918,6 +30927,26 @@ class Session:
             if state["job_id"] is None or observation.job_id != state["job_id"]:
                 return
             state["requests"] += 1
+            obs_usage = getattr(observation, "usage", None)
+            if obs_usage is not None:
+                served_provider = getattr(observation, "served_provider", None)
+                served_model = getattr(observation, "served_model_id", None)
+                req_provider = getattr(observation, "requested_provider", None)
+                req_model = getattr(observation, "requested_model_id", None)
+                if served_provider and served_model:
+                    obs_model: Any = f"{served_provider}/{served_model}"
+                elif req_provider and req_model:
+                    obs_model = f"{req_provider}/{req_model}"
+                else:
+                    obs_model = getattr(observation, "model", None) or getattr(
+                        observation, "model_label", None
+                    )
+                    if not obs_model:
+                        usage_prov = getattr(obs_usage, "provider", None)
+                        usage_mid = getattr(obs_usage, "model_id", None)
+                        if usage_prov and usage_mid:
+                            obs_model = f"{usage_prov}/{usage_mid}"
+                state["request_usages"].append((obs_usage, str(obs_model) if obs_model else None))
             if state["requests"] >= cap_requests:
                 hit("requests")
             if state["requests"] > cap_requests + 1:
@@ -30967,6 +30996,39 @@ class Session:
             on_result=typed_evidence.record_result if typed_evidence is not None else None,
             command_refusal=command_cue,
         )
+        continuation_used = False
+
+        def maybe_follow_up(answer_text: str) -> str | None:
+            """1-shot warm continuation inside the same verifier child on INCONCLUSIVE."""
+            nonlocal continuation_used
+            if continuation_used or typed_evidence is None:
+                return None
+            status_now, findings_now = decode(answer_text)
+            if status_now != "INCONCLUSIVE":
+                return None
+            used_commands = command_count()
+            rem_commands = limits.max_commands - used_commands
+            used_requests = max(state["requests"], state["assistant_messages"])
+            rem_wall = (started + float(limits.wall_s)) - time.monotonic()
+            if (
+                rem_commands <= 0
+                or used_requests > cap_requests - 2
+                or rem_wall < 25.0
+                or overshoot.is_set()
+            ):
+                return None
+            continuation_used = True
+            reason_line = (
+                findings_now.splitlines()[0].strip() if findings_now else "incomplete assessment"
+            )
+            return (
+                f"Verification incomplete ({reason_line}) "
+                f"{rem_commands} command(s) remain "
+                f"({used_commands} of {limits.max_commands} used). "
+                "Directly verify each UNVERIFIED requirement (or fix any JSON/citation gap) now, "
+                "then return ONLY the complete single JSON assessment object."
+            )
+
         # ``readonly_shell`` confines this launch's ``bash`` by the launch
         # itself, never by the ``verifier`` name (an operator's registry role
         # of that name must keep its own shell: review R2 / QA Q1).
@@ -30983,6 +31045,7 @@ class Session:
             # cap's request as the host tools, so a child is never cancelled
             # for a request past the cap it was not told to spend answering.
             tool_gate=request_budget_spent,
+            follow_up_prompt=maybe_follow_up if typed else None,
         )
         job_id: str | None = None
         settled: asyncio.Event | None = None
@@ -30994,16 +31057,10 @@ class Session:
         if evidence is None:
             # Read before launch, from this session's own context: the worker
             # is parked (the caller awaits the verdict), so the list is stable.
-            # When a deterministic Artifact Manifest is provided, keep the raw
-            # trailing tool-evidence slice compact (<= 2,000 chars) so Critic v2
-            # cold-write tokens stay lean.
+            # When a deterministic Artifact Manifest is provided, drop the
+            # redundant raw recent_tool_evidence block (~2k cold prompt tokens).
             if has_manifest:
-                evidence = recent_tool_evidence(
-                    list(self._context.messages),
-                    max_calls=4,
-                    per_call_chars=600,
-                    total_chars=MAX_EVIDENCE_WITH_MANIFEST_CHARS,
-                )
+                evidence = ""
             else:
                 evidence = recent_tool_evidence(list(self._context.messages))
         prompt = build_verifier_prompt(
@@ -31017,6 +31074,7 @@ class Session:
             # from: the budget the child is told is the one enforced. A typed
             # check gets it too -- its prompt is this one plus the typed rows.
             limits=limits,
+            max_claim_chars=MAX_TYPED_CLAIM_CHARS if typed else MAX_CLAIM_CHARS,
         )
         if typed_evidence is not None:
             prompt += "\n" + typed_evidence.prompt()
@@ -31100,12 +31158,18 @@ class Session:
             job = self.jobs.get(job_id)
             status_text = getattr(job, "status", None)
             usage = getattr(job, "usage", None)
+            verdict_model_label = getattr(job, "model_label", None)
+            verdict_cost_usd = self._sum_verifier_request_costs(
+                state["request_usages"],
+                fallback_usage=usage,
+                fallback_model_label=verdict_model_label,
+            )
             common: dict[str, Any] = {
                 "job_id": job_id,
                 "requests": state["requests"],
                 "commands": command_count(),
                 "wall_s": time.monotonic() - started,
-                "model": getattr(job, "model_label", None),
+                "model": verdict_model_label,
                 "tools": granted_tools,
                 "transcript_dir": (
                     str(directory)
@@ -31114,6 +31178,7 @@ class Session:
                     else None
                 ),
                 "usage": usage.model_dump(mode="json") if usage is not None else None,
+                "cost_usd": verdict_cost_usd,
                 "caps_hit": tuple(state["caps"]),
                 "local_tools": state["local_tools"],
             }
@@ -34900,6 +34965,10 @@ class Session:
         self._turn_executed_tool_calls = 0
         self._turn_todo_calls = 0
         self._turn_completion_verified = False
+        self._turn_completion_rounds = 0
+        self._turn_completion_r1_unmet = ()
+        self._turn_completion_r1_is_visual = False
+        self._turn_completion_recheck_eligible = False
         self._turn_in_completion_repair = False
         self._turn_completion_repair_budget = None
         self._turn_completion_repair_uninstall = None
@@ -34991,8 +35060,8 @@ class Session:
         self._turn_repair_prompt_tokens += prompt_tokens
         self._turn_repair_cache_read_tokens += cache_read
 
-    def _finalize_completion_verification_turn(self) -> None:
-        """Unconditionally clean up any repair budget and fold turn telemetry."""
+    def _finalize_active_completion_repair(self) -> bool:
+        """Uninstall any active repair budget, fold its telemetry once, and report if exhausted."""
         from local_operator.harness.verifier import compute_cache_read_share
 
         budget = self._turn_completion_repair_budget
@@ -35005,25 +35074,42 @@ class Session:
             except Exception:  # noqa: BLE001 — cleanup must never raise
                 logger.debug("completion repair budget uninstall failed", exc_info=True)
 
+        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        was_active = bool(
+            self._turn_in_completion_repair
+            or budget is not None
+            or self._turn_repair_requests > 0
+            or self._turn_repair_prompt_tokens > 0
+        )
         record = self._turn_completion_verdict_record
-        if record is not None and record.get("repair_attempted"):
+        # Clear record pointer after folding so subsequent cleanup calls
+        # (e.g. prompt() finally after Round-2 skip, or next-turn reset)
+        # cannot overwrite finalized repair telemetry with zeros.
+        self._turn_completion_verdict_record = None
+        if was_active and record is not None and record.get("repair_attempted"):
             budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
             record["repair_requests"] = max(budget_used, self._turn_repair_requests)
-            record["repair_budget_hit"] = bool(
-                budget is not None and getattr(budget, "exhausted", False)
-            )
+            record["repair_budget_hit"] = exhausted
             record["repair_cache_read_share"] = compute_cache_read_share(
                 0,
                 self._turn_repair_cache_read_tokens,
                 total_prompt_tokens=self._turn_repair_prompt_tokens,
             )
 
+        self._turn_in_completion_repair = False
+        self._turn_repair_prompt_tokens = 0
+        self._turn_repair_cache_read_tokens = 0
+        self._turn_repair_requests = 0
+        return exhausted
+
+    def _finalize_completion_verification_turn(self) -> None:
+        """Unconditionally clean up any repair budget and fold turn telemetry."""
+        self._finalize_active_completion_repair()
         if self._turn_artifact_ledger is not None and not self._turn_ledger_folded:
             self._completed_turns_mutation_count += int(
                 getattr(self._turn_artifact_ledger, "mutation_count", 0)
             )
             self._turn_ledger_folded = True
-        self._turn_in_completion_repair = False
 
     def _remaining_wall_s(self) -> float | None:
         """Return remaining wall-clock budget in seconds if capped, else ``None``."""
@@ -35137,30 +35223,181 @@ class Session:
                 lines.append(f"[{status}] {text}")
         return "\n".join(lines) if lines else None
 
-    def _verdict_cost_usd(self, verdict: Any) -> float | None:
-        """Best-effort USD cost extraction from ``VerifierVerdict.usage``."""
-        usage_dict = getattr(verdict, "usage", None)
-        if not isinstance(usage_dict, Mapping):
-            return None
+    def _can_send_verifier_images(self) -> bool:
+        """Whether the active serving model is confirmed to accept verifier images."""
+        if self._images_rejected:
+            return False
+        active_model = getattr(self, "effective_model", None) or self._model
+        if not active_model.supports_images:
+            return False
+        if active_model.supports_images_stated:
+            return True
+        primary_route = (self._model.provider, self._model.model_id)
+        return (
+            self._active_fallback is None
+            and (active_model.provider, active_model.model_id) == primary_route
+            and self._images_accepted_live_route == primary_route
+        )
+
+    def _estimate_usage_cost_with_aggregator_fallback(
+        self, model_label: str, usage_obj: Usage
+    ) -> float | None:
+        """Price a ``Usage`` with paint-safe registry lookup, stripping aggregator prefixes.
+
+        Order:
+        1. Provider-recorded / stamped cost (``_recorded_cost``).
+        2. Direct ``turn_cost(model_label, usage_obj)``.
+        3. Aggregator prefix-stripped lookup (e.g. ``openrouter/anthropic/claude-sonnet-4-6``
+           -> ``anthropic/claude-sonnet-4-6`` or bare model id against shipped registry rows),
+           always computing via ``cost_for_usage(original_provider, info, usage_obj)`` so
+           cache-inside-input wire semantics stay exact and zero network discovery runs.
+        """
+        from local_operator.model.configure import (
+            _registry_fallback,
+            cost_for_usage,
+            resolve_model_info_paint,
+        )
         from local_operator.model.costs import _recorded_cost, turn_cost
 
-        try:
-            usage_obj = Usage.model_validate(dict(usage_dict))
-        except Exception:  # noqa: BLE001
-            raw_cost = usage_dict.get("usd_cost")
-            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
-                return float(raw_cost)
-            return None
         recorded = _recorded_cost(usage_obj)
-        if recorded is not None:
+        if recorded is not None and math.isfinite(recorded) and recorded >= 0:
             return float(recorded)
-        model_label = str(
-            getattr(verdict, "model", None) or getattr(self._model, "label", "") or ""
-        )
-        if not model_label:
+
+        cleaned_label = (model_label or "").strip()
+        if not cleaned_label:
             return None
-        estimated = turn_cost(model_label, usage_obj)
-        return float(estimated) if estimated is not None else None
+
+        estimated = turn_cost(cleaned_label, usage_obj)
+        if estimated is not None and math.isfinite(estimated) and estimated >= 0:
+            return float(estimated)
+
+        provider, sep, model_id = cleaned_label.partition("/")
+        if not sep or not model_id:
+            return None
+
+        candidates: list[tuple[str, str]] = []
+        seen_candidates: set[tuple[str, str]] = set()
+
+        def _add_candidate(prov: str, mid: str) -> None:
+            prov_norm = prov.strip().lower()
+            mid_norm = mid.strip()
+            if not prov_norm or not mid_norm:
+                return
+            for variant in (mid_norm, re.sub(r"(?<=\d)\.(?=\d)", "-", mid_norm)):
+                key = (prov_norm, variant)
+                if key not in seen_candidates:
+                    seen_candidates.add(key)
+                    candidates.append(key)
+
+        if "/" in model_id:
+            vendor, _, inner_id = model_id.partition("/")
+            inner_clean = inner_id.split(":", 1)[0]
+            _add_candidate(vendor, inner_clean)
+            _add_candidate(vendor, inner_id)
+        bare_id = model_id.rsplit("/", 1)[-1].split(":", 1)[0]
+        _add_candidate(provider, bare_id)
+        if provider.lower() in {"openrouter", "radient"}:
+            for fallback_prov in ("openai", "anthropic", "google", "deepseek"):
+                _add_candidate(fallback_prov, bare_id)
+
+        for lookup_provider, lookup_model in candidates:
+            try:
+                info, _hit = resolve_model_info_paint(lookup_provider, lookup_model)
+                if not (info.input_price or info.output_price):
+                    info = _registry_fallback(lookup_provider, lookup_model)
+                if info.input_price or info.output_price:
+                    cost = cost_for_usage(provider, info, usage_obj)
+                    if math.isfinite(cost) and cost >= 0:
+                        return float(cost)
+            except Exception:  # noqa: BLE001 — unpriceable candidate degrades to next fallback
+                continue
+        return None
+
+    def _sum_verifier_request_costs(
+        self,
+        request_usages: Sequence[tuple[Any, str | None]],
+        *,
+        fallback_usage: Any = None,
+        fallback_model_label: str | None = None,
+    ) -> float | None:
+        """Sum per-request verifier costs across ``observe()`` rows with table fallback."""
+        default_label = str(
+            fallback_model_label
+            or getattr(self, "model_label", "")
+            or f"{self._model.provider}/{self._model.model_id}"
+        )
+
+        def _coerce_usage(raw: Any) -> Usage | None:
+            if isinstance(raw, Usage):
+                return raw
+            if isinstance(raw, Mapping):
+                try:
+                    return Usage.model_validate(dict(raw))
+                except Exception:  # noqa: BLE001
+                    return None
+            return None
+
+        if request_usages:
+            total = 0.0
+            priced_any = False
+            for raw_usage, row_label in request_usages:
+                usage_obj = _coerce_usage(raw_usage)
+                if usage_obj is None:
+                    continue
+                row_cost = self._estimate_usage_cost_with_aggregator_fallback(
+                    row_label or default_label, usage_obj
+                )
+                if row_cost is not None:
+                    total += row_cost
+                    priced_any = True
+            if priced_any and math.isfinite(total):
+                return total
+
+        if fallback_usage is not None:
+            usage_obj = _coerce_usage(fallback_usage)
+            if usage_obj is not None:
+                return self._estimate_usage_cost_with_aggregator_fallback(default_label, usage_obj)
+        return None
+
+    def _verdict_cost_usd(self, verdict: Any) -> float | None:
+        """Authoritative USD cost extraction from ``VerifierVerdict.cost_usd`` / ``usage``."""
+        direct_cost = getattr(verdict, "cost_usd", None)
+        if (
+            isinstance(direct_cost, (int, float))
+            and not isinstance(direct_cost, bool)
+            and math.isfinite(direct_cost)
+            and direct_cost >= 0
+        ):
+            return float(direct_cost)
+
+        raw_usage = getattr(verdict, "usage", None)
+        if raw_usage is None:
+            return None
+        usage_obj: Usage | None = None
+        if isinstance(raw_usage, Usage):
+            usage_obj = raw_usage
+        elif isinstance(raw_usage, Mapping):
+            try:
+                usage_obj = Usage.model_validate(dict(raw_usage))
+            except Exception:  # noqa: BLE001
+                raw_cost = raw_usage.get("usd_cost")
+                if (
+                    isinstance(raw_cost, (int, float))
+                    and not isinstance(raw_cost, bool)
+                    and math.isfinite(raw_cost)
+                    and raw_cost >= 0
+                ):
+                    return float(raw_cost)
+                return None
+        if usage_obj is None:
+            return None
+
+        model_label = str(
+            getattr(verdict, "model", None)
+            or getattr(self, "model_label", "")
+            or f"{self._model.provider}/{self._model.model_id}"
+        )
+        return self._estimate_usage_cost_with_aggregator_fallback(model_label, usage_obj)
 
     async def _invoke_completion_screenshot_provider(self) -> ImageContent | None:
         """Call ``_completion_screenshot_provider`` lazily and coerce to ``ImageContent``."""
@@ -35211,21 +35448,37 @@ class Session:
         return None
 
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
-        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v2 check.
+        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v2.1 check.
 
-        Runs at most ONCE per turn, ONLY after ``_todo_continuation`` and
-        ``_project_continuation`` return ``[]``, and ONLY when
-        :func:`should_verify_completion` approves. Challenges ONLY on ``FAIL``
-        verdicts carrying concrete ``UNMET`` findings (never ``INCONCLUSIVE``
-        or ``PASS``), bounding the warm parent repair turn with
-        ``ScopedRequestBudget(12, scope="verifier-repair")`` and attaching a
-        desktop screenshot ONLY when an ``UNMET`` finding is visual.
+        Runs ONLY after ``_todo_continuation`` and ``_project_continuation``
+        return ``[]``, with at most TWO rounds per turn (hard-latched):
+
+        * **Round 1:** Runs when :func:`should_verify_completion` approves.
+          Attaches ``frame:final_screen`` when ``screenshot_provider`` is
+          configured and GUI/browser calls occurred (or no visual deliverable
+          files exist). Challenges ONLY on ``FAIL`` verdicts carrying concrete
+          ``UNMET`` findings, bounded by
+          ``ScopedRequestBudget(12, scope="verifier-repair")``.
+        * **Selective Round 2:** Fires ONLY after a Round-1 ``FAIL`` repair
+          when ``(len(r1_unmet) >= 2 or is_visual_unmet)`` AND remaining
+          budgets satisfy ``remaining_wall_s >= 90.0`` and
+          ``remaining_usd >= 0.40`` (when caps are set). Uses
+          :data:`CRITIC_V2_RECHECK_LIMITS` (2 cmds / 4 reqs / 45 s), scopes the
+          prompt strictly to Round 1's ``UNMET`` items, and if still ``FAIL``
+          triggers at most ONE final bounded repair
+          (``ScopedRequestBudget(8, scope="verifier-repair-r2")``) before hard
+          latching so the turn still emits a single ``AgentEndEvent``.
         """
         if self._completion_verification_mode == "off":
             return []
         from local_operator.harness.verifier import (
+            COMPLETION_RECHECK_MIN_USD,
+            COMPLETION_RECHECK_MIN_WALL_S,
             COMPLETION_REPAIR_MAX_REQUESTS,
+            COMPLETION_REPAIR_R2_MAX_REQUESTS,
+            COMPLETION_VERIFY_MAX_ROUNDS,
             CRITIC_V2_LIMITS,
+            CRITIC_V2_RECHECK_LIMITS,
             VerifierLimits,
             build_verdict_challenge,
             is_visual_unmet_finding,
@@ -35234,37 +35487,79 @@ class Session:
             unmet_requirements,
         )
 
-        has_workspace = self.has_workspace_tools()
-        final_text = self._last_turn_assistant_text()
-        clean_end = self._completion_turn_ended_cleanly()
-        remaining_wall_s = self._remaining_wall_s()
-        remaining_usd = self._remaining_usd()
-        mutation_count = (
-            int(getattr(self._turn_artifact_ledger, "mutation_count", 0))
-            if self._turn_artifact_ledger is not None
-            else 0
-        )
-        should_run, trigger_reason = should_verify_completion(
-            mode=self._completion_verification_mode,
-            already_attempted=self._turn_completion_verified,
-            clean_turn_end=clean_end,
-            has_workspace=has_workspace,
-            mutation_count=mutation_count,
-            turn_tool_calls=self._turn_executed_tool_calls,
-            final_text=final_text,
-            remaining_wall_s=remaining_wall_s,
-            remaining_usd=remaining_usd,
-        )
-        if not should_run:
+        if self._turn_completion_rounds >= COMPLETION_VERIFY_MAX_ROUNDS:
             return []
 
-        # Hard 1/turn latch set BEFORE any await so errors, cancellations, or
-        # the post-repair yield can never trigger a second verification in this turn.
-        self._turn_completion_verified = True
+        is_round_2 = self._turn_completion_rounds == 1
+        has_workspace = self.has_workspace_tools()
+        final_text = self._last_turn_assistant_text()
+        remaining_wall_s = self._remaining_wall_s()
+        remaining_usd = self._remaining_usd()
+
+        if is_round_2:
+            if not self._turn_completion_recheck_eligible:
+                return []
+            # Hard-latch Round 2 BEFORE any await so errors, cancellations, or
+            # the post-R2 repair yield can never trigger a 3rd verification round.
+            self._turn_completion_recheck_eligible = False
+            self._turn_completion_rounds = COMPLETION_VERIFY_MAX_ROUNDS
+            r1_unmet = self._turn_completion_r1_unmet
+            r1_is_visual = self._turn_completion_r1_is_visual
+            # Uninstall Round-1 repair budget BEFORE launching Round-2 child so
+            # Round 2 is never charged against Round 1's parent repair budget,
+            # and fold Round 1's repair telemetry onto Round 1's verdict row.
+            repair_exhausted = self._finalize_active_completion_repair()
+            if repair_exhausted or not self._completion_turn_ended_cleanly():
+                return []
+            if not (len(r1_unmet) >= 2 or r1_is_visual):
+                return []
+            if remaining_wall_s is not None and (
+                not math.isfinite(remaining_wall_s)
+                or remaining_wall_s < COMPLETION_RECHECK_MIN_WALL_S
+            ):
+                return []
+            if remaining_usd is not None and (
+                not math.isfinite(remaining_usd) or remaining_usd < COMPLETION_RECHECK_MIN_USD
+            ):
+                return []
+            round_num = 2
+            trigger_reason = "recheck-round-2"
+            base_limits = CRITIC_V2_RECHECK_LIMITS
+        else:
+            clean_end = self._completion_turn_ended_cleanly()
+            mutation_count = (
+                int(getattr(self._turn_artifact_ledger, "mutation_count", 0))
+                if self._turn_artifact_ledger is not None
+                else 0
+            )
+            should_run, trigger_reason = should_verify_completion(
+                mode=self._completion_verification_mode,
+                already_attempted=self._turn_completion_verified,
+                clean_turn_end=clean_end,
+                has_workspace=has_workspace,
+                mutation_count=mutation_count,
+                turn_tool_calls=self._turn_executed_tool_calls,
+                final_text=final_text,
+                remaining_wall_s=remaining_wall_s,
+                remaining_usd=remaining_usd,
+            )
+            if not should_run:
+                return []
+            # Latch Round 1 BEFORE any await so errors, cancellations, or non-R2
+            # repair yields can never re-enter Round 1 in this turn.
+            self._turn_completion_verified = True
+            self._turn_completion_rounds = 1
+            round_num = 1
+            r1_unmet = ()
+            r1_is_visual = False
+            base_limits = CRITIC_V2_LIMITS
 
         from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
         from local_operator.harness.request_admission import ScopedRequestBudget
-        from local_operator.harness.verifier_evidence import VerifierEvidence
+        from local_operator.harness.verifier_evidence import (
+            VerifierEvidence,
+            VerifierEvidenceItem,
+        )
         from local_operator.harness.verifier_tools import build_local_verifier_inspector
         from local_operator.tools.shell_env import provider_credential_names
 
@@ -35287,13 +35582,13 @@ class Session:
             todo_state=self._format_todo_state_for_manifest(),
         )
 
-        effective_limits = CRITIC_V2_LIMITS
-        if remaining_wall_s is not None and (remaining_wall_s - 30.0) < CRITIC_V2_LIMITS.wall_s:
-            clamped_wall = max(10.0, min(CRITIC_V2_LIMITS.wall_s, remaining_wall_s - 30.0))
+        effective_limits = base_limits
+        if remaining_wall_s is not None and (remaining_wall_s - 30.0) < base_limits.wall_s:
+            clamped_wall = max(10.0, min(base_limits.wall_s, remaining_wall_s - 30.0))
             effective_limits = VerifierLimits(
-                max_commands=CRITIC_V2_LIMITS.max_commands,
-                local_tool_allowance=CRITIC_V2_LIMITS.local_tool_allowance,
-                max_requests=CRITIC_V2_LIMITS.request_budget,
+                max_commands=base_limits.max_commands,
+                local_tool_allowance=base_limits.local_tool_allowance,
+                max_requests=base_limits.request_budget,
                 wall_s=clamped_wall,
             )
 
@@ -35309,12 +35604,50 @@ class Session:
                 )
             )
 
+        # Attach ``frame:final_screen`` on GUI/browser turns (or when no visual
+        # file deliverables exist and a desktop screenshot provider is wired),
+        # while staying zero-overhead on non-GUI CLI/code runs (provider is None).
+        evidence_items: list[VerifierEvidenceItem] = []
+        captured_final_screen: ImageContent | None = None
+        gui_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        has_visual_files = bool(getattr(ledger, "visual_deliverables", ()))
+        if (
+            self._completion_screenshot_provider is not None
+            and self._can_send_verifier_images()
+            and (gui_calls > 0 or not has_visual_files or (is_round_2 and r1_is_visual))
+        ):
+            captured_final_screen = await self._invoke_completion_screenshot_provider()
+            if captured_final_screen is not None:
+                evidence_items.append(
+                    VerifierEvidenceItem(
+                        evidence_id="frame:final_screen",
+                        content=captured_final_screen,
+                        label="Final desktop screenshot",
+                    )
+                )
+
         typed_evidence = VerifierEvidence(
-            items=(),
+            items=tuple(evidence_items),
             required_modalities=frozenset(),
             allow_minor_unverified=True,
         )
-        request_text = self._last_turn_user_request()
+        base_request_text = self._last_turn_user_request()
+        if is_round_2:
+            listed_unmet = "\n".join(f"{idx}. {item}" for idx, item in enumerate(r1_unmet, 1))
+            request_text = (
+                "ROUND-2 UNMET-ONLY RECHECK: Verify ONLY whether the worker's repair "
+                "resolved each previously UNMET item listed below (do NOT re-audit "
+                "unrelated already-passing requirements; emit one JSON row per listed item):\n"
+                f"{listed_unmet}\n\n"
+                "Original user request (reference for exact values/constraints "
+                "of the items above):\n"
+                f"{base_request_text}"
+            )
+            verify_label = "Verify completion (round 2 recheck)"
+        else:
+            request_text = base_request_text
+            verify_label = "Verify completion"
+
         # Preserve None so explicit effort=None / "inherit" genuinely inherits
         # the parent model's reasoning effort in _resolve_verifier_model.
         effort = self._completion_verification_effort
@@ -35328,6 +35661,7 @@ class Session:
                 typed_evidence=typed_evidence,
                 limits=effective_limits,
                 reasoning_effort=effort,
+                label=verify_label,
             )
         except asyncio.CancelledError:
             raise
@@ -35345,14 +35679,25 @@ class Session:
         )
         # FAIL-only repair: NEVER challenge INCONCLUSIVE or PASS.
         should_repair = not aborted_during_check and verdict.status == "FAIL" and bool(unmet_items)
+        is_visual_unmet = bool(
+            should_repair and is_visual_unmet_finding(verdict.findings, unmet_items)
+        )
 
         repair_images: list[ImageContent] = []
-        if should_repair and is_visual_unmet_finding(verdict.findings, unmet_items):
-            screen_img = await self._invoke_completion_screenshot_provider()
+        if is_visual_unmet:
+            # Reuse the freshly captured screen from this verification round
+            # (strictly read-only check left desktop unchanged) to avoid a
+            # redundant screenshot call; otherwise capture lazily now.
+            screen_img = (
+                captured_final_screen
+                if captured_final_screen is not None
+                else await self._invoke_completion_screenshot_provider()
+            )
             if screen_img is not None:
                 repair_images.append(screen_img)
 
         verdict_record: dict[str, Any] = {
+            "round": round_num,
             "status": verdict.status,
             "summary": summary,
             "findings": verdict.findings,
@@ -35376,6 +35721,7 @@ class Session:
             "repair_budget_hit": False,
             "repair_cache_read_share": None,
             "repair_attached_screenshot": bool(repair_images),
+            "verifier_attached_final_screen": captured_final_screen is not None,
             "ledger_mutation_count": int(getattr(ledger, "mutation_count", 0)),
             "todo_calls": self._turn_todo_calls,
         }
@@ -35385,10 +35731,16 @@ class Session:
         if not should_repair:
             return []
 
-        repair_budget = ScopedRequestBudget(
-            COMPLETION_REPAIR_MAX_REQUESTS,
-            scope="verifier-repair",
+        if not is_round_2 and (len(unmet_items) >= 2 or is_visual_unmet):
+            self._turn_completion_r1_unmet = tuple(unmet_items)
+            self._turn_completion_r1_is_visual = is_visual_unmet
+            self._turn_completion_recheck_eligible = True
+
+        repair_cap = (
+            COMPLETION_REPAIR_R2_MAX_REQUESTS if is_round_2 else COMPLETION_REPAIR_MAX_REQUESTS
         )
+        repair_scope = "verifier-repair-r2" if is_round_2 else "verifier-repair"
+        repair_budget = ScopedRequestBudget(repair_cap, scope=repair_scope)
         uninstall = self.install_scoped_request_budget(repair_budget)
         self._turn_completion_repair_budget = repair_budget
         self._turn_completion_repair_uninstall = uninstall

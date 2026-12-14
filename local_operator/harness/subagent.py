@@ -1382,6 +1382,11 @@ class ChildSurface:
     #: ``user_instructions``/``repo_guidance``). Used by harness-launched
     #: internal checks such as ``Session.verify_completion``.
     minimal_system_prompt: bool = False
+    #: Optional 1-shot warm follow-up producer invoked inside the SAME child
+    #: session right after the initial prompt completes cleanly (returning a
+    #: non-empty follow-up message or ``None``). Used by Critic v2.1 to nudge an
+    #: ``INCONCLUSIVE`` verifier child once while budgets remain.
+    follow_up_prompt: Callable[[str], str | None] | None = None
 
     @property
     def host_tool_names(self) -> frozenset[str]:
@@ -3405,6 +3410,21 @@ def _make_runner(
                         effective_resume + effective_prompt,
                         message_id=f"subagent-launch:{job_id}",
                     )
+                if (
+                    surface is not None
+                    and surface.follow_up_prompt is not None
+                    and not final["error"]
+                    and not getattr(signal, "aborted", False)
+                    and _first_exhausted_scoped_budget(child) is None
+                ):
+                    follow_up_text: str | None = None
+                    with contextlib.suppress(Exception):
+                        follow_up_text = surface.follow_up_prompt(final["text"])
+                    if follow_up_text:
+                        followup_id = f"subagent-followup:{job_id}"
+                        if callable(announce):
+                            announce(followup_id, delegated_input_from(parent_session))
+                        await child.prompt(follow_up_text, message_id=followup_id)
             finally:
                 bridge.cancel()
                 with contextlib.suppress(BaseException):

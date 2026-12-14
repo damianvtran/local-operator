@@ -64,7 +64,17 @@ async def test_inspect_target_argument_validation_and_write_refusal(tmp_path: Pa
         {"render_preview": "a.pdf", "pages": []},
         {"render_preview": "a.pdf", "pages": [0]},
         {"render_preview": "a.pdf", "pages": [True]},
-        {"render_preview": "a.pdf", "pages": [1, 2, 3, 4, 5]},
+        {"render_preview": "a.pdf", "pages": list(range(1, 26))},
+        {"render_preview": "a.pdf", "pages": "some"},
+        {"render_preview": "a.pdf", "pages": [1, 2], "crop": [0.0, 0.0, 0.5, 0.5]},
+        {"render_preview": "a.pdf", "pages": "all", "crop": [0.0, 0.0, 0.5, 0.5]},
+        {"image_path": "a.png", "crop": [0.5, 0.0, 0.2, 1.0]},
+        {"command": "ls", "crop": [0.0, 0.0, 0.5, 0.5]},
+        {"browser_inspect": "list", "timeout_s": 5},
+        {"browser_inspect": "list", "pages": [1]},
+        {"browser_inspect": "list", "crop": [0.0, 0.0, 0.5, 0.5]},
+        {"browser_inspect": "   "},
+        {"command": "ls", "browser_inspect": "list"},
         {"command": "ls", "unknown_arg": 1},
         {"command": "   "},
         {"command": "ls", "timeout_s": 0},
@@ -269,3 +279,90 @@ async def test_windows_shell_resolution_and_cross_platform_termination(
     )
     tools_mod._terminate_process_group(12345)
     assert killed == [(12345, True)]
+
+
+@pytest.mark.asyncio
+async def test_inspect_target_head_tail_20k_truncation_crop_contact_sheet_and_browser_fallback(
+    tmp_path: Path,
+) -> None:
+    import base64
+    import io
+    import socket
+
+    # 1) Head+tail 20,000-char truncation preserves first 14,000 + last 6,000 chars.
+    assert tools_mod.INSPECT_OUTPUT_CHARS == 20_000
+    assert tools_mod.INSPECT_OUTPUT_HEAD_CHARS == 14_000
+    assert tools_mod.INSPECT_OUTPUT_TAIL_CHARS == 6_000
+    big_text = "HEAD_MARKER_" + ("A" * 15_000) + ("M" * 10_000) + ("Z" * 5_500) + "_TAIL_MARKER"
+    truncated = tools_mod.truncate_inspect_output(big_text)
+    assert truncated.startswith("HEAD_MARKER_")
+    assert truncated.endswith("_TAIL_MARKER")
+    assert "omitted" in truncated
+    assert "showing first 14000 + last 6000" in truncated
+
+    # Real command output truncation preserves tail marker.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        dead_port = int(sock.getsockname()[1])
+
+    inspector = build_local_verifier_inspector(cwd=tmp_path, cdp_ports=(dead_port,))
+    wrapped, used = counted_host_tools(
+        [inspector],
+        limit=4,
+        on_call=lambda _n: None,
+        on_exhausted=lambda: None,
+    )
+    tool = wrapped[0]
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    cmd_res = await tool.execute(
+        "t-trunc",
+        {"command": ("python3 -c \"print('HEAD_START_' + 'x'*25000 + '_TAIL_SUMMARY_OK')\"")},
+        None,
+        None,
+        ctx,
+    )
+    assert cmd_res.is_error is False
+    assert used() == 1
+    assert "HEAD_START_" in cmd_res.text
+    assert "_TAIL_SUMMARY_OK" in cmd_res.text
+    assert "omitted" in cmd_res.text
+
+    # 2) image_path + crop crops native pixels before downscaling.
+    wide = Image.new("RGB", (2000, 1000), (10, 20, 30))
+    wide.paste(Image.new("RGB", (1000, 500), (240, 240, 20)), (1000, 500))
+    wide.save(tmp_path / "wide.png", format="PNG")
+    crop_res = await tool.execute(
+        "t-crop",
+        {"image_path": "wide.png", "crop": [0.5, 0.5, 1.0, 1.0]},
+        None,
+        None,
+        ctx,
+    )
+    assert crop_res.is_error is False, crop_res.text
+    assert used() == 2
+    img_block = next(b for b in crop_res.content if isinstance(b, ImageContent))
+    with Image.open(io.BytesIO(base64.b64decode(img_block.data))) as cropped:
+        assert cropped.size == (1000, 500)
+
+    # 3) browser_inspect fails gracefully with NOT_DISPATCHED_DETAIL when no CDP port is open,
+    #    so command budget is NOT charged!
+    browser_res = await tool.execute("t-cdp", {"browser_inspect": "list"}, None, None, ctx)
+    assert browser_res.is_error is True
+    assert browser_res.details and browser_res.details.get(NOT_DISPATCHED_DETAIL) is True
+    assert used() == 2  # NOT charged!
+
+    # 4) render_preview with pages="all" on a 7-page PDF packs into 2 contact-sheet grids.
+    if shutil.which("pdftoppm") or shutil.which("gs"):
+        _write_pdf(tmp_path / "deck7.pdf", pages=7)
+        sheet_res = await tool.execute(
+            "t-sheet",
+            {"render_preview": "deck7.pdf", "pages": "all"},
+            None,
+            None,
+            ctx,
+        )
+        assert sheet_res.is_error is False, sheet_res.text
+        assert used() == 3
+        imgs = [b for b in sheet_res.content if isinstance(b, ImageContent)]
+        assert len(imgs) == 2  # 7 pages -> 2 2x3 grids (P1-P6 + P7)

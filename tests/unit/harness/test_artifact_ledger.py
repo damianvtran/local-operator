@@ -450,3 +450,22 @@ def test_symlinked_cwd_deduplicates_relative_and_absolute_paths(tmp_path: Path) 
     ledger.record_tool_execution("write", {"path": str(real_dir / "out.txt")}, "ok", False)
 
     assert ledger.mutated_files == ("out.txt",)
+
+
+def test_gui_tool_calls_and_gui_mutation_count_track_desktop_and_browser_activity(
+    tmp_path: Path,
+) -> None:
+    ledger = ExecutionArtifactLedger(cwd=tmp_path)
+    # Read-only desktop screenshot & browser snapshot record GUI presence without mutation.
+    ledger.record_tool_execution("mcp__desktop_screenshot", {}, "captured", False)
+    ledger.record_tool_execution("browser", {"action": "snapshot"}, "dom", False)
+    assert ledger.gui_tool_calls == 2
+    assert ledger.gui_mutation_count == 0
+    assert ledger.mutation_count == 0
+
+    # Mutating browser/desktop actions increment both gui_mutation_count and mutation_count.
+    ledger.record_tool_execution("browser", {"action": "click", "ref": "e12"}, "ok", False)
+    ledger.record_tool_execution("mcp__desktop_click", {"x": 100, "y": 200}, "ok", False)
+    assert ledger.gui_tool_calls == 4
+    assert ledger.gui_mutation_count == 2
+    assert ledger.mutation_count == 2

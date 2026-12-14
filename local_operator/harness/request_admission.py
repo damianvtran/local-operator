@@ -72,7 +72,7 @@ class ScopedRequestBudget:
         """Cue returned by ``LoopConfig.tool_gate`` when tool calls must stop."""
         if not self.reserve_final_handoff_reached():
             return None
-        if self.scope == "verifier-repair":
+        if self.scope.startswith("verifier-repair"):
             return (
                 f"Repair request budget reached ({self.used} of {self.max_requests} "
                 "requests used): stop calling tools and concisely report what you fixed "

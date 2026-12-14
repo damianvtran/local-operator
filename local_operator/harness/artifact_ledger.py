@@ -1183,10 +1183,22 @@ class ExecutionArtifactLedger:
         self._git_pushed_refs: dict[str, None] = {}
         self._git_activity: GitActivitySnapshot | None = None
         self._mutation_count: int = 0
+        self._gui_tool_calls: int = 0
+        self._gui_mutation_count: int = 0
 
     @property
     def mutation_count(self) -> int:
         return self._mutation_count
+
+    @property
+    def gui_tool_calls(self) -> int:
+        """Total desktop/GUI/browser tool executions observed in this turn."""
+        return self._gui_tool_calls
+
+    @property
+    def gui_mutation_count(self) -> int:
+        """State-changing desktop/GUI/browser tool executions observed in this turn."""
+        return self._gui_mutation_count
 
     @property
     def source_files_read(self) -> tuple[str, ...]:
@@ -1355,16 +1367,22 @@ class ExecutionArtifactLedger:
                 )
             return
 
-        # 5) Pure read-only tools never count as mutations.
-        if name in _PURE_READ_TOOLS:
-            return
-
-        # 6) GUI / desktop / browser action tools.
+        # 5) GUI / desktop / browser action tools (checked before _PURE_READ_TOOLS so
+        # read-only desktop/browser observations still record GUI presence for
+        # ``frame:final_screen`` without inflating ``mutation_count``).
         if name in {"browser", "computer"} or name.startswith(("mcp__desktop_", "desktop_")):
+            self._gui_tool_calls += 1
+            if name in _PURE_READ_TOOLS:
+                return
             action = str(arguments.get("action") or "").strip().lower()
             if action and action in _READ_ONLY_BROWSER_ACTIONS:
                 return
+            self._gui_mutation_count += 1
             self._mutation_count += 1
+            return
+
+        # 6) Pure read-only tools never count as mutations.
+        if name in _PURE_READ_TOOLS:
             return
 
     def snapshot_workspace_delta(

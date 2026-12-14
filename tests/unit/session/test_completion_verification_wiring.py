@@ -605,12 +605,16 @@ async def test_session_todo_continuation_runs_before_completion_verification_and
     assert not agent_ends[0].aborted
 
     # Verifier ran ONCE (2 requests: 1 inspect_target + 1 JSON verdict) with Artifact Manifest.
+    # Because screenshot_provider is configured and no visual file deliverables exist,
+    # Critic v2.1 receives frame:final_screen (1 capture), while the non-visual repair
+    # challenge does NOT attach a screenshot to the parent.
     assert len(verifier_calls) == 2
     prompt_text = first_user_text(verifier_calls[0])
     assert MANIFEST_BEGIN in prompt_text
     assert "source.csv" in prompt_text
     assert "report.txt" in prompt_text
-    assert screenshot_calls == 0, "non-visual UNMET must never call completion_screenshot_provider"
+    assert "frame:final_screen" in prompt_text
+    assert screenshot_calls == 1
 
     # Deliverable was actually repaired on disk.
     assert (workspace / "report.txt").read_text(encoding="utf-8") == "total=42\n"
@@ -665,6 +669,27 @@ async def test_session_visual_fail_invokes_screenshot_provider_and_attaches_imag
     def reply(request: ChatRequest) -> list[Any]:
         nonlocal parent_step, repair_saw_image
         if is_verifier(request):
+            prompt0 = first_user_text(request)
+            if "ROUND-2 UNMET-ONLY RECHECK" in prompt0:
+                if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                    return tool_turn("inspect_target", {"command": "ls -la"})
+                return text_turn(
+                    json.dumps(
+                        {
+                            "requirements": [
+                                {
+                                    "requirement": (
+                                        "Chart legend in chart.png must not overlap bars"
+                                    ),
+                                    "status": "MET",
+                                    "modality": "image",
+                                    "evidence_ids": ["frame:final_screen"],
+                                    "findings": "Legend now cleanly separated from bars.",
+                                }
+                            ]
+                        }
+                    )
+                )
             if not any(m.role in ("tool", "toolResult") for m in request.messages):
                 return tool_turn("inspect_target", {"command": "ls -la"})
             return text_turn(
@@ -712,10 +737,15 @@ async def test_session_visual_fail_invokes_screenshot_provider_and_attaches_imag
     finally:
         await session.dispose()
 
-    assert provider_calls == 1
+    # Captured once for Round 1 (reused on R1 visual repair) and once fresh for Round 2 recheck.
+    assert provider_calls == 2
     assert repair_saw_image is True
     tel = session.completion_verification_telemetry
+    assert len(tel["verdicts"]) == 2
+    assert tel["verdicts"][0]["round"] == 1
     assert tel["verdicts"][0]["repair_attached_screenshot"] is True
+    assert tel["verdicts"][1]["round"] == 2
+    assert tel["verdicts"][1]["status"] == "PASS"
 
 
 @pytest.mark.asyncio
@@ -747,11 +777,25 @@ async def test_session_never_challenges_pass_or_inconclusive(
                         {
                             "requirements": [
                                 {
-                                    "requirement": "Files written",
+                                    "requirement": "a.txt written",
                                     "status": "MET",
                                     "modality": "text",
                                     "evidence_ids": ["inspection-1"],
-                                    "findings": "Observed files.",
+                                    "findings": "Observed a.txt.",
+                                },
+                                {
+                                    "requirement": "b.txt written",
+                                    "status": "MET",
+                                    "modality": "text",
+                                    "evidence_ids": ["inspection-1"],
+                                    "findings": "Observed b.txt.",
+                                },
+                                {
+                                    "requirement": "Files non-empty",
+                                    "status": "MET",
+                                    "modality": "text",
+                                    "evidence_ids": ["inspection-1"],
+                                    "findings": "Observed non-empty files.",
                                 },
                                 {
                                     "requirement": "Peripheral check",
@@ -807,11 +851,14 @@ async def test_session_never_challenges_pass_or_inconclusive(
 
     # Exactly 4 parent requests (3 tools + 1 final text) — zero repair requests!
     assert parent_calls == 4
-    assert screenshot_calls == 0
+    # Critic captured frame:final_screen once (no visual files + screenshot_provider set),
+    # and never attached a repair screenshot or launched a repair turn.
+    assert screenshot_calls == 1
     tel = session.completion_verification_telemetry
     assert tel["triggered"] is True
     assert tel["repair_attempted"] is False
     assert tel["verdicts"][0]["status"] == verdict_status
+    assert tel["verdicts"][0]["repair_attached_screenshot"] is False
 
 
 @pytest.mark.asyncio
@@ -1156,7 +1203,7 @@ async def test_automation_pipeline_no_workspace_zero_aux_exact_1to1_receipts_and
     assert session._turn_artifact_ledger is None
     assert session.completion_verification_telemetry["triggered"] is False
     assert session.completion_verification_telemetry["artifact_ledger_mutation_count"] == 0
-    assert CRITIC_V2_LIMITS.wall_s == 120.0
+    assert CRITIC_V2_LIMITS.wall_s == 150.0
 
 
 @pytest.mark.asyncio
@@ -1301,6 +1348,25 @@ async def test_guest_worker_real_session_core_verification_end_to_end(
     def reply(request: ChatRequest) -> list[Any]:
         nonlocal parent_step, repair_had_screenshot
         if is_verifier(request):
+            prompt0 = first_user_text(request)
+            if "ROUND-2 UNMET-ONLY RECHECK" in prompt0:
+                if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                    return tool_turn("inspect_target", {"command": "cat slide.txt"})
+                return text_turn(
+                    json.dumps(
+                        {
+                            "requirements": [
+                                {
+                                    "requirement": "Slide layout title must be centered",
+                                    "status": "MET",
+                                    "modality": "text",
+                                    "evidence_ids": ["inspection-1"],
+                                    "findings": "Observed align=center in slide.txt.",
+                                }
+                            ]
+                        }
+                    )
+                )
             if not any(m.role in ("tool", "toolResult") for m in request.messages):
                 return tool_turn("inspect_target", {"command": "cat slide.txt"})
             return text_turn(
@@ -1407,7 +1473,9 @@ async def test_guest_worker_real_session_core_verification_end_to_end(
     assert outcome["completion_verification_repair_cache_read_share"] >= 0.90
     assert outcome["artifact_ledger_mutation_count"] >= 2
     assert outcome["todo_calls"] == 2
-    assert len(outcome["completion_verification_verdicts"]) == 1
+    assert len(outcome["completion_verification_verdicts"]) == 2
+    assert outcome["completion_verification_verdicts"][0]["status"] == "FAIL"
+    assert outcome["completion_verification_verdicts"][1]["status"] == "PASS"
     job_id = outcome["completion_verification_verdicts"][0]["job_id"]
     assert job_id and job_id in outcome["verifier_transcripts"]
     assert (out_dir / outcome["verifier_transcripts"][job_id]).is_file()
@@ -1769,3 +1837,793 @@ async def test_mid_repair_telemetry_does_not_leak_prior_turn_cache_share(
     assert session.completion_verification_telemetry["repair_cache_read_share"] == pytest.approx(
         0.60
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. Gen 9.1 PR B Critic v2.1 real-Session integration tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_verify_completion_one_shot_child_continuation_turns_lazy_check_into_real_verdict(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """When a Critic v2.1 child returns INCONCLUSIVE (e.g. 1/4 MET = 25%) with
+    commands, requests, and wall time remaining, ``verify_completion`` sends ONE
+    warm follow-up inside the SAME child session naming the gap and remaining
+    command budget, turning a lazy 1-cmd check into a decisive verdict."""
+    del config_dir
+    from local_operator.harness.verifier_evidence import VerifierEvidence
+    from local_operator.harness.verifier_tools import build_local_verifier_inspector
+
+    workspace = tmp_path / "ws_cont"
+    workspace.mkdir()
+    (workspace / "out.txt").write_text("total=40\n", encoding="utf-8")
+
+    verifier_requests: list[ChatRequest] = []
+    continuation_prompts: list[str] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        verifier_requests.append(request)
+        user_msgs = [m for m in request.messages if m.role == "user"]
+        tool_msgs = [m for m in request.messages if m.role in ("tool", "toolResult")]
+        if len(tool_msgs) == 0:
+            return tool_turn("inspect_target", {"command": "ls"})
+        if len(user_msgs) == 1:
+            # First answer: lazy 1 MET + 3 UNVERIFIED (25% -> INCONCLUSIVE).
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "out.txt exists",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "Observed out.txt in ls.",
+                            },
+                            {
+                                "requirement": "total equals 42",
+                                "status": "UNVERIFIED",
+                                "modality": "text",
+                                "evidence_ids": [],
+                                "findings": "Did not read contents yet.",
+                            },
+                            {
+                                "requirement": "no trailing errors",
+                                "status": "UNVERIFIED",
+                                "modality": "text",
+                                "evidence_ids": [],
+                                "findings": "Unchecked.",
+                            },
+                            {
+                                "requirement": "clean formatting",
+                                "status": "UNVERIFIED",
+                                "modality": "text",
+                                "evidence_ids": [],
+                                "findings": "Unchecked.",
+                            },
+                        ]
+                    }
+                )
+            )
+        # Warm continuation follow-up arrived inside the SAME child session!
+        continuation_prompts.append(user_msgs[-1].text or "")
+        if len(tool_msgs) == 1:
+            return tool_turn("inspect_target", {"command": "cat out.txt"})
+        return text_turn(
+            json.dumps(
+                {
+                    "requirements": [
+                        {
+                            "requirement": "out.txt exists",
+                            "status": "MET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-1"],
+                            "findings": "Observed out.txt.",
+                        },
+                        {
+                            "requirement": "total equals 42",
+                            "status": "UNMET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-2"],
+                            "findings": "Observed total=40 instead of 42.",
+                        },
+                    ]
+                }
+            )
+        )
+
+    stream = _ScopedTreeStream(reply)
+    session = _make_session(
+        tmp_path / "sess_cont",
+        stream,
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+    )
+    try:
+        verdict = await session.verify_completion(
+            request="Write total=42 into out.txt.",
+            claim="Done.",
+            artifact_manifest="Files created/modified:\n- out.txt",
+            host_tools=[build_local_verifier_inspector(cwd=workspace)],
+            typed_evidence=VerifierEvidence(allow_minor_unverified=True),
+            limits=CRITIC_V2_LIMITS,
+        )
+    finally:
+        await session.dispose()
+
+    assert verdict.status == "FAIL", verdict
+    assert verdict.commands == 2
+    assert "UNMET: total equals 42" in verdict.findings
+    assert len(continuation_prompts) >= 1
+    nudge = continuation_prompts[0]
+    assert "1/4 MET = 25%" in nudge
+    assert "total equals 42" in nudge
+    assert "5 command(s) remain" in nudge
+    # All 4 requests ran inside ONE verifier child job (same warm KV cache)!
+    assert verdict.job_id is not None
+    assert len(stream.by_job[verdict.job_id]) == 4
+    # MINOR-1 regression: follow-up prompt carries explicit delegated message_id.
+    followup_user_msgs = [m for m in stream.by_job[verdict.job_id][-1].messages if m.role == "user"]
+    assert len(followup_user_msgs) == 2
+    assert followup_user_msgs[1].id == f"subagent-followup:{verdict.job_id}"
+
+    # 2) Continuation fires AT MOST ONCE even if the child stays INCONCLUSIVE after the nudge.
+    stubborn_calls = 0
+
+    def stubborn_reply(_req: ChatRequest) -> list[Any]:
+        nonlocal stubborn_calls
+        stubborn_calls += 1
+        return text_turn(
+            json.dumps(
+                {
+                    "requirements": [
+                        {
+                            "requirement": "item A",
+                            "status": "UNVERIFIED",
+                            "modality": "text",
+                            "evidence_ids": [],
+                            "findings": "Still unchecked.",
+                        }
+                    ]
+                }
+            )
+        )
+
+    stream2 = _ScopedTreeStream(stubborn_reply)
+    session2 = _make_session(
+        tmp_path / "sess_cont_once",
+        stream2,
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+    )
+    try:
+        v2 = await session2.verify_completion(
+            request="Check item A.",
+            claim="Done.",
+            host_tools=[build_local_verifier_inspector(cwd=workspace)],
+            typed_evidence=VerifierEvidence(allow_minor_unverified=True),
+            limits=CRITIC_V2_LIMITS,
+        )
+    finally:
+        await session2.dispose()
+    assert v2.status == "INCONCLUSIVE"
+    assert stubborn_calls == 2  # initial answer + exactly 1 warm nudge, never more!
+
+
+@pytest.mark.asyncio
+async def test_final_screen_attached_for_gui_turns_and_skipped_for_pure_visual_file_or_no_provider(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """``frame:final_screen`` is attached when ``screenshot_provider`` is wired AND
+    either GUI/browser tools ran OR no visual deliverable file exists; it is
+    skipped when ``screenshot_provider is None`` OR when a visual deliverable
+    file was written with zero GUI/browser calls."""
+    del config_dir
+
+    async def _run_case(*, use_provider: bool, write_visual_file: bool, call_gui_tool: bool):
+        ws = tmp_path / f"ws_{use_provider}_{write_visual_file}_{call_gui_tool}"
+        ws.mkdir()
+        shots = 0
+        seen_first_req: list[ChatRequest] = []
+
+        def provider() -> bytes:
+            nonlocal shots
+            shots += 1
+            return _png_bytes(48, 36, (90, 140, 210))
+
+        async def browser_exec(
+            tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+        ) -> ToolResult:
+            del args
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="browser",
+                content=[TextContent(text="clicked submit")],
+            )
+
+        tools = list(_make_workspace_tools(ws))
+        tools.append(
+            AgentTool(
+                name="browser",
+                label="Browser",
+                description="Control browser.",
+                parameters={"type": "object", "properties": {"action": {"type": "string"}}},
+                approval_tier="read",
+                execute=browser_exec,
+            )
+        )
+
+        step = 0
+
+        def reply(request: ChatRequest) -> list[Any]:
+            nonlocal step
+            if is_verifier(request):
+                if not seen_first_req:
+                    seen_first_req.append(request)
+                if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                    return tool_turn("inspect_target", {"command": "ls"})
+                return text_turn(
+                    json.dumps(
+                        {
+                            "requirements": [
+                                {
+                                    "requirement": "Deliverable verified",
+                                    "status": "MET",
+                                    "modality": "text",
+                                    "evidence_ids": ["inspection-1"],
+                                    "findings": "Verified.",
+                                }
+                            ]
+                        }
+                    )
+                )
+            step += 1
+            if step == 1:
+                fname = "chart.png" if write_visual_file else "out.txt"
+                return _usage_tool_turn("write", {"path": fname, "content": "x"}, call_id="f-1")
+            if step == 2:
+                if call_gui_tool:
+                    return _usage_tool_turn("browser", {"action": "click"}, call_id="f-2")
+                return _usage_tool_turn("write", {"path": "b.txt", "content": "y"}, call_id="f-2")
+            if step == 3:
+                return _usage_tool_turn("read", {"path": "b.txt"}, call_id="f-3")
+            return _usage_text_turn("Done.")
+
+        stream = _ScopedTreeStream(reply)
+        sess = _make_session(
+            tmp_path / f"sess_{use_provider}_{write_visual_file}_{call_gui_tool}",
+            stream,
+            tools=tools,
+            cwd=ws,
+        )
+        sess.set_completion_verification(
+            "auto",
+            effort="medium",
+            screenshot_provider=provider if use_provider else None,
+        )
+        try:
+            await sess.prompt("Complete task.")
+        finally:
+            await sess.dispose()
+        assert len(seen_first_req) == 1
+        req = seen_first_req[0]
+        user0 = next(m for m in req.messages if m.role == "user")
+        has_img = any(isinstance(b, ImageContent) for b in user0.content)
+        return shots, has_img, user0.text or "", sess.completion_verification_telemetry
+
+    # Case 1: Non-GUI CLI run (screenshot_provider=None) -> 0 overhead, no frame:final_screen.
+    shots1, has_img1, text1, tel1 = await _run_case(
+        use_provider=False, write_visual_file=False, call_gui_tool=False
+    )
+    assert shots1 == 0 and has_img1 is False and "frame:final_screen" not in text1
+    assert tel1["verdicts"][0]["verifier_attached_final_screen"] is False
+
+    # Case 2: Provider wired + visual file written + 0 GUI calls -> skip desktop screenshot.
+    shots2, has_img2, text2, tel2 = await _run_case(
+        use_provider=True, write_visual_file=True, call_gui_tool=False
+    )
+    assert shots2 == 0 and has_img2 is False and "frame:final_screen" not in text2
+    assert tel2["verdicts"][0]["verifier_attached_final_screen"] is False
+
+    # Case 3: Provider wired + GUI tool called (even with visual file) -> attach frame:final_screen!
+    shots3, has_img3, text3, tel3 = await _run_case(
+        use_provider=True, write_visual_file=True, call_gui_tool=True
+    )
+    assert shots3 == 1 and has_img3 is True
+    assert '"frame:final_screen" (image): Final desktop screenshot' in text3
+    assert tel3["verdicts"][0]["verifier_attached_final_screen"] is True
+
+    # MINOR-2 regression: _can_send_verifier_images() checks effective_model,
+    # so a text-only active fallback suppresses frame:final_screen even when
+    # the primary model supports images.
+    from local_operator.harness.types import ModelSpec
+
+    fb_ws = tmp_path / "ws_text_fallback"
+    fb_ws.mkdir()
+    fb_sess = _make_session(
+        tmp_path / "sess_text_fallback",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(fb_ws),
+        cwd=fb_ws,
+    )
+    try:
+        assert fb_sess._can_send_verifier_images() is True
+        fb_sess._active_fallback = ModelSpec(
+            provider="test",
+            model_id="text-only-fallback",
+            context_window=100_000,
+            supports_images=False,
+            supports_images_stated=True,
+        )
+        assert fb_sess._can_send_verifier_images() is False
+    finally:
+        await fb_sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_selective_round2_recheck_fires_on_multi_unmet_caps_r2_repair_at_8_and_hard_latches(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """When Round 1 returns >= 2 UNMET items and budgets allow (>=90s, >=$0.40),
+    Round 2 fires with ``CRITIC_V2_RECHECK_LIMITS`` (2 cmds / 4 reqs / 45s),
+    scopes strictly to Round 1's UNMET items, and on persistent FAIL bounds
+    Round-2 repair with ``ScopedRequestBudget(8, scope='verifier-repair-r2')``
+    and hard-latches after Round 2 with a single ``AgentEndEvent``."""
+    del config_dir
+    from local_operator.harness.verifier import COMPLETION_REPAIR_R2_MAX_REQUESTS
+
+    workspace = tmp_path / "ws_r2"
+    workspace.mkdir()
+    parent_step = 0
+    r2_repair_steps = 0
+    saw_r2_budget_refusal = False
+    r2_prompts: list[str] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal parent_step, r2_repair_steps, saw_r2_budget_refusal
+        if is_verifier(request):
+            prompt0 = first_user_text(request)
+            if "ROUND-2 UNMET-ONLY RECHECK" in prompt0:
+                if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                    r2_prompts.append(prompt0)
+                    return tool_turn("inspect_target", {"command": "cat a.txt"})
+                # Persistent FAIL on one remaining item in Round 2.
+                return text_turn(
+                    json.dumps(
+                        {
+                            "requirements": [
+                                {
+                                    "requirement": "a.txt must equal 42",
+                                    "status": "MET",
+                                    "modality": "text",
+                                    "evidence_ids": ["inspection-1"],
+                                    "findings": "a.txt now holds 42.",
+                                },
+                                {
+                                    "requirement": "b.txt must equal 99",
+                                    "status": "UNMET",
+                                    "modality": "text",
+                                    "evidence_ids": ["inspection-1"],
+                                    "findings": "b.txt still holds 1 instead of 99.",
+                                },
+                            ]
+                        }
+                    )
+                )
+            # Round 1: 2 non-visual UNMET items -> eligible for Round 2!
+            if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                return tool_turn("inspect_target", {"command": "ls"})
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "a.txt must equal 42",
+                                "status": "UNMET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "a.txt is 0.",
+                            },
+                            {
+                                "requirement": "b.txt must equal 99",
+                                "status": "UNMET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "b.txt is 1.",
+                            },
+                        ]
+                    }
+                )
+            )
+
+        parent_step += 1
+        if parent_step == 1:
+            return _usage_tool_turn("write", {"path": "a.txt", "content": "0"}, call_id="r2-1")
+        if parent_step == 2:
+            return _usage_tool_turn("write", {"path": "b.txt", "content": "1"}, call_id="r2-2")
+        if parent_step == 3:
+            return _usage_tool_turn("read", {"path": "a.txt"}, call_id="r2-3")
+        if parent_step == 4:
+            return _usage_text_turn("Initial work complete.")
+        if parent_step == 5:
+            # Round-1 repair fixes only a.txt cleanly (2 requests total).
+            return _usage_tool_turn("write", {"path": "a.txt", "content": "42"}, call_id="r2-4")
+        if parent_step == 6:
+            return _usage_text_turn("Fixed a.txt.")
+
+        # Round-2 repair keeps calling tools until ScopedRequestBudget(8) refuses!
+        r2_repair_steps += 1
+        tool_texts = [m.text or "" for m in request.messages if m.role == "tool"]
+        if any("Repair request budget reached" in t for t in tool_texts):
+            saw_r2_budget_refusal = True
+            return _usage_text_turn("Hit Round-2 repair budget cap.")
+        return _usage_tool_turn(
+            "write",
+            {"path": "b.txt", "content": f"try-{r2_repair_steps}"},
+            call_id=f"r2rep-{r2_repair_steps}",
+        )
+
+    stream = _ScopedTreeStream(reply)
+    session = _make_session(
+        tmp_path / "sess_r2",
+        stream,
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+    )
+    session.set_completion_verification("auto", effort="medium")
+    session.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: 200.0,
+        remaining_usd_provider=lambda: 1.50,
+    )
+    agent_ends: list[AgentEndEvent] = []
+    session.subscribe(lambda ev: agent_ends.append(ev) if isinstance(ev, AgentEndEvent) else None)
+    try:
+        await session.prompt("Write a.txt=42 and b.txt=99.")
+    finally:
+        await session.dispose()
+
+    # Single AgentEndEvent across Round 1 + R1 repair + Round 2 + R2 repair.
+    assert len(agent_ends) == 1
+    assert len(r2_prompts) == 1
+    assert "at most 2 commands" in r2_prompts[0]
+    assert "a.txt must equal 42" in r2_prompts[0]
+    assert "b.txt must equal 99" in r2_prompts[0]
+    assert saw_r2_budget_refusal is True
+    assert r2_repair_steps == COMPLETION_REPAIR_R2_MAX_REQUESTS == 8
+    assert session._scoped_request_budgets == []
+    assert stream._scoped_request_budgets == []
+
+    tel = session.completion_verification_telemetry
+    assert len(tel["verdicts"]) == 2
+    assert tel["verdicts"][0]["round"] == 1
+    assert tel["verdicts"][0]["repair_requests"] == 2
+    assert tel["verdicts"][1]["round"] == 2
+    assert tel["verdicts"][1]["trigger_reason"] == "recheck-round-2"
+    assert tel["verdicts"][1]["repair_requests"] == 8
+    assert tel["verdicts"][1]["repair_budget_hit"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rem_wall", "rem_usd"),
+    [
+        (89.0, 1.00),  # wall below 90s gate -> skip Round 2
+        (200.0, 0.39),  # usd below $0.40 gate -> skip Round 2
+    ],
+)
+async def test_selective_round2_recheck_skips_when_wall_or_usd_below_threshold(
+    tmp_path: Path, config_dir: Path, rem_wall: float, rem_usd: float
+) -> None:
+    del config_dir
+    workspace = tmp_path / f"ws_skip_{int(rem_wall)}_{int(rem_usd * 100)}"
+    workspace.mkdir()
+    parent_step = 0
+    verifier_rounds = 0
+    # Provide ample budget for Round 1 (>120s, >$0.35), then tighten before Round 2!
+    r1_done = False
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal parent_step, verifier_rounds, r1_done
+        if is_verifier(request):
+            if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                verifier_rounds += 1
+                return tool_turn("inspect_target", {"command": "ls"})
+            r1_done = True
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "item 1",
+                                "status": "UNMET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "bad 1",
+                            },
+                            {
+                                "requirement": "item 2",
+                                "status": "UNMET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "bad 2",
+                            },
+                        ]
+                    }
+                )
+            )
+        parent_step += 1
+        if parent_step == 1:
+            return _usage_text_turn("Draft.")
+        if parent_step == 2:
+            # Round-1 repair turn with measurable cache-read share (800 / 1000 = 0.80).
+            return _usage_text_turn(
+                "Repaired both items.",
+                input_tokens=200,
+                cache_read_tokens=800,
+                cache_write_tokens=0,
+            )
+        return _usage_text_turn("Turn 2 reply.")
+
+    stream = _ScopedTreeStream(reply)
+    session = _make_session(
+        tmp_path / f"sess_skip_{int(rem_wall)}_{int(rem_usd * 100)}",
+        stream,
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+    )
+    session.set_completion_verification("on", effort="medium")
+    session.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: rem_wall if r1_done else 300.0,
+        remaining_usd_provider=lambda: rem_usd if r1_done else 2.0,
+    )
+    try:
+        await session.prompt("Do work.")
+        # MAJOR-2 regression: skipping Round 2 after folding Round-1 repair
+        # MUST NOT wipe Round-1 repair_requests / repair_cache_read_share in
+        # prompt()'s finally or on Turn-2 reset!
+        verdicts_after_t1 = session.completion_verification_telemetry["verdicts"]
+        assert len(verdicts_after_t1) == 1
+        assert verdicts_after_t1[0]["repair_requests"] == 1
+        assert verdicts_after_t1[0]["repair_cache_read_share"] == pytest.approx(0.80)
+
+        # Turn 2 reset must also leave Turn 1's finalized verdict telemetry untouched.
+        session.set_completion_verification("off")
+        await session.prompt("Follow-up turn.")
+    finally:
+        await session.dispose()
+
+    assert verifier_rounds == 1
+    verdicts_final = session.completion_verification_telemetry["verdicts"]
+    assert len(verdicts_final) == 1
+    assert verdicts_final[0]["repair_requests"] == 1
+    assert verdicts_final[0]["repair_cache_read_share"] == pytest.approx(0.80)
+
+
+@pytest.mark.asyncio
+async def test_verdict_cost_usd_sums_openrouter_observe_rows_and_strips_aggregator_prefix(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """``verify_completion`` sums recorded per-request ``usd_cost`` across
+    ``observe()`` rows into ``VerifierVerdict.cost_usd`` (even for unlisted
+    OpenRouter models), and ``_verdict_cost_usd`` strips aggregator vendor
+    prefixes (e.g. ``openrouter/anthropic/claude-sonnet-4-6``) on cold memos so
+    OpenRouter verdicts never report ``cost_usd=None``."""
+    del config_dir
+    from local_operator.harness.types import ModelSpec
+    from local_operator.harness.verifier import VerifierVerdict
+    from local_operator.harness.verifier_evidence import VerifierEvidence
+    from local_operator.harness.verifier_tools import build_local_verifier_inspector
+
+    workspace = tmp_path / "ws_cost"
+    workspace.mkdir()
+    (workspace / "out.txt").write_text("ok\n", encoding="utf-8")
+
+    # 1) Multi-request OpenRouter verifier on an unlisted model ID: per-request
+    #    observe() usd_cost rows ($0.012 + $0.008) sum to $0.020!
+    def reply(request: ChatRequest) -> list[Any]:
+        if not any(m.role in ("tool", "toolResult") for m in request.messages):
+            return [
+                StreamToolCallDelta(index=0, id="or-1", name="inspect_target"),
+                StreamToolCallDelta(index=0, argument_delta=json.dumps({"command": "cat out.txt"})),
+                StreamEndEvent(
+                    stop_reason="toolUse",
+                    usage=Usage(
+                        provider="openrouter",
+                        input_tokens=4_000,
+                        output_tokens=200,
+                        usd_cost=0.012,
+                    ),
+                ),
+            ]
+        return [
+            StreamTextDelta(
+                delta=json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "out.txt ok",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "Observed ok.",
+                            }
+                        ]
+                    }
+                )
+            ),
+            StreamEndEvent(
+                stop_reason="stop",
+                usage=Usage(
+                    provider="openrouter",
+                    input_tokens=4_500,
+                    output_tokens=150,
+                    usd_cost=0.008,
+                ),
+            ),
+        ]
+
+    or_model = ModelSpec(
+        provider="openrouter",
+        model_id="openai/gpt-6.2-unlisted-test",
+        context_window=200_000,
+    )
+    stream = _ScopedTreeStream(reply)
+    session = Session(
+        model=or_model,
+        stream_fn=stream,
+        tools=_make_workspace_tools(workspace),
+        transcript=Transcript(tmp_path / "sess_or_cost"),
+        cwd=str(workspace),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    try:
+        verdict = await session.verify_completion(
+            request="Check out.txt",
+            claim="Done.",
+            artifact_manifest="Files created/modified:\n- out.txt",
+            host_tools=[build_local_verifier_inspector(cwd=workspace)],
+            typed_evidence=VerifierEvidence(allow_minor_unverified=True),
+            limits=CRITIC_V2_LIMITS,
+        )
+        assert verdict.status == "PASS"
+        assert verdict.cost_usd == pytest.approx(0.020)
+        assert session._verdict_cost_usd(verdict) == pytest.approx(0.020)
+
+        # 2) Cold-memo fallback when usd_cost is None on hyphen AND dot-versioned
+        #    OpenRouter Anthropic slugs (MAJOR-3 regression: 4.6 / 5.5 -> 4-6 / 5-5)!
+        for slug in (
+            "openrouter/anthropic/claude-sonnet-4-6",
+            "openrouter/anthropic/claude-sonnet-4.6",
+            "openrouter/anthropic/claude-sonnet-5.5",
+        ):
+            no_receipt_verdict = VerifierVerdict(
+                status="PASS",
+                findings="MET: ok",
+                ended_by="verdict",
+                model=slug,
+                usage={
+                    "provider": "openrouter",
+                    "input_tokens": 10_000,
+                    "cache_read_tokens": 2_000,
+                    "output_tokens": 1_000,
+                },
+            )
+            fallback_cost = session._verdict_cost_usd(no_receipt_verdict)
+            assert fallback_cost is not None and fallback_cost > 0.0, slug
+
+        # 3) Real RequestFinalObservation mid-check failover uses served_provider /
+        #    served_model_id (not nonexistent .model / .model_label attributes)!
+        from local_operator.session.request_observation import RequestFinalObservation
+
+        class _FailoverObservationStream(_ScopedTreeStream):
+            def fork(self, _name: str) -> "_FailoverObservationStream":
+                child = _FailoverObservationStream(self.reply, root=self.root)
+                child._scoped_request_budgets = list(self._scoped_request_budgets)
+                return child
+
+            def __call__(self, request: ChatRequest, signal: Any):
+                root = self.root
+                root.requests.append(request)
+                root.by_job.setdefault(self.job_id, []).append(request)
+                events = self.reply(request)
+                stream_self = self
+
+                async def wrapped():
+                    last_usage: Usage | None = None
+                    try:
+                        for event in events:
+                            if isinstance(event, StreamEndEvent) and event.usage is not None:
+                                last_usage = event.usage
+                            yield event
+                    finally:
+                        obs = RequestFinalObservation(
+                            request_id=f"obs-{len(root.rows)}",
+                            job_id=stream_self.job_id,
+                            actor_role=stream_self.actor_role,
+                            requested_provider="openrouter",
+                            requested_model_id="openai/unlisted-primary",
+                            served_provider="anthropic",
+                            served_model_id="claude-sonnet-5-5",
+                            served_identity_source="usage_stamp",
+                            usage=last_usage,
+                            usage_reported=last_usage is not None,
+                            usage_coverage="reported_final" if last_usage else "missing",
+                            outcome="stop",
+                            ok=True,
+                        )
+                        root.rows.append(obs)
+                        for observer in list(root.observers):
+                            observer(obs)
+
+                return wrapped()
+
+        failover_stream = _FailoverObservationStream(
+            lambda _r: _usage_text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "out.txt ok",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["frame:ok"],
+                                "findings": "Verified.",
+                            }
+                        ]
+                    }
+                ),
+                provider="anthropic",
+                input_tokens=10_000,
+                output_tokens=1_000,
+            )
+        )
+        fo_session = Session(
+            model=or_model,
+            stream_fn=failover_stream,
+            tools=_make_workspace_tools(workspace),
+            transcript=Transcript(tmp_path / "sess_fo_obs"),
+            cwd=str(workspace),
+            system_blocks_provider=lambda: ["stable"],
+        )
+        try:
+            from local_operator.harness.verifier_evidence import VerifierEvidenceItem
+
+            fo_verdict = await fo_session.verify_completion(
+                request="Check out.txt",
+                claim="Done.",
+                typed_evidence=VerifierEvidence(
+                    items=(VerifierEvidenceItem("frame:ok", TextContent(text="ok")),),
+                    allow_minor_unverified=True,
+                ),
+                limits=CRITIC_V2_LIMITS,
+            )
+            assert fo_verdict.status == "PASS"
+            # Priced from RequestFinalObservation.served_provider/served_model_id
+            # (anthropic/claude-sonnet-5-5: 10k * $2/M + 1k * $10/M = $0.030)!
+            assert fo_verdict.cost_usd == pytest.approx(0.030)
+        finally:
+            await fo_session.dispose()
+
+        # 4) When verdict.model is None, falls back to self.model_label (not broken _model.label).
+        session._model = ModelSpec(
+            provider="openrouter",
+            model_id="anthropic/claude-sonnet-4-6",
+            context_window=200_000,
+        )
+        unlabeled_verdict = VerifierVerdict(
+            status="PASS",
+            findings="MET: ok",
+            ended_by="verdict",
+            model=None,
+            usage={
+                "provider": "openrouter",
+                "input_tokens": 10_000,
+                "output_tokens": 1_000,
+            },
+        )
+        inferred_cost = session._verdict_cost_usd(unlabeled_verdict)
+        assert inferred_cost is not None and inferred_cost > 0.0
+    finally:
+        await session.dispose()

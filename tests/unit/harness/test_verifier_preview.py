@@ -352,8 +352,134 @@ def test_validation_and_missing_renderer_errors(
     assert not no_office.ok and no_office.not_dispatched is True
     assert "soffice" in (no_office.error or "")
 
-    # Pages are capped at DEFAULT_MAX_PREVIEW_PAGES (4).
-    assert preview_mod._normalize_pages([1, 2, 3, 4, 5, 6], max_pages=10) == tuple(
+    # Pages are capped at DEFAULT_MAX_PREVIEW_PAGES (24), and "all" normalizes cleanly.
+    assert DEFAULT_MAX_PREVIEW_PAGES == 24
+    assert preview_mod._normalize_pages(list(range(1, 30)), max_pages=30) == tuple(
         range(1, DEFAULT_MAX_PREVIEW_PAGES + 1)
     )
+    assert preview_mod._normalize_pages("all", max_pages=24) == "all"
+    with pytest.raises(ValueError, match="pages"):
+        preview_mod._normalize_pages("some", max_pages=24)
     assert os.path.exists(png)
+
+
+@pytest.mark.skipif(shutil.which("pdftoppm") is None, reason="pdftoppm not installed")
+def test_real_24_page_contact_sheet_packs_into_four_labeled_2x3_grids(tmp_path: Path) -> None:
+    pdf_21 = tmp_path / "deck21.pdf"
+    _write_multipage_pdf(pdf_21, num_pages=21)
+    before = _snapshot_dir(tmp_path)
+
+    res21 = render_deliverable_preview(pdf_21, pages="all")
+    assert res21.ok is True, res21.error
+    assert res21.total_pages == 21
+    assert res21.rendered_pages == tuple(range(1, 22))
+    assert len(res21.images) == 4  # ceil(21 / 6) = 4 2x3 grids
+    assert "2x3 contact-sheet" in res21.summary
+    assert "grid1:P1-P6" in res21.summary
+    assert "grid4:P19-P21" in res21.summary
+    for img in res21.images:
+        w, h = _decode_size(img.data)
+        assert w > 0 and h > 0 and max(w, h) <= 1280
+        # Verify the dark navy P-badge is actually rendered in cell 0 top-left.
+        raw = base64.b64decode(img.data)
+        with Image.open(io.BytesIO(raw)) as pil:
+            px = pil.convert("RGB").getpixel((16, 16))
+            assert isinstance(px, tuple) and len(px) >= 3
+            assert px[0] < 60 and px[1] < 60 and px[2] < 80, f"expected dark badge pixel, got {px}"
+
+    # 26-page PDF with pages="all" caps cleanly at first 24 pages in 4 grids.
+    pdf_26 = tmp_path / "deck26.pdf"
+    _write_multipage_pdf(pdf_26, num_pages=26)
+    res26 = render_deliverable_preview(pdf_26, pages="all")
+    assert res26.ok is True, res26.error
+    assert res26.total_pages == 26
+    assert res26.rendered_pages == tuple(range(1, 25))
+    assert len(res26.images) == 4
+
+    # 7-page PDF final single-page grid label renders as P7 (never P7-P7).
+    pdf_7 = tmp_path / "deck7.pdf"
+    _write_multipage_pdf(pdf_7, num_pages=7)
+    res7 = render_deliverable_preview(pdf_7, pages="all")
+    assert res7.ok is True, res7.error
+    assert len(res7.images) == 2
+    assert "grid1:P1-P6(" in res7.summary
+    assert "grid2:P7(" in res7.summary
+    assert "P7-P7" not in res7.summary
+
+    # <= 4 pages still renders individual full-resolution page images.
+    res4 = render_deliverable_preview(pdf_21, pages=[1, 2, 3, 4])
+    assert res4.ok is True, res4.error
+    assert len(res4.images) == 4
+    assert "contact-sheet" not in res4.summary
+
+    # Workspace directory untouched (ignoring the second PDF we created).
+    assert (tmp_path / "deck21.pdf").stat().st_size == before["deck21.pdf"][0]
+
+
+def test_native_resolution_crop_on_raster_and_single_page_pdf_plus_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Build a 2400x1600 4-quadrant PNG so we can prove crop happens BEFORE downscaling!
+    quad = Image.new("RGB", (2400, 1600), (0, 0, 0))
+    quad.paste(Image.new("RGB", (1200, 800), (220, 20, 20)), (0, 0))  # TL red
+    quad.paste(Image.new("RGB", (1200, 800), (20, 200, 40)), (1200, 0))  # TR green
+    quad.paste(Image.new("RGB", (1200, 800), (20, 60, 220)), (0, 800))  # BL blue
+    quad.paste(Image.new("RGB", (1200, 800), (235, 220, 20)), (1200, 800))  # BR yellow
+    quad_path = tmp_path / "quadrants.png"
+    quad.save(quad_path, format="PNG")
+
+    res = render_deliverable_preview(quad_path, crop=(0.5, 0.5, 1.0, 1.0))
+    assert res.ok is True, res.error
+    assert len(res.images) == 1
+    w, h = _decode_size(res.images[0].data)
+    # Cropped native 1200x800 BEFORE downscaling (<= 1280, so full 1200x800 preserved!).
+    assert (w, h) == (1200, 800)
+    with Image.open(io.BytesIO(base64.b64decode(res.images[0].data))) as cropped_img:
+        px = cropped_img.convert("RGB").getpixel((600, 400))
+        assert isinstance(px, tuple) and len(px) >= 3
+        r, g, b = px[0], px[1], px[2]
+        assert r > 200 and g > 190 and b < 60, f"expected yellow BR quadrant, got {(r, g, b)}"
+
+    # Invalid crop boxes and multi-page + crop fail cleanly with not_dispatched=True.
+    for bad_crop in (
+        (-0.1, 0.0, 0.5, 0.5),
+        (0.5, 0.0, 0.5, 0.5),
+        (0.6, 0.0, 0.4, 0.5),
+        (0.0, 0.0, 1.1, 1.0),
+        (0.0, 0.8, 1.0, 0.2),
+        (True, 0.0, 1.0, 1.0),  # type: ignore[arg-type]
+        (0.0, 0.0, 1.0),  # type: ignore[arg-type]
+    ):
+        bad = render_deliverable_preview(quad_path, crop=bad_crop)
+        assert bad.ok is False and bad.not_dispatched is True, bad_crop
+
+    pdf = tmp_path / "single_crop.pdf"
+    _write_multipage_pdf(pdf, num_pages=3)
+    bad_multi = render_deliverable_preview(pdf, pages=[1, 2], crop=(0.0, 0.0, 0.5, 0.5))
+    assert bad_multi.ok is False and bad_multi.not_dispatched is True
+    bad_all = render_deliverable_preview(pdf, pages="all", crop=(0.0, 0.0, 0.5, 0.5))
+    assert bad_all.ok is False and bad_all.not_dispatched is True
+
+    # Single-page PDF crop renders at 200 DPI before cropping and bounding.
+    seen_dpi: list[str] = []
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None,
+    )
+
+    def fake_run(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        del env, timeout_s
+        seen_dpi.append(argv[argv.index("-r") + 1])
+        prefix = Path(argv[-1])
+        _write_png(Path(f"{prefix}.png"), (1700, 2200), color=(30, 180, 90))
+        return 0, b"", b"", False
+
+    monkeypatch.setattr(preview_mod, "_run_isolated_subprocess", fake_run)
+    cropped_pdf = render_deliverable_preview(pdf, pages=[2], crop=(0.0, 0.0, 0.5, 0.5))
+    assert cropped_pdf.ok is True, cropped_pdf.error
+    assert seen_dpi == [str(preview_mod.CROP_PREVIEW_DPI)]
+    assert _decode_size(cropped_pdf.images[0].data) == (850, 1100)
+    assert "@200dpi" in cropped_pdf.summary
