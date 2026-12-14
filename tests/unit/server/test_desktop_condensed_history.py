@@ -1586,3 +1586,191 @@ async def test_condensed_order_correction_edge_cases_and_no_regressions(
             bridge.subscribers.pop(sub.id, None)
 
     await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_archived_condensed_and_forked_side_session_skip_correction_and_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archived (compressed) sessions and freshly forked /btw children of
+    archived parents have no plain transcript.jsonl on disk: condensed reads
+    with journal_order=1 must answer unavailable with zero _order_correction
+    tasks, zero reconcile: True events, and zero start_refresh calls."""
+    from local_operator.fork import fork_session
+    from local_operator.session import compression
+    from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
+    from local_operator.session.side_conversations import SideSnapshot
+
+    arch_sid = "c0de00000019"
+    arch_dir = _make_dense_journal(tmp_path, arch_sid, turns=2, tools_per_turn=2)
+    outcome = compression.compress_session(arch_dir)
+    assert outcome.status == "compressed", outcome
+    assert not (arch_dir / TRANSCRIPT_FILENAME).exists()
+
+    # Fork a /btw side conversation directly from the archived parent (no
+    # exclude_entry_ids -> fork_session copies the compressed archive verbatim).
+    child_sid = fork_session(
+        tmp_path,
+        arch_sid,
+        side=SideSnapshot(require_approval=False, cut_entry_id="ans-1"),
+    )
+    child_dir = tmp_path / "sessions" / child_sid
+    assert not (child_dir / TRANSCRIPT_FILENAME).exists()
+
+    refresh_calls: list[str] = []
+    original_refresh = ti.start_refresh
+
+    def _recording_refresh(root: Path, session_id: str) -> tuple[asyncio.Task[Any], bool]:
+        refresh_calls.append(session_id)
+        return original_refresh(root, session_id)
+
+    monkeypatch.setattr(ti, "start_refresh", _recording_refresh)
+
+    app, pool = _build_app(tmp_path)
+
+    # 1. Real ASGI SSE open on the archived session followed by repeated
+    #    /history?condensed=1&journal_order=1 reads (simulating client polling).
+    frames: list[dict[str, Any]] = []
+    got_snapshot = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def _receive() -> dict[str, Any]:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif message["type"] == "http.response.body":
+            for raw_line in message.get("body", b"").splitlines():
+                if raw_line.startswith(b"data: "):
+                    frame = json.loads(raw_line[6:].decode("utf-8"))
+                    frames.append(frame)
+                    if frame.get("type") == "snapshot":
+                        got_snapshot.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/v1/desktop/sessions/{arch_sid}/events",
+        "raw_path": f"/v1/desktop/sessions/{arch_sid}/events".encode("ascii"),
+        "query_string": b"open_frame=1&condensed=1&display_mode=by-turn&journal_order=1",
+        "headers": [(b"authorization", f"Bearer {TOKEN}".encode("ascii"))],
+        "client": ("127.0.0.1", 0),
+        "server": ("test", 80),
+    }
+    sse_task = asyncio.create_task(app(scope, _receive, _send))
+    try:
+        await asyncio.wait_for(got_snapshot.wait(), timeout=10.0)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for _ in range(2):
+                follow = await client.get(
+                    f"/v1/desktop/sessions/{arch_sid}/history",
+                    params={"condensed": 1, "journal_order": 1},
+                    headers=AUTH,
+                )
+                assert follow.status_code == 200
+                body = follow.json()["result"]
+                assert body["condensed_state"] == "streaming"
+                assert body["journal_order_state"] == "unavailable"
+                assert body["entries"]
+                assert body["collapsed_segments"]
+            no_order = await client.get(
+                f"/v1/desktop/sessions/{arch_sid}/history",
+                params={"condensed": 1, "journal_order": 0},
+                headers=AUTH,
+            )
+            assert no_order.status_code == 200
+            assert "journal_order_state" not in no_order.json()["result"]
+        await asyncio.sleep(0.05)
+        arch_bridge = pool.bridges.get(arch_sid)
+        assert arch_bridge is not None
+        assert arch_bridge._order_correction is None
+        assert arch_bridge._order_pending == {}
+    finally:
+        disconnected.set()
+        try:
+            await asyncio.wait_for(sse_task, timeout=2.0)
+        except (TimeoutError, asyncio.CancelledError):
+            sse_task.cancel()
+            try:
+                await sse_task
+            except asyncio.CancelledError:
+                pass
+
+    snap_frames = [f for f in frames if f.get("type") == "snapshot"]
+    assert len(snap_frames) == 1
+    snap_hist = snap_frames[0]["payload"]["history"]
+    assert snap_hist["condensed_state"] == "streaming"
+    assert snap_hist["journal_order_state"] == "unavailable"
+    assert snap_hist["entries"]
+    assert snap_hist["collapsed_segments"]
+    order_events = [
+        f
+        for f in frames
+        if f.get("type") == "event" and f.get("payload", {}).get("type") == JOURNAL_ORDER_EVENT
+    ]
+    assert order_events == []
+
+    # 2. Freshly forked /btw side conversation of the archived parent:
+    #    identical unavailable contract, zero correction / reconcile / refresh.
+    async with pool.session(child_sid, read=True, allow_draft=True) as child_bridge:
+        sub = child_bridge.subscribe(journal_order=True)
+        try:
+            for _ in range(2):
+                res = await child_bridge.history(condensed=True, journal_order=True)
+                assert res["condensed_state"] == "streaming"
+                assert res["journal_order_state"] == "unavailable"
+                assert res["entries"]
+                assert res["collapsed_segments"]
+            await asyncio.sleep(0.05)
+            assert child_bridge._order_correction is None
+            assert child_bridge._order_pending == {}
+            assert sub.queue.empty()
+        finally:
+            child_bridge.subscribers.pop(sub.id, None)
+
+    assert refresh_calls == []
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_condensed_fire_and_forget_refresh_retrieves_task_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fire-and-forget index warming uses arm_refresh so a failed refresh task
+    does not log 'Task exception was never retrieved' at GC."""
+    import gc
+
+    sid = "c0de0000001a"
+    _make_dense_journal(tmp_path, sid, turns=1, tools_per_turn=1)
+
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    previous_handler = loop.get_exception_handler()
+
+    def _capture_exception(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        unhandled.append(context)
+
+    def _failing_start_refresh(_root: Path, _session_id: str) -> tuple[asyncio.Task[Any], bool]:
+        async def _boom() -> None:
+            raise RuntimeError("synthetic condensed refresh failure")
+
+        return asyncio.create_task(_boom()), True
+
+    monkeypatch.setattr(ti, "start_refresh", _failing_start_refresh)
+    loop.set_exception_handler(_capture_exception)
+    _, pool = _build_app(tmp_path)
+    try:
+        async with pool.session(sid, read=True, allow_draft=True) as bridge:
+            res = await bridge.history(condensed=True, journal_order=False)
+            assert res["condensed_state"] == "streaming"
+        await asyncio.sleep(0.05)
+        gc.collect()
+        assert unhandled == []
+    finally:
+        loop.set_exception_handler(previous_handler)
+        await pool.close()

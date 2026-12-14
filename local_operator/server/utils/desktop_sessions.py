@@ -5713,10 +5713,12 @@ class DesktopSessionBridge:
             if result.journal_missing_ids is not None:
                 answer["journal_missing_ids"] = result.journal_missing_ids
             if state == "building":
-                if result.source_absent:
-                    # A draft session with no transcript yet has no index to
-                    # build; match raw ``history()`` by skipping correction so
-                    # an empty open cannot loop on ``reconcile: True``.
+                if result.source_absent or result.source_is_plain is False:
+                    # A draft session with no transcript yet or a compressed
+                    # archive (no plain ``transcript.jsonl`` on disk) cannot be
+                    # indexed by ``transcript_index``; match raw ``history()``
+                    # by skipping correction so opening one cannot loop on
+                    # ``reconcile: True``.
                     answer["journal_order_state"] = "unavailable"
                 else:
                     # Cold condensed pages arrive without ``journal_seq`` on
@@ -5741,13 +5743,20 @@ class DesktopSessionBridge:
                         source=result.source_signature,
                         extra_ids=extra_ids,
                     )
-        # Warm the index when the reader requested a refresh and no
-        # ``_order_correction`` flight already owns it (e.g. ``journal_order``
-        # is False, an append-prefix hybrid already answered ``ready``, or an
-        # overflow cleared ``_order_pending`` and asked the client to
-        # reconcile).
-        if result.needs_index_refresh and not scheduled_correction and not self._closing:
-            transcript_index.start_refresh(self.root, self.session_id)
+        # Warm the index when the reader requested a refresh on a plain journal
+        # and no ``_order_correction`` flight already owns it (e.g.
+        # ``journal_order`` is False, an append-prefix hybrid already answered
+        # ``ready``, or an overflow cleared ``_order_pending`` and asked the
+        # client to reconcile). ``arm_refresh`` attaches a done callback so a
+        # failed fire-and-forget refresh never logs ``Task exception was never
+        # retrieved`` at GC.
+        if (
+            result.needs_index_refresh
+            and result.source_is_plain is not False
+            and not scheduled_correction
+            and not self._closing
+        ):
+            transcript_index.arm_refresh(self.root, self.session_id)
         if result.inline_ui is not None:
             answer["inline_ui"] = result.inline_ui
         return answer
