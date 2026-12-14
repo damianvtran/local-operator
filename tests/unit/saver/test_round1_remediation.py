@@ -983,6 +983,7 @@ async def test_r3_the_flush_ceiling_is_judged_over_the_rows_the_sweep_sees() -> 
             return None
 
         _saver_frontier = Session._saver_frontier
+        _elided_only_read_text_anchor_indices = Session._elided_only_read_text_anchor_indices
         _sweep_stale_outputs = Session._sweep_stale_outputs
 
     history = [
