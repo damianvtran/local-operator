@@ -229,10 +229,16 @@ async def test_plugins_shelf_is_fixed_read_only_metadata(app_env) -> None:
             "docs_url",
         }
         assert row["kind"] == ("builtin" if row["setup_action"].startswith("native_") else "mcp")
-        assert row["description"] and not row["installed"] and not row["enabled"]
+        assert row["description"] and row["description"] == row["description"].strip()
+        assert len(row["description"]) <= 90 and row["description"].endswith(".")
+        assert "\n" not in row["description"] and "\r" not in row["description"]
+        assert not row["installed"] and not row["enabled"]
         assert row["server_name"] is None
         if row["kind"] == "mcp":
             assert row["docs_url"].startswith("https://")
+    assert _plugin(response, "minerva")["description"] == (
+        "Compliance operating system for AML and fraud risk detection and prevention."
+    )
     assert _data(await app_env.client.get(PLUGINS, params={"cwd": "~"})) == _data(response)
     assert not app_env.config.exists()
     assert (await app_env.client.get(PLUGINS, headers={"Authorization": ""})).status_code == 401
