@@ -46,6 +46,7 @@ from typing import (
     Protocol,
     TypeGuard,
     cast,
+    runtime_checkable,
 )
 from weakref import ReferenceType, ref
 
@@ -4157,6 +4158,22 @@ class NoticeFn(Protocol):
     """
 
     def __call__(self, body: str, kind: NoticeKind = "info") -> None: ...
+
+
+@runtime_checkable
+class _SessionControlOwner(Protocol):
+    """Optional even on local owners: older hosts can run loops without agent controls."""
+
+    def set_session_control(
+        self,
+        *,
+        available: Callable[[], bool],
+        loop_revision: Callable[[], object],
+        loop: Callable[
+            [str, str | None, int | None, Callable[[], Awaitable[bool]]], dict[str, Any]
+        ],
+        notify: Callable[[], None],
+    ) -> None: ...
 
 
 class _QueuedPrompt(NamedTuple):
@@ -52806,8 +52823,14 @@ class OperatorApp(App[None]):
                 and owns_the_session(session)
             )
 
-        bind = getattr(session, "set_session_control", None)
-        if not callable(bind) or not available():
+        # Capability is not authority. Never even probe a follower for a writer hook.
+        if not available():
+            return
+        owner = session if isinstance(session, _SessionControlOwner) else None
+        if owner is None:
+            return
+        bind = owner.set_session_control
+        if not callable(bind):
             return
 
         def notify() -> None:
@@ -53127,10 +53150,15 @@ class OperatorApp(App[None]):
             kwargs["_loop_iteration"] = True
         await cast(Callable[..., Awaitable[None]], complete)(prompt, **kwargs)
 
-    @staticmethod
-    def _loop_goal_identity(session: Any) -> tuple[str, str]:
+    def _loop_goal_identity(self, session: Any) -> tuple[str, str]:
         # Re-arming the same words is a new goal; marking done keeps its token.
-        return getattr(session, "goal_token", ""), getattr(session, "goal_status", "")
+        record = self._goal_record_for(session)
+        return (record.goal_token, record.goal_status) if record is not None else ("", "")
+
+    def _loop_goal_serial(self, session: Any) -> int | None:
+        # Recheck ownership across the verdict await, even without a standing goal.
+        record = self._goal_record_for(session)
+        return record.goal_turn_serial if record is not None else None
 
     def _loop_can_continue(
         self, source: SessionInteraction, session: Any, identity: tuple[str, str]
@@ -53699,14 +53727,14 @@ class OperatorApp(App[None]):
                 # take seconds; without this the surface looks frozen between
                 # `loop N` and `loop N+1` while it is in fact spending tokens on
                 # the verdict. Cleared once the verdict is in hand (below).
-                serial = getattr(session, "goal_turn_serial", None)
+                serial = self._loop_goal_serial(session)
                 self._publish_loop(source, status="judging", completed=completed)
                 achieved, reason = await self._judge_goal(session, goal)
                 if self._is_current(source):
                     self._retire_turn_band(session)
                 if not self._loop_can_continue(source, session, identity):
                     break
-                if getattr(session, "goal_turn_serial", None) != serial:
+                if self._loop_goal_serial(session) != serial:
                     self._stop_loop(source)
                     break
                 if achieved is True:

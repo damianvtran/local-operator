@@ -324,9 +324,6 @@ _OWNER_ONLY_CAPABILITY_PROBES = frozenset(
         "preflight_usage",
         "refresh_frontend_usage",
         "routing_settings",
-        # Only a local owner can grant its agent control of the live judge and
-        # loop. A viewer receives published state, never a second driver.
-        "set_session_control",
         # The naming errand's Tier-1 fit check: an OWNER-only provider seam,
         # composed by the session factory over the shared classification
         # service (``session.naming.title_fit_check``). A viewer never names —

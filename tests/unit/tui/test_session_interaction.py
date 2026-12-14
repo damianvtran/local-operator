@@ -110,6 +110,8 @@ async def test_owner_tools_reserve_one_loop_then_stop_from_inside_its_iteration(
         panel = await _open_card(pilot, app, session)
         await session.prompt("Set a goal to verify staging; loop three times, stop if down.")
         assert panel.record[0] == session.goal == "Verify staging"
+        assert app._loop_goal_identity(session) == (session.goal_token, "active")
+        assert app._loop_goal_serial(session) == session.goal_turn_serial
         assert session.frontend_state.loop == {
             "status": "running",
             "completed": 0,
@@ -274,14 +276,18 @@ async def test_attached_loop_routes_even_with_legacy_or_empty_capabilities():
         frontend_state: FrontendSessionState
         runtime_locality = "this-machine"
 
-        def set_session_control(self, **callbacks):
-            pytest.fail("a viewer cannot become a second loop driver")
+        @property
+        def set_session_control(self):
+            pytest.fail("a viewer must not even be probed for a writer hook")
 
         async def route_shared_slash(self, command, args, images=()):
             routed.append((command, args))
             return {"kind": "noop"}
 
     viewer = Viewer()
+    # The fake has the entire owner's record surface. Its presence cannot
+    # authorize a loop to use that record instead of routing to the writer.
+    viewer.arm_goal("not the owner's record")
     viewer.frontend_state = FrontendSessionState(
         session_id=viewer.session_id,
         epoch="owner",
@@ -292,6 +298,8 @@ async def test_attached_loop_routes_even_with_legacy_or_empty_capabilities():
     app = OperatorApp(lambda: _factory(viewer))
     async with app.run_test(size=(100, 30)) as pilot:
         await wait_for_adoption(app, pilot)
+        assert app._loop_goal_identity(viewer) == ("", "")
+        assert app._loop_goal_serial(viewer) is None
         app._run_slash_command("/loop inspect staging")
         await pilot.pause()
         viewer.frontend_state = viewer.frontend_state.model_copy(update={"slash_capabilities": []})
