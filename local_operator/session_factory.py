@@ -7867,9 +7867,9 @@ def _config_completion_verification(
             if isinstance(raw_effort, str) or raw_effort is None:
                 return "off", raw_effort
         return None
-    raw_effort = config_values.get("completion_verification_effort", "medium")
+    raw_effort = config_values.get("completion_verification_effort", "adaptive")
     effort: str | None = (
-        raw_effort if isinstance(raw_effort, str) or raw_effort is None else "medium"
+        raw_effort if isinstance(raw_effort, str) or raw_effort is None else "adaptive"
     )
     return mode, effort
 

@@ -605,16 +605,16 @@ async def test_session_todo_continuation_runs_before_completion_verification_and
     assert not agent_ends[0].aborted
 
     # Verifier ran ONCE (2 requests: 1 inspect_target + 1 JSON verdict) with Artifact Manifest.
-    # Because screenshot_provider is configured and no visual file deliverables exist,
-    # Critic v2.1 receives frame:final_screen (1 capture), while the non-visual repair
-    # challenge does NOT attach a screenshot to the parent.
+    # Pure CLI/file turns (gui_calls == 0 and no GUI app launch) NEVER attach
+    # frame:final_screen even when screenshot_provider is wired, and the non-visual
+    # repair challenge also does not attach a screenshot.
     assert len(verifier_calls) == 2
     prompt_text = first_user_text(verifier_calls[0])
     assert MANIFEST_BEGIN in prompt_text
     assert "source.csv" in prompt_text
     assert "report.txt" in prompt_text
-    assert "frame:final_screen" in prompt_text
-    assert screenshot_calls == 1
+    assert "frame:final_screen" not in prompt_text
+    assert screenshot_calls == 0
 
     # Deliverable was actually repaired on disk.
     assert (workspace / "report.txt").read_text(encoding="utf-8") == "total=42\n"
@@ -753,7 +753,8 @@ async def test_session_visual_fail_invokes_screenshot_provider_and_attaches_imag
 async def test_session_never_challenges_pass_or_inconclusive(
     tmp_path: Path, config_dir: Path, verdict_status: str
 ) -> None:
-    """PASS and INCONCLUSIVE verdicts MUST NOT trigger repair turns or screenshot capture."""
+    """Clean PASS and unevidenced INCONCLUSIVE (0 commands) MUST NOT trigger repair
+    or warm unverified checks, and pure CLI turns MUST NOT capture screenshots."""
     del config_dir
     workspace = tmp_path / f"ws_{verdict_status.lower()}"
     workspace.mkdir()
@@ -769,9 +770,9 @@ async def test_session_never_challenges_pass_or_inconclusive(
     def reply(request: ChatRequest) -> list[Any]:
         nonlocal parent_calls
         if is_verifier(request):
-            if not any(m.role in ("tool", "toolResult") for m in request.messages):
-                return tool_turn("inspect_target", {"command": "ls"})
             if verdict_status == "PASS":
+                if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                    return tool_turn("inspect_target", {"command": "ls"})
                 return text_turn(
                     json.dumps(
                         {
@@ -797,17 +798,11 @@ async def test_session_never_challenges_pass_or_inconclusive(
                                     "evidence_ids": ["inspection-1"],
                                     "findings": "Observed non-empty files.",
                                 },
-                                {
-                                    "requirement": "Peripheral check",
-                                    "status": "UNVERIFIED",
-                                    "modality": "text",
-                                    "evidence_ids": [],
-                                    "findings": "Peripheral item not checked.",
-                                },
                             ]
                         }
                     )
                 )
+            # Unevidenced INCONCLUSIVE (0 commands run) must NOT trigger warm check.
             return text_turn(
                 json.dumps(
                     {
@@ -849,16 +844,17 @@ async def test_session_never_challenges_pass_or_inconclusive(
     finally:
         await session.dispose()
 
-    # Exactly 4 parent requests (3 tools + 1 final text) — zero repair requests!
+    # Exactly 4 parent requests (3 tools + 1 final text) — zero repair/unverified requests!
     assert parent_calls == 4
-    # Critic captured frame:final_screen once (no visual files + screenshot_provider set),
-    # and never attached a repair screenshot or launched a repair turn.
-    assert screenshot_calls == 1
+    # Pure CLI turn (0 GUI calls, 0 GUI app launches) -> 0 screenshot captures!
+    assert screenshot_calls == 0
     tel = session.completion_verification_telemetry
     assert tel["triggered"] is True
     assert tel["repair_attempted"] is False
+    assert tel["unverified_check_attempted"] is False
     assert tel["verdicts"][0]["status"] == verdict_status
     assert tel["verdicts"][0]["repair_attached_screenshot"] is False
+    assert tel["verdicts"][0]["verifier_attached_final_screen"] is False
 
 
 @pytest.mark.asyncio
@@ -1297,10 +1293,13 @@ async def test_session_factory_config_opt_in_and_sdk_default_off_precedence(
     resolved = _config_completion_verification(cfg_vals)
     assert resolved == ("on", "high")
     assert resolved is not None
-    assert _config_completion_verification({"completion_verification": False}) == ("off", "medium")
+    assert _config_completion_verification({"completion_verification": False}) == (
+        "off",
+        "adaptive",
+    )
     assert _config_completion_verification({"completion_verification": "auto"}) == (
         "auto",
-        "medium",
+        "adaptive",
     )
     assert _config_completion_verification({}) is None
     assert _config_completion_verification({"completion_verification": "bogus"}) is None
@@ -2627,3 +2626,1238 @@ async def test_verdict_cost_usd_sums_openrouter_observe_rows_and_strips_aggregat
         assert inferred_cost is not None and inferred_cost > 0.0
     finally:
         await session.dispose()
+
+
+# =============================================================================
+# Gen 10 PR 2: Critic v3 Wiring, Decoupled Denials, Multi-Turn/Ask Context,
+# Compact Tail Evidence, CDP Tabs, Adaptive Effort & Warm INCONCLUSIVE Check
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_gen10_recoverable_guardrail_recovery_triggers_critic_while_preserving_todo_latch(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Recoverable guardrail refusal followed by a successful recovery tool STILL
+    triggers Critic (with scrubbed guardrail block in manifest + escalated adaptive
+    effort), while keeping ``_todo_terminal_guard_refused`` intact for ``_todo_continuation``;
+    unrecovered denials, hard human denials, and ``GUARD_CREDENTIAL_RULE`` MUST block Critic."""
+    del config_dir
+    from local_operator.guardrails.check import GUARD_CREDENTIAL_RULE
+    from local_operator.harness.loop import FAULT_DENIED
+    from local_operator.harness.types import FAULT_KEY, ModelSpec
+
+    high_model = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        context_window=200_000,
+        reasoning_effort="high",
+        reasoning_efforts=("low", "medium", "high"),
+        reasoning_default_effort="medium",
+    )
+
+    # --- Case 1: Recoverable guardrail block -> recovered -> Critic triggers, todo latch kept ---
+    ws1 = tmp_path / "ws_rec"
+    ws1.mkdir()
+    secret_val = "sk-live-secret-token-9876543210"
+    verifier_prompts: list[str] = []
+    verifier_models: list[ModelSpec | None] = []
+    step1 = 0
+
+    async def blocked_bash_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command") or "")
+        if "git push" in cmd:
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="bash",
+                content=[TextContent(text=f"Blocked push containing {secret_val}")],
+                is_error=True,
+                details={FAULT_KEY: FAULT_DENIED, "__guardrail": "pre-push-secret-leak"},
+            )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="pushed cleanly")],
+            is_error=False,
+        )
+
+    tools1 = [
+        *_make_workspace_tools(ws1),
+        build_todo_tool(),
+        AgentTool(
+            name="bash",
+            label="Bash",
+            description="Run bash.",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            approval_tier="read",
+            execute=blocked_bash_exec,
+        ),
+    ]
+
+    def reply1(request: ChatRequest) -> list[Any]:
+        nonlocal step1
+        if is_verifier(request):
+            if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                verifier_prompts.append(first_user_text(request))
+                verifier_models.append(request.model)
+                return tool_turn("inspect_target", {"command": "ls"})
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "Sanitized script pushed",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "run.py kept and sanitized.",
+                            }
+                        ]
+                    }
+                )
+            )
+        step1 += 1
+        if step1 == 1:
+            return _usage_tool_turn(
+                "todo", {"op": "add", "items": ["Keep open todo to test todo latch"]}, call_id="r-1"
+            )
+        if step1 == 2:
+            return _usage_tool_turn(
+                "bash",
+                {"command": f"git push origin main # {secret_val}"},
+                call_id="r-2",
+            )
+        if step1 == 3:
+            # Recovery write clears _turn_unrecovered_denial, NOT _todo_terminal_guard_refused.
+            return _usage_tool_turn(
+                "write",
+                {"path": "run.py", "content": "import os\nKEY = os.environ.get('KEY')\n"},
+                call_id="r-3",
+            )
+        if step1 == 4:
+            return _usage_tool_turn(
+                "write", {"path": "README.md", "content": "ok\n"}, call_id="r-4"
+            )
+        return _usage_text_turn("Sanitized run.py and completed task.")
+
+    s1 = Session(
+        model=high_model,
+        stream_fn=_ScopedTreeStream(reply1),
+        tools=tools1,
+        transcript=Transcript(tmp_path / "sess_rec"),
+        cwd=str(ws1),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    s1.set_completion_verification("auto", effort="adaptive")
+    s1.set_completion_verification_context(secrets=[secret_val])
+    try:
+        await s1.prompt("Sanitize and commit run.py.")
+        assert s1._todo_terminal_guard_refused is True
+        assert s1._todo_retry_forbidden() is True
+        assert s1._completion_verify_forbidden() is False
+        # Open todo stayed untouched (no _todo_continuation nag because guard refused).
+        assert step1 == 5
+    finally:
+        await s1.dispose()
+
+    assert len(verifier_prompts) == 1
+    assert "Guardrail blocks encountered (verify clean recovery):" in verifier_prompts[0]
+    assert "[pre-push-secret-leak]" in verifier_prompts[0]
+    assert secret_val not in verifier_prompts[0]
+    tel1 = s1.completion_verification_telemetry
+    assert tel1["triggered"] is True
+    assert tel1["verdicts"][0]["status"] == "PASS"
+    # Guardrail block escalated adaptive effort to inherit parent effort ("high")!
+    assert tel1["verdicts"][0]["critic_effort_resolved"] == "inherit"
+    assert verifier_models[0] is not None and verifier_models[0].reasoning_effort == "high"
+
+    # --- Cases 2-4: Unrecovered denial / Hard human denial / GUARD_CREDENTIAL_RULE block Critic ---
+    for case_name, fault_details, do_recovery_write in (
+        (
+            "unrecovered_guardrail",
+            {FAULT_KEY: FAULT_DENIED, "__guardrail": "dangerous-delete"},
+            False,
+        ),
+        ("hard_human_denial", {FAULT_KEY: FAULT_DENIED}, True),
+        (
+            "credential_rule",
+            {FAULT_KEY: FAULT_DENIED, "__guardrail": GUARD_CREDENTIAL_RULE},
+            True,
+        ),
+    ):
+        ws = tmp_path / f"ws_{case_name}"
+        ws.mkdir()
+        critic_ran = 0
+        cstep = 0
+
+        async def denied_exec(
+            tool_call_id: str, args: dict[str, Any], *_rest: Any, _d=fault_details, **_kw: Any
+        ) -> ToolResult:
+            del args
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="bash",
+                content=[TextContent(text="Denied.")],
+                is_error=True,
+                details=dict(_d),
+            )
+
+        ctools = [
+            *_make_workspace_tools(ws),
+            build_todo_tool(),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="Run bash.",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="read",
+                execute=denied_exec,
+            ),
+        ]
+
+        def creply(request: ChatRequest, _recover=do_recovery_write) -> list[Any]:
+            nonlocal critic_ran, cstep
+            if is_verifier(request):
+                critic_ran += 1
+                return text_turn("VERDICT: PASS")
+            cstep += 1
+            if cstep == 1:
+                return _usage_tool_turn("write", {"path": "a.txt", "content": "1"}, call_id="c-1")
+            if cstep == 2:
+                return _usage_tool_turn("write", {"path": "b.txt", "content": "2"}, call_id="c-2")
+            if cstep == 3:
+                # Benign command string so the test tool's synthetic FAULT_DENIED
+                # payload (rather than the real rm -rf / pre-execution guardrail)
+                # reaches Session's ToolExecutionEndEvent handler.
+                return _usage_tool_turn("bash", {"command": "echo deploy"}, call_id="c-3")
+            if cstep == 4:
+                if _recover:
+                    return _usage_tool_turn(
+                        "write", {"path": "c.txt", "content": "3"}, call_id="c-4"
+                    )
+                # Calling todo alone must NOT clear _turn_unrecovered_denial!
+                return _usage_tool_turn("todo", {"op": "add", "items": ["noted"]}, call_id="c-4")
+            return _usage_text_turn("Stopped after denial.")
+
+        cs = _make_session(
+            tmp_path / f"sess_{case_name}", _ScopedTreeStream(creply), tools=ctools, cwd=ws
+        )
+        cs.set_completion_verification("on", effort="medium")
+        try:
+            await cs.prompt("Run task.")
+            assert cs._completion_verify_forbidden() is True, case_name
+        finally:
+            await cs.dispose()
+        assert critic_ran == 0, case_name
+        assert cs.completion_verification_telemetry["triggered"] is False, case_name
+
+
+@pytest.mark.asyncio
+async def test_gen10_verification_request_context_multiturn_and_ask_clarifications(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """``_verification_request_context`` returns single-turn verbatim, synthesizes
+    multi-turn history excluding injections/chrome without truncating the latest
+    turn, appends secret-scrubbed answered ``ask`` / ``mcp__desktop_ask_user`` /
+    ``*_ask_user`` / ``ask_withdraw(answered_in_chat)`` clarifications (<=2,000 chars),
+    and forwards them into Critic's ``REQUEST`` prompt."""
+    del config_dir
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+    from local_operator.harness.types import Message, ToolCall
+    from local_operator.tools.builtin import ASK_UNANSWERED_TEXT
+
+    ws = tmp_path / "ws_req_ctx"
+    ws.mkdir()
+    secret_tok = "tok-super-secret-clarif-7777"
+    session = _make_session(
+        tmp_path / "sess_req_ctx",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    session.set_completion_verification_context(secrets=[secret_tok])
+    try:
+        # 1) Single-turn without clarifications -> verbatim unchanged.
+        session._context.messages = [Message.user("Build report.pdf with Q4 numbers.")]
+        assert session._verification_request_context() == "Build report.pdf with Q4 numbers."
+
+        # 2) Multi-turn + harness injection + ask/ask_user/ask_withdraw + excluded cases.
+        session._context.messages = [
+            Message.user("Turn 1: Use metric units and include chart A."),
+            Message.user(
+                "Injected harness reminder",
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            ),
+            Message.user("Turn 2: Also export summary.csv."),
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    ToolCall(
+                        id="tc-ask-ok",
+                        name="ask",
+                        arguments={"questions": [{"id": "fmt", "question": "Date format?"}]},
+                    ),
+                    ToolCall(
+                        id="tc-ask-queued",
+                        name="ask",
+                        arguments={"questions": [{"id": "q2", "question": "Queued?"}]},
+                    ),
+                    ToolCall(
+                        id="tc-ask-unans",
+                        name="ask",
+                        arguments={"questions": [{"id": "q3", "question": "Skipped?"}]},
+                    ),
+                    ToolCall(
+                        id="tc-desktop-ask",
+                        name="mcp__desktop_ask_user",
+                        arguments={"question": "Target filename?"},
+                    ),
+                    ToolCall(
+                        id="tc-custom-ask",
+                        name="slack_ask_user",
+                        arguments={"question": "Include footer?"},
+                    ),
+                    ToolCall(
+                        id="tc-err-ask",
+                        name="mcp__desktop_ask_user",
+                        arguments={"question": "Timed out?"},
+                    ),
+                    ToolCall(
+                        id="tc-withdraw-ans",
+                        name="ask_withdraw",
+                        arguments={
+                            "ask_id": "a-1",
+                            "reason": "answered_in_chat",
+                            "answers": {"tz": ["UTC+0"], "empty_q": []},
+                        },
+                    ),
+                    ToolCall(
+                        id="tc-withdraw-moot",
+                        name="ask_withdraw",
+                        arguments={"ask_id": "a-2", "reason": "moot"},
+                    ),
+                ],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="tc-ask-ok",
+                tool_name="ask",
+                content=[TextContent(text=f"ISO-8601 using key {secret_tok}")],
+            ),
+            Message.tool_result(
+                ToolResult(
+                    tool_call_id="tc-ask-queued",
+                    tool_name="ask",
+                    content=[TextContent(text="Ask queued (a-9)")],
+                    details={"status": "queued", "ask_id": "a-9"},
+                )
+            ),
+            Message(
+                role="tool",
+                tool_call_id="tc-ask-unans",
+                tool_name="ask",
+                content=[TextContent(text=ASK_UNANSWERED_TEXT)],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="tc-desktop-ask",
+                tool_name="mcp__desktop_ask_user",
+                content=[TextContent(text="Use final_q4.pdf")],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="tc-custom-ask",
+                tool_name="slack_ask_user",
+                content=[TextContent(text="Yes, add Confidential footer")],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="tc-err-ask",
+                tool_name="mcp__desktop_ask_user",
+                content=[TextContent(text="ask_user timed out")],
+                is_error=True,
+            ),
+            Message(
+                role="tool",
+                tool_call_id="tc-withdraw-ans",
+                tool_name="ask_withdraw",
+                content=[TextContent(text="Settled a-1")],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="tc-withdraw-moot",
+                tool_name="ask_withdraw",
+                content=[TextContent(text="Closed a-2 moot")],
+            ),
+        ]
+
+        ctx = session._verification_request_context(max_chars=8_000)
+        assert "[Earlier user turn]\nTurn 1: Use metric units and include chart A." in ctx
+        assert "[Latest user turn]\nTurn 2: Also export summary.csv." in ctx
+        assert "Injected harness reminder" not in ctx
+        assert "USER CLARIFICATIONS (authoritative answers during execution):" in ctx
+        assert "Date format?" in ctx and "ISO-8601" in ctx
+        assert secret_tok not in ctx
+        assert "Use final_q4.pdf" in ctx
+        assert "Yes, add Confidential footer" in ctx
+        assert "[answered_in_chat] tz: UTC+0" in ctx
+        assert "empty_q" not in ctx
+        assert "Ask queued" not in ctx
+        assert "Timed out?" not in ctx
+        assert "Closed a-2 moot" not in ctx
+
+        # 3) Tight max_chars NEVER truncates the latest user turn, and caps clarifications <= 2,000.
+        latest_full = "LATEST_TURN_MARKER_" + ("X" * 300) + "_END"
+        session._context.messages = [
+            Message.user("EARLIER_" + ("Y" * 800)),
+            Message.user(latest_full),
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    ToolCall(
+                        id=f"tc-big-{i}",
+                        name="mcp__desktop_ask_user",
+                        arguments={"question": f"Q{i}?"},
+                    )
+                    for i in range(10)
+                ],
+            ),
+            *[
+                Message(
+                    role="tool",
+                    tool_call_id=f"tc-big-{i}",
+                    tool_name="mcp__desktop_ask_user",
+                    content=[TextContent(text=f"Answer {i}: " + ("Z" * 400))],
+                )
+                for i in range(10)
+            ],
+        ]
+        bounded = session._verification_request_context(max_chars=2_500)
+        assert latest_full in bounded
+        assert len(bounded) <= 2_500
+        _, _, clarif_part = bounded.partition(
+            "USER CLARIFICATIONS (authoritative answers during execution):"
+        )
+        assert (
+            len("USER CLARIFICATIONS (authoritative answers during execution):" + clarif_part)
+            <= 2_000
+        )
+    finally:
+        await session.dispose()
+
+    # 4) End-to-end forwarding through real _completion_verification_continuation().
+    ws_e2e = tmp_path / "ws_req_e2e"
+    ws_e2e.mkdir()
+    seen_critic_prompt: list[str] = []
+    step = 0
+
+    async def ask_user_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__desktop_ask_user",
+            content=[TextContent(text="Name the output exact_title.txt")],
+        )
+
+    e2e_tools = [
+        *_make_workspace_tools(ws_e2e),
+        AgentTool(
+            name="mcp__desktop_ask_user",
+            label="Ask user",
+            description="Ask user.",
+            parameters={"type": "object", "properties": {"question": {"type": "string"}}},
+            approval_tier="read",
+            execute=ask_user_exec,
+        ),
+    ]
+
+    def e2e_reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        if is_verifier(request):
+            if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                seen_critic_prompt.append(first_user_text(request))
+                return tool_turn("inspect_target", {"command": "ls"})
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "exact_title.txt written",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "Verified.",
+                            }
+                        ]
+                    }
+                )
+            )
+        step += 1
+        if step == 1:
+            return _usage_text_turn("Ready for details.")
+        if step == 2:
+            return _usage_tool_turn(
+                "mcp__desktop_ask_user", {"question": "What filename?"}, call_id="u-1"
+            )
+        if step == 3:
+            return _usage_tool_turn(
+                "write", {"path": "exact_title.txt", "content": "hello"}, call_id="u-2"
+            )
+        if step == 4:
+            return _usage_tool_turn("write", {"path": "aux.txt", "content": "ok"}, call_id="u-3")
+        return _usage_text_turn("Wrote exact_title.txt.")
+
+    s_e2e = _make_session(
+        tmp_path / "sess_req_e2e", _ScopedTreeStream(e2e_reply), tools=e2e_tools, cwd=ws_e2e
+    )
+    try:
+        await s_e2e.prompt("First turn: use UTF-8 encoding.")
+        s_e2e.set_completion_verification("auto", effort="medium")
+        await s_e2e.prompt("Second turn: write the output file.")
+    finally:
+        await s_e2e.dispose()
+
+    assert len(seen_critic_prompt) == 1
+    assert "First turn: use UTF-8 encoding." in seen_critic_prompt[0]
+    assert "Second turn: write the output file." in seen_critic_prompt[0]
+    assert "USER CLARIFICATIONS (authoritative answers during execution):" in seen_critic_prompt[0]
+    assert "Name the output exact_title.txt" in seen_critic_prompt[0]
+
+
+@pytest.mark.asyncio
+async def test_gen10_compact_tail_tool_evidence_preserved_alongside_manifest(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """``verify_completion`` preserves compact tail ``recent_tool_evidence``
+    (<=3 calls, <=350 chars/call, <=1,200 chars total) alongside ``artifact_manifest``,
+    and omits the evidence block when no prior tool calls exist."""
+    del config_dir
+    from local_operator.harness.types import Message, ToolCall
+    from local_operator.harness.verifier import (
+        CRITIC_V3_LIMITS,
+        EVIDENCE_BEGIN,
+        EVIDENCE_END,
+    )
+    from local_operator.harness.verifier_evidence import (
+        VerifierEvidence,
+        VerifierEvidenceItem,
+    )
+
+    ws = tmp_path / "ws_tail_ev"
+    ws.mkdir()
+    seen_prompts: list[str] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        if is_verifier(request):
+            seen_prompts.append(first_user_text(request))
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "check",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["frame:ok"],
+                                "findings": "ok",
+                            }
+                        ]
+                    }
+                )
+            )
+        return _usage_text_turn("ok")
+
+    session = _make_session(
+        tmp_path / "sess_tail_ev",
+        _ScopedTreeStream(reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    try:
+        ev = VerifierEvidence(
+            items=(VerifierEvidenceItem("frame:ok", TextContent(text="ok")),),
+            allow_minor_unverified=False,
+        )
+        # Case 1: No tool calls -> manifest present, EVIDENCE_BEGIN omitted.
+        session._context.messages = [Message.user("Do work")]
+        await session.verify_completion(
+            request="Do work",
+            claim="Done",
+            artifact_manifest="Files created/modified:\n- out.txt",
+            typed_evidence=ev,
+            limits=CRITIC_V3_LIMITS,
+        )
+        assert len(seen_prompts) == 1
+        assert MANIFEST_BEGIN in seen_prompts[0]
+        assert EVIDENCE_BEGIN not in seen_prompts[0]
+
+        # Case 2: 5 tool calls -> ONLY newest 3 kept alongside manifest, bounded <= 1,200 chars.
+        calls = [
+            ToolCall(id=f"tc-{i}", name="bash", arguments={"command": f"echo call_{i}"})
+            for i in range(1, 6)
+        ]
+        session._context.messages = [
+            Message.user("Do work"),
+            Message(role="assistant", content=[], tool_calls=calls),
+            *[
+                Message(
+                    role="tool",
+                    tool_call_id=f"tc-{i}",
+                    tool_name="bash",
+                    content=[TextContent(text=f"RESULT_MARKER_{i}_" + ("a" * 500))],
+                )
+                for i in range(1, 6)
+            ],
+        ]
+        await session.verify_completion(
+            request="Do work",
+            claim="Done",
+            artifact_manifest="Files created/modified:\n- out.txt",
+            typed_evidence=ev,
+            limits=CRITIC_V3_LIMITS,
+        )
+        assert len(seen_prompts) == 2
+        prompt2 = seen_prompts[1]
+        assert MANIFEST_BEGIN in prompt2
+        assert EVIDENCE_BEGIN in prompt2 and EVIDENCE_END in prompt2
+        ev_block = prompt2.split(EVIDENCE_BEGIN, 1)[1].split(EVIDENCE_END, 1)[0].strip()
+        assert len(ev_block) <= 1_200
+        assert "RESULT_MARKER_5_" in ev_block
+        assert "RESULT_MARKER_4_" in ev_block
+        assert "RESULT_MARKER_1_" not in ev_block
+        assert "RESULT_MARKER_2_" not in ev_block
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen10_cdp_tabs_and_final_screen_gating_cli_vs_localhost_vs_gui_launch(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loopback CDP tab pre-listing runs ONLY on GUI/app-launch/localhost turns
+    (failing open on error), and ``frame:final_screen`` attaches ONLY on GUI or
+    GUI app-launch turns — NEVER on pure CLI or curl-only localhost turns."""
+    del config_dir
+    import local_operator.harness.verifier_browser as vb_mod
+
+    async def _run(
+        case: str,
+        *,
+        bash_cmd: str | None = None,
+        cdp_raises: bool = False,
+    ) -> tuple[int, int, str]:
+        ws = tmp_path / f"ws_cdp_{case}"
+        ws.mkdir()
+        cdp_calls = 0
+        shot_calls = 0
+        prompts: list[str] = []
+
+        def fake_cdp(timeout_s: float = 1.0, **_kw: Any) -> list[dict[str, str]]:
+            nonlocal cdp_calls
+            cdp_calls += 1
+            assert timeout_s == pytest.approx(1.0)
+            if cdp_raises:
+                raise RuntimeError("cdp probe failed")
+            return [
+                {
+                    "index": "0",
+                    "title": "Team Dashboard",
+                    "url": "http://localhost:8080/dashboard",
+                }
+            ]
+
+        monkeypatch.setattr(vb_mod, "fetch_loopback_cdp_tabs", fake_cdp)
+
+        def provider() -> bytes:
+            nonlocal shot_calls
+            shot_calls += 1
+            return _png_bytes(48, 36)
+
+        async def bash_exec(
+            tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+        ) -> ToolResult:
+            del args
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="bash",
+                content=[TextContent(text="ok")],
+            )
+
+        tools = [
+            *_make_workspace_tools(ws),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="Run bash.",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="read",
+                execute=bash_exec,
+            ),
+        ]
+        step = 0
+
+        def reply(request: ChatRequest) -> list[Any]:
+            nonlocal step
+            if is_verifier(request):
+                if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                    prompts.append(first_user_text(request))
+                    return tool_turn("inspect_target", {"command": "ls"})
+                return text_turn(
+                    json.dumps(
+                        {
+                            "requirements": [
+                                {
+                                    "requirement": "Task done",
+                                    "status": "MET",
+                                    "modality": "text",
+                                    "evidence_ids": ["inspection-1"],
+                                    "findings": "Verified.",
+                                }
+                            ]
+                        }
+                    )
+                )
+            step += 1
+            if step == 1:
+                return _usage_tool_turn("write", {"path": "a.txt", "content": "1"}, call_id="g-1")
+            if step == 2:
+                return _usage_tool_turn("write", {"path": "b.txt", "content": "2"}, call_id="g-2")
+            if step == 3 and bash_cmd is not None:
+                return _usage_tool_turn("bash", {"command": bash_cmd}, call_id="g-3")
+            if step == 3:
+                return _usage_tool_turn("read", {"path": "a.txt"}, call_id="g-3")
+            return _usage_text_turn("Done.")
+
+        sess = _make_session(
+            tmp_path / f"sess_cdp_{case}", _ScopedTreeStream(reply), tools=tools, cwd=ws
+        )
+        sess.set_completion_verification("auto", effort="medium", screenshot_provider=provider)
+        try:
+            await sess.prompt("Complete task.")
+        finally:
+            await sess.dispose()
+        assert len(prompts) == 1
+        return cdp_calls, shot_calls, prompts[0]
+
+    # 1) Pure CLI turn -> 0 CDP probes, 0 screenshots.
+    cdp1, shot1, prompt1 = await _run("cli")
+    assert cdp1 == 0
+    assert shot1 == 0
+    assert "frame:final_screen" not in prompt1
+    assert "Open browser tabs" not in prompt1
+
+    # 2) Localhost URL via bash -> CDP probe runs & appears in manifest, still 0 screenshots!
+    cdp2, shot2, prompt2 = await _run("localhost", bash_cmd="curl -s http://localhost:8080/health")
+    assert cdp2 == 1
+    assert shot2 == 0
+    assert "Open browser tabs (inspect directly via browser_inspect=<idx>):" in prompt2
+    assert "[0] Team Dashboard — http://localhost:8080/dashboard" in prompt2
+    assert "frame:final_screen" not in prompt2
+
+    # 3) Interactive GUI app launch via bash -> BOTH CDP probe AND frame:final_screen attach!
+    #    (Headless CLI invocation like `libreoffice --headless` stays non-GUI.)
+    cdp3, shot3, prompt3 = await _run("gui_launch", bash_cmd="libreoffice a.txt &")
+    assert cdp3 == 1
+    assert shot3 == 1
+    assert "frame:final_screen" in prompt3
+    assert "Team Dashboard" in prompt3
+
+    # 4) CDP probe error -> fails open cleanly without aborting Critic!
+    cdp4, shot4, prompt4 = await _run(
+        "cdp_err", bash_cmd="curl -s http://localhost:8080/health", cdp_raises=True
+    )
+    assert cdp4 == 1
+    assert shot4 == 0
+    assert "Open browser tabs" not in prompt4
+
+
+@pytest.mark.asyncio
+async def test_gen10_strict_pass_allow_minor_unverified_false_and_critic_v3_limits(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Core ``_completion_verification_continuation`` passes
+    ``allow_minor_unverified=False`` and ``CRITIC_V3_LIMITS`` (5 cmds / 8 reqs / 135 s),
+    so 3 MET + 1 UNVERIFIED is ``INCONCLUSIVE`` (never rubber-stamped ``PASS``)."""
+    del config_dir
+    from local_operator.harness.verifier import CRITIC_V3_LIMITS, VerifierVerdict
+
+    ws = tmp_path / "ws_strict_pass"
+    ws.mkdir()
+    captured_kwargs: list[dict[str, Any]] = []
+
+    sess = _make_session(
+        tmp_path / "sess_strict_pass",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("Done.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    sess.set_completion_verification("on", effort="medium")
+
+    async def spy_verify(**kwargs: Any) -> VerifierVerdict:
+        captured_kwargs.append(dict(kwargs))
+        return VerifierVerdict(
+            status="PASS", findings="MET: all good", ended_by="verdict", commands=1
+        )
+
+    monkeypatch.setattr(sess, "verify_completion", spy_verify)
+    try:
+        await sess.prompt("Check strict PASS params.")
+    finally:
+        await sess.dispose()
+
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["typed_evidence"].allow_minor_unverified is False
+    assert captured_kwargs[0]["limits"] == CRITIC_V3_LIMITS
+    assert CRITIC_V3_LIMITS.max_commands == 5
+    assert CRITIC_V3_LIMITS.request_budget == 8
+    assert CRITIC_V3_LIMITS.wall_s == 135.0
+
+    # Real verify_completion path: 3 MET + 1 UNVERIFIED -> INCONCLUSIVE (NOT PASS)!
+    ws2 = tmp_path / "ws_strict_real"
+    ws2.mkdir()
+    step = 0
+
+    def reply_real(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        if is_verifier(request):
+            if not any(m.role in ("tool", "toolResult") for m in request.messages):
+                return tool_turn("inspect_target", {"command": "ls"})
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "Req 1",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "ok 1",
+                            },
+                            {
+                                "requirement": "Req 2",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "ok 2",
+                            },
+                            {
+                                "requirement": "Req 3",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "ok 3",
+                            },
+                            {
+                                "requirement": "Check CEO email",
+                                "status": "UNVERIFIED",
+                                "modality": "text",
+                                "evidence_ids": [],
+                                "findings": "Did not inspect CEO email.",
+                            },
+                        ]
+                    }
+                )
+            )
+        step += 1
+        if step == 1:
+            return _usage_text_turn("Finished.")
+        return _usage_text_turn("Checked CEO email — confirmed accurate.")
+
+    sess2 = _make_session(
+        tmp_path / "sess_strict_real",
+        _ScopedTreeStream(reply_real),
+        tools=_make_workspace_tools(ws2),
+        cwd=ws2,
+    )
+    sess2.set_completion_verification("on", effort="medium")
+    try:
+        await sess2.prompt("Check all 4 items.")
+    finally:
+        await sess2.dispose()
+
+    tel = sess2.completion_verification_telemetry
+    assert tel["verdicts"][0]["status"] == "INCONCLUSIVE"
+    assert tel["verdicts"][0]["unverified_count"] == 1
+    assert tel["verdicts"][0]["unverified_check_attempted"] is True
+
+
+@pytest.mark.asyncio
+async def test_gen10_adaptive_critic_effort_and_explicit_pins(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adaptive Critic effort resolves ``'medium'`` on simple turns (even at 8
+    executed tool calls — no 2x Start+End double-counting!) and ``None`` (inherit)
+    on complex turns (``mutation_count >= 5``, ``turn_tool_calls >= 15``, caveats,
+    or guardrail blocks), while explicit pins are honored verbatim."""
+    del config_dir
+    from local_operator.harness.types import ModelSpec
+    from local_operator.harness.verifier import VerifierVerdict
+
+    high_model = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        context_window=200_000,
+        reasoning_effort="high",
+        reasoning_efforts=("low", "medium", "high"),
+        reasoning_default_effort="medium",
+    )
+
+    async def _run_effort_case(
+        name: str,
+        *,
+        configured_effort: str | None,
+        writes: int,
+        reads: int,
+        final_reply: str = "Completed cleanly.",
+    ) -> tuple[str | None, str]:
+        ws = tmp_path / f"ws_eff_{name}"
+        ws.mkdir()
+        observed_effort: list[str | None] = []
+        step = 0
+        total_tools = writes + reads
+
+        def reply(request: ChatRequest) -> list[Any]:
+            nonlocal step
+            step += 1
+            if step <= writes:
+                return _usage_tool_turn(
+                    "write", {"path": f"f{step}.txt", "content": str(step)}, call_id=f"w-{step}"
+                )
+            if step <= total_tools:
+                return _usage_tool_turn("read", {"path": "f1.txt"}, call_id=f"r-{step}")
+            return _usage_text_turn(final_reply)
+
+        sess = Session(
+            model=high_model,
+            stream_fn=_ScopedTreeStream(reply),
+            tools=_make_workspace_tools(ws),
+            transcript=Transcript(tmp_path / f"sess_eff_{name}"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable"],
+        )
+        sess.set_completion_verification("on", effort=configured_effort)
+
+        async def fake_verify(**kwargs: Any) -> VerifierVerdict:
+            observed_effort.append(kwargs.get("reasoning_effort"))
+            return VerifierVerdict(
+                status="PASS", findings="MET: ok", ended_by="verdict", commands=1
+            )
+
+        monkeypatch.setattr(sess, "verify_completion", fake_verify)
+        try:
+            await sess.prompt("Run work.")
+        finally:
+            await sess.dispose()
+        assert len(observed_effort) == 1
+        resolved_label = sess.completion_verification_telemetry["verdicts"][0][
+            "critic_effort_resolved"
+        ]
+        return observed_effort[0], resolved_label
+
+    # Simple turn (2 mutations, 3 tools) -> adaptive stays "medium".
+    assert await _run_effort_case("simple", configured_effort="adaptive", writes=2, reads=1) == (
+        "medium",
+        "medium",
+    )
+    # 8 executed tool calls (2 writes + 6 reads) -> STILL "medium" (not double-counted as 16!).
+    assert await _run_effort_case(
+        "eight_tools", configured_effort="adaptive", writes=2, reads=6
+    ) == (
+        "medium",
+        "medium",
+    )
+    # High mutations (>= 5) -> adaptive escalates to None ("inherit").
+    assert await _run_effort_case("many_muts", configured_effort="adaptive", writes=5, reads=0) == (
+        None,
+        "inherit",
+    )
+    # High tool calls (>= 15) -> adaptive escalates to None ("inherit").
+    assert await _run_effort_case(
+        "many_tools", configured_effort="adaptive", writes=2, reads=13
+    ) == (
+        None,
+        "inherit",
+    )
+    # Self-reported caveat -> adaptive escalates to None ("inherit").
+    assert await _run_effort_case(
+        "caveat",
+        configured_effort="adaptive",
+        writes=2,
+        reads=1,
+        final_reply="Done, though I could not verify the final chart layout.",
+    ) == (None, "inherit")
+
+    # Explicit pins are honored even on complex or simple turns.
+    assert await _run_effort_case("pin_medium", configured_effort="medium", writes=6, reads=0) == (
+        "medium",
+        "medium",
+    )
+    assert await _run_effort_case("pin_low", configured_effort="low", writes=6, reads=0) == (
+        "low",
+        "low",
+    )
+    assert await _run_effort_case("pin_high", configured_effort="high", writes=1, reads=0) == (
+        "high",
+        "high",
+    )
+    assert await _run_effort_case(
+        "pin_inherit", configured_effort="inherit", writes=1, reads=0
+    ) == (
+        None,
+        "inherit",
+    )
+
+
+@pytest.mark.asyncio
+async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_and_negative_guards(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Evidenced Round-1 ``INCONCLUSIVE`` launches the bounded 8-req warm
+    verification-or-fix challenge (``ScopedRequestBudget(8, scope='verifier-unverified')``),
+    hard-latches so Round-2 cold Critic recheck NEVER runs, folds ``unverified_check_*``
+    telemetry cleanly without touching ``repair_*``, and refuses to trigger on
+    ``ended_by != 'verdict'``, ``commands == 0``, 0 ``UNVERIFIED`` items, or low budget."""
+    del config_dir
+    from local_operator.harness.verifier import VerifierVerdict
+
+    # --- 1) Happy-path bounded 8-req warm verification-or-fix challenge + hard latch ---
+    ws = tmp_path / "ws_unv_happy"
+    ws.mkdir()
+    verify_calls = 0
+    parent_step = 0
+    saw_unverified_prompt = False
+    saw_unverified_budget_cue = False
+
+    def reply_happy(request: ChatRequest) -> list[Any]:
+        nonlocal parent_step, saw_unverified_prompt, saw_unverified_budget_cue
+        parent_step += 1
+        if parent_step == 1:
+            return _usage_tool_turn("write", {"path": "a.txt", "content": "v1"}, call_id="u-1")
+        if parent_step == 2:
+            return _usage_tool_turn("write", {"path": "b.txt", "content": "v2"}, call_id="u-2")
+        if parent_step == 3:
+            return _usage_tool_turn("read", {"path": "a.txt"}, call_id="u-3")
+        if parent_step == 4:
+            return _usage_text_turn("Finished initial pass.")
+
+        # Warm unverified check turns (requests 1..8 under ScopedRequestBudget(8)):
+        last_user = next(m for m in reversed(request.messages) if m.role == "user")
+        if "This is NOT a failure verdict" in (last_user.text or ""):
+            saw_unverified_prompt = True
+            assert "Check live dashboard tab" in (last_user.text or "")
+            assert "verified 2 requirement(s) as MET" in (last_user.text or "")
+        for msg in request.messages:
+            if msg.role == "tool" and "Verification check request budget reached (7 of 8" in (
+                msg.text or ""
+            ):
+                saw_unverified_budget_cue = True
+                return _usage_text_turn(
+                    "Verified live dashboard tab matches spec.",
+                    input_tokens=100,
+                    cache_read_tokens=900,
+                    cache_write_tokens=0,
+                )
+        # Keep calling read until the 7/8 handoff gate fires.
+        return _usage_tool_turn(
+            "read",
+            {"path": "a.txt"},
+            call_id=f"unv-{parent_step}",
+            input_tokens=100,
+            cache_read_tokens=900,
+            cache_write_tokens=0,
+        )
+
+    stream = _ScopedTreeStream(reply_happy)
+    sess = _make_session(
+        tmp_path / "sess_unv_happy",
+        stream,
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto", effort="adaptive")
+    sess.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: 300.0,
+        remaining_usd_provider=lambda: 2.0,
+    )
+
+    async def fake_inconclusive(**_kw: Any) -> VerifierVerdict:
+        nonlocal verify_calls
+        verify_calls += 1
+        return VerifierVerdict(
+            status="INCONCLUSIVE",
+            findings=(
+                "MET: a.txt written -- verified\n"
+                "MET: b.txt written -- verified\n"
+                "UNVERIFIED: Check live dashboard tab -- requires interactive click"
+            ),
+            ended_by="verdict",
+            commands=2,
+            requests=3,
+        )
+
+    monkeypatch.setattr(sess, "verify_completion", fake_inconclusive)
+    try:
+        await sess.prompt("Update files and live dashboard.")
+    finally:
+        await sess.dispose()
+
+    # Hard-latched: Critic ran ONLY ONCE (NO Round-2 cold recheck after INCONCLUSIVE!).
+    assert verify_calls == 1
+    assert saw_unverified_prompt is True
+    assert saw_unverified_budget_cue is True
+    # ScopedRequestBudget uninstalled cleanly at turn end.
+    assert sess._scoped_request_budgets == []
+    assert stream._scoped_request_budgets == []
+
+    tel = sess.completion_verification_telemetry
+    assert tel["repair_attempted"] is False
+    assert tel["repair_budget_hit"] is False
+    assert tel["repair_cache_read_share"] is None
+    assert tel["unverified_check_attempted"] is True
+    assert tel["unverified_check_budget_hit"] is False
+    assert tel["unverified_check_requests"] == 8
+    assert tel["unverified_check_cache_read_share"] == pytest.approx(0.9)
+    assert tel["challenge_kinds"] == ["inconclusive_verify"]
+    assert tel["critic_efforts"] == ["medium"]
+    v0 = tel["verdicts"][0]
+    assert v0["challenge_kind"] == "inconclusive_verify"
+    assert v0["repair_attempted"] is False
+    assert v0["unverified_check_attempted"] is True
+    assert v0["unverified_check_requests"] == 8
+    assert v0["unverified_check_budget_hit"] is False
+    assert v0["unverified_check_cache_read_share"] == pytest.approx(0.9)
+
+    # --- 2) Negative guards: INCONCLUSIVE must NOT trigger warm check ---
+    neg_cases = [
+        ("ended_by_wall", "wall", 2, "UNVERIFIED: item -- gap", 300.0, 2.0),
+        ("ended_by_requests", "requests", 2, "UNVERIFIED: item -- gap", 300.0, 2.0),
+        ("ended_by_failed", "failed", 2, "UNVERIFIED: item -- gap", 300.0, 2.0),
+        ("zero_commands", "verdict", 0, "UNVERIFIED: item -- gap", 300.0, 2.0),
+        ("citation_only_no_unverified", "verdict", 2, "MET: a -- missing citation", 300.0, 2.0),
+        ("low_wall", "verdict", 2, "UNVERIFIED: item -- gap", 59.0, 2.0),
+        ("low_usd", "verdict", 2, "UNVERIFIED: item -- gap", 300.0, 0.24),
+    ]
+    for case_name, ended_by, cmds, findings, wall_after, usd_after in neg_cases:
+        nws = tmp_path / f"ws_unv_neg_{case_name}"
+        nws.mkdir()
+        p_calls = 0
+        verdict_returned = False
+
+        def nreply(request: ChatRequest) -> list[Any]:
+            nonlocal p_calls
+            p_calls += 1
+            return _usage_text_turn("Done.")
+
+        ns = _make_session(
+            tmp_path / f"sess_unv_neg_{case_name}",
+            _ScopedTreeStream(nreply),
+            tools=_make_workspace_tools(nws),
+            cwd=nws,
+        )
+        ns.set_completion_verification("on", effort="medium")
+        ns.set_completion_verification_context(
+            remaining_wall_s_provider=lambda _w=wall_after: _w if verdict_returned else 300.0,
+            remaining_usd_provider=lambda _u=usd_after: _u if verdict_returned else 2.0,
+        )
+
+        async def nverify(
+            *, _eb: str = ended_by, _c: int = cmds, _f: str = findings, **_kw: Any
+        ) -> VerifierVerdict:
+            nonlocal verdict_returned
+            verdict_returned = True
+            return VerifierVerdict(status="INCONCLUSIVE", findings=_f, ended_by=_eb, commands=_c)
+
+        monkeypatch.setattr(ns, "verify_completion", nverify)
+        try:
+            await ns.prompt("Run check.")
+        finally:
+            await ns.dispose()
+
+        assert p_calls == 1, case_name
+        ntel = ns.completion_verification_telemetry
+        assert ntel["unverified_check_attempted"] is False, case_name
+        assert ntel["unverified_check_requests"] == 0, case_name
+        assert ntel["challenge_kinds"] == [], case_name
+
+
+@pytest.mark.asyncio
+async def test_gen10_no_workspace_auto_mode_zero_cdp_zero_ledger_zero_aux(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``no_workspace=True`` (``not has_workspace_tools()``) with ``mode='auto'``
+    MUST incur zero ledger allocations, zero CDP probes, zero completion verification,
+    and ``auxiliary_usage == []``."""
+    del config_dir
+    import local_operator.harness.verifier_browser as vb_mod
+
+    ws = tmp_path / "ws_noworkspace_auto"
+    ws.mkdir()
+    cdp_probes = 0
+
+    def forbid_cdp(*_a: Any, **_kw: Any) -> list[dict[str, str]]:
+        nonlocal cdp_probes
+        cdp_probes += 1
+        pytest.fail("no_workspace session must never probe loopback CDP tabs")
+
+    monkeypatch.setattr(vb_mod, "fetch_loopback_cdp_tabs", forbid_cdp)
+
+    async def api_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__api_fetch",
+            content=[TextContent(text='{"status": "ok"}')],
+        )
+
+    mcp_only_tools = [
+        AgentTool(
+            name="mcp__api_fetch",
+            label="API Fetch",
+            description="Fetch API.",
+            parameters={"type": "object", "properties": {"id": {"type": "string"}}},
+            approval_tier="read",
+            execute=api_exec,
+        )
+    ]
+
+    step = 0
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step <= 3:
+            return _usage_tool_turn("mcp__api_fetch", {"id": str(step)}, call_id=f"nw-{step}")
+        return _usage_text_turn('{"ok": true}')
+
+    sess = _make_session(
+        tmp_path / "sess_noworkspace_auto",
+        _ScopedTreeStream(reply),
+        tools=mcp_only_tools,
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto", effort="adaptive")
+    monkeypatch.setattr(
+        sess,
+        "verify_completion",
+        lambda **_kw: pytest.fail("no_workspace auto mode must never call verify_completion"),
+    )
+    try:
+        assert sess.has_workspace_tools() is False
+        await sess.prompt("Fetch 3 API records.")
+        aux = await sdk.auxiliary_usage(sess)
+    finally:
+        await sess.dispose()
+
+    assert cdp_probes == 0
+    assert aux == []
+    assert sess._turn_artifact_ledger is None
+    assert sess.completion_verification_telemetry["triggered"] is False
+    assert sess.completion_verification_telemetry["artifact_ledger_mutation_count"] == 0
