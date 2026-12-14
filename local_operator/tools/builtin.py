@@ -101,6 +101,7 @@ from local_operator.harness.intent import (
     current_wire_intent_uncut,
     sanitize_uncut,
 )
+from local_operator.harness.jobs import AsyncJobManager, BashScopeReceipt
 from local_operator.harness.redaction import report_shape_hits
 from local_operator.harness.secret_sinks import refusal_text as _secret_sink_refusal
 from local_operator.harness.secret_sinks import scan_command as _scan_secret_sinks
@@ -212,6 +213,7 @@ from local_operator.tools import (
     diff_archive,
     group_reaper,
     query_budget,
+    scoped_bash,
     search_guard,
     shell_env,
     sleep_guard,
@@ -3418,11 +3420,16 @@ class BashParams(BaseModel):
     background: bool = Field(
         default=False,
         description=(
-            "Start the command and return a job id immediately instead of "
-            "waiting. Use for long work (builds, training, terraform apply, "
-            "pipeline polling); follow it with jobs(op='peek') to read new "
-            "output as it arrives, and jobs(op='cancel') to stop it. 'timeout' "
-            "still bounds the run."
+            "Long work: return a job id now. jobs(op='peek') reads output; "
+            "jobs(op='cancel') stops it. Timeout applies."
+        ),
+    )
+    scoped: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "QA (macOS/Linux, background=true): hold group past shell exit until timeout or "
+            "jobs(op='cancel', job_id=<full id>). No setsid/set -m."
         ),
     )
     # Terse on purpose, like every field here: the schema rides every request.
@@ -5405,6 +5412,25 @@ async def execute_bash(
             details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
         )
 
+    receipt = None
+    if params.scoped:
+        if (
+            args.get("background") is not True
+            or context is None
+            or not isinstance(context.jobs, AsyncJobManager)
+            or not context.session_id.strip()
+            or os.name != "posix"
+            or sys.platform not in {"linux", "darwin"}
+            or detached_popen_kwargs().get("start_new_session") is not True
+        ):
+            return _error(
+                tool_call_id,
+                "bash",
+                "scoped=true needs background=true and a session with native jobs on macOS/Linux",
+                details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
+            )
+        receipt = BashScopeReceipt(context.session_id)
+
     # Unbounded-search interception: a recursive grep/find from the repository
     # root walks vendored and generated trees that cannot hold the answer.
     # Measured: one such call took 41 s in a repo whose root carries a 5 GB
@@ -5778,6 +5804,17 @@ async def execute_bash(
     # the kernel can. Decided here, after every refusal and the lease, so the
     # FINAL argv (sandbox/namespace wrappers included) runs inside the scope.
     scope_limits, bash_scope = await _plan_bash_scope(heavy_class, memory_budget)
+    if receipt is not None and scope_limits is not None:
+        # Never replace a planned kernel memory limit with userspace sampling.
+        if heavy_slot is not None:
+            heavy_slot.release()
+        return _error(
+            tool_call_id,
+            "bash",
+            "scoped=true is incompatible with this command's systemd scope",
+            details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
+        )
+    service: scoped_bash.Lease | None = None
 
     async def _spawn(
         argv: Sequence[str], spawn_env: Mapping[str, str], report_fd: int | None = None
@@ -5789,22 +5826,25 @@ async def execute_bash(
             options["pass_fds"] = (*options.get("pass_fds", ()), report_fd)
         # In flight until recorded (QA Q3, PR #3987): see ``spawned.spawning``.
         with guard_spawned.spawning():
-            spawned = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=cwd,
-                env=dict(spawn_env),
-                # Detachment is platform-specific and `start_new_session=True`,
-                # which this used to pass unconditionally, is SILENTLY IGNORED on
-                # Windows (subprocess documents it "(POSIX only)" and names the
-                # Windows parameter `unused_start_new_session`) — so a Ctrl-C in
-                # the operator's console reached the command and a console close
-                # could take it down. procstate.detached_popen_kwargs() returns the
-                # kwargs that really detach on the host, and is exactly
-                # `start_new_session=True` on POSIX.
-                **options,
-            )
+            if service is not None:
+                spawned = await service.spawn(cwd, options)
+            else:
+                spawned = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=cwd,
+                    env=dict(spawn_env),
+                    # Detachment is platform-specific and `start_new_session=True`,
+                    # which this used to pass unconditionally, is SILENTLY IGNORED on
+                    # Windows (subprocess documents it "(POSIX only)" and names the
+                    # Windows parameter `unused_start_new_session`) — so a Ctrl-C in
+                    # the operator's console reached the command and a console close
+                    # could take it down. procstate.detached_popen_kwargs() returns the
+                    # kwargs that really detach on the host, and is exactly
+                    # `start_new_session=True` on POSIX.
+                    **options,
+                )
             # Which in-process session started this child (review m1, PR #3987):
             # subagents share the harness pid, so the delete guard needs this
             # runtime record to tell this session's shell from a sibling's.
@@ -6019,8 +6059,12 @@ async def execute_bash(
                         else {k: v for k, v in bash_scope.details().items() if v is not None}
                     ),
                 )
+        if receipt is not None:
+            service = scoped_bash.Lease(receipt)
         process = scoped if scoped is not None else await _spawn(shell_argv, env)
     except BaseException as exc:
+        if service is not None:
+            service.close()
         # Nothing was spawned, so the heavy slot must go back now; on success it
         # is released when the process exits (``_release_heavy_lease_on_exit``).
         if heavy_slot is not None:
@@ -6110,7 +6154,9 @@ async def execute_bash(
         heavy_slot.note_pgid(spawned_pgid if spawned_pgid is not None else process.pid)
     if heavy_slot is not None or (bash_scope is not None and bash_scope.contained == "scope"):
         _release_heavy_lease_on_exit(process, heavy_slot, bash_scope)
-    if spawned_pgid is not None:
+    # A service already has owner-death EOF. Never give the numeric reaper a
+    # second, potentially stale authority to act on a scope after it ends.
+    if spawned_pgid is not None and service is None:
         with contextlib.suppress(Exception):
             group_reaper.register_group(
                 spawned_pgid,
@@ -6152,7 +6198,7 @@ async def execute_bash(
         # no member remains (a zero-fork probe) and otherwise keeps it, with the
         # survivors recorded, for the session-end reap. Best-effort; a miss is
         # harmless.
-        if spawned_pgid is None:
+        if spawned_pgid is None or service is not None:
             return
         with contextlib.suppress(Exception):
             group_reaper.settle_group(spawned_pgid)
@@ -6291,6 +6337,9 @@ async def execute_bash(
         # call this, leaving the spawned tree alive with its pipes abandoned.
         # `contextlib.suppress(ProcessLookupError)` could not catch it. On
         # POSIX the call is exactly `killpg(getpgid(pid), SIGKILL)` as before.
+        if service is not None:
+            service.stop()
+            return
         terminate_process_tree(process.pid, force=True)
         # SIGKILL skips git's own cleanup of a `git worktree add` in flight,
         # stranding its "initializing" lock and a partial checkout. Do that
@@ -6603,13 +6652,29 @@ async def execute_bash(
                     bg_wait.cancel()
                     await asyncio.gather(bg_wait, return_exceptions=True)
                 transport = getattr(process, "_transport", None)
-                if transport is not None:
+                # asyncio transport.close() kills a still-running subprocess by
+                # PID. Never use that as a fallback for a missing acknowledgement.
+                if transport is not None and (service is None or process.returncode is not None):
                     transport.close()
                 # Clean group death: drop its ledger line (see _unregister_group).
                 _unregister_group()
 
             try:
-                while not bg_wait.done():
+                if service is not None:
+                    # Registration and ownership precede the only launch frame.
+                    # Include transfer in the existing wall-clock budget.
+                    try:
+                        async with asyncio.timeout_at(bg_deadline):
+                            await service.launch(shell_argv, env, spawn_options.get("pass_fds", ()))
+                    except TimeoutError:
+                        timed_out_bg = True
+                while not bg_wait.done() and not timed_out_bg:
+                    if service is not None:
+                        service.poll()
+                        if process.returncode is not None:
+                            # An escaped child may still hold inherited output
+                            # pipes. It is not a reason to wait for, or chase, it.
+                            break
                     if job_signal is not None and job_signal.aborted:
                         cancelled_bg = True
                         break
@@ -6667,10 +6732,18 @@ async def execute_bash(
                 # job row settles as cancelled rather than completed/failed.
                 await cleanup(kill=True)
                 raise
+            except Exception:
+                if service is not None:
+                    await cleanup(kill=True)
+                raise
             finally:
+                if service is not None:
+                    service.close(process.returncode)
                 if removal is not None:
                     removal.finish()
 
+            if receipt is not None and receipt.stop != "group signalled":
+                raise RuntimeError("scoped bash keeper lost; group teardown unverified")
             out, err = await asyncio.to_thread(
                 _decode_and_redact_streams, stdout_chunks, stderr_chunks, context
             )
@@ -6749,7 +6822,12 @@ async def execute_bash(
             # read (the same reason the stop is a result line and not a log entry).
             if query_advisory_bg is not None and not query_stopped_bg:
                 parts.append(query_advisory_bg)
-            parts.append(f"exit code: {code}")
+            if receipt is not None:
+                parts.append(f"scope: {receipt.stop}; keeper exit code: {code}")
+                if receipt.shell_exit is not None:
+                    parts.append(f"shell exit code: {receipt.shell_exit}")
+            else:
+                parts.append(f"exit code: {code}")
             if bash_scope is not None:
                 # The clamp / start-anomaly disclosures, one line each (S-1, S-4).
                 parts.extend(bash_scope.notes)
@@ -6767,6 +6845,10 @@ async def execute_bash(
             instant the runner starts, so the group is never killed twice.
             """
             _kill()
+            if service is not None:
+                # No runner entry => no launch frame. EOF releases the idle
+                # keeper even if the cancelling task is itself interrupted.
+                service.close()
             for reader in readers:
                 if not reader.done():
                     reader.cancel()
@@ -6789,9 +6871,13 @@ async def execute_bash(
                 # with a sink implementation, not before.
                 registrant_id=None,
                 on_cancel=_kill_unstarted,
+                **({"bash_scope": receipt} if receipt is not None else {}),
             )
         except Exception:  # noqa: BLE001 — no manager slot: kill, don't leak
-            _kill()
+            if service is not None:
+                _kill_unstarted()
+            else:
+                _kill()
             raise
         if removal is not None:
             removal.deferred = True
@@ -6813,7 +6899,11 @@ async def execute_bash(
             tool_call_id,
             "bash",
             f"job {bg_job_id}: {headline}\ncommand: {command}\n{partial}",
-            details={"job_id": bg_job_id, "backgrounded": True},
+            details={
+                "job_id": bg_job_id,
+                "backgrounded": True,
+                **({"scoped": True} if service else {}),
+            },
         )
 
     if params.background:
@@ -6840,6 +6930,25 @@ async def execute_bash(
                 "bash",
                 "background=true needs a job manager, which this session has "
                 "not attached; re-run without background.",
+            )
+        if service is not None:
+            if signal is not None and signal.aborted:
+                service.close()
+                wait_task.cancel()
+                if abort_waiter is not None:
+                    abort_waiter.cancel()
+                for reader in readers:
+                    reader.cancel()
+                return _error(
+                    tool_call_id,
+                    "bash",
+                    _scoped_start_abort_line(),
+                    details={FAULT_KEY: FAULT_ABORTED},
+                )
+            return _detach_to_job(
+                background_jobs,
+                "scoped group stays open after shell exit. Check jobs(op='peek'); "
+                "stop with jobs(op='cancel', job_id=<full id>) before timeout.",
             )
         return _detach_to_job(
             background_jobs,
@@ -7433,10 +7542,11 @@ def without_bash_background_schema(parameters: dict[str, Any]) -> dict[str, Any]
     if not isinstance(props, dict) or "background" not in props:
         return parameters
     updated = dict(parameters)
-    updated["properties"] = {key: value for key, value in props.items() if key != "background"}
+    hidden = {"background", "scoped"}
+    updated["properties"] = {key: value for key, value in props.items() if key not in hidden}
     required = parameters.get("required")
-    if isinstance(required, list) and "background" in required:
-        updated["required"] = [name for name in required if name != "background"]
+    if isinstance(required, list) and hidden.intersection(required):
+        updated["required"] = [name for name in required if name not in hidden]
     return updated
 
 
@@ -38991,6 +39101,11 @@ def _peek_job(
 
     status = job.status
     header = f"job {job.id} [{status}] seq={seq}"
+    scope = getattr(job, "_bash_scope", None)
+    if scope is not None:
+        header += " — scope open" if status == "running" else f" — scope: {scope.stop}"
+        if scope.shell_exit is not None:
+            header += f"; shell exited {scope.shell_exit}"
     if status != "running":
         # A settled job's full result is already on its way to the caller (or
         # readable through `wait`), so peek does not duplicate it; it says the
@@ -39044,6 +39159,9 @@ def _peek_job(
         "new_chars": len(text),
         "gap": gap,
     }
+    if scope is not None:
+        details["scoped"] = True
+        details["shell_exit"] = scope.shell_exit
     if collapsed_meta is not None:
         details["frames_elided"] = elided
         details["elided_chars"] = len(text) - len(frame)
@@ -39096,12 +39214,33 @@ async def execute_jobs(
         # there is no cross-session id to reach in the first place.
         comms = context.subagent_comms if context else None
         target = params.job_id
-        canonical_id, _err = _resolve_job_target(target, jobs, comms)
+        if (
+            params.op == "cancel"
+            and isinstance(jobs, AsyncJobManager)
+            and jobs.is_scoped_id(target.strip())
+        ):
+            # A retired scope id is not a label for another job. Do not let
+            # comms or label resolution turn a stale stop into a different one.
+            canonical_id = target.strip()
+        else:
+            canonical_id, _err = _resolve_job_target(target, jobs, comms)
         job = jobs.get(canonical_id) if canonical_id else None
         if job is None:
             return _error(tool_call_id, "jobs", f"unknown job {params.job_id}")
         effective_id = job.id
         if params.op == "cancel":
+            scope = getattr(job, "_bash_scope", None)
+            if scope is not None and (
+                args.get("job_id") != effective_id
+                or not isinstance(jobs, AsyncJobManager)
+                or context is None
+                or context.session_id != scope.session_id
+            ):
+                # No label, alias, stripped string or first item of a list. Those
+                # conveniences are still available for ordinary jobs and peeks.
+                return _error(
+                    tool_call_id, "jobs", "scoped cancel requires this session's full job id"
+                )
             # Attribute a stop issued through the tool, but ONLY when this call will
             # actually stop something:
             #   * a bash/eval row has no comms record, so a stamp would invent an
@@ -39144,6 +39283,14 @@ async def execute_jobs(
                     "jobs",
                     f"job {effective_id} was not cancelled (status: {job.status})",
                     details={"job_id": effective_id, "status": job.status, "cancelled": False},
+                )
+            if scope is not None:
+                result = _error if scope.stop == "unverified" else _text
+                return result(
+                    tool_call_id,
+                    "jobs",
+                    f"cancelled job {effective_id}; scope: {scope.stop}",
+                    details={"job_id": effective_id, "cancelled": True, "scope_stop": scope.stop},
                 )
             return _text(
                 tool_call_id,

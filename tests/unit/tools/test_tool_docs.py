@@ -386,7 +386,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # 295 -> 308 (highlights deliverables, #3392): the new ``deliver`` parameter
     # ("Files to show.") -- re-measured via this test's own print; bash is the only
     # entry that moved. eval carries no pin (context budget; see supplements.pins).
-    "bash": 308,
+    # 308 -> 318: scoped QA jobs, offset by terser background guidance.
+    # Measured with render_tool_doc/count_text_tokens on build_real_tools.
+    "bash": 318,
     # NEW (H5d, Team Bridge): the ``bridge`` doc — take-up's hash rule, the
     # claim lifecycle, and why "decide" is not an op. First measured at 572
     # tokens DELIBERATELY in the canonical (hermetic, tiktoken-exact) arm; every
