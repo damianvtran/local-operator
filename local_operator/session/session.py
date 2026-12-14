@@ -35195,6 +35195,7 @@ class Session:
         result_text: str,
     ) -> str:
         """Extract a compact, secret-scrubbed target summary for a guardrail block."""
+        from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
         from local_operator.redaction_shapes import scrub_secrets
 
         raw_hint = ""
@@ -35222,8 +35223,11 @@ class Session:
                     break
         summary = f"{tool_name}: {raw_hint}" if raw_hint else str(tool_name or "")
         collapsed = " ".join(summary.split())
-        # Scrub before slicing so a secret straddling the 160-char boundary never leaks.
-        scrubbed = scrub_secrets(collapsed, self._verification_secrets())
+        secrets = self._verification_secrets()
+        # Scrub embedded URLs (userinfo / auth query params) AND secrets BEFORE
+        # slicing so sensitive query tokens straddling char 160 never leak.
+        url_scrubbed = ExecutionArtifactLedger._scrub_embedded_urls(collapsed, secrets)
+        scrubbed = scrub_secrets(url_scrubbed, secrets)
         return scrubbed[:160].strip()
 
     def _record_completion_repair_turn_usage(self, usage: Any) -> None:
@@ -35454,9 +35458,15 @@ class Session:
                 isinstance(message, CustomMessage)
                 and message.custom_type == ASK_RESPONSE_MESSAGE_TYPE
                 and isinstance(message.details, Mapping)
-                and str(message.details.get("status") or "").strip().lower() == "answered"
+                and str(message.details.get("status") or "").strip().lower() in ("answered", "late")
             ):
-                resp_text = str(getattr(message, "text", "") or "").strip()
+                # ``AskQueue._response_message()`` writes the rendered answer
+                # into ``details["text"]`` (``CustomMessage`` has no ``.text``
+                # attribute and ``content`` holds image blocks when present).
+                raw_detail_text = message.details.get("text")
+                resp_text = raw_detail_text.strip() if isinstance(raw_detail_text, str) else ""
+                if not resp_text:
+                    resp_text = str(getattr(message, "text", "") or "").strip()
                 raw_content = getattr(message, "content", None)
                 if not resp_text and isinstance(raw_content, str):
                     resp_text = raw_content.strip()
@@ -36006,7 +36016,15 @@ class Session:
         has_gui_app_launch = bool(getattr(ledger, "has_gui_app_launch", False))
         has_localhost_url = bool(getattr(ledger, "has_localhost_url", False))
         open_tabs: list[dict[str, str]] = []
-        if gui_calls > 0 or has_gui_app_launch or has_localhost_url:
+        # Gate CDP tab pre-listing on ``has_workspace and self._cwd`` (matching
+        # ``build_local_verifier_inspector`` below) so no-workspace sessions in
+        # ``mode="on"`` never probe loopback CDP or advertise ``browser_inspect``
+        # when no inspector host tool is attached.
+        if (
+            has_workspace
+            and bool(self._cwd)
+            and (gui_calls > 0 or has_gui_app_launch or has_localhost_url)
+        ):
             from local_operator.harness.verifier_browser import fetch_loopback_cdp_tabs
 
             try:

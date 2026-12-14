@@ -2444,6 +2444,18 @@ async def run_guest_worker(
                         secrets=secrets,
                         deadline=time.monotonic() + round_wall_s,
                     )
+                    legacy_verifier_effort = config.verifier_reasoning_effort
+                    if legacy_verifier_effort == "adaptive":
+                        from local_operator.harness.verifier import (
+                            should_escalate_critic_effort,
+                        )
+
+                        escalate_legacy = should_escalate_critic_effort(
+                            mutation_count=len(touched_paths),
+                            turn_tool_calls=executed_tool_calls,
+                            caveats=bool(detect_self_reported_caveats(final_text)),
+                        )
+                        legacy_verifier_effort = None if escalate_legacy else "medium"
                     # Host-inspector-only surface withdraws local tools
                     # (``verifier_ceiling``), so set ``local_tool_allowance=0``
                     # instead of padding the request cap for unavailable tools.
@@ -2459,7 +2471,7 @@ async def run_guest_worker(
                                 local_tool_allowance=0,
                                 wall_s=round_wall_s,
                             ),
-                            reasoning_effort=config.verifier_reasoning_effort,
+                            reasoning_effort=legacy_verifier_effort,
                         ),
                         timeout_s=round_wall_s + wall_abort_grace_s,
                     )
@@ -2707,6 +2719,20 @@ async def run_guest_worker(
                     if isinstance(row.get("unverified_check_requests"), int)
                     and not isinstance(row.get("unverified_check_requests"), bool)
                 )
+            raw_unverified_share = core_cv_telemetry.get("unverified_check_cache_read_share")
+            if raw_unverified_share is None:
+                for row in reversed(core_verdicts):
+                    if row.get("unverified_check_attempted"):
+                        candidate_share = row.get("unverified_check_cache_read_share")
+                        if candidate_share is not None:
+                            raw_unverified_share = candidate_share
+                            break
+            core_unverified_check_cache_read_share = (
+                float(raw_unverified_share)
+                if isinstance(raw_unverified_share, (int, float))
+                and not isinstance(raw_unverified_share, bool)
+                else None
+            )
             raw_challenge_kinds = core_cv_telemetry.get("challenge_kinds")
             if isinstance(raw_challenge_kinds, Sequence) and not isinstance(
                 raw_challenge_kinds, (str, bytes)
@@ -2771,6 +2797,9 @@ async def run_guest_worker(
                 ),
                 "completion_verification_unverified_check_requests": (
                     core_unverified_check_requests
+                ),
+                "completion_verification_unverified_check_cache_read_share": (
+                    core_unverified_check_cache_read_share
                 ),
                 "completion_verification_challenge_kinds": core_challenge_kinds,
                 "completion_verification_critic_efforts": core_critic_efforts,

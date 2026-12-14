@@ -3861,3 +3861,208 @@ async def test_gen10_no_workspace_auto_mode_zero_cdp_zero_ledger_zero_aux(
     assert sess._turn_artifact_ledger is None
     assert sess.completion_verification_telemetry["triggered"] is False
     assert sess.completion_verification_telemetry["artifact_ledger_mutation_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gen10_wave1_major1_real_ask_queue_response_messages_answered_late_declined(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Wave 1 MAJOR-1 regression: real ``AskQueue._response_message()`` rows put
+    rendered text in ``details['text']`` (not ``.text``/``content``) and use
+    ``status='late'`` for late replies; ``answered`` + ``late`` MUST surface
+    (secret-scrubbed) in ``_verification_request_context()`` while ``declined``
+    MUST be excluded."""
+    from local_operator.asks.queue import AskQueue
+    from local_operator.harness.types import Message
+
+    ws = tmp_path / "ws_ask_resp"
+    ws.mkdir()
+    secret_val = "sk-ask-resp-secret-424242"
+    session = _make_session(
+        tmp_path / "sess_ask_resp",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    session.set_completion_verification_context(secrets=[secret_val])
+    try:
+        queue = AskQueue(
+            session,
+            config_dir=config_dir,
+            session_id=session.session_id,
+            cwd=str(ws),
+        )
+        answered_row = queue._response_message(
+            {
+                "ask_id": "a-ans1",
+                "status": "answered",
+                "questions": [{"id": "fmt", "question": "Output format?"}],
+                "answers": {"fmt": [f"Use CSV with token {secret_val}"]},
+                "answered_at": 1_700_000_001.0,
+            }
+        )
+        late_row = queue._response_message(
+            {
+                "ask_id": "a-late2",
+                "status": "late",
+                "questions": [{"id": "region", "question": "Target region?"}],
+                "answers": {"region": ["ca-central-1"]},
+                "answered_at": 1_700_000_002.0,
+            }
+        )
+        declined_row = queue._response_message(
+            {
+                "ask_id": "a-dec3",
+                "status": "declined",
+                "questions": [{"id": "opt", "question": "Optional extra?"}],
+                "answers": {},
+                "answered_at": 1_700_000_003.0,
+            }
+        )
+        # Sanity-check real AskQueue row contract: text lives in details["text"].
+        assert not hasattr(answered_row, "text")
+        assert isinstance(answered_row.details, dict)
+        assert "Use CSV" in str(answered_row.details.get("text") or "")
+
+        session._context.messages = [
+            Message.user("Generate the regional export."),
+            answered_row,
+            late_row,
+            declined_row,
+        ]
+        ctx = session._verification_request_context(max_chars=8_000)
+        assert "USER CLARIFICATIONS (authoritative answers during execution):" in ctx
+        assert "Use CSV" in ctx
+        assert secret_val not in ctx
+        assert "ca-central-1" in ctx
+        assert "Optional extra?" not in ctx
+        assert "a-dec3" not in ctx
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen10_wave1_major2_no_workspace_mode_on_never_probes_cdp_or_advertises_tabs(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-2 regression: when ``has_workspace_tools()`` is ``False`` (or
+    ``cwd`` is unset), even ``mode='on'`` after a loopback ``web_fetch`` MUST NOT
+    call ``fetch_loopback_cdp_tabs`` or advertise ``browser_inspect`` in the
+    manifest."""
+    del config_dir
+    import local_operator.harness.verifier_browser as vb_mod
+
+    cdp_calls = 0
+
+    def forbid_cdp(*_a: Any, **_kw: Any) -> list[dict[str, str]]:
+        nonlocal cdp_calls
+        cdp_calls += 1
+        pytest.fail("no-workspace / no-cwd session must never probe loopback CDP")
+
+    monkeypatch.setattr(vb_mod, "fetch_loopback_cdp_tabs", forbid_cdp)
+
+    seen_manifest_prompts: list[str] = []
+
+    async def web_fetch_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="web_fetch",
+            content=[TextContent(text="ok")],
+        )
+
+    web_fetch_tool = AgentTool(
+        name="web_fetch",
+        label="Web Fetch",
+        description="Fetch URL.",
+        parameters={"type": "object", "properties": {"url": {"type": "string"}}},
+        approval_tier="read",
+        execute=web_fetch_exec,
+    )
+
+    step = 0
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        if is_verifier(request):
+            seen_manifest_prompts.append(first_user_text(request))
+            return text_turn(
+                json.dumps(
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "Health checked",
+                                "status": "UNVERIFIED",
+                                "modality": "text",
+                                "evidence_ids": [],
+                                "findings": "No workspace inspector.",
+                            }
+                        ]
+                    }
+                )
+            )
+        step += 1
+        if step == 1:
+            return _usage_tool_turn(
+                "web_fetch",
+                {"url": "http://127.0.0.1:8080/health"},
+                call_id="wf-1",
+            )
+        return _usage_text_turn("Checked health endpoint.")
+
+    sess = Session(
+        model=MODEL,
+        stream_fn=_ScopedTreeStream(reply),
+        tools=[web_fetch_tool],
+        transcript=Transcript(tmp_path / "sess_noworkspace_on"),
+        cwd="",
+        system_blocks_provider=lambda: ["stable"],
+    )
+    sess.set_completion_verification("on", effort="medium")
+    try:
+        assert sess.has_workspace_tools() is False
+        await sess.prompt("Check http://127.0.0.1:8080/health.")
+    finally:
+        await sess.dispose()
+
+    assert cdp_calls == 0
+    assert len(seen_manifest_prompts) >= 1
+    for prompt_text in seen_manifest_prompts:
+        assert "Open browser tabs" not in prompt_text
+        assert "browser_inspect=" not in prompt_text
+
+
+@pytest.mark.asyncio
+async def test_gen10_wave1_minor3_guardrail_target_summary_scrubs_urls_before_160_slice(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Wave 1 MINOR-3 regression: ``_guardrail_block_target_summary`` scrubs
+    embedded URL userinfo and auth query params BEFORE slicing to 160 chars so a
+    token straddling char 160 never leaks a plaintext prefix."""
+    del config_dir
+    ws = tmp_path / "ws_url_scrub"
+    ws.mkdir()
+    sess = _make_session(
+        tmp_path / "sess_url_scrub",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    try:
+        # Place ?token=... right around char 150-185 so naive [:160] before URL
+        # scrubbing would split the query param and leak a plaintext prefix.
+        padding = "a" * 110
+        cmd = (
+            f"curl https://alice:topsecretpass@api.example.com/{padding}"
+            "?token=tok_boundary_leak_99887766&mode=read"
+        )
+        summary = sess._guardrail_block_target_summary("bash", {"command": cmd}, "")
+        assert len(summary) <= 160
+        assert "topsecretpass" not in summary
+        assert "tok_boundary" not in summary
+        assert "99887766" not in summary
+        assert "api.example.com" in summary
+    finally:
+        await sess.dispose()
