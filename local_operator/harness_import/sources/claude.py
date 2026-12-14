@@ -44,6 +44,11 @@ from local_operator.harness_import.sources.claude_project_memory import (
     project_component,
     read_project_memory,
 )
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
+)
 from local_operator.harness_import.types import (
     Availability,
     ClaudeProjectPin,
@@ -103,6 +108,32 @@ def _plain_text(record: dict[str, Any]) -> str:
         if block.get("type") == "text" and isinstance(block.get("text"), str):
             out.append(block["text"])
     return "\n".join(out)
+
+
+def _collect_titles(info: dict[str, Any], record: dict[str, Any]) -> None:
+    titles = info["titles"]
+    kind = record.get("type")
+    if kind == "custom-title" and isinstance(record.get("customTitle"), str):
+        titles["custom"] = record["customTitle"]
+    elif kind == "ai-title" and isinstance(record.get("aiTitle"), str):
+        titles["ai"] = record["aiTitle"]
+    elif (
+        kind == "user"
+        and not titles.get("topic")
+        and not (_is_meta(record) or _is_sidechain(record) or _is_boundary(record))
+        and json_object(record.get("message")).get("role", "user") == "user"
+        and not any(block.get("type") == "tool_result" for block in _blocks(record))
+    ):
+        if heading := topic_title(_plain_text(record), info["session_id"] or ""):
+            titles["topic"] = heading
+
+
+def _scan_title(scan: dict[str, Any], sid: str) -> str | None:
+    # Merged sessions can obtain their native name from a different file.
+    for key in ("custom", "ai", "topic"):
+        if title := usable_title(scan["titles"].get(key), sid):
+            return title
+    return None
 
 
 def _warm_files(root: Path, cancelled: threading.Event) -> Iterator[tuple[Path, int]]:
@@ -256,10 +287,7 @@ def _browse_summarize(
                 info["created"] = ts if not info["created"] else min(info["created"], ts)
                 info["updated"] = max(info["updated"], ts)
             kind = record.get("type")
-            if kind == "custom-title" and isinstance(record.get("customTitle"), str):
-                info["titles"]["custom"] = record["customTitle"]
-            elif kind == "ai-title" and isinstance(record.get("aiTitle"), str):
-                info["titles"]["ai"] = record["aiTitle"]
+            _collect_titles(info, record)
             if kind in ("user", "assistant") and not _is_meta(record) and not _is_sidechain(record):
                 if isinstance(record.get("cwd"), str) and not info["cwd"]:
                     info["cwd"] = record["cwd"]
@@ -304,10 +332,7 @@ def _summarize(
             info["created"] = ts if not info["created"] else min(info["created"], ts)
             info["updated"] = max(info["updated"], ts)
         kind = record.get("type")
-        if kind == "custom-title" and isinstance(record.get("customTitle"), str):
-            info["titles"]["custom"] = record["customTitle"]
-        elif kind == "ai-title" and isinstance(record.get("aiTitle"), str):
-            info["titles"]["ai"] = record["aiTitle"]
+        _collect_titles(info, record)
         if kind in ("user", "assistant") and not _is_meta(record) and not _is_sidechain(record):
             info["messages"] += _record_cost(record)
             if isinstance(record.get("cwd"), str) and not info["cwd"]:
@@ -450,7 +475,7 @@ def _peek_session_id(path: Path) -> str | None:
 
 class ClaudeAdapter(SourceAdapter):
     source = "claude"
-    label = "Claude Code"
+    label = SOURCE_LABELS["claude"]
 
     def __init__(self) -> None:
         self._browse_lock = threading.Lock()
@@ -814,7 +839,7 @@ class ClaudeAdapter(SourceAdapter):
                     alternates = jg["alternates"]
                     job = jg["job"]
                     primary = alternates[0] if alternates else root
-                    title = scan["titles"].get("custom") or scan["titles"].get("ai")
+                    title = _scan_title(scan, sid)
                     emitted_rows.append(
                         ClaudeSession(
                             source="claude",
@@ -891,7 +916,7 @@ class ClaudeAdapter(SourceAdapter):
                             merged["titles"] = {**jscan["titles"], **merged["titles"]}
                             merged["cwd"] = merged["cwd"] or jscan["cwd"]
                             merged["model"] = merged["model"] or jscan["model"]
-                        title = merged["titles"].get("custom") or merged["titles"].get("ai")
+                        title = _scan_title(merged, sid)
                         emitted_rows.append(
                             ClaudeSession(
                                 source="claude",
@@ -1141,7 +1166,7 @@ class ClaudeAdapter(SourceAdapter):
             canonical = group["canonical"]
             alternates = group["alternates"]
             job = group["job"]
-            title = scan["titles"].get("custom") or scan["titles"].get("ai")
+            title = _scan_title(scan, sid)
             primary = canonical or (alternates[0] if alternates else root)
             other_paths = [p for p in alternates if p != primary]
             rows.append(
@@ -1298,7 +1323,7 @@ class ClaudeAdapter(SourceAdapter):
             canonical = group["canonical"]
             alternates = group["alternates"]
             job = group["job"]
-            title = scan["titles"].get("custom") or scan["titles"].get("ai")
+            title = _scan_title(scan, sid)
             primary = canonical or (alternates[0] if alternates else root)
             other_paths = [p for p in alternates if p != primary]
             rows.append(

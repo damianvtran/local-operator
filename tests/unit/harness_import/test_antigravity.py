@@ -67,6 +67,78 @@ def _replay(directory: Path) -> list[Message]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+async def test_settings_suffix_is_only_a_display_hint(isolated, newline):
+    home, config = isolated
+    marker = f"</USER_REQUEST>{newline}<ADDITIONAL_METADATA>"
+    wrapper = (
+        f"<USER_REQUEST>{newline}Plan the trip{newline}HiddenBody{marker}"
+        f"HiddenContext<SKILL>HiddenSkill</SKILL></ADDITIONAL_METADATA>{newline}"
+        "<USER_SETTINGS_CHANGE>HiddenSettings</USER_SETTINGS_CHANGE>"
+    )
+    for product, content in (
+        ("antigravity", wrapper),
+        ("antigravity-cli", wrapper.replace(marker, marker + "decoy" + marker)),
+        ("antigravity-ide", wrapper.removesuffix("</USER_SETTINGS_CHANGE>")),
+    ):
+        path = _journal(home, product=product, data=_rows(_row(0, "user", content)))
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+    service = HarnessImportService(config)
+    request = ImportRequest(sources=["antigravity"], all=True)
+    preview = {row["source_id"]: row for row in (await service.preview(request)).sessions}
+    assert preview[f"app:{CONVERSATION}"]["title"] == "Plan the trip"
+    for variant in ("cli", "ide"):
+        assert preview[f"{variant}:{CONVERSATION}"]["title"].startswith("Antigravity · 2023-11-14")
+    assert len({row["title"] for row in preview.values()}) == 3
+    assert all(row["availability"] == "unsupported" for row in preview.values())
+    assert "Hidden" not in str(preview)
+    adapter = antigravity.AntigravityAdapter()
+    assert {r.source_id: r.display_title for r in adapter.browse_page().sessions} == {
+        sid: r["title"] for sid, r in preview.items()
+    }
+    assert not adapter.browse_page(query="Hidden").sessions
+    (hit,) = adapter.browse_page(query="the trip").sessions
+    assert hit.source_id == f"app:{CONVERSATION}"
+    results = (await service.import_sessions(request)).sessions
+    assert len(results) == 3
+    assert all(row.outcome == "metadata_only" and not row.target_session_id for row in results)
+    assert all(row.warnings == ["antigravity_ambiguous_user_envelope: line 1"] for row in results)
+
+
+@pytest.mark.asyncio
+async def test_delegated_reply_is_visible_only_until_a_request_is_available(isolated):
+    home, config = isolated
+    reply = _row(2, "assistant", "Check the roof.\nHiddenBody", thinking="HiddenThought")
+    tool = _row(1, "tool", "HiddenTool")
+    call = _row(
+        0, "assistant", tool_calls=[{"name": "HiddenTool", "args": {"value": "HiddenArgs"}}]
+    )
+    _journal(home, data=_rows(call, tool, reply))
+    _journal(
+        home,
+        product="antigravity-cli",
+        data=_rows(
+            reply, _row(5, "user", "Later request"), _row(3, "user", "First request\nHiddenBody")
+        ),
+    )
+    _journal(home, product="antigravity-ide")
+    adapter = antigravity.AntigravityAdapter()
+    rows = {row.source_id: row.display_title for row in adapter.browse_page().sessions}
+    assert rows[f"app:{CONVERSATION}"] == "Check the roof."
+    assert rows[f"cli:{CONVERSATION}"] == "First request"
+    assert rows[f"ide:{CONVERSATION}"].startswith("Antigravity · IDE · ")
+    assert not adapter.browse_page(query="Hidden").sessions
+    service = HarnessImportService(config)
+    result = await service.import_sessions(ImportRequest(sources=["antigravity"], all=True))
+    for row in result.sessions:
+        if row.source_id.startswith("ide:"):
+            assert not row.target_session_id
+        else:
+            title = config / "sessions" / row.target_session_id / "title.json"
+            assert json.loads(title.read_text())["text"] == rows[row.source_id]
+
+
+@pytest.mark.asyncio
 async def test_native_journal_import_replays_verified_history_without_checkpoint(isolated):
     home, config = isolated
     data = FIXTURE.read_bytes()

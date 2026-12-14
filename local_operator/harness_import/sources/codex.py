@@ -36,14 +36,19 @@ from local_operator.harness_import import store
 from local_operator.harness_import.sources.base import (
     SourceAdapter,
     UnsupportedBody,
-    browse_label,
     cursor_tie_breaker,
     decode_cursor,
     encode_cursor,
     json_list,
     json_object,
+    matches_query,
     parse_ts,
     session_rank_key_ns,
+)
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
 )
 from local_operator.harness_import.types import (
     Availability,
@@ -363,6 +368,24 @@ def _db_stamp(database: Path) -> tuple[tuple[int, ...] | None, ...]:
     )
 
 
+def _thread_metadata(root: Path, thread: dict[str, Any]) -> SourceSession:
+    # The index already supplies the first user message. Use the same projection
+    # for search and display, without opening a rollout for a non-matching row.
+    sid = str(thread.get("id") or "")
+    value = thread.get("title")
+    title = usable_title(value, sid) if isinstance(value, str) else ""
+    first = thread.get("first_user_message")
+    return SourceSession(
+        source="codex",
+        source_id=sid,
+        path=root,
+        title=title or None,
+        topic=topic_title(first, sid) if not title and isinstance(first, str) else "",
+        created_ts=parse_ts(thread.get("created_at")),
+        updated_ts=parse_ts(thread.get("updated_at")),
+    )
+
+
 def _thread_to_session(
     root: Path,
     thread: dict[str, Any],
@@ -392,25 +415,19 @@ def _thread_to_session(
     elif body.suffix == ".zst" and _zstd_decoder() is None:
         availability = "unsupported"
         warning = _ZSTD_UNAVAILABLE
-    return SourceSession(
-        source="codex",
-        source_id=source_id,
-        path=body or Path(rollout or root),
-        title=str(thread.get("title") or "") or None,
-        cwd=str(thread.get("cwd") or "") or None,
-        created_ts=parse_ts(thread.get("created_at")),
-        updated_ts=parse_ts(thread.get("updated_at")),
-        message_count=0,
-        compaction_count=0,
-        availability=availability,
-        warnings=[item for item in (warning, reason) if item],
-        model=str(thread.get("model") or "") or None,
-    )
+    row = _thread_metadata(root, thread)
+    row.path = body or Path(rollout or root)
+    row.cwd = str(thread.get("cwd") or "") or None
+    row.message_count = 0
+    row.availability = availability
+    row.warnings = [item for item in (warning, reason) if item]
+    row.model = str(thread.get("model") or "") or None
+    return row
 
 
 class CodexAdapter(SourceAdapter):
     source = "codex"
-    label = "Codex"
+    label = SOURCE_LABELS["codex"]
 
     def __init__(self, config: Path | None = None):
         self.config = Path(config) if config is not None else None
@@ -541,6 +558,7 @@ class CodexAdapter(SourceAdapter):
         if not reason:
             approx_bytes = sum(
                 len(str(t.get("title") or ""))
+                + len(str(t.get("first_user_message") or ""))
                 + len(str(t.get("rollout_path") or ""))
                 + len(str(t.get("cwd") or ""))
                 + 256
@@ -719,7 +737,7 @@ class CodexAdapter(SourceAdapter):
         root = resolve_root()
         threads, reason = self._threads_cached(status)
 
-        candidates: list[tuple[int, str, str, str | None, dict[str, Any] | SourceSession]] = []
+        candidates: list[tuple[int, str, dict[str, Any] | SourceSession]] = []
         indexed_ids: set[str] = set()
         indexed_rollout_paths: set[Path] = set()
         for thread in threads:
@@ -731,13 +749,10 @@ class CodexAdapter(SourceAdapter):
             if isinstance(rollout, str) and rollout:
                 indexed_rollout_paths.add(Path(os.path.normpath(os.path.expanduser(rollout))))
             updated_ts = parse_ts(thread.get("updated_at"))
-            title = str(thread.get("title") or "") or None
             candidates.append(
                 (
                     session_rank_key_ns(updated_ts),
                     cursor_tie_breaker(source_id),
-                    source_id,
-                    title,
                     thread,
                 )
             )
@@ -749,8 +764,6 @@ class CodexAdapter(SourceAdapter):
                 (
                     session_rank_key_ns(unindexed.updated_ts),
                     cursor_tie_breaker(unindexed.source_id),
-                    unindexed.source_id,
-                    unindexed.title,
                     unindexed,
                 )
             )
@@ -761,11 +774,13 @@ class CodexAdapter(SourceAdapter):
         # Filter by cursor and query BEFORE resolving body paths on disk.
         selected: list[tuple[int, str, dict[str, Any] | SourceSession]] = []
         need = limit + 1 if limit is not None else None
-        for rank_key_ns, cid, source_id, title, item in candidates:
+        for rank_key_ns, cid, item in candidates:
             if cursor_key is not None and (-rank_key_ns, cid) <= cursor_key:
                 continue
-            if needle and needle not in browse_label(title, source_id).lower():
-                continue
+            if needle:
+                row = item if isinstance(item, SourceSession) else _thread_metadata(root, item)
+                if not matches_query(row, needle):
+                    continue
             selected.append((rank_key_ns, cid, item))
             if need is not None and len(selected) >= need:
                 break

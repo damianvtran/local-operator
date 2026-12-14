@@ -30,6 +30,11 @@ from local_operator.harness_import.sources.base import (
     matches_query,
     parse_ts,
 )
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    fallback_title,
+    topic_title,
+)
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
     Availability,
@@ -108,6 +113,36 @@ def _validate_json_strings(value: object) -> None:
             _validate_json_strings(item)
 
 
+class _AmbiguousEnvelope(UnsupportedBody):
+    def __init__(self, line: int, content: str) -> None:
+        super().__init__(f"antigravity_ambiguous_user_envelope: line {line}")
+        self.heading = _settings_request_heading(content)
+
+
+def _settings_request_heading(content: str) -> str:
+    # Some journals append a settings change to a complete metadata envelope.
+    # It is NOT a supported replay dialect. Only an exact, singular framing
+    # can supply a display hint; never recover partial text from malformed input.
+    wrapper = content.strip()
+    tags = ("USER_REQUEST", "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE")
+    if any(wrapper.count(f"<{slash}{tag}>") != 1 for tag in tags for slash in ("", "/")):
+        return ""
+    if not wrapper.startswith("<USER_REQUEST>") or not wrapper.endswith("</USER_SETTINGS_CHANGE>"):
+        return ""
+    boundary = re.search(r"</ADDITIONAL_METADATA>\r?\n<USER_SETTINGS_CHANGE>", wrapper)
+    if not boundary:
+        return ""
+    # Reuse the strict request/metadata split; the suffix is never a candidate.
+    request = _user_text(wrapper[: boundary.start()] + "</ADDITIONAL_METADATA>")
+    return topic_title(request, "")
+
+
+def _unavailable_title(exc: UnsupportedBody, sid: str, mtime: float) -> str:
+    if isinstance(exc, _AmbiguousEnvelope) and exc.heading:
+        return exc.heading
+    return fallback_title(_SOURCE, sid, mtime)
+
+
 def _parse_step_line(raw: bytes, line: int, seen: set[int]) -> _Step | None:
     if len(raw) > store.MAX_LINE_BYTES:
         raise UnsupportedBody(f"antigravity_transcript_exceeds_import_cap: line {line}")
@@ -163,7 +198,7 @@ def _parse_step_line(raw: bytes, line: int, seen: set[int]) -> _Step | None:
     if kind == "USER_INPUT":
         request = _user_text(content)
         if request is None:
-            raise UnsupportedBody(f"antigravity_ambiguous_user_envelope: line {line}")
+            raise _AmbiguousEnvelope(line, content)
         content = request
     return _Step(index, kind, ts, content, status, error, thinking, calls, bool(media))
 
@@ -218,17 +253,37 @@ def _is_message(step: _Step) -> bool:
     )
 
 
+@dataclass(slots=True)
+class _JournalTitle:
+    # Journals can flush out of order. Prefer an explicit request, then a
+    # visible reply for delegated work that has no USER_INPUT. Never sample
+    # system/provenance, thinking, calls, or GENERIC (including tool output).
+    source_id: str
+    rank: tuple[bool, int] | None = None
+    text: str | None = None
+    saw_user: bool = False
+
+    def consider(self, step: _Step) -> None:
+        if step.kind not in ("USER_INPUT", "PLANNER_RESPONSE"):
+            return
+        self.saw_user |= step.kind == "USER_INPUT"
+        rank = (step.kind != "USER_INPUT", step.index)
+        if self.rank is None or rank < self.rank:
+            if heading := topic_title(step.content, self.source_id):
+                self.rank, self.text = rank, heading
+
+
 def _journal_state(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceSession | None:
+    mtime = 0.0
     try:
         with store.open_source_file(brain, name, *_LOG_DIR, name=_FILENAME) as handle:
-            # Counting is a streaming metadata pass. Keep the first user text
-            # as a title hint, not the rest of the journal or attachment links.
             info = os.fstat(handle.fileno())
-            title_index: int | None = None
+            mtime = info.st_mtime
+            title = _JournalTitle(session.source_id)
             messages = 0
             newest = 0.0
             has_media = False
@@ -241,14 +296,11 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
                 has_provenance |= step.kind in _SYSTEM_STEPS
                 if _is_message(step):
                     messages += 1
-                    if step.kind == "USER_INPUT" and (
-                        title_index is None or step.index < title_index
-                    ):
-                        session.title = step.content
-                        title_index = step.index
+                    title.consider(step)
             if _journal_state(os.fstat(handle.fileno())) != _journal_state(info):
                 raise UnsupportedBody("antigravity_transcript_changed_during_read")
-            session.updated_ts = newest or info.st_mtime
+            session.title = title.text
+            session.updated_ts = newest or mtime
             session.message_count = messages
             if has_media:
                 session.warnings.append("antigravity_media_omitted")
@@ -266,7 +318,7 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
     except UnsupportedBody as exc:
         session.availability = "unsupported"
         session.created_ts = 0.0
-        session.title = None
+        session.title = _unavailable_title(exc, session.source_id, mtime)
         session.warnings.append(str(exc))
     except OSError:
         # In particular, neither a linked directory nor a linked/special file
@@ -327,9 +379,11 @@ def _browse_session_from_file(
     tail_bytes = 32_768
     extra_title_cap = 262_144
     stamp: tuple[int, ...] | None = None
+    mtime = 0.0
     try:
         with store.open_source_file(brain, name, *_LOG_DIR, name=_FILENAME) as handle:
             info = os.fstat(handle.fileno())
+            mtime = info.st_mtime
             stamp = _journal_state(info)
             if info.st_size > store.MAX_SOURCE_BYTES:
                 raise UnsupportedBody("antigravity_transcript_exceeds_import_cap")
@@ -339,15 +393,15 @@ def _browse_session_from_file(
                 handle, file_size=info.st_size, head_bytes=head_bytes, tail_bytes=tail_bytes
             )
             seen: set[int] = set()
-            title_index: int | None = None
+            title = _JournalTitle(session.source_id)
             messages = 0
             newest = 0.0
             has_media = False
             has_provenance = False
             line_no = 0
 
-            def consume(lines: Sequence[bytes]) -> None:
-                nonlocal line_no, title_index, messages, newest, has_media, has_provenance
+            def consume(lines: Sequence[bytes], *, until_user: bool = False) -> None:
+                nonlocal line_no, messages, newest, has_media, has_provenance
                 for raw in lines:
                     line_no += 1
                     step = _parse_step_line(raw, line_no, seen)
@@ -360,15 +414,13 @@ def _browse_session_from_file(
                     has_provenance |= step.kind in _SYSTEM_STEPS
                     if _is_message(step):
                         messages += 1
-                        if step.kind == "USER_INPUT" and (
-                            title_index is None or step.index < title_index
-                        ):
-                            session.title = step.content
-                            title_index = step.index
+                        title.consider(step)
+                        if until_user and title.saw_user:
+                            break
 
             try:
                 consume(head_lines)
-                if not covered and title_index is None and len(head_lines) <= 2:
+                if not covered and not title.saw_user and len(head_lines) <= 2:
                     # Only peek past head_bytes when a massive leading SYSTEM_MESSAGE
                     # filled the 64 KiB head window before line-2 USER_INPUT could fit.
                     head_end = sum(len(raw) for raw in head_lines)
@@ -378,24 +430,9 @@ def _browse_session_from_file(
                         extra = handle.read(limit_end - head_end)
                         last_nl = extra.rfind(b"\n")
                         if last_nl >= 0:
-                            for raw in extra[: last_nl + 1].splitlines(keepends=True)[:4]:
-                                line_no += 1
-                                step = _parse_step_line(raw, line_no, seen)
-                                if step is None:
-                                    continue
-                                if step.ts:
-                                    session.created_ts = min(session.created_ts or step.ts, step.ts)
-                                    newest = max(newest, step.ts)
-                                has_media |= step.has_media
-                                has_provenance |= step.kind in _SYSTEM_STEPS
-                                if _is_message(step):
-                                    messages += 1
-                                    if step.kind == "USER_INPUT" and (
-                                        title_index is None or step.index < title_index
-                                    ):
-                                        session.title = step.content
-                                        title_index = step.index
-                                        break
+                            consume(
+                                extra[: last_nl + 1].splitlines(keepends=True)[:4], until_user=True
+                            )
                 if not covered:
                     consume(tail_lines)
                 if not seen:
@@ -408,7 +445,8 @@ def _browse_session_from_file(
                 raise
             if _journal_state(os.fstat(handle.fileno())) != stamp:
                 raise UnsupportedBody("antigravity_transcript_changed_during_read")
-            session.updated_ts = newest or info.st_mtime
+            session.title = title.text
+            session.updated_ts = newest or mtime
             session.message_count = messages if covered else None
             if has_media:
                 session.warnings.append("antigravity_media_omitted")
@@ -429,7 +467,7 @@ def _browse_session_from_file(
         session.availability = "unsupported"
         session.created_ts = 0.0
         session.updated_ts = 0.0
-        session.title = None
+        session.title = _unavailable_title(exc, session.source_id, mtime)
         session.message_count = None
         session.warnings = [str(exc)]
         if str(exc) == "antigravity_transcript_changed_during_read":
@@ -469,7 +507,7 @@ def _result_failed(step: _Step, name: str) -> bool:
 
 class AntigravityAdapter:
     source = _SOURCE
-    label = "Antigravity"
+    label = SOURCE_LABELS[_SOURCE]
 
     def __init__(self) -> None:
         self._browse_lock = threading.Lock()

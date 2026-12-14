@@ -226,7 +226,7 @@ def _public_session(session: SourceSession) -> dict[str, Any]:
     return {
         "source": session.source,
         "source_id": _strip_paths(session.source_id),
-        "title": _public_title(session.title),
+        "title": _public_title(session.display_title),
         "created_ts": session.created_ts,
         "updated_ts": session.updated_ts,
         "message_count": session.message_count,

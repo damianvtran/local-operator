@@ -7,7 +7,7 @@ import io
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,7 +28,6 @@ from local_operator.harness_import.sources import (
 )
 from local_operator.harness_import.sources.base import (
     InvalidCursorError,
-    browse_label,
     decode_cursor,
     encode_cursor,
 )
@@ -407,10 +406,32 @@ def test_read_head_tail_lines_boundaries():
     assert tail2[-1] == line2
 
 
-def test_browse_label_matches_desktop_semantics():
-    assert browse_label("\ue000  Hello\x00World \n\t ", "sid-1") == "Hello World"
-    assert browse_label("\ue001\x07  ", "sid-2") == "sid-2"
-    assert browse_label(None, "sid-3") == "sid-3"
+def test_browse_label_normalises_unsafe_titles_before_truncating():
+    sid = "00000000-0000-4000-8000-000000000001"
+    row = SourceSession("claude", sid, Path("unused"), updated_ts=1_700_000_000)
+    row.title = "\ue000  Hello\x00World \n\t\ud800\u200b next"
+    assert row.display_title == "Hello World next"
+    row.title = "x" * 105 + " Bearer " + "z" * 40
+    assert len(row.display_title) == 120 and "z" not in row.display_title
+    for row.title in (None, "\ue001\x07  ", sid, sid.upper(), "app:" + sid[:-1] + "2"):
+        assert row.display_title.startswith("Claude Code · 2023-11-14 22:13 UTC · ")
+        assert sid not in row.display_title
+
+
+@pytest.mark.parametrize("heading", ["Bridge inspection " * 20, "A " + "文" * 200])
+def test_derived_heading_clips_at_words_without_losing_unbroken_text(desktop_client, heading):
+    client, _app, home, _ = desktop_client
+    _write_ag_session(
+        home, "00000000-0000-4000-8000-000000000001", heading, mtime_ns=1_700_000_000_000_000_000
+    )
+    (row,) = client.get(f"{BASE}/sessions", params={"source": "antigravity"}).json()["result"][
+        "sessions"
+    ]
+    title = row["title"]
+    assert 100 < len(title) <= 120 and title.endswith("…")
+    assert heading.startswith(title[:-1])
+    if heading.startswith("Bridge"):
+        assert heading[len(title) - 1] == " "
 
 
 def _write_pi_session(
@@ -438,6 +459,115 @@ def _write_pi_session(
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
     os.utime(path, ns=(mtime_ns, mtime_ns))
     return path
+
+
+@pytest.mark.parametrize(
+    "source", ["antigravity", "codex", "omp", "pi", "claude", "chatgpt", "opencode", "grokbot"]
+)
+def test_untitled_topics_match_across_browse_check_search_and_preview(desktop_client, source):
+    client, _app, home, config = desktop_client
+    stamp = 1_700_000_000_000_000_000
+    sid = "deadbeef-1234-4000-8000-000000000001"
+    request = "Review the bridge\nHiddenBody"
+    if source == "antigravity":
+        path = _write_ag_session(
+            home,
+            sid,
+            "",
+            mtime_ns=stamp,
+            extra_lines=[
+                _ag_step(0, "SYSTEM_MESSAGE", "HiddenSystem", ""),
+                _ag_step(1, "PLANNER_RESPONSE", request, ""),
+            ],
+        )
+        sid = "app:" + sid
+    elif source == "codex":
+        path = _write_codex_db(home, [(sid, "", stamp // 10**9, sid)])
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE threads SET first_user_message=?", (request,))
+    elif source in ("omp", "pi", "claude"):
+        writer = {
+            "omp": _write_omp_session,
+            "pi": _write_pi_session,
+            "claude": _write_claude_session,
+        }[source]
+        path = writer(home, sid, "Cleared" if source == "pi" else sid, mtime_ns=stamp)
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        user = next(r for r in records if r.get("message", {}).get("role") == "user")
+        user["message"]["content"] = [
+            {"type": "thinking", "thinking": "HiddenThought"},
+            {"type": "text", "text": request},
+        ]
+        if source == "claude":
+            hidden = {"role": "user", "content": "HiddenPrompt"}
+            records[:0] = [
+                dict(user, uuid=flag, message=hidden, **{flag: True})
+                for flag in ("isSidechain", "isMeta", "isCompactSummary")
+            ]
+        if source == "pi":
+            records.append({"type": "session_info", "id": "last", "parentId": "m1", "name": ""})
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    elif source == "chatgpt":
+        path = _write_chatgpt_inbox(config, 1)
+        (chat,) = json.loads(path.read_text())
+        sid = chat["conversation_id"]
+        chat.pop("title")
+        nodes = chat["mapping"]
+        nodes["root"]["message"] = {
+            "author": {"role": "user"},
+            "metadata": {"is_visually_hidden_from_conversation": True},
+            "content": {"content_type": "text", "parts": ["HiddenPrompt"]},
+        }
+        nodes["u1"]["message"]["content"]["parts"] = [request]
+        path.write_text(json.dumps([chat]))
+    elif source == "opencode":
+        path = _write_opencode_inbox(config, 1) / "export-00.json"
+        doc = json.loads(path.read_text())
+        sid = doc["info"]["id"]
+        doc["info"]["title"] = sid
+        doc["messages"][0].update(text=request, skills=[{"text": "HiddenSkill"}])
+        path.write_text(json.dumps(doc))
+    else:
+        (sid,) = _write_grokbot_inbox(config, 1)
+        path = config / "imports" / "inbox" / "grokbot" / _grok_blob_name(0)
+        path.write_text(path.read_text().replace("Grok Topic 00", json.dumps(request)[1:-1]))
+    before = path.read_bytes(), path.stat().st_mtime_ns
+
+    def browse(query):
+        response = client.get(
+            f"{BASE}/sessions", params={"source": source, "limit": 1, "query": query}
+        )
+        assert response.status_code == 200
+        return response.json()["result"]["sessions"]
+
+    (listed,) = browse("")
+    assert (listed["source_id"], listed["title"]) == (sid, "Review the bridge")
+    assert browse("THE BRIDGE") == [listed]
+    assert not browse("Hidden") and not browse(sid)
+    checked = client.post(f"{BASE}/sessions/check", json={"source": source, "session_ids": [sid]})
+    assert checked.json()["result"]["sessions"] == [listed]
+    preview = client.post(
+        f"{BASE}/preview", json={"session_ids": {source: [sid]}, "include_memory": False}
+    )
+    (projected,) = preview.json()["result"]["sessions"]
+    assert projected["title"] == listed["title"] and projected["source_id"] == sid
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+def test_codex_query_uses_only_the_redacted_clipped_label(desktop_client):
+    client, _app, home, _config = desktop_client
+    title = "Bridge\n" + "Bearer " + "z" * 40 + " " + "x" * 200 + "HiddenTail"
+    _write_codex_db(home, [("one", "", 1_700_000_000, title), ("two", "", 1_700_000_000, "")])
+
+    def browse(query):
+        response = client.get(f"{BASE}/sessions", params={"source": "codex", "query": query})
+        return response.json()["result"]["sessions"]
+
+    (named,) = browse("Bridge Bearer")
+    assert len(named["title"]) == 120 and "zzz" not in named["title"]
+    assert not browse("zzz") and not browse("HiddenTail")
+    (fallback,) = browse("Codex · 2023-11-14")
+    assert fallback["source_id"] == "two" and browse(fallback["title"]) == [fallback]
 
 
 # -- 2. Multi-page newest-first traversal across all 8 adapters -------------
@@ -620,7 +750,7 @@ def test_server_side_query_searches_older_pages_and_ignores_hidden_paths(desktop
             mtime_ns=(1_700_000_000 + i * 60) * 1_000_000_000,
             cwd="/secret/only-in-cwd/do-not-match",
         )
-    # Also add an untitled session whose source_id matches a query fallback.
+    # The untitled row now has a searchable date, not a visible source ID.
     untitled = home / ".omp" / "agent" / "sessions" / "--x--" / "fallback-id.jsonl"
     untitled.parent.mkdir(parents=True, exist_ok=True)
     untitled.write_text(
@@ -637,11 +767,14 @@ def test_server_side_query_searches_older_pages_and_ignores_hidden_paths(desktop
     assert [r["source_id"] for r in found["sessions"]] == ["omp-id-00"]
     assert found["has_more"] is False and found["total_count"] is None
 
-    # Fallback to source_id when title is absent.
     by_id = client.get(
         f"{BASE}/sessions", params={"source": "omp", "limit": 5, "query": "fallback-needle"}
     ).json()["result"]
-    assert [r["source_id"] for r in by_id["sessions"]] == ["fallback-needle-99"]
+    assert not by_id["sessions"]
+    by_date = client.get(
+        f"{BASE}/sessions", params={"source": "omp", "limit": 5, "query": "2026-01-01"}
+    ).json()["result"]
+    assert [r["source_id"] for r in by_date["sessions"]] == ["fallback-needle-99"]
 
     # Hidden cwd/path must NEVER match server-side query.
     hidden = client.get(

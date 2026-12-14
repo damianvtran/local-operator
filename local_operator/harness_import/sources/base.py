@@ -12,7 +12,6 @@ import datetime as dt
 import hashlib
 import json
 import re
-import unicodedata
 from collections.abc import Iterator, Sequence, Set
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -174,20 +173,11 @@ def decode_cursor(token: str) -> tuple[int, str]:
     return rank_key, candidate_id
 
 
-def browse_label(title: str | None, source_id: str) -> str:
-    """Match desktop UI ``sessionLabel``: replace Co/Cc with spaces, collapse, else source_id."""
-    if not title:
-        return source_id
-    cleaned = "".join(" " if unicodedata.category(ch) in ("Cc", "Co") else ch for ch in title)
-    collapsed = " ".join(cleaned.split())
-    return collapsed or source_id
-
-
 def matches_query(session: SourceSession, needle: str) -> bool:
     """Case-insensitive substring match against the visible browse label only."""
     if not needle:
         return True
-    return needle in browse_label(session.title, session.source_id).lower()
+    return needle in session.display_title.lower()
 
 
 def session_rank_key_ns(updated_ts: float) -> int:

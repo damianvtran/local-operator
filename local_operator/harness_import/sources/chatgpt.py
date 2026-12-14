@@ -32,6 +32,11 @@ from local_operator.harness_import.sources.base import (
     paginate_sessions,
     parse_ts,
 )
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
+)
 from local_operator.harness_import.types import (
     ImportDiagnostic,
     ImportWarning,
@@ -659,11 +664,15 @@ def _conversation(
             )
         )
     count = 0
+    needs_topic = not usable_title(session.title, source_id)
 
     def count_events() -> Iterator[SourceEvent]:
         nonlocal count
         for event in _events(lineage, warnings):
             count += event.kind != "unknown"
+            # Only events on the validated, visible lineage can supply a topic.
+            if needs_topic and not session.topic and event.kind == "user":
+                session.topic = topic_title(event.text[0], source_id)
             yield event
 
     if fingerprint:
@@ -689,6 +698,7 @@ def _scan_bytes(scan: ArchiveScan) -> int:
     return sum(
         len(row.source_id)
         + len(str(row.title or "").encode("utf-8", errors="ignore"))
+        + len(row.topic.encode("utf-8"))
         + sum(len(str(w)) for w in row.warnings)
         + 256
         for row in scan.sessions
@@ -697,7 +707,7 @@ def _scan_bytes(scan: ArchiveScan) -> int:
 
 class ChatGPTAdapter:
     source = "chatgpt"
-    label = "ChatGPT"
+    label = SOURCE_LABELS["chatgpt"]
 
     def __init__(self, config: Path):
         self._config = config.absolute()
@@ -1027,7 +1037,7 @@ class ChatGPTAdapter:
         sessions = sorted(by_id.values(), key=lambda row: (-row.updated_ts, row.source_id))
         info = SourceInfo(
             source="chatgpt",
-            label="ChatGPT",
+            label=self.label,
             root=Path(*_INBOX),  # Config-relative in browse output; not a disk locator.
             detected=found,
             session_count=len(sessions),
