@@ -162,6 +162,10 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
 #: ``ask_user`` default so the MCP client never cuts a legitimate user reply.
 DESKTOP_MCP_TIMEOUT_MS = 360_000
 
+#: Default Critic v4 limits for guest-worker completion verification.
+DEFAULT_VERIFIER_MAX_COMMANDS = 4
+DEFAULT_VERIFIER_WALL_S = 150.0
+
 #: Minimum remaining wall-clock budget (seconds) required to start another
 #: completion verification round.
 MIN_VERIFIER_REMAINING_WALL_S = 120.0
@@ -372,8 +376,8 @@ class GuestWorkerConfig(BaseModel):
     warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
     warm_audit_clean_max_requests: int = Field(default=10, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
-    verifier_max_commands: int = Field(default=5, ge=1)
-    verifier_wall_s: float = Field(default=135.0, gt=0.0)
+    verifier_max_commands: int = Field(default=DEFAULT_VERIFIER_MAX_COMMANDS, ge=1)
+    verifier_wall_s: float = Field(default=DEFAULT_VERIFIER_WALL_S, gt=0.0)
     verifier_reasoning_effort: str | None = Field(default="adaptive")
     verifier_repair_max_requests: int | None = Field(default=18, ge=1)
     subagent_max_requests: int | None = Field(default=20, ge=1)
@@ -2753,6 +2757,24 @@ async def run_guest_worker(
                     for row in core_verdicts
                     if row.get("critic_effort_resolved")
                 ]
+            core_needs_visual_audit = bool(
+                core_cv_telemetry.get(
+                    "needs_visual_audit",
+                    any(bool(row.get("needs_visual_audit")) for row in core_verdicts),
+                )
+            )
+            raw_attached_unmet_images = core_cv_telemetry.get("repair_attached_unmet_images")
+            if isinstance(raw_attached_unmet_images, int) and not isinstance(
+                raw_attached_unmet_images, bool
+            ):
+                core_repair_attached_unmet_images = raw_attached_unmet_images
+            else:
+                core_repair_attached_unmet_images = sum(
+                    int(row.get("repair_attached_unmet_images") or 0)
+                    for row in core_verdicts
+                    if isinstance(row.get("repair_attached_unmet_images"), int)
+                    and not isinstance(row.get("repair_attached_unmet_images"), bool)
+                )
             raw_mutations = core_cv_telemetry.get("artifact_ledger_mutation_count", 0)
             core_ledger_mutation_count = (
                 int(raw_mutations)
@@ -2803,6 +2825,10 @@ async def run_guest_worker(
                 ),
                 "completion_verification_challenge_kinds": core_challenge_kinds,
                 "completion_verification_critic_efforts": core_critic_efforts,
+                "completion_verification_needs_visual_audit": core_needs_visual_audit,
+                "completion_verification_repair_attached_unmet_images": (
+                    core_repair_attached_unmet_images
+                ),
                 "artifact_ledger_mutation_count": core_ledger_mutation_count,
                 "todo_calls": total_todo_calls,
                 "warm_audit_triggered": warm_audit_triggered,

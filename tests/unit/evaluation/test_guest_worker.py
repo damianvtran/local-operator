@@ -259,8 +259,8 @@ class TestConfigAndSurface:
         assert loaded.provider == "openai"
         assert loaded.model == "gpt-5.4"
         assert loaded.max_usd == 2.5
-        assert loaded.verifier_wall_s == 135.0
-        assert loaded.verifier_max_commands == 5
+        assert loaded.verifier_wall_s == 150.0
+        assert loaded.verifier_max_commands == 4
         assert loaded.verifier_challenge_on_inconclusive is False
         assert loaded.verifier_reasoning_effort == "adaptive"
         assert loaded.verifier_rounds == 2
@@ -3052,7 +3052,7 @@ class TestMatchedEvaluationHooks:
         )
         assert cfg.verifier_rounds == 1
         assert cfg.completion_verification == "off"
-        assert cfg.verifier_max_commands == 5
+        assert cfg.verifier_max_commands == 4
         assert cfg.verifier_challenge_on_inconclusive is False
         assert cfg.verifier_reasoning_effort is None
         assert cfg.verifier_repair_max_requests == 18
@@ -3072,9 +3072,10 @@ class TestMatchedEvaluationHooks:
         assert fake._subagent_max_requests == 20
         assert len(fake.verify_calls) == 1
         call = fake.verify_calls[0]
-        assert call["limits"].max_commands == 5
+        assert call["limits"].max_commands == 4
         assert call["limits"].local_tool_allowance == 0
-        assert call["limits"].max_requests == 7
+        assert call["limits"].max_requests == 6
+        assert call["limits"].wall_s == 150.0
         assert call["reasoning_effort"] is None
         # ONE repair pass ran, NO second verifier inspection, Round-1 FAIL retained honestly.
         assert len(fake.prompts) == 2
@@ -3532,8 +3533,8 @@ class TestMatchedEvaluationHooks:
         assert cfg_defaults.verifier_rounds == 0
         assert cfg_defaults.completion_verification == "auto"
         assert cfg_defaults.verifier_reasoning_effort == "adaptive"
-        assert cfg_defaults.verifier_max_commands == 5
-        assert cfg_defaults.verifier_wall_s == 135.0
+        assert cfg_defaults.verifier_max_commands == 4
+        assert cfg_defaults.verifier_wall_s == 150.0
         assert cfg_defaults.warm_audit_only_on_caveats is False
         assert cfg_defaults.warm_audit_require_tool_check is True
         assert cfg_defaults.warm_audit_max_requests == 14
@@ -6256,6 +6257,8 @@ class TestMatchedEvaluationHooks:
             assert target["completion_verification_unverified_check_cache_read_share"] is None
             assert target["completion_verification_challenge_kinds"] == ["fail_repair"]
             assert target["completion_verification_critic_efforts"] == ["inherit"]
+            assert target["completion_verification_needs_visual_audit"] is False
+            assert target["completion_verification_repair_attached_unmet_images"] == 0
             assert target["artifact_ledger_mutation_count"] == 4
             assert target["todo_calls"] == 2
             assert target["warm_audit_rounds_completed"] == 0
@@ -6461,3 +6464,115 @@ class TestMatchedEvaluationHooks:
             is None
         )
         assert "adaptive" not in seen_efforts
+
+    @pytest.mark.asyncio
+    async def test_gen11_critic_v4_defaults_overrides_and_outcome_telemetry(
+        self, tmp_path: Path
+    ) -> None:
+        """Gen 11 Critic v4 defaults (``DEFAULT_VERIFIER_MAX_COMMANDS=4``,
+        ``DEFAULT_VERIFIER_WALL_S=150.0``), explicit overrides, and outcome
+        summary telemetry (``needs_visual_audit``, ``repair_attached_unmet_images``,
+        ``critic_efforts``) persist cleanly into ``outcome.json``."""
+        from local_operator.evaluation.guest_worker import (
+            DEFAULT_VERIFIER_MAX_COMMANDS,
+            DEFAULT_VERIFIER_WALL_S,
+        )
+
+        assert DEFAULT_VERIFIER_MAX_COMMANDS == 4
+        assert DEFAULT_VERIFIER_WALL_S == 150.0
+
+        cfg_default = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Render report.pdf cleanly",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g11_def"),
+                "config_dir": str(tmp_path / "cfg_g11_def"),
+            }
+        )
+        assert cfg_default.verifier_max_commands == 4
+        assert cfg_default.verifier_wall_s == 150.0
+        assert cfg_default.verifier_reasoning_effort == "adaptive"
+        assert cfg_default.completion_verification == "auto"
+        assert cfg_default.warm_audit_rounds == 0
+        assert cfg_default.verifier_rounds == 0
+
+        # Explicit overrides remain honored.
+        cfg_override = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Render report.pdf cleanly",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g11_ovr"),
+                "config_dir": str(tmp_path / "cfg_g11_ovr"),
+                "verifier_max_commands": 6,
+                "verifier_wall_s": 180.0,
+            }
+        )
+        assert cfg_override.verifier_max_commands == 6
+        assert cfg_override.verifier_wall_s == 180.0
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Rendered and repaired report.pdf.")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        # Omit top-level summary keys to also verify per-verdict fallback derivation.
+        fake = FakeSession(on_prompt=on_prompt)
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "effort": "adaptive",
+            "triggered": True,
+            "verdicts": [
+                {
+                    "round": 1,
+                    "status": "FAIL",
+                    "summary": "UNMET: Page 1 chart overlaps header",
+                    "challenge_kind": "fail_repair",
+                    "critic_effort_resolved": "inherit",
+                    "needs_visual_audit": True,
+                    "repair_attempted": True,
+                    "repair_attached_unmet_images": 2,
+                },
+                {
+                    "round": 2,
+                    "status": "PASS",
+                    "summary": "MET: Page 1 chart fixed",
+                    "challenge_kind": None,
+                    "critic_effort_resolved": "medium",
+                    "needs_visual_audit": True,
+                    "repair_attempted": False,
+                    "repair_attached_unmet_images": 0,
+                },
+            ],
+            "repair_attempted": True,
+            "repair_budget_hit": False,
+            "repair_cache_read_share": 0.94,
+            "artifact_ledger_mutation_count": 3,
+            "todo_calls": 0,
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        outcome = await run_guest_worker(cfg_default, session_opener=opener)
+        persisted = json.loads(
+            (tmp_path / "out_g11_def" / "outcome.json").read_text(encoding="utf-8")
+        )
+        for target in (outcome, persisted):
+            assert target["completion_verification_needs_visual_audit"] is True
+            assert target["completion_verification_repair_attached_unmet_images"] == 2
+            assert target["completion_verification_critic_efforts"] == ["inherit", "medium"]
+            assert target["completion_verification_verdicts"][0]["needs_visual_audit"] is True
+            assert (
+                target["completion_verification_verdicts"][0]["repair_attached_unmet_images"] == 2
+            )
