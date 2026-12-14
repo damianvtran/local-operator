@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -3131,6 +3133,430 @@ def test_backward_pagination_inside_unsettled_run_sqlite_resident_and_streaming(
     assert res_pages == sql_pages
     assert res_ids == sql_ids
     assert res_segs == sql_segs
+
+
+_REPLAY_PEER_ID = "peer-replay"
+
+
+def _peer_card_payload(body: str = "Check staging") -> dict[str, Any]:
+    return {
+        "kind": "custom",
+        "custom_type": "peer_message",
+        "details": {
+            "body": body,
+            "text": body,
+            "sender": {"conversation_name": "Scout", "pid": "4210"},
+        },
+    }
+
+
+def _replay_hole_lines(
+    variant: str,
+    *,
+    num_tool_pairs: int = 60,
+    rows_after: int = 30,
+) -> tuple[list[bytes], int, list[str]]:
+    """Unfinished turn with a peer card (and a ``variant`` re-append) ``rows_after`` before EOF.
+
+    Returns ``(lines, first_copy_seq, unsettled_ids_in_journal_order)``; the
+    unsettled ids list each durable id ONCE (the canonical row) for ``adj``.
+    """
+    base, unsettled = _build_unsettled_giant_lines(
+        num_tool_pairs=num_tool_pairs, payload_chars=200, older_settled_turns=2
+    )
+    pos = len(base) - rows_after
+    prev_ts = float(json.loads(base[pos - 1])["ts"])
+    ts = prev_ts + 0.25
+    first = _entry_line(_REPLAY_PEER_ID, ts, "message", _peer_card_payload())
+    twin = _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", _peer_card_payload())
+    inserted: list[bytes]
+    if variant == "adj":
+        inserted = [first, twin]
+    elif variant == "adj_ts_len":
+        # Only ``ts`` differs but with a different float precision, so the two
+        # serialized lines differ in BYTE LENGTH; equality is on parsed objects.
+        inserted = [
+            _entry_line(_REPLAY_PEER_ID, ts + 0.123456, "message", _peer_card_payload()),
+            twin,
+        ]
+        assert len(inserted[0]) != len(inserted[1])
+    elif variant == "same_len_distinct":
+        # Equal byte lengths, different content: length is never a witness.
+        inserted = [
+            first,
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", _peer_card_payload("Check stagINg")),
+        ]
+        assert len(inserted[0]) == len(inserted[1])
+    elif variant == "control":
+        inserted = [
+            first,
+            _entry_line(f"{_REPLAY_PEER_ID}-r", ts + 0.5, "message", _peer_card_payload()),
+        ]
+    elif variant == "distinct":
+        inserted = [
+            first,
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", _peer_card_payload("Changed")),
+        ]
+    elif variant == "int_vs_float":
+        # Strict type-safe equality: ``1`` vs ``1.0`` in a non-ts field never merges.
+        p1, p2 = _peer_card_payload(), _peer_card_payload()
+        p1["details"]["seq"] = 1
+        p2["details"]["seq"] = 1.0
+        inserted = [
+            _entry_line(_REPLAY_PEER_ID, ts, "message", p1),
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", p2),
+        ]
+    elif variant == "triple":
+        inserted = [
+            first,
+            twin,
+            _entry_line(_REPLAY_PEER_ID, ts + 1.0, "message", _peer_card_payload()),
+        ]
+    elif variant == "nonadjacent":
+        filler = _entry_line(
+            "mid-filler",
+            ts + 0.3,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "Thinking"}]},
+        )
+        inserted = [first, filler, twin]
+    elif variant == "custom_type_row":
+        # Same card shape but a top-level ``type:"custom"`` row: not a message.
+        inserted = [
+            _entry_line(_REPLAY_PEER_ID, ts, "custom", _peer_card_payload()),
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "custom", _peer_card_payload()),
+        ]
+    elif variant == "hub_message":
+        p = _peer_card_payload()
+        p["custom_type"] = "hub_message"
+        inserted = [
+            _entry_line(_REPLAY_PEER_ID, ts, "message", p),
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", p),
+        ]
+    elif variant == "tool_row":
+        # A ts-only replay of a real tool result row (type message, role tool).
+        tool = json.loads(base[pos - 1])
+        assert tool["payload"].get("role") == "tool"
+        inserted = [
+            _entry_line(tool["id"], float(tool["ts"]) + 0.5, "message", tool["payload"]),
+        ]
+        lines = base[:pos] + inserted + base[pos:]
+        return lines, pos - 1, unsettled
+    else:  # pragma: no cover - test helper misuse
+        raise AssertionError(variant)
+    lines = base[:pos] + inserted + base[pos:]
+    # ``unsettled`` follows journal order; splice the (canonical) peer card in.
+    anchor_idx = unsettled.index(json.loads(base[pos - 1])["id"]) + 1
+    expected = list(unsettled)
+    if variant in ("adj", "adj_ts_len", "control"):
+        extra = [_REPLAY_PEER_ID] + ([f"{_REPLAY_PEER_ID}-r"] if variant == "control" else [])
+        expected[anchor_idx:anchor_idx] = extra
+    return lines, pos, expected
+
+
+def _node_seqs(root: Path, sid: str) -> dict[int, str]:
+    hdr = index_read_model.header(root, sid)
+    assert hdr.state == "ready" and hdr.value is not None
+    with closing(sqlite3.connect(hdr.value.path)) as conn:
+        return {int(s): str(i) for s, i in conn.execute("SELECT seq, id FROM nodes")}
+
+
+def _build_replay_companion(root: Path, sid: str, lines: list[bytes], *, build: str, hole: int):
+    """Publish a companion by a FULL scan, or a prefix build + appended SUFFIX refresh."""
+    if build == "full":
+        sdir = _write_session_journal(root, sid, lines)
+        _build_index_and_companion(root, sid)
+    else:
+        # Index rows ..hole first, then append the twin and the rest and refresh
+        # (``_try_incremental_build`` DELETEs the earlier occurrence).
+        sdir = _write_session_journal(root, sid, lines[: hole + 1])
+        _build_index_and_companion(root, sid)
+        with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
+            fh.write(b"".join(lines[hole + 1 :]))
+        _build_index_and_companion(root, sid)
+    ti._reset_for_tests()
+    return sdir
+
+
+def _no_streaming(*_a: Any, **_kw: Any) -> Any:
+    raise AssertionError("indexed page must not fall back to cold streaming")
+
+
+@pytest.mark.parametrize("variant", ["adj", "adj_ts_len"])
+@pytest.mark.parametrize("build", ["full", "suffix"])
+def test_adjacent_ts_only_replay_hole_stays_on_indexed_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: str, variant: str
+) -> None:
+    """A peer card persisted twice back-to-back (only ``ts`` differs) leaves a ``nodes``
+    hole; the raw unsettled loader witnesses it and serves ONE canonical row at h+1."""
+    from local_operator.session.row_clip import wire_size
+
+    lines, hole, expected_ids = _replay_hole_lines(variant)
+    sid = f"sess-replay-{build}-{variant}"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build=build, hole=hole)
+    nodes = _node_seqs(tmp_path, sid)
+    assert hole not in nodes and nodes[hole + 1] == _REPLAY_PEER_ID
+    assert sorted(set(range(len(lines))) - set(nodes)) == [hole]
+
+    witnessed: list[tuple[int, bool]] = []
+    orig_witness = condensed_reader._witness_adjacent_replay_hole
+
+    def _spy(journal: Path, s: int, **kw: Any) -> bool:
+        out = orig_witness(journal, s, **kw)
+        witnessed.append((s, out))
+        return out
+
+    monkeypatch.setattr(condensed_reader, "_witness_adjacent_replay_hole", _spy)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+
+    for hide in (False, True):
+        for order_kw in (
+            {},
+            {"journal_order": True},
+            {"journal_order": True, "order_ids": [_REPLAY_PEER_ID]},
+        ):
+            tail = condensed_reader.read_condensed_page(
+                sdir, limit_turns=12, live=True, session_id=sid, hide_cross_session=hide, **order_kw
+            )
+            assert tail.condensed_state == "indexed"
+            assert tail.needs_index_refresh is False
+            ids = [e["id"] for e in tail.entries]
+            if hide:
+                # ``peer_message`` is the cross-session hidden set: absent, not duplicated.
+                assert _REPLAY_PEER_ID not in ids
+            else:
+                assert ids.count(_REPLAY_PEER_ID) == 1
+                row = tail.entries[ids.index(_REPLAY_PEER_ID)]
+                if order_kw:
+                    assert tail.journal_order_state == "ready"
+                    assert row["journal_seq"] == hole + 1
+                else:
+                    assert "journal_seq" not in row
+                assert ids[ids.index(_REPLAY_PEER_ID) - 1] == json.loads(lines[hole - 1])["id"]
+            if "order_ids" in order_kw:
+                assert tail.journal_ordinals is not None
+                assert tail.journal_ordinals[_REPLAY_PEER_ID] == hole + 1
+            assert len(ids) == len(set(ids))
+    assert witnessed and all(s == hole and ok for s, ok in witnessed)
+
+    # Cursor ON the surviving canonical row: strictly older rows, never X again.
+    below = condensed_reader.read_condensed_page(
+        sdir, before_id=_REPLAY_PEER_ID, limit_turns=12, session_id=sid, journal_order=True
+    )
+    assert below.condensed_state == "indexed"
+    assert _REPLAY_PEER_ID not in [e["id"] for e in below.entries]
+    assert all(e["journal_seq"] < hole for e in below.entries)
+
+    # Truncation landing AT the hole: a tiny budget from the row after X yields
+    # just X, then the walk continues below it without re-emitting X.
+    after_id = json.loads(lines[hole + 2])["id"]
+    tiny = condensed_reader.read_condensed_page(
+        sdir,
+        before_id=after_id,
+        limit_turns=12,
+        session_id=sid,
+        journal_order=True,
+        max_wire_bytes=1,
+    )
+    assert [e["id"] for e in tiny.entries] == [_REPLAY_PEER_ID]
+    assert tiny.next_before_id == _REPLAY_PEER_ID and tiny.has_more is True
+
+    # Full cursor walks from the tail (two budgets, both hide modes, SQLite and
+    # resident): terminate, never repeat a cursor, no duplicates, no misses.
+    def _walk(budget: int, hide: bool) -> list[str]:
+        collected: list[str] = []
+        before: str | None = None
+        seen: set[str] = set()
+        for _ in range(400):
+            res = condensed_reader.read_condensed_page(
+                sdir,
+                before_id=before,
+                limit_turns=12,
+                live=True,
+                session_id=sid,
+                journal_order=True,
+                max_wire_bytes=budget,
+                hide_cross_session=hide,
+            )
+            assert res.condensed_state == "indexed" and res.needs_index_refresh is False
+            if len(res.entries) + len(res.collapsed_segments) > 1:
+                assert wire_size(_wire_history_page_dict(res, journal_order=True)) <= budget
+            collected = [e["id"] for e in res.entries] + collected
+            if not res.has_more:
+                return collected
+            assert res.next_before_id is not None and res.next_before_id not in seen
+            seen.add(res.next_before_id)
+            before = res.next_before_id
+        raise AssertionError("pagination did not terminate")
+
+    def _check_walks() -> list[list[str]]:
+        walks = []
+        for budget in (6_000, 40_000):
+            for hide in (False, True):
+                got = _walk(budget, hide)
+                assert len(got) == len(set(got)), "duplicate ids across pages"
+                unsettled = [
+                    e for e in got if e == "u-giant" or e.startswith(("gac-", "gtr-", "peer"))
+                ]
+                want = [e for e in expected_ids if not (hide and e == _REPLAY_PEER_ID)]
+                assert unsettled == want
+                walks.append(got)
+        return walks
+
+    sql_walks = _check_walks()
+    # Resident in-memory index path (SQLite window bypassed), same output.
+    idx = ti.refresh_index(tmp_path, sid)
+    assert idx is not None and idx.journal_rows[_REPLAY_PEER_ID] == hole + 1
+    ti._remember(ti._key(tmp_path, sid), idx, None)
+    monkeypatch.setattr(
+        index_read_model, "condensed_window", lambda *_a, **_kw: index_read_model.Result("missing")
+    )
+    assert _check_walks() == sql_walks
+
+
+def test_adjacent_replay_hole_on_raw_batch_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hole is the TOP seq of the second 256-row batch; its canonical twin sits at the
+    bottom of the first (newer) batch and is not re-emitted or skipped."""
+    batch = condensed_reader._RAW_RUN_BATCH_ROWS
+    # Canonical X = last_seq - (batch - 1): first batch is [last-255, last].
+    lines, hole, expected_ids = _replay_hole_lines("adj", num_tool_pairs=300, rows_after=batch - 1)
+    last_seq = len(lines) - 1
+    assert hole + 1 == last_seq - (batch - 1)
+    sid = "sess-replay-boundary"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build="full", hole=hole)
+    pread_batches: list[tuple[int, int]] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _pread_spy(*a: Any, **kw: Any) -> dict[int, TranscriptEntry]:
+        pread_batches.append((min(a[1]), max(a[1])))
+        return orig_pread(*a, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _pread_spy)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+    page = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True
+    )
+    assert page.condensed_state == "indexed" and page.needs_index_refresh is False
+    # Newest batch ends exactly at X; the next batch tops out just BELOW the hole.
+    assert pread_batches[:2] == [(hole + 1, last_seq), (hole - batch + 1, hole - 1)]
+    ids = [e["id"] for e in page.entries]
+    assert ids.count(_REPLAY_PEER_ID) == 1
+    assert page.entries[ids.index(_REPLAY_PEER_ID)]["journal_seq"] == hole + 1
+    unsettled = [e for e in ids if e == "u-giant" or e.startswith(("gac-", "gtr-", "peer"))]
+    assert unsettled == expected_ids[-len(unsettled) :]
+    assert len(unsettled) > batch
+    assert len(ids) == len(set(ids))
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "distinct",
+        "same_len_distinct",
+        "int_vs_float",
+        "triple",
+        "nonadjacent",
+        "custom_type_row",
+        "hub_message",
+        "tool_row",
+        "corrupt_line",
+        "truncated_line",
+        "blank_line",
+        "boundary_shift",
+    ],
+)
+def test_unwitnessed_replay_hole_still_falls_back_to_streaming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    """Every case outside the witnessed ts-only adjacent replay keeps the existing
+    ``_CompanionMismatch`` -> cold streaming route."""
+    base_variant = (
+        "adj"
+        if variant in ("corrupt_line", "truncated_line", "blank_line", "boundary_shift")
+        else variant
+    )
+    lines, hole, _ = _replay_hole_lines(base_variant)
+    sid = f"sess-replay-neg-{variant}"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build="full", hole=hole)
+    journal = sdir / TRANSCRIPT_FILENAME
+    nodes = _node_seqs(tmp_path, sid)
+    assert hole not in nodes, "fixture must leave the interior hole"
+
+    if variant in ("corrupt_line", "truncated_line", "blank_line"):
+        # Same-length in-place rewrite (inode, size and mtime preserved), so the
+        # companion stays current and only the witness can reject the hole.
+        data = journal.read_bytes()
+        start = sum(len(ln) for ln in lines[:hole])
+        old = lines[hole]
+        if variant == "corrupt_line":
+            new = old.replace(b"Check staging", b"Check stagINg", 1)
+        elif variant == "truncated_line":
+            new = old[: len(old) // 2] + b" " * (len(old) - len(old) // 2 - 1) + b"\n"
+        else:
+            new = b" " * (len(old) - 1) + b"\n"
+        assert len(new) == len(old) and new != old
+        st = journal.stat()
+        with journal.open("r+b") as fh:
+            fh.seek(start)
+            fh.write(new)
+        os.utime(journal, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert journal.stat().st_ino == st.st_ino and journal.read_bytes() != data
+    elif variant == "boundary_shift":
+        # Companion claims h-1 ends 8 bytes early: [e0, s1) is no longer one line.
+        hdr = index_read_model.header(tmp_path, sid)
+        assert hdr.value is not None
+        with closing(sqlite3.connect(hdr.value.path)) as conn:
+            conn.execute("UPDATE nodes SET byte_end = byte_end - 8 WHERE seq = ?", (hole - 1,))
+            conn.commit()
+
+    witnessed: list[tuple[int, bool]] = []
+    orig_witness = condensed_reader._witness_adjacent_replay_hole
+
+    def _spy(journal_: Path, s: int, **kw: Any) -> bool:
+        out = orig_witness(journal_, s, **kw)
+        witnessed.append((s, out))
+        return out
+
+    streamed: list[bool] = []
+    orig_stream = condensed_reader.read_condensed_tail_streaming
+
+    def _stream_spy(*a: Any, **kw: Any) -> Any:
+        streamed.append(True)
+        return orig_stream(*a, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_witness_adjacent_replay_hole", _spy)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _stream_spy)
+    page = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True
+    )
+    assert page.condensed_state == "streaming" and streamed == [True]
+    assert page.needs_index_refresh is True
+    assert witnessed and witnessed[0] == (hole, False)
+
+
+def test_distinct_id_neighbour_control_never_consults_witness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CONTROL: distinct neighbour ids leave no hole; both rows render, witness unused."""
+    lines, hole, expected_ids = _replay_hole_lines("control")
+    sid = "sess-replay-control"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build="full", hole=hole)
+    assert sorted(set(range(len(lines))) - set(_node_seqs(tmp_path, sid))) == []
+
+    def _boom(*_a: Any, **_kw: Any) -> bool:
+        raise AssertionError("witness must not run without a hole")
+
+    monkeypatch.setattr(condensed_reader, "_witness_adjacent_replay_hole", _boom)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+    page = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True
+    )
+    assert page.condensed_state == "indexed"
+    ids = [e["id"] for e in page.entries]
+    assert ids[ids.index(_REPLAY_PEER_ID) + 1] == f"{_REPLAY_PEER_ID}-r"
+    assert page.entries[ids.index(_REPLAY_PEER_ID)]["journal_seq"] == hole
 
 
 def test_around_id_bounded_in_unsettled_run_and_large_collapsed_segment(
