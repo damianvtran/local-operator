@@ -43,6 +43,7 @@ CONSTRAINTS & INVARIANTS:
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass, replace
@@ -122,6 +123,20 @@ _COALESCE_GAP_BYTES = 8 * 1024
 #: and large pre-expanded segments so a multi-thousand-row unsettled turn does
 #: not pread and strip rows that cannot fit within ``max_wire_bytes``.
 _RAW_RUN_BATCH_ROWS: Final = 256
+#: Custom ``type:"message"`` cards whose adjacent ts-only re-append may be
+#: witnessed and skipped by :func:`_witness_adjacent_replay_hole`. Only the
+#: shape observed in the field (an inbound peer card persisted twice) is
+#: admitted; tool rows, attention markers, compaction and every other row
+#: kind keep the fail-closed ``_CompanionMismatch`` -> cold-streaming route.
+_ADJACENT_REPLAY_CUSTOM_TYPES: Final = frozenset({"peer_message"})
+#: Extra bytes a witnessed replay line may carry over its canonical twin. The
+#: two lines differ ONLY in the top-level ``ts`` value; a JSON float repr is at
+#: most 24 chars and an ISO-8601 stamp ~35, so 64 bytes covers any ts width
+#: change while refusing anything that could hide a second line or payload.
+#: This is only a read-size bound: the two lines MAY differ in length (e.g.
+#: ``1765.5`` vs ``1765.123456``) and equal lengths prove nothing; equality is
+#: always decided on the parsed objects with ``ts`` removed.
+_ADJACENT_REPLAY_SLACK_BYTES: Final = 64
 
 #: Non-paintable top-level ``type:"custom"`` markers safe to skip BEFORE
 #: ``json.loads`` during cold backward streaming. Notice ``completion_attention``,
@@ -1198,6 +1213,136 @@ def _fetch_seq_range_from_store(
     return out
 
 
+def _witness_adjacent_replay_hole(
+    journal: Path,
+    hole_seq: int,
+    *,
+    root: Path | None,
+    sid: str | None,
+    resident_index: ti.TranscriptIndex | None,
+    covered_end: int,
+    covered_rows: int,
+    live_inode: int,
+    live_size: int,
+    appended_entries: Mapping[int, TranscriptEntry],
+    node_ranges: Mapping[int, tuple[str, int, int]],
+) -> bool:
+    """Prove ``hole_seq`` is an adjacent, ts-only re-append of the row at ``hole_seq + 1``.
+
+    WHY: the index keeps ONE ordinal per durable id (``_scan_full`` last-wins,
+    ``nodes.id`` UNIQUE), so a message persisted twice back-to-back leaves an
+    interior ``nodes`` hole at the earlier ordinal after both the full build
+    and the suffix refresh. The raw unsettled loader then raised
+    ``_CompanionMismatch`` on every tail open (and every ``before_id`` page
+    spanning the hole) and paid a cold streaming read that also re-armed an
+    index refresh which rebuilt the same hole.
+
+    The hole may be skipped only when the journal itself witnesses that the
+    hole line is the canonical row's twin. Every check must hold:
+
+    * ``hole_seq - 1`` and ``hole_seq + 1`` both have ranges from the same
+      companion publication (bounded ``h-1..h+1`` lookup, never a journal
+      scan), so the hole is a single isolated seq; a chain (triple replay)
+      leaves ``h-1`` missing too and fails. ``hole_seq == 0`` fails closed.
+    * ``[end(h-1), start(h+1))`` is exactly ONE newline-terminated line, no
+      larger than its twin plus :data:`_ADJACENT_REPLAY_SLACK_BYTES`.
+    * Both lines parse to JSON objects with the same ``id``, which the index
+      holds at ``hole_seq + 1`` (unique ``nodes.id`` / resident ``journal_rows``).
+    * Both are ``type:"message"`` custom cards in :data:`_ADJACENT_REPLAY_CUSTOM_TYPES`
+      (a non-string ``custom_type`` fails closed, never raises).
+    * Both carry a numeric top-level ``ts`` (not bool), and after popping ONLY
+      that ``ts``, canonical ``json.dumps`` of both are equal (type-strict:
+      ``1``, ``1.0`` and ``true`` serialize differently).
+
+    Anything else (distinct payload, non-adjacent duplicate, other row type,
+    corrupt/moved/truncated/blank source, out-of-bounds range) returns
+    ``False`` and the caller raises exactly as before. Note that cold streaming
+    renders BOTH physical rows; the indexed page deliberately shows the one
+    canonical row at its later ordinal.
+    """
+    h = hole_seq
+    if h <= 0 or h + 1 >= covered_rows or h in appended_entries or (h + 1) in appended_entries:
+        return False
+    neighbours = _fetch_seq_range_from_store(
+        root,
+        sid,
+        resident_index,
+        journal,
+        h - 1,
+        h + 1,
+        covered_end=covered_end,
+        live_inode=live_inode,
+        existing_ranges={s: node_ranges[s] for s in (h - 1, h + 1) if s in node_ranges},
+    )
+    below, above = neighbours.get(h - 1), neighbours.get(h + 1)
+    if h in neighbours or below is None or above is None:
+        return False
+    canon_id, s1, e1 = above
+    e0 = below[2]
+    if resident_index is not None and resident_index.journal_rows.get(canon_id) != h + 1:
+        return False
+    hole_len = s1 - e0
+    if not (
+        0 < e0 < s1 < e1 <= min(covered_end, live_size)
+        and hole_len <= (e1 - s1) + _ADJACENT_REPLAY_SLACK_BYTES
+        and (e1 - e0) <= _MAX_INDEXED_ROW_BYTES
+    ):
+        return False
+    try:
+        # Same guards as ``_pread_entries_by_seq``: pinned inode, bounded by
+        # the live size the page already witnessed, exact-length read.
+        with journal.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            if st.st_ino != live_inode or e1 > min(st.st_size, live_size):
+                return False
+            handle.seek(e0)
+            buf = handle.read(e1 - e0)
+        if len(buf) != e1 - e0:
+            return False
+        hole_raw, canon_raw = buf[:hole_len], buf[hole_len:]
+        if not (
+            hole_raw.endswith(b"\n")
+            and hole_raw.count(b"\n") == 1
+            and canon_raw.endswith(b"\n")
+            and canon_raw.count(b"\n") == 1
+        ):
+            return False
+        hole_obj = json.loads(hole_raw.decode("utf-8"))
+        canon_obj = json.loads(canon_raw.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return False
+    if not (isinstance(hole_obj, dict) and isinstance(canon_obj, dict)):
+        return False
+    if hole_obj.get("id") != canon_id or canon_obj.get("id") != canon_id:
+        return False
+    payload = canon_obj.get("payload")
+    custom_type = payload.get("custom_type") if isinstance(payload, dict) else None
+    if not (
+        canon_obj.get("type") == "message"
+        and isinstance(payload, dict)
+        and payload.get("kind") == "custom"
+        # A malformed list/object ``custom_type`` is unhashable: check ``str``
+        # first so it fails closed instead of raising ``TypeError`` past
+        # ``read_condensed_page`` (which only catches ``_CompanionMismatch``).
+        and isinstance(custom_type, str)
+        and custom_type in _ADJACENT_REPLAY_CUSTOM_TYPES
+    ):
+        return False
+    # Scope is "only the journal ts differs": both lines must carry the
+    # journal's numeric ``ts``. An absent, null, string, bool or nested ``ts``
+    # is not that shape, so it fails closed to the existing route.
+    for obj in (hole_obj, canon_obj):
+        ts_val = obj.pop("ts", None)
+        if isinstance(ts_val, bool) or not isinstance(ts_val, (int, float)):
+            return False
+    try:
+        return json.dumps(hole_obj, sort_keys=True, separators=(",", ":")) == json.dumps(
+            canon_obj, sort_keys=True, separators=(",", ":")
+        )
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def _read_appended_suffix(
     journal: Path,
     *,
@@ -1421,6 +1566,7 @@ def _load_and_strip_span_bounded(
     diff_bindings: bool,
     journal_order: bool,
     strip_memo: StripMemo,
+    allow_adjacent_replay_holes: bool = False,
 ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int, bool, bool]:
     """Load, filter, strip, and clip rows in ``[span_lo..span_hi]`` in bounded batches.
 
@@ -1433,6 +1579,12 @@ def _load_and_strip_span_bounded(
 
     Returns ``(wire_entries, raw_entries, entry_seqs, wire_bytes, omitted_older, omitted_newer)``
     in strict chronological order.
+
+    ``allow_adjacent_replay_holes`` is passed ONLY by the Step-1 raw/unsettled
+    tail loader: there a ``nodes`` hole proven by
+    :func:`_witness_adjacent_replay_hole` is skipped (its canonical twin is
+    emitted once at the later ordinal) instead of failing the whole page to
+    cold streaming. Every other caller keeps the strict missing-range check.
     """
     if span_lo > span_hi:
         return [], [], [], 0, False, False
@@ -1477,6 +1629,22 @@ def _load_and_strip_span_bounded(
                 continue
             rng = node_ranges.get(s)
             if rng is None:
+                if allow_adjacent_replay_holes and _witness_adjacent_replay_hole(
+                    journal,
+                    s,
+                    root=root,
+                    sid=sid,
+                    resident_index=resident_index,
+                    covered_end=covered_end,
+                    covered_rows=covered_rows,
+                    live_inode=live_inode,
+                    live_size=live_size,
+                    appended_entries=appended_entries,
+                    node_ranges=node_ranges,
+                ):
+                    # Witnessed ts-only twin of ``s + 1``: emit nothing here; the
+                    # canonical row is read at its own (later) ordinal.
+                    continue
                 raise _CompanionMismatch(f"missing byte range for seq {s}")
             batch_ranges[s] = rng
 
@@ -1903,6 +2071,9 @@ def _assemble_indexed_page(
                 diff_bindings=diff_bindings,
                 journal_order=journal_order,
                 strip_memo=strip_memo,
+                # Only the tail raw-run loader tolerates witnessed replay holes;
+                # settled runs, around_id, pre-expanded segments keep failing closed.
+                allow_adjacent_replay_holes=True,
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             raw_acc_bytes += b_bytes

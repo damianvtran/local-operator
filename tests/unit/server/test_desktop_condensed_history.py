@@ -1774,3 +1774,41 @@ async def test_condensed_fire_and_forget_refresh_retrieves_task_exception(
     finally:
         loop.set_exception_handler(previous_handler)
         await pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_custom_type", [["peer_message"], {"t": "peer_message"}])
+async def test_malformed_custom_type_replay_hole_serves_200_via_fallback(
+    tmp_path: Path, bad_custom_type: Any
+) -> None:
+    """Review round 1 (#5268): an adjacent same-id replay whose ``custom_type`` is an
+    unhashable list/object leaves a ``nodes`` hole the replay witness must REJECT
+    without raising, so ``/history`` keeps answering 200 via the cold fallback
+    (it returned 500 when the frozenset membership test raised ``TypeError``)."""
+    sid = "c0de0000ad05"
+    sdir = _make_dense_journal(tmp_path, sid, turns=3, tools_per_turn=3, unsettled_tail=True)
+    journal = sdir / TRANSCRIPT_FILENAME
+    lines = journal.read_bytes().splitlines(keepends=True)
+    prev_ts = float(json.loads(lines[-2])["ts"])
+    card = {
+        "id": "peer-bad-ct",
+        "ts": prev_ts + 0.25,
+        "type": "message",
+        "payload": {"kind": "custom", "custom_type": bad_custom_type, "details": {"body": "x"}},
+    }
+    twin = {**card, "ts": prev_ts + 0.75}
+    raw = [(json.dumps(o) + "\n").encode("utf-8") for o in (card, twin)]
+    journal.write_bytes(b"".join(lines[:-1] + raw + lines[-1:]))
+    _index_session(tmp_path, sid)
+    app, pool = _build_app(tmp_path)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&journal_order=1", headers=AUTH
+            )
+        assert resp.status_code == 200
+        res = resp.json()["result"]
+        assert res["condensed_state"] == "streaming"
+        assert "peer-bad-ct" in [e["id"] for e in res["entries"]]
+    finally:
+        await pool.close()
