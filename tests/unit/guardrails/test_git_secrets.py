@@ -152,7 +152,10 @@ def test_blocks_staged_secrets_and_never_prints_raw_value(
     assert refusal.startswith(f"{BLOCK_MARKER} [{PRE_PUSH_SECRET_LEAK_RULE}]")
     assert f"{filename}:2" in refusal
     assert secret_value not in refusal
-    assert "git reset HEAD" in refusal
+    assert "os.environ.get" in refusal
+    assert "rather than dropping or unstaging the file from git" in refusal
+    assert ".gitignore" not in refusal
+    assert "git rm --cached" not in refusal
 
 
 def test_blocks_staged_env_file_and_allows_env_example(tmp_path: Path) -> None:
@@ -169,6 +172,50 @@ def test_blocks_staged_env_file_and_allows_env_example(tmp_path: Path) -> None:
     refusal, _targets = hit
     assert refusal.startswith(f"{BLOCK_MARKER} [{PRE_PUSH_SECRET_LEAK_RULE}]")
     assert ".env (secret-file)" in refusal
+    assert ".gitignore" in refusal
+    assert "git rm --cached" in refusal
+
+
+def test_format_secret_leak_refusal_splits_code_vs_standalone_secret_files() -> None:
+    """Gen 10: code-line leaks instruct sanitize-in-place without suggesting
+    dropping/unstaging or ``.gitignore``; standalone secret files keep
+    ``.gitignore`` + ``git rm --cached``; mixed findings clearly separate both."""
+    from local_operator.guardrails.git_secrets import (
+        SecretFinding,
+        format_secret_leak_refusal,
+    )
+
+    code_finding = SecretFinding(path="run.py", line=14, shape="openai-key")
+    file_finding = SecretFinding(path=".env", line=None, shape="secret-file")
+
+    # 1) Code-only findings (commit & push): edit in place, NO .gitignore / git rm --cached.
+    for op in ("commit", "push"):
+        code_msg = format_secret_leak_refusal(op, [code_finding])
+        assert "run.py:14 (openai-key)" in code_msg
+        assert "Keep required code/script/config files in the repository" in code_msg
+        assert "os.environ.get" in code_msg
+        assert "rather than dropping or unstaging the file from git" in code_msg
+        assert ".gitignore" not in code_msg
+        assert "git rm --cached" not in code_msg
+        assert "git reset HEAD <file>" not in code_msg
+        if op == "push":
+            assert "git reset --soft HEAD~1" in code_msg
+
+    # 2) Standalone secret file only (commit & push): mentions .gitignore + git rm --cached.
+    for op in ("commit", "push"):
+        file_msg = format_secret_leak_refusal(op, [file_finding])
+        assert ".env (secret-file)" in file_msg
+        assert ".gitignore" in file_msg
+        assert "git rm --cached" in file_msg
+        assert "Keep required code/script/config files" not in file_msg
+
+    # 3) Mixed findings: gives BOTH sanitize-in-place for code AND .gitignore for secret files.
+    mixed_msg = format_secret_leak_refusal("commit", [code_finding, file_finding])
+    assert "run.py:14 (openai-key)" in mixed_msg
+    assert ".env (secret-file)" in mixed_msg
+    assert "Keep required code/script/config files in the repository" in mixed_msg
+    assert "For standalone secret files, add them to `.gitignore`" in mixed_msg
+    assert "git rm --cached" in mixed_msg
 
 
 def test_allows_placeholders_env_refs_and_clean_code(tmp_path: Path) -> None:

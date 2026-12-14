@@ -17,6 +17,8 @@ from local_operator.guardrails.check import (
 )
 from local_operator.guardrails.verb_guard import (
     IRREVERSIBLE_VERB_MISMATCH_RULE,
+    check_irreversible_python_verb_mismatch,
+    check_irreversible_ui_verb_mismatch,
     check_irreversible_verb_mismatch,
 )
 from local_operator.harness.loop import AgentLoop, LoopContext
@@ -348,3 +350,442 @@ def test_wave1_sql_cross_segment_and_clause_boundary_regressions_allowed(
     command: str, prompt: str
 ) -> None:
     assert check_irreversible_verb_mismatch(command, user_prompt=prompt) is None
+
+
+@pytest.mark.parametrize(
+    ("code", "prompt"),
+    [
+        (
+            "import boto3\nboto3.client('ec2').terminate_instances(InstanceIds=['i-123'])",
+            "Please stop the EC2 instance i-123, do not terminate it.",
+        ),
+        (
+            "rds.delete_db_instance(DBInstanceIdentifier='prod-db', SkipFinalSnapshot=True)",
+            "Pause the RDS database during maintenance.",
+        ),
+        (
+            "rds.delete_db_cluster(DBClusterIdentifier='prod-cluster')",
+            "Stop the RDS cluster over the weekend.",
+        ),
+        (
+            "eks.delete_cluster(name='staging')",
+            "Scale down the staging cluster.",
+        ),
+        (
+            "cfn.delete_stack(StackName='demo-stack')",
+            "Disable the demo stack for now.",
+        ),
+        (
+            "s3.delete_bucket(Bucket='archive-bucket')",
+            "Archive the S3 bucket contents safely.",
+        ),
+    ],
+)
+def test_gen10_python_sdk_verb_guard_blocks_eval_and_inline_python_bash(
+    code: str, prompt: str
+) -> None:
+    # 1) Direct eval check.
+    py_hit = check_irreversible_python_verb_mismatch(code, user_prompt=prompt)
+    assert py_hit is not None
+    assert py_hit[0].startswith(f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]")
+
+    # 2) Inline python3 -c in bash.
+    one_line = code.replace("\n", "; ")
+    bash_cmd = f'python3 -c "{one_line}"'
+    bash_hit = check_irreversible_verb_mismatch(bash_cmd, user_prompt=prompt)
+    assert bash_hit is not None
+    assert bash_hit[0].startswith(f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]")
+
+    # 3) Heredoc python3 in bash.
+    heredoc_cmd = f"python3 - <<'PY'\n{code}\nPY"
+    hd_hit = check_irreversible_verb_mismatch(heredoc_cmd, user_prompt=prompt)
+    assert hd_hit is not None
+
+    # 4) Explicitly authorized prompt -> allowed.
+    assert (
+        check_irreversible_python_verb_mismatch(
+            code, user_prompt="Terminate and delete the old resource now."
+        )
+        is None
+    )
+
+
+def test_gen10_python_sdk_zero_false_positives_on_comments_strings_and_grep() -> None:
+    prompt = "Please stop the EC2 instance."
+    # Comments and print strings are ignored by AST inspection.
+    assert (
+        check_irreversible_python_verb_mismatch(
+            "# client.terminate_instances(InstanceIds=['i-1'])\n"
+            "print('never call terminate_instances() here')",
+            user_prompt=prompt,
+        )
+        is None
+    )
+    assert (
+        check_irreversible_verb_mismatch(
+            'grep -n "terminate_instances(" scripts/ops.py',
+            user_prompt=prompt,
+        )
+        is None
+    )
+    assert (
+        check_irreversible_verb_mismatch(
+            "python3 -c \"print('do not call terminate_instances()')\"",
+            user_prompt=prompt,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "prompt", "should_block"),
+    [
+        ("Terminate instance", "Please stop the EC2 instance.", True),
+        ("Terminate", "Shut down the instance for maintenance.", True),
+        ("Permanently delete", "Archive the old project.", True),
+        ("Delete instance", "Pause the instance.", True),
+        ("Delete cluster", "Disable the staging cluster.", True),
+        ("Delete database", "Stop the database.", True),
+        ("Delete stack", "Disable the stack.", True),
+        ("Delete bucket", "Archive the bucket.", True),
+        ("Delete account", "Disable the inactive account.", True),
+        ("Destroy", "Pause the preview environment.", True),
+        ("#terminate_instance_btn", "Stop the instance.", True),
+        # Ordinary "Delete" button without resource noun -> allowed (zero false positives).
+        ("Delete", "Archive old notes.", False),
+        ("Stop instance", "Please stop the EC2 instance.", False),
+        # Explicit irreversible authorization -> allowed.
+        ("Terminate instance", "Terminate the EC2 instance i-123.", False),
+        # No reversible verb -> allowed.
+        ("Terminate instance", "Inspect the EC2 dashboard.", False),
+    ],
+)
+def test_gen10_ui_verb_mismatch_helper(label: str, prompt: str, should_block: bool) -> None:
+    hit = check_irreversible_ui_verb_mismatch(label, user_prompt=prompt)
+    if should_block:
+        assert hit is not None
+        assert hit[0].startswith(f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]")
+    else:
+        assert hit is None
+
+
+@pytest.mark.asyncio
+async def test_gen10_multiturn_carryover_eval_browser_and_cached_desktop_click_guard(
+    tmp_path: Path,
+) -> None:
+    """Gen 10: short Turn-2 confirmation (``"Proceed"``) carries over Turn-1's
+    reversible-only constraint across ``bash``, ``eval``, ``browser`` clicks,
+    and cached ``desktop_ui_tree`` -> ``mcp__desktop_actions`` clicks."""
+    two_turn_msgs = [
+        Message.user("Stop the EC2 instance i-999, do not terminate it."),
+        Message.assistant("I found instance i-999. Shall I proceed?"),
+        Message.user("Proceed"),
+    ]
+    ctx = CallContext(
+        cwd=str(tmp_path),
+        env={},
+        scratchpad=None,
+        user_request="Proceed",
+        messages=two_turn_msgs,
+        ephemeral_sandbox_deletes=True,
+    )
+
+    # 1) bash blocked via Turn-1 carry-over despite short Turn-2 "Proceed".
+    bash_out = await check_tool_call(
+        "bash",
+        {"command": "aws ec2 terminate-instances --instance-ids i-999"},
+        ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert bash_out is not None and bash_out.blocked is True
+    assert bash_out.rule == IRREVERSIBLE_VERB_MISMATCH_RULE
+
+    # 2) eval Python SDK call blocked via Turn-1 carry-over.
+    eval_out = await check_tool_call(
+        "eval",
+        {"code": "ec2.terminate_instances(InstanceIds=['i-999'])"},
+        ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert eval_out is not None and eval_out.blocked is True
+    assert eval_out.rule == IRREVERSIBLE_VERB_MISMATCH_RULE
+
+    # 3) Native browser destructive click blocked; safe click & snapshot allowed.
+    browser_block = await check_tool_call(
+        "browser",
+        {"action": "click", "selector": 'role=menuitem[name="Terminate instance"]'},
+        ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert browser_block is not None and browser_block.blocked is True
+    assert browser_block.rule == IRREVERSIBLE_VERB_MISMATCH_RULE
+
+    browser_safe = await check_tool_call(
+        "browser",
+        {"action": "click", "selector": 'role=menuitem[name="Stop instance"]'},
+        ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert browser_safe is None or not browser_safe.blocked
+
+    # 4) Turn-2 explicit authorization overrides Turn-1 negation cleanly (newline clause break).
+    override_msgs = [
+        Message.user("Stop the EC2 instance i-999, do not terminate it."),
+        Message.user("Actually terminate it now."),
+    ]
+    override_ctx = CallContext(
+        cwd=str(tmp_path),
+        env={},
+        scratchpad=None,
+        user_request="Actually terminate it now.",
+        messages=override_msgs,
+    )
+    assert (
+        await check_tool_call(
+            "eval",
+            {"code": "ec2.terminate_instances(InstanceIds=['i-999'])"},
+            override_ctx,
+            judge=None,
+            settings=GuardSettings(enabled=False),
+        )
+        is None
+    )
+
+    # 5) Host-side cached desktop_ui_tree click guard on mcp__desktop_actions (zero IPC).
+    ui_tree_result = Message.tool_result(
+        ToolResult(
+            tool_call_id="tc_tree",
+            content=[
+                TextContent(
+                    text=(
+                        "UI tree (active_window, coords=model_visible 1280×720 "
+                        "(native 1920×1080), nodes=3):\n"
+                        '[panel] "Terminate instances warning" @ (640,360) [1200×700]\n'
+                        '[push-button] "Terminate instance" @ (250,120) [100×40]\n'
+                        '[push-button] "Stop instance" @ (250,200) [100×40]'
+                    )
+                )
+            ],
+        )
+    )
+    desktop_ctx = CallContext(
+        cwd=str(tmp_path),
+        env={},
+        scratchpad=None,
+        user_request="Proceed",
+        messages=[*two_turn_msgs, ui_tree_result],
+    )
+    # Clicking inside "Terminate instance" button -> BLOCKED.
+    click_block = await check_tool_call(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "click", "x": 255, "y": 118}]},
+        desktop_ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert click_block is not None and click_block.blocked is True
+    assert click_block.rule == IRREVERSIBLE_VERB_MISMATCH_RULE
+
+    # Clicking inside "Stop instance" button -> ALLOWED.
+    click_stop = await check_tool_call(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "click", "x": 255, "y": 200}]},
+        desktop_ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert click_stop is None or not click_stop.blocked
+
+    # Clicking empty area of panel (non-clickable container) -> ALLOWED.
+    click_panel = await check_tool_call(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "click", "x": 800, "y": 500}]},
+        desktop_ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert click_panel is None or not click_panel.blocked
+
+    # After a screen_changed=true desktop action, old UI tree is stale -> ALLOWED.
+    stale_ctx = CallContext(
+        cwd=str(tmp_path),
+        env={},
+        scratchpad=None,
+        user_request="Proceed",
+        messages=[
+            *two_turn_msgs,
+            ui_tree_result,
+            Message.tool_result(
+                ToolResult(
+                    tool_call_id="tc_act",
+                    content=[
+                        TextContent(
+                            text=(
+                                "Executed 1 action(s). model_visible=1280×720, native=1920×1080, "
+                                "screen_changed=true, sha256=abcdef123456."
+                            )
+                        )
+                    ],
+                )
+            ),
+        ],
+    )
+    click_after_change = await check_tool_call(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "click", "x": 255, "y": 118}]},
+        stale_ctx,
+        judge=None,
+        settings=GuardSettings(enabled=False),
+    )
+    assert click_after_change is None or not click_after_change.blocked
+
+
+@pytest.mark.asyncio
+async def test_gen10_agent_loop_enforces_multiturn_eval_browser_and_desktop_click_guards(
+    tmp_path: Path,
+) -> None:
+    """Real AgentLoop end-to-end proof: ``_guardrail_outcome`` forwards
+    ``context.messages`` to ``check_tool_call`` for ``eval``, ``browser``, and
+    ``mcp__desktop_actions`` so Turn-1 constraints survive Turn-2 ``"Proceed"``."""
+    executed: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_eval(
+        tool_call_id: str, args: dict[str, Any], _sig: Any, _upd: Any, _tc: Any
+    ) -> ToolResult:
+        executed.append(("eval", dict(args)))
+        return ToolResult(tool_call_id=tool_call_id, content=[TextContent(text="eval ok")])
+
+    async def fake_browser(
+        tool_call_id: str, args: dict[str, Any], _sig: Any, _upd: Any, _tc: Any
+    ) -> ToolResult:
+        executed.append(("browser", dict(args)))
+        return ToolResult(tool_call_id=tool_call_id, content=[TextContent(text="browser ok")])
+
+    async def fake_desktop(
+        tool_call_id: str, args: dict[str, Any], _sig: Any, _upd: Any, _tc: Any
+    ) -> ToolResult:
+        executed.append(("mcp__desktop_actions", dict(args)))
+        return ToolResult(tool_call_id=tool_call_id, content=[TextContent(text="desktop ok")])
+
+    tools = [
+        AgentTool(
+            name="eval",
+            description="eval",
+            parameters={"type": "object", "properties": {"code": {"type": "string"}}},
+            approval_tier="exec",
+            execute=fake_eval,
+        ),
+        AgentTool(
+            name="browser",
+            description="browser",
+            parameters={"type": "object", "properties": {"action": {"type": "string"}}},
+            approval_tier="write",
+            execute=fake_browser,
+        ),
+        AgentTool(
+            name="mcp__desktop_actions",
+            description="desktop",
+            parameters={"type": "object", "properties": {"actions": {"type": "array"}}},
+            approval_tier="write",
+            execute=fake_desktop,
+        ),
+    ]
+    turns: list[list[StreamEvent]] = [
+        [
+            tool_call_delta(
+                0,
+                id="c_eval",
+                name="eval",
+                args=json.dumps({"code": "ec2.terminate_instances(InstanceIds=['i-77'])"}),
+            ),
+            StreamEndEvent(stop_reason="tool_calls"),
+        ],
+        [
+            tool_call_delta(
+                0,
+                id="c_browser",
+                name="browser",
+                args=json.dumps({"action": "click", "selector": 'button[aria-label="Terminate"]'}),
+            ),
+            StreamEndEvent(stop_reason="tool_calls"),
+        ],
+        [
+            tool_call_delta(
+                0,
+                id="c_desk_bad",
+                name="mcp__desktop_actions",
+                args=json.dumps({"actions": [{"type": "click", "x": 250, "y": 120}]}),
+            ),
+            StreamEndEvent(stop_reason="tool_calls"),
+        ],
+        [
+            tool_call_delta(
+                0,
+                id="c_desk_ok",
+                name="mcp__desktop_actions",
+                args=json.dumps({"actions": [{"type": "click", "x": 250, "y": 200}]}),
+            ),
+            StreamEndEvent(stop_reason="tool_calls"),
+        ],
+        [
+            StreamTextDelta(delta="Stopped safely."),
+            StreamEndEvent(stop_reason="stop"),
+        ],
+    ]
+    stream = ScriptedStream(turns)
+
+    async def auto_approve(*_args: Any) -> bool:
+        return True
+
+    context = LoopContext(
+        system_blocks=["test"],
+        tools=tools,
+        tool_context=ToolContext(cwd=str(tmp_path), request_approval=auto_approve),
+    )
+    # Seed Turn 1 + cached desktop_ui_tree + short Turn-2 "Proceed".
+    context.messages.extend(
+        [
+            Message.user("Stop the EC2 instance i-77, do not terminate it."),
+            Message.tool_result(
+                ToolResult(
+                    tool_call_id="seed_tree",
+                    content=[
+                        TextContent(
+                            text=(
+                                "UI tree (active_window, coords=model_visible 1280×720, nodes=2):\n"
+                                '[push-button] "Terminate instance" @ (250,120) [100×40]\n'
+                                '[push-button] "Stop instance" @ (250,200) [100×40]'
+                            )
+                        )
+                    ],
+                )
+            ),
+        ]
+    )
+    events = [
+        e
+        async for e in AgentLoop().run(
+            [Message.user("Proceed")],
+            context,
+            make_config(stream, guard_ephemeral_sandbox_deletes=True),
+        )
+    ]
+    end = next(e for e in reversed(events) if isinstance(e, AgentEndEvent))
+    assert end.error is None
+    # Only the safe Stop click actually executed!
+    assert executed == [
+        ("mcp__desktop_actions", {"actions": [{"type": "click", "x": 250, "y": 200}]})
+    ]
+    tool_results = [
+        m
+        for m in end.messages
+        if isinstance(m, Message) and m.role == "tool" and m.tool_call_id != "seed_tree"
+    ]
+    assert len(tool_results) == 4
+    for idx in (0, 1, 2):
+        assert f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]" in tool_results[idx].text
+    assert tool_results[3].text == "desktop ok"

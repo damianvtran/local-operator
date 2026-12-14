@@ -12,8 +12,12 @@ import pytest
 from local_operator.harness.artifact_ledger import (
     DEFAULT_MANIFEST_MAX_CHARS,
     MAX_COMMAND_SUMMARY_CHARS,
+    MAX_GUARDRAIL_BLOCKS,
     MAX_MUTATING_COMMANDS,
+    MAX_REFERENCED_URLS,
     MAX_SOURCE_FILES_READ,
+    PRIMARY_SOURCE_EXTENSIONS,
+    VISUAL_DELIVERABLE_EXTENSIONS,
     ExecutionArtifactLedger,
     _extract_git_push_refs,
     _is_mutating_shell_command,
@@ -469,3 +473,237 @@ def test_gui_tool_calls_and_gui_mutation_count_track_desktop_and_browser_activit
     assert ledger.gui_tool_calls == 4
     assert ledger.gui_mutation_count == 2
     assert ledger.mutation_count == 2
+
+
+def test_gen10_bash_eval_source_reads_out_of_cwd_writes_and_symlink_filtering(
+    tmp_path: Path,
+) -> None:
+    """Gen 10: ``bash`` and ``eval`` extract non-sensitive primary sources and
+    out-of-cwd writes, classify via redirects & mtime, enforce the 12-path cap,
+    and never leak ``.env`` or symlinks to sensitive targets."""
+    # Verify extended source & visual deliverable extensions.
+    for ext in (
+        ".mlt",
+        ".kdenlive",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".pptx",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".html",
+        ".htm",
+        ".srt",
+        ".vtt",
+    ):
+        assert ext in PRIMARY_SOURCE_EXTENSIONS
+    for ext in (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"):
+        assert ext in VISUAL_DELIVERABLE_EXTENSIONS
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # Pre-existing primary source files & sensitive file + symlink-to-env created before turn start.
+    pre_db = workspace / "analytics.sqlite3"
+    pre_db.write_bytes(b"sqlite")
+    pre_mlt = outside / "timeline.mlt"
+    pre_mlt.write_text("<mlt/>", encoding="utf-8")
+    pre_csv = outside / "inputs.csv"
+    pre_csv.write_text("a,b\n1,2\n", encoding="utf-8")
+    secret_env = tmp_path / ".env"
+    secret_env.write_text("API_KEY=secret\n", encoding="utf-8")
+    symlink_env = workspace / "innocent.csv"
+    symlink_env.symlink_to("../.env")
+
+    time.sleep(0.02)
+    turn_start_ns = time.time_ns()
+    time.sleep(0.02)
+
+    # Files created/modified during turn (including out-of-cwd video deliverable).
+    out_video = outside / "final_cut.mp4"
+    out_video.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    out_slides = outside / "deck.pptx"
+    out_slides.write_bytes(b"PK\x03\x04")
+
+    ledger = ExecutionArtifactLedger(cwd=workspace, turn_start_ns=turn_start_ns)
+
+    # 1) bash: reads pre-existing sqlite3/mlt, writes redirect + -o + cp dest + video output,
+    #    and touches sensitive/symlink/skipped/glob tokens that MUST be filtered out.
+    ledger.record_tool_execution(
+        "bash",
+        {
+            "command": (
+                f"sqlite3 analytics.sqlite3 'SELECT 1' && "
+                f"cat {pre_mlt} innocent.csv .env ~/.ssh/id_rsa node_modules/pkg/a.json '*.csv' && "
+                f"echo ok > summary.html && "
+                f"ffmpeg -i {pre_mlt} -o {out_video} && "
+                f"cp {pre_csv} copied.csv"
+            )
+        },
+        "ok",
+        False,
+    )
+
+    # 2) eval: reads pre-existing CSV, writes out-of-cwd pptx (mtime >= turn_start_ns),
+    #    attempts symlink-to-env and skipped dir (filtered).
+    ledger.record_tool_execution(
+        "eval",
+        {
+            "code": (
+                f"a = open({str(pre_csv)!r}).read()\n"
+                f"b = open({str(out_slides)!r}, 'wb')\n"
+                "c = open('innocent.csv').read()\n"
+                "d = open('node_modules/pkg/index.html').read()\n"
+            )
+        },
+        "ok",
+        False,
+    )
+
+    assert "analytics.sqlite3" in ledger.source_files_read
+    assert str(pre_mlt.resolve()) in ledger.source_files_read
+    assert str(pre_csv.resolve()) in ledger.source_files_read
+    assert "summary.html" in ledger.mutated_files
+    assert "copied.csv" in ledger.mutated_files
+    assert str(out_video.resolve()) in ledger.mutated_files
+    assert str(out_video.resolve()) in ledger.visual_deliverables
+    assert str(out_slides.resolve()) in ledger.mutated_files
+    assert str(out_slides.resolve()) in ledger.visual_deliverables
+
+    # Sensitive files, symlink-to-.env, skipped dirs, and globs NEVER enter ledger.
+    all_recorded = set(ledger.source_files_read) | set(ledger.mutated_files)
+    for forbidden in ("innocent.csv", ".env", "id_rsa", "node_modules", "*.csv"):
+        assert not any(forbidden in item for item in all_recorded), (forbidden, all_recorded)
+
+    # 3) Per-call 12-candidate cap on bash & eval.
+    cap_ledger = ExecutionArtifactLedger(cwd=workspace, turn_start_ns=turn_start_ns)
+    many_files = " ".join(f"item_{i:02d}.csv" for i in range(20))
+    cap_ledger.record_tool_execution("bash", {"command": f"cat {many_files}"}, "ok", False)
+    assert len(cap_ledger.source_files_read) == 12
+
+
+def test_gen10_urls_gui_launch_read_checks_guardrail_blocks_and_manifest_tabs(
+    tmp_path: Path,
+) -> None:
+    """Gen 10: URL scrubbing + localhost flag + 8-URL cap, GUI app launch detection
+    (excluding ``--headless``), post-mutation read checks, guardrail block recording,
+    and ``render_manifest(open_browser_tabs=...)`` formatting & budget enforcement."""
+    secret = "live-api-token-99887766"
+    ledger = ExecutionArtifactLedger(cwd=tmp_path)
+
+    # Read before any mutation does NOT increment post_mutation_read_checks.
+    ledger.record_tool_execution("read", {"path": "docs/spec.md"}, "spec", False)
+    assert ledger.post_mutation_read_checks == 0
+    assert ledger.has_gui_app_launch is False
+    assert ledger.has_localhost_url is False
+
+    # Headless soffice & blender -b do NOT count as GUI desktop launches.
+    ledger.record_tool_execution(
+        "bash",
+        {"command": "soffice --headless --convert-to pdf report.docx && blender -b scene.blend"},
+        "ok",
+        False,
+    )
+    assert ledger.has_gui_app_launch is False
+
+    # Launching an interactive GUI app (bash or start_service) sets has_gui_app_launch.
+    ledger.record_tool_execution(
+        "start_service",
+        {"name": "editor", "cwd": str(tmp_path), "command": "nohup gimp poster.png &"},
+        "started",
+        False,
+    )
+    assert ledger.has_gui_app_launch is True
+
+    # Post-mutation read checks increment on successful read/readonly-bash/eval/browser/web_fetch,
+    # NOT on failed reads or todo/ask.
+    ledger.record_tool_execution("read", {"path": "docs/spec.md"}, "spec", False)
+    ledger.record_tool_execution("bash", {"command": "cat docs/spec.md"}, "spec", False)
+    ledger.record_tool_execution("eval", {"code": "print(1 + 1)"}, "2", False)
+    ledger.record_tool_execution("browser", {"action": "snapshot"}, "dom", False)
+    ledger.record_tool_execution("read", {"path": "missing.md"}, "ENOENT", True)
+    ledger.record_tool_execution("todo", {"op": "list"}, "ok", False)
+    assert ledger.post_mutation_read_checks == 4
+
+    # URL extraction & scrubbing across bash, eval, web_fetch, web_read, browser (capped at 8).
+    ledger.record_tool_execution(
+        "web_fetch",
+        {"url": f"https://u:pw123@api.example.com/v1?token={secret}&page=1"},
+        "ok",
+        False,
+    )
+    ledger.record_tool_execution(
+        "web_read",
+        {"url": "http://localhost:3000/dashboard?api_key=rawkey99&tab=main"},
+        "ok",
+        False,
+    )
+    ledger.record_tool_execution(
+        "browser",
+        {"action": "goto", "url": "http://127.0.0.1:8080/items#access_token=fragtok"},
+        "ok",
+        False,
+    )
+    ledger.record_tool_execution(
+        "bash",
+        {"command": "curl -s https://service.example.org/status?auth=secretauth"},
+        "ok",
+        False,
+    )
+    ledger.record_tool_execution(
+        "eval",
+        {"code": 'u = "https://data.example.net/feed?secret=topsec&fmt=json"'},
+        "ok",
+        False,
+    )
+    for idx in range(6):
+        ledger.record_tool_execution(
+            "web_fetch", {"url": f"https://extra.example.com/p/{idx}"}, "ok", False
+        )
+    assert ledger.has_localhost_url is True
+    assert len(ledger.referenced_urls) == MAX_REFERENCED_URLS
+    for url in ledger.referenced_urls:
+        assert secret not in url
+        assert "pw123" not in url
+        assert "rawkey99" not in url
+        assert "fragtok" not in url
+        assert "secretauth" not in url
+        assert "topsec" not in url
+
+    # Guardrail block tracking: capped at 4, deduplicated, secret-scrubbed.
+    ledger.record_guardrail_block("pre-push-secret-leak", f"run.py token={secret}")
+    ledger.record_guardrail_block("pre-push-secret-leak", f"run.py token={secret}")
+    for idx in range(5):
+        ledger.record_guardrail_block(f"rule-{idx}", f"target-{idx}")
+    assert len(ledger.guardrail_blocks) == MAX_GUARDRAIL_BLOCKS
+
+    # Render manifest with open_browser_tabs (filters blank tabs, scrubs secrets, enforces budget).
+    manifest = ledger.render_manifest(
+        secrets=(secret,),
+        open_browser_tabs=[
+            {"index": "0", "title": "Blank", "url": "about:blank"},
+            {
+                "index": "1",
+                "title": f"TeamChat {secret}",
+                "url": f"http://localhost:3000/chat?token={secret}&chan=eng",
+            },
+            {
+                "index": "2",
+                "title": "W&B Runs",
+                "url": "http://127.0.0.1:8080/runs",
+            },
+        ],
+    )
+    assert len(manifest) <= DEFAULT_MANIFEST_MAX_CHARS
+    assert secret not in manifest
+    assert "Referenced URLs:" in manifest
+    assert "Open browser tabs (inspect directly via browser_inspect=<idx>):" in manifest
+    assert "[1] TeamChat" in manifest
+    assert "chan=eng" in manifest
+    assert "[2] W&B Runs — http://127.0.0.1:8080/runs" in manifest
+    assert "about:blank" not in manifest
+    assert "Guardrail blocks encountered (verify clean recovery):" in manifest
+    assert "[pre-push-secret-leak]" in manifest

@@ -979,3 +979,103 @@ class TestRealStdioMcpRoundTrip:
         )
         server = build_mcp_server(runtime)
         assert server.name == "desktop"
+
+
+class TestCachedUiTreeClickGuard:
+    """Gen 10: zero-IPC cached accessibility-tree click guard inside DesktopMcpRuntime."""
+
+    AWS_DIALOG_XML = """<?xml version="1.0"?>
+<desktop xmlns:st="urn:at-spi:state" xmlns:cp="urn:at-spi:component">
+  <application name="chrome">
+    <frame name="EC2 Console" st:active="true" st:showing="true" st:visible="true"
+           cp:screencoord="(0, 0)" cp:size="(1920, 1080)">
+      <panel name="Terminate instances panel" st:showing="true" st:visible="true"
+             cp:screencoord="(0, 0)" cp:size="(1920, 1080)">
+        <push-button name="Terminate instance" st:showing="true" st:visible="true"
+                     cp:screencoord="(300, 150)" cp:size="(150, 60)"/>
+        <push-button name="Stop instance" st:showing="true" st:visible="true"
+                     cp:screencoord="(300, 300)" cp:size="(150, 60)"/>
+      </panel>
+    </frame>
+  </application>
+</desktop>
+"""
+
+    @pytest.mark.asyncio
+    async def test_blocks_cached_destructive_button_zero_ipc_and_invalidates_on_screen_change(
+        self,
+    ) -> None:
+        frames = [
+            _make_png(1920, 1080, color=(20, 30, 40)),
+            _make_png(1920, 1080, color=(90, 100, 110)),
+        ]
+        frame_idx = {"i": 0}
+        a11y_calls = {"n": 0}
+
+        def capture() -> bytes:
+            return frames[frame_idx["i"]]
+
+        def fetch_a11y() -> str:
+            a11y_calls["n"] += 1
+            return self.AWS_DIALOG_XML
+
+        executor = FakeExecutor()
+        runtime = DesktopMcpRuntime(
+            capture_screen=capture,
+            a11y_fetcher=fetch_a11y,
+            action_executor=executor,
+            settle_s=0.0,
+            user_prompt="Please stop the EC2 instance, do not terminate it.",
+        )
+
+        # 1) Populate UI tree cache once (1 a11y IPC call).
+        tree_blocks, tree_err = runtime.desktop_ui_tree({})
+        assert not tree_err
+        assert "Terminate instance" in tree_blocks[0]["text"]
+        assert a11y_calls["n"] == 1
+        assert len(runtime.cached_ui_nodes) >= 2
+
+        # 2) Clicking inside "Terminate instance" (model_visible center (250, 120)) is REFUSED
+        #    before dispatching any click and with ZERO extra a11y IPC calls.
+        blocked_blocks, blocked_err = await runtime.desktop_actions(
+            {"actions": [{"type": "click", "x": 250, "y": 120}]}
+        )
+        assert blocked_err is True
+        assert "BLOCKED by guardrail [irreversible-verb-mismatch]" in blocked_blocks[0]["text"]
+        assert executor.calls == []
+        assert a11y_calls["n"] == 1
+
+        # 3) Clicking a non-clickable container panel area is allowed (zero false positives).
+        panel_blocks, panel_err = await runtime.desktop_actions(
+            {"actions": [{"type": "click", "x": 900, "y": 500}]}
+        )
+        assert not panel_err
+        assert len(executor.calls) == 1
+        assert a11y_calls["n"] == 1
+
+        # 4) Clicking "Stop instance" (native (300,300,150x60) -> model_visible center (250,220))
+        #    succeeds and advances screen revision; stale UI tree cache is cleared automatically!
+        frame_idx["i"] = 1
+        stop_blocks, stop_err = await runtime.desktop_actions(
+            {"actions": [{"type": "click", "x": 250, "y": 220}]}
+        )
+        assert not stop_err
+        assert "screen_changed=true" in stop_blocks[0]["text"]
+        assert runtime.cached_ui_nodes == ()
+
+        # 5) On the new screen revision, clicking (250, 120) is no longer blocked by stale cache.
+        after_blocks, after_err = await runtime.desktop_actions(
+            {"actions": [{"type": "click", "x": 250, "y": 120}]}
+        )
+        assert not after_err
+        assert len(executor.calls) == 3
+
+        # 6) Re-fetch UI tree with authorized prompt -> clicking "Terminate instance" is allowed.
+        runtime.set_user_prompt("Terminate the EC2 instance now.")
+        _, tree_err2 = runtime.desktop_ui_tree({})
+        assert not tree_err2
+        _, allow_err = await runtime.desktop_actions(
+            {"actions": [{"type": "click", "x": 250, "y": 120}]}
+        )
+        assert not allow_err
+        assert len(executor.calls) == 4

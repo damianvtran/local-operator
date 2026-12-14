@@ -49,6 +49,10 @@ DEFAULT_CDP_PORT = 9222
 MAX_DISCOVERED_CDP_PORTS = 6
 #: Short timeout for loopback HTTP ``/json/list`` discovery probes.
 DEFAULT_CDP_DISCOVERY_TIMEOUT_S = 3.0
+#: Fast timeout cap for lightweight turn-end manifest tab listing.
+DEFAULT_MANIFEST_CDP_TIMEOUT_S = 1.0
+#: Maximum non-blank tabs returned by :func:`fetch_loopback_cdp_tabs`.
+MAX_MANIFEST_CDP_TABS = 8
 #: Overall timeout for one read-only CDP WebSocket snapshot + screenshot.
 DEFAULT_CDP_INSPECT_TIMEOUT_S = 10.0
 #: Bounded timeout for the read-only ``Runtime.evaluate`` DOM snapshot step.
@@ -75,15 +79,21 @@ _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
     {
         "token",
         "access_token",
+        "access-token",
         "id_token",
         "refresh_token",
         "auth",
+        "auth_token",
         "authorization",
         "api_key",
+        "api-key",
+        "x-api-key",
         "apikey",
         "key",
         "secret",
         "client_secret",
+        "private_token",
+        "bearer",
         "password",
         "passwd",
         "pwd",
@@ -96,6 +106,16 @@ _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
         "signature",
         "credential",
         "credentials",
+    }
+)
+_BLANK_TAB_URLS: frozenset[str] = frozenset(
+    {
+        "",
+        "about:blank",
+        "chrome://newtab",
+        "chrome://blank",
+        "edge://newtab",
+        "brave://newtab",
     }
 )
 
@@ -309,9 +329,9 @@ def _scrub_kv_pairs(raw: str) -> str:
     return urlencode(redacted_pairs, doseq=True, safe="[]")
 
 
-def _scrub_url(raw_url: str, secrets: Sequence[str] = ()) -> str:
+def scrub_url(url: str, secrets: Sequence[str] = ()) -> str:
     """Redact userinfo, sensitive query/fragment params, and secret values from a URL."""
-    cleaned = (raw_url or "").strip()
+    cleaned = (url or "").strip()
     if not cleaned:
         return ""
     try:
@@ -334,6 +354,15 @@ def _scrub_url(raw_url: str, secrets: Sequence[str] = ()) -> str:
     except ValueError:
         pass
     return scrub_secrets(cleaned, secrets)
+
+
+#: Backward-compatible internal alias for :func:`scrub_url`.
+_scrub_url = scrub_url
+
+
+def _is_blank_browser_tab_url(url: str) -> bool:
+    """Return True when ``url`` is empty or a browser new-tab/blank placeholder."""
+    return (url or "").strip().lower().rstrip("/") in _BLANK_TAB_URLS
 
 
 def _extract_cdp_ports_from_command_lines(lines: Sequence[str]) -> list[int]:
@@ -418,7 +447,7 @@ def _fetch_json_list_loopback(port: int, timeout_s: float) -> list[dict[str, Any
     """Query ``GET http://127.0.0.1:<port>/json/list`` directly (bypassing proxies)."""
     if not (1 <= port <= 65535):
         return None
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=max(0.2, float(timeout_s)))
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=max(0.1, float(timeout_s)))
     try:
         conn.request("GET", "/json/list", headers={"Host": f"127.0.0.1:{port}"})
         resp = conn.getresponse()
@@ -441,7 +470,7 @@ def _fetch_json_list_loopback(port: int, timeout_s: float) -> list[dict[str, Any
     return [row for row in parsed if isinstance(row, dict)]
 
 
-def fetch_loopback_cdp_tabs(
+def _discover_loopback_cdp_tabs(
     *,
     ports: Sequence[int] | None = None,
     timeout_s: float = DEFAULT_CDP_DISCOVERY_TIMEOUT_S,
@@ -460,13 +489,14 @@ def fetch_loopback_cdp_tabs(
     if not candidate_ports:
         return (), (), None
 
-    deadline = time.monotonic() + max(0.3, float(timeout_s))
-    per_port_cap = max(0.4, min(1.5, float(timeout_s)))
+    bounded_timeout = max(0.1, float(timeout_s))
+    deadline = time.monotonic() + bounded_timeout
+    per_port_cap = max(0.1, min(1.5, bounded_timeout))
     security_refusal: str | None = None
 
     for port in candidate_ports:
         remaining = deadline - time.monotonic()
-        if remaining <= 0.1:
+        if remaining <= 0.02:
             break
         rows = _fetch_json_list_loopback(port, min(per_port_cap, remaining))
         if rows is None:
@@ -498,11 +528,60 @@ def fetch_loopback_cdp_tabs(
     return (), candidate_ports, security_refusal
 
 
+def fetch_loopback_cdp_tabs(
+    timeout_s: float = DEFAULT_MANIFEST_CDP_TIMEOUT_S,
+    *,
+    ports: Sequence[int] | None = None,
+    secrets: Sequence[str] = (),
+    max_tabs: int = MAX_MANIFEST_CDP_TABS,
+) -> list[dict[str, str]]:
+    """Return up to ``max_tabs`` non-blank, secret-scrubbed local CDP page tabs.
+
+    Strictly read-only and loopback-only (``127.0.0.1`` direct HTTP, no proxies,
+    no WebSocket evaluation). Clamps timeout to ``<= 1.0s`` and returns ``[]``
+    immediately when no local CDP port is listening or on any security refusal.
+    Preserves each tab's true 0-based CDP ``index`` so ``browser_inspect=<idx>``
+    addresses the exact same page tab.
+    """
+    cap = max(0, int(max_tabs))
+    if cap == 0:
+        return []
+    bounded_timeout = max(0.1, min(float(timeout_s), DEFAULT_MANIFEST_CDP_TIMEOUT_S))
+    try:
+        tabs, _probed_ports, security_error = _discover_loopback_cdp_tabs(
+            ports=ports,
+            timeout_s=bounded_timeout,
+        )
+    except Exception:  # noqa: BLE001 — manifest enrichment degrades silently
+        return []
+    if security_error is not None or not tabs:
+        return []
+
+    results: list[dict[str, str]] = []
+    for tab in tabs:
+        if _is_blank_browser_tab_url(tab.url):
+            continue
+        safe_title = scrub_secrets(tab.title or "(untitled)", secrets)
+        safe_url = scrub_url(tab.url, secrets)
+        if not safe_url:
+            continue
+        results.append(
+            {
+                "index": str(tab.index),
+                "title": safe_title,
+                "url": safe_url,
+            }
+        )
+        if len(results) >= cap:
+            break
+    return results
+
+
 def _format_tab_list(tabs: Sequence[CdpTabInfo], secrets: Sequence[str] = ()) -> str:
     lines = [f"Open local browser tabs ({len(tabs)} page tab(s) on 127.0.0.1:{tabs[0].port}):"]
     for tab in tabs:
         safe_title = scrub_secrets(tab.title or "(untitled)", secrets)
-        safe_url = _scrub_url(tab.url or "(blank)", secrets)
+        safe_url = scrub_url(tab.url or "(blank)", secrets)
         lines.append(f"[{tab.index}] {safe_title} — {safe_url}")
     return "\n".join(lines)
 
@@ -546,7 +625,7 @@ def _format_dom_snapshot(
 ) -> str:
     """Format a compact, secret-scrubbed read-only DOM text summary."""
     title = scrub_secrets(str(snapshot.get("title") or tab.title or "(untitled)"), secrets)
-    url = _scrub_url(str(snapshot.get("url") or tab.url or ""), secrets)
+    url = scrub_url(str(snapshot.get("url") or tab.url or ""), secrets)
     parts: list[str] = [
         f"Browser tab [{tab.index}] (read-only CDP snapshot):",
         f"Title: {title}",
@@ -818,7 +897,7 @@ async def inspect_local_browser(
         return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
     tabs, probed_ports, security_error = await asyncio.to_thread(
-        fetch_loopback_cdp_tabs,
+        _discover_loopback_cdp_tabs,
         ports=ports,
         timeout_s=discovery_timeout_s,
     )
