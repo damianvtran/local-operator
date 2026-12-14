@@ -4797,6 +4797,11 @@ class Session:
         #: ``<resource_recommendations>`` catalogs in the system prompt (and
         #: inherit to subagent children). ``False`` for headless/SDK workers.
         include_resources_catalog: bool = True,
+        #: Opt-in warm verification-or-fix parent turn after an evidenced
+        #: Round-1 ``INCONCLUSIVE`` Critic verdict. Defaults to ``False`` because
+        #: live Gen 10 episodes showed 0/19 (0.0%) file edits across 68 warm
+        #: requests due to same-context confirmation bias.
+        completion_challenge_on_inconclusive: bool = False,
     ) -> None:
         self._include_tool_intent: bool = bool(include_tool_intent)
         self._include_resources_catalog: bool = bool(include_resources_catalog)
@@ -5211,6 +5216,9 @@ class Session:
         # enable ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
         self._completion_verification_effort: str | None = "adaptive"
+        self._completion_challenge_on_inconclusive: bool = bool(
+            completion_challenge_on_inconclusive
+        )
         self._completion_screenshot_provider: Callable[[], Any] | None = None
         self._completion_remaining_wall_s_provider: Callable[[], float | None] | None = None
         self._completion_remaining_usd_provider: Callable[[], float | None] | None = None
@@ -35878,12 +35886,15 @@ class Session:
         * **Round 1:** Runs when :func:`should_verify_completion` approves,
           using :data:`CRITIC_V3_LIMITS` (5 cmds / 0 local / 8 reqs / 135 s),
           strict ``allow_minor_unverified=False``, adaptive effort (``medium`` on
-          simple turns, inheriting parent effort on complex/recovered turns),
+          routine multi-step turns, inheriting parent effort only on anomaly
+          signals such as self-reported caveats or guardrail blocks),
           source-grounded manifest with pre-listed loopback CDP tabs on
           GUI/localhost turns, and ``frame:final_screen`` ONLY on GUI/app-launch
           turns. Challenges on ``FAIL`` verdicts with concrete ``UNMET`` items
-          (``ScopedRequestBudget(18, scope="verifier-repair")``) OR on evidenced
-          Round-1 ``INCONCLUSIVE`` verdicts with concrete ``UNVERIFIED`` items
+          (``ScopedRequestBudget(18, scope="verifier-repair")``) and, only when
+          ``completion_challenge_on_inconclusive=True`` is explicitly opted in,
+          on evidenced Round-1 ``INCONCLUSIVE`` verdicts with concrete
+          ``UNVERIFIED`` items
           (``ScopedRequestBudget(8, scope="verifier-unverified")``, hard-latched
           with NO Round-2 cold Critic recheck).
         * **Selective Round 2:** Fires ONLY after a Round-1 ``FAIL`` repair
@@ -36109,8 +36120,8 @@ class Session:
             verify_label = "Verify completion"
 
         # Resolve Critic effort with strict same-model parity:
-        # - "adaptive" -> "medium" on simple turns, None (inherit parent effort)
-        #   on complex/caveated/guardrail-recovered turns.
+        # - "adaptive" -> "medium" on routine turns, None (inherit parent effort)
+        #   only on anomaly signals (self-reported caveats or guardrail blocks).
         # - Explicit pins ("low"/"medium"/"high") and None/"inherit" are honored verbatim.
         ledger_mutation_count = int(getattr(ledger, "mutation_count", 0))
         configured_effort = self._completion_verification_effort
@@ -36158,7 +36169,8 @@ class Session:
         remaining_wall_after = self._remaining_wall_s()
         remaining_usd_after = self._remaining_usd()
         should_unverified_check = (
-            not should_repair
+            self._completion_challenge_on_inconclusive
+            and not should_repair
             and not aborted_during_check
             and should_challenge_inconclusive_verdict(
                 verdict,

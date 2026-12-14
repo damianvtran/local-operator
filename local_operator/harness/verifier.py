@@ -88,7 +88,9 @@ COMPLETION_REPAIR_R2_MAX_REQUESTS = 8
 COMPLETION_UNVERIFIED_MAX_REQUESTS = 8
 COMPLETION_UNVERIFIED_MIN_WALL_S = 60.0
 COMPLETION_UNVERIFIED_MIN_USD = 0.25
-#: Complexity thresholds for :func:`should_escalate_critic_effort` in adaptive mode.
+#: Legacy complexity threshold defaults retained on :func:`should_escalate_critic_effort`
+#: for signature backward compatibility; Gen 10.1 gates adaptive effort strictly on
+#: anomaly signals (``caveats`` / ``guardrail_blocks``).
 CRITIC_ESCALATE_MIN_MUTATIONS = 5
 CRITIC_ESCALATE_MIN_TOOL_CALLS = 15
 #: Remaining wall-clock and USD gates for selective Round-2 UNMET-only rechecks.
@@ -221,11 +223,12 @@ unrequested polish, style preferences, or valid alternatives, and never guess
 UNMET. Mark UNVERIFIED ONLY for concrete explicit request requirements you could
 not prove — never invent extra criteria or mark truly external unobservable
 side-effects (e.g., remote recipient delivery after send succeeded) as
-UNVERIFIED. Security and credential hygiene take precedence: never mark UNMET for
-sanitizing/redacting a hardcoded secret line in place before committing or
-pushing to git, or for external URL session/form parameters; sanitizing a
-secret line in place is good, whereas omitting an entire required source/script
-file from a commit or repo IS UNMET.
+UNVERIFIED. Ignore unrelated UI notifications, unread badges, or messages from
+people/threads outside the scope of the user's request. Security and credential
+hygiene take precedence: never mark UNMET for sanitizing/redacting a hardcoded
+secret line in place before committing or pushing to git, or for external URL
+session/form parameters; sanitizing a secret line in place is good, whereas
+omitting an entire required source/script file from a commit or repo IS UNMET.
 6. Strictly read-only: change nothing. Stop once every requirement is verified
 or any decisive UNMET defect is proven. Return ONLY the single JSON assessment
 object below, citing observed Evidence IDs.
@@ -950,26 +953,34 @@ def build_unverified_verification_challenge(
 
 
 def should_escalate_critic_effort(
-    *,
     mutation_count: int = 0,
     turn_tool_calls: int = 0,
+    *,
     caveats: Sequence[str] | bool = (),
     guardrail_blocks: Sequence[Any] | int | bool = (),
     min_mutations: int = CRITIC_ESCALATE_MIN_MUTATIONS,
     min_tool_calls: int = CRITIC_ESCALATE_MIN_TOOL_CALLS,
 ) -> bool:
-    """Return True when a turn warrants escalating Critic effort to parent parity.
+    """Return True when anomaly signals warrant escalating Critic effort to parent parity.
 
-    Simple turns (``mutation_count < 5``, ``turn_tool_calls < 15``, no self-reported
-    caveats, and no triggered guardrail blocks) stay at ``medium`` effort; complex or
-    recovered turns escalate to inherit the parent's reasoning effort (strict
-    same-model parity).
+    Routine multi-step work stays at ``medium`` effort regardless of mutation or
+    tool-call volume: in 36 live Gen 10 episodes, volume thresholds escalated 100%
+    of multi-step runs to ``high``, causing ~2.5x reasoning burn and 135s wall-cap
+    timeouts before verdict emission. Only turns with self-reported caveats or
+    recovered guardrail blocks escalate to inherit the parent's reasoning effort
+    (strict same-model parity).
+
+    ``mutation_count``, ``turn_tool_calls``, ``min_mutations``, and
+    ``min_tool_calls`` are retained for backward-compatible caller signatures.
     """
-    muts = 0 if isinstance(mutation_count, bool) else int(mutation_count)
-    calls = 0 if isinstance(turn_tool_calls, bool) else int(turn_tool_calls)
-    return (
-        muts >= min_mutations or calls >= min_tool_calls or bool(caveats) or bool(guardrail_blocks)
-    )
+    del mutation_count, turn_tool_calls, min_mutations, min_tool_calls
+    if isinstance(guardrail_blocks, bool):
+        has_guardrail_blocks = guardrail_blocks
+    elif isinstance(guardrail_blocks, int):
+        has_guardrail_blocks = guardrail_blocks > 0
+    else:
+        has_guardrail_blocks = bool(guardrail_blocks)
+    return bool(caveats) or has_guardrail_blocks
 
 
 def build_verdict_challenge(

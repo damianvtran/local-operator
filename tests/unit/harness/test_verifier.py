@@ -57,7 +57,7 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
     assert "VERDICT:" not in TYPED_VERIFIER_INSTRUCTIONS
     assert "120 words" not in flat
     assert "osworld" not in flat.lower()
-    assert len(TYPED_VERIFIER_INSTRUCTIONS) < 3400
+    assert len(TYPED_VERIFIER_INSTRUCTIONS) < 3550
     assert "PRIMARY SOURCE FILES" in flat
     assert "render_preview" in flat
     assert 'pages="all"' in flat
@@ -80,6 +80,10 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
     assert "project XML presence alone is NEVER MET" in flat
     assert "Never leave an inspectable local file" in flat
     assert "never invent extra criteria" in flat
+    assert (
+        "Ignore unrelated UI notifications, unread badges, or messages from "
+        "people/threads outside the scope of the user's request." in flat
+    )
     assert "omitting an entire required source/script file from a commit or repo IS UNMET" in flat
 
     # Legacy profile stays untouched; typed profile uses TYPED_VERIFIER_INSTRUCTIONS.
@@ -415,6 +419,7 @@ def test_build_unverified_verification_challenge_is_non_accusatory_and_bounded()
 
 
 def test_should_escalate_critic_effort_thresholds() -> None:
+    # Routine multi-step work stays at "medium" (False) regardless of volume.
     assert (
         should_escalate_critic_effort(
             mutation_count=4,
@@ -424,14 +429,21 @@ def test_should_escalate_critic_effort_thresholds() -> None:
         )
         is False
     )
-    assert should_escalate_critic_effort(mutation_count=5, turn_tool_calls=1) is True
-    assert should_escalate_critic_effort(mutation_count=0, turn_tool_calls=15) is True
+    assert should_escalate_critic_effort(mutation_count=5, turn_tool_calls=1) is False
+    assert should_escalate_critic_effort(mutation_count=0, turn_tool_calls=15) is False
+    assert should_escalate_critic_effort(mutation_count=10, turn_tool_calls=30) is False
+    assert should_escalate_critic_effort(10, 30) is False
+    # Zero / negative / False anomaly inputs stay False.
+    assert should_escalate_critic_effort(caveats=False, guardrail_blocks=0) is False
+    assert should_escalate_critic_effort(caveats=(), guardrail_blocks=-1) is False
+    assert should_escalate_critic_effort(caveats=(), guardrail_blocks=False) is False
+    assert should_escalate_critic_effort(mutation_count=True) is False  # type: ignore[arg-type]
+    # Anomaly signals escalate to parent parity (True).
     assert should_escalate_critic_effort(caveats=["skipped chart check"]) is True
     assert should_escalate_critic_effort(caveats=True) is True
     assert should_escalate_critic_effort(guardrail_blocks=[("git-secrets", "run.py")]) is True
     assert should_escalate_critic_effort(guardrail_blocks=1) is True
     assert should_escalate_critic_effort(guardrail_blocks=True) is True
-    assert should_escalate_critic_effort(mutation_count=True) is False  # type: ignore[arg-type]
 
 
 def test_build_verifier_prompt_injects_and_fences_artifact_manifest() -> None:
@@ -558,7 +570,7 @@ async def test_verify_completion_uses_typed_instructions_drops_redundant_evidenc
     # System prompt uses TYPED_VERIFIER_INSTRUCTIONS (no legacy VERDICT: contradiction) and is tiny.
     assert first_req.system_blocks[0] == TYPED_VERIFIER_INSTRUCTIONS.strip()
     assert "VERDICT:" not in first_req.system_blocks[0]
-    assert sum(len(b) for b in first_req.system_blocks) < 3500
+    assert sum(len(b) for b in first_req.system_blocks) < 3650
 
     prompt_text = first_user_text(first_req)
     assert MANIFEST_BEGIN in prompt_text
