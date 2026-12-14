@@ -1,0 +1,9 @@
+{
+  "cli.login.unknown_provider": "未知提供商：{provider}。请运行`lop login`查看所有支持的提供商，或运行`lop login radient`开始使用。",
+  "cli.login.no_interactive": "提供商“{provider}”不支持交互式登录。请在环境中设置其API密钥，或运行`lop login`选择其他提供商。",
+  "cli.login.failed_cta": "登录失败：{error}\n请核对凭据或网络连接，然后使用以下命令重试：lop login {provider}",
+  "cli.login.local_setup_failed_cta": "本地设置失败：{error}\n请确保{label}正在运行，核对URL和端口，然后使用以下命令重试：lop login {provider}",
+  "cli.login.unavailable_build": "错误：此构建不支持提供商登录。请使用`lop-update`或`pip install -e '.[all]'`重新安装后重试。",
+  "cli.login.non_chat_unchanged": "未做任何更改 — 请使用`lop login <provider>`或`lop config edit hosting <provider>`连接对话提供商。",
+  "cli.login.not_chat_hint": "请运行`lop login radient`连接对话提供商，或运行`lop config edit hosting <provider>`。"
+}

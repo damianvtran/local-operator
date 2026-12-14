@@ -3,12 +3,13 @@
   "wire.errors.auth.auth_refusal": "{error}",
   "wire.errors.auth.credentials_missing": "इस प्रोवाइडर के लिए कोई संग्रहीत क्रेडेंशियल नहीं मिला।",
   "wire.errors.auth.input_invalid": "अधिकतम 32768 अक्षरों का गैर-खाली मान दर्ज करें।",
-  "wire.errors.auth.key_not_accepted": "यह प्रोवाइडर API कुंजी स्वीकार नहीं करता।",
-  "wire.errors.auth.key_rejected": "प्रोवाइडर ने इस API कुंजी को अस्वीकार कर दिया।",
+  "wire.errors.auth.key_not_accepted": "यह प्रोवाइडर API कुंजी स्वीकार नहीं करता। इसके बजाय ब्राउज़र साइन-इन से जुड़ें या कोई अन्य प्रोवाइडर चुनें।",
+  "wire.errors.auth.key_rejected": "प्रोवाइडर ने इस API कुंजी को अस्वीकार कर दिया। प्रोवाइडर डैशबोर्ड पर टाइपो, अतिरिक्त स्पेस, निरस्तीकरण या खाते की बिलिंग और अनुमतियाँ जाँचें, फिर दोबारा कोशिश करें।",
+  "wire.errors.auth.local_probe_unreachable": "इस पते पर किसी सर्वर ने जवाब नहीं दिया। Ollama, LM Studio, vLLM या अपना स्थानीय सर्वर शुरू करें, बेस URL और पोर्ट की पुष्टि करें, फिर दोबारा परीक्षण करें।",
   "wire.errors.auth.local_server_only": "केवल लोकल प्रोवाइडर के सर्वर का परीक्षण किया जा सकता है।",
   "wire.errors.auth.provider_refusal": "{error}",
   "wire.errors.auth.server_address_missing": "इस प्रोवाइडर के पास परीक्षण के लिए कोई सर्वर पता नहीं है।",
   "wire.errors.auth.sign_in_missing": "यह साइन-इन अब उपलब्ध नहीं है। फिर से शुरू करें।",
   "wire.errors.auth.sign_in_not_waiting": "यह साइन-इन इनपुट की प्रतीक्षा में नहीं है।",
-  "wire.errors.auth.store_unreadable": "क्रेडेंशियल स्टोर पढ़ा नहीं जा सका — प्रोवाइडर गणना को इसकी ज़रूरत है।"
+  "wire.errors.auth.store_unreadable": "क्रेडेंशियल स्टोर पढ़ा नहीं जा सका — प्रोवाइडर गणना को इसकी ज़रूरत है। अपने Local Operator कॉन्फ़िग फ़ोल्डर की अनुमतियाँ जाँचें या `lop login status` चलाएँ, फिर दोबारा कोशिश करें।"
 }

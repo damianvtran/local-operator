@@ -1,0 +1,9 @@
+{
+  "cli.login.unknown_provider": "Неизвестный провайдер: {provider}. Выполните `lop login`, чтобы посмотреть все поддерживаемые провайдеры, или `lop login radient`, чтобы начать.",
+  "cli.login.no_interactive": "У провайдера «{provider}» нет интерактивного входа. Задайте его ключ API в переменных окружения или выполните `lop login`, чтобы выбрать другого провайдера.",
+  "cli.login.failed_cta": "Не удалось войти: {error}\nПроверьте учётные данные или сетевое подключение и повторите: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "Не удалось выполнить локальную настройку: {error}\nУбедитесь, что {label} запущен, проверьте URL и порт и повторите: lop login {provider}",
+  "cli.login.unavailable_build": "Ошибка: поддержка входа у провайдеров недоступна в этой сборке. Переустановите через `lop-update` или `pip install -e '.[all]'` и попробуйте снова.",
+  "cli.login.non_chat_unchanged": "Ничего не изменилось — подключите провайдера чата с помощью `lop login <provider>` или `lop config edit hosting <provider>`.",
+  "cli.login.not_chat_hint": "Выполните `lop login radient`, чтобы подключить провайдера чата, или `lop config edit hosting <provider>`."
+}
