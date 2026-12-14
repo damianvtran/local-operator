@@ -5066,6 +5066,7 @@ class Session:
         # Unlike the supplement's typed-user bit this excludes a delegating
         # agent. Unlike the notification origin it never carries across runs.
         self._run_direct_input: bool = False
+        self._run_control_input = False
         #: The owner's own typed words in THIS run (see ``_note_run_input``):
         #: the only input that can authorize an account profile save without a
         #: card (``_authorize_account_profile_write``). Reset at the pipeline head.
@@ -5366,6 +5367,10 @@ class Session:
         # The goal rides the prompt's volatile tail; the holder is shared with
         # the system-blocks provider so an edit applies from the next turn.
         self._goal_state = goal_state if goal_state is not None else GoalState()
+        # Installed by the actual interactive owner, never by Session construction.
+        self._session_control_factory: (
+            Callable[[], Callable[..., Awaitable[dict[str, Any]]]] | None
+        ) = None
         self._goal_recovery_disabled = False
         self._goal_recovery_prior_token = ""
         self._goal_restored_token = ""
@@ -6412,6 +6417,7 @@ class Session:
         #: user prompt (compaction continuations hold the end until the
         #: pipeline flushes).
         self._last_turn_outcome: Literal["completed", "aborted", "error", ""] = ""
+        self._last_outcome_generation = 0
         #: The rendered reason for the last cut-off turn, mirrored onto the
         #: canonical snapshot beside ``_last_turn_outcome``. A rebinding viewer
         #: uses it to synthesise a real diagnostic (``_settle_suspect_turn``)
@@ -8821,6 +8827,49 @@ class Session:
             )
         except Exception as exc:  # noqa: BLE001 — a diagnostic must never break the degrade
             return f"diagnostic unavailable: {exc!r}"
+
+    def set_session_control(
+        self,
+        *,
+        available: Callable[[], bool],
+        loop_revision: Callable[[], object],
+        loop: Callable[
+            [str, str | None, int | None, Callable[[], Awaitable[bool]]], dict[str, Any]
+        ],
+        notify: Callable[[], None],
+    ) -> None:
+        """Bind this owner's live controls, without expanding the role's inventory."""
+        from local_operator.resume import ORIGIN_FORK, session_origin
+        from local_operator.session.session_control import turn_control
+
+        # A user's own fork also records a parent. Conversely a delegated
+        # workstream is visible in pickers but that does not make it an owner.
+        origin = session_origin(self._transcript.directory)
+        if (
+            self._parent_session_id
+            or (origin != ORIGIN_FORK and (origin or self._origin_parent_session_id))
+            or self._job_id is not None
+            or self._side_conversation
+            or self._declared_tools_unattended
+            or self._confinement_root is not None
+            or self._shell_write_root is not None
+            or not any(tool.name == "sessions" for tool in self._tools)
+        ):
+            return
+
+        def factory() -> Callable[..., Awaitable[dict[str, Any]]]:
+            return turn_control(
+                self,
+                available=lambda: self._session_control_factory is factory and available(),
+                loop_revision=loop_revision,
+                loop=loop,
+                notify=notify,
+            )
+
+        # The factory's original sessions tool has the host-independent schema.
+        # Rebuild only that held tool, through the same declaration filters.
+        self._session_control_factory = factory
+        self._merge_capability_tools(("sessions",))
 
     def _merge_capability_tools(self, names: Sequence[str] = SESSION_CAPABILITY_TOOLS) -> None:
         """Add the tools gated on this session's own capabilities.
@@ -23878,6 +23927,12 @@ class Session:
                     payload = getattr(message, "provider_payload", None)
                     if not (isinstance(payload, Mapping) and payload.get(MACHINE_INPUT_KEY)):
                         self._run_direct_input = True
+                        # Only a typed request, not an answer, delegation or
+                        # harness continuation, can authorize fresh automation.
+                        # The phone is remote but its surface is authenticated.
+                        self._run_control_input = (
+                            not _is_remote_prompt(message) or _input_surface_of(message) == "mobile"
+                        )
                     self._advance_input_epoch()
                 else:
                     self._adopt_delegated_person_stamp(delegated)
@@ -26277,6 +26332,7 @@ class Session:
             # here from the pipeline finally; abort/error skip the hold and
             # emit immediately). The canonical snapshot copies this field so a
             # rebinding viewer can synthesise the matching AgentEndEvent.
+            self._last_outcome_generation = self._generation
             if event.error:
                 self._last_turn_outcome = "error"
             elif event.aborted:
@@ -26985,6 +27041,7 @@ class Session:
         self._run_aida_checkin = False
         self._run_typed_user = False
         self._run_direct_input = False
+        self._run_control_input = False
         self._run_owner_texts = []
         self._run_owner_text_bindings = []
         self._run_owner_entry_ids = []
@@ -30442,6 +30499,9 @@ class Session:
         ancestry = self._ancestor_session_ids()
         context = ToolContext(
             note_waiting=self._note_waiting,
+            session_control=(
+                self._session_control_factory() if self._session_control_factory else None
+            ),
             team_id=lineage[-1] if lineage else "",
             memory_config_dir=str(self._config_dir),
             plugin_setup_authority=(

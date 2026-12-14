@@ -315,6 +315,34 @@ async def test_the_clear_key_arms_first_and_only_the_second_press_erases() -> No
 
 
 @pytest.mark.asyncio
+async def test_live_goal_updates_refresh_only_the_open_card_and_retire_an_old_erase() -> None:
+    from types import SimpleNamespace
+
+    session = _armed()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = await _open_card(pilot, app, session)
+        await pilot.press("c")
+        frame = SimpleNamespace(session_id=session.session_id)
+        session.note_goal_judge(state="continuing", run=2)
+        app._apply_frontend_state(frame)
+        assert "judge: continuing" in _card_text(panel)
+        assert "c again to clear" in _card_text(panel)
+
+        session.arm_goal("Verify the staging deploy and smoke checks")
+        app._apply_frontend_state(frame)
+        await pilot.pause()
+        assert panel.record[0] == session.goal
+        assert "superseded" in _card_text(panel)
+        assert app.focused is panel
+        assert "c again to clear" not in _card_text(panel)
+        await pilot.press("c", "q")
+        assert session.goal and not panel.is_open
+        app._apply_frontend_state(frame)
+        assert not panel.is_open
+
+
+@pytest.mark.asyncio
 async def test_escape_cancels_an_armed_clear() -> None:
     """The rehearsal has to be abandonable, or it is just a slower delete."""
     session = _armed()

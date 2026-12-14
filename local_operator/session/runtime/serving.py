@@ -5324,6 +5324,49 @@ class ServingSessionHandle(SessionHandle):
             return f"prompt queued ({position})"
         return "prompt admitted"
 
+    def _bind_session_control(self) -> None:
+        """Only a persistent owner can promise work beyond the requesting turn."""
+        from local_operator.session.goal_judge import owns_the_session
+
+        bind = getattr(self._session, "set_session_control", None)
+        if not callable(bind) or not owns_the_session(self._session):
+            return
+
+        def loop(
+            action: str,
+            prompt: str | None,
+            iterations: int | None,
+            after_turn: Callable[[], Awaitable[bool]],
+        ) -> dict[str, Any]:
+            driver = self._loop_driver()
+            if action == "start":
+                if self._goal_judge is not None and self._goal_judge.in_flight:
+                    raise ValueError("The standing goal judge is still active.")
+                # A count is attached to this goal's life, not just its words.
+                # Completing it retains the token; re-arming it mints a new one.
+                identity = self._session.goal_token, self._session.goal_status
+                return driver.start(
+                    str(iterations) if iterations is not None else "",
+                    self._session.goal,
+                    goal_override=prompt,
+                    after_turn=after_turn,
+                    current=lambda: self._goal_context_available()
+                    and (
+                        iterations is None
+                        or identity == (self._session.goal_token, self._session.goal_status)
+                    ),
+                )
+            if action == "stop":
+                driver.request_stop()
+            return dict(driver.state)
+
+        bind(
+            available=lambda: self._goal_context_available() and self._goal_continuations_open,
+            loop_revision=lambda: self._loop_driver().revision,
+            loop=loop,
+            notify=self._notify,
+        )
+
     def _loop_driver(self):
         from local_operator.session.goal_loop import GoalLoop
 
@@ -6374,6 +6417,18 @@ class ServingSessionHandle(SessionHandle):
                     # ``wait_for_turn=False`` existed. A streaming turn still takes
                     # the immediate refusal and the steer path.
                     await self._await_turn_lock_free()
+                # An iteration can already be queued behind a user turn that
+                # stops it. Withdraw only that unadmitted iteration, never the
+                # user's turn or the queue drain that owns them both.
+                if (
+                    command.command_id == self._loop_command_id
+                    and self._goal_loop is not None
+                    and self._goal_loop.should_stop()
+                ):
+                    self._command_reservations.reject(command.command_id)
+                    if not command.admitted.done():
+                        command.admitted.set_exception(RuntimeError("loop no longer current"))
+                    continue
                 if command.goal_context is not None and not self._goal_prompt_current(
                     command.goal_context
                 ):
@@ -14673,6 +14728,9 @@ async def spawn_owned_session(
         # wiring ungated (see ``create_session``).
         mcp_publication_gate=mcp_publication_gate,
     )
+    # Not in the handle constructor: one-shot exec --control shares that
+    # transport, but cannot keep driving a loop after its command exits.
+    handle._bind_session_control()
     attach_gate_config_watch(handle, config_directory)
     attach_display_config_watch(config_directory)
     attach_language_config_watch(config_directory)

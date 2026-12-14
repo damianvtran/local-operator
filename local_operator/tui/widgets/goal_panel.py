@@ -425,6 +425,7 @@ class GoalPanel(Static):
     def __init__(self) -> None:
         super().__init__(id="goal-panel")
         self._goal = ""
+        self._token = ""
         self._status = ""
         self._judge: dict[str, Any] | None = None
         self._history: list[dict[str, Any]] = []
@@ -453,6 +454,7 @@ class GoalPanel(Static):
         judge: dict[str, Any] | None,
         history: list[dict[str, Any]],
         cap: int,
+        token: str = "",
         actions: bool = True,
         history_truncated: bool = False,
     ) -> None:
@@ -462,6 +464,11 @@ class GoalPanel(Static):
         can say how many rows it dropped because it is the one doing the dropping
         (see :func:`build_goal_body`).
         """
+        # A second clear press may only erase the goal the first one armed.
+        # Judge progress and unrelated frames must not cancel that gesture.
+        if (token, goal, status, actions) != (self._token, self._goal, self._status, self._actions):
+            self._armed = False
+        self._token = token
         self._goal = goal or ""
         self._status = status or ""
         self._judge = judge

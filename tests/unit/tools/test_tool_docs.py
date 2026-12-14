@@ -950,7 +950,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # `cursor` needs `peer`). Round-1 remediation trimmed the `sessions` field
     # clauses to bring `context-budget` back under budget: 924 -> 905, measured
     # through this test's own printed table; the ONLY entry that moved.
-    "sessions": 905,
+    # Owner-only goal/loop: 905 -> 876 measured with the capable host fixture.
+    # The op enum and field descriptions no longer repeat the accepted sets.
+    "sessions": 876,
     # NEW (wave 4 slice A, 2026-10-10): the ``setting`` doc — the key
     # vocabulary, the op split and the validation-by-registry contract. 191
     # tokens is the deliberate cost of the reference detail staying off the
@@ -1829,8 +1831,11 @@ async def test_session_wrapper_serves_read_tool_urls_over_live_inventory(tmp_pat
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("controls", [False, True])
 @pytest.mark.asyncio
-async def test_read_tool_url_sessions_serves_the_help_op_and_renderer_bytes(tmp_path) -> None:
+async def test_read_tool_url_sessions_serves_the_help_op_and_renderer_bytes(
+    tmp_path, controls: bool
+) -> None:
     """One surface, two entry points: ``read tool://sessions`` == the ``help`` op.
 
     The sessions pilot promises byte parity between its ``help`` payload and
@@ -1844,9 +1849,23 @@ async def test_read_tool_url_sessions_serves_the_help_op_and_renderer_bytes(tmp_
     """
     session = make_session(tmp_path, ScriptedStream([[StreamEndEvent(stop_reason="stop")]]))
     try:
+        if controls:
+            session.set_session_control(
+                available=lambda: True,
+                loop_revision=lambda: 0,
+                loop=lambda *_: {},
+                notify=lambda: None,
+            )
         context = session._build_tool_context()
         tools = {tool.name: tool for tool in create_tools(context)}
         sessions_tool = tools["sessions"]
+        # Benchmark exactly the variant this actual session holds.
+        measured = next(
+            t for t in build_real_tools(".", child=not controls) if t.name == "sessions"
+        )
+        assert (
+            measured.parameters["properties"]["op"] == sessions_tool.parameters["properties"]["op"]
+        )
         # The resolver reads the session's LIVE inventory (the lambda chained
         # in ``Session.__init__``), so the tool must be in it to be served.
         session.refresh_tools([sessions_tool])
@@ -1857,8 +1876,8 @@ async def test_read_tool_url_sessions_serves_the_help_op_and_renderer_bytes(tmp_
         assert result.is_error is False
         text = _text_of(result)
 
-        reference = builtin.render_sessions_reference()
-        # (1) The read serves the registered renderer's bytes, exactly.
+        reference = builtin.render_sessions_reference(controls=controls)
+        # (1) The read serves the held schema's registered renderer bytes.
         assert text == reference
         # (2) ...which are the ``help`` op's payload, exactly.
         help_result = await sessions_tool.execute("call-help", {"op": "help"}, None, None, context)

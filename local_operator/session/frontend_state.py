@@ -1128,9 +1128,6 @@ _FRONTEND_LOCAL_SLASHES = {
     "keys",
     "exit",
     "clear",
-    # The terminal schedules source-bound iterations and owns sidebar focus;
-    # each iteration still submits through that conversation's runtime.
-    "loop",
     "sidebar",
     # The clipboard is the machine the USER IS SITTING AT, and every part of
     # this command is already here: the transcript it reads is painted by this

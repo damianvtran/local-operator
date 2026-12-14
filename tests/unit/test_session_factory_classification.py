@@ -536,6 +536,31 @@ def test_the_tool_roster_is_the_sessions_own_built_tools() -> None:
     )
 
 
+@pytest.mark.parametrize("held", [False, True])
+def test_smart_hints_only_offer_goal_and_loop_to_their_owner(held: bool) -> None:
+    from local_operator.harness.types import ToolContext
+    from local_operator.tools.registry import create_tools
+
+    async def control(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("a suggestion is not authorization to change anything")
+
+    context = ToolContext(
+        subagent_launcher=lambda label, prompt, *, agent="task", **kwargs: "job-x",
+        session_control=control if held else None,
+    )
+    tools = create_tools(context, ["sessions"])
+    hooks = _hooks(_FakeIndex([]))
+    hooks.tool_roster = session_factory._tool_roster_rows(tools)
+    request = session_factory._classification_request(hooks, "Set a goal here and loop twice")
+    candidate = next(row for row in request.candidates if row.name == "sessions")
+    assert candidate.resource_url == "tool://sessions"
+    assert tools[0].description.startswith(candidate.description)
+    assert ("goal" in candidate.description) is held
+    assert ("loop" in candidate.description) is held
+    if held:
+        assert "only on user request" in candidate.description
+
+
 def test_tool_rows_gate_on_what_the_session_actually_holds() -> None:
     """A context without the delegation surfaces yields only what it holds."""
     from local_operator.harness.types import ToolContext

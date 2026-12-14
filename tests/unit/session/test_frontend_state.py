@@ -397,6 +397,8 @@ def test_slash_capabilities_classify_every_advertised_command_and_images() -> No
     assert set(capabilities) == {command.name for command in SLASH_COMMANDS}
     assert all(value.scope is not CommandScope.UNAVAILABLE for value in capabilities.values())
     assert capabilities["context"].scope is CommandScope.AUTHORITATIVE_SESSION
+    # A follower's stop must address the driver that reserved the agent loop.
+    assert capabilities["loop"].scope is CommandScope.AUTHORITATIVE_SESSION
     # ``/mcp`` is advertised authoritative because its grant subcommands route
     # to the owner; the follower's dispatch keeps the BARE listing local from
     # its canonical snapshot facade (see ``_run_slash_command``).

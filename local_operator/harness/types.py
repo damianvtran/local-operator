@@ -2605,6 +2605,11 @@ class ToolContext(BaseModel):
 
     # Host-owned presence only: never serialize a callback onto the tool wire.
     note_waiting: Callable[[int], None] | None = Field(default=None, exclude=True, repr=False)
+    #: Only the live conversation owner can control its own goal and loop. The
+    #: host binds this capability per turn; there is deliberately no target ID.
+    session_control: Callable[..., Awaitable[dict[str, Any]]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
 
     cwd: str = "."
     #: Explicit host-owned attention-turn identity. No value means the host has

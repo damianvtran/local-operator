@@ -2312,7 +2312,7 @@ def measure_start_context(
     total and are what this PR is about — not only the operator text, or
     "prove it can fail" demonstrates the guard over the wrong half.
     """
-    tools = build_real_tools(str(REPO))
+    tools = build_real_tools(str(REPO), child=kind == "child")
     if kind == "child":
         tools = [tool for tool in tools if tool.name not in CHILD_NEVER_HOLDS]
     # What a session withholds from the wire (``tools/deferral.py``). ONE set

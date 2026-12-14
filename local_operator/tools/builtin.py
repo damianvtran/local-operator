@@ -206,6 +206,7 @@ from local_operator.scratchpad import (
     scratchpad_refusal,
     scratchpad_size_text,
 )
+from local_operator.session.goal_loop import MAX_LOOP_ITERATIONS
 from local_operator.supplements.pins import DELIVER_DESCRIPTION, with_deliver_notice
 from local_operator.text_bounds import OUTPUT_TRUNCATION_MARKER, clip_head_tail
 from local_operator.tools import (
@@ -19302,32 +19303,22 @@ _SESSIONS_JOB_LINE_RE = re.compile(r"^Background job ([^:\s]+):", re.MULTILINE)
 # address is exactly one of ``session``/``target``/``pid``) are not expressible
 # in JSON Schema, so they are enforced at execute time by
 # :func:`_sessions_validation_error` — which refuses rather than silently
-# ignoring a field that does not belong to the call's op. The class docstring
-# is one line on purpose: pydantic renders it into ``model_json_schema()`` as
-# the schema's ``description``, and every token here rides every request in a
-# delegating session (design §3.4's budget).
+# ignoring a field that does not belong to the call's op. Don't duplicate the
+# per-op summary in the enum: both ride every request (§3.4's budget).
 class SessionsParams(BaseModel):
-    """Parameters for the ``sessions`` tool (see ``_SESSIONS_TOOL_DESCRIPTION``)."""
-
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["list", "info", "spawn", "resume", "stop", "park", "peek", "move", "help"] = Field(
-        description=(
-            "list; info; spawn (USER-requested work; listed by default); resume;"
-            " stop; park (keeps wakes/monitors armed); peek; move; help (per-op reference)."
-        )
-    )
-    session: str | None = Field(
-        default=None, description="info/resume/stop/peek: exact session id."
-    )
+    op: Literal[
+        "list", "info", "spawn", "resume", "stop", "park", "peek", "move", "goal", "loop", "help"
+    ] = Field(description="park keeps wakes/monitors armed.")
+    session: str | None = Field(default=None, description="Exact session id.")
     target: str | None = Field(
         default=None,
         description=(
-            "info/resume/stop/peek: exact name/id beats a name/id/cwd "
-            "substring (live, then stored); team role words are refused."
+            "Exact name/id beats name/id/cwd substring (live, then stored); no team roles."
         ),
     )
-    pid: int | None = Field(default=None, description="info/stop: exact pid.")
+    pid: int | None = Field(default=None, description="Exact pid.")
     # --- mesh: another device's sessions (design §3C; PR B) ------------------
     # `peer` is the device an address resolves ON for info/peek/spawn/resume/
     # stop, and the exclusive device selector on `list`; `scope` is the same
@@ -19335,15 +19326,15 @@ class SessionsParams(BaseModel):
     # Both sit with the ADDRESSES because they modify addressing, not content.
     peer: str | None = Field(
         default=None,
-        description=("Remote (mesh): the session's device (name/id); on `list`, only its rows."),
+        description="Mesh device name/id; list only its rows.",
     )
     scope: Literal["all", "local", "remote"] = Field(
         default="all",
-        description="list: all (default), local, or remote.",
+        description="list: devices.",
     )
     prompt: str | None = Field(
         default=None,
-        description="spawn/resume: message to run (required).",
+        description="spawn/resume: message; goal: standing objective; loop: temporary objective.",
     )
     cwd: str | None = Field(
         default=None,
@@ -19361,7 +19352,7 @@ class SessionsParams(BaseModel):
     model: str | None = Field(default=None, description="spawn: <provider>/<model-id>.")
     visibility: Literal["workstream", "ephemeral"] = Field(
         default="workstream",
-        description="spawn: 'workstream' lists the run (default); 'ephemeral' hides it.",
+        description="spawn: workstream listed; ephemeral hidden.",
     )
     background: bool = Field(
         default=True,
@@ -19422,6 +19413,10 @@ class SessionsParams(BaseModel):
     # ``force=true`` and when it is legitimate. The `peer`/`include_stored`
     # descriptions were tightened (same meaning) to pay for the rest.
     force: bool = Field(default=False, description="stop: signals even if busy.")
+    iterations: int | None = Field(
+        default=None, strict=True, ge=1, le=MAX_LOOP_ITERATIONS, description="loop: repeat goal."
+    )
+    stop: bool = Field(default=False, strict=True, description="loop: stop it.")
 
 
 #: The window fields, which only ``peek`` has a meaning for — ONE ordered
@@ -19486,6 +19481,8 @@ _SESSIONS_OP_FIELDS: dict[str, frozenset[str]] = {
     # cannot work (UX round 1, U6) — a stray one now earns the ordinary
     # wrong-field refusal, which names the field to use instead.
     "move": frozenset({"op", "cwd"}),
+    "goal": frozenset({"op", "prompt"}),
+    "loop": frozenset({"op", "prompt", "iterations", "stop"}),
     # ``help`` reads nothing: the reference is static, so an address or a
     # `prompt` beside it is a misspelled intent like any other stray field.
     "help": frozenset({"op"}),
@@ -19501,6 +19498,20 @@ _SESSIONS_TARGET_OPS = frozenset({"info", "resume", "stop", "peek"})
 #: a new op lands in the description, the ``op`` literal's text, the validation
 #: clauses and the ``help`` reference without a second list to update.
 _SESSIONS_OP_ORDER: tuple[str, ...] = tuple(_SESSIONS_OP_FIELDS)
+_SESSIONS_CONTROL_OPS = ("goal", "loop")
+_SESSIONS_BASE_OPS = tuple(op for op in _SESSIONS_OP_ORDER if op not in _SESSIONS_CONTROL_OPS)
+
+
+def _sessions_schema(*, controls: bool) -> dict[str, Any]:
+    # A fresh schema per build: advertising the callback on one runtime must
+    # never change what another (e.g. a delegated child) can see or call.
+    schema = SessionsParams.model_json_schema()
+    if not controls:
+        properties = schema["properties"]
+        properties["op"]["enum"] = list(_SESSIONS_BASE_OPS)
+        properties["prompt"]["description"] = "spawn/resume: message to run (required)."
+        del properties["iterations"], properties["stop"]
+    return schema
 
 
 def _sessions_op_accepted_fields(op: str) -> tuple[str, ...]:
@@ -19564,7 +19575,7 @@ def _sessions_stray_field_refusal(op: str, sentence: str) -> str:
     return f"{sentence} {_sessions_accepted_clause(op)} {_SESSIONS_HELP_POINTER}"
 
 
-def _sessions_tool_description() -> str:
+def _sessions_tool_description(*, controls: bool = True) -> str:
     """The always-loaded description, DERIVED from the op table (§3.4).
 
     The incident this text answers: thirteen ``resume`` calls carried a
@@ -19574,29 +19585,41 @@ def _sessions_tool_description() -> str:
     description against the table) and either every accepted input is named or
     the caller learns, in the same breath, where the full reference is.
     """
-    summary = "; ".join(
-        f"{op}: {_sessions_op_accepted_text(op) or 'none'}" for op in _SESSIONS_OP_ORDER
+    ops = _SESSIONS_OP_ORDER if controls else _SESSIONS_BASE_OPS
+    summary = "; ".join(f"{op}: {_sessions_op_accepted_text(op) or 'none'}" for op in ops)
+    # Smart hints use only the first sentence. A session without the callback
+    # must not offer controls, even as an advisory suggestion.
+    purpose = (
+        "Manage `lop` sessions (subagents: `hub`); change THIS session's goal or loop"
+        " only on user request; `move` acts on THIS one."
+        if controls
+        else "Manage local `lop` sessions (top-level and stored; subagents are"
+        " `hub`'s); `move` acts on THIS one."
+    )
+    usage = (
+        " Bare goal/loop reads; one input changes. Keep exact wording if asked;"
+        " else give outcome, constraints and stop criteria."
+        if controls
+        else ""
     )
     return (
-        "Manage local `lop` sessions (top-level and stored; subagents are"
-        " `hub`'s); `move` acts on THIS one."
-        f" Inputs per op (anything else is refused) — {summary}."
+        f"{purpose}{usage} Only these inputs — {summary}."
         # What each op DOES (spawn for user-requested work, resume's batch SET,
         # peek's window, the mesh `peer`) is the ``op='help'`` reference's
         # per-op summary; restating it here rode every request (context diet).
         # The per-op INPUTS above stay: they are the incident fix.
-        " `spawn` is for USER-requested work. Address exactly one of `session`"
-        " (id), `target` (name/cwd) or `pid`. What each op does: op='help'."
+        " `spawn`: USER-requested work only. Use one address (id, name/cwd or pid)."
+        " Details: op='help'."
         # The self-identity sentence: list renders the caller's own row, and
         # without the marker a model read it as a peer on the same topic.
-        " `list` marks your own row `(this session)` — that row is you, not a"
-        " duplicate."
+        " `list`: `(this session)` is you, not a duplicate."
     )
 
 
 #: The tool's description — one module constant so the builder, the budget
 #: guard, the drift test and the PR's measurement all read the same bytes (§3.4).
 _SESSIONS_TOOL_DESCRIPTION = _sessions_tool_description()
+_SESSIONS_BASE_DESCRIPTION = _sessions_tool_description(controls=False)
 
 
 def _sessions_peek_bounds_refusal() -> str:
@@ -19679,25 +19702,17 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         ),
     ),
     "stop": _SessionsOpDoc(
-        summary="end an IDLE local session and release its lease. It never signals"
-        " and never cuts work: a session that is working (a turn, an approval, a"
-        " subagent or a job), or one due a wake inside the hold window, is refused"
-        " with the reason. Its wakes and monitors go DORMANT until it is reopened —"
-        " to free memory and keep them armed, use `park`. With `peer`, the owner's"
-        " own idle-only stop (same refusals, never a signal) on a peer whose build"
-        " offers it; otherwise refused with nothing sent, and `force` is never sent"
-        " to a peer. A lost answer is reported unconfirmed, never retried. `force=true`:"
-        " operator-safety escalation, only when the operator asked for it to end or"
-        " it is a memory runaway — identity-checked SIGTERM, bounded drain, then"
-        " SIGKILL; cuts work in flight, never for tidying.",
+        summary="end an IDLE session without signals and release its lease; wakes and"
+        " monitors go DORMANT until reopened (use `park` to keep them armed). `peer`:"
+        " owner's idle-only stop if supported; lost reply means unconfirmed, never retry."
+        " `force=true`: local operator-safety escalation ONLY on operator request or a"
+        " memory runaway, never tidying. Identity-checked SIGTERM, bounded drain, then"
+        " SIGKILL; cuts work in flight.",
         example="sessions(op='stop', session='a1b2c3d4e5f6')",
         refusals=(
-            "needs an address; a stored (not running) session is refused; the"
-            " calling session cannot stop itself; a working or wake-due session is"
-            " refused; a remote (`peer`) target is always refused; an owner too old"
-            " to promise an idle-only stop is refused; an owner that does not answer"
-            " is refused rather than signalled. `force=true` lifts only the working,"
-            " wake-due, too-old and no-answer refusals; unproven identity stays refused.",
+            "needs another live session with verified identity. Busy (turn, approval,"
+            " subagent, job), wake due, old or unresponsive owner: refused unless forced."
+            " Never force a `peer`.",
         ),
     ),
     "park": _SessionsOpDoc(
@@ -19732,26 +19747,30 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         ),
     ),
     "move": _SessionsOpDoc(
-        summary="move THIS session's own working directory: queued, and it takes effect"
-        " when the session next runs in the destination; until then the working"
-        " directory is unchanged. WITH a viewer that can follow it (the desktop app or a"
-        " `lop` terminal) that is this session's next idle point: it restarts there and"
-        " carries on. With NOTHING attached it still moves: the destination is recorded,"
-        " the session stops at its next idle point, and the next engage — a message, a"
-        " wake, or `lop exec` — starts it there; it stays stopped until then. Nothing"
-        " expires; naming the current directory cancels a queued move. Write-tier,"
-        " approved like one where approval is required.",
+        summary="queue THIS session's directory change (write tier). At the next idle point"
+        " a following viewer (desktop or terminal) restarts it there; unattached, it stops"
+        " and the next engage — a message, a wake, or `lop exec` — starts it there."
+        " Nothing expires; the current directory cancels a queued move.",
         example="sessions(op='move', cwd='~/work/project'); back: cwd='.'",
         refusals=(
-            "`cwd` alone: a move acts on THIS runtime, so a `session`, `pid`,"
-            " `target` or `peer` field is refused, as is a delegated/background"
-            " child; the destination must already exist and be enterable; naming the"
-            " directory the session is already in cancels a queued move (with none"
-            " queued it is refused); `host_cannot_restart` when the program hosting"
-            " this session cannot restart it in another directory; and"
-            " `sessions_move_outside_confinement` when the session is confined and the"
-            " destination is outside its root.",
+            "`cwd` only; no addresses, delegated/background children, inaccessible"
+            " directories or empty cancellations. `host_cannot_restart`: host can't restart"
+            " elsewhere. `sessions_move_outside_confinement`: outside confinement root.",
         ),
+    ),
+    "goal": _SessionsOpDoc(
+        summary="read THIS session's standing goal. Only on user request, set/update with"
+        " `prompt`: preserve requested wording or specify outcome, constraints and stop"
+        " criteria. Does not start a loop.",
+        example="sessions(op='goal', prompt='Fix CSV export; preserve order; verify round-trip.')",
+        refusals=("no address or blank prompt.",),
+    ),
+    "loop": _SessionsOpDoc(
+        summary="read THIS session's loop. Only on user request, start with `prompt`"
+        " (temporary objective) or `iterations` (repeat standing goal), or stop with"
+        " `stop=True`. Keep the standing goal.",
+        example="sessions(op='loop', iterations=3)",
+        refusals=("no address; one nonblank prompt, positive integer count or stop, never mixed.",),
     ),
     "help": _SessionsOpDoc(
         summary="return this reference; no address, nothing beyond `op`.",
@@ -19784,11 +19803,10 @@ def _sessions_field_brief(name: str) -> str:
     return f"{text}, default {field.default!r}"
 
 
-def _sessions_reference_body() -> str:
-    """Render the full per-op reference; pure, deterministic, no I/O."""
+def _sessions_reference_body(*, controls: bool = False) -> str:
+    """Render the held ops only; pure, deterministic, no I/O."""
     lines: list[str] = [
-        "sessions — manage OTHER local `lop` sessions (top-level and stored;"
-        " subagents are `hub`'s).",
+        "sessions — manage local `lop` sessions (subagents: `hub`).",
         "Address a session with exactly one of `session` (exact id), `target`"
         " (name/id/cwd substring; live, then stored) or `pid`. Anything outside"
         " the accepted set below is refused, and the refusal names the set.",
@@ -19799,7 +19817,7 @@ def _sessions_reference_body() -> str:
         " `session_id` from `sessions(op='list')` (not a `task` `job_id`).",
         "",
     ]
-    for op in _SESSIONS_OP_ORDER:
+    for op in (_SESSIONS_OP_ORDER if controls else _SESSIONS_BASE_OPS):
         doc = _SESSIONS_OP_DOCS[op]
         inputs = ", ".join(
             f"{name} ({_sessions_field_brief(name)})" for name in _sessions_op_accepted_fields(op)
@@ -19823,7 +19841,7 @@ def _sessions_reference_body() -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_sessions_reference(tool: AgentTool | None = None) -> str:
+def render_sessions_reference(tool: AgentTool | None = None, *, controls: bool = False) -> str:
     """The full ``sessions`` reference — ONE renderer, two entry points.
 
     Here is the ``help`` op's payload; the audit lane's ``read tool://sessions``
@@ -19836,13 +19854,16 @@ def render_sessions_reference(tool: AgentTool | None = None) -> str:
     what makes the text drift-proof, and it is also the one place a future
     refactor could break: a failure degrades to the tool's own name and
     description with an explicit marker rather than surfacing into a tool
-    result. ``tool`` is optional and read only by that fallback.
+    result. The reader has the held tool schema; ``help`` has the live context.
     """
     try:
-        return _sessions_reference_body()
+        if tool is not None:
+            controls = "goal" in tool.parameters["properties"]["op"]["enum"]
+        return _sessions_reference_body(controls=controls)
     except Exception:  # noqa: BLE001 — degradation, not a raise; see docstring
         name = str(getattr(tool, "name", "") or "sessions")
-        description = str(getattr(tool, "description", "") or _SESSIONS_TOOL_DESCRIPTION)
+        default = _SESSIONS_TOOL_DESCRIPTION if controls else _SESSIONS_BASE_DESCRIPTION
+        description = str(getattr(tool, "description", "") or default)
         return (
             f"{name} — {description}\n\n"
             "reference unavailable: this build could not render the per-op reference."
@@ -19872,7 +19893,7 @@ def _sessions_peek_validation_error(params: SessionsParams, given: set[str]) -> 
     return peek_validation_error(params, given)
 
 
-def _sessions_validation_error(params: SessionsParams) -> str | None:
+def _sessions_validation_error(params: SessionsParams, *, controls: bool = False) -> str | None:
     """One legible refusal per op/field mismatch, or ``None``.
 
     Checked against ``model_fields_set`` rather than against values, because an
@@ -19891,6 +19912,24 @@ def _sessions_validation_error(params: SessionsParams) -> str | None:
     # a second personality past every check.
     batch = op == "resume" and (params.paused or params.failed or params.all)
     peer = str(params.peer or "").strip()
+
+    if op in _SESSIONS_CONTROL_OPS:
+        # Only an absent input means status. Explicit null/false/blank values
+        # must not read as a successful no-op, let alone clear saved state.
+        stray = sorted(given - _SESSIONS_OP_FIELDS[op])
+        if stray:
+            return _sessions_stray_field_refusal(
+                op, f"`{op}` is for THIS session only; drop `{stray[0]}`."
+            )
+        if len(given - {"op"}) > 1:
+            return "Use only one of `prompt`, `iterations` or `stop=True` for `loop`."
+        if "prompt" in given and not (params.prompt or "").strip():
+            return "`prompt` must be a non-empty objective; omit it to read status."
+        if "iterations" in given and params.iterations is None:
+            return "`iterations` must be a positive integer."
+        if "stop" in given and not params.stop:
+            return "Use `stop=True` to stop the loop, or omit `stop` to read status."
+        return None
 
     if op in ("spawn", "resume"):
         if batch:
@@ -19915,7 +19954,8 @@ def _sessions_validation_error(params: SessionsParams) -> str | None:
                 "is not a tool call."
             )
     elif "prompt" in given:
-        return _sessions_stray_field_refusal(op, "`prompt` applies to spawn/resume only.")
+        uses = "spawn/resume/goal/loop" if controls else "spawn/resume"
+        return _sessions_stray_field_refusal(op, f"`prompt` applies to {uses} only.")
 
     if batch:
         # A set and an address are two different requests; composing them is the
@@ -19979,6 +20019,8 @@ def _sessions_validation_error(params: SessionsParams) -> str | None:
 
     allowed = _SESSIONS_OP_FIELDS[op]
     for field in sorted(given - allowed):
+        if field in ("iterations", "stop"):
+            return _sessions_stray_field_refusal(op, f"`{field}` does not apply to op='{op}'.")
         if field in _SESSIONS_ADDRESS_FIELDS:
             if op == "spawn":
                 return _sessions_stray_field_refusal(
@@ -20103,6 +20145,9 @@ def _sessions_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
     on a guess.
     """
     op = str(args.get("op") or "")
+    if op in _SESSIONS_CONTROL_OPS:
+        # Only the bare op is a read. `i` is narration stripped by the host.
+        return "read" if args.keys() <= {"op", "i"} else "write"
     if op in ("list", "info", "peek", "help"):
         return "read"
     if op in ("spawn", "resume", "move"):
@@ -20120,7 +20165,7 @@ def _sessions_interruptible(args: dict[str, Any]) -> bool:
     fail closed to ``False``.
     """
     op = str(args.get("op") or "")
-    if op in ("list", "info", "peek", "help"):
+    if _sessions_tier(args) == "read":
         return True
     if op == "resume" and args.get("dry_run") is True:
         return True
@@ -20139,6 +20184,10 @@ def _describe_sessions_approval(args: dict[str, Any], cwd: str) -> str:
     op = str(args.get("op") or "")
     peer = " ".join(str(args.get("peer") or "").split())
     peer_on = f" on {peer}" if peer else ""
+    if op in _SESSIONS_CONTROL_OPS:
+        from local_operator.harness.rows import sessions_row_summary
+
+        return _truncate_approval_body(sessions_row_summary(args))
     if op == "spawn":
         name = " ".join(str(args.get("name") or "").split())
         prompt = _truncate_approval_body(" ".join(str(args.get("prompt") or "").split()))
@@ -24137,7 +24186,7 @@ async def _sessions_resume_batch(
 
 
 def _sessions_params_error(
-    tool_call_id: str, args: Mapping[str, Any], exc: ValidationError
+    tool_call_id: str, args: Mapping[str, Any], exc: ValidationError, *, controls: bool
 ) -> ToolResult:
     """A pydantic refusal that names the op's accepted inputs (the incident).
 
@@ -24167,7 +24216,7 @@ def _sessions_params_error(
     if op in _SESSIONS_OP_FIELDS:
         guidance = f"{head} {_sessions_accepted_clause(op)} {_SESSIONS_HELP_POINTER}"
     else:
-        ops = ", ".join(_SESSIONS_OP_ORDER)
+        ops = ", ".join(_SESSIONS_OP_ORDER if controls else _SESSIONS_BASE_OPS)
         guidance = f"{head} The ops are {ops}. {_SESSIONS_HELP_POINTER}"
     others = [error for error in exc.errors() if error.get("type") != "extra_forbidden"]
     if not others:
@@ -24497,19 +24546,49 @@ async def execute_sessions(
     context: ToolContext | None = None,
 ) -> ToolResult:
     """Run one ``sessions`` op and report what it produced."""
+    control: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(
+        context, "session_control", None
+    )
+    controls = callable(control)
+    # The harness checks primitive types, not enum membership. Never rely on
+    # the advertised schema for authority or leak unheld ops on a bad literal.
+    if not controls and "op" in args and args["op"] not in _SESSIONS_BASE_OPS:
+        return _invalid_arguments(
+            tool_call_id,
+            "sessions",
+            f"invalid arguments:\n- op: The ops are {', '.join(_SESSIONS_BASE_OPS)}. "
+            f"{_SESSIONS_HELP_POINTER}",
+        )
     try:
         params = SessionsParams(**args)
     except ValidationError as exc:
-        return _sessions_params_error(tool_call_id, args, exc)
+        return _sessions_params_error(tool_call_id, args, exc, controls=controls)
 
-    refusal = _sessions_validation_error(params)
+    refusal = _sessions_validation_error(params, controls=controls)
     if refusal is not None:
         return _error(tool_call_id, "sessions", refusal)
 
     if params.op == "help":
         # Read-tier, no address, no I/O: the reference is the renderer's own
         # output, so ``read tool://sessions`` and this op cannot disagree.
-        return _text(tool_call_id, "sessions", render_sessions_reference())
+        return _text(tool_call_id, "sessions", render_sessions_reference(controls=controls))
+    if params.op in _SESSIONS_CONTROL_OPS:
+        if not callable(control):
+            return _error(tool_call_id, "sessions", "This session has no goal or loop controls.")
+        action = "status"
+        if params.stop:
+            action = "stop"
+        elif params.prompt is not None or params.iterations is not None:
+            action = "set" if params.op == "goal" else "start"
+        try:
+            receipt = await control(
+                params.op, action, prompt=params.prompt, iterations=params.iterations
+            )
+        except ValueError as exc:
+            return _error(tool_call_id, "sessions", str(exc))
+        return _text(
+            tool_call_id, "sessions", json.dumps(receipt, ensure_ascii=False), details=receipt
+        )
     if params.op == "list":
         return await _sessions_list(tool_call_id, params, context)
     if params.op == "info":
@@ -24545,11 +24624,12 @@ def build_sessions_tool(context: ToolContext) -> AgentTool | None:
     """
     if getattr(context, "subagent_launcher", None) is None:
         return None
+    controls = callable(getattr(context, "session_control", None))
     return AgentTool(
         name="sessions",
         label="Sessions",
-        description=_SESSIONS_TOOL_DESCRIPTION,
-        parameters=SessionsParams.model_json_schema(),
+        description=_SESSIONS_TOOL_DESCRIPTION if controls else _SESSIONS_BASE_DESCRIPTION,
+        parameters=_sessions_schema(controls=controls),
         # Static tier is the highest any op needs (``stop`` ends a process);
         # the per-call hook downgrades the reads so list/info never prompt.
         approval_tier="exec",
