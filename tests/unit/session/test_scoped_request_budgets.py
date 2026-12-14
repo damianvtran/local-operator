@@ -696,3 +696,53 @@ async def test_subagent_exhausting_inherited_outer_budget_preserves_partial_hand
     finally:
         uninstall_repair()
         await parent.dispose()
+
+
+def test_scoped_request_budget_verifier_unverified_refusal_message() -> None:
+    """Gen 10 ``verifier-unverified`` scope returns a dedicated verification-check handoff cue."""
+    budget = ScopedRequestBudget(8, scope="verifier-unverified")
+    for idx in range(7):
+        assert budget.tool_refusal_message() is None
+        finish, _rollback = budget.admit(f"req-{idx + 1}")
+        finish()
+
+    # Reserve final handoff triggers at used == max_requests - 1 (7 of 8).
+    cue = budget.tool_refusal_message()
+    assert cue is not None
+    assert "Verification check request budget reached (7 of 8 requests used)" in cue
+    assert "stop calling tools" in cue
+    assert "unverified items" in cue
+    assert "Repair request budget" not in cue
+    assert "Subagent request budget" not in cue
+
+    # Final 8th request is still admitted for the summary; 9th raises with exact scope.
+    finish, _rollback = budget.admit("req-8")
+    finish()
+    with pytest.raises(ScopedRequestBudgetExceeded) as exc_info:
+        budget.admit("req-9")
+    assert exc_info.value.scope == "verifier-unverified"
+    assert exc_info.value.used == 8
+    assert exc_info.value.limit == 8
+
+    # Small cap (2) does not starve the 1st request; gates only once 2/2 used.
+    small = ScopedRequestBudget(2, scope="verifier-unverified")
+    f1, _ = small.admit("s1")
+    f1()
+    assert small.tool_refusal_message() is None
+    f2, _ = small.admit("s2")
+    f2()
+    small_cue = small.tool_refusal_message()
+    assert small_cue is not None
+    assert "Verification check request budget reached (2 of 2 requests used)" in small_cue
+
+    # Existing repair and subagent scope messages remain intact.
+    repair = ScopedRequestBudget(3, scope="verifier-repair")
+    repair.used = 2
+    assert "Repair request budget reached (2 of 3 requests used)" in (
+        repair.tool_refusal_message() or ""
+    )
+    sub = ScopedRequestBudget(3, scope="subagent")
+    sub.used = 2
+    assert "Subagent request budget reached (2 of 3 requests used)" in (
+        sub.tool_refusal_message() or ""
+    )

@@ -366,3 +366,102 @@ async def test_inspect_target_head_tail_20k_truncation_crop_contact_sheet_and_br
         assert used() == 3
         imgs = [b for b in sheet_res.content if isinstance(b, ImageContent)]
         assert len(imgs) == 2  # 7 pages -> 2 2x3 grids (P1-P6 + P7)
+
+
+@pytest.mark.asyncio
+async def test_inspect_target_video_render_preview_and_missing_ffmpeg_not_dispatched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import subprocess
+
+    from local_operator.harness import verifier_preview as preview_mod
+
+    inspector = build_local_verifier_inspector(cwd=tmp_path)
+    assert ".mp4" in inspector.description
+    assert "ffprobe" in inspector.description
+    render_desc = inspector.parameters["properties"]["render_preview"]["description"]
+    assert ".mp4" in render_desc
+
+    evidence = VerifierEvidence(required_modalities=frozenset({"image"}))
+    wrapped, used = counted_host_tools(
+        [inspector],
+        limit=3,
+        on_call=lambda _n: None,
+        on_exhausted=lambda: None,
+        on_result=evidence.record_result,
+    )
+    tool = wrapped[0]
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    clip = tmp_path / "timeline_export.mp4"
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+
+    if ffmpeg_bin and ffprobe_bin:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=25:duration=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(clip),
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        vid_res = await tool.execute(
+            "v-ok", {"render_preview": "timeline_export.mp4"}, None, None, ctx
+        )
+        assert vid_res.is_error is False, vid_res.text
+        assert used() == 1
+        assert "Stream metadata:" in vid_res.text
+        assert "640x360" in vid_res.text
+        assert "T=00:" in vid_res.text
+        imgs = [b for b in vid_res.content if isinstance(b, ImageContent)]
+        assert len(imgs) == 1
+        img_ids = [ref for ref, item in evidence.registry.items() if item.modality == "image"]
+        assert len(img_ids) == 1
+        verdict_json = json.dumps(
+            {
+                "requirements": [
+                    {
+                        "requirement": "Exported MP4 renders 640x360 frames across duration",
+                        "status": "MET",
+                        "modality": "image",
+                        "evidence_ids": [img_ids[0]],
+                        "findings": "Observed 2x3 contact sheet and ffprobe metadata.",
+                    }
+                ]
+            }
+        )
+        status, findings = assess_completion(verdict_json, evidence)
+        assert status == "PASS", findings
+    else:
+        clip.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+
+    before_used = used()
+    real_which = shutil.which
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name, *a, **kw: None if name == "ffmpeg" else real_which(name, *a, **kw),
+    )
+    missing_res = await tool.execute(
+        "v-miss", {"render_preview": "timeline_export.mp4"}, None, None, ctx
+    )
+    assert missing_res.is_error is True
+    assert missing_res.details and missing_res.details.get(NOT_DISPATCHED_DETAIL) is True
+    assert "ffmpeg" in missing_res.text
+    assert used() == before_used  # Missing ffmpeg never wastes a counted command slot!

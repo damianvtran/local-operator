@@ -11,18 +11,30 @@ from local_operator.harness.types import Message, TextContent, ToolCall
 from local_operator.harness.verifier import (
     COMPLETION_REPAIR_MAX_REQUESTS,
     COMPLETION_REPAIR_R2_MAX_REQUESTS,
+    COMPLETION_UNVERIFIED_MAX_REQUESTS,
+    COMPLETION_UNVERIFIED_MIN_USD,
+    COMPLETION_UNVERIFIED_MIN_WALL_S,
     CRITIC_V2_LIMITS,
     CRITIC_V2_RECHECK_LIMITS,
+    CRITIC_V3_LIMITS,
     EVIDENCE_BEGIN,
     MANIFEST_BEGIN,
     MANIFEST_END,
+    MAX_FINDINGS_CHARS,
     MAX_TYPED_CLAIM_CHARS,
     TYPED_VERIFIER_INSTRUCTIONS,
+    VERDICT_CHALLENGE_HEAD,
     VERIFIER_INSTRUCTIONS,
     VERIFIER_TOOL_ALLOWLIST,
+    VerifierVerdict,
+    build_unverified_verification_challenge,
     build_verdict_challenge,
     build_verifier_prompt,
     critic_v2_limits,
+    should_challenge_inconclusive_verdict,
+    should_escalate_critic_effort,
+    summarize_verdict_findings,
+    unverified_requirements,
     verifier_profile,
 )
 from local_operator.harness.verifier_evidence import VerifierEvidence
@@ -44,7 +56,7 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
     assert "VERDICT:" not in TYPED_VERIFIER_INSTRUCTIONS
     assert "120 words" not in flat
     assert "osworld" not in flat.lower()
-    assert len(TYPED_VERIFIER_INSTRUCTIONS) < 2500
+    assert len(TYPED_VERIFIER_INSTRUCTIONS) < 3400
     assert "PRIMARY SOURCE FILES" in flat
     assert "render_preview" in flat
     assert 'pages="all"' in flat
@@ -59,6 +71,15 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
     assert "before committing or pushing to git" in flat
     assert "Consolidate checks into 1-2 compound read-only scripts" in flat
     assert "never spend one command per requirement" in flat
+    # Critic v3 Anti-Rubber-Stamp, video preview, and missing-source-file rules.
+    assert "Anti-Rubber-Stamp" in flat
+    assert "single sample is NEVER MET" in flat
+    assert "Recompute derived numbers" in flat
+    assert "video/audio/timeline deliverables" in flat
+    assert "project XML presence alone is NEVER MET" in flat
+    assert "Never leave an inspectable local file" in flat
+    assert "never invent extra criteria" in flat
+    assert "omitting an entire required source/script file from a commit or repo IS UNMET" in flat
 
     # Legacy profile stays untouched; typed profile uses TYPED_VERIFIER_INSTRUCTIONS.
     legacy = verifier_profile()
@@ -90,6 +111,326 @@ def test_critic_v2_limits_constants_and_factory() -> None:
     assert custom.local_tool_allowance == 0
     assert custom.max_requests == 5
     assert custom.wall_s == 90.0
+
+
+def test_critic_v3_limits_and_unverified_budget_constants() -> None:
+    assert CRITIC_V3_LIMITS.max_commands == 5
+    assert CRITIC_V3_LIMITS.local_tool_allowance == 0
+    assert CRITIC_V3_LIMITS.max_requests == 8
+    assert CRITIC_V3_LIMITS.wall_s == 135.0
+    assert CRITIC_V3_LIMITS.request_budget == 8
+
+    assert COMPLETION_UNVERIFIED_MAX_REQUESTS == 8
+    assert COMPLETION_UNVERIFIED_MIN_WALL_S == 60.0
+    assert COMPLETION_UNVERIFIED_MIN_USD == 0.25
+
+
+def test_unverified_requirements_extracts_rows_and_skips_noise() -> None:
+    findings = (
+        "Required evidence was not verified: requirement 1 is UNVERIFIED.\n"
+        "- UNVERIFIED: Verify all TeamChat channels for urgent alerts\n"
+        "Could not click into #ops or #finance read-only.\n"
+        "> **UNVERIFIED:** `Interactive filter toggles update the table`\n"
+        "UNVERIFIED: <requirement> -- <what you could not check>\n"
+        "UNVERIFIED:   ***   \n"
+        "Note: row 3 was UNVERIFIED in a prior check.\n"
+        "UNMET: Missing footer row\n"
+        "MET: Summary file saved to report.md\n"
+    )
+    assert unverified_requirements(findings) == [
+        "Verify all TeamChat channels for urgent alerts",
+        "Interactive filter toggles update the table",
+    ]
+    assert summarize_verdict_findings(findings)[:3] == (1, 1, 2)
+
+    assert unverified_requirements(None) == []
+    assert unverified_requirements("") == []
+    assert (
+        unverified_requirements(
+            "Required evidence was not verified: requirement 1 cites no evidence.\n"
+            "MET: Saved output file\nObserved out.txt"
+        )
+        == []
+    )
+    assert (
+        unverified_requirements(
+            "Missing or malformed typed completion assessment: the answer is not one JSON object."
+        )
+        == []
+    )
+
+
+def test_should_challenge_inconclusive_verdict_all_boundaries() -> None:
+    # Exact happy path at minimum budget thresholds.
+    assert (
+        should_challenge_inconclusive_verdict(
+            "INCONCLUSIVE",
+            "verdict",
+            ["Verify every TeamChat channel"],
+            commands=1,
+            local_tools=0,
+            is_round_2=False,
+            remaining_wall_s=60.0,
+            remaining_usd=0.25,
+        )
+        is True
+    )
+    # Keyword-arg form + uncapped budgets + local-tool-only inspection.
+    assert (
+        should_challenge_inconclusive_verdict(
+            verdict_status="INCONCLUSIVE",
+            ended_by="verdict",
+            unverified_items=["Check interactive tab state"],
+            commands=0,
+            local_tools=1,
+            is_round_2=False,
+            remaining_wall_s=None,
+            remaining_usd=None,
+        )
+        is True
+    )
+    # VerifierVerdict convenience form (auto-extracts unverified rows from findings).
+    verdict = VerifierVerdict(
+        status="INCONCLUSIVE",
+        findings="UNVERIFIED: All channels audited\nCould not click #ops.\nMET: report.md exists",
+        ended_by="verdict",
+        commands=2,
+        local_tools=0,
+    )
+    assert (
+        should_challenge_inconclusive_verdict(
+            verdict,
+            is_round_2=False,
+            remaining_wall_s=90.0,
+            remaining_usd=0.50,
+        )
+        is True
+    )
+    assert (
+        should_challenge_inconclusive_verdict(
+            verdict,
+            unverified_items=[],
+            is_round_2=False,
+            remaining_wall_s=90.0,
+            remaining_usd=0.50,
+        )
+        is False
+    )
+
+    # 1) Never on Round 2.
+    assert (
+        should_challenge_inconclusive_verdict(
+            "INCONCLUSIVE",
+            "verdict",
+            ["item"],
+            commands=2,
+            local_tools=0,
+            is_round_2=True,
+            remaining_wall_s=120.0,
+            remaining_usd=1.0,
+        )
+        is False
+    )
+
+    # 2) Never on non-INCONCLUSIVE status or non-"verdict" termination / malformed assessment.
+    for bad_status in ("PASS", "FAIL", ""):
+        assert (
+            should_challenge_inconclusive_verdict(
+                bad_status,
+                "verdict",
+                ["item"],
+                commands=2,
+                local_tools=0,
+                is_round_2=False,
+                remaining_wall_s=120.0,
+                remaining_usd=1.0,
+            )
+            is False
+        )
+    for bad_ended_by in ("requests", "wall", "failed", "refused", ""):
+        assert (
+            should_challenge_inconclusive_verdict(
+                "INCONCLUSIVE",
+                bad_ended_by,
+                ["item"],
+                commands=2,
+                local_tools=0,
+                is_round_2=False,
+                remaining_wall_s=120.0,
+                remaining_usd=1.0,
+            )
+            is False
+        )
+    malformed_verdict = VerifierVerdict(
+        status="INCONCLUSIVE",
+        findings="Missing or malformed typed completion assessment: bad JSON\nUNVERIFIED: fake",
+        ended_by="verdict",
+        commands=2,
+    )
+    assert (
+        should_challenge_inconclusive_verdict(
+            malformed_verdict,
+            is_round_2=False,
+            remaining_wall_s=120.0,
+            remaining_usd=1.0,
+        )
+        is False
+    )
+
+    # 3) Never on empty or whitespace-only unverified_items (citation-only INCONCLUSIVE).
+    for empty_items in ([], ["   ", ""]):
+        assert (
+            should_challenge_inconclusive_verdict(
+                "INCONCLUSIVE",
+                "verdict",
+                empty_items,
+                commands=2,
+                local_tools=0,
+                is_round_2=False,
+                remaining_wall_s=120.0,
+                remaining_usd=1.0,
+            )
+            is False
+        )
+    citation_only_verdict = VerifierVerdict(
+        status="INCONCLUSIVE",
+        findings=(
+            "Required evidence was not verified: requirement 1 cites no evidence.\n"
+            "MET: report.md exists\nObserved file."
+        ),
+        ended_by="verdict",
+        commands=2,
+    )
+    assert (
+        should_challenge_inconclusive_verdict(
+            citation_only_verdict,
+            is_round_2=False,
+            remaining_wall_s=120.0,
+            remaining_usd=1.0,
+        )
+        is False
+    )
+
+    # 4) Never when Critic executed zero inspections.
+    assert (
+        should_challenge_inconclusive_verdict(
+            "INCONCLUSIVE",
+            "verdict",
+            ["item"],
+            commands=0,
+            local_tools=0,
+            is_round_2=False,
+            remaining_wall_s=120.0,
+            remaining_usd=1.0,
+        )
+        is False
+    )
+    assert (
+        should_challenge_inconclusive_verdict(
+            "INCONCLUSIVE",
+            "verdict",
+            ["item"],
+            commands=True,  # type: ignore[arg-type]
+            local_tools=0,
+            is_round_2=False,
+            remaining_wall_s=120.0,
+            remaining_usd=1.0,
+        )
+        is False
+    )
+
+    # 5) Remaining wall-clock and USD gates (including NaN / inf / bool rejections).
+    for bad_wall in (59.99, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), True):
+        assert (
+            should_challenge_inconclusive_verdict(
+                "INCONCLUSIVE",
+                "verdict",
+                ["item"],
+                commands=1,
+                local_tools=0,
+                is_round_2=False,
+                remaining_wall_s=bad_wall,  # type: ignore[arg-type]
+                remaining_usd=1.0,
+            )
+            is False
+        ), bad_wall
+    for bad_usd in (0.249, 0.0, -0.5, float("nan"), float("inf"), float("-inf"), True):
+        assert (
+            should_challenge_inconclusive_verdict(
+                "INCONCLUSIVE",
+                "verdict",
+                ["item"],
+                commands=1,
+                local_tools=0,
+                is_round_2=False,
+                remaining_wall_s=120.0,
+                remaining_usd=bad_usd,  # type: ignore[arg-type]
+            )
+            is False
+        ), bad_usd
+
+
+def test_build_unverified_verification_challenge_is_non_accusatory_and_bounded() -> None:
+    findings = (
+        "Required evidence was not verified: requirement 1 is UNVERIFIED.\n"
+        "UNVERIFIED: Check #ops and #finance TeamChat channels\n"
+        "Read-only check only saw the active #general tab.\n"
+        "MET: Summary markdown written\n"
+        "Observed summary.md on disk."
+    )
+    items = ["Check #ops and #finance TeamChat channels", "Verify dropdown filter state"]
+    prompt = build_unverified_verification_challenge(findings, items, met_count=4)
+
+    assert not prompt.startswith(VERDICT_CHALLENGE_HEAD)
+    assert (
+        "An independent read-only check verified 4 requirement(s) as MET, "
+        "but could NOT independently verify the specific item(s) below." in prompt
+    )
+    assert (
+        "This is NOT a failure verdict — do NOT modify, overwrite, or rebuild "
+        "already-passing work unless direct verification proves a real mismatch." in prompt
+    )
+    assert "1. Check #ops and #finance TeamChat channels" in prompt
+    assert "2. Verify dropdown filter state" in prompt
+    assert "Read-only check only saw the active #general tab." in prompt
+    assert "Observed summary.md on disk." not in prompt  # MET blocks omitted from notes
+    assert (
+        "Run ONE targeted check (compound script, primary-source cross-check, or "
+        "live UI/tab check) for ONLY the listed item(s)." in prompt
+    )
+    assert "leave all artifacts untouched and concisely report your verified evidence." in prompt
+    assert "fix ONLY that gap and re-verify it." in prompt
+
+    # Bounds oversized inputs via MAX_FINDINGS_CHARS.
+    huge_item = "X" * (MAX_FINDINGS_CHARS + 1_500)
+    bounded = build_unverified_verification_challenge("UNVERIFIED: " + huge_item, [huge_item])
+    assert "more characters omitted]" in bounded
+    assert len(bounded) < MAX_FINDINGS_CHARS + 1_200
+
+    # Empty explicit list falls back to extracting UNVERIFIED rows from findings.
+    fallback = build_unverified_verification_challenge(findings, [], met_count=-2)
+    assert "verified 0 requirement(s) as MET" in fallback
+    assert "1. Check #ops and #finance TeamChat channels" in fallback
+
+
+def test_should_escalate_critic_effort_thresholds() -> None:
+    assert (
+        should_escalate_critic_effort(
+            mutation_count=4,
+            turn_tool_calls=14,
+            caveats=(),
+            guardrail_blocks=(),
+        )
+        is False
+    )
+    assert should_escalate_critic_effort(mutation_count=5, turn_tool_calls=1) is True
+    assert should_escalate_critic_effort(mutation_count=0, turn_tool_calls=15) is True
+    assert should_escalate_critic_effort(caveats=["skipped chart check"]) is True
+    assert should_escalate_critic_effort(caveats=True) is True
+    assert should_escalate_critic_effort(guardrail_blocks=[("git-secrets", "run.py")]) is True
+    assert should_escalate_critic_effort(guardrail_blocks=1) is True
+    assert should_escalate_critic_effort(guardrail_blocks=True) is True
+    assert should_escalate_critic_effort(mutation_count=True) is False  # type: ignore[arg-type]
 
 
 def test_build_verifier_prompt_injects_and_fences_artifact_manifest() -> None:

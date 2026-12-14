@@ -78,6 +78,12 @@ class ScopedRequestBudget:
                 "requests used): stop calling tools and concisely report what you fixed "
                 "and verified."
             )
+        if self.scope.startswith("verifier-unverified"):
+            return (
+                f"Verification check request budget reached ({self.used} of {self.max_requests} "
+                "requests used): stop calling tools and concisely summarize your verified "
+                "findings and any targeted fixes for the listed unverified items."
+            )
         return (
             f"Subagent request budget reached ({self.used} of {self.max_requests} "
             "requests used): stop calling tools and return your final concise handoff "

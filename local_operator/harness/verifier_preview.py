@@ -12,6 +12,10 @@ Supported deliverable formats:
   ``.xls``, ``.odp``, ``.odt``, ``.ods`` (via headless ``soffice`` with an
   isolated ``UserInstallation`` profile and process-group kill, then PDF raster)
 * Vector graphics: ``.svg`` (via ``rsvg-convert``, ``cairosvg``, or ``soffice``)
+* Video deliverables: ``.mp4``, ``.mkv``, ``.mov``, ``.webm``, ``.avi``, ``.m4v``
+  (read-only ``ffprobe`` stream metadata + up to 6 evenly spaced ``ffmpeg``
+  frames packed into a labeled 2x3 timestamped contact sheet inside the private
+  temporary directory)
 
 Every rendered image is bounded to crisp, model-safe dimensions (``<= 1280`` px
 long edge, compact PNG/JPEG bytes) through :func:`local_operator.imaging.bound_image_for_model`,
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import math
 import os
 import re
@@ -29,10 +34,10 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from local_operator.harness.pdf_pages import pdf_page_count
 from local_operator.harness.types import ImageContent
@@ -51,6 +56,8 @@ from local_operator.procstate import (
 
 #: Hard upper bound on input deliverable size copied for preview rendering.
 MAX_PREVIEW_FILE_BYTES = 50 * 1024 * 1024
+#: Hard upper bound on read-only video deliverables probed/sampled in place.
+MAX_VIDEO_PREVIEW_FILE_BYTES = 512 * 1024 * 1024
 #: Maximum pages rendered as individual full-resolution images; requests for
 #: more than 4 pages (up to :data:`DEFAULT_MAX_PREVIEW_PAGES`) pack into 2x3
 #: labeled contact-sheet grids (at most 4 grid images per call).
@@ -63,6 +70,10 @@ CONTACT_SHEET_COLS = 3
 CONTACT_SHEET_CELLS = CONTACT_SHEET_ROWS * CONTACT_SHEET_COLS
 #: Default per-preview wall timeout (seconds).
 DEFAULT_PREVIEW_TIMEOUT_S = 20.0
+#: Bounded timeout for ``ffprobe`` metadata inspection (seconds).
+DEFAULT_FFPROBE_TIMEOUT_S = 10.0
+#: Evenly spaced duration fractions sampled into a 2x3 video contact sheet.
+VIDEO_SAMPLE_FRACTIONS: tuple[float, ...] = (0.05, 0.22, 0.40, 0.58, 0.76, 0.94)
 #: Raster DPI for individual PDF/SVG page rendering (crisp legible text).
 DEFAULT_PREVIEW_DPI = 150
 #: Raster DPI for multi-page contact-sheet overview grids (fast & compact).
@@ -77,9 +88,19 @@ OFFICE_EXTENSIONS: frozenset[str] = frozenset(
     {".pptx", ".ppt", ".docx", ".doc", ".xlsx", ".xls", ".odp", ".odt", ".ods"}
 )
 SVG_EXTENSIONS: frozenset[str] = frozenset({".svg"})
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"})
 SUPPORTED_PREVIEW_EXTENSIONS: frozenset[str] = (
-    RASTER_EXTENSIONS | PDF_EXTENSIONS | OFFICE_EXTENSIONS | SVG_EXTENSIONS
+    RASTER_EXTENSIONS | PDF_EXTENSIONS | OFFICE_EXTENSIONS | SVG_EXTENSIONS | VIDEO_EXTENSIONS
 )
+
+
+class PreviewRenderError(RuntimeError):
+    """Error raised when a deliverable preview renderer fails."""
+
+
+class PreviewUnavailableError(PreviewRenderError):
+    """Error raised when a required preview binary (e.g. ``ffmpeg``/``ffprobe``) is missing."""
+
 
 #: Minimal non-credential environment variables preserved for preview subprocesses.
 _SAFE_RENDER_ENV_KEYS: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "TZ")
@@ -335,12 +356,15 @@ def _load_badge_font(size: int = 18) -> object:
         return ImageFont.load_default()
 
 
-def _compose_contact_sheets(
-    page_rasters: Sequence[tuple[int, bytes]],
+def _compose_labeled_contact_sheets(
+    labeled_rasters: Sequence[tuple[str, bytes]],
     *,
     max_edge: int = IMAGE_SCREEN_MAX_EDGE,
+    crop: tuple[float, float, float, float] | None = None,
+    compact_cols: bool = False,
+    span_formatter: Callable[[Sequence[str]], str] | None = None,
 ) -> tuple[list[ImageContent], list[str]]:
-    """Pack rendered pages into labeled 2x3 contact-sheet grids (at most 4 grids)."""
+    """Pack labeled raster frames/pages into 2x3 contact-sheet grids."""
     image_mod = pillow_image_module()
     if image_mod is None:
         raise ValueError("Pillow is required to compose contact-sheet previews")
@@ -351,16 +375,16 @@ def _compose_contact_sheets(
     resampling = getattr(getattr(image_mod, "Resampling", image_mod), "LANCZOS", 1)
     font = _load_badge_font(18)
 
-    for grid_index, start in enumerate(range(0, len(page_rasters), CONTACT_SHEET_CELLS), 1):
-        chunk = page_rasters[start : start + CONTACT_SHEET_CELLS]
-        decoded_cells: list[tuple[int, object]] = []
+    for grid_index, start in enumerate(range(0, len(labeled_rasters), CONTACT_SHEET_CELLS), 1):
+        chunk = labeled_rasters[start : start + CONTACT_SHEET_CELLS]
+        decoded_cells: list[tuple[str, object]] = []
         aspect_ratios: list[float] = []
-        for page_num, raw_bytes in chunk:
+        for label, raw_bytes in chunk:
             with image_mod.open(io.BytesIO(raw_bytes)) as src_img:
                 w, h = src_img.size
                 if w <= 0 or h <= 0 or w * h > IMAGE_MAX_PIXELS:
                     raise ValueError(
-                        f"unsupported or oversized page {page_num} dimensions: {w}x{h}"
+                        f"unsupported or oversized frame {label!r} dimensions: {w}x{h}"
                     )
                 if src_img.mode in ("RGBA", "LA") or (
                     src_img.mode == "P" and "transparency" in src_img.info
@@ -371,17 +395,21 @@ def _compose_contact_sheets(
                     rgb = bg
                 else:
                     rgb = src_img.convert("RGB")
-                decoded_cells.append((page_num, rgb))
+                decoded_cells.append((label, rgb))
                 aspect_ratios.append(h / max(1, w))
 
-        # Adaptive cell height keeps both 16:9 slide decks and US-Letter PDFs
+        # Adaptive cell height keeps both 16:9 slide decks/videos and US-Letter PDFs
         # crisp inside the 1280px long-edge budget with zero extra downscale.
         cell_w = 408
         median_ratio = sorted(aspect_ratios)[len(aspect_ratios) // 2] if aspect_ratios else 0.75
         cell_h = min(560, max(240, int(round(cell_w * median_ratio))))
         margin = 10
         gap = 10
-        cols = CONTACT_SHEET_COLS
+        cols = (
+            min(CONTACT_SHEET_COLS, max(1, len(decoded_cells)))
+            if compact_cols
+            else CONTACT_SHEET_COLS
+        )
         rows = 1 if len(decoded_cells) <= cols else CONTACT_SHEET_ROWS
         canvas_w = margin * 2 + cols * cell_w + (cols - 1) * gap
         canvas_h = margin * 2 + rows * cell_h + (rows - 1) * gap
@@ -389,7 +417,7 @@ def _compose_contact_sheets(
         canvas = image_mod.new("RGB", (canvas_w, canvas_h), (241, 245, 249))
         draw = ImageDraw.Draw(canvas)
 
-        for idx, (page_num, pil_img) in enumerate(decoded_cells):
+        for idx, (label, pil_img) in enumerate(decoded_cells):
             r, c = divmod(idx, cols)
             x0 = margin + c * (cell_w + gap)
             y0 = margin + r * (cell_h + gap)
@@ -405,7 +433,6 @@ def _compose_contact_sheets(
             paste_y = y0 + (cell_h - fitted.size[1]) // 2
             canvas.paste(fitted, (paste_x, paste_y))
 
-            label = f"P{page_num}"
             bbox = draw.textbbox((0, 0), label, font=font)  # type: ignore[arg-type]
             text_w = max(1, int(bbox[2] - bbox[0]))
             text_h = max(1, int(bbox[3] - bbox[1]))
@@ -423,18 +450,39 @@ def _compose_contact_sheets(
 
         out_buf = io.BytesIO()
         canvas.save(out_buf, format="PNG")
-        bounded_grid, gw, gh = bound_preview_image(out_buf.getvalue(), max_edge=max_edge)
+        bounded_grid, gw, gh = bound_preview_image(out_buf.getvalue(), max_edge=max_edge, crop=crop)
         grids.append(bounded_grid)
-        chunk_pages = [p for p, _ in chunk]
-        if len(chunk_pages) == 1:
-            page_span = f"P{chunk_pages[0]}"
-        elif chunk_pages == list(range(chunk_pages[0], chunk_pages[-1] + 1)):
-            page_span = f"P{chunk_pages[0]}-P{chunk_pages[-1]}"
+        chunk_labels = [lbl for lbl, _ in chunk]
+        if span_formatter is not None:
+            span = span_formatter(chunk_labels)
+        elif len(chunk_labels) == 1:
+            span = chunk_labels[0]
         else:
-            page_span = ",".join(f"P{p}" for p in chunk_pages)
-        grid_notes.append(f"grid{grid_index}:{page_span}({gw}x{gh})")
+            span = f"{chunk_labels[0]}..{chunk_labels[-1]}"
+        grid_notes.append(f"grid{grid_index}:{span}({gw}x{gh})")
 
     return grids, grid_notes
+
+
+def _compose_contact_sheets(
+    page_rasters: Sequence[tuple[int, bytes]],
+    *,
+    max_edge: int = IMAGE_SCREEN_MAX_EDGE,
+) -> tuple[list[ImageContent], list[str]]:
+    """Pack rendered pages into labeled 2x3 contact-sheet grids (at most 4 grids)."""
+
+    def _page_span(labels: Sequence[str]) -> str:
+        nums = [int(lbl[1:]) for lbl in labels]
+        if len(nums) == 1:
+            return f"P{nums[0]}"
+        if nums == list(range(nums[0], nums[-1] + 1)):
+            return f"P{nums[0]}-P{nums[-1]}"
+        return ",".join(f"P{n}" for n in nums)
+
+    labeled = [(f"P{page_num}", raw_bytes) for page_num, raw_bytes in page_rasters]
+    return _compose_labeled_contact_sheets(
+        labeled, max_edge=max_edge, compact_cols=False, span_formatter=_page_span
+    )
 
 
 def _find_soffice() -> str | None:
@@ -1038,10 +1086,511 @@ def _render_svg(
     return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
 
+def _format_video_timestamp(seconds: float) -> str:
+    """Format a video timestamp as ``T=MM:SS.d`` (rounding safely at minute boundaries)."""
+    clamped = max(0.0, float(seconds)) if math.isfinite(seconds) else 0.0
+    tenths = int(round(clamped * 10.0))
+    mins, rem_tenths = divmod(tenths, 600)
+    secs = rem_tenths / 10.0
+    return f"T={mins:02d}:{secs:04.1f}"
+
+
+def _parse_non_negative_float(raw: object) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value < 0.0:
+        return None
+    return value
+
+
+def _parse_positive_int(raw: object) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _parse_rational_fps(raw: object) -> float | None:
+    if not isinstance(raw, (str, int, float)) or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        if "/" in text:
+            num_s, den_s = text.split("/", 1)
+            num = float(num_s)
+            den = float(den_s)
+            if den <= 0.0 or not math.isfinite(num) or not math.isfinite(den):
+                return None
+            fps = num / den
+        else:
+            fps = float(text)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not math.isfinite(fps) or fps <= 0.0 or fps > 10_000.0:
+        return None
+    return fps
+
+
+def _format_fps(fps: float) -> str:
+    if abs(fps - round(fps)) < 0.005:
+        return f"{int(round(fps))}fps"
+    return f"{fps:.2f}".rstrip("0").rstrip(".") + "fps"
+
+
+def _summarize_ffprobe(payload: dict[str, Any]) -> tuple[float | None, int | None, bool, str]:
+    """Extract duration, video frame count, video presence, and concise stream summary."""
+    raw_streams = payload.get("streams")
+    streams: list[dict[str, Any]] = (
+        [s for s in raw_streams if isinstance(s, dict)] if isinstance(raw_streams, list) else []
+    )
+    fmt = payload.get("format")
+    fmt_dict: dict[str, Any] = fmt if isinstance(fmt, dict) else {}
+
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    # Prefer the primary moving-picture stream over embedded cover art (attached_pic).
+    primary_video: dict[str, Any] | None = None
+    for stream in video_streams:
+        disp = stream.get("disposition")
+        if not (isinstance(disp, dict) and disp.get("attached_pic") == 1):
+            primary_video = stream
+            break
+    if primary_video is None and video_streams:
+        primary_video = video_streams[0]
+
+    primary_audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    duration_s = _parse_non_negative_float(fmt_dict.get("duration"))
+    if duration_s is None and primary_video is not None:
+        duration_s = _parse_non_negative_float(primary_video.get("duration"))
+    if duration_s is None:
+        stream_durations = [
+            d for s in streams if (d := _parse_non_negative_float(s.get("duration"))) is not None
+        ]
+        duration_s = max(stream_durations) if stream_durations else None
+
+    nb_frames = (
+        _parse_positive_int(primary_video.get("nb_frames")) if primary_video is not None else None
+    )
+
+    parts: list[str] = [
+        f"duration={duration_s:.2f}s" if duration_s is not None else "duration=unknown"
+    ]
+    if primary_video is not None:
+        v_tokens: list[str] = []
+        v_codec = str(primary_video.get("codec_name") or "").strip()
+        if v_codec:
+            v_tokens.append(v_codec)
+        width = _parse_positive_int(primary_video.get("width"))
+        height = _parse_positive_int(primary_video.get("height"))
+        if width is not None and height is not None:
+            v_tokens.append(f"{width}x{height}")
+        fps = _parse_rational_fps(primary_video.get("avg_frame_rate")) or _parse_rational_fps(
+            primary_video.get("r_frame_rate")
+        )
+        if fps is not None:
+            v_tokens.append(_format_fps(fps))
+        parts.append("video=" + (" ".join(v_tokens) or "present"))
+    else:
+        parts.append("video=none")
+
+    if primary_audio is not None:
+        a_tokens: list[str] = []
+        a_codec = str(primary_audio.get("codec_name") or "").strip()
+        if a_codec:
+            a_tokens.append(a_codec)
+        sample_rate = _parse_positive_int(primary_audio.get("sample_rate"))
+        if sample_rate is not None:
+            a_tokens.append(f"{sample_rate}Hz")
+        channels = _parse_positive_int(primary_audio.get("channels"))
+        if channels is not None:
+            a_tokens.append(f"{channels}ch")
+        parts.append("audio=" + (" ".join(a_tokens) or "present"))
+    else:
+        parts.append("audio=none")
+
+    return duration_s, nb_frames, primary_video is not None, ", ".join(parts)
+
+
+def _video_sample_timestamps(
+    duration_s: float | None,
+    *,
+    nb_frames: int | None = None,
+) -> tuple[float, ...]:
+    """Compute up to 6 evenly spaced sample timestamps across a video clip."""
+    if duration_s is None or not math.isfinite(duration_s) or duration_s <= 0.1:
+        return (0.0,)
+    if nb_frames is not None and nb_frames <= 1:
+        return (0.0,)
+    max_samples = len(VIDEO_SAMPLE_FRACTIONS)
+    if nb_frames is not None and nb_frames < max_samples:
+        max_samples = max(1, nb_frames)
+    if duration_s < 0.6:
+        max_samples = min(max_samples, 3 if duration_s >= 0.3 else 2)
+    if max_samples == 1:
+        return (0.0,)
+    if max_samples == len(VIDEO_SAMPLE_FRACTIONS):
+        fractions = VIDEO_SAMPLE_FRACTIONS
+    else:
+        fractions = tuple(0.05 + (0.89 * i) / (max_samples - 1) for i in range(max_samples))
+    max_ts = max(0.0, duration_s - 0.02)
+    timestamps: list[float] = []
+    for frac in fractions:
+        ts = round(min(max_ts, max(0.0, duration_s * frac)), 3)
+        if not timestamps or abs(ts - timestamps[-1]) >= 0.01:
+            timestamps.append(ts)
+    return tuple(timestamps) or (0.0,)
+
+
+def _extract_video_frame(
+    ffmpeg: str,
+    src_resolved: Path,
+    *,
+    timestamp_s: float,
+    out_jpg: Path,
+    tmp_root: Path,
+    env: dict[str, str],
+    deadline: float,
+) -> tuple[bytes | None, bool, str | None]:
+    """Extract one JPEG frame at ``timestamp_s`` into ``tmp_root``.
+
+    Returns ``(frame_bytes, timed_out, error_detail)``.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.25:
+        return None, True, None
+
+    ts_arg = f"{max(0.0, timestamp_s):.3f}"
+    # Fast input seek (-ss before -i) stays sub-second even on long clips.
+    argv = [
+        ffmpeg,
+        "-nostdin",
+        "-y",
+        "-ss",
+        ts_arg,
+        "-i",
+        str(src_resolved),
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        str(out_jpg),
+    ]
+    rc, _out, err, timed_out = _run_isolated_subprocess(
+        argv, cwd=tmp_root, env=env, timeout_s=remaining
+    )
+    if timed_out:
+        return None, True, None
+    if rc == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0:
+        return out_jpg.read_bytes(), False, None
+
+    # Some short or VFR containers return 0 frames on fast keyframe seek near EOF;
+    # fall back once to accurate output seek (-ss after -i) if time permits.
+    if timestamp_s > 0.0:
+        retry_remaining = deadline - time.monotonic()
+        if retry_remaining > 1.0:
+            retry_argv = [
+                ffmpeg,
+                "-nostdin",
+                "-y",
+                "-i",
+                str(src_resolved),
+                "-ss",
+                ts_arg,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                str(out_jpg),
+            ]
+            rc2, _out2, err2, timed_out2 = _run_isolated_subprocess(
+                retry_argv, cwd=tmp_root, env=env, timeout_s=retry_remaining
+            )
+            if timed_out2:
+                return None, True, None
+            if rc2 == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0:
+                return out_jpg.read_bytes(), False, None
+            detail = err2.decode("utf-8", errors="replace").strip()[:240]
+            return None, False, detail or f"exit {rc2}"
+
+    detail = err.decode("utf-8", errors="replace").strip()[:240]
+    return None, False, detail or f"exit {rc}"
+
+
+def _render_video_preview(
+    video_path: Path,
+    *,
+    tmp_root: Path,
+    env: dict[str, str],
+    pages: tuple[int, ...] | Literal["all"] | None = None,
+    crop: tuple[float, float, float, float] | None = None,
+    deadline: float,
+    max_edge: int,
+    display_name: str,
+) -> PreviewRenderResult:
+    """Probe stream metadata and render a 2x3 timestamped video contact sheet read-only.
+
+    Never mutates ``video_path`` or writes outside ``tmp_root``. Raises
+    :class:`PreviewUnavailableError` when ``ffmpeg`` or ``ffprobe`` is missing on
+    PATH so callers mark the inspection ``not_dispatched=True`` without spending a
+    command slot.
+    """
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffprobe or not ffmpeg:
+        missing = [name for name, found in (("ffmpeg", ffmpeg), ("ffprobe", ffprobe)) if not found]
+        raise PreviewUnavailableError(
+            f"Unable to render video preview for {display_name!r}: "
+            f"missing required binary on PATH ({', '.join(missing)})."
+        )
+
+    # Resolving gives an absolute path so filenames starting with '-' are never parsed as flags.
+    src_resolved = video_path.resolve()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.25:
+        msg = f"Timed out before probing video metadata for {display_name!r}."
+        return PreviewRenderResult(images=[], summary=msg, renderer="ffmpeg+ffprobe", error=msg)
+
+    probe_argv = [
+        ffprobe,
+        "-v",
+        "error",
+        "-show_format",
+        "-show_streams",
+        "-of",
+        "json",
+        str(src_resolved),
+    ]
+    rc, out, err, timed_out = _run_isolated_subprocess(
+        probe_argv,
+        cwd=tmp_root,
+        env=env,
+        timeout_s=min(DEFAULT_FFPROBE_TIMEOUT_S, remaining),
+    )
+    if timed_out:
+        msg = f"Timed out probing video metadata for {display_name!r} with ffprobe."
+        return PreviewRenderResult(images=[], summary=msg, renderer="ffmpeg+ffprobe", error=msg)
+    if rc != 0:
+        detail = err.decode("utf-8", errors="replace").strip()[:240]
+        msg = (
+            f"ffprobe failed on {display_name!r} (exit {rc}): "
+            f"{detail or 'unable to read container metadata'}"
+        )
+        return PreviewRenderResult(images=[], summary=msg, renderer="ffmpeg+ffprobe", error=msg)
+
+    try:
+        probe_payload = json.loads(out.decode("utf-8", errors="replace"))
+        if not isinstance(probe_payload, dict):
+            raise ValueError("ffprobe output was not a JSON object")
+    except Exception as error:  # noqa: BLE001
+        msg = f"Failed to parse ffprobe metadata for {display_name!r}: {error}"
+        return PreviewRenderResult(images=[], summary=msg, renderer="ffmpeg+ffprobe", error=msg)
+
+    duration_s, nb_frames, has_video, metadata_summary = _summarize_ffprobe(probe_payload)
+    if not has_video:
+        msg = (
+            f"Unable to render video frames for {display_name!r}: no video stream found "
+            f"({metadata_summary})."
+        )
+        return PreviewRenderResult(images=[], summary=msg, renderer="ffmpeg+ffprobe", error=msg)
+
+    all_timestamps = _video_sample_timestamps(duration_s, nb_frames=nb_frames)
+    total_samples = len(all_timestamps)
+
+    if pages is None or pages == "all":
+        selected_slots = tuple(range(1, total_samples + 1))
+        use_contact_sheet = True
+    else:
+        selected_slots = tuple(p for p in pages if 1 <= p <= total_samples)
+        if not selected_slots:
+            msg = (
+                f"Requested frame(s) {list(pages)} out of range for {display_name!r} "
+                f"({total_samples} sampled frame(s) available)."
+            )
+            return PreviewRenderResult(
+                images=[],
+                summary=msg,
+                total_pages=total_samples,
+                renderer="ffmpeg+ffprobe",
+                error=msg,
+                not_dispatched=True,
+            )
+        if crop is not None and len(selected_slots) != 1:
+            msg = (
+                f"Invalid preview arguments for {display_name!r}: 'crop' can only be used "
+                "with a single frame (e.g. pages=[1]) or the default contact sheet."
+            )
+            return PreviewRenderResult(
+                images=[],
+                summary=msg,
+                total_pages=total_samples,
+                renderer="ffmpeg+ffprobe",
+                error=msg,
+                not_dispatched=True,
+            )
+        use_contact_sheet = len(selected_slots) > MAX_FULL_RES_PREVIEW_PAGES
+
+    extracted: list[tuple[int, str, bytes]] = []
+    last_err: str | None = None
+    for slot in selected_slots:
+        ts = all_timestamps[slot - 1]
+        out_jpg = tmp_root / f"video_frame_{slot}.jpg"
+        frame_bytes, frame_timed_out, frame_err = _extract_video_frame(
+            ffmpeg,
+            src_resolved,
+            timestamp_s=ts,
+            out_jpg=out_jpg,
+            tmp_root=tmp_root,
+            env=env,
+            deadline=deadline,
+        )
+        if frame_timed_out:
+            msg = (
+                f"Timed out extracting video frame {slot} ({_format_video_timestamp(ts)}) "
+                f"from {display_name!r} with ffmpeg."
+            )
+            return PreviewRenderResult(
+                images=[],
+                summary=msg,
+                rendered_pages=tuple(s for s, _, _ in extracted),
+                total_pages=total_samples,
+                renderer="ffmpeg+ffprobe",
+                error=msg,
+            )
+        if frame_bytes is not None:
+            extracted.append((slot, _format_video_timestamp(ts), frame_bytes))
+        else:
+            last_err = frame_err
+
+    # If every seek > 0 missed (e.g. bogus container duration), fall back once to t=0.0s.
+    if not extracted and (pages is None or pages == "all") and all_timestamps[0] > 0.0:
+        fallback_jpg = tmp_root / "video_frame_0.jpg"
+        frame_bytes, frame_timed_out, frame_err = _extract_video_frame(
+            ffmpeg,
+            src_resolved,
+            timestamp_s=0.0,
+            out_jpg=fallback_jpg,
+            tmp_root=tmp_root,
+            env=env,
+            deadline=deadline,
+        )
+        if frame_timed_out:
+            msg = f"Timed out extracting initial video frame from {display_name!r} with ffmpeg."
+            return PreviewRenderResult(
+                images=[],
+                summary=msg,
+                total_pages=total_samples,
+                renderer="ffmpeg+ffprobe",
+                error=msg,
+            )
+        if frame_bytes is not None:
+            extracted.append((1, _format_video_timestamp(0.0), frame_bytes))
+        else:
+            last_err = frame_err
+
+    if not extracted:
+        msg = (
+            f"ffmpeg produced no video frames for {display_name!r} "
+            f"({last_err or 'decode failed'}; {metadata_summary})."
+        )
+        return PreviewRenderResult(
+            images=[],
+            summary=msg,
+            total_pages=total_samples,
+            renderer="ffmpeg+ffprobe",
+            error=msg,
+        )
+
+    rendered_slots = tuple(slot for slot, _, _ in extracted)
+    if use_contact_sheet:
+        try:
+            grid_images, grid_notes = _compose_labeled_contact_sheets(
+                [(label, raw) for _slot, label, raw in extracted],
+                max_edge=max_edge,
+                crop=crop,
+                compact_cols=True,
+            )
+        except Exception as error:  # noqa: BLE001
+            msg = f"Failed composing video contact-sheet preview of {display_name!r}: {error}"
+            return PreviewRenderResult(
+                images=[],
+                summary=msg,
+                rendered_pages=rendered_slots,
+                total_pages=total_samples,
+                renderer="ffmpeg+ffprobe",
+                error=msg,
+            )
+        ts_list = ", ".join(label for _slot, label, _raw in extracted)
+        crop_note = (
+            f" crop=[{crop[0]:.2f},{crop[1]:.2f},{crop[2]:.2f},{crop[3]:.2f}]"
+            if crop is not None
+            else ""
+        )
+        summary = (
+            f"Rendered 2x3 video contact-sheet preview of {display_name}{crop_note} via "
+            f"ffmpeg+ffprobe ({len(extracted)} frame(s): {ts_list}; {', '.join(grid_notes)}). "
+            f"Stream metadata: {metadata_summary}. Call render_preview with a single frame "
+            "index (e.g. pages=[1]) and optional crop=[x1,y1,x2,y2] to inspect fine details "
+            "at full resolution."
+        )
+        return PreviewRenderResult(
+            images=grid_images,
+            summary=summary,
+            rendered_pages=rendered_slots,
+            total_pages=total_samples,
+            renderer="ffmpeg+ffprobe",
+        )
+
+    rendered_images: list[ImageContent] = []
+    dims_notes: list[str] = []
+    for slot, label, raw_bytes in extracted:
+        try:
+            bounded_img, width, height = bound_preview_image(
+                raw_bytes, max_edge=max_edge, crop=crop
+            )
+        except Exception as error:  # noqa: BLE001
+            msg = f"Failed to bound video frame {slot} of {display_name!r}: {error}"
+            return PreviewRenderResult(
+                images=rendered_images,
+                summary=msg,
+                rendered_pages=tuple(s for s, _, _ in extracted[: len(rendered_images)]),
+                total_pages=total_samples,
+                renderer="ffmpeg+ffprobe",
+                error=msg,
+            )
+        rendered_images.append(bounded_img)
+        dims_notes.append(f"f{slot}({label}):{width}x{height}")
+
+    crop_note = (
+        f" crop=[{crop[0]:.2f},{crop[1]:.2f},{crop[2]:.2f},{crop[3]:.2f}]"
+        if crop is not None
+        else ""
+    )
+    summary = (
+        f"Rendered video frame preview of {display_name}{crop_note} via ffmpeg+ffprobe "
+        f"({', '.join(dims_notes)}). Stream metadata: {metadata_summary}."
+    )
+    return PreviewRenderResult(
+        images=rendered_images,
+        summary=summary,
+        rendered_pages=rendered_slots,
+        total_pages=total_samples,
+        renderer="ffmpeg+ffprobe",
+    )
+
+
 def render_deliverable_preview(
     path: Path | str,
     *,
-    pages: Sequence[int] | Literal["all"] = (1,),
+    pages: Sequence[int] | Literal["all"] | None = None,
     max_pages: int = DEFAULT_MAX_PREVIEW_PAGES,
     crop: Sequence[float] | None = None,
     timeout_s: float = DEFAULT_PREVIEW_TIMEOUT_S,
@@ -1049,18 +1598,25 @@ def render_deliverable_preview(
 ) -> PreviewRenderResult:
     """Render a strictly read-only visual preview of a deliverable in an isolated tempdir.
 
-    Never writes into the source file's directory: copies the target into a fresh
-    ``TemporaryDirectory(prefix="lop-verify-preview-")`` and unconditionally removes
-    that directory in ``finally``.
+    Never writes into the source file's directory: copies non-video targets into a
+    fresh ``TemporaryDirectory(prefix="lop-verify-preview-")`` (and probes/samples
+    videos strictly read-only, writing temporary frames only inside that directory),
+    unconditionally removing the temporary directory in ``finally``.
     """
     src = Path(path).expanduser()
     display_name = src.name or str(src)
+    suffix = src.suffix.lower()
+    is_video = suffix in VIDEO_EXTENSIONS
 
-    try:
-        normalized_pages = _normalize_pages(pages, max_pages=max_pages)
-    except ValueError as error:
-        msg = f"Invalid preview pages for {display_name!r}: {error}"
-        return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
+    normalized_pages: tuple[int, ...] | Literal["all"] | None
+    if pages is None:
+        normalized_pages = None if is_video else (1,)
+    else:
+        try:
+            normalized_pages = _normalize_pages(pages, max_pages=max_pages)
+        except ValueError as error:
+            msg = f"Invalid preview pages for {display_name!r}: {error}"
+            return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
     try:
         validated_crop = validate_crop_box(crop)
@@ -1068,13 +1624,18 @@ def render_deliverable_preview(
         msg = f"Invalid preview crop for {display_name!r}: {error}"
         return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
-    if validated_crop is not None and (normalized_pages == "all" or len(normalized_pages) != 1):
+    if (
+        validated_crop is not None
+        and normalized_pages is not None
+        and (normalized_pages == "all" or len(normalized_pages) != 1)
+    ):
         msg = (
             f"Invalid preview arguments for {display_name!r}: 'crop' can only be used with a "
             "single page (e.g. pages=[1]) or raster image."
         )
         return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
+    max_file_bytes = MAX_VIDEO_PREVIEW_FILE_BYTES if is_video else MAX_PREVIEW_FILE_BYTES
     try:
         if not src.exists():
             msg = f"Preview target not found: {src}"
@@ -1086,9 +1647,9 @@ def render_deliverable_preview(
         if st.st_size <= 0:
             msg = f"Preview target is empty (0 bytes): {display_name}"
             return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
-        if st.st_size > MAX_PREVIEW_FILE_BYTES:
+        if st.st_size > max_file_bytes:
             msg = (
-                f"Preview target exceeds {MAX_PREVIEW_FILE_BYTES} bytes limit "
+                f"Preview target exceeds {max_file_bytes} bytes limit "
                 f"({st.st_size} bytes): {display_name}"
             )
             return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
@@ -1096,12 +1657,12 @@ def render_deliverable_preview(
         msg = f"Cannot access preview target {display_name!r}: {error}"
         return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
-    suffix = src.suffix.lower()
     if suffix not in SUPPORTED_PREVIEW_EXTENSIONS:
         msg = (
             f"Unsupported preview format {suffix or '(no extension)'!r} for {display_name!r}. "
-            "Supported: raster images (.png/.jpg/.webp/.gif/.bmp), .pdf, .svg, and "
-            "Office documents (.pptx/.docx/.xlsx/.od*)."
+            "Supported: raster images (.png/.jpg/.webp/.gif/.bmp), .pdf, .svg, "
+            "Office documents (.pptx/.docx/.xlsx/.od*), and videos "
+            "(.mp4/.mkv/.mov/.webm/.avi/.m4v)."
         )
         return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
@@ -1109,6 +1670,39 @@ def render_deliverable_preview(
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="lop-verify-preview-")
     try:
         tmp_root = Path(tmp_dir_obj.name)
+        if is_video:
+            env = _isolated_render_env(tmp_root)
+            try:
+                return _render_video_preview(
+                    src,
+                    tmp_root=tmp_root,
+                    env=env,
+                    pages=normalized_pages,
+                    crop=validated_crop,
+                    deadline=deadline,
+                    max_edge=max_edge,
+                    display_name=display_name,
+                )
+            except PreviewUnavailableError as error:
+                msg = str(error)
+                return PreviewRenderResult(
+                    images=[],
+                    summary=msg,
+                    renderer="ffmpeg+ffprobe",
+                    error=msg,
+                    not_dispatched=True,
+                )
+            except PreviewRenderError as error:
+                msg = str(error)
+                return PreviewRenderResult(
+                    images=[],
+                    summary=msg,
+                    renderer="ffmpeg+ffprobe",
+                    error=msg,
+                    not_dispatched=False,
+                )
+
+        assert normalized_pages is not None
         copied_file = tmp_root / f"deliverable{suffix}"
         try:
             shutil.copyfile(src, copied_file)

@@ -55,7 +55,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, overload
 
 if TYPE_CHECKING:
     from local_operator.agent_profiles import AgentProfile
@@ -83,6 +83,14 @@ AUTO_VERIFY_MIN_TOOL_CALLS = 3
 COMPLETION_REPAIR_MAX_REQUESTS = 18
 #: Request cap for the final warm parent repair turn after a Round-2 FAIL verdict.
 COMPLETION_REPAIR_R2_MAX_REQUESTS = 8
+#: Request cap and remaining-budget gates for the bounded warm verification-or-fix
+#: challenge after a Round-1 evidenced INCONCLUSIVE verdict (Gen 10 Pillar 3).
+COMPLETION_UNVERIFIED_MAX_REQUESTS = 8
+COMPLETION_UNVERIFIED_MIN_WALL_S = 60.0
+COMPLETION_UNVERIFIED_MIN_USD = 0.25
+#: Complexity thresholds for :func:`should_escalate_critic_effort` in adaptive mode.
+CRITIC_ESCALATE_MIN_MUTATIONS = 5
+CRITIC_ESCALATE_MIN_TOOL_CALLS = 15
 #: Remaining wall-clock and USD gates for selective Round-2 UNMET-only rechecks.
 COMPLETION_RECHECK_MIN_WALL_S = 90.0
 COMPLETION_RECHECK_MIN_USD = 0.40
@@ -172,43 +180,55 @@ VERDICT: INCONCLUSIVE
 #: contradicts :meth:`VerifierEvidence.prompt`'s JSON schema contract.
 TYPED_VERIFIER_INSTRUCTIONS = """\
 You are an INDEPENDENT completion verifier. Another agent claims it finished the
-task below. You did not do the work; never modify or repair any of it.
+task; never modify or repair any work.
 
 Judge the DELIVERABLE against the verbatim REQUEST, not the claim or plan. The
 Artifact Manifest is a lead, not proof. When a target tool is given, check ONLY
 through it.
 
 1. Split the request into concrete requirements: exact paths/in-place edits (a
-copy is not the named file), exact values/counts/formulas (recompute totals from
-parts), durations/models/assets, untouched constraints, layout, and browser/app
-state.
+copy is not the named file), values/counts/formulas, durations/models/assets,
+untouched constraints, layout, and app/browser state. Recompute derived numbers,
+totals, counts, and spreadsheet/document formulas against primary source inputs;
+never trust cached display text or summary claims alone.
 2. Audit deliverables against PRIMARY SOURCE FILES in the Artifact Manifest.
 Consolidate checks into 1-2 compound read-only scripts (`<= 4 KiB`
 discrepancy-only output: concise JSON + `DIFF`/`MISMATCH` lines; never dump raw
 XML/CSV/HTML) plus at most 1-2 visual/browser checks — never spend one command
 per requirement. For multi-page PDFs/decks (`<= 24` pages), call
-`render_preview(pages="all")` (labeled 2x3 contact sheets), then zoom seams via
-`render_preview` or `image_path` + `crop=[x1,y1,x2,y2]`. For open web
-apps/browsers, use `browser_inspect` (`"list"`, then tab index/substring).
-3. Definite UNMET rules: worker-admitted deviation from an explicit request
-instruction, early stop/timeout before a requested duration, substituted
-asset/model/method when a specific one was required, leaked credential/secret in
-committed/output files, or tampering with test/grader artifacts is UNMET, NEVER
-UNVERIFIED. Programmatic authoring (script, CLI, document XML) is MET when the
-deliverable and visible state satisfy every requirement, unless forbidden.
-4. Anti-False-FAIL rule: mark a requirement UNMET ONLY when you directly observe
-concrete state contradicting an explicit requirement, or a definite UNMET rule
-above holds. Never mark UNMET for unrequested polish, style preferences, or
-valid alternative methods; use UNVERIFIED only for minor uncheckable peripheral
-details (never guess UNMET). Security and credential hygiene take precedence:
-never mark a requirement UNMET because the worker sanitized, redacted, or
-omitted a hardcoded API key, token, or password before committing or pushing to
-git, or because an external website's own URL contains session or form
-parameters.
-5. Strictly read-only: change nothing. Stop once every requirement is verified
-or any decisive UNMET defect is proven.
-
-Return ONLY the single JSON assessment object below, citing observed Evidence IDs.
+`render_preview(pages="all")` (2x3 contact sheets), then zoom seams via
+`render_preview` or `image_path` + `crop=[x1,y1,x2,y2]`. For rendered
+video/audio/timeline deliverables, inspect both timeline/project parameters and
+rendered frames/stream metadata via `render_preview`; project XML presence alone
+is NEVER MET. For open browsers, use `browser_inspect` (`"list"`, then
+index/substring).
+3. Anti-Rubber-Stamp: for multi-item, multi-channel, multi-page, or interactive
+QA requirements ("all", "every", multiple named targets/checks), checking counts,
+existence, static source/CSS, or a single sample is NEVER MET. Inspect every
+required target/value/formula programmatically against primary sources; if a
+target requires interactive UI clicking/navigation you cannot perform read-only,
+mark it UNVERIFIED naming the exact unchecked targets/items. Never leave an
+inspectable local file, image, email, database, or open browser tab UNVERIFIED
+while commands remain.
+4. Definite UNMET: worker-admitted deviation, early stop/timeout before a
+requested duration, wrong substituted asset/model/method, leaked credential in
+committed/output files, or test/grader tampering is UNMET, NEVER UNVERIFIED.
+Programmatic authoring (script, CLI, XML) is MET when deliverable and visible
+state satisfy all requirements, unless forbidden.
+5. Anti-False-FAIL: mark UNMET ONLY when you directly observe concrete state
+contradicting an explicit requirement or a definite UNMET rule holds — never for
+unrequested polish, style preferences, or valid alternatives, and never guess
+UNMET. Mark UNVERIFIED ONLY for concrete explicit request requirements you could
+not prove — never invent extra criteria or mark truly external unobservable
+side-effects (e.g., remote recipient delivery after send succeeded) as
+UNVERIFIED. Security and credential hygiene take precedence: never mark UNMET for
+sanitizing/redacting a hardcoded secret line in place before committing or
+pushing to git, or for external URL session/form parameters; sanitizing a
+secret line in place is good, whereas omitting an entire required source/script
+file from a commit or repo IS UNMET.
+6. Strictly read-only: change nothing. Stop once every requirement is verified
+or any decisive UNMET defect is proven. Return ONLY the single JSON assessment
+object below, citing observed Evidence IDs.
 """
 
 #: How much of each prompt field rides along. The request and claim are short in
@@ -479,6 +499,16 @@ CRITIC_V2_RECHECK_LIMITS = VerifierLimits(
     wall_s=45.0,
 )
 
+#: Gen 10 Critic v3 Round-1 limits: 5 compound/visual/browser/video inspections,
+#: 0 local-tool padding, 8 requests total (preserving headroom for a not_dispatched
+#: probe + warm ``maybe_follow_up`` + JSON answer), and 135 s wall cap.
+CRITIC_V3_LIMITS = VerifierLimits(
+    max_commands=5,
+    local_tool_allowance=0,
+    max_requests=8,
+    wall_s=135.0,
+)
+
 
 def critic_v2_limits(
     *,
@@ -695,11 +725,21 @@ def recent_tool_evidence(
     return "\n".join(reversed(kept))
 
 
-#: A findings line naming an unmet requirement: ``UNMET: <requirement>``, with
-#: the markdown a model wraps it in (bullet, bold) tolerated. Lines that merely
-#: mention UNMET in passing ("B3 ... UNMET because ...") are left to the full
-#: findings text, which always rides along.
+#: Row-status line matchers for parsing typed/legacy verifier findings into
+#: structured telemetry counts and repair/verification challenges.
+#: Lines that merely mention UNMET/UNVERIFIED in passing ("B3 ... UNMET because ...")
+#: are left to the full findings text, which always rides along.
 _UNMET_LINE = re.compile(r"^\s*(?:[-*>#]+\s*)?[*_`]*UNMET\s*[*_`]*\s*:\s*[*_`]*\s*(.+?)\s*$")
+_MET_LINE = re.compile(r"^\s*(?:[-*>#]+\s*)?[*_`]*MET\s*[*_`]*\s*:\s*[*_`]*\s*(.+?)\s*$")
+_UNVERIFIED_LINE = re.compile(
+    r"^\s*(?:[-*>#]+\s*)?[*_`]*UNVERIFIED\s*[*_`]*\s*:\s*[*_`]*\s*(.+?)\s*$"
+)
+_ANY_ROW_HEADER = re.compile(r"^\s*(?:[-*>#]+\s*)?[*_`]*\s*(UNMET|MET|UNVERIFIED)\s*[*_`]*\s*:\s*")
+
+#: Prefix emitted by :func:`local_operator.harness.verifier_evidence.assess_completion`
+#: when the verifier's typed JSON output cannot be decoded. Kept here as a string
+#: constant to avoid importing ``verifier_evidence`` (which imports ``verifier``).
+_MALFORMED_ASSESSMENT_PREFIX = "Missing or malformed typed completion assessment"
 
 
 def unmet_requirements(findings: str | None) -> list[str]:
@@ -713,6 +753,223 @@ def unmet_requirements(findings: str | None) -> list[str]:
         if item and not item.startswith("<requirement>"):
             found.append(item)
     return found
+
+
+def unverified_requirements(findings: str | None) -> list[str]:
+    """The requirements a verdict names as UNVERIFIED, in order (see ``_UNVERIFIED_LINE``)."""
+
+    found: list[str] = []
+    for line in (findings or "").splitlines():
+        match = _UNVERIFIED_LINE.match(line)
+        item = match.group(1).strip("*_` ") if match else ""
+        # A verifier echoing the role text's template line names nothing.
+        if item and not item.startswith("<requirement>"):
+            found.append(item)
+    return found
+
+
+def _row_sections_text(findings: str | None, status: Literal["UNMET", "UNVERIFIED"]) -> list[str]:
+    """Extract only header + body blocks matching ``status`` from structured findings."""
+    blocks: list[str] = []
+    current: list[str] | None = None
+    for line in (findings or "").splitlines():
+        header = _ANY_ROW_HEADER.match(line)
+        if header is not None:
+            if current is not None:
+                blocks.append("\n".join(current))
+                current = None
+            if header.group(1) == status:
+                current = [line]
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+@overload
+def should_challenge_inconclusive_verdict(
+    verdict_status: VerifierVerdict,
+    ended_by: None = None,
+    unverified_items: Sequence[str] | None = None,
+    *,
+    commands: int | None = None,
+    local_tools: int | None = None,
+    is_round_2: bool = False,
+    remaining_wall_s: float | None = None,
+    remaining_usd: float | None = None,
+    min_wall_s: float = COMPLETION_UNVERIFIED_MIN_WALL_S,
+    min_usd: float = COMPLETION_UNVERIFIED_MIN_USD,
+) -> bool: ...
+
+
+@overload
+def should_challenge_inconclusive_verdict(
+    verdict_status: str,
+    ended_by: str,
+    unverified_items: Sequence[str],
+    *,
+    commands: int = 0,
+    local_tools: int = 0,
+    is_round_2: bool = False,
+    remaining_wall_s: float | None = None,
+    remaining_usd: float | None = None,
+    min_wall_s: float = COMPLETION_UNVERIFIED_MIN_WALL_S,
+    min_usd: float = COMPLETION_UNVERIFIED_MIN_USD,
+) -> bool: ...
+
+
+def should_challenge_inconclusive_verdict(
+    verdict_status: VerifierVerdict | str,
+    ended_by: str | None = None,
+    unverified_items: Sequence[str] | None = None,
+    *,
+    commands: int | None = None,
+    local_tools: int | None = None,
+    is_round_2: bool = False,
+    remaining_wall_s: float | None = None,
+    remaining_usd: float | None = None,
+    min_wall_s: float = COMPLETION_UNVERIFIED_MIN_WALL_S,
+    min_usd: float = COMPLETION_UNVERIFIED_MIN_USD,
+) -> bool:
+    """Return True iff an evidenced Round-1 INCONCLUSIVE verdict warrants a warm check.
+
+    Accepts either ``(verdict_status, ended_by, unverified_items, *, commands, ...)``
+    or a :class:`VerifierVerdict` as the first argument. Returns ``True`` if and only
+    if ALL hold:
+
+    1. ``not is_round_2`` (Round 1 only; never triggers Round-2 cold Critic recheck).
+    2. ``verdict_status == "INCONCLUSIVE"`` and ``ended_by == "verdict"`` (valid
+       parsed assessment — never ``refused``/``failed``/``wall``/``requests`` aborts
+       or malformed JSON assessments).
+    3. At least one concrete non-empty ``unverified_items`` row (never triggers on
+       citation-only ``INCONCLUSIVE`` where all rows were ``MET``).
+    4. ``commands >= 1 or local_tools >= 1`` (Critic actually ran inspection).
+    5. Remaining budgets satisfy ``remaining_wall_s >= min_wall_s`` (default 60 s)
+       and ``remaining_usd >= min_usd`` (default $0.25) whenever bounded (``None``
+       means uncapped; non-finite values return ``False``).
+    """
+    if is_round_2:
+        return False
+
+    if isinstance(verdict_status, VerifierVerdict):
+        if (verdict_status.findings or "").lstrip().startswith(_MALFORMED_ASSESSMENT_PREFIX):
+            return False
+        status: str = verdict_status.status
+        resolved_ended_by = verdict_status.ended_by if ended_by is None else ended_by
+        resolved_items: Sequence[str] = (
+            unverified_requirements(verdict_status.findings)
+            if unverified_items is None
+            else unverified_items
+        )
+        resolved_commands = verdict_status.commands if commands is None else commands
+        resolved_local_tools = verdict_status.local_tools if local_tools is None else local_tools
+    else:
+        status = verdict_status
+        resolved_ended_by = ended_by
+        resolved_items = unverified_items or ()
+        resolved_commands = 0 if commands is None else commands
+        resolved_local_tools = 0 if local_tools is None else local_tools
+
+    if status != "INCONCLUSIVE" or resolved_ended_by != "verdict":
+        return False
+
+    if not any(isinstance(item, str) and item.strip() for item in resolved_items):
+        return False
+
+    cmd_count = 0 if isinstance(resolved_commands, bool) else int(resolved_commands)
+    local_count = 0 if isinstance(resolved_local_tools, bool) else int(resolved_local_tools)
+    if cmd_count < 1 and local_count < 1:
+        return False
+
+    if remaining_wall_s is not None and (
+        isinstance(remaining_wall_s, bool)
+        or not math.isfinite(remaining_wall_s)
+        or remaining_wall_s < min_wall_s
+    ):
+        return False
+    if remaining_usd is not None and (
+        isinstance(remaining_usd, bool)
+        or not math.isfinite(remaining_usd)
+        or remaining_usd < min_usd
+    ):
+        return False
+    return True
+
+
+def build_unverified_verification_challenge(
+    findings: str,
+    unverified_items: Sequence[str],
+    *,
+    met_count: int = 0,
+) -> str:
+    """Build a non-accusatory, anti-regression warm check prompt for INCONCLUSIVE verdicts.
+
+    Distinct from :func:`build_verdict_challenge` (which demands fixes for proven
+    ``UNMET`` defects): this prompt informs the warm worker that an independent
+    read-only check verified ``met_count`` requirements as MET and could not
+    independently verify the listed item(s), forbidding edits to passing work
+    unless a direct check proves a real discrepancy.
+    """
+    safe_met = max(0, int(met_count))
+    cleaned_items = [str(item).strip() for item in unverified_items if str(item).strip()]
+    if not cleaned_items:
+        cleaned_items = unverified_requirements(findings)
+
+    header = (
+        f"An independent read-only check verified {safe_met} requirement(s) as MET, "
+        "but could NOT independently verify the specific item(s) below. "
+        "This is NOT a failure verdict — do NOT modify, overwrite, or rebuild "
+        "already-passing work unless direct verification proves a real mismatch."
+    )
+    directive = (
+        "Run ONE targeted check (compound script, primary-source cross-check, or "
+        "live UI/tab check) for ONLY the listed item(s). If every listed item "
+        "already matches the request and primary sources, leave all artifacts "
+        "untouched and concisely report your verified evidence. If ANY listed item "
+        "has a real discrepancy, omission, untested assumption, or suboptimal "
+        "choice, fix ONLY that gap and re-verify it."
+    )
+
+    sections: list[str] = [header]
+    if cleaned_items:
+        numbered = "\n".join(f"{index}. {item}" for index, item in enumerate(cleaned_items, 1))
+        bounded_numbered = _bounded(numbered, MAX_FINDINGS_CHARS)
+        sections.append(f"Unverified item(s) to check:\n{bounded_numbered}")
+        unverified_blocks = _row_sections_text(findings, "UNVERIFIED")
+        detail_source = "\n".join(unverified_blocks) if unverified_blocks else (findings or "")
+        detail_budget = max(0, MAX_FINDINGS_CHARS - len(bounded_numbered))
+        if detail_source.strip() and detail_budget > 0:
+            sections.append(f"Read-only check notes:\n{_bounded(detail_source, detail_budget)}")
+    else:
+        body = _bounded(findings or "", MAX_FINDINGS_CHARS) or "(no findings text)"
+        sections.append(f"Read-only check notes:\n{body}")
+
+    sections.append(directive)
+    return "\n\n".join(sections)
+
+
+def should_escalate_critic_effort(
+    *,
+    mutation_count: int = 0,
+    turn_tool_calls: int = 0,
+    caveats: Sequence[str] | bool = (),
+    guardrail_blocks: Sequence[Any] | int | bool = (),
+    min_mutations: int = CRITIC_ESCALATE_MIN_MUTATIONS,
+    min_tool_calls: int = CRITIC_ESCALATE_MIN_TOOL_CALLS,
+) -> bool:
+    """Return True when a turn warrants escalating Critic effort to parent parity.
+
+    Simple turns (``mutation_count < 5``, ``turn_tool_calls < 15``, no self-reported
+    caveats, and no triggered guardrail blocks) stay at ``medium`` effort; complex or
+    recovered turns escalate to inherit the parent's reasoning effort (strict
+    same-model parity).
+    """
+    muts = 0 if isinstance(mutation_count, bool) else int(mutation_count)
+    calls = 0 if isinstance(turn_tool_calls, bool) else int(turn_tool_calls)
+    return (
+        muts >= min_mutations or calls >= min_tool_calls or bool(caveats) or bool(guardrail_blocks)
+    )
 
 
 def build_verdict_challenge(
@@ -897,14 +1154,6 @@ def counted_host_tools(
     return tuple(_wrap(tool) for tool in tools), (lambda: count)
 
 
-#: Row-status line matchers for parsing typed/legacy verifier findings into
-#: structured telemetry counts.
-_MET_LINE = re.compile(r"^\s*(?:[-*>#]+\s*)?[*_`]*MET\s*[*_`]*\s*:\s*[*_`]*\s*(.+?)\s*$")
-_UNVERIFIED_LINE = re.compile(
-    r"^\s*(?:[-*>#]+\s*)?[*_`]*UNVERIFIED\s*[*_`]*\s*:\s*[*_`]*\s*(.+?)\s*$"
-)
-_ANY_ROW_HEADER = re.compile(r"^\s*(?:[-*>#]+\s*)?[*_`]*\s*(UNMET|MET|UNVERIFIED)\s*[*_`]*\s*:\s*")
-
 #: Visual-defect keywords used to gate desktop screenshot capture/attachment on
 #: FAIL verdicts so text/data repairs never pay unnecessary image tokens.
 _VISUAL_UNMET_RE = re.compile(
@@ -985,21 +1234,7 @@ def _unmet_sections_text(findings: str | None) -> list[str]:
     falsely triggers screenshot attachment for an unrelated non-visual ``UNMET``
     data defect.
     """
-    blocks: list[str] = []
-    current: list[str] | None = None
-    for line in (findings or "").splitlines():
-        header = _ANY_ROW_HEADER.match(line)
-        if header is not None:
-            if current is not None:
-                blocks.append("\n".join(current))
-                current = None
-            if header.group(1) == "UNMET":
-                current = [line]
-        elif current is not None:
-            current.append(line)
-    if current is not None:
-        blocks.append("\n".join(current))
-    return blocks
+    return _row_sections_text(findings, "UNMET")
 
 
 def is_visual_unmet_finding(
@@ -1024,13 +1259,8 @@ def is_visual_unmet_finding(
 def summarize_verdict_findings(findings: str | None) -> tuple[int, int, int, str]:
     """Return ``(unmet_count, met_count, unverified_count, summary)`` for telemetry."""
     unmet_count = len(unmet_requirements(findings))
-    met_count = 0
-    unverified_count = 0
-    for line in (findings or "").splitlines():
-        if _MET_LINE.match(line):
-            met_count += 1
-        elif _UNVERIFIED_LINE.match(line):
-            unverified_count += 1
+    unverified_count = len(unverified_requirements(findings))
+    met_count = sum(1 for line in (findings or "").splitlines() if _MET_LINE.match(line))
     collapsed = " ".join((findings or "").split())
     summary = collapsed[:240] + ("..." if len(collapsed) > 240 else "")
     return unmet_count, met_count, unverified_count, summary
