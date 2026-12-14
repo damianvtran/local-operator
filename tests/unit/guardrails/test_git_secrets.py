@@ -774,3 +774,188 @@ def test_json_and_python_dict_environ_key_assignments_and_exemptions(tmp_path: P
     assert "setup.py:2" in hit[0]
     assert hex_secret not in hit[0]
     assert mixed_secret not in hit[0]
+
+
+def test_nested_clean_git_init_commit_push_does_not_inherit_dirty_ancestor_repo(
+    tmp_path: Path,
+) -> None:
+    """Regression for Wave 1 MAJOR-1: ``_scan_push_action`` skips uninitialized
+    ``git init`` targets so a clean nested init+commit+push inside a dirty parent
+    repo does not walk up into the parent ``.git`` and false-positive."""
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare")
+
+    outer = _init_repo(tmp_path / "outer_dirty")
+    _git(outer, "remote", "add", "origin", str(bare))
+    _git(outer, "push", "-u", "origin", "main")
+
+    # Add an unpushed secret commit in the outer parent repository.
+    parent_secret = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+    (outer / "old_secret.py").write_text(f'WANDB_API_KEY = "{parent_secret}"\n', encoding="utf-8")
+    _git(outer, "add", "old_secret.py")
+    _git(outer, "commit", "-m", "unpushed secret in parent")
+
+    # 1. Clean nested init+commit+push inside the dirty parent repo -> allowed!
+    inner_clean = outer / "inner_clean"
+    inner_clean.mkdir()
+    (inner_clean / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    assert (
+        check_git_secret_leak(
+            'cd inner_clean && git init && git add -A && git commit -m "clean" && '
+            "git push origin main",
+            cwd=str(outer),
+        )
+        is None
+    )
+
+    # 2. Dirty nested init+commit+push still blocks on the inner repo's own secret.
+    inner_secret = "9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e"
+    inner_dirty = outer / "inner_dirty"
+    inner_dirty.mkdir()
+    (inner_dirty / "inner_leak.py").write_text(
+        f'WANDB_API_KEY = "{inner_secret}"\n', encoding="utf-8"
+    )
+    hit_inner = check_git_secret_leak(
+        'cd inner_dirty && git init && git add -A && git commit -m "dirty" && git push origin main',
+        cwd=str(outer),
+    )
+    assert hit_inner is not None
+    assert "inner_leak.py:1" in hit_inner[0]
+    assert "old_secret.py" not in hit_inner[0]
+    assert inner_secret not in hit_inner[0]
+
+    # 3. Re-running ``git init`` on an ALREADY-initialized repo still scans unpushed commits.
+    hit_outer = check_git_secret_leak("git init && git push origin main", cwd=str(outer))
+    assert hit_outer is not None
+    assert "old_secret.py:1" in hit_outer[0]
+    assert parent_secret not in hit_outer[0]
+
+
+def test_symlinked_repo_root_and_ignored_start_dir_and_bundled_init_flags(
+    tmp_path: Path,
+) -> None:
+    """Regressions for Wave 1 MAJOR-2 (symlinked repo root), MAJOR-3 (gitignored
+    ``start_dir`` / ancestors), and MINOR-1 (bundled short flags on ``git init``)."""
+    secret = "8f4a2e9c1b7d603f5e8a4c2b9d1f7e6a3c5b8d0e"
+
+    # --- MAJOR-2: Symlinked repo root ``link_proj -> real_proj`` ---
+    real_proj = tmp_path / "real_proj"
+    real_proj.mkdir()
+    (real_proj / "leak.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    (real_proj / "sub").mkdir()
+    (real_proj / "sub" / "nested.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    link_proj = tmp_path / "link_proj"
+    link_proj.symlink_to(real_proj)
+
+    for cmd, run_cwd in (
+        ('git init && git add -A && git commit -m "cwd root"', str(link_proj)),
+        ('cd link_proj && git init && git add -A && git commit -m "cd root"', str(tmp_path)),
+        (
+            'git init link_proj && git -C link_proj add -A && git -C link_proj commit -m "arg"',
+            str(tmp_path),
+        ),
+        ('git init && git add leak.py && git commit -m "explicit"', str(link_proj)),
+    ):
+        hit = check_git_secret_leak(cmd, cwd=run_cwd)
+        assert hit is not None, cmd
+        assert "leak.py:1" in hit[0], cmd
+        assert secret not in hit[0], cmd
+
+    hit_sub_dot = check_git_secret_leak(
+        'git init && cd sub && git add . && git commit -m "sub dot"', cwd=str(link_proj)
+    )
+    assert hit_sub_dot is not None
+    assert "sub/nested.py:1" in hit_sub_dot[0]
+    assert secret not in hit_sub_dot[0]
+
+    # Symlinked child dir escaping a symlinked repo root is still NOT traversed.
+    outside = tmp_path / "outside_escape"
+    outside.mkdir()
+    (outside / "ext.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    clean_real = tmp_path / "clean_real"
+    clean_real.mkdir()
+    (clean_real / "ok.py").write_text("X = 1\n", encoding="utf-8")
+    (clean_real / "ext_dir").symlink_to(outside)
+    (clean_real / "ext_file.py").symlink_to(outside / "ext.py")
+    clean_link = tmp_path / "clean_link"
+    clean_link.symlink_to(clean_real)
+    assert (
+        check_git_secret_leak('git init && git add -A && git commit -m "ok"', cwd=str(clean_link))
+        is None
+    )
+
+    # --- MAJOR-3: Gitignored ``start_dir`` and ancestor directories ---
+    gi_proj = tmp_path / "gi_start_dir"
+    gi_proj.mkdir()
+    (gi_proj / ".gitignore").write_text("secrets/\n", encoding="utf-8")
+    (gi_proj / "secrets" / "deep").mkdir(parents=True)
+    (gi_proj / "secrets" / "creds.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    (gi_proj / "secrets" / "deep" / "nested.py").write_text(
+        f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8"
+    )
+    (gi_proj / "ok.py").write_text("OK = True\n", encoding="utf-8")
+
+    # Without ``-f``, ignored dir / subdir targets respect ``.gitignore``.
+    assert (
+        check_git_secret_leak('git init && git add secrets && git commit -m "ig"', cwd=str(gi_proj))
+        is None
+    )
+    assert (
+        check_git_secret_leak(
+            'git init && cd secrets && git add . && git commit -m "ig dot"', cwd=str(gi_proj)
+        )
+        is None
+    )
+    assert (
+        check_git_secret_leak(
+            'git init && git add secrets/deep && git commit -m "ig nested"', cwd=str(gi_proj)
+        )
+        is None
+    )
+
+    # With ``-f``, ``.gitignore`` is overridden on both directory and subdir-dot forms.
+    hit_force_dir = check_git_secret_leak(
+        'git init && git add -f secrets && git commit -m "force dir"', cwd=str(gi_proj)
+    )
+    assert hit_force_dir is not None
+    assert "secrets/creds.py:1" in hit_force_dir[0]
+    assert secret not in hit_force_dir[0]
+
+    hit_force_dot = check_git_secret_leak(
+        'git init && cd secrets && git add -f . && git commit -m "force dot"', cwd=str(gi_proj)
+    )
+    assert hit_force_dot is not None
+    assert "secrets/creds.py:1" in hit_force_dot[0]
+    assert secret not in hit_force_dot[0]
+
+    # --- MINOR-1: Bundled short flags on ``git init`` (``-qb main <dir>`` & ``-bsub <dir>``) ---
+    # Nest inside an existing git repo that ignores both subdirs so ``preceded_by_init``
+    # must resolve the real directory operand (not swallow ``main`` as the dir!).
+    outer = _init_repo(tmp_path / "outer_bundled")
+    (outer / ".gitignore").write_text("proj_qb/\nproj_attached/\n", encoding="utf-8")
+    _git(outer, "add", ".gitignore")
+    _git(outer, "commit", "-m", "ignore bundled subdirs")
+
+    proj_qb = outer / "proj_qb"
+    proj_qb.mkdir()
+    (proj_qb / "leak.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    hit_qb = check_git_secret_leak(
+        'git init -qb main proj_qb && git -C proj_qb add -A && git -C proj_qb commit -m "init"',
+        cwd=str(outer),
+    )
+    assert hit_qb is not None
+    assert "leak.py:1" in hit_qb[0]
+    assert secret not in hit_qb[0]
+
+    proj_att = outer / "proj_attached"
+    proj_att.mkdir()
+    (proj_att / "leak.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    hit_att = check_git_secret_leak(
+        "git init -bsub proj_attached && git -C proj_attached add -A && "
+        'git -C proj_attached commit -m "init"',
+        cwd=str(outer),
+    )
+    assert hit_att is not None
+    assert "leak.py:1" in hit_att[0]
+    assert secret not in hit_att[0]

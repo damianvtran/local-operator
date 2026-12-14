@@ -757,7 +757,17 @@ def _extract_git_actions(
                 if arg in _GIT_INIT_VALUE_FLAGS:
                     j += 2
                     continue
-                if arg.startswith("-"):
+                if arg.startswith("--"):
+                    j += 1
+                    continue
+                if arg.startswith("-") and len(arg) > 1:
+                    # Handle bundled short flags like ``-qb main <dir>`` where a
+                    # trailing ``b`` (not an attached value like ``-bsub``)
+                    # consumes the following branch-name token.
+                    flags = arg[1:]
+                    if "b" in flags and flags.index("b") == len(flags) - 1:
+                        j += 2
+                        continue
                     j += 1
                     continue
                 if init_dir_arg is None:
@@ -1326,6 +1336,49 @@ def _is_path_or_ancestor_gitignored(
     return _is_gitignored(rel_posix, is_dir=is_dir, rule_layers=layers)
 
 
+def _has_symlink_component_below(base_dir: str, target_path: str) -> bool:
+    """Return True if any path segment strictly below ``base_dir`` is a symlink."""
+    norm_base = os.path.normpath(base_dir)
+    norm_target = os.path.normpath(target_path)
+    try:
+        rel = os.path.relpath(norm_target, norm_base)
+    except ValueError:
+        return False
+    if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
+        return False
+    cur = norm_base
+    for part in rel.split(os.sep):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def _resolve_walk_start(root_dir: str, real_root: str, start_dir: str | None) -> str | None:
+    """Resolve ``start_dir`` canonically under ``real_root`` without traversing child symlinks.
+
+    Allows ``root_dir`` itself to be a symlinked repo directory (canonicalized to
+    ``real_root``), while rejecting any symlinked child directory or path that
+    escapes ``real_root``.
+    """
+    if start_dir is None:
+        return real_root
+    norm_root = os.path.normpath(root_dir)
+    norm_start = os.path.normpath(start_dir)
+    if norm_start == norm_root or norm_start == real_root:
+        return real_root
+    if os.path.islink(norm_start):
+        return None
+    if _has_symlink_component_below(norm_root, norm_start) or _has_symlink_component_below(
+        real_root, norm_start
+    ):
+        return None
+    real_start = os.path.realpath(norm_start)
+    if not _is_within_root(real_start, real_root):
+        return None
+    return real_start
+
+
 def _walk_uninitialized_worktree(
     root_dir: str,
     *,
@@ -1335,27 +1388,50 @@ def _walk_uninitialized_worktree(
 ) -> list[str]:
     """Pure-Python bounded walk of a worktree before ``.git`` exists.
 
-    Respects root and nested ``.gitignore`` globs unless ``respect_gitignore``
-    is False (``git add -f``), skips heavy/internal directories
-    (``_UNINIT_SKIP_WALK_DIRS``), never traverses symlinked directories, and
-    skips any symlink resolving outside ``root_dir``. Returns up to ``limit``
-    POSIX-style paths relative to ``root_dir``.
+    Respects root and nested ``.gitignore`` globs (including rules matching
+    ``start_dir`` or its ancestors under ``root_dir``) unless
+    ``respect_gitignore`` is False (``git add -f``), skips heavy/internal
+    directories (``_UNINIT_SKIP_WALK_DIRS``), never traverses symlinked child
+    directories, and skips any symlink resolving outside ``root_dir``.
+    Canonicalizes a symlinked ``root_dir`` so repos accessed via a symlinked
+    workspace path still scan cleanly. Returns up to ``limit`` POSIX-style paths
+    relative to ``root_dir``.
     """
     if limit <= 0 or not os.path.isdir(root_dir):
         return []
-    walk_root = start_dir if start_dir is not None else root_dir
-    if not os.path.isdir(walk_root):
-        return []
     real_root = os.path.realpath(root_dir)
-    if os.path.islink(walk_root) or not _is_within_root(walk_root, real_root):
+    if not os.path.isdir(real_root):
+        return []
+    walk_root = _resolve_walk_start(root_dir, real_root, start_dir)
+    if walk_root is None or not os.path.isdir(walk_root):
         return []
 
+    try:
+        raw_start_rel = os.path.relpath(walk_root, real_root)
+    except ValueError:
+        return []
+    if raw_start_rel == ".." or raw_start_rel.startswith(".." + os.sep):
+        return []
+    start_rel = "" if raw_start_rel == "." else raw_start_rel.replace("\\", "/")
+
     gi_cache: dict[str, list[_GitignoreRule]] = {}
+    if start_rel:
+        if any(part in _UNINIT_SKIP_WALK_DIRS for part in start_rel.split("/")):
+            return []
+        if respect_gitignore and _is_path_or_ancestor_gitignored(
+            real_root,
+            start_rel,
+            is_dir=True,
+            real_root=real_root,
+            cache=gi_cache,
+        ):
+            return []
+
     out: list[str] = []
 
     for dirpath, dirnames, filenames in os.walk(walk_root, topdown=True, followlinks=False):
         try:
-            raw_rel_dir = os.path.relpath(dirpath, root_dir)
+            raw_rel_dir = os.path.relpath(dirpath, real_root)
         except ValueError:
             dirnames[:] = []
             continue
@@ -1364,7 +1440,7 @@ def _walk_uninitialized_worktree(
             continue
         rel_dir = "" if raw_rel_dir == "." else raw_rel_dir.replace("\\", "/")
         layers = (
-            _collect_gitignore_layers(root_dir, rel_dir, real_root, gi_cache)
+            _collect_gitignore_layers(real_root, rel_dir, real_root, gi_cache)
             if respect_gitignore
             else ()
         )
@@ -1421,15 +1497,17 @@ def _expand_uninitialized_pathspec(
         if target.exists() or target.is_symlink():
             candidates.append(target)
 
+    norm_root = os.path.normpath(root_dir)
     out: list[str] = []
     for cand in candidates:
         if len(out) >= limit:
             break
         cand_str = str(cand)
-        if cand.is_symlink() and not _is_within_root(cand_str, real_root):
+        is_root_cand = os.path.normpath(cand_str) in (norm_root, real_root)
+        if not is_root_cand and cand.is_symlink() and not _is_within_root(cand_str, real_root):
             continue
         if cand.is_dir():
-            if cand.is_symlink() or not _is_within_root(cand_str, real_root):
+            if (not is_root_cand and cand.is_symlink()) or not _is_within_root(cand_str, real_root):
                 continue
             out.extend(
                 _walk_uninitialized_worktree(
@@ -1441,17 +1519,26 @@ def _expand_uninitialized_pathspec(
             )
             continue
         if cand.is_file():
-            if not _is_within_root(cand_str, real_root):
+            parent_dir = os.path.dirname(cand_str)
+            if _has_symlink_component_below(norm_root, parent_dir) or _has_symlink_component_below(
+                real_root, parent_dir
+            ):
+                continue
+            real_parent = os.path.realpath(parent_dir)
+            if not _is_within_root(real_parent, real_root):
+                continue
+            cand_canonical = os.path.join(real_parent, os.path.basename(cand_str))
+            if not _is_within_root(cand_canonical, real_root):
                 continue
             try:
-                raw_rel = os.path.relpath(cand_str, root_dir)
+                raw_rel = os.path.relpath(cand_canonical, real_root)
             except ValueError:
                 continue
             if raw_rel == ".." or raw_rel.startswith(".." + os.sep):
                 continue
             rel_posix = raw_rel.replace("\\", "/")
             if respect_gitignore and _is_path_or_ancestor_gitignored(
-                root_dir,
+                real_root,
                 rel_posix,
                 is_dir=False,
                 real_root=real_root,
@@ -1475,6 +1562,7 @@ def _scan_uninitialized_commit_action(
         if (action.init_root and os.path.isdir(action.init_root))
         else effective_cwd
     )
+    real_root = os.path.realpath(root_dir)
     respect_gitignore = not action.staged_by_earlier_add_force
     explicit_specs = (*action.staged_by_earlier_add_paths, *action.commit_paths)
 
@@ -1497,12 +1585,11 @@ def _scan_uninitialized_commit_action(
             limit=_MAX_UNTRACKED_FILES,
         ):
             scanned_rel.add(rel)
-            _scan_worktree_file(root_dir, rel, findings, budget=budget)
+            _scan_worktree_file(real_root, rel, findings, budget=budget)
             if len(findings) >= MAX_FINDINGS_REPORTED:
                 return findings
 
     if explicit_specs and len(findings) < MAX_FINDINGS_REPORTED:
-        real_root = os.path.realpath(root_dir)
         gi_cache: dict[str, list[_GitignoreRule]] = {}
         for spec in explicit_specs:
             remaining = _MAX_UNTRACKED_FILES - len(scanned_rel)
@@ -1520,7 +1607,7 @@ def _scan_uninitialized_commit_action(
                 if rel in scanned_rel:
                     continue
                 scanned_rel.add(rel)
-                _scan_worktree_file(root_dir, rel, findings, budget=budget)
+                _scan_worktree_file(real_root, rel, findings, budget=budget)
                 if len(findings) >= MAX_FINDINGS_REPORTED:
                     return findings
 
@@ -1612,6 +1699,15 @@ def _expand_pathspec_targets(
     return out
 
 
+def _is_uninitialized_init_target(action: _GitAction, effective_cwd: str) -> bool:
+    """Return True when ``git init`` preceded this action and ``.git`` does not yet exist."""
+    if not action.preceded_by_init:
+        return False
+    if action.git_dir is not None:
+        return not os.path.exists(action.git_dir)
+    return not os.path.exists(os.path.join(action.init_root or effective_cwd, ".git"))
+
+
 def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> list[SecretFinding]:
     findings: list[SecretFinding] = []
     effective_cwd = (
@@ -1631,16 +1727,8 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
     # When ``git init`` appears earlier in the same compound command and the
     # target directory has no ``.git`` yet, scan it directly rather than letting
     # ``git`` walk up into an unrelated ancestor repository.
-    uninitialized_init_target = action.preceded_by_init and (
-        (action.git_dir is not None and not os.path.exists(action.git_dir))
-        or (
-            action.git_dir is None
-            and not os.path.exists(os.path.join(action.init_root or effective_cwd, ".git"))
-        )
-    )
-
     staged_names: bytes | None = None
-    if not uninitialized_init_target:
+    if not _is_uninitialized_init_target(action, effective_cwd):
         # 1. Always scan staged filenames + staged diff.
         staged_names = _run_git(
             ["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
@@ -1814,6 +1902,12 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
         if (action.work_tree and os.path.isdir(action.work_tree))
         else action.repo_dir
     )
+    if _is_uninitialized_init_target(action, effective_cwd):
+        # The repository is being initialized in the same compound command and
+        # has no ``.git`` on disk yet; any commit created alongside it was
+        # already scanned by ``_scan_commit_action``. Do not let ``git rev-list``
+        # walk up into an unrelated ancestor repository.
+        return []
     commits = _collect_push_commits(action, env)
     if not commits:
         return []
