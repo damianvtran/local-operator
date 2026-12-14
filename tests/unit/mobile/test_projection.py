@@ -46,6 +46,7 @@ from local_operator.mobile.projection import (
     _peer_cycle_child_row,
     _summarize_args,
     fold_messages_to_entries,
+    lazy_tool_details_frame,
     monotonic_from_epoch,
 )
 from local_operator.mobile.types import (
@@ -2655,6 +2656,49 @@ def test_mid_run_turn_end_does_not_settle_streaming() -> None:
     assert fold.projection.stop_reason == "completed"
 
 
+@pytest.mark.parametrize(
+    ("name", "path", "args", "expected"),
+    [
+        ("read", "docs/a", {}, "docs/a"),
+        ("write", "b" * 100, {}, "b" * 79 + "…"),
+        (" Edit ", " docs/c ", {}, "docs/c"),
+        ("read", "other", {"path": "original"}, "original"),
+        ("edit", "other", {"path": "edit"}, "edit"),
+        *(
+            (name, "private", {}, None)
+            for name in ("bash", "mcp__fs__read", "grep", "patch", "apply_patch")
+        ),
+        *(("read", path, {}, None) for path in ("", "   ", 123, ["a"], None)),
+    ],
+)
+def test_file_result_path_summary_on_live_and_replayed_rows(
+    name: str, path: object, args: dict[str, Any], expected: str | None
+) -> None:
+    fold = make_fold()
+    if args:
+        fold.fold_event(ToolExecutionStartEvent(tool_call_id="f", tool_name=name, args=args))
+    result = ToolResult(
+        tool_call_id="f",
+        tool_name=name,
+        content=[TextContent(text="output")],
+        details={"path": path, "diff": "+changed"},
+    )
+    fold.fold_event(ToolExecutionEndEvent(tool_call_id="f", tool_name=name, result=result))
+    call = ToolCall(id="f", name=name, arguments=args)
+    history = fold_messages_to_entries(
+        [Message.assistant(tool_calls=[call]), Message.tool_result(result)]
+    )
+    # Empty arguments replay as the bare name; an end-only row starts blank.
+    # Neither should send a second copy of the path or synthesize arguments.
+    for row, fallback in ((fold.projection.transcript[-1], ""), (history[-1], name)):
+        assert row.summary == (expected if expected is not None else fallback)
+        assert "path" not in row.details
+        assert row.details.get("args", {}) == args
+    lazy = lazy_tool_details_frame(fold.projection.to_json(), enabled=True)
+    assert lazy["transcript"][-1]["summary"] == (expected or "")
+    assert "output" not in lazy["transcript"][-1]["details"]
+
+
 def test_working_line_says_thinking_until_text_actually_streams() -> None:
     """``message_start`` is a model call in flight, not prose.
 
@@ -4163,6 +4207,111 @@ def _freeze(monkeypatch: pytest.MonkeyPatch) -> _StubClock:
     return clock
 
 
+@pytest.mark.parametrize("tail", ["", "."])
+def test_prose_ended_closes_only_the_current_span(
+    monkeypatch: pytest.MonkeyPatch, tail: str
+) -> None:
+    clock = _freeze(monkeypatch)
+    fold = make_fold()
+    p = fold.projection
+    fold.fold_event(AgentStartEvent(generation=1))
+    message = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=message))
+    fold.fold_event(MessageUpdateEvent(message=message, prose_ended=True))
+    assert not p.transcript[-1].invocation_start
+    fold.fold_event(MessageUpdateEvent(message=message, delta="First"))
+    assert p.transcript[-1].invocation_start
+    assert p.activity == "responding"
+    clock.advance(12)
+    fold.fold_event(MessageUpdateEvent(message=message, delta=tail, prose_ended=True))
+    assert p.transcript[-1].text == "First" + tail
+    assert not p.transcript[-1].final
+    assert (p.activity, p.activity_started_s) == ("thinking", 0.0)
+    clock.advance(5)
+    fold.fold_event(MessageUpdateEvent(message=message, prose_ended=True))
+    # The next relay repaint must still date from the original boundary.
+    fold.redate_from_phase()
+    assert (p.activity, p.activity_started_s) == ("thinking", 5.0)
+    fold.fold_event(MessageUpdateEvent(message=message, delta=" Next"))
+    assert p.transcript[-1].text == "First" + tail + " Next"
+    assert (p.activity, p.activity_started_s) == ("responding", 0.0)
+
+
+def test_prose_ended_rejects_stale_or_non_assistant_edges() -> None:
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    old = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=old))
+    fold.fold_event(MessageEndEvent(message=old))
+    for ended in (True, False):
+        fold.fold_event(MessageUpdateEvent(message=old, delta="late", prose_ended=ended))
+        assert fold.projection.activity == "thinking"
+    current = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=current))
+    fold.fold_event(MessageUpdateEvent(message=current, delta="live"))
+    stale = (
+        old,
+        Message.assistant(),
+        Message.user("not prose", id=current.id),
+        CustomMessage(custom_type="session_state", id=current.id, details={}),
+    )
+    for message in stale:
+        fold.fold_event(MessageUpdateEvent(message=message, delta=".", prose_ended=True))
+        assert fold.projection.activity == "responding"
+    fold.fold_event(MessageUpdateEvent(message=current, prose_ended=True))
+    for message in stale:
+        fold.fold_event(MessageUpdateEvent(message=message, delta="oops"))
+        assert fold.projection.activity == "thinking"
+        assert fold.projection.transcript[-1].text == "live"
+
+
+@pytest.mark.parametrize("intent", ["reading", "thinking", "responding"])
+def test_prose_ended_never_uses_tool_intent_as_a_phase(intent: str) -> None:
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    current = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=current))
+    fold.fold_event(MessageUpdateEvent(message=current, delta="checking"))
+    fold.fold_event(ToolCallComposeEvent(tool_call_id="t", tool_name="read", argument_bytes=1))
+    fold.fold_event(MessageUpdateEvent(message=current, prose_ended=True))
+    assert fold.projection.activity == "dictating read"
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id="t", tool_name="read", args={}, intent=intent)
+    )
+    fold.fold_event(MessageUpdateEvent(message=current, prose_ended=True))
+    assert fold.projection.activity == intent
+    fold.fold_event(MessageUpdateEvent(message=current, delta=" more"))
+    assert fold.projection.activity == intent
+    fold.fold_event(MessageEndEvent(message=current))
+    assert fold.projection.activity == intent
+
+
+def test_prose_ended_at_attach_follows_the_observed_reply_without_a_start() -> None:
+    fold = _attached(_ClockSession(phase=("responding", time.time() - 30)))
+    message = Message.assistant()
+    fold.fold_event(MessageUpdateEvent(message=message, delta="joined"))
+    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), prose_ended=True))
+    assert fold.projection.activity == "responding"
+    fold.fold_event(MessageUpdateEvent(message=message, prose_ended=True))
+    assert fold.projection.activity == "thinking"
+    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), delta="wrong reply"))
+    assert fold.projection.activity == "thinking"
+    fold.fold_event(MessageUpdateEvent(message=message, delta="more"))
+    assert fold.projection.activity == "responding"
+
+
+def test_prose_ended_as_first_attach_event_uses_only_the_live_reply() -> None:
+    fold = _attached(_ClockSession(phase=("responding", time.time() - 30)))
+    closed = Message.assistant(id=fold.projection.transcript[-1].id)
+    fold.fold_event(MessageUpdateEvent(message=closed, delta="stale"))
+    assert fold.projection.activity == ""
+    current = Message.assistant()
+    fold.fold_event(MessageUpdateEvent(message=current, delta=".", prose_ended=True))
+    assert fold.projection.activity == "thinking"
+    fold.fold_event(MessageUpdateEvent(message=current, delta="more"))
+    assert fold.projection.activity == "responding"
+
+
 def test_a_watched_phase_edge_publishes_a_known_zero_that_ticks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4187,7 +4336,8 @@ def test_a_watched_phase_edge_publishes_a_known_zero_that_ticks(
     # re-derived without moving its zero — and the number the phone reads now
     # describes the phase, not the event that repainted it.
     clock.advance(300)
-    fold.fold_event(MessageStartEvent(message=Message.assistant()))
+    message = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=message))
     assert fold.projection.activity_started_s == 300.0
 
     # The prose edge is this fold's own edge, so it zeroes there too — and a
@@ -4196,12 +4346,12 @@ def test_a_watched_phase_edge_publishes_a_known_zero_that_ticks(
     # forward between repaints (the component test pins that half). This is the
     # state the previous head rendered with no digits for the phase's whole
     # life.
-    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), delta="Here "))
+    fold.fold_event(MessageUpdateEvent(message=message, delta="Here "))
     assert fold.projection.activity == "responding"
     assert fold.projection.activity_started_s == 0.0
 
     clock.advance(45)
-    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), delta=" more "))
+    fold.fold_event(MessageUpdateEvent(message=message, delta=" more "))
     assert fold.projection.activity_started_s == 0.0
     assert fold.projection.activity_started_s is not None
 
@@ -4386,8 +4536,9 @@ def test_refreshing_the_band_age_redates_a_frozen_snapshot(
     fold = make_fold()
     fold.reconcile_streaming(True)
     fold.fold_event(AgentStartEvent(generation=1))
-    fold.fold_event(MessageStartEvent(message=Message.assistant()))
-    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), delta="Here "))
+    message = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=message))
+    fold.fold_event(MessageUpdateEvent(message=message, delta="Here "))
     assert fold.projection.activity == "responding"
     assert fold.projection.activity_started_s == 0.0
 

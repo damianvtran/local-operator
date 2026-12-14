@@ -30,8 +30,11 @@ from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from local_operator.harness.types import (
+    AgentEndEvent,
     AgentMessage,
     Message,
+    NoticeEvent,
+    ReasoningDeltaEvent,
     TextContent,
     ToolCall,
     ToolExecutionEndEvent,
@@ -208,6 +211,84 @@ def test_two_steers_drained_at_one_boundary_keep_send_order() -> None:
     fold.absorb_user_event(Message.user("second", id="s2"))
     frame = steer_journal_order_frame(_projection_frame(fold.projection), declared=True)
     assert _content_keys(frame["transcript"]) == ["user:u1", "tool:t1", "user:s1", "user:s2"]
+
+
+@pytest.mark.parametrize("transient", ["nested", "notice", "reasoning"])
+def test_transient_rows_never_own_a_delivered_steer(transient: str) -> None:
+    fold = ProjectionFold(SessionProjection(session_id=SESSION_ID, pid=0))
+    fold.absorb_user_event(Message.user("go", id="u"))
+    fold.note_user_message("first", steer=True, message_id="s1")
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="eval-1", tool_name="eval", args={}))
+    outer = fold.projection.transcript[-1]
+    if transient == "nested":
+        _tool_round(fold, "eval-1:" + "a" * 32)
+    elif transient == "notice":
+        fold.fold_event(NoticeEvent(text="wait", attention="user_action", tool_call_id="eval-1"))
+    else:
+        fold.fold_event(ReasoningDeltaEvent(message_id="reply", delta="thinking"))
+    transient_id = fold.projection.transcript[-1].id
+    assert transient_id != outer.id
+    fold.note_user_message("second", steer=True, message_id="s2")
+    fold.absorb_user_event(Message.user("first", id="s1"))
+    fold.absorb_user_event(Message.user("second", id="s2"))
+    assert fold.projection.steer_journal_order == {"s1": outer.id, "s2": outer.id}
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="eval-1",
+            tool_name="eval",
+            result=ToolResult(tool_call_id="eval-1", content=[TextContent(text="ok")]),
+        )
+    )
+    fold.fold_event(AgentEndEvent(messages=[]))
+    frame = steer_journal_order_frame(_projection_frame(fold.projection), declared=True)
+    assert _content_keys(frame["transcript"])[:4] == ["user:u", "tool:eval-1", "user:s1", "user:s2"]
+    if transient != "reasoning":
+        assert transient_id not in {row["id"] for row in frame["transcript"]}
+
+
+@pytest.mark.parametrize("predecessor", [True, False])
+def test_diverted_tool_reanchors_only_to_a_durable_predecessor(predecessor: bool) -> None:
+    fold = ProjectionFold(SessionProjection(session_id=SESSION_ID, pid=0), queued_engine=False)
+    fold.note_user_message("first", steer=True, message_id="s1")
+    if predecessor:
+        _tool_round(fold, "before")
+    fold.note_user_message("second", steer=True, message_id="s2")
+    fold.note_user_message("held", steer=True, message_id="held")
+    fold.fold_event(ReasoningDeltaEvent(message_id="reply", delta="thinking"))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="gate", tool_name="ask", args={}))
+    fold.absorb_user_event(Message.user("first", id="s1"))
+    fold.absorb_user_event(Message.user("second", id="s2"))
+    assert fold.projection.steer_journal_order == {"s1": "tc-gate", "s2": "tc-gate"}
+    _tool_round(fold, "after")
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="gate",
+            tool_name="ask",
+            result=ToolResult(
+                tool_call_id="gate",
+                content=[],
+                details={"ask_gate": {"hidden": True, "verdict": "clear", "reason": "best"}},
+            ),
+        )
+    )
+    assert fold.projection.steer_journal_order == (
+        {"s1": "tc-before", "s2": "tc-before"} if predecessor else {}
+    )
+    frame = steer_journal_order_frame(_projection_frame(fold.projection), declared=True)
+    keys = _content_keys(frame["transcript"])
+    assert keys[-1] == "tool:after"
+    if predecessor:
+        assert keys[:4] == ["tool:before", "user:s1", "user:s2", "steer:held"]
+
+
+def test_stale_or_cyclic_hints_do_not_move_or_lose_rows() -> None:
+    fold, _ = _steered_fold()
+    fold.note_user_message("second", steer=True, message_id="s2")
+    shared = _projection_frame(fold.projection)
+    original = [row["id"] for row in shared["transcript"]]
+    for order in ({"s1": "missing", "gone": "s2"}, {"s1": "s2", "s2": "s1"}, {"s1": "s1"}):
+        frame = steer_journal_order_frame({**shared, "steer_journal_order": order}, declared=True)
+        assert [row["id"] for row in frame["transcript"]] == original
 
 
 def test_steers_delivered_at_successive_boundaries_interleave_like_the_journal() -> None:

@@ -618,10 +618,22 @@ def _bridge_summary(
     return _compact(line, 80)
 
 
-def _settled_bridge_summary(
-    tool_name: str, args: Mapping[str, Any], details: object, *, failed: bool
+def _settled_tool_summary(
+    tool_name: str, args: Mapping[str, Any], details: object, *, summary: str, failed: bool
 ) -> str | None:
-    """The settled bridge summary, or None for any other tool (keep the row's)."""
+    """A result-derived summary, or None to keep the row's existing one."""
+    # An end-only row starts blank; empty args replay as the bare tool name.
+    # Match Desktop's native wire names, not MCP suffixes. The phone reads
+    # summary, so use its existing budget rather than duplicating path in details.
+    if (
+        not args
+        and summary in ("", tool_name)
+        and tool_name.strip().lower() in {"read", "write", "edit"}
+        and isinstance(details, Mapping)
+        and isinstance(path := details.get("path"), str)
+        and path.strip()
+    ):
+        return _compact(path, 80)
     if tool_name != "bridge":
         return None
     return (
@@ -726,7 +738,7 @@ def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
     if tool_name == "bridge":
         # Replaces the `op=… channel_id=bcv_…` dump the generic tail painted.
         # At call start the running verb; the settle arms below repaint it
-        # from the result's details (`_settled_bridge_summary`).
+        # from the result's details (`_settled_tool_summary`).
         return _bridge_summary(args, None) or tool_name
     if tool_name == "ask":
         return _ask_tool_question(args) or tool_name
@@ -1022,7 +1034,13 @@ def _answer_image_refs(message: Message, transcript: Any) -> list[dict[str, Any]
     # A fresh owner attach seeds from Session.history(), whose in-memory tail
     # can be ahead of disk. The bound owner's journal has an O(1) committed-ID
     # check. Cold replay reads the journal itself and needs no second lookup.
-    refs = _image_refs(message)
+    # Tool-calling narration is not an answer. Keep ordinary inline images
+    # and their original endpoint indices, but withhold the citation gallery.
+    refs = (
+        _image_refs_for_content(message.content, inline_only=True)
+        if message.tool_calls
+        else _image_refs(message)
+    )
     if refs:
         has_entry = getattr(transcript, "has_entry", None)
         if has_entry is not None and not has_entry(message.id):
@@ -1031,7 +1049,7 @@ def _answer_image_refs(message: Message, transcript: Any) -> list[dict[str, Any]
 
 
 def _image_refs_for_content(
-    content: list[Any] | None, *, answer: bool = False
+    content: list[Any] | None, *, answer: bool = False, inline_only: bool = False
 ) -> list[dict[str, Any]]:
     """The walk both carriers share — a message's blocks or a result's blocks.
 
@@ -1051,6 +1069,9 @@ def _image_refs_for_content(
             refs.append({"index": image_index, "mime_type": block.mime_type or "image/png"})
             image_index += 1
         elif isinstance(block, AttachmentContent) and block.kind == "image":
+            if inline_only:
+                image_index += 1
+                continue
             refs.append({"index": image_index, "mime_type": block.content_type or "image/png"})
             # Only answer artifacts carry public citation labels; never expose
             # user or tool filenames as a side effect of naming photos.
@@ -3286,10 +3307,11 @@ def fold_messages_to_entries(
                 # harness's vocabulary for this condition instead, from the arm
                 # marker on the result. EVERY other tool message keeps its text
                 # untouched — this is keyed on the marker, never on the wording.
-                settled_summary = _settled_bridge_summary(
+                settled_summary = _settled_tool_summary(
                     entry.tool_name or "",
                     tool_args.get(message.tool_call_id or "", {}),
                     result_details,
+                    summary=entry.summary,
                     failed=entry.tool_state == "failed",
                 )
                 if settled_summary is not None:
@@ -3627,6 +3649,10 @@ class ProjectionFold:
         # line without restarting a number the producer never restarted either.
         self._activity_started_at: float | None = None
         self._activity_phase: str = ""
+        # Without message_start (mid-reply attach), there is no open row, but
+        # the first delta still identifies the reply. None means not yet known;
+        # an observed end closes that window until a new start.
+        self._attached_message_id: str | None = None
         # The producer's folded PHASE at attach, and its instant when one was
         # stated. The name alone answers a question the fold cannot answer from
         # its own events — "was this phase already running when I arrived?" —
@@ -3747,6 +3773,7 @@ class ProjectionFold:
         # replaced wholesale, and the persisted history already carries any
         # message that was really delivered.
         self._open_message_id = None
+        self._attached_message_id = None
         self._pending_user_echoes.clear()
         self._ephemeral_nested_calls.clear()
         self._tool_action_notice_ids.clear()
@@ -3973,6 +4000,7 @@ class ProjectionFold:
         if isinstance(event, AgentStartEvent):
             p.streaming = True
             self._streaming_ended = False
+            self._attached_message_id = None
             # Mirror Desktop #2318 and ``AgentEndEvent``: if a prior turn never
             # delivered ``AgentEndEvent`` before the next run starts, clear any
             # lingering turn-scoped waiting notices and ephemeral nested eval
@@ -4083,15 +4111,25 @@ class ProjectionFold:
             elif isinstance(event.message, Message) and event.message.role == "user":
                 self.absorb_user_event(event.message)
         elif isinstance(event, MessageUpdateEvent):
-            if self._open_message_id and event.message.id == self._open_message_id:
+            # Apply the same ownership check to the text and the activity
+            # edge. A late delta must not restart prose on a different reply.
+            if not isinstance(event.message, Message) or event.message.role != "assistant":
+                return
+            owner = self._open_message_id or self._attached_message_id
+            if not event.message.id or (owner is not None and event.message.id != owner):
+                return
+            if owner is None and (event.delta or event.prose_ended):
+                # A seeded history row is already closed. Check once when
+                # binding a startless stream, not on every incoming token.
+                if self._find(event.message.id) is not None:
+                    return
+                self._attached_message_id = event.message.id
+            if event.delta and self._open_message_id:
                 row = self._find(self._open_message_id)
                 if row is not None:
                     # Append the delta; never re-read the whole message — the
                     # delta contract is what makes 30 Hz streaming cheap.
-                    if (
-                        isinstance(event.message, Message)
-                        and event.message._inline_ui_source_version == 1
-                    ):
+                    if event.message._inline_ui_source_version == 1:
                         if self._inline_ui_events is None:
                             from local_operator.session.runtime import inline_ui_egress
 
@@ -4138,6 +4176,8 @@ class ProjectionFold:
             self._inline_ui_events = None
             self._close_reasoning_row()
             self._open_message_id = None
+            if isinstance(event.message, Message) and event.message.role == "assistant":
+                self._attached_message_id = ""  # Closed, not an unknown attach.
         elif isinstance(event, ToolCallComposeEvent):
             # Same rekey the TUI does: the call's real id has arrived for a row
             # opened under an index-derived placeholder, so move the existing
@@ -4377,8 +4417,8 @@ class ProjectionFold:
             # visibly changed on reconnect and gate-on and gate-off renders
             # differed on the summary cell. The stashed args ARE the start
             # frame's args (the stash is written beside the suppression), so
-            # the three paints cannot drift; a fold that attached mid-call has
-            # no stash and keeps the documented no-summary residual.
+            # the three paints cannot drift. With no stash a native file call
+            # can still recover its target from the result below.
             stashed_args = self._tool_args.get(event.tool_call_id)
             if stashed_args is not None:
                 _set_tool_summary(row, event.tool_name, stashed_args)
@@ -4418,10 +4458,11 @@ class ProjectionFold:
             # The live settle twin of the fold's arm above: same args (the
             # stash is still held here — `_tool_details` pops it below), same
             # details, so a watched call and its replay paint one summary.
-            settled_summary = _settled_bridge_summary(
+            settled_summary = _settled_tool_summary(
                 event.tool_name,
                 self._tool_args.get(event.tool_call_id, {}),
                 result.details,
+                summary=row.summary,
                 failed=row.tool_state == "failed",
             )
             if settled_summary is not None:
@@ -5225,6 +5266,15 @@ class ProjectionFold:
             if isinstance(event.message, Message) and event.message.role == "assistant":
                 self._set_activity(ACTIVITY_PHASE_THINKING, phase=ACTIVITY_PHASE_THINKING)
         elif isinstance(event, MessageUpdateEvent):
+            # The delta has already been appended. A coalesced boundary wins
+            # over it, but can only end this reply's active prose span. Check
+            # the phase, not a tool's freely chosen intent label.
+            if event.prose_ended:
+                if (self._activity_phase or self._attach_phase) == ACTIVITY_PHASE_RESPONDING:
+                    self._set_activity(
+                        ACTIVITY_PHASE_THINKING, phase=ACTIVITY_PHASE_THINKING, restart_clock=True
+                    )
+                return
             # The first text delta is the transition to prose. Only from the
             # model-wait: a running tool's intent outranks narration arriving
             # beside it, and once "responding" it stays until the phase ends.
@@ -5236,7 +5286,7 @@ class ProjectionFold:
             # delta after such an attach is the middle of a phase, not its
             # beginning, and dating it from the attach is the fabricated zero
             # this whole path exists to remove.
-            if event.delta and p.activity in (ACTIVITY_PHASE_THINKING, ""):
+            if event.delta and self._activity_phase in (ACTIVITY_PHASE_THINKING, ""):
                 self._set_activity(
                     ACTIVITY_PHASE_RESPONDING,
                     phase=ACTIVITY_PHASE_RESPONDING,
@@ -5262,7 +5312,7 @@ class ProjectionFold:
             if (
                 isinstance(event.message, Message)
                 and event.message.role == "assistant"
-                and p.activity == ACTIVITY_PHASE_RESPONDING
+                and self._activity_phase == ACTIVITY_PHASE_RESPONDING
             ):
                 self._set_activity(
                     ACTIVITY_PHASE_THINKING, phase=ACTIVITY_PHASE_THINKING, restart_clock=True
@@ -6076,6 +6126,18 @@ class ProjectionFold:
         self._tool_started_at.pop(tool_call_id, None)
         entry_id = self._tool_rows.pop(tool_call_id, None)
         if entry_id:
+            # A mixed-build ask can look durable at delivery and only reveal
+            # its divert at settle. Never move its steers past later arrivals.
+            order = self.projection.steer_journal_order
+            order.pop(entry_id, None)
+            affected = [sid for sid, anchor in order.items() if anchor == entry_id]
+            if affected:
+                replacement = self._steer_anchor(before=entry_id)
+                for sid in affected:
+                    if replacement is None:
+                        del order[sid]
+                    else:
+                        order[sid] = replacement
             self.projection.transcript = [
                 row for row in self.projection.transcript if row.id != entry_id
             ]
@@ -6180,6 +6242,40 @@ class ProjectionFold:
         self.projection.transcript_head_pinned = False
         return tail
 
+    def _is_transient_steer_anchor(self, row: TranscriptEntry) -> bool:
+        if row.kind == "reasoning":
+            return True
+        if row.kind == "notice":
+            return row.details.get("attention") == "user_action"
+        if row.kind == "tool":
+            # Use the retirement registry, not the spelling alone: a certified
+            # peer cycle can restore a durable send with the same nested ID.
+            outer = _outer_eval_call_id(row.tool_call_id)
+            return outer is not None and row.tool_call_id in self._ephemeral_nested_calls.get(
+                outer, ()
+            )
+        return False
+
+    def _steer_anchor(
+        self, *, entry: TranscriptEntry | None = None, before: str | None = None
+    ) -> str | None:
+        rows = reversed(self.projection.transcript)
+        if before is not None:
+            for row in rows:
+                if row.id == before:
+                    break
+        pending = {id(row) for row in self._pending_user_echoes.values()}
+        order = self.projection.steer_journal_order
+        for row in rows:
+            # A delivered steer moves with its anchor. Walk past such echoes
+            # to the durable row itself, never chaining through a moving ID
+            # (including the very steers whose anchor is being removed).
+            if row is entry or id(row) in pending or row.id in order:
+                continue
+            if not self._is_transient_steer_anchor(row):
+                return row.id
+        return None
+
     def _note_steer_delivery(self, entry: TranscriptEntry) -> None:
         """Record where a send-time steer row belongs in JOURNAL order.
 
@@ -6200,13 +6296,7 @@ class ProjectionFold:
         order = self.projection.steer_journal_order
         if entry.id in order:
             return
-        pending = {id(row) for row in self._pending_user_echoes.values()}
-        anchor: str | None = None
-        for row in reversed(self.projection.transcript):
-            if row is entry or id(row) in pending:
-                continue
-            anchor = order.get(row.id, row.id)
-            break
+        anchor = self._steer_anchor(entry=entry)
         if anchor is None:
             return
         # Bound the map to rows still in the tail: a trimmed steer can no longer
