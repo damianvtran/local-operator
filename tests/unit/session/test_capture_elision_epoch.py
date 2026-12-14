@@ -735,15 +735,16 @@ async def test_stale_flush_prunes_and_journals_elided_duplicates_on_anchor_prune
 
 
 @pytest.mark.asyncio
-async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrome_and_highlights(
+async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrome_and_highlights(
     tmp_path,
 ):
     """Wire elision on ``captured_frame`` streams uses exact pre-compression
-    ``source_sha256`` ONLY: byte-identical frames are elided with frozen prefix
-    stability, while top-bar changes (browser tab / dirty title ``*``), bottom-bar
-    changes (sheet tab / status bar), and subtle low-contrast selection highlights
-    (luma delta < 48) ALWAYS ship full pixels, and already-sent frames are never
-    retroactively mutated."""
+    ``source_sha256`` PLUS lossless bounded clock-box diff (<= 160x32 px strictly
+    inside top 4% / bottom 5%): exact duplicates and tiny OS clock ticks are
+    elided with frozen prefix stability, while wider top-bar changes (browser tab
+    switch / 200px title bar), bottom-bar changes (sheet tab / status bar), and
+    subtle low-contrast selection highlights (luma delta < 48) ALWAYS ship full
+    pixels, and already-sent frames are never retroactively mutated."""
     import hashlib
     import io
     import time
@@ -755,6 +756,7 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
 
     def _desktop_png(
         *,
+        top_clock_tick: bool = False,
         top_tab_active: bool = False,
         bottom_sheet_active: bool = False,
         subtle_highlight: bool = False,
@@ -763,11 +765,16 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
         draw = ImageDraw.Draw(img)
         # Top 4% (0..14px) tab/title strip; bottom 5% (342..360px) sheet/status strip.
         draw.rectangle((0, 0, 640, 12), fill=(32, 36, 44))
+        if top_clock_tick:
+            # Tiny 48x10 px clock tick strictly inside top 4% bar -> MUST elide.
+            draw.rectangle((580, 2, 627, 11), fill=(220, 224, 232))
         if top_tab_active:
-            draw.rectangle((80, 2, 180, 11), fill=(255, 255, 255))
+            # 201 px wide browser tab switch / title bar change -> MUST keep pixels.
+            draw.rectangle((80, 2, 280, 11), fill=(255, 255, 255))
         draw.rectangle((0, 344, 640, 360), fill=(28, 32, 40))
         if bottom_sheet_active:
-            draw.rectangle((40, 346, 140, 358), fill=(245, 248, 252))
+            # 201 px wide sheet/status bar change -> MUST keep pixels.
+            draw.rectangle((40, 346, 240, 358), fill=(245, 248, 252))
         draw.rectangle((40, 36, 600, 320), fill=(255, 255, 255), outline=(180, 186, 196))
         if subtle_highlight:
             # Subtle light-mode selection highlight (luma delta ~21 < 48).
@@ -777,6 +784,7 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
         return buf.getvalue()
 
     png_base = _desktop_png()
+    png_clock_tick = _desktop_png(top_clock_tick=True)
     png_top_change = _desktop_png(top_tab_active=True)
     png_bottom_change = _desktop_png(bottom_sheet_active=True)
     png_subtle = _desktop_png(subtle_highlight=True)
@@ -784,22 +792,23 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
         len(
             {
                 hashlib.sha256(p).hexdigest()
-                for p in (png_base, png_top_change, png_bottom_change, png_subtle)
+                for p in (png_base, png_clock_tick, png_top_change, png_bottom_change, png_subtle)
             }
         )
-        == 4
+        == 5
     )
 
     frames = [
         ("r1", base64.b64encode(png_base).decode("ascii")),
         ("r2", base64.b64encode(png_base).decode("ascii")),  # exact duplicate -> elide
-        ("r3", base64.b64encode(png_top_change).decode("ascii")),  # top 4% change -> keep pixels
-        (
-            "r4",
-            base64.b64encode(png_bottom_change).decode("ascii"),
-        ),  # bottom 5% change -> keep pixels
+        ("r3", base64.b64encode(png_clock_tick).decode("ascii")),  # 48x10 clock tick -> elide
+        ("r4", base64.b64encode(png_top_change).decode("ascii")),  # 201px top tab -> keep pixels
         (
             "r5",
+            base64.b64encode(png_bottom_change).decode("ascii"),
+        ),  # 201px bottom bar -> keep pixels
+        (
+            "r6",
             base64.b64encode(png_subtle).decode("ascii"),
         ),  # subtle <48 luma highlight -> keep pixels
     ]
@@ -833,7 +842,7 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
         execute=execute_shot,
     )
 
-    class FiveShotStream:
+    class SixShotStream:
         def __init__(self) -> None:
             self.sent_messages: list[list[Message]] = []
 
@@ -842,7 +851,7 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
             idx = len(self.sent_messages)
 
             async def gen():
-                if idx <= 5:
+                if idx <= 6:
                     yield StreamToolCallDelta(
                         index=0,
                         id=f"c{idx}",
@@ -862,19 +871,19 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
 
             return gen()
 
-    stream = FiveShotStream()
+    stream = SixShotStream()
     session = Session(
         model=VISION_MODEL,
         stream_fn=stream,
         tools=[shot_tool],
-        transcript=Transcript(tmp_path / "exact-sha-dup-elide"),
+        transcript=Transcript(tmp_path / "clock-box-dup-elide"),
         system_blocks_provider=lambda: ["stable"],
         compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
     )
     session._last_provider_request_ms = int(time.time() * 1000)
     try:
         await session.prompt("watch screen")
-        assert len(stream.sent_messages) == 6
+        assert len(stream.sent_messages) == 7
 
         # Request 2 (after r1): r1 carries real pixels.
         req2_tools = [m for m in stream.sent_messages[1] if m.role == "tool"]
@@ -889,9 +898,18 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
         assert not any(isinstance(b, ImageContent) for b in req3_tools[1].content)
         assert "Unchanged capture on stream 'screen'" in req3_tools[1].text
 
-        # Requests 4, 5, 6 (top-bar change, bottom-bar change, subtle highlight):
-        # ALL THREE ship full pixels while keeping the frozen elision of r2 prefix-stable.
-        for req_idx, tool_idx in ((3, 2), (4, 3), (5, 4)):
+        # Request 4 (after 48x10 top-bar clock tick r3): r3 is elided with frozen prefix stability!
+        req4_msgs = stream.sent_messages[3]
+        req4_tools = [m for m in req4_msgs if m.role == "tool"]
+        assert [m.model_dump() for m in req4_msgs[: len(req3_msgs)]] == [
+            m.model_dump() for m in req3_msgs
+        ]
+        assert not any(isinstance(b, ImageContent) for b in req4_tools[2].content)
+        assert "clock-only OS bar tick" in req4_tools[2].text
+
+        # Requests 5, 6, 7 (201px top tab switch, 201px bottom bar change, subtle highlight):
+        # ALL THREE ship full pixels while keeping frozen elisions of r2 & r3 prefix-stable.
+        for req_idx, tool_idx in ((4, 3), (5, 4), (6, 5)):
             cur_msgs = stream.sent_messages[req_idx]
             prev_msgs = stream.sent_messages[req_idx - 1]
             assert [m.model_dump() for m in cur_msgs[: len(prev_msgs)]] == [
@@ -899,12 +917,14 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
             ], f"sent prefix drifted at request {req_idx + 1}"
             cur_tools = [m for m in cur_msgs if m.role == "tool"]
             assert not any(isinstance(b, ImageContent) for b in cur_tools[1].content)
+            assert not any(isinstance(b, ImageContent) for b in cur_tools[2].content)
             assert any(
                 isinstance(b, ImageContent) for b in cur_tools[tool_idx].content
             ), f"real UI change at r{tool_idx + 1} was falsely elided"
 
         # Anchor-loss rematerialization: if r1 (sha=base) leaves history while only
-        # r3 (sha=top_change) survives on the same stream, r2 MUST rematerialize pixels.
+        # r4 (sha=top_change) survives on the same stream, BOTH r2 (exact dup) and
+        # r3 (clock-only dup) MUST rematerialize pixels (zero dangling pointers).
         from local_operator.harness.types import AgentMessage
 
         canonical_tools = [
@@ -915,13 +935,19 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
             Message.assistant("a2"),
             canonical_tools[1],  # r2 (sha=base, previously elided)
             Message.assistant("a3"),
-            canonical_tools[2],  # r3 (sha=top_change, different pixels)
+            canonical_tools[2],  # r3 (clock tick, previously elided)
+            Message.assistant("a4"),
+            canonical_tools[3],  # r4 (sha=top_change, different pixels)
         ]
+        snapshot_before = dict(session._duplicate_frame_wire_elisions)
         out_trimmed = session._render_history(trimmed, read_only=True)
+        # read_only=True must never mutate frozen wire elisions.
+        assert session._duplicate_frame_wire_elisions == snapshot_before
         assert any(isinstance(b, ImageContent) for b in out_trimmed[2].content)
         assert any(isinstance(b, ImageContent) for b in out_trimmed[4].content)
+        assert any(isinstance(b, ImageContent) for b in out_trimmed[6].content)
 
-        # Forward-only invariant (MINOR-1): even if a LATER frame (r6) carries the
+        # Forward-only invariant (MINOR-1): even if a LATER frame carries the
         # same SHA as r2 after r1 was dropped, r2 must rematerialize because no
         # PRIOR unpruned frame with that SHA precedes r2.
         later_same = canonical_tools[0].model_copy(
@@ -931,13 +957,141 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
             Message.user("sliced"),
             Message.assistant("a2"),
             canonical_tools[1],  # r2 (sha=base, anchor=r1 now missing)
-            Message.assistant("a3"),
-            canonical_tools[2],  # r3 (sha=top_change)
             Message.assistant("a4"),
+            canonical_tools[3],  # r4 (sha=top_change)
+            Message.assistant("a5"),
             later_same,  # future frame with sha=base
         ]
         out_sliced = session._render_history(sliced_with_future_dup, read_only=True)
         assert any(isinstance(b, ImageContent) for b in out_sliced[2].content)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_read_image_never_uses_clock_only_diff_elision(tmp_path) -> None:
+    """``is_clock_only_screen_diff`` applies strictly to ``captured_frame`` streams —
+    a ``read`` tool image with a tiny top-bar diff MUST always ship full pixels."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from local_operator.harness.types import AgentMessage, ToolContext
+    from local_operator.tools.builtin import execute_read
+
+    img_path = tmp_path / "doc_header.png"
+    base = Image.new("RGB", (1280, 720), (242, 244, 248))
+    buf1 = io.BytesIO()
+    base.save(buf1, format="PNG")
+    img_path.write_bytes(buf1.getvalue())
+
+    ctx = ToolContext(cwd=str(tmp_path), session_id="read-no-clock-elide")
+    res1 = await execute_read("tc-1", {"path": str(img_path)}, None, None, ctx)
+
+    # Modify ONLY a 48x18 px box inside the top 4% strip (would match clock-only on captured_frame).
+    ticked = base.copy()
+    ImageDraw.Draw(ticked).rectangle((1160, 4, 1207, 21), fill=(255, 255, 255))
+    buf2 = io.BytesIO()
+    ticked.save(buf2, format="PNG")
+    img_path.write_bytes(buf2.getvalue())
+    res2 = await execute_read("tc-2", {"path": str(img_path)}, None, None, ctx)
+
+    session = make_session(tmp_path / "sess_read_no_clock", ScriptedStream(["ok"]))
+    try:
+        m1 = Message(
+            id="r1",
+            role="tool",
+            tool_call_id="tc-1",
+            tool_name="read",
+            content=res1.content,
+            provider_payload={"details": res1.details},
+        )
+        m2 = Message(
+            id="r2",
+            role="tool",
+            tool_call_id="tc-2",
+            tool_name="read",
+            content=res2.content,
+            provider_payload={"details": res2.details},
+        )
+        hist: list[AgentMessage] = [
+            Message.user("inspect"),
+            Message.assistant("a1"),
+            m1,
+            Message.assistant("a2"),
+            m2,
+        ]
+        rendered = session._render_history(hist)
+        assert any(isinstance(b, ImageContent) for b in rendered[2].content)
+        assert any(isinstance(b, ImageContent) for b in rendered[4].content)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_captured_frame_without_source_sha_uses_identical_notice_for_equal_bytes(
+    tmp_path,
+) -> None:
+    """When ``source_sha256`` is absent on a ``captured_frame`` stream, byte-identical
+    frames still emit ``DUPLICATE_CAPTURE_NOTICE_TEMPLATE`` while a clock-only tick
+    emits ``CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE``."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from local_operator.harness.types import AgentMessage, TextContent
+    from local_operator.session.session import (
+        CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE,
+        DUPLICATE_CAPTURE_NOTICE_TEMPLATE,
+    )
+
+    base = Image.new("RGB", (640, 360), (242, 244, 248))
+    buf_base = io.BytesIO()
+    base.save(buf_base, format="PNG")
+    b64_base = base64.b64encode(buf_base.getvalue()).decode("ascii")
+
+    ticked = base.copy()
+    ImageDraw.Draw(ticked).rectangle((580, 2, 627, 11), fill=(255, 255, 255))
+    buf_ticked = io.BytesIO()
+    ticked.save(buf_ticked, format="PNG")
+    b64_ticked = base64.b64encode(buf_ticked.getvalue()).decode("ascii")
+
+    def _frame(mid: str, rev: str, b64: str) -> Message:
+        return Message(
+            id=mid,
+            role="tool",
+            tool_call_id=f"tc-{mid}",
+            tool_name="mcp__desktop_shot",
+            content=[
+                TextContent(text=f"frame {rev}"),
+                ImageContent(
+                    data=b64,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        stream_id="screen", revision_id=rev, producer_scope="mcp:sess:shot"
+                    ),
+                    source_sha256=None,
+                ),
+            ],
+        )
+
+    session = make_session(tmp_path / "sess_no_sha", ScriptedStream(["ok"]))
+    try:
+        hist: list[AgentMessage] = [
+            Message.user("u"),
+            Message.assistant("a1"),
+            _frame("f1", "r1", b64_base),
+            Message.assistant("a2"),
+            _frame("f2", "r2", b64_base),
+        ]
+        out1 = session._render_history(hist)
+        assert not any(isinstance(b, ImageContent) for b in out1[4].content)
+        assert DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen") in out1[4].text
+
+        hist.extend([Message.assistant("a3"), _frame("f3", "r3", b64_ticked)])
+        out2 = session._render_history(hist)
+        assert not any(isinstance(b, ImageContent) for b in out2[6].content)
+        assert CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen") in out2[6].text
     finally:
         await session.dispose()
 
