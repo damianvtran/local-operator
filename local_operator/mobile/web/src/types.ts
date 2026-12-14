@@ -887,6 +887,8 @@ export interface SessionSummary {
 	/** Independent of broad unread. Absent on older relays, null if read. */
 	human_unread?: HumanUnread | null;
 	agent_unread_at_ms?: number;
+	/** Latest unread high-priority explicit agent notify timestamp (epoch ms). */
+	agent_urgent_at_ms?: number;
 	ask_opened_at_ms?: number;
 	pending_kind: "approval" | "ask" | "" | null;
 	/** Outstanding queued asks on this row (design §4/§5.0), from the runtime's
@@ -917,6 +919,9 @@ export interface SessionSummary {
 	    The string `degraded` is the daemon's own name for the state
 	    (`types.py`); the row renders it as the word the reader needs. */
 	degraded?: boolean;
+	/** Runtime liveness token (`"wedged" | "busy" | "attached" | "idle" | ""`),
+	    emitted on both local and remote rows so clients detect wedged sessions. */
+	live_state?: string;
 	/** The categories assigned to this conversation, in ASSIGNMENT order, and
 	    the one the row marks as primary. A relay that serves the routes always
 	    sends both — untagged is `[]` and `null`, not an absence check. An OLDER

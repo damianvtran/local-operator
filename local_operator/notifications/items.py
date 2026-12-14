@@ -802,10 +802,10 @@ def unread_waiting_count(config_dir: Path | str, store: NotificationStore) -> in
     return _waiting_counts(open_asks(config_dir), store)[1]
 
 
-def session_attention(
+def session_attention_with_urgent(
     config_dir: Path | str, asks: Sequence[Mapping[str, Any]]
-) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
-    """Sidebar facts for the whole fleet, never a store read per conversation.
+) -> tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]]:
+    """Sidebar facts for the whole fleet, including high-priority notice timestamps.
 
     Only open questions compete for position. A notification's read mark and
     the completion receipt are independent: neither settles the question.
@@ -824,7 +824,15 @@ def session_attention(
         at = int(row.get("created_at") or 0)
         if at > opened.get(sid, 0):
             opened[sid] = at
-    _, notified = NotificationStore(config_dir).session_facts()
+    _, notified, urgent = NotificationStore(config_dir).session_attention_facts()
+    return counts_by_id, opened, notified, urgent
+
+
+def session_attention(
+    config_dir: Path | str, asks: Sequence[Mapping[str, Any]]
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """Backwards-compatible 3-tuple view of :func:`session_attention_with_urgent`."""
+    counts_by_id, opened, notified, _urgent = session_attention_with_urgent(config_dir, asks)
     return counts_by_id, opened, notified
 
 
@@ -948,9 +956,11 @@ def list_page(
         "high_water": high_water,
     }
     if include_session_counts:
-        answer["session_counts"], answer["agent_unread_at_ms"] = store.session_facts(
-            through_seq=high_water
-        )
+        (
+            answer["session_counts"],
+            answer["agent_unread_at_ms"],
+            answer["agent_urgent_at_ms"],
+        ) = store.session_attention_facts(through_seq=high_water)
     # ``waiting`` rides the FIRST page only (no cursor): asks are not paged, so
     # a second page repeating them would double-render the pinned group. Not
     # under ``state=dismissed`` (an open ask cannot be dismissed through the

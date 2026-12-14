@@ -2700,6 +2700,7 @@ def catalogue_page(
     with_counts: bool = False,
     pinned_off_page: Sequence[str] = (),
     pinned_hidden_ids: Sequence[str] = (),
+    urgent_off_page: Sequence[str] = (),
     exclude_ids: Collection[str] = (),
     sort: str = "",
 ) -> CatalogPage:
@@ -2897,8 +2898,12 @@ def catalogue_page(
         # carries is not a duplicate either way -- the client's row union is
         # id-keyed, which is the design's own "a pinned row may additionally be
         # in the head".
-        wanted = set(pinned_off_page) if scope is None else set()
-        entries += [entry for entry in ranked[limit:] if entry.id in wanted or entry.running]
+        wanted = set(pinned_off_page) | set(urgent_off_page) if scope is None else set()
+        entries += [
+            entry
+            for entry in ranked[limit:]
+            if entry.id in wanted or entry.running or (entry.unseen and entry.human_kind == "error")
+        ]
     hydrated = _hydrate(directory, source, entries)
     page_attention = {
         entry.id: attention_all[entry.id] for entry in hydrated if entry.id in attention_all

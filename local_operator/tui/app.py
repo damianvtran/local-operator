@@ -12241,7 +12241,7 @@ class OperatorApp(App[None]):
             list[CatalogEntry],
             tuple[bool, tuple[tuple[str, str], ...], dict[str, str]],
             list[str],
-            tuple[dict[str, int], dict[str, int], dict[str, int]] | None,
+            tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]] | None,
         ]:
             from local_operator.paths import config_dir
             from local_operator.tui.session_catalog import load_catalog
@@ -12593,7 +12593,7 @@ class OperatorApp(App[None]):
             int | None,
             tuple[SessionRow, ...],
             tuple[UnansweredPeer, ...],
-            tuple[dict[str, int], dict[str, int], dict[str, int]] | None,
+            tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]] | None,
             tuple[bool, tuple[tuple[str, str], ...], dict[str, str]],
             dict[str, int] | None,
         ]:
@@ -29949,7 +29949,10 @@ class OperatorApp(App[None]):
     def _sidebar_attention(
         self,
         root: Any,
-    ) -> tuple[tuple[dict[str, int], dict[str, int], dict[str, int]] | None, dict[str, int] | None]:
+    ) -> tuple[
+        tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]] | None,
+        dict[str, int] | None,
+    ]:
         """One ask index read for heading membership, row clocks and badge."""
         from local_operator.asks import policy
         from local_operator.notifications import items as inbox
@@ -29963,7 +29966,9 @@ class OperatorApp(App[None]):
             return None, None
         try:
             enabled = policy.enabled()
-            marks, opened, notified = inbox.session_attention(root, asks if enabled else ())
+            marks, opened, notified, urgent = inbox.session_attention_with_urgent(
+                root, asks if enabled else ()
+            )
             if enabled and unreadable:
                 # Each poll replaces these maps. Preserve only the unreadable
                 # sessions; a healthy neighbour may have settled or expired.
@@ -29974,16 +29979,24 @@ class OperatorApp(App[None]):
                         marks[sid] = prior[sid]
                         if sid in clocks:
                             opened[sid] = clocks[sid]
-            return (marks, opened, notified), counts
+            return (marks, opened, notified, urgent), counts
         except Exception:  # noqa: BLE001 — keep the independent badge
             logger.debug("could not load sidebar notification clocks", exc_info=True)
             return None, counts
 
     def _adopt_sidebar_attention(
-        self, facts: tuple[dict[str, int], dict[str, int], dict[str, int]]
+        self,
+        facts: (
+            tuple[dict[str, int], dict[str, int], dict[str, int]]
+            | tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]]
+        ),
     ) -> None:
-        self._ask_marks, opened, notified = facts
-        self._session_sidebar.set_attention_times(opened, notified)
+        if len(facts) == 4:
+            self._ask_marks, opened, notified, urgent = facts
+        else:
+            self._ask_marks, opened, notified = facts
+            urgent = {}
+        self._session_sidebar.set_attention_times(opened, notified, urgent)
         self._paint_sidebar_asks()
 
     def _read_fleet_asks(self) -> tuple[dict[str, int], int]:

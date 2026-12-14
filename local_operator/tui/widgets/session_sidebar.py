@@ -49,6 +49,7 @@ from local_operator.tui.widgets.session_picker import (
     ATTACHED_MARKER,
     COMPLETION_MARKERS,
     DELEGATING_MARKER,
+    HIGH_NOTIFY_MARKER,
     aida_row_id,
     row_state_mark,
 )
@@ -341,16 +342,28 @@ def _strip_dangling_separator(title: str) -> str:
 #:
 #: Temporary chats and hidden subagent runs keep their own groups. The normal
 #: axis is also the pagination axis: lift pins *before* taking the window.
+_RANK_TEMPORARY = -1
+_RANK_NEEDS_YOU = 0
+_RANK_PINNED = 1
+_RANK_UNREAD = 2
+_RANK_RUNNING = 3
+_RANK_TODAY = 4
+_RANK_YESTERDAY = 5
+_RANK_WEEK = 6
+_RANK_OLDER = 7
+_RANK_SUBAGENT = 8
+
 _SECTION_NAMES = {
-    -1: "temporary",
-    0: "pinned",
-    1: "unread",
-    2: "running",
-    3: "today",
-    4: "yesterday",
-    5: "week",
-    6: "older",
-    7: "subagent",
+    _RANK_TEMPORARY: "temporary",
+    _RANK_NEEDS_YOU: "needs_you",
+    _RANK_PINNED: "pinned",
+    _RANK_UNREAD: "unread",
+    _RANK_RUNNING: "running",
+    _RANK_TODAY: "today",
+    _RANK_YESTERDAY: "yesterday",
+    _RANK_WEEK: "week",
+    _RANK_OLDER: "older",
+    _RANK_SUBAGENT: "subagent",
 }
 
 
@@ -741,6 +754,7 @@ class SessionSidebar(Widget, can_focus=True):
         self._asking: dict[str, int] = {}
         self._ask_times: dict[str, int] = {}
         self._notify_times: dict[str, int] = {}
+        self._urgent_times: dict[str, int] = {}
         self._today = date.today()
         #: The FLEET ask total — the SUM of every session's outstanding asks
         #: (amendment A4), painted on the footer only while it is > 0. It is not
@@ -1001,12 +1015,18 @@ class SessionSidebar(Widget, can_focus=True):
         return chrome
 
     def _pinned_overflow(self, window: Sequence[CatalogEntry]) -> int:
-        """How many pinned rows exist that ``window`` does not contain.
+        """How many rows in the ``Pinned`` section exist that ``window`` does not contain.
 
-        On short screens even the first group can span multiple pages.
+        On short screens even the pinned group can span multiple pages. Pinned
+        rows currently elevated into ``Needs you`` belong to ``Needs you``
+        rather than ``Pinned``, so only ``_RANK_PINNED`` entries count here.
         """
         shown = {entry.id for entry in window}
-        return sum(1 for entry in self.entries if entry.id in self._pins and entry.id not in shown)
+        return sum(
+            1
+            for entry in self.entries
+            if self._section_of(entry) == _RANK_PINNED and entry.id not in shown
+        )
 
     @property
     def visible_entries(self) -> tuple[CatalogEntry, ...]:
@@ -1027,6 +1047,9 @@ class SessionSidebar(Widget, can_focus=True):
     def _notify_time(self, entry: CatalogEntry) -> int:
         return 0 if entry.row.is_remote else self._notify_times.get(entry.id, 0)
 
+    def _urgent_time(self, entry: CatalogEntry) -> int:
+        return 0 if entry.row.is_remote else self._urgent_times.get(entry.id, 0)
+
     def _asking_mark(self, entry: CatalogEntry) -> tuple[str, str] | None:
         """The count rides beside the title. Never displace a gate, error or spinner."""
         if (
@@ -1036,7 +1059,7 @@ class SessionSidebar(Widget, can_focus=True):
             or (entry.human_kind or entry.completion_kind) == "error"
         ):
             return None
-        return ASK_MARKER, "chip-live"
+        return ASK_MARKER, "chip-warning"
 
     def _special_mark(self, entry: CatalogEntry) -> tuple[str, str] | None:
         """``(glyph, ink)`` for a row whose mark is NOT its live state, else None.
@@ -1066,9 +1089,49 @@ class SessionSidebar(Widget, can_focus=True):
             return "⌥", "muted"
         return None
 
-    def _section_of(self, entry: CatalogEntry) -> int:
-        if entry.id in self._pins:
+    def _needs_you_lane(self, entry: CatalogEntry) -> int | None:
+        """Lane 0–3 when this row actively needs the operator, else ``None``.
+
+        Evaluated after ``for_sidebar()`` strips legacy queued-ask mirrors so
+        queued asks land in Lane 1 while real blocking gates own Lane 0.
+        """
+        sidebar_entry = entry.for_sidebar()
+        if sidebar_entry.status_code in ("approval", "answer"):
             return 0
+        if self._has_open_ask(sidebar_entry):
+            return 1
+        if self._urgent_time(sidebar_entry) > 0:
+            return 2
+        if sidebar_entry.status_code == "wedged":
+            return 3
+        if (
+            sidebar_entry.human_token
+            and sidebar_entry.human_kind == "error"
+            and not sidebar_entry.running
+        ):
+            return 3
+        return None
+
+    def _needs_you_time(self, entry: CatalogEntry, lane: int) -> int:
+        """Lane-specific ordering clock (epoch ms) inside ``Needs you``."""
+        fallback = int(1000 * (entry.row.last_user_at or entry.row.created_at or 0))
+        if lane == 1:
+            return self._ask_times.get(entry.id, 0) or fallback
+        if lane == 2:
+            return self._urgent_time(entry) or fallback
+        if lane == 3 and entry.status_code != "wedged":
+            return entry.human_at_ms or fallback
+        return fallback
+
+    def _section_of(self, entry: CatalogEntry) -> int:
+        if entry.subagent:
+            return _RANK_PINNED if entry.id in self._pins else _RANK_SUBAGENT
+        if entry.row.temporary:
+            return _RANK_TEMPORARY
+        if self._needs_you_lane(entry) is not None:
+            return _RANK_NEEDS_YOU
+        if entry.id in self._pins:
+            return _RANK_PINNED
         return self._unpinned_rank(entry)
 
     def _attention_time(self, entry: CatalogEntry) -> int:
@@ -1076,32 +1139,32 @@ class SessionSidebar(Widget, can_focus=True):
         return max(
             entry.human_at_ms if entry.human_token else 0,
             self._ask_times.get(entry.id, 0) if self._ask_count(entry) else 0,
+            self._urgent_time(entry),
             self._notify_time(entry),
         )
 
     def _unpinned_rank(self, entry: CatalogEntry) -> int:
-        """An open question, unlike a reply mark, outranks ongoing work.
-
-        Only placement changes: the running state still owns its glyph.
-        """
+        """Rank resting and active rows that are neither elevated nor pinned."""
         if entry.subagent:
-            return 7
+            return _RANK_SUBAGENT
         if entry.row.temporary:
-            return -1
-        if self._has_open_ask(entry):
-            return 1
+            return _RANK_TEMPORARY
         if entry.running:
-            return 2
+            return _RANK_RUNNING
         if entry.human_token or self._notify_time(entry):
-            return 1
+            return _RANK_UNREAD
         # Local calendar arithmetic, not elapsed 24-hour intervals across DST.
         if entry.row.mtime <= 0:
-            return 6
+            return _RANK_OLDER
         try:
             days = (self._today - date.fromtimestamp(entry.row.mtime)).days
         except (ValueError, OverflowError, OSError):
-            return 6
-        return 3 if days <= 0 else 4 if days == 1 else 5 if days < 7 else 6
+            return _RANK_OLDER
+        return (
+            _RANK_TODAY
+            if days <= 0
+            else _RANK_YESTERDAY if days == 1 else _RANK_WEEK if days < 7 else _RANK_OLDER
+        )
 
     def _section_key(self, entry: CatalogEntry) -> tuple[int, str]:
         rank = self._section_of(entry)
@@ -1144,25 +1207,28 @@ class SessionSidebar(Widget, can_focus=True):
         """Group on the entire list. Paging, keyboard movement and paint then agree."""
         pins = {session_id: index for index, session_id in enumerate(self._pins)}
 
-        def key(entry: CatalogEntry) -> tuple[int, str, int, str, bool, float, str]:
+        def key(entry: CatalogEntry) -> tuple[int, str, int, str, int, float, str]:
             section = self._group_key(entry)
             rank = section[0]
-            # Keep each tag together. Inside Unread, questions precede even a
-            # newer reply; the count itself must not reorder a partial answer.
-            group = (*section, rank == 1 and not self._has_open_ask(entry))
-            if rank == 0:
-                return *group, pins[entry.id], entry.id
-            if rank == 1:
-                at = self._attention_time(entry) or 1000 * (
-                    entry.row.last_user_at or entry.row.created_at or 0
-                )
-                return *group, -at, entry.id
-            if rank == 2:
-                return *group, -(entry.row.last_user_at or entry.row.created_at or 0), entry.id
-            if 3 <= rank <= 6:
-                return *group, -entry.row.mtime, entry.id
+            if rank == _RANK_NEEDS_YOU:
+                lane = self._needs_you_lane(entry)
+                lane_order = lane if lane is not None else 99
+                event_ms = self._needs_you_time(entry, lane_order)
+                return *section, lane_order, -event_ms, entry.id
+            if rank == _RANK_PINNED:
+                return *section, 0, pins[entry.id], entry.id
+            if rank == _RANK_UNREAD:
+                at = max(
+                    entry.human_at_ms if entry.human_token else 0,
+                    self._notify_time(entry),
+                ) or 1000 * (entry.row.last_user_at or entry.row.created_at or 0)
+                return *section, 0, -at, entry.id
+            if rank == _RANK_RUNNING:
+                return *section, 0, -(entry.row.last_user_at or entry.row.created_at or 0), entry.id
+            if _RANK_TODAY <= rank <= _RANK_OLDER:
+                return *section, 0, -entry.row.mtime, entry.id
             # Preserve existing ordering of the two special populations.
-            return *group, 0, ""
+            return *section, 0, 0.0, ""
 
         return tuple(sorted((entry.for_sidebar() for entry in ranked), key=key))
 
@@ -1220,19 +1286,24 @@ class SessionSidebar(Widget, can_focus=True):
             # opposite of what it says. A note about a section has to sit
             # inside it.
             last_pinned = -1
+            last_before_pinned = -1
             for index, (_kind, entry) in enumerate(rows):
-                if entry is not None and self._section_of(entry) == 0:
+                if entry is None:
+                    continue
+                entry_rank = self._section_of(entry)
+                if entry_rank == _RANK_PINNED:
                     last_pinned = index
-            # NO PINNED ENTRY ON THIS PAGE ⇒ the note goes where the `★ Pinned`
-            # heading would have been: the TOP of the window. The fallback used to
-            # be ``len(rows)``, which put it under whatever section happened to be
-            # last — under the peer rows' device, in the frame that filed this
-            # (design round 1, D10), where "+2 more pinned — scroll" reads as a
-            # claim about that device. That is the exact failure the comment above
-            # says this rule exists to prevent, reached by a new route: the peer
-            # sections are three chrome lines per device, so they are what can
-            # push the whole pinned tier off a full-height frame.
-            insert_at = last_pinned + 1 if last_pinned >= 0 else 0
+                elif entry_rank < _RANK_PINNED:
+                    last_before_pinned = index
+            # NO PINNED ENTRY ON THIS PAGE ⇒ place the note right where the
+            # `★ Pinned` heading would begin (after any visible `Temporary` or
+            # `Needs you` section, or at the top of the window when none sits
+            # above it). Never place it under a later section at the bottom.
+            insert_at = (
+                last_pinned + 1
+                if last_pinned >= 0
+                else (last_before_pinned + 1 if last_before_pinned >= 0 else 0)
+            )
             rows.insert(insert_at, ("note:pinned-overflow", None))
         return tuple(rows)
 
@@ -1318,11 +1389,23 @@ class SessionSidebar(Widget, can_focus=True):
             self.set_entries(self._ranked_entries)
         self.refresh()
 
-    def set_attention_times(self, asks: dict[str, int], notifications: dict[str, int]) -> None:
+    def set_attention_times(
+        self,
+        asks: dict[str, int],
+        notifications: dict[str, int],
+        urgent: dict[str, int] | None = None,
+    ) -> None:
         """Only called on the fleet-index cadence; no per-row lookups on paint."""
-        if (asks, notifications) == (self._ask_times, self._notify_times):
+        urgent_times = urgent if urgent is not None else {}
+        if (asks, notifications, urgent_times) == (
+            self._ask_times,
+            self._notify_times,
+            self._urgent_times,
+        ):
             return
-        self._ask_times, self._notify_times = asks, notifications
+        self._ask_times = asks
+        self._notify_times = notifications
+        self._urgent_times = urgent_times
         if self._ranked_entries:
             self.set_entries(self._ranked_entries)
         self.refresh()
@@ -1705,6 +1788,7 @@ class SessionSidebar(Widget, can_focus=True):
             self._hub_total,
             self._hub_hover,
             self._notifications_total,
+            tuple(sorted(self._urgent_times.items())),
         )
 
     def refresh(
@@ -2822,6 +2906,22 @@ class SessionSidebar(Widget, can_focus=True):
                     style=theme_mod.semantic_color("muted"),
                 )
                 continue
+            if kind == "header:needs_you":
+                count = sum(1 for row in self.entries if self._section_of(row) == _RANK_NEEDS_YOU)
+                label = _t_ss(_ss.section_needs_you())
+                suffix = f" · {count}"
+                suffix_cells = cell_len(suffix)
+                if width <= suffix_cells:
+                    result.append(
+                        truncate_cells(suffix.lstrip(), width).ljust(width),
+                        style=theme_mod.semantic_color("muted"),
+                    )
+                else:
+                    shown_label = truncate_cells(label, width - suffix_cells)
+                    pad = max(0, width - cell_len(shown_label) - suffix_cells)
+                    result.append(shown_label, style=theme_mod.semantic_color("fg"))
+                    result.append(suffix + (" " * pad), style=theme_mod.semantic_color("muted"))
+                continue
             if kind.startswith("header:"):
                 # The section names, and nothing else: sections are built
                 # from rows and named by `_SECTION_NAMES` alone, so the kind IS
@@ -2966,6 +3066,11 @@ class SessionSidebar(Widget, can_focus=True):
             mark, ink = row_state_mark(entry.row, self._frame)
             special = self._special_mark(entry)
             asking = self._asking_mark(entry)
+            has_urgent = self._urgent_time(entry) > 0
+            error_completion = (
+                entry.shows_completion_mark
+                and (entry.human_kind or entry.completion_kind) == "error"
+            )
             if special is not None:
                 # A subagent row has no live state to displace; see
                 # `_special_mark`.
@@ -2979,6 +3084,10 @@ class SessionSidebar(Widget, can_focus=True):
                 mark, ink = SPINNER_FRAMES[self._frame % len(SPINNER_FRAMES)], "accent"
             elif asking is not None:
                 mark, ink = asking
+            elif (
+                has_urgent and not entry.running and not entry.row.pending and not error_completion
+            ):
+                mark, ink = HIGH_NOTIFY_MARKER, "chip-warning"
             elif entry.shows_completion_mark and entry.row.background_work:
                 # The completion mark stands aside for the work (next branch),
                 # but the ladder ranks `attached` above the `⇉` rung, so an
@@ -3028,22 +3137,37 @@ class SessionSidebar(Widget, can_focus=True):
             age_cells = cell_len(age)
             # Supplementary marks never borrow the state cell (also patched
             # in place by the spinner). Reserve space before cropping the title.
-            ask = f" {count}{ASK_MARKER}" if count and not inline_count else ""
-            if entry.row.is_remote and self._has_open_ask(entry) and mark != ASK_MARKER:
-                ask = f" {ASK_MARKER}"
+            ask_count_prefix = f" {count}" if count and not inline_count else ""
+            ask_glyph_trail = (
+                ASK_MARKER
+                if (count and not inline_count)
+                or (entry.row.is_remote and self._has_open_ask(entry) and mark != ASK_MARKER)
+                else ""
+            )
+            ask = (
+                f"{ask_count_prefix}{ask_glyph_trail}"
+                if ask_count_prefix
+                else (f" {ask_glyph_trail}" if ask_glyph_trail else "")
+            )
+            urgent_trail = (
+                f" {HIGH_NOTIFY_MARKER}" if has_urgent and mark != HIGH_NOTIFY_MARKER else ""
+            )
             failure_visible = mark == COMPLETION_MARKERS["error"][0]
             dot = (
                 " •"
-                if (entry.human_token and not failure_visible) or self._notify_time(entry)
+                if (entry.human_token and not failure_visible)
+                or (self._notify_time(entry) and not has_urgent)
                 else ""
             )
-            title_width = max(
-                1,
-                width
-                - _ROW_PREFIX_CELLS
-                - (age_cells + 1 if age else 0)
-                - cell_len(inline_count + ask + dot),
-            )
+            suffix_cells = cell_len(inline_count + ask + urgent_trail + dot)
+            title_width = width - _ROW_PREFIX_CELLS - (age_cells + 1 if age else 0) - suffix_cells
+            # On narrow terminals inside `Needs you`, drop trailing age first
+            # before squeezing the title below 10 cells or shedding reason marks.
+            if age and self._section_of(entry) == _RANK_NEEDS_YOU and title_width < 10:
+                age = ""
+                age_cells = 0
+                title_width = width - _ROW_PREFIX_CELLS - suffix_cells
+            title_width = max(1, title_width)
             # A subagent row is identified by what it was delegated to do
             # ("label · role"), not by the session name the runtime generated
             # for it. `sub_title` already degrades to either half alone, and
@@ -3063,8 +3187,14 @@ class SessionSidebar(Widget, can_focus=True):
                 # to `sub_title` itself.
                 title = _strip_dangling_separator(title)
             line.append(title)
-            if ask:
-                line.append(ask, style=theme_mod.semantic_color("muted"))
+            if ask_glyph_trail:
+                if ask_count_prefix:
+                    line.append(ask_count_prefix, style=theme_mod.semantic_color("muted"))
+                else:
+                    line.append(" ")
+                line.append(ask_glyph_trail, style=theme_mod.semantic_color("chip-warning"))
+            if urgent_trail:
+                line.append(urgent_trail, style=theme_mod.semantic_color("chip-warning"))
             if dot:
                 line.append(dot, style=theme_mod.semantic_color("accent"))
             line.pad_right(max(0, width - line.cell_len - age_cells))

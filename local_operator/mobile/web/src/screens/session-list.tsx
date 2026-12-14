@@ -1,5 +1,17 @@
 import { confirmsRead, listReceipt } from "../lib/completion-receipt";
-import { sessionSections, unreadReply } from "../lib/session-sections";
+import {
+	isAckablePassiveUnread,
+	isDirectUnreadError,
+	isPassiveUnread,
+	isSessionAsking,
+	isSessionBlockingGate,
+	isSessionNeedsYou,
+	isSessionUrgentNotice,
+	isSessionWedged,
+	sessionSections,
+	sortNeedsYouRows,
+	unreadReply,
+} from "../lib/session-sections";
 import { contentDir } from "../lib/content-direction";
 import { useScrollCues } from "../lib/use-scroll-cues";
 import { usePriorityFit } from "../lib/use-priority-fit";
@@ -179,6 +191,7 @@ function SessionCard({
 	s,
 	home,
 	pinned,
+	elevated = false,
 	onLongPress,
 	ref,
 	temporaryLabel,
@@ -194,6 +207,9 @@ function SessionCard({
 	   never be mistaken for the fact that decides which section the row renders
 	   in. */
 	pinned: boolean;
+	/** True when this card is currently elevated inside the `Needs you` section
+	    so pinned rows keep a quiet inline ★ beside their title. */
+	elevated?: boolean;
 	/* A long-press opens the pin action sheet for this row. Passed in rather
 	   than handled here so the card stays a pure presentation of one summary and
 	   the gesture's timer lives with the screen that owns the sheet — and so the
@@ -261,13 +277,18 @@ function SessionCard({
 	const mirroredAskWord = s.pending_kind === "ask" && s.asks_open === undefined;
 	const pendingLabel =
 		s.pending_kind === "approval"
-			? messageRuntime.t("relay.asks.pending.kind_approval")
+			? messageRuntime.t("relay.chrome.row.approval")
 			: mirroredAskWord
-				? messageRuntime.t("relay.asks.pending.kind_question")
-				: null;
-	const decision = Boolean(s.needs_attention && pendingLabel);
+				? messageRuntime.t("relay.chrome.row.question")
+				: isSessionBlockingGate(s)
+					? messageRuntime.t("relay.chrome.row.question")
+					: null;
+	const decision = Boolean(isSessionBlockingGate(s) && pendingLabel);
+	const asking = isSessionAsking(s);
+	const urgent = isSessionUrgentNotice(s);
+	const wedged = isSessionWedged(s);
 	const unread = unreadReply(s);
-	const failed = Boolean(s.unseen && (s.human_unread?.kind ?? s.completion_kind) === "error");
+	const failed = isDirectUnreadError(s);
 	/* The delegated-work counts, normalised once, and the derived state the slot
 	   ladder and the chip both read.
 
@@ -295,14 +316,18 @@ function SessionCard({
 	const running = typeof s.subagents_running === "number" ? s.subagents_running : null;
 	const queued = typeof s.subagents_queued === "number" ? s.subagents_queued : null;
 	const children = (running ?? 0) + (queued ?? 0);
-	const delegating = !leaving && children >= 1;
+	const delegating = !leaving && !wedged && children >= 1;
 	// A job or wait keeps a non-streaming row busy even in groups without a
-	// Running heading. Gates and children already have more specific marks.
-	const working = s.streaming || Boolean((s.running || s.background_work) &&
-		!decision && !delegating && !leaving && !s.degraded && !s.ended);
-	// A visible failure already says more than a dot. Restore the dot if a
-	// decision or work occupies that slot, or a separate notify is unread.
-	const showDot = unread && (!failed || decision || working || (s.agent_unread_at_ms ?? 0) > 0);
+	// Running heading. Gates, wedged runtimes and children already have more specific marks.
+	const working = !wedged && (s.streaming || Boolean((s.running || s.background_work) &&
+		!decision && !delegating && !leaving && !s.degraded && !s.ended));
+	const visibleError = failed && !working;
+	const hasPassiveNotify = (s.agent_unread_at_ms ?? 0) > 0 && !urgent;
+	// A visible failure or urgent mark already says more than a dot. Restore the
+	// dot if a decision/work/failure owns the slot and an independent passive reply exists.
+	const showDot = unread && (!visibleError || decision || working || hasPassiveNotify) &&
+		(!urgent || Boolean(s.unseen && s.human_unread?.completion_token && s.human_unread.kind !== "error"));
+	const slotOccupiedByNeedsYou = decision || wedged || visibleError || asking || urgent;
 	/* The second line's cwd half, computed once so the D1 reservation below can
 	   test emptiness against exactly what is rendered. */
 	const cwd = s.cwd ?? ""; // Peer summaries don't publish a local path.
@@ -383,7 +408,7 @@ function SessionCard({
 				    no picture renders the slot exactly as before. */}
 				<AvatarWithStatus
 					avatar={avatar}
-					hasStatus={decision || working || failed || unread || delegating}
+					hasStatus={decision || working || visibleError || wedged || asking || urgent || unread || delegating}
 					status={
 					<span
 						className="flex size-3 shrink-0 items-center justify-center"
@@ -396,8 +421,10 @@ function SessionCard({
 							   loading wheel, not just the text sweep — the sweep alone
 							   was too subtle to catch at a glance. */
 							<Spinner />
-						) : failed ? (
+						) : visibleError ? (
 							<span className="text-danger">×</span>
+						) : asking || wedged || urgent ? (
+							<span className="inline-block size-1.5 rounded-full bg-warning" />
 						) : showDot && !delegating ? (
 							<span data-unread-dot="" className="inline-block size-1.5 rounded-full bg-accent" />
 						) : delegating ? (
@@ -436,17 +463,31 @@ function SessionCard({
 				>
 					{s.conversation_name || "untitled"}
 				</span>
-				{failed ? <span className="sr-only">{messageRuntime.t("relay.chrome.row.error")}</span> : null}
+				{elevated && pinned ? (
+					<span aria-hidden className="shrink-0 text-meta text-ink-dim">★</span>
+				) : null}
 				{decision && pendingLabel ? <span className="max-w-[40%] truncate text-meta text-danger">{pendingLabel}</span>
+					: wedged ? <span className="shrink-0 text-meta text-warning">{messageRuntime.t("relay.chrome.session.subtitle.not_answering")}</span>
+					: visibleError ? <span className="shrink-0 text-meta text-danger">{messageRuntime.t("relay.chrome.row.error")}</span>
 					: s.ended ? <span className="shrink-0 text-meta text-ink-dim">{messageRuntime.t("relay.chrome.session.subtitle.ended")}</span>
 					: s.degraded ? <span className="shrink-0 text-meta text-ink-dim">{messageRuntime.t("relay.chrome.session.subtitle.not_answering")}</span> : null}
-				{s.asks_open && s.asks_open > 0 ? <span role="img" className="shrink-0 text-meta tabular-nums text-ink-muted"
+				{urgent ? (
+					<span className="inline-flex shrink-0 items-center gap-1 text-meta text-warning">
+						<svg width="12" height="10" viewBox="0 0 12 10" fill="currentColor" aria-hidden="true">
+							<rect x="0" y="6" width="2.5" height="4" rx="0.75" />
+							<rect x="4.75" y="3" width="2.5" height="7" rx="0.75" />
+							<rect x="9.5" y="0" width="2.5" height="10" rx="0.75" />
+						</svg>
+						<span>{messageRuntime.t("relay.chrome.row.urgent")}</span>
+					</span>
+				) : null}
+				{s.asks_open && s.asks_open > 0 ? <span role="img" className="shrink-0 text-meta tabular-nums text-warning"
 					aria-label={messageRuntime.t("relay.asks.dock.waiting", { count: s.asks_open })}>{s.asks_open}?</span>
-					: s.pending_queued ? <span role="img" className="shrink-0 text-meta text-ink-muted"
+					: asking && s.pending_queued ? <span role="img" className="shrink-0 text-meta text-warning"
 						aria-label={messageRuntime.t("relay.asks.pending.kind_question")}>?</span> : null}
-				{/* Keep the state slot for a decision, error or live work. In that
-				    case the same small reply dot rides beside the title instead. */}
-				{showDot && (decision || working || failed || delegating) ?
+				{/* Keep the state slot for a decision, error, ask/urgent/wedged or live work.
+				    In that case the same small reply dot rides beside the title instead. */}
+				{showDot && (slotOccupiedByNeedsYou || working || delegating) ?
 					<span data-unread-dot="" aria-hidden className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
 				{unread ? <span className="sr-only">{messageRuntime.t("relay.chrome.list.section.unread")}</span> : null}
 				{/* The optimistic pin MARK remains observable while the daemon alone
@@ -944,7 +985,8 @@ export function SessionListScreen() {
 	   the STORE's: every pair is compared against the conversation's CURRENT
 	   completion inside one write, so a result that landed after the READ answers
 	   superseded and stays unread. */
-	const unreadCount = sessions.filter((session) => session.unseen).length;
+	const unreadCount = sessions.filter(isPassiveUnread).length;
+	const ackableUnreadCount = sessions.filter(isAckablePassiveUnread).length;
 	const [markingAll, setMarkingAll] = useState(false);
 	/* U11 (UX round 2): the count is derived from the painted pile, so in the one
 	   state where this screen has just said it could NOT read unread state, the
@@ -969,15 +1011,15 @@ export function SessionListScreen() {
 	   first unseen row appears (the entry animation needs the content present
 	   when 0fr becomes 1fr); only the exit is held. */
 	const [heldControl, setHeldControl] = useState(false);
-	const showMarkAll = unreadCount > 0 || heldControl;
+	const showMarkAll = ackableUnreadCount > 0 || heldControl;
 	useEffect(() => {
-		if (unreadCount > 0) {
+		if (ackableUnreadCount > 0) {
 			setHeldControl(true);
 			return;
 		}
 		const timer = setTimeout(() => setHeldControl(false), 220);
 		return () => clearTimeout(timer);
-	}, [unreadCount]);
+	}, [ackableUnreadCount]);
 	/* KEEP THE KEYBOARD WHERE THE GESTURE WAS (UX round 1, U3). The control
 	   unmounts when the pile clears, and a focused element removed from the DOM
 	   drops focus to `<body>`, so the next Tab restarts at the top of the
@@ -1032,9 +1074,9 @@ export function SessionListScreen() {
 			/* The read answered for real, so the number is verified again (U11) and
 			   the control may state it. */
 			setCountUnverified(false);
-			// Preserve the scope of the broad filter, but freeze each rendered
-			// reply before the badge read can introduce a newer result.
-			const listed = new Map(rows.filter(s => s.unseen).map(s => [s.session_id, s]));
+			// Scope bulk Mark all read strictly to passive Unread completions
+			// (never clearing unread errors or other Needs-you rows).
+			const listed = new Map(rows.filter(isAckablePassiveUnread).map(s => [s.session_id, s]));
 			const observed = new Map((badge.conversations ?? []).map(head => [head.session_id, head]));
 			const items = [];
 			for (const [id, head] of observed) {
@@ -1078,8 +1120,8 @@ export function SessionListScreen() {
 	};
 	const visible = rows.filter((session) =>
 		`${session.conversation_name} ${session.session_id} ${session.cwd}`.toLowerCase().includes(query.toLowerCase()) &&
-		(filter === "all" || (filter === "unread" ? session.unseen : filter === "needs" ?
-			(session.needs_attention || (session.asks_open ?? 0) > 0) : session.tags?.some(tag => tag.id === filter))),
+		(filter === "all" || (filter === "unread" ? isPassiveUnread(session) : filter === "needs" ?
+			isSessionNeedsYou(session) : session.tags?.some(tag => tag.id === filter))),
 	);
 	/* Only confirmed pins affect placement. An optimistic mark changes the
 	   affordance, never the reader's scroll position. */
@@ -1089,9 +1131,11 @@ export function SessionListScreen() {
 	   the split is the identity and the group never renders. */
 	const temporaryEnabled = temporaryChatsEnabled(capabilities);
 	const { normal: ordinary, temporary: temporaryRows } = partitionTemporary(visible, temporaryEnabled);
-	const pinned = ordinary.filter((session) => session.pinned)
+	const needsYou = sortNeedsYouRows(ordinary.filter(isSessionNeedsYou));
+	const pinned = ordinary
+		.filter((session) => session.pinned && !isSessionNeedsYou(session))
 		.sort((a, b) => (a.pin_order ?? Infinity) - (b.pin_order ?? Infinity));
-	const rest = ordinary.filter((session) => !session.pinned);
+	const rest = ordinary.filter((session) => !session.pinned && !isSessionNeedsYou(session));
 	const pinRow = pinTarget
 		? sessions.find((session) => session.session_id === pinTarget) ?? null
 		: null;
@@ -1330,13 +1374,14 @@ export function SessionListScreen() {
 			warning: label.warning,
 		};
 	};
-	const renderCard = (s: SessionSummary) => (
+	const renderCard = (s: SessionSummary, elevated = false) => (
 		<div key={s.session_id} className="relative flex items-center">
 		<SessionCard
 			s={s}
 			home={home}
 			temporaryLabel={temporaryEnabled ? temporaryLabelFor(s) : undefined}
 			pinned={renderedPin(s)}
+			elevated={elevated}
 			onLongPress={() => {
 				setPinTarget(s.session_id);
 				/* Opening a sheet clears the last refusal AND its text: they belonged
@@ -1465,7 +1510,7 @@ export function SessionListScreen() {
 		tags.some(tag => tag.id === filter) ? filter : null,
 	);
 	const visibleTags = tags.filter(tag => tagFit.visible.includes(tag.id));
-	const needsCount = sessions.filter(row => row.needs_attention || (row.asks_open ?? 0) > 0).length;
+	const needsCount = sessions.filter(isSessionNeedsYou).length;
 	const sectionClass = "sticky top-0 z-10 truncate bg-canvas px-4 pt-4 pb-1 text-meta font-medium text-ink-dim";
 	return (
 		<div className="relative mx-auto flex h-dvh w-full max-w-[var(--lo-column-max,28rem)] flex-col">
@@ -1548,12 +1593,22 @@ export function SessionListScreen() {
 								<span aria-hidden className={cn("shrink-0 transition-transform", temporaryGroupIsOpen && "rotate-90")}>▸</span>
 							</button>
 						</h2>
-						{temporaryGroupIsOpen ? temporaryRows.map(renderCard) : null}
+						{temporaryGroupIsOpen ? temporaryRows.map((s) => renderCard(s)) : null}
 					</section> : null}
-					{pinned.length > 0 ? <section><h2 className={sectionClass}>{messageRuntime.t("relay.chrome.list.section.pinned")}</h2>{pinned.map(renderCard)}</section> : null}
-					{showGroups ? groups.map(group => <section key={group.key}><h2 className={sectionClass}>{group.label}</h2>{group.rows.map(renderCard)}</section>) :
+					{needsYou.length > 0 ? (
+						<section data-section="needs_you">
+							<h2 className="sticky top-0 z-10 flex items-baseline justify-between gap-2 bg-canvas px-4 pt-4 pb-1 text-meta font-medium text-ink-muted">
+								<span className="min-w-0 truncate">{messageRuntime.t("relay.chrome.list.section.needs_you")}</span>
+								{" "}
+								<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-dim">{needsYou.length}</span>
+							</h2>
+							{needsYou.map((s) => renderCard(s, true))}
+						</section>
+					) : null}
+					{pinned.length > 0 ? <section data-section="pinned"><h2 className={sectionClass}>{messageRuntime.t("relay.chrome.list.section.pinned")}</h2>{pinned.map((s) => renderCard(s))}</section> : null}
+					{showGroups ? groups.map(group => <section key={group.key}><h2 className={sectionClass}>{group.label}</h2>{group.rows.map((s) => renderCard(s))}</section>) :
 						sessionSections(rest).map(({ key, label, rows: sectionRows }) =>
-							<section key={key} data-section={key}><h2 className={sectionClass}>{messageRuntime.t(label)}</h2>{sectionRows.map(renderCard)}</section>)}
+							<section key={key} data-section={key}><h2 className={sectionClass}>{messageRuntime.t(label)}</h2>{sectionRows.map((s) => renderCard(s))}</section>)}
 					{visible.length === 0 ? <div className="px-4 py-8 text-center text-body-sm text-ink-dim"><p>{query ? messageRuntime.t("relay.chrome.list.no_matches") : messageRuntime.t("relay.chrome.list.filter_empty")}</p>
 						{query ? <button type="button" className="min-h-11 px-3 text-ink-muted" onClick={() => setQuery("")}>{messageRuntime.t("relay.chrome.list.clear_search")}</button> : null}</div> : null}
 				</>}

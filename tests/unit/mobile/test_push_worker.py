@@ -2348,3 +2348,306 @@ def test_no_registry_means_every_device_wants_everything(harness: Harness) -> No
     harness.publish("plain", kind="error")
     harness.worker.tick()
     assert [body["kind"] for _key, body in harness.plane.calls] == ["error"]
+
+
+def test_notification_cursor_upgrade_preserves_attention_cursors_without_replaying_backlog(
+    tmp_path: Path,
+) -> None:
+    """An existing state file missing notification_cursor seeds from high_water()
+    without re-baselining publication_cursor/supersede_cursor/attention_sequence."""
+    import json
+
+    from local_operator.notifications.store import NotificationStore
+
+    h = Harness(tmp_path)
+    notif = NotificationStore(h.root)
+    old_item = notif.notify(
+        session_id="aaaabbbbcccc",
+        title="Historical alert",
+        body_md="Old backlog",
+        priority="high",
+    )
+    # Write a legacy state file lacking notification_cursor while keeping an
+    # unpushed attention.db completion after publication_cursor.
+    tok = h.publish("pending-before-upgrade", kind="complete")
+    assert tok
+    legacy_state = {
+        "publication_cursor": 0,
+        "supersede_cursor": 0,
+        "attention_sequence": 7,
+        "enabled_at": 100.0,
+        "digest_window": None,
+    }
+    state_path(h.root).write_text(json.dumps(legacy_state), encoding="utf-8")
+
+    restarted = h.restart()
+    restarted.tick()
+    # The pending attention.db completion was NOT lost by re-baselining,
+    # attention_sequence stayed 7, and the historical high-priority inbox item
+    # was NOT replayed.
+    assert [body["kind"] for _k, body in h.plane.calls] == ["complete"]
+    assert "urgency" not in h.plane.calls[0][1]
+    saved = h.cursor()
+    assert saved["attention_sequence"] == 7
+    assert saved["notification_cursor"] == old_item.seq
+
+    # A NEW high-priority item written after upgrade DOES push immediately.
+    fresh = notif.notify(
+        session_id="aaaabbbbcccc",
+        title="Fresh alert",
+        body_md="Act now",
+        priority="high",
+    )
+    restarted.tick()
+    assert len(h.plane.calls) == 2
+    key, body = h.plane.calls[-1]
+    assert body["kind"] == "urgent"
+    assert body["urgency"] == "high"
+    assert body["completion_token"] == f"notif:{fresh.item_id}:r1"
+    assert key == worker_module.notification_emit_key(fresh.item_id, 1)
+
+
+def test_high_priority_notifications_emit_gates_and_urgent_while_excluding_remote_and_normal(
+    harness: Harness,
+) -> None:
+    """gate:approval:*, gate:ask:*, and explicit agent notify(priority='high') emit
+    with urgency='high'; remote-*, team-bridge-*, and normal/low rows are excluded."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(harness.root)
+    sid = "111122223333"
+    # Baseline first so cursor starts at 0 before these items arrive
+    harness.worker.tick()
+    approval = notif.notify(
+        session_id=sid,
+        title="bash: rm -rf build",
+        body_md="Input required",
+        priority="high",
+        key="gate:approval:w1",
+        agent_budget=False,
+    )
+    ask = notif.notify(
+        session_id=sid,
+        title="Pick deployment region",
+        body_md="Input required",
+        priority="high",
+        key="gate:ask:w2",
+        agent_budget=False,
+    )
+    urgent = notif.notify(
+        session_id=sid,
+        title="Disk 98% full",
+        body_md="Partition /var almost exhausted",
+        priority="high",
+    )
+    # Excluded rows
+    notif.notify(
+        session_id=sid,
+        title="Normal notice",
+        body_md="FYI",
+        priority="normal",
+    )
+    notif.notify(
+        session_id=sid,
+        title="Remote alert",
+        body_md="Owned by peer",
+        priority="high",
+        key="remote-notice:peer1:sess1:n1",
+        agent_budget=False,
+    )
+    notif.notify(
+        session_id=sid,
+        title="Bridge alert",
+        body_md="Owned by Team Bridge",
+        priority="high",
+        key="team-bridge-hold:1",
+        agent_budget=False,
+    )
+
+    harness.worker.tick()
+    assert [
+        (b["kind"], b.get("urgency"), b["completion_token"]) for _k, b in harness.plane.calls
+    ] == [
+        ("approval", "high", f"notif:{approval.item_id}:r1"),
+        ("ask", "high", f"notif:{ask.item_id}:r1"),
+        ("urgent", "high", f"notif:{urgent.item_id}:r1"),
+    ]
+
+
+def test_keyed_urgent_notification_respects_30m_cooldown_while_gates_bypass(
+    harness: Harness,
+) -> None:
+    """Keyed watcher updates (revision > 1) obey the 30-min per-item cooldown."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(harness.root)
+    sid = "222233334444"
+    harness.worker.tick()
+
+    first = notif.notify(
+        session_id=sid,
+        title="Latency spike",
+        body_md="p99=1200ms",
+        priority="high",
+        key="watch:p99",
+    )
+    harness.worker.tick()
+    assert len(harness.plane.calls) == 1
+    assert harness.plane.calls[0][1]["completion_token"] == f"notif:{first.item_id}:r1"
+
+    # Revision 2 five minutes later is suppressed by cooldown
+    harness.clock.advance(300.0)
+    notif.notify(
+        session_id=sid,
+        title="Latency spike",
+        body_md="p99=1300ms",
+        priority="high",
+        key="watch:p99",
+    )
+    harness.worker.tick()
+    assert len(harness.plane.calls) == 1
+
+    # Distinct gate parks bypass cooldown even immediately
+    gate = notif.notify(
+        session_id=sid,
+        title="bash: restart",
+        body_md="Input required",
+        priority="high",
+        key="gate:approval:w99",
+        agent_budget=False,
+    )
+    harness.worker.tick()
+    assert len(harness.plane.calls) == 2
+    assert harness.plane.calls[-1][1]["completion_token"] == f"notif:{gate.item_id}:r1"
+
+    # Revision 3 after 30 min cooldown elapses emits again
+    harness.clock.advance(worker_module.NOTIFICATION_PUSH_COOLDOWN_S)
+    third = notif.notify(
+        session_id=sid,
+        title="Latency spike",
+        body_md="p99=2500ms",
+        priority="high",
+        key="watch:p99",
+    )
+    harness.worker.tick()
+    assert len(harness.plane.calls) == 3
+    assert harness.plane.calls[-1][1]["completion_token"] == f"notif:{third.item_id}:r3"
+
+
+def test_deferred_notification_cancels_when_read_dismissed_or_attending_gate(
+    harness: Harness,
+) -> None:
+    """Read/dismissed deferred inbox items emit nothing when presence lapses;
+    parked gates while attending the same session suppress immediately."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(harness.root)
+    sid = "333344445555"
+    harness.presence.attended = True
+    harness.worker.tick()
+
+    # Gate while attending that exact session on an active desk -> suppressed immediately
+    harness.viewing = sid
+    notif.notify(
+        session_id=sid,
+        title="bash: ls",
+        body_md="Input required",
+        priority="high",
+        key="gate:approval:w-attending",
+        agent_budget=False,
+    )
+    harness.worker.tick()
+    assert harness.plane.calls == []
+    assert harness.worker.pending() == 0
+
+    # Deferred gate dismissed before desk goes away -> cancelled before sending
+    harness.viewing = ""
+    gate = notif.notify(
+        session_id=sid,
+        title="bash: deploy",
+        body_md="Input required",
+        priority="high",
+        key="gate:approval:w-deferred",
+        agent_budget=False,
+    )
+    urgent = notif.notify(
+        session_id=sid,
+        title="Check metrics",
+        body_md="Error rate rose",
+        priority="high",
+    )
+    harness.worker.tick()
+    assert harness.plane.calls == []
+    assert harness.worker.pending() == 2
+
+    notif.apply("dismiss", ids=[(gate.item_id, gate.revision)])
+    notif.apply("read", ids=[(urgent.item_id, urgent.revision)])
+    harness.presence.attended = False
+    harness.worker.tick()
+    assert harness.plane.calls == []
+    assert harness.worker.pending() == 0
+
+
+def test_urgent_items_are_never_folded_into_baseline_digest_and_route_under_attention(
+    harness: Harness,
+) -> None:
+    """High-priority pushes (notifications.db, needs_user=True, kind='error') never
+    fold into a baseline digest, and notifications.db items ignore completions=False."""
+    from local_operator.notifications.store import NotificationStore
+
+    _devices_with(harness, {"completions": True, "attention": "away", "errors": True})
+    notif = NotificationStore(harness.root)
+    harness.worker.tick()
+
+    # 5 baseline completions (exceeds BURST_LIMIT=3 -> 1 baseline digest)
+    for i in range(worker_module.BURST_LIMIT + 2):
+        harness.publish(f"base-{i}", kind="complete")
+    # 1 error completion (urgency="high")
+    harness.publish("err-1", kind="error")
+    # 1 needs_user=True completion (wire kind="ask", urgency="high")
+    harness.store.publish(
+        "session/ask-end",
+        str(uuid.uuid4()),
+        "a-1",
+        "complete",
+        needs_user=True,
+    )
+    # 1 high-priority inbox notification (wire kind="urgent", urgency="high")
+    notif.notify(
+        session_id="444455556666",
+        title="Urgent ping",
+        body_md="Look now",
+        priority="high",
+    )
+
+    harness.worker.tick()
+    emitted = [(b["type"], b.get("kind"), b.get("urgency")) for _k, b in harness.plane.calls]
+    assert ("completion", "urgent", "high") in emitted
+    assert ("completion", "error", "high") in emitted
+    assert ("completion", "ask", "high") in emitted
+    assert ("digest", None, None) in emitted
+    assert len(emitted) == 4
+
+    # Turning completions OFF still routes notifications.db items under attention
+    h2_calls_before = len(harness.plane.calls)
+    _devices_with(harness, {"completions": False, "attention": "away"})
+    notif.notify(
+        session_id="444455556666",
+        title="Still reaches phone",
+        body_md="Completions off",
+        priority="high",
+    )
+    harness.worker.tick()
+    assert len(harness.plane.calls) == h2_calls_before + 1
+    assert harness.plane.calls[-1][1]["kind"] == "urgent"
+
+    # Turning attention="never" suppresses them
+    _devices_with(harness, {"completions": True, "attention": "never"})
+    notif.notify(
+        session_id="444455556666",
+        title="Muted by attention=never",
+        body_md="Silent",
+        priority="high",
+    )
+    harness.worker.tick()
+    assert len(harness.plane.calls) == h2_calls_before + 1

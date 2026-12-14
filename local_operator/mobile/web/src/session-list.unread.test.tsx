@@ -93,7 +93,7 @@ describe("SessionCard attention ladder", () => {
 		render(<SessionListScreen />);
 		for (const name of ["Peer", "Busy"]) {
 			const card = cardByName(name);
-			expect(card.closest("[data-section]")?.getAttribute("data-section")).toBe("unread");
+			expect(card.closest("[data-section]")?.getAttribute("data-section")).toBe("needs_you");
 			expect(card.querySelector('[role="img"][aria-label="question"]')?.textContent).toBe("?");
 			expect(card.querySelector(".lo-pulse")).toBeNull();
 		}
@@ -117,8 +117,9 @@ describe("SessionCard attention ladder", () => {
 			// the partial answer must be observed even though no row moves.
 			await waitFor(() => expect(cardByName("Busy").querySelector('[role="img"]')?.textContent)
 				.toBe(count ? `${count}?` : undefined));
-			expect(sectionNames("unread")).toEqual(count ? ["Gate", "Busy", "Direct"] : ["Direct"]);
-			expect(sectionNames("running")).toEqual(count ? [] : ["Busy", "Gate"]);
+			expect(sectionNames("needs_you")).toEqual(count ? ["Gate", "Busy"] : ["Gate"]);
+			expect(sectionNames("unread")).toEqual(["Direct"]);
+			expect(sectionNames("running")).toEqual(count ? [] : ["Busy"]);
 			expect(document.activeElement).toBe(cardByName("Busy"));
 			expect(cardByName("Busy").querySelector(".lo-spinner")).toBeTruthy();
 			expect(cardByName("Busy").querySelector("[data-unread-dot]")).toBeNull();
@@ -141,7 +142,7 @@ describe("SessionCard attention ladder", () => {
 		];
 		render(<SessionListScreen />);
 		const card = cardByName("Beta");
-		expect(card.textContent).toContain("approval");
+		expect(card.textContent).toContain("Approval");
 		expect(card.querySelectorAll("[data-unread-dot]")).toHaveLength(1);
 
 		const marker = dot(card);
@@ -194,7 +195,7 @@ describe("SessionCard attention ladder", () => {
 		/* The spinner must NOT have taken the slot. */
 		expect(slot(card).querySelector(".lo-spinner")).toBeNull();
 		/* The decision word still renders on the right. */
-		expect(card.textContent).toContain("approval");
+		expect(card.textContent).toContain("Approval");
 		/* "Working" is still conveyed — by the title shimmer, which costs no
 		   geometry — so the row does not read as idle-but-blocked. */
 		let title = slot(card).nextElementSibling as HTMLElement;
@@ -334,16 +335,51 @@ describe("SessionCard attention ladder", () => {
 		];
 		render(<SessionListScreen />);
 		expect(screen.getAllByRole("heading", { level: 2 }).map(h => h.textContent)).toEqual([
-			"Pinned", "Unread", "Running", "Today", "Yesterday", "This week", "Older",
+			"Needs you 3", "Pinned", "Unread", "Running", "Today", "Yesterday", "This week", "Older",
 		]);
-		expect(sectionNames("unread")).toEqual(["Ask", "Notify", "Direct"]);
-		expect(sectionNames("running")).toEqual(["Decision", "Job"]);
+		expect(sectionNames("needs_you")).toEqual(["Decision", "Ask", "Second"]);
+		expect(sectionNames("pinned")).toEqual(["First"]);
+		expect(sectionNames("unread")).toEqual(["Notify", "Direct"]);
+		expect(sectionNames("running")).toEqual(["Job"]);
 		expect(sectionNames("today")).toEqual(["Wake"]);
 		expect(cardByName("Wake").querySelector("[data-unread-dot]")).toBeNull();
 		expect(cardByName("Second").querySelector(".lo-spinner")).toBeTruthy();
 		expect(cardByName("Second").querySelectorAll("[data-unread-dot]")).toHaveLength(1);
+		expect(cardByName("Second").textContent).toContain("★");
 		expect(screen.getAllByText("Second")).toHaveLength(1);
 		expect(cardByName("Second").compareDocumentPosition(cardByName("First")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	});
+
+	it("renders all 4 Needs-you lanes in order with distinct marks and unified filter chips", () => {
+		sessionList = [
+			summary({ session_id: "gate", conversation_name: "Approve me", needs_attention: true, pending_kind: "approval", last_user_at: 100 }),
+			summary({ session_id: "ask", conversation_name: "Answer me", asks_open: 2, ask_opened_at_ms: 200 }),
+			summary({ session_id: "urgent", conversation_name: "Alert me", agent_unread_at_ms: 300, agent_urgent_at_ms: 300, pinned: true }),
+			summary({ session_id: "wedged", conversation_name: "Stuck", live_state: "wedged", running: true, last_user_at: 400 }),
+			summary({ session_id: "err", conversation_name: "Failed", unseen: true, human_unread: { sequence: 1, completion_token: "e", anchor_id: "a", kind: "error", at_ms: 150 } }),
+			summary({ session_id: "err-busy", conversation_name: "Retrying", streaming: true, unseen: true, human_unread: { sequence: 1, completion_token: "eb", anchor_id: "a", kind: "error", at_ms: 500 } }),
+			summary({ session_id: "passive-pin", conversation_name: "Pinned Unread", pinned: true, unseen: true, human_unread: reply }),
+			summary({ session_id: "passive", conversation_name: "Passive", unseen: true, human_unread: reply }),
+		];
+		render(<SessionListScreen />);
+		expect(sectionNames("needs_you")).toEqual(["Approve me", "Answer me", "Alert me", "Stuck", "Failed"]);
+		expect(sectionNames("pinned")).toEqual(["Pinned Unread"]);
+		expect(sectionNames("unread")).toEqual(["Passive"]);
+		expect(sectionNames("running")).toEqual(["Retrying"]);
+
+		// Distinct Needs-you marks
+		expect(cardByName("Approve me").textContent).toContain("Approval");
+		expect(cardByName("Answer me").querySelector('[role="img"]')?.className).toContain("text-warning");
+		expect(cardByName("Alert me").querySelector("svg")).toBeTruthy();
+		expect(cardByName("Alert me").textContent).toContain("Urgent");
+		expect(cardByName("Alert me").textContent).toContain("★");
+		expect(cardByName("Stuck").textContent).toContain("Not answering");
+		expect(cardByName("Failed").textContent).toContain("Error");
+		expect(cardByName("Failed").querySelector(".text-danger")?.textContent).toBe("×");
+
+		// Unified filter chips
+		expect(screen.getByRole("button", { name: "Needs you · 5" })).toBeTruthy();
+		expect(screen.getByRole("button", { name: "Unread · 2" })).toBeTruthy();
 	});
 
 	it("keeps the reserved dot slot on an idle card", () => {

@@ -529,6 +529,11 @@ TAGGED_KINDS = frozenset({"exec"})
 #: is the only one that also reorders the list.
 NEEDS_YOU_MARKER = "!"
 
+#: The high-priority agent notify mark: U+25B4 (BLACK UP-POINTING SMALL
+#: TRIANGLE), single-cell (``cell_len == 1``, EAW=Neutral), painted in
+#: ``warning`` for unread ``notify(priority="high")`` rows in ``Needs you``.
+HIGH_NOTIFY_MARKER = "▴"
+
 #: A session with wakes armed. Dormant wakes (a stopped session) render the
 #: same glyph a step quieter rather than a different one: it is the same fact
 #: about the session, qualified.

@@ -156,10 +156,30 @@ TYPE_COMPLETION = "completion"
 TYPE_ATTENTION = "attention"
 TYPE_DIGEST = "digest"
 
-#: The kinds a completion emit may carry: the STORE's vocabulary (ADR §3.2).
-#: Deliberately not the composer's set — see the module docstring — and spelled
-#: once here so a caller cannot pass a kind the app has no rendering for.
-PUSH_KINDS = ("complete", "error", "interrupted", "closed", "retired")
+#: The kinds a completion emit may carry: the store's five outcomes plus the
+#: three high-priority Needs-you kinds (``approval``, ``ask``, ``urgent``).
+PUSH_KINDS = (
+    "complete",
+    "error",
+    "interrupted",
+    "closed",
+    "retired",
+    "approval",
+    "ask",
+    "urgent",
+)
+
+#: Optional urgency tier on visible single-conversation emits (``completion``).
+#: OMITTED on baseline completions so default payloads stay byte-identical for
+#: older servers and contract pins; set to :data:`URGENCY_HIGH` for Needs-you
+#: pushes (blocking gates, asks, urgent agent notices, errors).
+URGENCY_FIELD = "urgency"
+URGENCY_HIGH = "high"
+URGENCY_NORMAL = "normal"
+URGENCY_VALUES = (URGENCY_NORMAL, URGENCY_HIGH)
+
+#: Notification kinds emitted via :func:`notification_payload`.
+NOTIFICATION_PUSH_KINDS = ("approval", "ask", "urgent")
 
 #: The one machine→cloud emit route (ADR §3.2 #2 — there is no second
 #: spelling, and the ``devices`` report block rides this body rather than a call
@@ -203,6 +223,10 @@ SOUND_NONE = "none"
 #: one however the counters move (the S6 exit criterion: the attention key never
 #: collides with a completion key).
 ATTENTION_KEY_PREFIX = "attention-"
+
+#: Prefix for ``notifications.db`` idempotency keys, keeping them disjoint from
+#: completion and digest recipes before SHA-256 hashing.
+NOTIFICATION_KEY_PREFIX = "lo-push-v1:notification:"
 
 
 def completion_emit_key(completion_token: str, anchor_id: str, kind: str) -> str:
@@ -263,6 +287,17 @@ def attention_emit_key(sequence: int) -> str:
     :data:`ATTENTION_KEY_PREFIX`.
     """
     return f"{ATTENTION_KEY_PREFIX}{sequence}"
+
+
+def notification_emit_key(item_id: str, revision: int) -> str:
+    """Idempotency key for one ``notifications.db`` item revision.
+
+    ``sha256("lo-push-v1:notification:<item_id>:<revision>")`` — 64 lowercase
+    hex characters, disjoint from completion and digest recipes and within the
+    cloud's 128-char ``Idempotency-Key`` grammar.
+    """
+    recipe = f"{NOTIFICATION_KEY_PREFIX}{item_id}:{int(revision)}"
+    return hashlib.sha256(recipe.encode("utf-8")).hexdigest()
 
 
 def count_phrase(count: int) -> str:
@@ -380,57 +415,144 @@ def _bounded_alert_text(text: str, fallback: str) -> str:
     return f"{cut}{_ELLIPSIS}" if cut else _ELLIPSIS
 
 
+def _names_allowed() -> bool:
+    """Read ``display.notification_session_name``, failing closed on any error."""
+    try:
+        return _notify.session_names_in_notifications()
+    except Exception:  # noqa: BLE001 — fail closed so private text never leaks
+        return False
+
+
+def _private_body(kind: str) -> str:
+    """Privacy-safe house body when previews or session names are disabled."""
+    if kind == "urgent":
+        return _t(_k.body_urgent_private())
+    return BODIES.get(kind, _notify.BODY_COMPLETE)
+
+
+def _clean_detail(detail: str) -> str:
+    cleaned = scrub_banner_text(detail)
+    return sanitize_text(cleaned, len(cleaned))
+
+
+def _needs_you_body(kind: str, detail: str) -> str:
+    """Distinct previews-ON lock-screen body for high-priority Needs-you pushes.
+
+    Scrubs and deduplicates leading prefixes (e.g. if ``detail`` already begins
+    with ``Error:`` or ``Urgent:``) so the body never reads ``Error: Error: …``.
+    """
+    cleaned = _clean_detail(detail)
+    empty_builders = {
+        "approval": _k.body_approval_empty,
+        "ask": _k.body_ask_empty,
+        "urgent": _k.body_urgent_empty,
+        "error": _k.body_error_empty,
+    }
+    detail_builders = {
+        "approval": _k.body_approval_detail,
+        "ask": _k.body_ask_detail,
+        "urgent": _k.body_urgent_detail,
+        "error": _k.body_error_detail,
+    }
+    if not cleaned:
+        empty_fn = empty_builders.get(kind)
+        return _t(empty_fn()) if empty_fn is not None else _private_body(kind)
+    detail_fn = detail_builders.get(kind)
+    if detail_fn is None:
+        return cleaned
+    prefix = _t(detail_fn(detail="")).strip()
+    lowered = cleaned.lower()
+    if prefix and lowered.startswith(prefix.lower()):
+        return cleaned
+    stem = prefix.rstrip(":：").strip().lower()
+    if (
+        stem
+        and lowered.startswith(stem)
+        and len(cleaned) > len(stem)
+        and cleaned[len(stem)] in (":", "：", "-", "—", "–")
+    ):
+        return cleaned
+    return _t(detail_fn(detail=cleaned))
+
+
 def completion_alert(
-    kind: str, *, session_dir: Path | None = None, previews: bool = False
+    kind: str,
+    *,
+    session_dir: Path | None = None,
+    previews: bool = False,
+    detail: str = "",
+    session_name: str = "",
 ) -> dict[str, str]:
-    """The alert for one completion: the session's name over a preview of the turn.
+    """The alert for one single-conversation push: session name over preview or urgent detail.
 
     WHY THIS CHANGED (operator, 2026-11-14): "the notification should be more
     descriptive" — "It should say which session completed, with a preview of the
-    completed information similar to the UI notifications". The banner used to be
-    the fixed ``APP_NAME`` over ``<outcome> · N conversations need you``, which
-    told the user that something finished but never what.
-
-    THE TEXT IS THE DESKTOP'S OWN COMPOSITION, not a second formatter:
-    :func:`local_operator.notifications.compose` is what the desktop app and the
-    TUI already show, so the phone and the desktop say the same thing about the
-    same turn. That composer owns the sanitising, the per-kind body rules (a
-    snippet only for ``complete``, the failure line for ``error``, the house
-    sentence otherwise — ``closed`` included, which it renders through
-    ``BODIES``) and, crucially, the privacy rule.
+    completed information similar to the UI notifications". Needs-you kinds
+    (``approval``, ``ask``, ``urgent``, ``error``) carry distinct actionable
+    phrasing when both privacy switches allow previews, while baseline
+    ``complete`` keeps its calm summary with no urgent prefix.
 
     CONTENT LEAVES THE MACHINE ONLY WITH BOTH CONSENTS (module docstring;
     operator decision 2026-11-14). ``previews`` is the phones' half: the push
     worker passes ``True`` only when every live device resolves
     ``preferences.previews`` to true. It DEFAULTS FALSE so a caller that forgets
-    it sends the generic banner rather than a name. With ``previews`` false the
-    composer is never called and the transcript never read: the alert is
-    ``APP_NAME`` over the house sentence for the kind. With it true, compose
-    applies the desktop's half, ``display.notification_session_name`` (failing
-    closed), and gates the failure line of an ``error`` the same way. The text
-    then travels through Radient's cloud (``session_push_emits`` keeps it 14
-    days) and Apple's or Google's push service, scrubbed and clamped by
-    :func:`_bounded_alert_text`.
-
-    ``session_dir`` is the conversation's directory; ``None`` (or a directory
-    that cannot be read) degrades to compose's nameless fallback. The count is
-    deliberately NOT printed any more — it stays a payload field because the
-    wire requires it, but "N conversations need you" read as noise beside a
-    real preview. This reads the transcript, so it must run off the event loop
-    (the push worker's tick already does, via ``asyncio.to_thread``).
+    it sends the generic banner rather than a name. With ``previews`` false (or
+    ``display.notification_session_name`` off) the alert is ``APP_NAME`` over
+    the privacy-safe house sentence, with no name, snippet, detail or failure
+    text anywhere in the emit.
     """
-    house_body = BODIES.get(kind, _notify.BODY_COMPLETE)
+    house_body = _private_body(kind)
     if not previews:
         return {
             ALERT_TITLE_FIELD: _bounded_alert_text(APP_NAME, APP_NAME),
             ALERT_BODY_FIELD: _bounded_alert_text(house_body, house_body),
+        }
+    if kind in ("approval", "ask", "urgent", "error"):
+        if not _names_allowed():
+            return {
+                ALERT_TITLE_FIELD: _bounded_alert_text(APP_NAME, APP_NAME),
+                ALERT_BODY_FIELD: _bounded_alert_text(house_body, house_body),
+            }
+        try:
+            from local_operator import notifications
+
+            compose_kind = "ask" if kind == "urgent" else kind
+            composed = notifications.compose(
+                compose_kind,  # type: ignore[arg-type]
+                session_dir=session_dir,
+                session_name=session_name,
+            )
+            title = composed.title if composed.title_is_session_name else APP_NAME
+            detail_text = detail
+            if not detail_text and kind == "error" and composed.body_is_failure:
+                detail_text = composed.body
+            elif not detail_text and kind == "ask" and session_dir is not None:
+                # A turn ending on a non-blocking ask (needs_user=True) can
+                # carry its assistant question snippet when previews are on.
+                snippet_composed = notifications.compose(
+                    "complete", session_dir=session_dir, session_name=session_name
+                )
+                if snippet_composed.body_is_snippet:
+                    detail_text = snippet_composed.body
+            body = _needs_you_body(kind, detail_text)
+        except (
+            Exception
+        ):  # noqa: BLE001 — compose promises not to raise; a push still must not fail
+            title, body = APP_NAME, house_body
+        return {
+            ALERT_TITLE_FIELD: _bounded_alert_text(title, APP_NAME),
+            ALERT_BODY_FIELD: _bounded_alert_text(body, house_body),
         }
     try:
         # Through the PACKAGE, as ``notification_payload`` does, so a test or a
         # wrapper that patches ``notifications.compose`` patches this path too.
         from local_operator import notifications
 
-        composed = notifications.compose(kind, session_dir=session_dir)  # type: ignore[arg-type]
+        composed = notifications.compose(
+            kind,  # type: ignore[arg-type]
+            session_dir=session_dir,
+            session_name=session_name,
+        )
         title, body = composed.title, composed.body
     except Exception:  # noqa: BLE001 — compose promises not to raise; a push still must not fail
         title, body = APP_NAME, house_body
@@ -537,6 +659,9 @@ def completion_payload(
     sound_custom: str | None = None,
     session_dir: Path | None = None,
     previews: bool = False,
+    urgency: str | None = None,
+    detail: str = "",
+    session_name: str = "",
 ) -> dict[str, Any]:
     """One completion emit's payload — the ``data`` object of ADR §3.2 #2.
 
@@ -547,10 +672,9 @@ def completion_payload(
     the cloud. ``count`` is the machine's unread count at composition time, the
     one aggregate the ADR discloses on purpose.
 
-    ``kind`` is validated against the store's vocabulary rather than passed
-    through: the composer's set is missing ``closed``, so an unvalidated
-    pass-through would let a caller emit an outcome the app cannot render — and
-    the failure would be a notification that silently says nothing.
+    ``kind`` is validated against :data:`PUSH_KINDS`. ``urgency`` is optional
+    and OMITTED on baseline completions so default payloads stay byte-identical
+    for contract pins; Needs-you pushes set ``urgency="high"``.
 
     ``sound`` is :func:`push_sound`'s answer, required rather than defaulted so a
     caller cannot forget the user's setting and silently send Soft pulse.
@@ -567,6 +691,8 @@ def completion_payload(
     """
     if kind not in PUSH_KINDS:
         raise ValueError(f"unknown completion kind: {kind!r}")
+    if urgency is not None and urgency not in URGENCY_VALUES:
+        raise ValueError(f"unknown push urgency: {urgency!r}")
     sound = _checked_sound(sound)
     payload: dict[str, Any] = {
         "v": PAYLOAD_VERSION,
@@ -577,12 +703,62 @@ def completion_payload(
         "kind": kind,
         "emit_id": emit_id,
         "count": wire_count(count),
-        ALERT_FIELD: completion_alert(kind, session_dir=session_dir, previews=previews),
+        ALERT_FIELD: completion_alert(
+            kind,
+            session_dir=session_dir,
+            previews=previews,
+            detail=detail,
+            session_name=session_name,
+        ),
         SOUND_FIELD: sound,
     }
+    if urgency is not None:
+        payload[URGENCY_FIELD] = urgency
     if sound_custom is not None:
         payload[SOUND_CUSTOM_FIELD] = _checked_sound_custom(sound_custom, sound)
     return payload
+
+
+def notification_payload(
+    *,
+    computer: str,
+    conversation: str,
+    item_id: str,
+    revision: int,
+    kind: str,
+    emit_id: str,
+    count: int | None,
+    sound: str,
+    sound_custom: str | None = None,
+    session_dir: Path | None = None,
+    session_name: str = "",
+    detail: str = "",
+    previews: bool = False,
+) -> dict[str, Any]:
+    """High-priority Needs-you push payload for a ``notifications.db`` item.
+
+    Reuses the ``completion`` wire shape with ``completion_token =
+    "notif:<item_id>:r<revision>"``, ``urgency = "high"``, and
+    ``kind in ("approval", "ask", "urgent")`` so taps deep-link to the owning
+    conversation while APNs/FCM deliver it on the high-priority channel.
+    """
+    if kind not in NOTIFICATION_PUSH_KINDS:
+        raise ValueError(f"unknown notification push kind: {kind!r}")
+    return completion_payload(
+        computer=computer,
+        conversation=conversation,
+        completion_token=f"notif:{item_id}:r{int(revision)}",
+        kind=kind,
+        emit_id=emit_id,
+        count=count,
+        sound=sound,
+        sound_custom=sound_custom,
+        session_dir=session_dir,
+        session_name=session_name,
+        detail=detail,
+        previews=previews,
+        urgency=URGENCY_HIGH,
+    )
 
 
 def attention_payload(

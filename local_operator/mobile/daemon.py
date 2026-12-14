@@ -774,6 +774,27 @@ class SessionEntry:
         return self._req_seq
 
 
+def _live_state_of(entry: SessionEntry | None, *, provisional: bool = False) -> str:
+    """Resolve the catalogue ``live_state`` token for a local session entry."""
+    if entry is not None:
+        record = entry.record
+        # The catalogue's own mapping, so the two surfaces cannot disagree about
+        # what a record means. ``wedged`` first: a stopped owner outranks the
+        # busy flag, which may be a stale True from before the beat went quiet.
+        heartbeat = float(getattr(record, "heartbeat_at", 0.0) or 0.0)
+        if heartbeat > 0.0 and time.time() - heartbeat > registry.HEARTBEAT_TIMEOUT_S:
+            return "wedged"
+        if getattr(record, "busy", False):
+            return "busy"
+        if not getattr(record, "detached", False):
+            return "attached"
+        return "idle"
+    if provisional:
+        # The phone-woken window: ranked as the live idle row it is becoming.
+        return "idle"
+    return ""
+
+
 def _rank_row(
     session_id: str,
     *,
@@ -851,26 +872,10 @@ def _rank_row(
     from local_operator.resume import SessionRow
     from local_operator.session.catalog import entry_for
 
-    live_state = ""
-    pending: str | None = None
-    if entry is not None:
-        record = entry.record
-        # The catalogue's own mapping, so the two surfaces cannot disagree about
-        # what a record means. ``wedged`` first: a stopped owner outranks the
-        # busy flag, which may be a stale True from before the beat went quiet.
-        heartbeat = float(getattr(record, "heartbeat_at", 0.0) or 0.0)
-        if heartbeat > 0.0 and time.time() - heartbeat > registry.HEARTBEAT_TIMEOUT_S:
-            live_state = "wedged"
-        elif getattr(record, "busy", False):
-            live_state = "busy"
-        elif not getattr(record, "detached", False):
-            live_state = "attached"
-        else:
-            live_state = "idle"
-        pending = getattr(record, "pending", None) or None
-    if entry is None and provisional:
-        # The phone-woken window: ranked as the live idle row it is becoming.
-        live_state = "idle"
+    live_state = _live_state_of(entry, provisional=provisional)
+    pending: str | None = (
+        getattr(entry.record, "pending", None) or None if entry is not None else None
+    )
     if pending is None and pending_kind:
         # The record has not carried the gate yet (the live projection saw it
         # first). Same vocabulary the catalogue ranks on, so the row is ranked
@@ -1938,6 +1943,8 @@ class SessionTable:
             )
             mtime = row.mtime if row else entry.record.started_at if entry else 0
             background = _advertisable_background(entry)
+            provisional = session_id in self.provisional_active
+            live_state = _live_state_of(entry, provisional=provisional)
             rank, is_active, running = _rank_row(
                 session_id,
                 entry=entry,
@@ -1950,7 +1957,7 @@ class SessionTable:
                 # accepted but has not yet seen register a record. Ranking it as a
                 # live row is what makes it land in Active at once instead of
                 # flashing under Previous until the runtime publishes.
-                provisional=session_id in self.provisional_active,
+                provisional=provisional,
             )
             ranks[session_id] = (rank, is_active)
             out.append(
@@ -2043,6 +2050,9 @@ class SessionTable:
                     ),
                     "ended": ended,
                     "degraded": degraded,
+                    # Additive local liveness state (matching remote summaries)
+                    # so Relay Web and Mobile App detect wedged local sessions.
+                    "live_state": live_state,
                     # WHO opened this conversation, when an agent did — the
                     # frozen three-key object the desktop wire publishes
                     # (``resume.OPENED_BY_KEYS``), or None on every ordinary
@@ -3422,13 +3432,15 @@ def _notifications_block(
             # Enrich the frame's copies, not the cached list or badge aggregate.
             # A lost notification decoration cannot suppress a valid badge.
             try:
-                counts, opened, notified = inbox.session_attention(root, asks)
+                counts, opened, notified, urgent = inbox.session_attention_with_urgent(root, asks)
                 for row in sessions:
                     if row.get("locality") == "remote":
                         continue
                     sid = row["session_id"]
                     if sid in notified:
                         row["agent_unread_at_ms"] = notified[sid]
+                    if sid in urgent:
+                        row["agent_urgent_at_ms"] = urgent[sid]
                     if sid in unreadable:
                         continue
                     if status_only and sid in status_only and "asks_open" in row:
