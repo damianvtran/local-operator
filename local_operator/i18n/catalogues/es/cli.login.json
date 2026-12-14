@@ -2,7 +2,7 @@
   "cli.login.unknown_provider": "Proveedor desconocido: {provider}. Ejecuta `lop login` para ver todos los proveedores compatibles o `lop login radient` para empezar.",
   "cli.login.no_interactive": "El proveedor “{provider}” no admite inicio de sesión interactivo. Define su clave de API en el entorno o ejecuta `lop login` para elegir otro proveedor.",
   "cli.login.failed_cta": "Error al iniciar sesión: {error}\nComprueba tus credenciales o tu conexión de red y vuelve a intentarlo con: lop login {provider}",
-  "cli.login.local_setup_failed_cta": "Error en la configuración local: {error}\nAsegúrate de que {label} esté en ejecución, verifica la URL y el puerto y vuelve a intentarlo con: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "Error en la configuración local de {label}: {error}\nVuelve a intentarlo con: lop login {provider}",
   "cli.login.unavailable_build": "Error: la compatibilidad de inicio de sesión con proveedores no está disponible en esta compilación. Reinstala con `lop-update` o `pip install -e '.[all]'` y vuelve a intentarlo.",
   "cli.login.non_chat_unchanged": "No se cambió nada — conecta un proveedor de chat con `lop login <provider>` o `lop config edit hosting <provider>`.",
   "cli.login.not_chat_hint": "Ejecuta `lop login radient` para conectar un proveedor de chat, o `lop config edit hosting <provider>`."
