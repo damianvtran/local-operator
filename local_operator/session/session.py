@@ -30563,6 +30563,7 @@ class Session:
         on_started: "Callable[[dict[str, Any]], None] | None" = None,
         label: str = "Verify completion",
         evidence: str | None = None,
+        artifact_manifest: str | None = None,
         typed_evidence: "VerifierEvidence | None" = None,
         reasoning_effort: str | None = None,
     ) -> "VerifierVerdict":
@@ -30615,6 +30616,7 @@ class Session:
         from local_operator.harness.verifier import (
             CANCEL_JOIN_S,
             COMMAND_BUDGET_REFUSAL,
+            MAX_EVIDENCE_WITH_MANIFEST_CHARS,
             REQUEST_BUDGET_REFUSAL,
             VERIFIER_ROLE,
             VerdictStatus,
@@ -30639,7 +30641,9 @@ class Session:
         # must not make a prior check's inspections available to a fresh child.
         if typed_evidence is not None:
             typed_evidence = VerifierEvidence(
-                typed_evidence.items, typed_evidence.required_modalities
+                typed_evidence.items,
+                typed_evidence.required_modalities,
+                allow_minor_unverified=typed_evidence.allow_minor_unverified,
             )
         limits = limits or VerifierLimits()
         started = time.monotonic()
@@ -30790,15 +30794,28 @@ class Session:
         if no_shell_sandbox:
             granted = granted - {"bash"}
         granted_tools = tuple(sorted(granted))
+        has_manifest = bool(artifact_manifest and artifact_manifest.strip())
         if evidence is None:
             # Read before launch, from this session's own context: the worker
             # is parked (the caller awaits the verdict), so the list is stable.
-            evidence = recent_tool_evidence(list(self._context.messages))
+            # When a deterministic Artifact Manifest is provided, keep the raw
+            # trailing tool-evidence slice compact (<= 2,000 chars) so Critic v2
+            # cold-write tokens stay lean.
+            if has_manifest:
+                evidence = recent_tool_evidence(
+                    list(self._context.messages),
+                    max_calls=4,
+                    per_call_chars=600,
+                    total_chars=MAX_EVIDENCE_WITH_MANIFEST_CHARS,
+                )
+            else:
+                evidence = recent_tool_evidence(list(self._context.messages))
         prompt = build_verifier_prompt(
             request=request,
             claim=claim,
             observation=observation,
             evidence=evidence,
+            artifact_manifest=artifact_manifest,
             target_tools=tuple(sorted(host_names)),
             # The SAME object ``counted_host_tools`` above takes its limit
             # from: the budget the child is told is the one enforced. A typed
@@ -30835,7 +30852,7 @@ class Session:
                     # keep inherit-child failover semantics (no launch pin).
                     pin_model=False,
                     agent=VERIFIER_ROLE,
-                    profile_override=verifier_profile(),
+                    profile_override=verifier_profile(typed=typed),
                     surface=surface,
                     announce=False,
                     # Internal verifier child has no TUI working line; omit the

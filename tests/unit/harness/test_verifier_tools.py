@@ -1,0 +1,182 @@
+"""Unit and real-path tests for ``local_operator.harness.verifier_tools``."""
+
+from __future__ import annotations
+
+import shutil
+import time
+from pathlib import Path
+
+import pytest
+from PIL import Image
+from pypdf import PdfWriter
+
+from local_operator.harness.types import ImageContent, TextContent, ToolContext
+from local_operator.harness.verifier import NOT_DISPATCHED_DETAIL, counted_host_tools
+from local_operator.harness.verifier_evidence import VerifierEvidence, assess_completion
+from local_operator.harness.verifier_tools import (
+    build_local_verifier_inspector,
+    obvious_write,
+)
+
+
+def _write_png(path: Path, size: tuple[int, int] = (320, 200)) -> None:
+    Image.new("RGB", size, (45, 130, 210)).save(path, format="PNG")
+
+
+def _write_pdf(path: Path, pages: int = 2) -> None:
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=612, height=792)
+    with path.open("wb") as handle:
+        writer.write(handle)
+
+
+def test_obvious_write_allows_reads_and_blocks_writes() -> None:
+    assert obvious_write("cat report.txt") is False
+    assert obvious_write("python3 -c \"open('a.xlsx','rb').read()\"") is False
+    assert obvious_write("awk '$3 > 5' data.csv") is False
+    assert obvious_write("git log -n 5 --oneline 2>&1") is False
+
+    assert obvious_write("echo hacked > report.txt") is True
+    assert obvious_write("soffice --headless --convert-to pdf deck.pptx") is True
+    assert obvious_write("rm -f temp.txt") is True
+    assert obvious_write("git push origin main") is True
+    assert obvious_write("python3 -c \"open('a.txt', 'w').write('x')\"") is True
+
+
+@pytest.mark.asyncio
+async def test_inspect_target_argument_validation_and_write_refusal(tmp_path: Path) -> None:
+    inspector = build_local_verifier_inspector(cwd=tmp_path)
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    # Zero modes or multiple mutually exclusive modes rejected without charging budget.
+    for bad_args in (
+        {},
+        {"command": "ls", "image_path": "a.png"},
+        {"command": "ls", "render_preview": "a.pdf"},
+        {"image_path": "a.png", "render_preview": "a.pdf"},
+        {"image_path": "a.png", "timeout_s": 5},
+        {"image_path": "a.png", "pages": [1]},
+        {"render_preview": "a.pdf", "timeout_s": 5},
+        {"command": "ls", "pages": [1]},
+        {"render_preview": "a.pdf", "pages": []},
+        {"render_preview": "a.pdf", "pages": [0]},
+        {"render_preview": "a.pdf", "pages": [True]},
+        {"render_preview": "a.pdf", "pages": [1, 2, 3, 4, 5]},
+        {"command": "ls", "unknown_arg": 1},
+        {"command": "   "},
+        {"command": "ls", "timeout_s": 0},
+        {"command": "ls", "timeout_s": 31},
+        {"command": "ls", "timeout_s": True},
+    ):
+        res = await inspector.execute("c-bad", bad_args, None, None, ctx)
+        assert res.is_error is True, bad_args
+        assert res.details and res.details.get(NOT_DISPATCHED_DETAIL) is True, bad_args
+
+    # Write-like command refused without charging budget and suggests render_preview.
+    refused = await inspector.execute(
+        "c-write", {"command": "soffice --headless --convert-to pdf deck.pptx"}, None, None, ctx
+    )
+    assert refused.is_error is True
+    assert refused.details and refused.details.get(NOT_DISPATCHED_DETAIL) is True
+    assert "render_preview" in refused.text
+
+    # Expired deadline returns not-dispatched error.
+    expired_tool = build_local_verifier_inspector(cwd=tmp_path, deadline=time.monotonic() - 1.0)
+    late = await expired_tool.execute("c-late", {"command": "ls"}, None, None, ctx)
+    assert late.is_error is True
+    assert late.details and late.details.get(NOT_DISPATCHED_DETAIL) is True
+
+
+@pytest.mark.asyncio
+async def test_inspect_target_command_image_and_render_preview_with_typed_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "metrics.txt").write_text("revenue=1250\n", encoding="utf-8")
+    _write_png(tmp_path / "chart.png", (640, 480))
+    _write_pdf(tmp_path / "deliverable.pdf", pages=2)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-verifier-secret-123")
+
+    evidence = VerifierEvidence(required_modalities=frozenset({"image"}))
+    inspector = build_local_verifier_inspector(
+        cwd=tmp_path,
+        excluded_env_names=frozenset({"OPENAI_API_KEY"}),
+        secrets=("sk-openai-verifier-secret-123",),
+    )
+    wrapped, used = counted_host_tools(
+        [inspector],
+        limit=3,
+        on_call=lambda _n: None,
+        on_exhausted=lambda: None,
+        on_result=evidence.record_result,
+    )
+    tool = wrapped[0]
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    # 1) Read-only shell command.
+    cmd_res = await tool.execute(
+        "c1",
+        {"command": "cat metrics.txt; printf 'API=%s' \"${OPENAI_API_KEY:-NONE}\""},
+        None,
+        None,
+        ctx,
+    )
+    assert cmd_res.is_error is False
+    assert used() == 1
+    assert "revenue=1250" in cmd_res.text
+    assert "API=NONE" in cmd_res.text
+    assert "sk-openai-verifier-secret-123" not in cmd_res.text
+    assert evidence.registry["inspection-1"].modality == "text"
+
+    # 2) Direct image_path inspection.
+    img_res = await tool.execute("c2", {"image_path": "chart.png"}, None, None, ctx)
+    assert img_res.is_error is False
+    assert used() == 2
+    assert any(isinstance(block, ImageContent) for block in img_res.content)
+    assert evidence.registry["inspection-2"].modality == "image"
+
+    # 3) render_preview on PDF (or PNG fallback if neither pdftoppm nor gs installed).
+    preview_target = (
+        "deliverable.pdf" if (shutil.which("pdftoppm") or shutil.which("gs")) else "chart.png"
+    )
+    preview_args = (
+        {"render_preview": preview_target, "pages": [1, 2]}
+        if preview_target.endswith(".pdf")
+        else {"render_preview": preview_target}
+    )
+    prev_res = await tool.execute("c3", preview_args, None, None, ctx)
+    assert prev_res.is_error is False, prev_res.text
+    assert used() == 3
+    text_blocks = [b for b in prev_res.content if isinstance(b, TextContent)]
+    image_blocks = [b for b in prev_res.content if isinstance(b, ImageContent)]
+    assert text_blocks and image_blocks
+    if preview_target.endswith(".pdf"):
+        assert len(image_blocks) == 2
+    # Registered image Evidence IDs can be cited directly in assess_completion.
+    image_ids = [ref for ref, item in evidence.registry.items() if item.modality == "image"]
+    assert len(image_ids) >= 2
+
+    import json
+
+    verdict_json = json.dumps(
+        {
+            "requirements": [
+                {
+                    "requirement": "metrics.txt has revenue=1250",
+                    "status": "MET",
+                    "modality": "text",
+                    "evidence_ids": ["inspection-1"],
+                    "findings": "Observed revenue=1250.",
+                },
+                {
+                    "requirement": "Visual deliverable renders cleanly",
+                    "status": "MET",
+                    "modality": "image",
+                    "evidence_ids": [image_ids[-1]],
+                    "findings": "Inspected rendered preview image.",
+                },
+            ]
+        }
+    )
+    status, findings = assess_completion(verdict_json, evidence)
+    assert status == "PASS", findings

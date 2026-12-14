@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -60,6 +61,11 @@ class VerifierEvidenceItem:
 class VerifierEvidence:
     items: tuple[VerifierEvidenceItem, ...] = ()
     required_modalities: frozenset[Modality] = frozenset()
+    # When true (Critic v2 mode), peripheral ``UNVERIFIED`` rows do not poison
+    # an otherwise verified check into ``INCONCLUSIVE`` as long as zero ``UNMET``
+    # rows exist, every ``MET`` row has valid citations, all required modalities
+    # are assessed, and at least one evidenced ``MET`` row is present.
+    allow_minor_unverified: bool = False
     # Only results actually delivered through this check's counted host tools
     # enter the registry. Mutable state is per verification, not global/session.
     _inspections: dict[str, VerifierEvidenceItem] = field(
@@ -228,8 +234,19 @@ def _quoted(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+_FENCED_BLOCK_RE = re.compile(r"```(?:json)?[ \t]*\r?\n?(.*?)```", re.DOTALL | re.IGNORECASE)
+#: Maximum brief leading or trailing prose tolerated around a single JSON object.
+_MAX_SURROUNDING_PROSE_CHARS = 300
+
+
 def _decode_assessment(text: str | None) -> CompletionAssessment:
     """Parse one answer or raise ``ValueError`` saying what was wrong with it.
+
+    Tolerates optional markdown code fences (```` ```json ... ``` ````) and brief
+    leading/trailing prose around a single top-level JSON object before strict
+    ``json.loads(..., object_pairs_hook=unique_object)`` and Pydantic validation.
+    Pure prose (e.g. ``VERDICT: PASS`` without JSON), multiple top-level JSON
+    objects, duplicate keys, and overly long surrounding prose still fail closed.
 
     The message goes back to the worker and into the record, so it names the
     field: one fixed "malformed" sentence left eight recorded checks with
@@ -247,16 +264,62 @@ def _decode_assessment(text: str | None) -> CompletionAssessment:
             result[key] = value
         return result
 
-    if not (text or "").strip():
+    raw = (text or "").strip()
+    if not raw:
         raise ValueError("the check returned no answer.")
+
+    def _try_extract_single_object(candidate: str) -> object | None:
+        # 1) Markdown code-fence wrapper (e.g. ```json\n{...}\n```), optionally
+        # surrounded by brief prose. Reject multiple fenced JSON blocks.
+        fenced_matches = list(_FENCED_BLOCK_RE.finditer(candidate))
+        if fenced_matches:
+            if len(fenced_matches) > 1:
+                return None
+            match = fenced_matches[0]
+            outside_before = candidate[: match.start()].strip()
+            outside_after = candidate[match.end() :].strip()
+            if (
+                len(outside_before) > _MAX_SURROUNDING_PROSE_CHARS
+                or len(outside_after) > _MAX_SURROUNDING_PROSE_CHARS
+                or "{" in outside_before
+                or "{" in outside_after
+            ):
+                return None
+            inner = match.group(1).strip()
+            if inner.startswith("{"):
+                return json.loads(inner, object_pairs_hook=unique_object)
+            return None
+
+        # 2) Brief leading/trailing prose around a single top-level JSON object.
+        first_brace = candidate.find("{")
+        if first_brace < 0:
+            return None
+        prefix = candidate[:first_brace].strip()
+        if len(prefix) > _MAX_SURROUNDING_PROSE_CHARS or "{" in prefix:
+            return None
+        decoder = json.JSONDecoder(object_pairs_hook=unique_object)
+        obj, end_idx = decoder.raw_decode(candidate, first_brace)
+        suffix = candidate[end_idx:].strip()
+        if len(suffix) > _MAX_SURROUNDING_PROSE_CHARS or "{" in suffix:
+            return None
+        return obj
+
     try:
-        decoded = json.loads(text or "", object_pairs_hook=unique_object)
-    except json.JSONDecodeError as error:
-        # Prose, a markdown fence or a trailing VERDICT line all land here.
-        raise ValueError(
-            f"the answer is not one JSON object ({error.msg} at line {error.lineno} "
-            f"column {error.colno})."
-        ) from error
+        decoded: object = json.loads(raw, object_pairs_hook=unique_object)
+    except json.JSONDecodeError as original_error:
+        try:
+            extracted = _try_extract_single_object(raw)
+        except json.JSONDecodeError as extract_error:
+            raise ValueError(
+                f"the answer is not one JSON object ({extract_error.msg} at line "
+                f"{extract_error.lineno} column {extract_error.colno})."
+            ) from extract_error
+        if extracted is None:
+            raise ValueError(
+                f"the answer is not one JSON object ({original_error.msg} at line "
+                f"{original_error.lineno} column {original_error.colno})."
+            ) from original_error
+        decoded = extracted
     if not isinstance(decoded, dict):
         kind = _JSON_KINDS.get(type(decoded), "number")
         raise ValueError(f'the top level is a JSON {kind}, not an object with "requirements".')
@@ -278,7 +341,12 @@ def _decode_assessment(text: str | None) -> CompletionAssessment:
         raise ValueError("these fields are invalid:\n" + "\n".join(problems)) from error
 
 
-def assess_completion(text: str | None, evidence: VerifierEvidence) -> tuple[VerdictStatus, str]:
+def assess_completion(
+    text: str | None,
+    evidence: VerifierEvidence,
+    *,
+    allow_minor_unverified: bool | None = None,
+) -> tuple[VerdictStatus, str]:
     """One decoder for normal and capped answers; no prose phrase matching.
 
     The verdict is derived ONLY from the typed rows and the receipts this
@@ -286,8 +354,20 @@ def assess_completion(text: str | None, evidence: VerifierEvidence) -> tuple[Ver
     the requirements the model enumerated, not a claim that the model found
     every requirement in the request. UNMET remains a repair cue in the legacy
     outward findings shape used by completion challenges.
+
+    When ``allow_minor_unverified`` is enabled (either explicitly or on
+    ``evidence.allow_minor_unverified``), peripheral ``UNVERIFIED`` rows do not
+    downgrade an otherwise verified run into ``INCONCLUSIVE`` provided that
+    zero ``UNMET`` rows exist, every ``MET`` row has valid citations, all
+    ``required_modalities`` are covered, and at least one evidenced ``MET`` row
+    exists.
     """
 
+    minor_unverified_ok = (
+        evidence.allow_minor_unverified
+        if allow_minor_unverified is None
+        else allow_minor_unverified
+    )
     try:
         assessment = _decode_assessment(text)
     except ValueError as error:
@@ -309,10 +389,16 @@ def assess_completion(text: str | None, evidence: VerifierEvidence) -> tuple[Ver
     # nothing to act on, and hid that the shortfall was the checker's citation
     # (an ID it mistyped, an image claim resting on text receipts).
     gaps: list[str] = []
+    unverified_gaps: list[str] = []
+    met_verified = 0
     for number, row in enumerate(assessment.requirements, 1):
         unknown = [ref for ref in row.evidence_ids if ref not in registry]
         if row.status != "MET":
-            gaps.append(f"requirement {number} is {row.status}")
+            note = f"requirement {number} is {row.status}"
+            if minor_unverified_ok:
+                unverified_gaps.append(note)
+            else:
+                gaps.append(note)
         elif not row.evidence_ids:
             gaps.append(f"requirement {number} cites no evidence")
         elif unknown:
@@ -327,10 +413,14 @@ def assess_completion(text: str | None, evidence: VerifierEvidence) -> tuple[Ver
             )
         else:
             used.add(row.modality)
+            met_verified += 1
     # The reason leads and shares the one budget with the rows, so truncation
     # can never drop the sentence that says why this is not a PASS.
     if gaps:
         reason = "Required evidence was not verified: " + "; ".join(gaps) + "."
+        return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
+    if minor_unverified_ok and met_verified == 0:
+        reason = "Required evidence was not verified: " + "; ".join(unverified_gaps) + "."
         return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
     if missing := sorted(evidence.required_modalities - used):
         reason = (
