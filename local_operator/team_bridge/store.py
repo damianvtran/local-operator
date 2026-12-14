@@ -4482,7 +4482,8 @@ class Store:
         The older LIMIT-1 conversation hint is guidance only. Authorization
         requires uniqueness BEFORE checking redundant reservation bindings, so
         a second damaged/stale candidate cannot silently select a destination.
-        Completed admissions remain answerable; retirement revokes this proof.
+        A completed turn or an in-session read consumes delivery, not admission.
+        Every other retirement revokes this proof.
         No body, labels, or mutable delivery state escapes this lookup.
         """
         if not designated_session or owner.enrollment_generation <= 0:
@@ -4510,7 +4511,7 @@ class Store:
             select = (
                 "SELECT conversation_id, message_id, account_id, tenant_id, endpoint_id, "
                 "credential_id, canonical_base_url, enrollment_generation, "
-                f"designated_session, consent_version, state, {routed_column} "
+                f"designated_session, consent_version, state, terminal_code, {routed_column} "
                 "FROM body_reservations "
                 "WHERE owner_key = ? AND message_id = ? LIMIT 2"
             )
@@ -4570,7 +4571,12 @@ class Store:
             # accepted, reserved for this session); triage only withheld the wake.
             # An agent that reads it in channel history may answer it, as it could
             # a passive reply before deferral existed.
-            if row["state"] not in ("pending", "claimed", "completed", "deferred"):
+            # A full read retires the follow-up turn to avoid a double wake, but
+            # the reading session can still answer under the same live fences.
+            if row["state"] == "retired":
+                if row["terminal_code"] != "read_in_session":
+                    return None
+            elif row["state"] not in ("pending", "claimed", "completed", "deferred"):
                 return None
             # The id ANSWERED is the one asked about: a revision's reservation
             # proves the original, and the reply must stay bound to the original.
@@ -5918,7 +5924,9 @@ class Store:
     ) -> bool:
         """End a reservation with a recorded reason. Never silent."""
 
-        if terminal_code not in BODY_TERMINAL_CODES:
+        # Only settle_read_body_reservations verifies a read. This generic writer
+        # can replace an earlier revocation, so it must never mint that proof.
+        if terminal_code == "read_in_session" or terminal_code not in BODY_TERMINAL_CODES:
             raise StoreRefused("invalid_terminal_code", terminal_code)
         with self._connect() as conn:
             self._init(conn)

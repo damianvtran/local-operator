@@ -6,8 +6,8 @@ follow-up queued behind the turn then served the same, already answered message
 again in a turn of its own. The reservation is now retired as ``read_in_session``
 the moment a read returns the screened body, and ONLY for that exact row.
 
-Real store, real tool path (``execute_bridge`` over a fake hub); nothing mocked
-except the hub and the fence gates every neighbouring tool test opens.
+Real store, real tool path (``execute_bridge`` over a fake hub). Start with an
+admitted runtime so the local owner and outbound authority fences still run.
 
 Pinned here:
 
@@ -21,7 +21,8 @@ Pinned here:
 * T7  only what the model saw IN FULL settles: a body the model copy truncates
       (``;base64,``) stays pending and its body turn still serves the whole text;
 * T8  a ``channel_post`` reply is not a settle: the READ retires the row, the
-      reply changes nothing, and a reply with no read leaves the row pending.
+      reply changes nothing, and a reply with no read leaves the row pending;
+* an exact reply can still use that admission, but only under the live fences.
 """
 
 from __future__ import annotations
@@ -34,7 +35,6 @@ from typing import Any, cast
 
 import pytest
 
-from local_operator.team_bridge import host as host_mod
 from local_operator.team_bridge import tool as tool_mod
 from local_operator.team_bridge.client import TeamBridgeClient
 from local_operator.team_bridge.pending_turn import FetchedBody, PendingTurn
@@ -44,9 +44,11 @@ from local_operator.team_bridge.store import (
     OwnerReceipt,
     OwnerSnapshot,
     Store,
+    StoreRefused,
     state_db_path,
 )
 from local_operator.team_bridge.tool import BridgeRuntime, body_digest, execute_bridge
+from local_operator.team_bridge.types import ConversationFeedRef
 from tests.unit.team_bridge.test_channel_own_body_readback import CONV, THEM, FakeHub
 
 SESSION = "sess_1"
@@ -61,13 +63,6 @@ _EPOCHS: dict[str, int] = {}
 CLAIM = "-".join(("turn", "claim", "a"))
 
 
-@pytest.fixture(autouse=True)
-def _gates_open(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(host_mod, "owner_fence_refusal", lambda runtime: None)
-    monkeypatch.setattr(host_mod, "outbound_tool_fence", lambda runtime: None)
-    monkeypatch.setattr(host_mod, "admission_refusal", lambda runtime, *, is_read=False: None)
-
-
 def _owner() -> OwnerSnapshot:
     return OwnerSnapshot(
         credential_id=1,
@@ -80,6 +75,7 @@ def _owner() -> OwnerSnapshot:
 
 
 def _store(root: Path) -> Store:
+    (root / "config.yml").write_text("values:\n  team_bridge:\n    enabled: true\n")
     store = Store(root)
     store.commit_enrollment(
         _owner(), OwnerReceipt("bridge_consent_v1", "ref-1"), cos_session_id=SESSION
@@ -104,6 +100,7 @@ def _runtime(hub: FakeHub, root: Path, session: str = SESSION) -> BridgeRuntime:
         tenant_id=TENANT,
         owner=_owner(),
         session_id=session,
+        admission="admitted",
     )
 
 
@@ -305,6 +302,16 @@ async def test_t4b_a_routed_session_settles_the_row_it_serves(tmp_path: Path) ->
 
     assert _row(store, message)["terminal_code"] == "read_in_session"
 
+    def binding(session: str) -> dict[str, str] | None:
+        return store.admitted_inbound_reservation_readonly(
+            _owner(), in_reply_to_message_id=message, designated_session=session
+        )
+
+    assert binding("sess_task") == {"conversation_id": CONV, "message_id": message}
+    assert binding(SESSION) is None
+    store.update_designated_session(_owner(), None)
+    assert binding("sess_task") is None
+
 
 @pytest.mark.asyncio
 async def test_t5_a_live_claim_wins_and_the_read_is_a_no_op(tmp_path: Path) -> None:
@@ -447,6 +454,131 @@ async def test_t8_a_reply_is_not_a_settle_the_read_is(tmp_path: Path) -> None:
     assert posted["ok"] is True, posted
     assert _row(store, read_then_replied) == retired
     assert _row(store, replied_only)["state"] == "pending"
+
+
+class _ReplyHub(FakeHub):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[tuple[str, str, str | None]] = []
+
+    async def conversation(self, conversation_id: str, **_: Any) -> dict[str, str]:
+        return {"kind": "channel"}
+
+    async def conversation_send(self, conversation_id: str, *, text: str, **kwargs: Any) -> Any:
+        # Count only dispatches that passed the real pre-HTTP guard.
+        result = await super().conversation_send(conversation_id, text=text, **kwargs)
+        self.sent.append((conversation_id, kwargs["origin_session_id"], kwargs["thread_root_id"]))
+        return result
+
+
+async def _reply(runtime: BridgeRuntime, message: str, channel: str = CONV) -> dict[str, Any]:
+    runtime.bridge_input_presented = True
+    return await execute_bridge(
+        runtime,
+        {
+            "op": "channel_post",
+            "channel_id": channel,
+            "in_reply_to_message_id": message,
+            "body": "2",
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["channel_thread", "channel_history"])
+async def test_exact_reply_after_read_stays_in_thread_without_another_turn(
+    tmp_path: Path, op: str
+) -> None:
+    hub, store = _ReplyHub(), _store(tmp_path)
+    runtime = _runtime(hub, tmp_path)
+    # Cover both a root whose placement the hub must resolve and a continuation
+    # whose exact inbound id is NOT the thread root.
+    root = hub.add(THEM, "0") if op == "channel_history" else None
+    message = _admit(hub, store, "1", seq=len(hub.rows) + 1)
+    if root:
+        hub.rows[-1]["thread_root_id"] = root
+    runtime.note_presented(
+        ConversationFeedRef(
+            CONV, message, len(hub.rows), True, thread_root_id=root, thread_root_known=bool(root)
+        )
+    )
+    assert _pending(store) is not None
+    await _read(runtime, op, message)
+    settled = _row(store, message)
+    assert (settled["state"], settled["terminal_code"]) == ("retired", "read_in_session")
+
+    posted = await _reply(runtime, message)
+    assert _row(store, message) == settled
+    assert await _open_body_turn(tmp_path, {}) == (False, None)
+    assert (posted.get("code"), posted["ok"], len(hub.sent)) == (None, True, 1)
+    assert hub.sent == [(CONV, SESSION, root or message)]
+
+
+@pytest.mark.asyncio
+async def test_read_still_requires_a_unique_current_destination(tmp_path: Path) -> None:
+    hub, store = _ReplyHub(), _store(tmp_path)
+    runtime = _runtime(hub, tmp_path)
+    message = _admit(hub, store, "1", seq=1)
+    await _read(runtime, "channel_thread", message)
+    assert _row(store, message)["terminal_code"] == "read_in_session"
+
+    other = _runtime(hub, tmp_path, "sess_other")
+    assert (await _reply(other, message))["code"] == "reply_binding_unavailable"
+    assert (await _reply(runtime, message, OTHER_CONV))["code"] == "reply_destination_mismatch"
+    missing = hub.add(THEM, "3")
+    assert (await _reply(runtime, missing))["code"] == "reply_binding_unavailable"
+
+    # A second candidate must count even if filtering by state would drop it.
+    duplicate = _admit(hub, store, "4", seq=1, conversation=OTHER_CONV)
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE body_reservations SET message_id = ?, state = 'retired', "
+            "terminal_code = 'screening_rejected' WHERE message_id = ?",
+            (message, duplicate),
+        )
+    assert (await _reply(runtime, message))["code"] == "reply_binding_unavailable"
+    assert hub.sent == []
+
+
+@pytest.mark.asyncio
+async def test_revoking_a_read_at_final_dispatch_still_blocks_the_reply(tmp_path: Path) -> None:
+    class RevokingHub(_ReplyHub):
+        async def conversation_send(self, conversation_id: str, *, text: str, **kwargs: Any) -> Any:
+            assert store.retire_body_reservation(
+                _owner(),
+                conversation_id=conversation_id,
+                message_id=message,
+                terminal_code="consent_revoked",
+                now=time.time(),
+            )
+            return await super().conversation_send(conversation_id, text=text, **kwargs)
+
+    hub, store = RevokingHub(), _store(tmp_path)
+    runtime = _runtime(hub, tmp_path)
+    message = _admit(hub, store, "1", seq=1)
+    await _read(runtime, "channel_thread", message)
+    assert _row(store, message)["terminal_code"] == "read_in_session"
+    assert (await _reply(runtime, message))["code"] == "reply_binding_unavailable"
+    assert hub.sent == []
+    # Neither a later read nor the failed dispatch may reinstate the proof.
+    await _read(runtime, "channel_history", message)
+    assert _row(store, message)["terminal_code"] == "consent_revoked"
+
+
+def test_generic_retirement_cannot_relabel_a_revocation_as_a_read(tmp_path: Path) -> None:
+    hub, store = FakeHub(), _store(tmp_path)
+    message = _admit(hub, store, "1", seq=1)
+
+    def retire(code: str) -> bool:
+        return store.retire_body_reservation(
+            _owner(), conversation_id=CONV, message_id=message, terminal_code=code, now=time.time()
+        )
+
+    assert retire("consent_revoked")
+    with pytest.raises(StoreRefused) as refused:
+        retire("read_in_session")
+    assert refused.value.code == "invalid_terminal_code"
+    assert _row(store, message)["terminal_code"] == "consent_revoked"
 
 
 @pytest.mark.asyncio
