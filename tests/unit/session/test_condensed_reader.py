@@ -3303,6 +3303,97 @@ def test_around_id_bounded_in_unsettled_run_and_large_collapsed_segment(
     assert sum(pread_counts) <= 300
 
 
+def test_payload_sizing_tracks_copied_row_mutations() -> None:
+    from local_operator.session.open_frame import StripMemo
+    from local_operator.session.row_clip import clip_row, wire_size
+
+    memo = StripMemo()
+    stripped = {
+        "id": 'id-"雪',
+        "type": "message",
+        "payload": {"role": "tool", "content": [{"type": "text", "text": "🌊\n" * 500}]},
+    }
+    assert condensed_reader._entry_wire_size(stripped, memo) == wire_size(stripped)
+    row = dict(stripped)
+    for changes in ({"journal_seq": 99}, {"journal_seq": 100}, {"invocation_start": True}):
+        row.update(changes)
+        assert condensed_reader._entry_wire_size(row, memo) == wire_size(row)
+
+    clipped = clip_row(stripped, session_id=None, reason="open_frame_cap", budget=512)
+    assert "truncated" in clipped
+    row.update(clipped)
+    assert condensed_reader._entry_wire_size(row, memo) == wire_size(row)
+    assert condensed_reader._entry_wire_size(stripped, memo) == wire_size(stripped)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_page_sizes_payload_once_and_counts_late_stamps_at_exact_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indexed: bool
+) -> None:
+    from local_operator.session import row_clip
+
+    lines, _ = _build_unsettled_giant_lines(num_tool_pairs=2, payload_chars=7, fill_char="🌊")
+    # One-row batches put both the forward and the retroactive invocation
+    # marker in a different batch from the row they decorate.
+    lines[4:4] = [
+        _entry_line(
+            "job",
+            1_700_101_003.0,
+            "message",
+            {"kind": "custom", "custom_type": "job_result", "details": {"text": "done"}},
+        ),
+        _entry_line(
+            "marker",
+            1_700_101_003.5,
+            "custom",
+            {"custom_type": "attention_started", "details": {"opener": "job_result"}},
+        ),
+    ]
+    sid = "sess-wire-reuse"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    if indexed:
+        _build_index_and_companion(tmp_path, sid)
+        ti._reset_for_tests()
+    monkeypatch.setattr(condensed_reader, "_RAW_RUN_BATCH_ROWS", 1)
+    encode = row_clip.wire_json
+    encodings = 0
+
+    def count_payload(value: Any) -> str:
+        nonlocal encodings
+        encoded = encode(value)
+        if "out-0:" in encoded:
+            encodings += 1
+        return encoded
+
+    with monkeypatch.context() as spy:
+        spy.setattr(row_clip, "wire_json", count_payload)
+        page = condensed_reader.read_condensed_page(sdir, live=True, journal_order=True)
+    assert encodings == 1
+    assert page.condensed_state == ("indexed" if indexed else "streaming")
+    assert [e["id"] for e in page.entries if e.get("invocation_start")] == ["gac-0", "job"]
+
+    # Price the actual final rows independently, including both stamps and the
+    # ordinal map. One fewer byte must move the cursor by exactly one entry.
+    budget = condensed_reader._condensed_page_base_wire_bytes(
+        condensed_state=page.condensed_state,
+        journal_order=True,
+        include_ordinals=indexed,
+        journal_generation=page.journal_generation,
+        requested_ordinals=None,
+        missing_ids=None,
+        max_id_wire_len=0,
+    )
+    budget += sum(len(encode(row)) + 1 for row in page.entries)
+    budget += sum(len(encode({k: v})) - 1 for k, v in (page.journal_ordinals or {}).items())
+    for delta in (-1, 0, 1):
+        result = condensed_reader.read_condensed_page(
+            sdir, live=True, journal_order=True, max_wire_bytes=budget + delta
+        )
+        assert result.entries == (page.entries[1:] if delta < 0 else page.entries)
+        assert result.has_more == (delta < 0)
+        assert result.next_before_id == ("gac-0" if delta < 0 else "u-giant")
+
+
 def test_wire_budget_measures_escaped_ascii_not_utf8_bytes(tmp_path: Path) -> None:
     """Non-ASCII (emoji/Cyrillic) \\uXXXX expansion is counted in SSE wire bytes, not UTF-8."""
     from local_operator.session.row_clip import wire_size
