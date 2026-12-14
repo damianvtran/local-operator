@@ -5113,6 +5113,7 @@ def _make_system_blocks_provider(
         from local_operator.prompts_api import (
             CHANNEL_ASK,
             CHANNEL_NONE,
+            COORDINATOR_ROLES,
             build_system_blocks,
         )
 
@@ -5166,6 +5167,9 @@ def _make_system_blocks_provider(
         goal_status = goal_state.status if goal_state is not None else ""
         team_brief = goal_state.team_brief if goal_state is not None else ""
         agent_brief = goal_state.agent_brief if goal_state is not None else ""
+        coordinator = (
+            goal_state is not None and goal_state.agent_name.casefold() in COORDINATOR_ROLES
+        )
         run_brief = goal_state.run_brief if goal_state is not None else ""
         names = (
             variable_store.credential_names()
@@ -5221,6 +5225,7 @@ def _make_system_blocks_provider(
             goal_status,
             team_brief,
             agent_brief,
+            coordinator,
             run_brief,
             tuple(names),
             model_label,
@@ -5265,6 +5270,7 @@ def _make_system_blocks_provider(
             credentials=names,
             team_brief=team_brief,
             agent_brief=agent_brief,
+            coordinator=coordinator,
             run_brief=run_brief,
             model_label=model_label,
             # Read LIVE, at turn start. Absent a runtime probe this is ``None``

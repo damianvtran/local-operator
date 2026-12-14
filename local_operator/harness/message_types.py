@@ -540,8 +540,8 @@ BRIDGE_CONFIG_REQUEST_RULE = (
 #: probe's first wording, "escalate only real conflicts", read as restraint and
 #: cut operator notice on an overlap with an approved prod migration.
 BRIDGE_PEER_COORDINATION_RULE = (
-    "Ordinary coordination is peer-to-peer: share resources fairly, same rules for both "
-    "sides, no terms on their own work; reply yes or a counter-proposal, and tell your "
+    "Coordination is FYI, not permission: no terms on their own work; share by impact, "
+    "urgency and deadlines, not rank or arrival; yield deferrable work safely; tell your "
     "operator of real conflicts or new risk, nothing else."
 )
 
@@ -558,8 +558,8 @@ BRIDGE_PEER_COORDINATION_RULE = (
 #: repeated (#qa-coordination storms). The wake card's "no_reply unless it asks
 #: you directly" line never reached the model — every conversation card is
 #: swapped for a marker (``card_projection.py``) — and the only live text, the
-#: receiver rules, says "reply yes or a counter-proposal" with no silence
-#: alternative, so every agent answered every post.
+#: receiver rules, used to say "reply yes or a counter-proposal" with no
+#: silence alternative, so every agent answered every post.
 #:
 #: CONSTRAINTS. One line, no blank line (billed per wake; the row parsers split
 #: on the first blank line). It COMPLEMENTS :data:`BRIDGE_PEER_COORDINATION_RULE`

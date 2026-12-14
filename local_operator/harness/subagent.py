@@ -1654,8 +1654,7 @@ def _resolve_role(agent: str, parent_session: "Session") -> "AgentProfile | None
         from local_operator.agent_profiles import resolve_profile, with_delivery_pointer
 
         profile = resolve_profile(agent, registry=getattr(parent_session, "agent_registry", None))
-        # Child construction is the one boundary where a stale registered
-        # engineering role gets the delivery pointer; see with_delivery_pointer.
+        # Same delivery pointer as top-level attach, never persisted.
         return with_delivery_pointer(profile) if profile is not None else None
     except Exception:  # noqa: BLE001 - role guidance is enrichment, not a gate
         logger.warning("could not resolve agent role %r; launching a full child", agent)
@@ -5335,6 +5334,7 @@ async def _construct_child_session(
     from local_operator.i18n.resolve import preferred_language_line
     from local_operator.prompts_api import (
         CHANNEL_HUB,
+        COORDINATOR_ROLES,
         STABLE_HEAD_BLOCK_COUNT,
         build_system_blocks,
         render_tool_inventory_block,
@@ -5894,6 +5894,10 @@ async def _construct_child_session(
                     else parent_session.interactivity()
                 ),
                 channel=CHANNEL_HUB,
+                coordinator=bool(
+                    (target and target.is_team_launch)
+                    or (profile and profile.name.casefold() in COORDINATOR_ROLES)
+                ),
                 host_has_browser=host_has_browser,
                 host_has_console=host_has_console,
                 include_absence_notes=effective_include_absence_notes,
