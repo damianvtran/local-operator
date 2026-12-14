@@ -234,7 +234,10 @@ def _quoted(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-_FENCED_BLOCK_RE = re.compile(r"```(?:json)?[ \t]*\r?\n?(.*?)```", re.DOTALL | re.IGNORECASE)
+#: Matches an opening markdown code fence immediately before the JSON object.
+_OPENING_FENCE_SUFFIX_RE = re.compile(r"```(?:json)?[ \t]*$", re.IGNORECASE)
+#: Matches a closing markdown code fence immediately after the JSON object.
+_CLOSING_FENCE_PREFIX_RE = re.compile(r"^```(?=[ \t]*(?:\r?\n|$))")
 #: Maximum brief leading or trailing prose tolerated around a single JSON object.
 _MAX_SURROUNDING_PROSE_CHARS = 300
 
@@ -242,11 +245,13 @@ _MAX_SURROUNDING_PROSE_CHARS = 300
 def _decode_assessment(text: str | None) -> CompletionAssessment:
     """Parse one answer or raise ``ValueError`` saying what was wrong with it.
 
-    Tolerates optional markdown code fences (```` ```json ... ``` ````) and brief
+    Tolerates optional markdown code fences (```` ```json ... ``` ````) — even
+    when JSON string values themselves contain triple backticks — and brief
     leading/trailing prose around a single top-level JSON object before strict
     ``json.loads(..., object_pairs_hook=unique_object)`` and Pydantic validation.
     Pure prose (e.g. ``VERDICT: PASS`` without JSON), multiple top-level JSON
-    objects, duplicate keys, and overly long surrounding prose still fail closed.
+    objects, multiple code fences, duplicate keys, and overly long surrounding
+    prose still fail closed.
 
     The message goes back to the worker and into the record, so it names the
     field: one fixed "malformed" sentence left eight recorded checks with
@@ -269,38 +274,35 @@ def _decode_assessment(text: str | None) -> CompletionAssessment:
         raise ValueError("the check returned no answer.")
 
     def _try_extract_single_object(candidate: str) -> object | None:
-        # 1) Markdown code-fence wrapper (e.g. ```json\n{...}\n```), optionally
-        # surrounded by brief prose. Reject multiple fenced JSON blocks.
-        fenced_matches = list(_FENCED_BLOCK_RE.finditer(candidate))
-        if fenced_matches:
-            if len(fenced_matches) > 1:
-                return None
-            match = fenced_matches[0]
-            outside_before = candidate[: match.start()].strip()
-            outside_after = candidate[match.end() :].strip()
-            if (
-                len(outside_before) > _MAX_SURROUNDING_PROSE_CHARS
-                or len(outside_after) > _MAX_SURROUNDING_PROSE_CHARS
-                or "{" in outside_before
-                or "{" in outside_after
-            ):
-                return None
-            inner = match.group(1).strip()
-            if inner.startswith("{"):
-                return json.loads(inner, object_pairs_hook=unique_object)
-            return None
-
-        # 2) Brief leading/trailing prose around a single top-level JSON object.
+        # Use ``JSONDecoder.raw_decode`` starting at the first ``{`` so JSON
+        # string values containing triple backticks (e.g. code snippets in
+        # ``findings``) are parsed by the JSON grammar rather than truncated by
+        # a non-greedy regex fence matcher.
         first_brace = candidate.find("{")
         if first_brace < 0:
             return None
-        prefix = candidate[:first_brace].strip()
-        if len(prefix) > _MAX_SURROUNDING_PROSE_CHARS or "{" in prefix:
-            return None
         decoder = json.JSONDecoder(object_pairs_hook=unique_object)
         obj, end_idx = decoder.raw_decode(candidate, first_brace)
+
+        prefix = candidate[:first_brace].strip()
         suffix = candidate[end_idx:].strip()
-        if len(suffix) > _MAX_SURROUNDING_PROSE_CHARS or "{" in suffix:
+
+        # Strip at most one matching outer markdown code-fence pair around the object.
+        open_match = _OPENING_FENCE_SUFFIX_RE.search(prefix)
+        close_match = _CLOSING_FENCE_PREFIX_RE.match(suffix)
+        if open_match is not None and close_match is not None:
+            prefix = prefix[: open_match.start()].strip()
+            suffix = suffix[close_match.end() :].strip()
+
+        # Reject unmatched/extra fences, a second JSON object, or overly long prose.
+        if (
+            "```" in prefix
+            or "```" in suffix
+            or "{" in prefix
+            or "{" in suffix
+            or len(prefix) > _MAX_SURROUNDING_PROSE_CHARS
+            or len(suffix) > _MAX_SURROUNDING_PROSE_CHARS
+        ):
             return None
         return obj
 

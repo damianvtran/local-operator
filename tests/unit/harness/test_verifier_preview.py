@@ -6,7 +6,6 @@ import base64
 import io
 import os
 import shutil
-import signal
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -214,8 +213,9 @@ def test_office_timeout_kills_process_group_and_cleans_tempdir(
 ) -> None:
     docx = tmp_path / "memo.docx"
     docx.write_bytes(b"PK\x03\x04fake-docx")
-    killed_pgids: list[tuple[int, int]] = []
+    terminated: list[tuple[int, bool]] = []
     created_cwd: list[Path] = []
+    popen_kwargs_seen: list[dict[str, Any]] = []
 
     monkeypatch.setattr(preview_mod, "_find_soffice", lambda: "/usr/bin/soffice")
 
@@ -224,7 +224,7 @@ def test_office_timeout_kills_process_group_and_cleans_tempdir(
         returncode: int | None = None
 
         def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
-            if timeout is not None and timeout <= 2.0 and killed_pgids:
+            if timeout is not None and timeout <= 2.0 and terminated:
                 self.returncode = -9
                 return b"", b""
             raise subprocess.TimeoutExpired(cmd="soffice", timeout=timeout or 1.0)
@@ -237,21 +237,81 @@ def test_office_timeout_kills_process_group_and_cleans_tempdir(
             return -9
 
     def fake_popen(argv: list[str], **kwargs: Any) -> HangingProc:
-        assert kwargs.get("start_new_session") is True
+        popen_kwargs_seen.append(dict(kwargs))
         created_cwd.append(Path(kwargs["cwd"]))
         return HangingProc()
 
-    def fake_killpg(pgid: int, sig: int) -> None:
-        killed_pgids.append((pgid, sig))
+    def fake_terminate(pid: int, *, force: bool = False) -> bool:
+        terminated.append((pid, force))
+        return True
 
     monkeypatch.setattr(preview_mod.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(preview_mod.os, "killpg", fake_killpg)
+    monkeypatch.setattr(preview_mod, "terminate_process_tree", fake_terminate)
 
     result = render_deliverable_preview(docx, timeout_s=0.5)
     assert result.ok is False
     assert "Timed out" in (result.error or "")
-    assert (424242, signal.SIGKILL) in killed_pgids
+    assert (424242, True) in terminated
+    assert popen_kwargs_seen
+    if preview_mod.is_windows():
+        assert "creationflags" in popen_kwargs_seen[0]
+    else:
+        assert popen_kwargs_seen[0].get("start_new_session") is True
     assert created_cwd and not created_cwd[0].exists()
+
+
+def test_windows_isolated_render_env_preserves_required_runtime_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(preview_mod, "is_windows", lambda: True)
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setenv("WINDIR", r"C:\Windows")
+    monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-leak")
+
+    env = preview_mod._isolated_render_env(tmp_path)
+    upper_keys = {k.upper(): v for k, v in env.items()}
+    assert upper_keys["SYSTEMROOT"] == r"C:\Windows"
+    assert upper_keys["WINDIR"] == r"C:\Windows"
+    assert upper_keys["COMSPEC"] == r"C:\Windows\System32\cmd.exe"
+    assert upper_keys["PATHEXT"] == ".COM;.EXE;.BAT"
+    assert upper_keys["TEMP"] == str(tmp_path)
+    assert upper_keys["TMP"] == str(tmp_path)
+    assert upper_keys["USERPROFILE"] == str(tmp_path / "home")
+    assert "ANTHROPIC_API_KEY" not in upper_keys
+
+
+def test_pdftoppm_fallback_matches_exact_page_number_never_page_10(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / "multi.pdf"
+    _write_multipage_pdf(pdf_path, num_pages=10)
+
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None,
+    )
+
+    def fake_run(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        del env, timeout_s
+        # Simulate a stale ``page_10.png`` already present in ``cwd`` when
+        # rendering page 1 without ``-singlefile`` (writes ``page_1-01.png``).
+        _write_png(cwd / "page_10.png", (100, 100), color=(255, 0, 0))
+        page_num = int(argv[argv.index("-f") + 1])
+        if page_num == 1:
+            _write_png(cwd / "page_1-01.png", (240, 180), color=(0, 200, 0))
+        return 0, b"", b"", False
+
+    monkeypatch.setattr(preview_mod, "_run_isolated_subprocess", fake_run)
+
+    result = render_deliverable_preview(pdf_path, pages=[1])
+    assert result.ok is True, result.error
+    assert len(result.images) == 1
+    assert _decode_size(result.images[0].data) == (240, 180)
 
 
 def test_validation_and_missing_renderer_errors(

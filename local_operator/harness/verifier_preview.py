@@ -23,8 +23,8 @@ from __future__ import annotations
 import base64
 import io
 import os
+import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import time
@@ -41,6 +41,11 @@ from local_operator.imaging import (
     bound_image_for_model,
 )
 from local_operator.media import sniff_image
+from local_operator.procstate import (
+    detached_popen_kwargs,
+    is_windows,
+    terminate_process_tree,
+)
 
 #: Hard upper bound on input deliverable size copied for preview rendering.
 MAX_PREVIEW_FILE_BYTES = 50 * 1024 * 1024
@@ -63,6 +68,8 @@ SUPPORTED_PREVIEW_EXTENSIONS: frozenset[str] = (
 
 #: Minimal non-credential environment variables preserved for preview subprocesses.
 _SAFE_RENDER_ENV_KEYS: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "TZ")
+#: Additional Windows runtime variables required to spawn headless tools cleanly.
+_WINDOWS_RENDER_ENV_KEYS: tuple[str, ...] = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
 
 
 @dataclass(frozen=True)
@@ -86,18 +93,34 @@ class PreviewRenderResult:
 
 
 def _kill_process_group(pid: int | None) -> None:
-    """Best-effort SIGKILL of a preview subprocess's isolated process group."""
+    """Best-effort cross-platform termination of a preview subprocess tree."""
     if pid is None or pid <= 0:
         return
     try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+        terminate_process_tree(pid, force=True)
+    except Exception:  # noqa: BLE001 — best-effort cleanup
         pass
 
 
 def _isolated_render_env(tmp_root: Path) -> dict[str, str]:
     """Build a credential-free subprocess env whose home/cache live inside ``tmp_root``."""
-    env = {key: os.environ[key] for key in _SAFE_RENDER_ENV_KEYS if os.environ.get(key)}
+    keys = _SAFE_RENDER_ENV_KEYS
+    if is_windows():
+        keys = (*keys, *_WINDOWS_RENDER_ENV_KEYS)
+    env: dict[str, str] = {}
+    if is_windows():
+        # Windows env names can vary in casing (e.g. ``SystemRoot`` vs ``SYSTEMROOT``).
+        upper_map = {k.upper(): (k, v) for k, v in os.environ.items() if v}
+        for key in keys:
+            found = upper_map.get(key.upper())
+            if found is not None:
+                env[found[0]] = found[1]
+    else:
+        for key in keys:
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+
     lo_home = tmp_root / "home"
     xdg_config = tmp_root / "xdg_config"
     xdg_cache = tmp_root / "xdg_cache"
@@ -108,6 +131,10 @@ def _isolated_render_env(tmp_root: Path) -> dict[str, str]:
     env["TMPDIR"] = str(tmp_root)
     env["XDG_CONFIG_HOME"] = str(xdg_config)
     env["XDG_CACHE_HOME"] = str(xdg_cache)
+    if is_windows():
+        env["TEMP"] = str(tmp_root)
+        env["TMP"] = str(tmp_root)
+        env["USERPROFILE"] = str(lo_home)
     return env
 
 
@@ -118,7 +145,7 @@ def _run_isolated_subprocess(
     env: dict[str, str],
     timeout_s: float,
 ) -> tuple[int, bytes, bytes, bool]:
-    """Run ``argv`` in a new session/process group and reap its entire group on exit."""
+    """Run ``argv`` in an isolated process group/tree and reap it on exit."""
     effective_timeout = max(0.25, float(timeout_s))
     proc = subprocess.Popen(
         list(argv),
@@ -127,7 +154,7 @@ def _run_isolated_subprocess(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=True,
+        **detached_popen_kwargs(),
     )
     timed_out = False
     stdout_bytes = b""
@@ -331,8 +358,12 @@ def _render_pdf_pages(
             if rc == 0 and candidate.is_file():
                 out_png = candidate
             else:
-                # Some older poppler builds ignore ``-singlefile`` and append ``-1.png``.
-                matches = sorted(tmp_root.glob(f"page_{page_num}*.png"))
+                # Some older poppler builds ignore ``-singlefile`` and append ``-<page>.png``.
+                # Match exact page number so ``page_1`` can never match ``page_10.png``.
+                page_re = re.compile(rf"^page_{page_num}-0*{page_num}\.png$")
+                matches = sorted(
+                    p for p in tmp_root.iterdir() if p.is_file() and page_re.match(p.name)
+                )
                 if rc == 0 and matches:
                     out_png = matches[0]
                 else:

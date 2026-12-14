@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 import subprocess
 import time
 from collections import deque
@@ -42,6 +41,10 @@ MAX_MUTATED_FILES = 24
 MAX_MUTATING_COMMANDS = 8
 #: Maximum characters per rendered mutating-command summary.
 MAX_COMMAND_SUMMARY_CHARS = 160
+#: Internal cap for stored command text prior to render-time secret scrubbing
+#: and truncation to :data:`MAX_COMMAND_SUMMARY_CHARS`, ensuring runtime secrets
+#: that straddle character 160 are always scrubbed whole before truncation.
+_MAX_STORED_COMMAND_CHARS = 4_096
 #: Maximum dirty git files listed under Git activity.
 MAX_GIT_DIRTY_FILES = 15
 #: Maximum git commits listed since turn start.
@@ -248,7 +251,6 @@ _READ_ONLY_SHELL_BINS: frozenset[str] = frozenset(
         "fgrep",
         "rg",
         "ag",
-        "awk",
         "cut",
         "sort",
         "uniq",
@@ -299,14 +301,89 @@ _READ_ONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
         "remote",
     }
 )
-_SHELL_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
-_SHELL_REDIRECT_RE = re.compile(r"(?<![0-9&])>(?!&|\s*/dev/(?:null|stderr|stdout)\b)")
-_QUOTED_RE = re.compile(r"'[^']*'" + r'|"(?:\\.|[^"\\])*"')
 _SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_FIND_MUTATING_RE = re.compile(r"\s-(?:delete|exec|execdir|ok|okdir)\b")
-_GIT_BRANCH_OR_TAG_MUTATING_RE = re.compile(r"\s(?:-[dDmMfca]|--delete|--move|--force)\b")
-_GIT_REMOTE_MUTATING_RE = re.compile(
-    r"\bgit\s+(?:-\S+\s+)*remote\s+(?:add|remove|rm|rename|set-url|prune)\b"
+_FIND_MUTATING_FLAGS: frozenset[str] = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
+_GIT_REMOTE_MUTATING_SUBS: frozenset[str] = frozenset(
+    {"add", "remove", "rm", "rename", "set-url", "prune", "set-head", "set-branches", "update"}
+)
+_AWK_BINS: frozenset[str] = frozenset({"awk", "gawk", "mawk", "nawk"})
+_AWK_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-F", "-v", "-W", "-b", "-e", "-f", "-i", "-l", "--field-separator", "--assign", "--source"}
+)
+_AWK_PRINT_RE = re.compile(r"\b(?:print|printf)\b")
+_AWK_SYSTEM_RE = re.compile(r"\bsystem\s*\(")
+_BENIGN_REDIRECT_TARGETS: frozenset[str] = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
+_SHELL_SEGMENT_OPS: frozenset[str] = frozenset({";", "&", "&&", "|", "||", "|&"})
+_SHELL_REDIRECT_OPS: frozenset[str] = frozenset({">", ">>", ">|", "&>", ">&", "<>"})
+_GIT_BRANCH_MUTATING_FLAGS: frozenset[str] = frozenset(
+    {
+        "-d",
+        "-D",
+        "--delete",
+        "-m",
+        "-M",
+        "--move",
+        "-c",
+        "-C",
+        "--copy",
+        "-f",
+        "--force",
+        "-u",
+        "--set-upstream-to",
+        "--unset-upstream",
+        "--edit-description",
+        "--create-reflog",
+        "-t",
+        "--track",
+        "--no-track",
+    }
+)
+_GIT_BRANCH_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+        "--sort",
+        "--format",
+        "--color",
+        "--column",
+        "--abbrev",
+    }
+)
+_GIT_TAG_MUTATING_FLAGS: frozenset[str] = frozenset(
+    {
+        "-a",
+        "--annotate",
+        "-s",
+        "--sign",
+        "-u",
+        "--local-user",
+        "-d",
+        "--delete",
+        "-f",
+        "--force",
+        "-m",
+        "--message",
+        "-F",
+        "--file",
+        "--cleanup",
+    }
+)
+_GIT_TAG_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+        "--sort",
+        "--format",
+        "--color",
+        "--column",
+        "-n",
+    }
 )
 
 #: Eval mutation indicators: file writes, saves, subprocess/shell calls, network
@@ -346,6 +423,15 @@ class MutatingCommandEntry:
 
 
 @dataclass(frozen=True)
+class _StoredCommandEntry:
+    """Internal pre-truncation command record so render-time secrets scrub whole."""
+
+    tool: str
+    raw_summary: str
+    exit_status: str
+
+
+@dataclass(frozen=True)
 class GitActivitySnapshot:
     """Bounded git repository status captured at turn end."""
 
@@ -373,6 +459,20 @@ class WorkspaceDelta:
 
 def _collapse_ws(text: str) -> str:
     return " ".join(text.replace("\r", " ").replace("\n", " ").split())
+
+
+def _truncate_command_summary(text: str, limit: int = MAX_COMMAND_SUMMARY_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    cut = limit - 3
+    marker = "[redacted]"
+    marker_start = text.rfind(marker, 0, cut)
+    if marker_start != -1 and marker_start + len(marker) > cut:
+        # Avoid slicing a ``[redacted]`` marker in half (e.g. ``[reda...``).
+        cut = marker_start
+    return text[:cut].rstrip() + "..."
 
 
 def _is_sensitive_path(raw: str) -> bool:
@@ -432,8 +532,56 @@ def _is_primary_source_path(path_str: str) -> bool:
     return Path(path_str).suffix.lower() in PRIMARY_SOURCE_EXTENSIONS
 
 
+def _is_sensitive_candidate(raw_path: str, cwd: Path | None) -> bool:
+    """Return True if ``raw_path`` or its symlink/resolved target is sensitive.
+
+    Defends against symlinked workspace paths (e.g. ``notes.txt -> ../.env`` or
+    a directory symlink pointing into ``~/.ssh``) leaking into ``source_files_read``,
+    ``mutated_files``, or ``git.dirty_files``.
+    """
+    if _is_sensitive_path(raw_path):
+        return True
+    cleaned = raw_path.strip().strip("\"'")
+    if not cleaned:
+        return True
+    try:
+        expanded = Path(cleaned).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    candidate = (
+        expanded if expanded.is_absolute() else ((cwd / expanded) if cwd is not None else expanded)
+    )
+    try:
+        if candidate.is_symlink():
+            link_target = os.readlink(candidate)
+            if _is_sensitive_path(link_target):
+                return True
+            target_path = Path(link_target)
+            joined_target = (
+                target_path if target_path.is_absolute() else (candidate.parent / target_path)
+            )
+            if _is_sensitive_path(os.path.normpath(str(joined_target))):
+                return True
+    except OSError:
+        # Unreadable/broken symlink check failed; fail closed on the link.
+        return True
+    try:
+        real_str = os.path.realpath(str(candidate))
+        if real_str and _is_sensitive_path(real_str):
+            return True
+    except OSError:
+        return True
+    return False
+
+
 def _normalize_path_str(raw: str, cwd: Path | None) -> str:
-    """Normalize a path string consistently relative to ``cwd`` when under it."""
+    """Normalize a path string consistently relative to ``cwd`` when under it.
+
+    Resolves directory symlinks (such as macOS ``/var`` -> ``/private/var``) on
+    both ``cwd`` and the candidate's parent directory so absolute and relative
+    references to the same file deduplicate cleanly without collapsing leaf
+    file symlinks.
+    """
     collapsed = _collapse_ws(raw)
     if not collapsed:
         return ""
@@ -443,9 +591,14 @@ def _normalize_path_str(raw: str, cwd: Path | None) -> str:
         return collapsed
     if cwd is not None:
         try:
-            resolved_cwd = cwd.resolve()
+            resolved_cwd = Path(os.path.realpath(str(cwd)))
             candidate = expanded if expanded.is_absolute() else (resolved_cwd / expanded)
-            resolved_candidate = Path(os.path.normpath(str(candidate)))
+            norm_candidate = Path(os.path.normpath(str(candidate)))
+            if norm_candidate.name:
+                real_parent = Path(os.path.realpath(str(norm_candidate.parent)))
+                resolved_candidate = real_parent / norm_candidate.name
+            else:
+                resolved_candidate = Path(os.path.realpath(str(norm_candidate)))
             try:
                 rel = resolved_candidate.relative_to(resolved_cwd)
                 rel_str = rel.as_posix()
@@ -458,56 +611,350 @@ def _normalize_path_str(raw: str, cwd: Path | None) -> str:
     return expanded.as_posix()
 
 
-def _is_mutating_shell_command(command: str) -> bool:
-    """Conservatively classify whether a shell command may mutate state."""
-    stripped = command.strip()
-    if not stripped:
-        return False
-    unquoted = _QUOTED_RE.sub("''", stripped)
-    if _SHELL_REDIRECT_RE.search(unquoted):
-        return True
-    segments = [seg.strip() for seg in _SHELL_SEGMENT_SPLIT_RE.split(stripped) if seg.strip()]
-    if not segments:
-        return False
-    for segment in segments:
-        try:
-            tokens = shlex.split(segment)
-        except ValueError:
-            return True
-        idx = 0
-        while idx < len(tokens) and _SHELL_ENV_ASSIGN_RE.match(tokens[idx]):
+def _has_command_substitution(command: str) -> bool:
+    """Return True if ``command`` has ``$(...)`` or backticks outside single quotes."""
+    in_single = False
+    in_double = False
+    idx = 0
+    length = len(command)
+    while idx < length:
+        ch = command[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
             idx += 1
-        if idx >= len(tokens):
             continue
-        cmd = os.path.basename(tokens[idx]).lower()
-        rest = tokens[idx + 1 :]
-        if cmd in _READ_ONLY_SHELL_BINS:
+        if ch == "\\":
+            idx += 2
             continue
-        if cmd == "find":
-            if _FIND_MUTATING_RE.search(" " + " ".join(rest)):
-                return True
+        if ch == "'" and not in_double:
+            in_single = True
+            idx += 1
             continue
-        if cmd == "sed":
-            if any(tok == "-i" or tok.startswith("-i") or tok == "--in-place" for tok in rest):
-                return True
+        if ch == '"':
+            in_double = not in_double
+            idx += 1
             continue
-        if cmd == "git":
-            sub = _git_subcommand(rest)
-            if sub not in _READ_ONLY_GIT_SUBCOMMANDS:
-                return True
-            if sub in {"branch", "tag"} and _GIT_BRANCH_OR_TAG_MUTATING_RE.search(
-                " " + " ".join(rest)
-            ):
-                return True
-            if sub == "remote" and _GIT_REMOTE_MUTATING_RE.search(segment):
-                return True
+        if ch == "`":
+            return True
+        if ch == "$" and idx + 1 < length and command[idx + 1] == "(":
+            return True
+        idx += 1
+    return False
+
+
+@dataclass(frozen=True)
+class _ShellToken:
+    value: str
+    is_op: bool = False
+    adjacent_prev: bool = False
+
+
+def _tokenize_shell(command: str) -> list[_ShellToken]:
+    """Quote-aware POSIX shell tokenizer preserving unquoted operators.
+
+    Raises ``ValueError`` on unterminated quotes or trailing escapes.
+    """
+    tokens: list[_ShellToken] = []
+    idx = 0
+    length = len(command)
+    two_char_ops = ("&&", "||", "|&", ">>", ">&", "&>", ">|", "<<", "<>")
+    one_char_ops = frozenset({";", "&", "|", ">", "<"})
+    prev_was_space = True
+
+    while idx < length:
+        ch = command[idx]
+        if ch in " \t\r\n":
+            prev_was_space = True
+            idx += 1
             continue
+        if ch == "#":
+            # Unquoted comment runs to end of line.
+            while idx < length and command[idx] != "\n":
+                idx += 1
+            prev_was_space = True
+            continue
+        # Unquoted operators.
+        if idx + 1 < length and command[idx : idx + 2] in two_char_ops:
+            tokens.append(
+                _ShellToken(command[idx : idx + 2], is_op=True, adjacent_prev=not prev_was_space)
+            )
+            idx += 2
+            prev_was_space = False
+            continue
+        if ch in one_char_ops:
+            tokens.append(_ShellToken(ch, is_op=True, adjacent_prev=not prev_was_space))
+            idx += 1
+            prev_was_space = False
+            continue
+
+        # Word token (may combine unquoted, single-quoted, and double-quoted runs).
+        adjacent_prev = not prev_was_space
+        buf: list[str] = []
+        while idx < length:
+            c = command[idx]
+            if c in " \t\r\n" or c in one_char_ops:
+                break
+            if c == "'":
+                idx += 1
+                start = idx
+                while idx < length and command[idx] != "'":
+                    idx += 1
+                if idx >= length:
+                    raise ValueError("unterminated single quote")
+                buf.append(command[start:idx])
+                idx += 1
+            elif c == '"':
+                idx += 1
+                while idx < length and command[idx] != '"':
+                    if command[idx] == "\\" and idx + 1 < length:
+                        nxt = command[idx + 1]
+                        if nxt in ('"', "\\", "$", "`", "\n"):
+                            buf.append(nxt)
+                        else:
+                            buf.append("\\" + nxt)
+                        idx += 2
+                    else:
+                        buf.append(command[idx])
+                        idx += 1
+                if idx >= length:
+                    raise ValueError("unterminated double quote")
+                idx += 1
+            elif c == "\\":
+                if idx + 1 >= length:
+                    raise ValueError("trailing escape")
+                buf.append(command[idx + 1])
+                idx += 2
+            else:
+                buf.append(c)
+                idx += 1
+        tokens.append(_ShellToken("".join(buf), is_op=False, adjacent_prev=adjacent_prev))
+        prev_was_space = False
+    return tokens
+
+
+def _split_shell_segments(tokens: Sequence[_ShellToken]) -> list[list[_ShellToken]]:
+    """Split tokenized shell input on unquoted ``;``, ``&``, ``&&``, ``|``, ``||``, ``|&``."""
+    segments: list[list[_ShellToken]] = []
+    current: list[_ShellToken] = []
+    for tok in tokens:
+        if tok.is_op and tok.value in _SHELL_SEGMENT_OPS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _extract_segment_words_and_check_redirects(
+    segment: Sequence[_ShellToken],
+) -> tuple[list[str], bool]:
+    """Return ``(command_words, has_mutating_redirect)`` for one command segment."""
+    words: list[str] = []
+    idx = 0
+    length = len(segment)
+    while idx < length:
+        tok = segment[idx]
+        if tok.is_op and tok.value in _SHELL_REDIRECT_OPS:
+            # Drop an immediately preceding bare fd digit (e.g. ``2`` in ``2>/dev/null``).
+            if tok.adjacent_prev and words and words[-1].isdigit():
+                words.pop()
+            if idx + 1 >= length or segment[idx + 1].is_op:
+                return words, True
+            target = segment[idx + 1].value
+            if tok.value == ">&":
+                if target not in {"0", "1", "2", "-"} and target not in _BENIGN_REDIRECT_TARGETS:
+                    return words, True
+            elif target not in _BENIGN_REDIRECT_TARGETS:
+                return words, True
+            idx += 2
+            continue
+        if tok.is_op and tok.value in {"<", "<<"}:
+            # Input redirection / heredoc is read-only; drop optional fd prefix & target.
+            if tok.adjacent_prev and words and words[-1].isdigit():
+                words.pop()
+            idx += 2 if idx + 1 < length else 1
+            continue
+        words.append(tok.value)
+        idx += 1
+    return words, False
+
+
+def _is_mutating_awk_program(program: str) -> bool:
+    """Return True if an ``awk`` program writes files, pipes output, or runs ``system()``."""
+    # Replace double-quoted strings with empty quotes and strip ``#`` comments so
+    # literal text cannot mask or forge syntax.
+    cleaned_chars: list[str] = []
+    idx = 0
+    length = len(program)
+    in_double = False
+    while idx < length:
+        ch = program[idx]
+        if in_double:
+            if ch == "\\" and idx + 1 < length:
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+                cleaned_chars.append('"')
+            idx += 1
+            continue
+        if ch == '"':
+            in_double = True
+            cleaned_chars.append('"')
+            idx += 1
+            continue
+        if ch == "#":
+            while idx < length and program[idx] != "\n":
+                idx += 1
+            continue
+        cleaned_chars.append(ch)
+        idx += 1
+    cleaned = "".join(cleaned_chars)
+
+    if _AWK_SYSTEM_RE.search(cleaned) is not None:
+        return True
+    if ">>" in cleaned or "|&" in cleaned:
+        return True
+    for match in _AWK_PRINT_RE.finditer(cleaned):
+        pos = match.end()
+        depth = 0
+        while pos < len(cleaned):
+            ch = cleaned[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth > 0:
+                    depth -= 1
+            elif depth == 0:
+                if ch in ";}\n":
+                    break
+                if ch == ">":
+                    return True
+                if ch == "|":
+                    # Single ``|`` is output pipe; ``||`` is logical OR.
+                    if pos + 1 < len(cleaned) and cleaned[pos + 1] == "|":
+                        pos += 2
+                        continue
+                    return True
+            pos += 1
+    return False
+
+
+def _is_mutating_awk_invocation(args: Sequence[str]) -> bool:
+    """Classify an ``awk``/``gawk``/``mawk``/``nawk`` command's argument list."""
+    programs: list[str] = []
+    idx = 0
+    saw_source_flag = False
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            if not saw_source_flag and idx < len(args):
+                programs.append(args[idx])
+            break
+        if tok in {"-i", "--inplace"} or tok.startswith("-i") or tok.startswith("--inplace"):
+            return True
+        if tok in {"-f", "--file"} or tok.startswith("-f") or tok.startswith("--file="):
+            # External script file contents are unknown; conservatively mutating.
+            return True
+        if tok in {"-e", "--source"}:
+            saw_source_flag = True
+            if idx + 1 < len(args):
+                programs.append(args[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--source="):
+            saw_source_flag = True
+            programs.append(tok.split("=", 1)[1])
+            idx += 1
+            continue
+        if tok in _AWK_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if not saw_source_flag:
+            programs.append(tok)
+            saw_source_flag = True
+        idx += 1
+    return any(_is_mutating_awk_program(prog) for prog in programs)
+
+
+def _is_mutating_git_branch(sub_args: Sequence[str]) -> bool:
+    """Return False only for pure listing/querying ``git branch`` invocations."""
+    list_mode = False
+    positional: list[str] = []
+    idx = 0
+    while idx < len(sub_args):
+        tok = sub_args[idx]
+        if tok == "--":
+            positional.extend(sub_args[idx + 1 :])
+            break
+        if tok in {"-l", "--list"}:
+            list_mode = True
+            idx += 1
+            continue
+        if tok in _GIT_BRANCH_MUTATING_FLAGS or any(
+            tok.startswith(f"{flag}=") for flag in ("--set-upstream-to", "--delete", "--move")
+        ):
+            return True
+        if tok in _GIT_BRANCH_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            # Combined short flags such as ``-df`` or ``-m`` mutate.
+            if not tok.startswith("--") and any(ch in tok[1:] for ch in "dDmMcCfut"):
+                return True
+            idx += 1
+            continue
+        positional.append(tok)
+        idx += 1
+    if positional and not list_mode:
         return True
     return False
 
 
-def _git_subcommand(args: Sequence[str]) -> str | None:
-    """Extract the git subcommand skipping global git flags like ``-C <dir>``."""
+def _is_mutating_git_tag(sub_args: Sequence[str]) -> bool:
+    """Return False only for pure listing/verifying ``git tag`` invocations."""
+    read_mode = False
+    positional: list[str] = []
+    idx = 0
+    while idx < len(sub_args):
+        tok = sub_args[idx]
+        if tok == "--":
+            positional.extend(sub_args[idx + 1 :])
+            break
+        if tok in {"-l", "--list", "-v", "--verify"}:
+            read_mode = True
+            idx += 1
+            continue
+        if tok in _GIT_TAG_MUTATING_FLAGS or any(
+            tok.startswith(f"{flag}=")
+            for flag in ("--message", "--file", "--local-user", "--cleanup")
+        ):
+            return True
+        if tok in _GIT_TAG_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            if not tok.startswith("--") and any(ch in tok[1:] for ch in "asudfmF"):
+                return True
+            idx += 1
+            continue
+        positional.append(tok)
+        idx += 1
+    if positional and not read_mode:
+        return True
+    return False
+
+
+def _git_subcommand_and_args(args: Sequence[str]) -> tuple[str | None, list[str]]:
+    """Extract ``(subcommand, sub_args)`` skipping global git flags like ``-C <dir>``."""
     takes_value = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
     idx = 0
     while idx < len(args):
@@ -518,14 +965,71 @@ def _git_subcommand(args: Sequence[str]) -> str | None:
         if tok.startswith("-"):
             idx += 1
             continue
-        return tok.lower()
-    return None
+        return tok.lower(), list(args[idx + 1 :])
+    return None, []
+
+
+def _is_mutating_shell_command(command: str) -> bool:
+    """Conservatively classify whether a shell command may mutate state."""
+    stripped = command.strip()
+    if not stripped:
+        return False
+    if _has_command_substitution(stripped):
+        return True
+    try:
+        tokens = _tokenize_shell(stripped)
+    except ValueError:
+        return True
+    segments = _split_shell_segments(tokens)
+    if not segments:
+        return False
+    for segment in segments:
+        words, has_mutating_redirect = _extract_segment_words_and_check_redirects(segment)
+        if has_mutating_redirect:
+            return True
+        idx = 0
+        while idx < len(words) and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
+            idx += 1
+        if idx >= len(words):
+            continue
+        cmd = os.path.basename(words[idx]).lower()
+        rest = words[idx + 1 :]
+        if cmd in _READ_ONLY_SHELL_BINS:
+            continue
+        if cmd in _AWK_BINS:
+            if _is_mutating_awk_invocation(rest):
+                return True
+            continue
+        if cmd == "find":
+            if any(tok in _FIND_MUTATING_FLAGS for tok in rest):
+                return True
+            continue
+        if cmd == "sed":
+            if any(tok == "-i" or tok.startswith("-i") or tok == "--in-place" for tok in rest):
+                return True
+            continue
+        if cmd == "git":
+            sub, sub_args = _git_subcommand_and_args(rest)
+            if sub not in _READ_ONLY_GIT_SUBCOMMANDS:
+                return True
+            if sub == "branch" and _is_mutating_git_branch(sub_args):
+                return True
+            if sub == "tag" and _is_mutating_git_tag(sub_args):
+                return True
+            if sub == "remote" and any(tok in _GIT_REMOTE_MUTATING_SUBS for tok in sub_args):
+                return True
+            continue
+        return True
+    return False
 
 
 def _extract_git_push_refs(command: str, secrets: Sequence[str] = ()) -> list[str]:
     """Parse pushed remote/refspecs from ``git push`` invocations in ``command``."""
     pushed: list[str] = []
-    segments = [seg.strip() for seg in _SHELL_SEGMENT_SPLIT_RE.split(command) if seg.strip()]
+    try:
+        tokens = _tokenize_shell(command)
+    except ValueError:
+        return pushed
     takes_value = {
         "-o",
         "--push-option",
@@ -538,30 +1042,16 @@ def _extract_git_push_refs(command: str, secrets: Sequence[str] = ()) -> list[st
         "--git-dir",
         "--work-tree",
     }
-    for segment in segments:
-        try:
-            tokens = shlex.split(segment)
-        except ValueError:
-            continue
+    for segment in _split_shell_segments(tokens):
+        words, _ = _extract_segment_words_and_check_redirects(segment)
         idx = 0
-        while idx < len(tokens) and _SHELL_ENV_ASSIGN_RE.match(tokens[idx]):
+        while idx < len(words) and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
             idx += 1
-        if idx >= len(tokens) or os.path.basename(tokens[idx]).lower() != "git":
+        if idx >= len(words) or os.path.basename(words[idx]).lower() != "git":
             continue
-        rest = tokens[idx + 1 :]
-        sub_idx = 0
-        git_global_value = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
-        while sub_idx < len(rest):
-            if rest[sub_idx] in git_global_value:
-                sub_idx += 2
-                continue
-            if rest[sub_idx].startswith("-"):
-                sub_idx += 1
-                continue
-            break
-        if sub_idx >= len(rest) or rest[sub_idx].lower() != "push":
+        sub, push_args = _git_subcommand_and_args(words[idx + 1 :])
+        if sub != "push":
             continue
-        push_args = rest[sub_idx + 1 :]
         positional: list[str] = []
         flags: list[str] = []
         pidx = 0
@@ -689,7 +1179,7 @@ class ExecutionArtifactLedger:
         self._primary_source_reads: dict[str, None] = {}
         self._other_source_reads: dict[str, None] = {}
         self._mutated_files: dict[str, None] = {}
-        self._mutating_commands: deque[MutatingCommandEntry] = deque(maxlen=MAX_MUTATING_COMMANDS)
+        self._mutating_commands: deque[_StoredCommandEntry] = deque(maxlen=MAX_MUTATING_COMMANDS)
         self._git_pushed_refs: dict[str, None] = {}
         self._git_activity: GitActivitySnapshot | None = None
         self._mutation_count: int = 0
@@ -718,7 +1208,17 @@ class ExecutionArtifactLedger:
 
     @property
     def mutating_commands(self) -> tuple[MutatingCommandEntry, ...]:
-        return tuple(self._mutating_commands)
+        return tuple(
+            MutatingCommandEntry(
+                tool=entry.tool,
+                summary=_truncate_command_summary(
+                    scrub_secrets(entry.raw_summary, self._secrets),
+                    MAX_COMMAND_SUMMARY_CHARS,
+                ),
+                exit_status=entry.exit_status,
+            )
+            for entry in self._mutating_commands
+        )
 
     @property
     def git_pushed_refs(self) -> tuple[str, ...]:
@@ -731,10 +1231,10 @@ class ExecutionArtifactLedger:
     def _add_source_read(self, raw_path: Any, *, require_file_like: bool = False) -> None:
         if not isinstance(raw_path, str) or not raw_path.strip():
             return
-        if _is_sensitive_path(raw_path):
+        if _is_sensitive_candidate(raw_path, self._cwd):
             return
         normalized = _normalize_path_str(raw_path, self._cwd)
-        if not normalized or _is_sensitive_path(normalized):
+        if not normalized or _is_sensitive_candidate(normalized, self._cwd):
             return
         if require_file_like and not Path(normalized).suffix:
             return
@@ -752,10 +1252,10 @@ class ExecutionArtifactLedger:
     def _add_mutated_file(self, raw_path: Any, *, secrets: Sequence[str] = ()) -> None:
         if not isinstance(raw_path, str) or not raw_path.strip():
             return
-        if _is_sensitive_path(raw_path):
+        if _is_sensitive_candidate(raw_path, self._cwd):
             return
         normalized = _normalize_path_str(raw_path, self._cwd)
-        if not normalized or _is_sensitive_path(normalized):
+        if not normalized or _is_sensitive_candidate(normalized, self._cwd):
             return
         all_secrets = (*self._secrets, *secrets) if secrets else self._secrets
         cleaned = scrub_secrets(normalized, all_secrets).strip()
@@ -824,13 +1324,13 @@ class ExecutionArtifactLedger:
                     self._git_pushed_refs[ref] = None
             if _is_mutating_shell_command(command):
                 self._mutation_count += 1
-                summary = scrub_secrets(_collapse_ws(command), self._secrets)
-                if len(summary) > MAX_COMMAND_SUMMARY_CHARS:
-                    summary = summary[: MAX_COMMAND_SUMMARY_CHARS - 3].rstrip() + "..."
+                stored = scrub_secrets(_collapse_ws(command), self._secrets)[
+                    :_MAX_STORED_COMMAND_CHARS
+                ]
                 self._mutating_commands.append(
-                    MutatingCommandEntry(
+                    _StoredCommandEntry(
                         tool="bash",
-                        summary=summary,
+                        raw_summary=stored,
                         exit_status=_extract_exit_status(result_text, is_error),
                     )
                 )
@@ -843,13 +1343,13 @@ class ExecutionArtifactLedger:
                 return
             if _is_mutating_eval_code(code):
                 self._mutation_count += 1
-                summary = scrub_secrets(_collapse_ws(code), self._secrets)
-                if len(summary) > MAX_COMMAND_SUMMARY_CHARS:
-                    summary = summary[: MAX_COMMAND_SUMMARY_CHARS - 3].rstrip() + "..."
+                stored = scrub_secrets(_collapse_ws(code), self._secrets)[
+                    :_MAX_STORED_COMMAND_CHARS
+                ]
                 self._mutating_commands.append(
-                    MutatingCommandEntry(
+                    _StoredCommandEntry(
                         tool="eval",
-                        summary=summary,
+                        raw_summary=stored,
                         exit_status=_extract_exit_status(result_text, is_error),
                     )
                 )
@@ -975,12 +1475,12 @@ class ExecutionArtifactLedger:
                     if rel_path.endswith("/") or _has_skipped_path_segment(rel_path):
                         continue
                     full_candidate = git_root / rel_path
-                    if _is_sensitive_path(str(full_candidate)):
+                    if _is_sensitive_candidate(str(full_candidate), self._cwd):
                         continue
                     norm = _normalize_path_str(str(full_candidate), self._cwd)
                     if (
                         norm
-                        and not _is_sensitive_path(norm)
+                        and not _is_sensitive_candidate(norm, self._cwd)
                         and not _has_skipped_path_segment(norm)
                     ):
                         cleaned = scrub_secrets(norm, all_secrets)
@@ -1013,12 +1513,12 @@ class ExecutionArtifactLedger:
                         if not rel_path or _has_skipped_path_segment(rel_path):
                             continue
                         full_candidate = git_root / rel_path
-                        if _is_sensitive_path(str(full_candidate)):
+                        if _is_sensitive_candidate(str(full_candidate), self._cwd):
                             continue
                         norm = _normalize_path_str(str(full_candidate), self._cwd)
                         if (
                             norm
-                            and not _is_sensitive_path(norm)
+                            and not _is_sensitive_candidate(norm, self._cwd)
                             and not _has_skipped_path_segment(norm)
                         ):
                             cleaned = scrub_secrets(norm, all_secrets)
@@ -1120,8 +1620,13 @@ class ExecutionArtifactLedger:
                 cmds = list(self._mutating_commands)[-cmd_limit:]
                 cmd_lines = ["Recent mutating commands:"]
                 for entry in cmds:
+                    # Scrub against ALL runtime secrets BEFORE truncating to 160 chars
+                    # so a secret straddling the boundary never leaks a plaintext prefix.
+                    scrubbed_summary = _truncate_command_summary(
+                        _clean(entry.raw_summary), MAX_COMMAND_SUMMARY_CHARS
+                    )
                     cmd_lines.append(
-                        f"- [{entry.tool} exit={entry.exit_status}] {_clean(entry.summary)}"
+                        f"- [{entry.tool} exit={entry.exit_status}] {scrubbed_summary}"
                     )
                 sections.append("\n".join(cmd_lines))
 

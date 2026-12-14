@@ -21,12 +21,17 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import signal
+import shutil
 import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from local_operator.harness.types import AgentTool, TextContent, ToolResult
+from local_operator.harness.types import (
+    AgentTool,
+    ImageContent,
+    TextContent,
+    ToolResult,
+)
 from local_operator.harness.verifier import NOT_DISPATCHED_DETAIL
 from local_operator.harness.verifier_preview import (
     DEFAULT_MAX_PREVIEW_PAGES,
@@ -34,6 +39,11 @@ from local_operator.harness.verifier_preview import (
     MAX_PREVIEW_FILE_BYTES,
     bound_preview_image,
     render_deliverable_preview,
+)
+from local_operator.procstate import (
+    detached_popen_kwargs,
+    is_windows,
+    terminate_process_tree,
 )
 from local_operator.redaction_shapes import scrub_secrets
 from local_operator.tools.shell_env import (
@@ -69,6 +79,22 @@ VERIFIER_SHELL_SAFE_INHERIT_VARS: tuple[str, ...] = (
     "USER",
     "LOGNAME",
     "SHELL",
+)
+#: Additional Windows runtime variables inherited by read-only shell commands.
+_WINDOWS_SHELL_SAFE_INHERIT_VARS: tuple[str, ...] = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+)
+#: Standard Git for Windows install paths checked when ``bash`` is not on PATH.
+_WINDOWS_GIT_BASH_RELPATHS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("ProgramFiles", ("Git", "bin", "bash.exe")),
+    ("ProgramFiles(x86)", ("Git", "bin", "bash.exe")),
+    ("LOCALAPPDATA", ("Programs", "Git", "bin", "bash.exe")),
 )
 
 #: Lexical write-deny, applied to verifier shell inspection commands.
@@ -132,13 +158,44 @@ def obvious_write(command: str) -> bool:
 
 
 def _terminate_process_group(pid: int | None) -> None:
-    """Best-effort SIGKILL of an inspect child's process group."""
+    """Best-effort cross-platform termination of an inspect child's process tree."""
     if pid is None or pid <= 0:
         return
     try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+        terminate_process_tree(pid, force=True)
+    except Exception:  # noqa: BLE001 — best-effort cleanup
         pass
+
+
+def _resolve_inspect_shell() -> str | None:
+    """Resolve a POSIX-compatible bash/sh interpreter across POSIX and Windows."""
+    if is_windows():
+        found = shutil.which("bash")
+        if found:
+            return found
+        for env_var, parts in _WINDOWS_GIT_BASH_RELPATHS:
+            root = os.environ.get(env_var)
+            if not root:
+                continue
+            candidate = os.path.join(root, *parts)
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+    return shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh")
+
+
+def _load_bounded_image(candidate: Path) -> ImageContent:
+    """Synchronously validate, read, and bound a local raster image for offload via to_thread."""
+    stat = candidate.stat()
+    if not candidate.is_file():
+        raise FileNotFoundError(str(candidate))
+    if stat.st_size > VERIFIER_INSPECT_MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"Image file exceeds {VERIFIER_INSPECT_MAX_IMAGE_BYTES} bytes limit: {candidate}"
+        )
+    raw_bytes = candidate.read_bytes()
+    bounded_img, _w, _h = bound_preview_image(raw_bytes)
+    return bounded_img
 
 
 def build_local_verifier_inspector(
@@ -156,12 +213,14 @@ def build_local_verifier_inspector(
     ``Evidence ID: inspection-N`` receipts for text, direct image, and rendered
     visual preview inspections.
     """
+    inherit_vars = tuple(safe_inherit_vars)
+    if is_windows():
+        inherit_vars = (*inherit_vars, *_WINDOWS_SHELL_SAFE_INHERIT_VARS)
     shell_policy = ShellEnvironmentPolicy(
         mode=MODE_ALLOWLIST,
-        inherit=tuple(safe_inherit_vars),
+        inherit=inherit_vars,
         exclude=excluded_env_names,
     )
-    shell_bin = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
 
     def _not_dispatched(tool_call_id: str, message: str) -> ToolResult:
         return ToolResult(
@@ -178,9 +237,11 @@ def build_local_verifier_inspector(
         del signal, on_update, context
         arguments = dict(args or {})
         unknown = set(arguments) - {"command", "image_path", "render_preview", "timeout_s", "pages"}
-        has_command = "command" in arguments and arguments["command"] is not None
-        has_image = "image_path" in arguments and arguments["image_path"] is not None
-        has_preview = "render_preview" in arguments and arguments["render_preview"] is not None
+        has_command = arguments.get("command") is not None
+        has_image = arguments.get("image_path") is not None
+        has_preview = arguments.get("render_preview") is not None
+        has_timeout = arguments.get("timeout_s") is not None
+        has_pages = arguments.get("pages") is not None
         selected_modes = int(has_command) + int(has_image) + int(has_preview)
 
         if unknown or selected_modes != 1:
@@ -205,7 +266,7 @@ def build_local_verifier_inspector(
 
         # Mode 1: Direct local image inspection.
         if has_image:
-            if "timeout_s" in arguments or "pages" in arguments:
+            if has_timeout or has_pages:
                 return _not_dispatched(
                     tool_call_id,
                     "Invalid arguments: 'timeout_s' and 'pages' cannot be used with 'image_path'.",
@@ -217,19 +278,7 @@ def build_local_verifier_inspector(
             if not candidate.is_absolute():
                 candidate = cwd / candidate
             try:
-                stat = candidate.stat()
-                if not candidate.is_file():
-                    raise FileNotFoundError(str(candidate))
-                if stat.st_size > VERIFIER_INSPECT_MAX_IMAGE_BYTES:
-                    return _not_dispatched(
-                        tool_call_id,
-                        (
-                            f"Image file exceeds {VERIFIER_INSPECT_MAX_IMAGE_BYTES} "
-                            f"bytes limit: {candidate}"
-                        ),
-                    )
-                raw_bytes = candidate.read_bytes()
-                bounded_img, _w, _h = bound_preview_image(raw_bytes)
+                bounded_img = await asyncio.to_thread(_load_bounded_image, candidate)
             except Exception as error:  # noqa: BLE001 — non-dispatched file/image error
                 return _not_dispatched(
                     tool_call_id,
@@ -247,7 +296,7 @@ def build_local_verifier_inspector(
 
         # Mode 2: Isolated read-only visual deliverable preview rendering.
         if has_preview:
-            if "timeout_s" in arguments:
+            if has_timeout:
                 return _not_dispatched(
                     tool_call_id,
                     "Invalid arguments: 'timeout_s' cannot be used with 'render_preview'.",
@@ -311,13 +360,14 @@ def build_local_verifier_inspector(
             )
 
         # Mode 3: Read-only shell inspection path.
-        if "pages" in arguments:
+        if has_pages:
             return _not_dispatched(
                 tool_call_id,
                 "Invalid arguments: 'pages' can only be used with 'render_preview'.",
             )
         command = arguments.get("command")
-        timeout = arguments.get("timeout_s", VERIFIER_INSPECT_DEFAULT_TIMEOUT_S)
+        raw_timeout = arguments.get("timeout_s")
+        timeout = VERIFIER_INSPECT_DEFAULT_TIMEOUT_S if raw_timeout is None else raw_timeout
         if (
             not isinstance(command, str)
             or not command.strip()
@@ -343,6 +393,16 @@ def build_local_verifier_inspector(
                 ),
             )
 
+        shell_bin = _resolve_inspect_shell()
+        if shell_bin is None:
+            return _not_dispatched(
+                tool_call_id,
+                (
+                    "Refused: no bash interpreter found on this Windows host "
+                    "(install Git for Windows to enable read-only shell inspection)."
+                ),
+            )
+
         effective_timeout = float(timeout)
         if deadline is not None:
             effective_timeout = min(effective_timeout, max(0.5, deadline - time.monotonic()))
@@ -357,7 +417,7 @@ def build_local_verifier_inspector(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+            **detached_popen_kwargs(),
         )
         timed_out = False
         try:

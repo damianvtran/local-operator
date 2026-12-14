@@ -75,6 +75,33 @@ def test_fence_and_brief_prose_tolerant_json_decoding(wrapped: str) -> None:
     assert "MET: cell B2" in findings
 
 
+def test_fenced_and_prose_json_with_embedded_triple_backticks_in_strings() -> None:
+    ev = _evidence()
+    row_with_code_fence = {
+        "requirement": "script outputs expected markdown",
+        "status": "MET",
+        "modality": "text",
+        "evidence_ids": ["inspection-1"],
+        "findings": "Observed snippet:\n```python\nx = 42\n```\nMatches spec.",
+    }
+    raw_obj = json.dumps({"requirements": [row_with_code_fence]})
+
+    for candidate in (
+        f"```json\n{raw_obj}\n```",
+        f"Here is my assessment:\n```json\n{raw_obj}\n```\nDone.",
+        f"Assessment:\n{raw_obj}\nComplete.",
+    ):
+        status, findings = assess_completion(candidate, ev)
+        assert status == "PASS", (candidate, findings)
+        assert "MET: script outputs expected markdown" in findings
+
+    # Unmatched extra fence outside valid JSON still fails closed.
+    unmatched = f"```json\n{raw_obj}\n"
+    status_unmatched, findings_unmatched = assess_completion(unmatched, ev)
+    assert status_unmatched == "INCONCLUSIVE"
+    assert "not one JSON object" in findings_unmatched
+
+
 def test_fenced_decoder_still_rejects_duplicate_keys_multiple_objects_and_prose_only() -> None:
     ev = _evidence()
 

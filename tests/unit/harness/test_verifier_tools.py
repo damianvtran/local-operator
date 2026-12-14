@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import time
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 from PIL import Image
 from pypdf import PdfWriter
 
+from local_operator.harness import verifier_tools as tools_mod
 from local_operator.harness.types import ImageContent, TextContent, ToolContext
 from local_operator.harness.verifier import NOT_DISPATCHED_DETAIL, counted_host_tools
 from local_operator.harness.verifier_evidence import VerifierEvidence, assess_completion
@@ -180,3 +182,90 @@ async def test_inspect_target_command_image_and_render_preview_with_typed_eviden
     )
     status, findings = assess_completion(verdict_json, evidence)
     assert status == "PASS", findings
+
+
+@pytest.mark.asyncio
+async def test_inspect_target_accepts_explicit_none_optional_args_and_offloads_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "metrics.txt").write_text("ok=1\n", encoding="utf-8")
+    _write_png(tmp_path / "chart.png", (320, 200))
+
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def tracking_to_thread(func, *args, **kwargs):  # type: ignore[no-untyped-def]
+        to_thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(tools_mod.asyncio, "to_thread", tracking_to_thread)
+
+    tool = build_local_verifier_inspector(cwd=tmp_path)
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    # Explicit None on unused optional args must behave identically to omitting them.
+    img_res = await tool.execute(
+        "n1",
+        {"image_path": "chart.png", "timeout_s": None, "pages": None},
+        None,
+        None,
+        ctx,
+    )
+    assert img_res.is_error is False, img_res.text
+    assert "_load_bounded_image" in to_thread_calls
+
+    cmd_res = await tool.execute(
+        "n2",
+        {"command": "cat metrics.txt", "timeout_s": None, "pages": None},
+        None,
+        None,
+        ctx,
+    )
+    assert cmd_res.is_error is False, cmd_res.text
+    assert "ok=1" in cmd_res.text
+
+    prev_res = await tool.execute(
+        "n3",
+        {"render_preview": "chart.png", "timeout_s": None, "pages": None},
+        None,
+        None,
+        ctx,
+    )
+    assert prev_res.is_error is False, prev_res.text
+
+
+@pytest.mark.asyncio
+async def test_windows_shell_resolution_and_cross_platform_termination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools_mod, "is_windows", lambda: True)
+    monkeypatch.setattr(tools_mod.shutil, "which", lambda _name: None)
+
+    # 1) When no bash exists on Windows, return clean not-dispatched refusal (no FileNotFoundError).
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    assert tools_mod._resolve_inspect_shell() is None
+
+    tool = build_local_verifier_inspector(cwd=tmp_path)
+    res = await tool.execute("w1", {"command": "ls"}, None, None, ToolContext(cwd=str(tmp_path)))
+    assert res.is_error is True
+    assert res.details and res.details.get(NOT_DISPATCHED_DETAIL) is True
+    assert "Git for Windows" in res.text
+
+    # 2) Resolves Git for Windows bash.exe from ProgramFiles when installed.
+    git_bash = tmp_path / "Git" / "bin" / "bash.exe"
+    git_bash.parent.mkdir(parents=True)
+    git_bash.write_text("", encoding="utf-8")
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    assert tools_mod._resolve_inspect_shell() == str(git_bash)
+
+    # 3) _terminate_process_group delegates to cross-platform terminate_process_tree.
+    killed: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        tools_mod,
+        "terminate_process_tree",
+        lambda pid, *, force=False: killed.append((pid, force)) or True,
+    )
+    tools_mod._terminate_process_group(12345)
+    assert killed == [(12345, True)]
