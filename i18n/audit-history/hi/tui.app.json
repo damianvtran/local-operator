@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "tui.app",
-  "history_sha256": "c44713b738370f3e1e9802da76130e816f16de58242df9a01c277f4a6922dbf7",
+  "history_sha256": "3ddcf30bd22adddfcf89503a62d5447a8dfcf01362afb78eeffadc826b1e8ce9",
   "entries": [
     {
       "locale": "hi",
@@ -194,6 +194,34 @@
       },
       "status": "passed",
       "note": "Independent delta audit of hi/tui.app at bed4004d8c8f (unchanged at f0f38b57129d) by i18n-auditor (anthropic/claude-opus-4-6): clean pass, all 6 maxCells=74 keys fit (50-63/74), danda/nuktas exact."
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.app",
+      "source_sha256": "508ebeeef9dae253739571fea260e777203bf278e794b8232c192a27605d5865",
+      "context_sha256": "456f5a2c629bea1078d360f3d8558a76a309b24d4cd9b967b61c6130c86cb05e",
+      "target_sha256": "ec6f2cccb188fe6a380b0a9730e63cdf1533c193e35484194fd1101fd5da63d9",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "round": "pr5255-w2",
+      "evidence": "i18n/audits/evidence/hi/tui.app/pr5255-w2/record.json",
+      "note": "PR #5255 Wave 2 evidence binding for hi/tui.app at f0f38b57129d (auditor 0498da03-ce4d-4ec3-a818-d8e91a4c6c01, anthropic/claude-opus-4-6): clean pass, 0 findings. Evidence: i18n/audits/evidence/hi/tui.app/pr5255-w2/record.json"
     }
   ]
 }

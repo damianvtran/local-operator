@@ -285,6 +285,19 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "providers/auth_cli.py, server/utils/desktop_auth.py and tui/app.py; "
         "callbacks and operation snapshots carry finished text, never a catalogue key"
     ),
+    # Deferred in PR #5255: every key is rendered in-process into a finished
+    # string (API-key check verdicts in providers/key_check.py, the rejected-key
+    # CLI/TUI retry CTA in providers/registry.py, and the Radient router display
+    # name in model/defaults.py); zero envelope identities reference this
+    # namespace, removing 1,601 B from hi's eager wire bundle.
+    "wire.providers.connect": (
+        "provider-connect API-key check verdicts, rejected-key login CTA, and "
+        "router suggestion display name rendered in-process by "
+        "providers/key_check.py (_text = render_resolved), providers/registry.py "
+        '(_t = tr("wire.providers.connect")), and model/defaults.py '
+        "(_keyed_name = render_resolved); all consumers carry finished strings, "
+        "never a catalogue key"
+    ),
     # Deferred rather than raising the eager total ceiling (PR #4356): with
     # these four keys hi's eager total reached 78,943 B against
     # EAGER_TOTAL_MAX_BYTES (77,824 B), and no client resolves one of them.

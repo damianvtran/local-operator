@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.app",
-  "history_sha256": "3d8d09f1bb08dcac4233c68dc714355c2c8a768aa17a4036c88b51305fcb4d57",
+  "history_sha256": "d06237fca3dc0f3487683f3633be7541e66e0d2aab86ed35397c10c2810bf840",
   "entries": [
     {
       "locale": "vi",
@@ -234,6 +234,34 @@
       },
       "status": "passed",
       "note": "Independent Wave 2 delta audit of vi/tui.app at f0f38b57129d by i18n-auditor (anthropic/claude-opus-4-6): clean pass, DELTA-vi-1 resolved (waking_splash 66/74), NFC exact; all 6 maxCells=74 keys fit (62-71/74)."
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.app",
+      "source_sha256": "508ebeeef9dae253739571fea260e777203bf278e794b8232c192a27605d5865",
+      "context_sha256": "456f5a2c629bea1078d360f3d8558a76a309b24d4cd9b967b61c6130c86cb05e",
+      "target_sha256": "278d1853f695713d420ff044c8ee8f0c203a2d0bae0c1be8a3084a5dd156a7db",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "round": "pr5255-w2",
+      "evidence": "i18n/audits/evidence/vi/tui.app/pr5255-w2/record.json",
+      "note": "PR #5255 Wave 2 evidence binding for vi/tui.app at f0f38b57129d (auditor 0498da03-ce4d-4ec3-a818-d8e91a4c6c01, anthropic/claude-opus-4-6): clean pass, 0 findings. Evidence: i18n/audits/evidence/vi/tui.app/pr5255-w2/record.json"
     }
   ]
 }

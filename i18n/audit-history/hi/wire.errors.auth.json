@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.errors.auth",
-  "history_sha256": "9f33f35ff1a0c07d661c2c082711551ec35ba3f9b15b68c841a426b91217c5c5",
+  "history_sha256": "c68e72bd56ccf209afdf8b7373591f71b043ef481a54294a07e17e4fd55d0ab9",
   "entries": [
     {
       "locale": "hi",
@@ -26,6 +26,33 @@
       },
       "status": "passed",
       "note": "Independent audit of hi/wire.errors.auth (1 added, 3 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, 0 blocker/major, 1 nit (AUD-hi-2 Sanskritised 'निरस्तीकरण' in key_rejected)."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.errors.auth",
+      "source_sha256": "b684f0815f239f834041ca8572e96cc643946a1eb7a365f4283e58e5c4771e20",
+      "target_sha256": "253475dbba4b54e4e5fef61bc92c27d12d2b9e9609873b1cdf581100a3427823",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "round": "pr5255-w1",
+      "evidence": "i18n/audits/evidence/hi/wire.errors.auth/pr5255-w1/record.json",
+      "note": "PR #5255 Wave 1 evidence binding for hi/wire.errors.auth at a13eab62ed26 (auditor 0498da03-ce4d-4ec3-a818-d8e91a4c6c01, anthropic/claude-opus-4-6): passed, 0 blocker/major, 1 nit (AUD-hi-2). Evidence: i18n/audits/evidence/hi/wire.errors.auth/pr5255-w1/record.json"
     }
   ]
 }

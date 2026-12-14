@@ -625,6 +625,31 @@
         "tui/app.py": 1
       }
     },
+    "wire.providers.connect": {
+      "reason": "provider-connect API-key check verdicts, rejected-key login CTA, and router suggestion display name rendered in-process by providers/key_check.py (_text = render_resolved), providers/registry.py (_t = tr(\"wire.providers.connect\")), and model/defaults.py (_keyed_name = render_resolved); all consumers carry finished strings, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/providers/key_check.py",
+          "symbol": "_text / invalid_characters_reason / classify / _unverified / check_api_key",
+          "note": "render_resolved finishes every verdict sentence in-process; KeyCheck.reason carries finished prose (painted inside refusal text or printed by CLI/TUI), never a catalogue key"
+        },
+        {
+          "path": "local_operator/providers/registry.py",
+          "symbol": "create_api_key_login (_t)",
+          "note": "_t = _tr(\"wire.providers.connect\") renders key_rejected (for comparison) and key_rejected_cta (raised as LoginError finished text), never an envelope identity"
+        },
+        {
+          "path": "local_operator/model/defaults.py",
+          "symbol": "_keyed_name",
+          "note": "render_resolved finishes the Radient router suggestion display name in-process; SuggestedModel.name carries the plain display string, never a catalogue key"
+        }
+      ],
+      "references": {
+        "model/defaults.py": 2,
+        "providers/key_check.py": 2,
+        "providers/registry.py": 2
+      }
+    },
     "wire.providers.reauth": {
       "reason": "Google sign-in recovery notice and login-status state words rendered in-process: providers/failover.py::sign_in_required_text (render_record) and providers/auth_cli.py::_sign_in_required_state (render_resolved); the session notice and the login-status line carry finished text, never a catalogue key",
       "render_points": [

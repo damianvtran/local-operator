@@ -70,7 +70,14 @@ DEFERRED_MAX_BYTES = 160 * 1024
 #: NOT raised for wire.team_integrations (PR #4297): its 22 consent-card keys
 #: put hi at 78,277 B, 453 B over; the card is rendered in-process into plain
 #: strings, so the namespace was deferred instead, returning hi to 74,472 B.
-EAGER_TOTAL_MAX_BYTES = 76 * 1024
+#:
+#: Raised 76 -> 80 KiB (81,920 B) on 2026-12-14 (PR #5255): origin/main already
+#: sat at 77,819 B in hi (5 B headroom). Actionable onboarding CTAs grew eager
+#: envelope-identity namespaces wire.errors.auth (+1,123 B in hi) and
+#: wire.errors.desktop (+282 B in hi), which cannot be deferred. Plain-string
+#: wire.providers.connect (1,601 B in hi) was deferred first, leaving hi at
+#: 78,088 B (264 B over 76 KiB) with 3,832 B headroom under 80 KiB.
+EAGER_TOTAL_MAX_BYTES = 80 * 1024
 
 
 def _eager_namespaces(locale: str) -> tuple[str, ...]:
@@ -131,6 +138,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.github",
         "wire.errors.bedrock",
         "wire.login.bedrock",
+        "wire.providers.connect",
         "wire.providers.reauth",
         "wire.errors.sdk_spec",
         "wire.team_integrations",

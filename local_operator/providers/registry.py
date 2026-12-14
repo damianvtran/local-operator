@@ -531,12 +531,11 @@ def create_api_key_login(
                 check_label = (
                     base_def.name.split(" (", 1)[0] if base_def is not None else provider_label
                 )
-                generic_rejected = _tr("wire.providers.connect")(
-                    _wc.key_rejected(label=check_label)
-                )
+                _t = _tr("wire.providers.connect")
+                generic_rejected = _t(_wc.key_rejected(label=check_label))
                 if not verdict.reason or verdict.reason == generic_rejected:
                     raise LoginError(
-                        _tr("wire.providers.connect")(
+                        _t(
                             _wc.key_rejected_cta(
                                 label=provider_label,
                                 command=command,
