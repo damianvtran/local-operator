@@ -43,6 +43,7 @@ from local_operator.harness.pdf_pages import pdf_page_count
 from local_operator.harness.types import ImageContent
 from local_operator.helpers import pillow_image_module
 from local_operator.imaging import (
+    IMAGE_INGEST_MAX_EDGE,
     IMAGE_MAX_PIXELS,
     IMAGE_SCREEN_MAX_EDGE,
     bound_image_for_model,
@@ -119,6 +120,7 @@ class PreviewRenderResult:
     renderer: str | None = None
     error: str | None = None
     not_dispatched: bool = False
+    preview_unavailable: bool = False
 
     @property
     def ok(self) -> bool:
@@ -276,7 +278,7 @@ def crop_image_bytes(
 def bound_preview_image(
     raw_bytes: bytes,
     *,
-    max_edge: int = IMAGE_SCREEN_MAX_EDGE,
+    max_edge: int = IMAGE_INGEST_MAX_EDGE,
     crop: tuple[float, float, float, float] | None = None,
 ) -> tuple[ImageContent, int, int]:
     """Decode, optionally crop at native resolution, and bound raster image bytes."""
@@ -506,6 +508,7 @@ def _render_pdf_pages(
     crop: tuple[float, float, float, float] | None = None,
     deadline: float,
     max_edge: int,
+    contact_sheet_max_edge: int | None = None,
     display_name: str,
     renderer_prefix: str = "",
 ) -> PreviewRenderResult:
@@ -571,6 +574,7 @@ def _render_pdf_pages(
             total_pages=total_pages,
             error=msg,
             not_dispatched=True,
+            preview_unavailable=True,
         )
 
     use_contact_sheet = len(requested) > MAX_FULL_RES_PREVIEW_PAGES
@@ -856,8 +860,11 @@ def _render_pdf_pages(
                 dims_notes.append(f"p{page_num}:{width}x{height}")
 
     if use_contact_sheet:
+        sheet_edge = (
+            contact_sheet_max_edge if contact_sheet_max_edge is not None else IMAGE_SCREEN_MAX_EDGE
+        )
         try:
-            grid_images, grid_notes = _compose_contact_sheets(sheet_rasters, max_edge=max_edge)
+            grid_images, grid_notes = _compose_contact_sheets(sheet_rasters, max_edge=sheet_edge)
         except Exception as error:  # noqa: BLE001
             msg = f"Failed composing contact-sheet preview of {display_name!r}: {error}"
             return PreviewRenderResult(
@@ -1066,6 +1073,7 @@ def _render_svg(
                 renderer="soffice",
                 error=msg,
                 not_dispatched=not_dispatched,
+                preview_unavailable=not_dispatched,
             )
         return _render_pdf_pages(
             pdf_path,
@@ -1083,7 +1091,13 @@ def _render_svg(
         f"Unable to render SVG preview for {display_name!r}: none of 'rsvg-convert', "
         "'cairosvg', or 'soffice' are available."
     )
-    return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
+    return PreviewRenderResult(
+        images=[],
+        summary=msg,
+        error=msg,
+        not_dispatched=True,
+        preview_unavailable=True,
+    )
 
 
 def _format_video_timestamp(seconds: float) -> str:
@@ -1334,6 +1348,7 @@ def _render_video_preview(
     crop: tuple[float, float, float, float] | None = None,
     deadline: float,
     max_edge: int,
+    contact_sheet_max_edge: int | None = None,
     display_name: str,
 ) -> PreviewRenderResult:
     """Probe stream metadata and render a 2x3 timestamped video contact sheet read-only.
@@ -1511,10 +1526,13 @@ def _render_video_preview(
 
     rendered_slots = tuple(slot for slot, _, _ in extracted)
     if use_contact_sheet:
+        sheet_edge = (
+            contact_sheet_max_edge if contact_sheet_max_edge is not None else IMAGE_SCREEN_MAX_EDGE
+        )
         try:
             grid_images, grid_notes = _compose_labeled_contact_sheets(
                 [(label, raw) for _slot, label, raw in extracted],
-                max_edge=max_edge,
+                max_edge=sheet_edge,
                 crop=crop,
                 compact_cols=True,
             )
@@ -1594,7 +1612,7 @@ def render_deliverable_preview(
     max_pages: int = DEFAULT_MAX_PREVIEW_PAGES,
     crop: Sequence[float] | None = None,
     timeout_s: float = DEFAULT_PREVIEW_TIMEOUT_S,
-    max_edge: int = IMAGE_SCREEN_MAX_EDGE,
+    max_edge: int | None = None,
 ) -> PreviewRenderResult:
     """Render a strictly read-only visual preview of a deliverable in an isolated tempdir.
 
@@ -1666,6 +1684,16 @@ def render_deliverable_preview(
         )
         return PreviewRenderResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
+    # Single-page / non-crop previews default to 1024px (IMAGE_INGEST_MAX_EDGE,
+    # cutting ~36% vision tokens), while 2x3 contact sheets and explicit crop
+    # zooms keep 1280px (IMAGE_SCREEN_MAX_EDGE) for crisp multi-cell/zoom detail.
+    single_max_edge = (
+        int(max_edge)
+        if max_edge is not None
+        else (IMAGE_SCREEN_MAX_EDGE if validated_crop is not None else IMAGE_INGEST_MAX_EDGE)
+    )
+    sheet_max_edge = int(max_edge) if max_edge is not None else IMAGE_SCREEN_MAX_EDGE
+
     deadline = time.monotonic() + max(0.5, float(timeout_s))
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="lop-verify-preview-")
     try:
@@ -1680,7 +1708,8 @@ def render_deliverable_preview(
                     pages=normalized_pages,
                     crop=validated_crop,
                     deadline=deadline,
-                    max_edge=max_edge,
+                    max_edge=single_max_edge,
+                    contact_sheet_max_edge=sheet_max_edge,
                     display_name=display_name,
                 )
             except PreviewUnavailableError as error:
@@ -1691,6 +1720,7 @@ def render_deliverable_preview(
                     renderer="ffmpeg+ffprobe",
                     error=msg,
                     not_dispatched=True,
+                    preview_unavailable=True,
                 )
             except PreviewRenderError as error:
                 msg = str(error)
@@ -1713,7 +1743,7 @@ def render_deliverable_preview(
         if suffix in RASTER_EXTENSIONS:
             try:
                 bounded_img, width, height = bound_preview_image(
-                    copied_file.read_bytes(), max_edge=max_edge, crop=validated_crop
+                    copied_file.read_bytes(), max_edge=single_max_edge, crop=validated_crop
                 )
             except Exception as error:  # noqa: BLE001
                 msg = f"Unable to decode image preview {display_name!r}: {error}"
@@ -1749,7 +1779,8 @@ def render_deliverable_preview(
                 max_pages=max_pages,
                 crop=validated_crop,
                 deadline=deadline,
-                max_edge=max_edge,
+                max_edge=single_max_edge,
+                contact_sheet_max_edge=sheet_max_edge,
                 display_name=display_name,
             )
 
@@ -1769,6 +1800,7 @@ def render_deliverable_preview(
                     renderer="soffice",
                     error=msg,
                     not_dispatched=not_dispatched,
+                    preview_unavailable=not_dispatched,
                 )
             return _render_pdf_pages(
                 pdf_path,
@@ -1778,7 +1810,8 @@ def render_deliverable_preview(
                 max_pages=max_pages,
                 crop=validated_crop,
                 deadline=deadline,
-                max_edge=max_edge,
+                max_edge=single_max_edge,
+                contact_sheet_max_edge=sheet_max_edge,
                 display_name=display_name,
                 renderer_prefix="soffice+",
             )
@@ -1789,7 +1822,7 @@ def render_deliverable_preview(
             tmp_root=tmp_root,
             env=env,
             deadline=deadline,
-            max_edge=max_edge,
+            max_edge=single_max_edge,
             display_name=display_name,
             crop=validated_crop,
         )

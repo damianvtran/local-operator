@@ -11,7 +11,9 @@ import pytest
 
 from local_operator.harness.artifact_ledger import (
     DEFAULT_MANIFEST_MAX_CHARS,
+    DEFAULT_SCAN_MAX_DENTRIES,
     MAX_COMMAND_SUMMARY_CHARS,
+    MAX_GIT_DIFF_STAT_CHARS,
     MAX_GUARDRAIL_BLOCKS,
     MAX_MUTATING_COMMANDS,
     MAX_REFERENCED_URLS,
@@ -20,6 +22,7 @@ from local_operator.harness.artifact_ledger import (
     MAX_TAB_URL_DISPLAY_CHARS,
     MAX_URL_DISPLAY_CHARS,
     PRIMARY_SOURCE_EXTENSIONS,
+    SKIP_DIR_NAMES,
     VISUAL_DELIVERABLE_EXTENSIONS,
     ExecutionArtifactLedger,
     _detect_gui_app_launch,
@@ -834,3 +837,160 @@ def test_wave1_major3_manifest_caps_long_urls_and_preserves_sources_and_mutation
             assert len(rendered_url) <= MAX_TAB_URL_DISPLAY_CHARS
             title_only = prefix_title.split("] ", 1)[1]
             assert len(title_only) <= MAX_TAB_TITLE_DISPLAY_CHARS
+
+
+def test_gen11_skip_dirs_two_tier_bfs_and_manifest_sizes_read_checks_git_diff_stat(
+    tmp_path: Path,
+) -> None:
+    # 1) Expanded SKIP_DIR_NAMES & raised DEFAULT_SCAN_MAX_DENTRIES.
+    assert DEFAULT_SCAN_MAX_DENTRIES == 5_000
+    expected_skips = {
+        ".mozilla",
+        ".thunderbird",
+        ".npm",
+        ".yarn",
+        ".pnpm-store",
+        ".cargo",
+        ".rustup",
+        ".conda",
+        ".pyenv",
+        ".nvm",
+        ".gradle",
+        ".m2",
+        ".docker",
+        ".var",
+        ".snap",
+        ".thumbnails",
+        ".nv",
+        "venv",
+        "site-packages",
+        "__MACOSX",
+    }
+    assert expected_skips <= SKIP_DIR_NAMES
+
+    # 2) Two-tier BFS: drains user dirs (Desktop/Documents) BEFORE dot-dirs (.config/.local)
+    #    even when .config holds far more files than max_dentries.
+    home = tmp_path / "home_sim"
+    home.mkdir()
+    time.sleep(0.02)
+    turn_start_ns = time.time_ns()
+    time.sleep(0.02)
+
+    dot_cfg = home / ".config" / "noisy_app"
+    dot_cfg.mkdir(parents=True)
+    for i in range(250):
+        (dot_cfg / f"state_{i:03d}.dat").write_text("noise", encoding="utf-8")
+    # Skipped browser cache must never be scanned or discovered.
+    moz = home / ".mozilla" / "firefox"
+    moz.mkdir(parents=True)
+    (moz / "places.sqlite").write_text("db", encoding="utf-8")
+
+    desktop = home / "Desktop"
+    desktop.mkdir()
+    (desktop / "report.pdf").write_bytes(b"%PDF-1.4\n12345")
+    docs = home / "Documents"
+    docs.mkdir()
+    (docs / "summary.xlsx").write_bytes(b"PK\x03\x04abcdef")
+
+    bfs_ledger = ExecutionArtifactLedger(cwd=home)
+    delta = bfs_ledger.snapshot_workspace_delta(
+        home,
+        turn_start_ns=turn_start_ns,
+        max_dentries=60,
+    )
+    assert delta.truncated is True
+    assert "Desktop/report.pdf" in bfs_ledger.mutated_files
+    assert "Documents/summary.xlsx" in bfs_ledger.mutated_files
+    assert not any(".mozilla" in p for p in bfs_ledger.mutated_files)
+
+    # 3) render_manifest: appends byte sizes (N B), renders post-mutation read checks,
+    #    and includes bounded git diff --stat (<= 400 chars) inside a git repo.
+    repo = tmp_path / "repo_stat"
+    repo.mkdir()
+    src_file = repo / "input.csv"
+    src_file.write_text("a,b\n1,2\n", encoding="utf-8")
+    tracked = repo / "app.py"
+    tracked.write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "input.csv", "app.py")
+    _git(repo, "commit", "-m", "init")
+    start_head = _git(repo, "rev-parse", "HEAD")
+
+    time.sleep(0.02)
+    repo_start_ns = time.time_ns()
+    time.sleep(0.02)
+
+    tracked.write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+    out_file = repo / "result.txt"
+    out_file.write_text("total=42\n", encoding="utf-8")
+
+    ledger = ExecutionArtifactLedger(cwd=repo)
+    ledger.record_tool_execution("read", {"path": "input.csv"}, "a,b\n1,2\n", False)
+    ledger.record_tool_execution("write", {"path": "result.txt"}, "ok", False)
+    ledger.record_tool_execution("read", {"path": "result.txt"}, "total=42\n", False)
+    ledger.record_tool_execution("bash", {"command": "cat result.txt"}, "total=42\n", False)
+    ledger.snapshot_workspace_delta(
+        repo,
+        turn_start_ns=repo_start_ns,
+        git_start_head=start_head,
+    )
+    manifest = ledger.render_manifest()
+    assert f"- input.csv ({src_file.stat().st_size} B)" in manifest
+    assert f"- result.txt ({out_file.stat().st_size} B)" in manifest
+    assert "Worker post-mutation read checks: 2" in manifest
+    assert "- diff stat:" in manifest
+    assert "app.py" in manifest
+    assert ledger.git_activity is not None
+    assert ledger.git_activity.diff_stat is not None
+    assert len(ledger.git_activity.diff_stat) <= MAX_GIT_DIFF_STAT_CHARS
+
+    # Outside a git repo, render_manifest includes sizes & read checks but NO Git activity.
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    plain_f = non_git / "out.txt"
+    plain_f.write_text("hello", encoding="utf-8")
+    plain_ledger = ExecutionArtifactLedger(cwd=non_git)
+    plain_ledger.record_tool_execution("write", {"path": "out.txt"}, "ok", False)
+    plain_manifest = plain_ledger.render_manifest()
+    assert "- out.txt (5 B)" in plain_manifest
+    assert "Worker post-mutation read checks: 0" in plain_manifest
+    assert "Git activity:" not in plain_manifest
+
+
+def test_git_diff_stat_filters_sensitive_paths_across_git_renames(tmp_path: Path) -> None:
+    """Round-1 MINOR-1 regression: ``git mv .env safe.txt`` and braced renames
+    ``config/{.env => safe.txt}`` must never leak sensitive source paths into
+    ``diff_stat`` or ``render_manifest()``, while safe renames remain visible."""
+    repo = tmp_path / "repo_rename"
+    repo.mkdir()
+    (repo / ".env").write_text("SECRET=123\n", encoding="utf-8")
+    (repo / "config").mkdir()
+    (repo / "config" / ".env").write_text("SECRET2=456\n", encoding="utf-8")
+    (repo / "old_mod.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", ".env", "config/.env", "old_mod.py")
+    _git(repo, "commit", "-m", "init")
+    start_head = _git(repo, "rev-parse", "HEAD")
+
+    time.sleep(0.02)
+    start_ns = time.time_ns()
+    time.sleep(0.02)
+
+    _git(repo, "mv", ".env", "safe.txt")
+    _git(repo, "mv", "config/.env", "config/safe.txt")
+    _git(repo, "mv", "old_mod.py", "new_mod.py")
+
+    ledger = ExecutionArtifactLedger(cwd=repo)
+    ledger.snapshot_workspace_delta(
+        repo,
+        turn_start_ns=start_ns,
+        git_start_head=start_head,
+    )
+    assert ledger.git_activity is not None
+    diff_stat = ledger.git_activity.diff_stat or ""
+    assert ".env" not in diff_stat
+    assert "safe.txt" not in diff_stat
+    assert "old_mod.py => new_mod.py" in diff_stat
+    manifest = ledger.render_manifest()
+    assert ".env" not in manifest
+    assert "old_mod.py => new_mod.py" in manifest

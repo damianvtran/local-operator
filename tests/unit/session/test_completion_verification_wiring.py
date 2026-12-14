@@ -866,8 +866,8 @@ async def test_session_never_challenges_pass_or_inconclusive(
 async def test_session_repair_turn_bounded_by_scoped_request_budget_18_and_cleans_up(
     tmp_path: Path, config_dir: Path
 ) -> None:
-    """If repair keeps calling tools, ``ScopedRequestBudget(18, scope='verifier-repair')``
-    gates tools at request 17 so request 18 writes a handoff, and uninstalls at turn end."""
+    """If repair keeps calling tools, ``ScopedRequestBudget(10, scope='verifier-repair')``
+    gates tools at request 9 so request 10 writes a handoff, and uninstalls at turn end."""
     del config_dir
     workspace = tmp_path / "ws_cap"
     workspace.mkdir()
@@ -906,7 +906,7 @@ async def test_session_repair_turn_bounded_by_scoped_request_budget_18_and_clean
         if parent_step == 4:
             return _usage_text_turn("Done.")
 
-        # Inside repair turn: keep calling write until tool_gate refuses at 17/18.
+        # Inside repair turn: keep calling write until tool_gate refuses at 9/10.
         repair_steps += 1
         tool_texts = [m.text or "" for m in request.messages if m.role == "tool"]
         if any("Repair request budget reached" in t for t in tool_texts):
@@ -932,10 +932,10 @@ async def test_session_repair_turn_bounded_by_scoped_request_budget_18_and_clean
         await session.dispose()
 
     assert saw_repair_gate_refusal is True
-    assert repair_steps == COMPLETION_REPAIR_MAX_REQUESTS == 18
+    assert repair_steps == COMPLETION_REPAIR_MAX_REQUESTS == 10
     assert session._scoped_request_budgets == []
     assert stream._scoped_request_budgets == []
-    assert session.completion_verification_telemetry["verdicts"][0]["repair_requests"] == 18
+    assert session.completion_verification_telemetry["verdicts"][0]["repair_requests"] == 10
 
 
 @pytest.mark.asyncio
@@ -2173,7 +2173,7 @@ async def test_selective_round2_recheck_fires_on_multi_unmet_caps_r2_repair_at_8
     """When Round 1 returns >= 2 UNMET items and budgets allow (>=90s, >=$0.40),
     Round 2 fires with ``CRITIC_V2_RECHECK_LIMITS`` (2 cmds / 4 reqs / 45s),
     scopes strictly to Round 1's UNMET items, and on persistent FAIL bounds
-    Round-2 repair with ``ScopedRequestBudget(8, scope='verifier-repair-r2')``
+    Round-2 repair with ``ScopedRequestBudget(6, scope='verifier-repair-r2')``
     and hard-latches after Round 2 with a single ``AgentEndEvent``."""
     del config_dir
     from local_operator.harness.verifier import COMPLETION_REPAIR_R2_MAX_REQUESTS
@@ -2257,7 +2257,7 @@ async def test_selective_round2_recheck_fires_on_multi_unmet_caps_r2_repair_at_8
         if parent_step == 6:
             return _usage_text_turn("Fixed a.txt.")
 
-        # Round-2 repair keeps calling tools until ScopedRequestBudget(8) refuses!
+        # Round-2 repair keeps calling tools until ScopedRequestBudget(6) refuses!
         r2_repair_steps += 1
         tool_texts = [m.text or "" for m in request.messages if m.role == "tool"]
         if any("Repair request budget reached" in t for t in tool_texts):
@@ -2295,7 +2295,7 @@ async def test_selective_round2_recheck_fires_on_multi_unmet_caps_r2_repair_at_8
     assert "a.txt must equal 42" in r2_prompts[0]
     assert "b.txt must equal 99" in r2_prompts[0]
     assert saw_r2_budget_refusal is True
-    assert r2_repair_steps == COMPLETION_REPAIR_R2_MAX_REQUESTS == 8
+    assert r2_repair_steps == COMPLETION_REPAIR_R2_MAX_REQUESTS == 6
     assert session._scoped_request_budgets == []
     assert stream._scoped_request_budgets == []
 
@@ -2305,7 +2305,7 @@ async def test_selective_round2_recheck_fires_on_multi_unmet_caps_r2_repair_at_8
     assert tel["verdicts"][0]["repair_requests"] == 2
     assert tel["verdicts"][1]["round"] == 2
     assert tel["verdicts"][1]["trigger_reason"] == "recheck-round-2"
-    assert tel["verdicts"][1]["repair_requests"] == 8
+    assert tel["verdicts"][1]["repair_requests"] == 6
     assert tel["verdicts"][1]["repair_budget_hit"] is False
 
 
@@ -3697,7 +3697,7 @@ async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_an
     assert def_tel["verdicts"][0]["challenge_kind"] is None
     assert def_tel["verdicts"][0]["unverified_check_attempted"] is False
 
-    # --- 1) Opt-in (completion_challenge_on_inconclusive=True): 8-req warm check + latch ---
+    # --- 1) Opt-in (completion_challenge_on_inconclusive=True): 4-req warm check + latch ---
     ws = tmp_path / "ws_unv_happy"
     ws.mkdir()
     verify_calls = 0
@@ -3717,14 +3717,14 @@ async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_an
         if parent_step == 4:
             return _usage_text_turn("Finished initial pass.")
 
-        # Warm unverified check turns (requests 1..8 under ScopedRequestBudget(8)):
+        # Warm unverified check turns (requests 1..4 under ScopedRequestBudget(4)):
         last_user = next(m for m in reversed(request.messages) if m.role == "user")
         if "This is NOT a failure verdict" in (last_user.text or ""):
             saw_unverified_prompt = True
             assert "Check live dashboard tab" in (last_user.text or "")
             assert "verified 2 requirement(s) as MET" in (last_user.text or "")
         for msg in request.messages:
-            if msg.role == "tool" and "Verification check request budget reached (7 of 8" in (
+            if msg.role == "tool" and "Verification check request budget reached (3 of 4" in (
                 msg.text or ""
             ):
                 saw_unverified_budget_cue = True
@@ -3734,7 +3734,7 @@ async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_an
                     cache_read_tokens=900,
                     cache_write_tokens=0,
                 )
-        # Keep calling read until the 7/8 handoff gate fires.
+        # Keep calling read until the 3/4 handoff gate fires.
         return _usage_tool_turn(
             "read",
             {"path": "a.txt"},
@@ -3793,7 +3793,7 @@ async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_an
     assert tel["repair_cache_read_share"] is None
     assert tel["unverified_check_attempted"] is True
     assert tel["unverified_check_budget_hit"] is False
-    assert tel["unverified_check_requests"] == 8
+    assert tel["unverified_check_requests"] == 4
     assert tel["unverified_check_cache_read_share"] == pytest.approx(0.9)
     assert tel["challenge_kinds"] == ["inconclusive_verify"]
     assert tel["critic_efforts"] == ["medium"]
@@ -3801,7 +3801,7 @@ async def test_gen10_evidenced_inconclusive_warm_check_budget_latch_telemetry_an
     assert v0["challenge_kind"] == "inconclusive_verify"
     assert v0["repair_attempted"] is False
     assert v0["unverified_check_attempted"] is True
-    assert v0["unverified_check_requests"] == 8
+    assert v0["unverified_check_requests"] == 4
     assert v0["unverified_check_budget_hit"] is False
     assert v0["unverified_check_cache_read_share"] == pytest.approx(0.9)
 

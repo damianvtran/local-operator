@@ -17,7 +17,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from local_operator.harness.types import ImageContent, TextContent, ToolResult
-from local_operator.harness.verifier import MAX_FINDINGS_CHARS, VerdictStatus, _bounded
+from local_operator.harness.verifier import (
+    MAX_FINDINGS_CHARS,
+    PREVIEW_UNAVAILABLE_DETAIL,
+    VerdictStatus,
+    _bounded,
+)
 
 Modality = Literal["text", "image"]
 
@@ -77,20 +82,44 @@ class VerifierEvidence:
     # row has valid citations, all required modalities are assessed, at least
     # one evidenced ``MET`` row exists, AND ``met_verified / total_reqs >= 0.75``.
     allow_minor_unverified: bool = False
+    # Flipped to True when a host preview renderer binary is unavailable on this
+    # machine (``PreviewUnavailableError`` / ``PREVIEW_UNAVAILABLE_DETAIL``), so
+    # ``assess_completion`` relaxes a required ``"image"`` modality rather than
+    # deadlocking into ``INCONCLUSIVE``.
+    preview_unavailable: bool = field(default=False, compare=False)
     # Only results actually delivered through this check's counted host tools
     # enter the registry. Mutable state is per verification, not global/session.
     _inspections: dict[str, VerifierEvidenceItem] = field(
         default_factory=dict, init=False, compare=False, repr=False
     )
+    # Ordered per-tool-call sibling Evidence ID groups (e.g. a ``render_preview``
+    # or ``browser_inspect`` call delivering a text summary + image block(s)).
+    _call_groups: list[tuple[str, ...]] = field(
+        default_factory=list, init=False, compare=False, repr=False
+    )
+
+    def mark_preview_unavailable(self) -> None:
+        """Record that host visual preview rendering was unavailable during this check."""
+        object.__setattr__(self, "preview_unavailable", True)
+
+    def sibling_ids(self, evidence_id: str) -> tuple[str, ...]:
+        """Return all Evidence IDs delivered by the same tool call as ``evidence_id``."""
+        for group in self._call_groups:
+            if evidence_id in group:
+                return group
+        return (evidence_id,)
 
     @property
     def registry(self) -> dict[str, VerifierEvidenceItem]:
         return {**{item.evidence_id: item for item in self.items}, **self._inspections}
 
     def record_result(self, result: ToolResult) -> ToolResult:
+        if result.details and result.details.get(PREVIEW_UNAVAILABLE_DETAIL) is True:
+            self.mark_preview_unavailable()
         if result.is_error:
             return result
         registered = []
+        group_refs: list[str] = []
         for block in result.content:
             if isinstance(block, (TextContent, ImageContent)):
                 # A caller-selected ID must not shadow an inspection receipt.
@@ -99,10 +128,14 @@ class VerifierEvidence:
                 while ref in self.registry:
                     number += 1
                     ref = f"inspection-{number}"
-                self._inspections[ref] = VerifierEvidenceItem(ref, block)
-                registered += [TextContent(text=f"Evidence ID: {ref}"), block]
+                item = VerifierEvidenceItem(ref, block)
+                self._inspections[ref] = item
+                group_refs.append(ref)
+                registered += [TextContent(text=f"Evidence ID: {ref} ({item.modality})"), block]
             else:
                 registered.append(block)
+        if group_refs:
+            self._call_groups.append(tuple(group_refs))
         return result.model_copy(update={"content": registered})
 
     def __post_init__(self) -> None:
@@ -420,7 +453,17 @@ def assess_completion(
                 f"requirement {number} cites evidence that was never supplied or returned "
                 f"({', '.join(map(_quoted, unknown))})"
             )
-        elif not any(registry[ref] == row.modality for ref in row.evidence_ids):
+        elif not (
+            any(registry[ref] == row.modality for ref in row.evidence_ids)
+            or (
+                row.modality == "image"
+                and any(
+                    registry.get(sibling) == "image"
+                    for ref in row.evidence_ids
+                    for sibling in evidence.sibling_ids(ref)
+                )
+            )
+        ):
             gaps.append(
                 f"requirement {number} is assessed as {row.modality} but cites no "
                 f"{row.modality} evidence"
@@ -442,7 +485,12 @@ def assess_completion(
             + "."
         )
         return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
-    if missing := sorted(evidence.required_modalities - used):
+    effective_required = (
+        evidence.required_modalities - {"image"}
+        if evidence.preview_unavailable
+        else evidence.required_modalities
+    )
+    if missing := sorted(effective_required - used):
         reason = (
             "Required media was not assessed: no MET requirement cites "
             f"{' or '.join(missing)} evidence."
@@ -461,3 +509,60 @@ def assess_completion(
         )
         return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
     return "PASS", _bounded(rows, MAX_FINDINGS_CHARS)
+
+
+def cited_unmet_images(
+    text: str | None,
+    evidence: VerifierEvidence,
+    *,
+    max_images: int = 2,
+) -> tuple[ImageContent, ...]:
+    """Extract up to ``max_images`` images cited by ``UNMET`` rows (direct or sibling).
+
+    Used to forward the Critic's actual rendered preview, crop zoom, or browser
+    screenshot directly to the repairing parent turn without ever leaking images
+    from ``MET`` rows or duplicating identical frames.
+    """
+    cap = int(max_images)
+    if cap <= 0:
+        return ()
+    try:
+        assessment = _decode_assessment(text)
+    except ValueError:
+        return ()
+
+    registry = evidence.registry
+    collected: list[ImageContent] = []
+    seen_refs: set[str] = set()
+    seen_payloads: set[tuple[str, str]] = set()
+
+    def _try_add(ref: str) -> bool:
+        if ref in seen_refs:
+            return False
+        item = registry.get(ref)
+        if item is None or not isinstance(item.content, ImageContent):
+            return False
+        seen_refs.add(ref)
+        payload_key = (item.content.mime_type, item.content.data)
+        if payload_key in seen_payloads:
+            return False
+        seen_payloads.add(payload_key)
+        collected.append(item.content)
+        return len(collected) >= cap
+
+    for row in assessment.requirements:
+        if row.status != "UNMET":
+            continue
+        # Direct image citations take priority over sibling-group resolution.
+        for ref in row.evidence_ids:
+            if _try_add(ref):
+                return tuple(collected)
+        for ref in row.evidence_ids:
+            item = registry.get(ref)
+            if item is None or isinstance(item.content, ImageContent):
+                continue
+            for sibling in evidence.sibling_ids(ref):
+                if _try_add(sibling):
+                    return tuple(collected)
+
+    return tuple(collected)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from local_operator.harness.types import Message, TextContent, ToolCall
+from local_operator.harness.types import ImageContent, Message, TextContent, ToolCall
 from local_operator.harness.verifier import (
     COMPLETION_REPAIR_MAX_REQUESTS,
     COMPLETION_REPAIR_R2_MAX_REQUESTS,
@@ -17,6 +17,8 @@ from local_operator.harness.verifier import (
     CRITIC_V2_LIMITS,
     CRITIC_V2_RECHECK_LIMITS,
     CRITIC_V3_LIMITS,
+    CRITIC_V4_LIMITS,
+    CRITIC_V4_RECHECK_LIMITS,
     EVIDENCE_BEGIN,
     EVIDENCE_END,
     MANIFEST_BEGIN,
@@ -85,6 +87,11 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
         "people/threads outside the scope of the user's request." in flat
     )
     assert "omitting an entire required source/script file from a commit or repo IS UNMET" in flat
+    # Gen 11 Critic v4: no early stop on first defect; parallel Turn 1 + heredocs + ALL audit.
+    assert "or any decisive UNMET defect is proven" not in flat
+    assert "python3 - <<'PY'" in flat
+    assert "parallel" in flat
+    assert "Audit ALL requirements" in flat
 
     # Legacy profile stays untouched; typed profile uses TYPED_VERIFIER_INSTRUCTIONS.
     legacy = verifier_profile()
@@ -107,9 +114,18 @@ def test_critic_v2_limits_constants_and_factory() -> None:
     assert CRITIC_V2_RECHECK_LIMITS.max_requests == 4
     assert CRITIC_V2_RECHECK_LIMITS.wall_s == 45.0
 
-    assert COMPLETION_REPAIR_MAX_REQUESTS == 18
-    assert COMPLETION_REPAIR_R2_MAX_REQUESTS == 8
+    assert COMPLETION_REPAIR_MAX_REQUESTS == 10
+    assert COMPLETION_REPAIR_R2_MAX_REQUESTS == 6
     assert MAX_TYPED_CLAIM_CHARS == 1_500
+
+    assert CRITIC_V4_LIMITS.max_commands == 4
+    assert CRITIC_V4_LIMITS.local_tool_allowance == 0
+    assert CRITIC_V4_LIMITS.max_requests == 6
+    assert CRITIC_V4_LIMITS.wall_s == 150.0
+    assert CRITIC_V4_RECHECK_LIMITS.max_commands == 2
+    assert CRITIC_V4_RECHECK_LIMITS.local_tool_allowance == 0
+    assert CRITIC_V4_RECHECK_LIMITS.max_requests == 4
+    assert CRITIC_V4_RECHECK_LIMITS.wall_s == 45.0
 
     custom = critic_v2_limits(max_commands=3, wall_s=90.0)
     assert custom.max_commands == 3
@@ -125,7 +141,7 @@ def test_critic_v3_limits_and_unverified_budget_constants() -> None:
     assert CRITIC_V3_LIMITS.wall_s == 135.0
     assert CRITIC_V3_LIMITS.request_budget == 8
 
-    assert COMPLETION_UNVERIFIED_MAX_REQUESTS == 8
+    assert COMPLETION_UNVERIFIED_MAX_REQUESTS == 4
     assert COMPLETION_UNVERIFIED_MIN_WALL_S == 60.0
     assert COMPLETION_UNVERIFIED_MIN_USD == 0.25
 
@@ -444,6 +460,21 @@ def test_should_escalate_critic_effort_thresholds() -> None:
     assert should_escalate_critic_effort(guardrail_blocks=[("git-secrets", "run.py")]) is True
     assert should_escalate_critic_effort(guardrail_blocks=1) is True
     assert should_escalate_critic_effort(guardrail_blocks=True) is True
+    # Gen 11 risk-stratified escalation signals + exact boundaries.
+    assert should_escalate_critic_effort(needs_visual_audit=True) is True
+    assert should_escalate_critic_effort(needs_visual_audit=False) is False
+    assert should_escalate_critic_effort(source_count=2, mutated_count=1) is True
+    assert should_escalate_critic_effort(source_count=1, mutated_count=1) is False
+    assert should_escalate_critic_effort(source_count=2, mutated_count=0) is False
+    assert should_escalate_critic_effort(mutation_count=1, post_mutation_read_checks=0) is True
+    assert should_escalate_critic_effort(mutation_count=0, post_mutation_read_checks=0) is False
+    assert should_escalate_critic_effort(mutation_count=3, post_mutation_read_checks=1) is False
+    assert should_escalate_critic_effort(mutation_count=3, post_mutation_read_checks=None) is False
+    assert should_escalate_critic_effort(gui_tool_calls=6) is True
+    assert should_escalate_critic_effort(gui_tool_calls=5, open_tab_count=0) is False
+    assert should_escalate_critic_effort(gui_tool_calls=0, open_tab_count=1) is True
+    assert should_escalate_critic_effort(gui_tool_calls=True) is False  # type: ignore[arg-type]
+    assert should_escalate_critic_effort(open_tab_count=True) is False  # type: ignore[arg-type]
 
 
 def test_build_verifier_prompt_injects_and_fences_artifact_manifest() -> None:
@@ -485,6 +516,37 @@ def test_build_verdict_challenge_includes_rebuttal_guidance_by_default() -> None
     )
     assert "leave the passing artifact untouched" not in no_rebuttal
     assert "1. total in B2 should be 42" in no_rebuttal
+
+    # Gen 11 strict_evidence_repair removes unverified dismissal while preserving MET protection.
+    strict_msg = build_verdict_challenge(
+        "FAIL",
+        "UNMET: total in B2 should be 42",
+        strict_evidence_repair=True,
+    )
+    assert "Re-declaring the same finish unchanged is still allowed" not in strict_msg
+    assert "leave already-MET artifacts untouched" in strict_msg
+    assert "fresh direct tool output disproving the cited defect" in strict_msg
+    assert "change strategy now" not in strict_msg
+
+    # Round-2 challenge instructs strategy change when Round 1 failed.
+    r2_msg = build_verdict_challenge(
+        "FAIL",
+        "UNMET: total in B2 should be 42",
+        strict_evidence_repair=True,
+        is_round_two=True,
+    )
+    assert "Re-declaring the same finish unchanged is still allowed" not in r2_msg
+    assert "change strategy now" in r2_msg
+    assert "leave already-MET artifacts untouched" in r2_msg
+
+    # VerifierVerdict carries unmet_images defaulting to () and accepting ImageContent tuples.
+    empty_v = VerifierVerdict(status="FAIL", findings="UNMET: chart", ended_by="verdict")
+    assert empty_v.unmet_images == ()
+    img = ImageContent(data="AAAA", mime_type="image/png")
+    with_imgs = VerifierVerdict(
+        status="FAIL", findings="UNMET: chart", ended_by="verdict", unmet_images=(img,)
+    )
+    assert with_imgs.unmet_images == (img,)
 
 
 @pytest.mark.asyncio

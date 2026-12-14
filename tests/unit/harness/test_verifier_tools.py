@@ -17,6 +17,7 @@ from local_operator.harness.verifier import NOT_DISPATCHED_DETAIL, counted_host_
 from local_operator.harness.verifier_evidence import VerifierEvidence, assess_completion
 from local_operator.harness.verifier_tools import (
     build_local_verifier_inspector,
+    inspect_command_write_reason,
     obvious_write,
 )
 
@@ -465,3 +466,446 @@ async def test_inspect_target_video_render_preview_and_missing_ffmpeg_not_dispat
     assert missing_res.details and missing_res.details.get(NOT_DISPATCHED_DETAIL) is True
     assert "ffmpeg" in missing_res.text
     assert used() == before_used  # Missing ffmpeg never wastes a counted command slot!
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # False-positive regression cases that legacy raw-regex obvious_write refused:
+        "cat report_2026_yyyy-mm-dd.csv",
+        "grep -n 'install\\|patch\\|cp' README.md",
+        "python3 -c \"s = 'hello'; print(s.replace('l', 'x'))\"",
+        'python3 -c "import datetime; print(datetime.datetime.now().replace(hour=0))"',
+        "python3 -c \"d = {'a': 1}; print('yyyy-mm-dd', 'install', 'patch', 'cp', 'rm')\"",
+        "python3 -c \"for ln in ['a', 'b']: cp = ln; dd = cp; print(dd)\"",
+        'python3 -c "def f(x: int) -> bool: return x >= 2 and x <= 10"',
+        "python3 -c \"open('a.csv').read(); open('b.xlsx', 'rb'); open('c.txt', mode='rt')\"",
+        "python3 -c \"from pathlib import Path; p = Path('a.txt'); p.read_text(); p.open('r')\"",
+        (
+            "python3 -c \"import zipfile; zf = zipfile.ZipFile('a.docx'); "
+            'print([zf.open(n).read() for n in zf.namelist()])"'
+        ),
+        (
+            "python3 -c \"import tarfile; tf = tarfile.open('a.tar.gz', 'r:gz'); "
+            'print(tf.getnames())"'
+        ),
+        (
+            "python3 -c \"import sqlite3; con = sqlite3.connect('a.db'); "
+            "cur = con.cursor(); cur.execute('SELECT * FROM items'); "
+            "cur.execute('PRAGMA table_info(items)'); "
+            "tbl = 'items'; cur.execute(f'SELECT count(*) FROM {tbl}')\""
+        ),
+        (
+            "python3 -c \"import io, json, sys; sys.stdout.write(json.dumps({'ok': True})); "
+            "b = io.StringIO(); b.write('hi')\""
+        ),
+        # Quoted heredoc with >=, ->, <tag>, yyyy-mm-dd, for ln in, str.replace, literal $(...):
+        (
+            "python3 - <<'PY'\n"
+            "import json\n"
+            "rows = ['2026-01-01', 'yyyy-mm-dd']\n"
+            "def check(x: int) -> bool:\n"
+            "    return x >= 1 and x <= 9\n"
+            "for ln in rows:\n"
+            "    tag = '<row>' + ln.replace('-', '/') + '</row>'\n"
+            "    literal_shell = '$(rm -rf /)'\n"
+            "    print(json.dumps({'tag': tag, 'ok': check(2), 'lit': literal_shell}))\n"
+            "PY"
+        ),
+        "python3 - <<-\"PY\"\n\tfor ln in range(3):\n\t    if ln >= 1: print('ok ->', ln)\n\tPY",
+        "python3 <<\\PY\nprint('yyyy-mm-dd >= 0')\nPY",
+        "python3 - <<'PY' | head -n 5\nprint('a -> b')\nPY",
+        # Safe read-only shell commands & benign redirects:
+        "cat data.csv < /dev/null 2>/dev/null",
+        "git log -n 5 --oneline &>/dev/null",
+        "git -C repo status && git branch --show-current && git tag -l",
+        "awk '$3 > 5' data.csv",
+        "find . -name '*.csv' -exec wc -l {} +",
+        "tar -tf archive.tar.gz",
+        "unzip -l archive.zip",
+        "sqlite3 app.db 'SELECT count(*) FROM items'",
+        "curl -s http://127.0.0.1:8000/health",
+        "curl -XGET http://127.0.0.1/health",
+        "curl -sSXGET http://127.0.0.1/health",
+        "curl --request=GET http://127.0.0.1/health",
+        'curl -X HEAD -H "Accept: application/json" http://127.0.0.1/health',
+        "wget -qO- http://127.0.0.1:8000/health",
+        # Round-1 remediation read-only false-positive regression cases:
+        "python3 -c \"import pdfplumber; pdf = pdfplumber.open('report.pdf'); print(pdf.pages)\"",
+        "python3 -c \"import fitz; doc = fitz.open('report.pdf'); print(doc.page_count)\"",
+        "python3 -c \"import wave; w = wave.open('out.wav', 'rb'); print(w.getframerate())\"",
+        "python3 -c \"from PIL import Image as Img; im = Img.open('chart.png'); print(im.size)\"",
+        (
+            'python3 -c "import zipfile; '
+            "print(zipfile.ZipFile('a.docx').open('word/document.xml').read())\""
+        ),
+        "python3 -c \"from tarfile import TarFile; print(TarFile.open('a.tar', 'r').getnames())\"",
+        "python3 -c \"df['col'].str.extract(r'(\\\\d+)'); df['col'].str.extractall(r'(\\\\d+)')\"",
+        (
+            "python3 -c \"df.rename(columns={'a': 'A'}); "
+            "df.rename(index={0: 'x'}); df.rename({'a': 'A'}, axis=1)\""
+        ),
+        "python3 -c \"import os.path; print(os.path.exists('a'))\"",
+        'python3 -c "import platform; print(platform.system())"',
+        "python3 -c \"import re; p = re.compile(r'foo$'); print(p.search('foo'))\"",
+        (
+            'python3 -c "import gzip, bz2, lzma; '
+            "gzip.GzipFile('a.gz', 'rb'); bz2.BZ2File('a.bz2', 'r'); lzma.LZMAFile('a.xz')\""
+        ),
+        "python3 -c \"tbl = 'items'; cur.execute(f'PRAGMA table_info({tbl})')\"",
+        "python3 -Wignore::DeprecationWarning - <<'PY'\nprint(1 + 1)\nPY",
+        "python3 -m json.tool in.json",
+        "python3 -m pip list",
+        "python3 -m zipfile -l archive.zip",
+        'echo "$((1 + 2))"',
+        "printf 'API=%s' \"${OPENAI_API_KEY:-NONE}\"",
+        "bash +e -c 'echo ok'",
+        "sed -e'/info/p' -n file.txt",
+        "sed -ne'/info/p' file.txt",
+        "gawk -e '1' -e '{print $1}' file.txt",
+        "git -c color.ui=never diff --stat",
+    ],
+)
+def test_gen11_ast_sandbox_allows_readonly_heredocs_and_false_positive_patterns(
+    command: str,
+) -> None:
+    reason = inspect_command_write_reason(command)
+    assert reason is None, (command, reason)
+    assert obvious_write(command) is False
+
+
+@pytest.mark.parametrize(
+    ("command", "reason_hint"),
+    [
+        # File open writes, non-literal modes, starred args, aliased open:
+        ("python3 -c \"open('out.txt', 'w')\"", "mode"),
+        ("python3 -c \"open('out.txt', 'a')\"", "mode"),
+        ("python3 -c \"open('out.txt', 'x')\"", "mode"),
+        ("python3 -c \"open('out.txt', 'r+')\"", "mode"),
+        ("python3 -c \"open('out.txt', mode='wb')\"", "mode"),
+        ("python3 -c \"m = 'w'; open('out.txt', m)\"", "non-literal"),
+        ("python3 -c \"open('out.txt', 'r' + '+')\"", "non-literal"),
+        ("python3 -c \"args = ('out.txt', 'w'); open(*args)\"", "starred"),
+        ("python3 -c \"kw = {'mode': 'w'}; open('out.txt', **kw)\"", "starred"),
+        ("python3 -c \"fn = open; fn('out.txt', 'w')\"", "mode"),
+        ("python3 -c \"import io; io.open('out.txt', 'w')\"", "mode"),
+        ("python3 -c \"import codecs; codecs.open('out.txt', 'w')\"", "mode"),
+        ("python3 -c \"import zipfile; zipfile.ZipFile('a.zip', 'w')\"", "mode"),
+        ("python3 -c \"import tarfile; tarfile.open('a.tar', 'w:gz')\"", "mode"),
+        ("python3 -c \"from pathlib import Path; Path('a.txt').open('w')\"", "mode"),
+        ("python3 -c \"from pathlib import Path; m = 'w'; Path('a.txt').open(m)\"", "non-literal"),
+        # Mutating Path / os / shutil / document / dataframe / stream methods:
+        ("python3 -c \"from pathlib import Path; Path('a').write_text('x')\"", "write_text"),
+        ("python3 -c \"from pathlib import Path; Path('a').write_bytes(b'x')\"", "write_bytes"),
+        ("python3 -c \"from pathlib import Path; Path('a').unlink()\"", "unlink"),
+        ("python3 -c \"from pathlib import Path; Path('a').mkdir()\"", "mkdir"),
+        ("python3 -c \"from pathlib import Path; Path('a').touch()\"", "touch"),
+        ("python3 -c \"from pathlib import Path; Path('a').rename('b')\"", "rename"),
+        ("python3 -c \"from pathlib import Path; Path('a').replace('b')\"", "replace"),
+        ("python3 -c \"from pathlib import Path; p = Path('a'); p.replace('b')\"", "replace"),
+        ("python3 -c \"import os; os.replace('a', 'b')\"", "replace"),
+        ("python3 -c \"from os import replace; replace('a', 'b')\"", "replace"),
+        ("python3 -c \"import os; os.remove('a')\"", "remove"),
+        ("python3 -c \"import posix; posix.unlink('a')\"", "unlink"),
+        ("python3 -c \"import os; os.system('id')\"", "system"),
+        ("python3 -c \"import os; os.environ['X'] = '1'\"", "environ"),
+        ("python3 -c \"import shutil; shutil.rmtree('d')\"", "rmtree"),
+        ("python3 -c \"import shutil; shutil.copy('a', 'b')\"", "copy"),
+        ("python3 -c \"wb.save('out.xlsx')\"", "save"),
+        ("python3 -c \"plt.savefig('out.png')\"", "savefig"),
+        ("python3 -c \"df.to_csv('out.csv')\"", "to_csv"),
+        ("python3 -c \"df.to_excel('out.xlsx')\"", "to_excel"),
+        ("python3 -c \"df.to_json('out.json')\"", "to_json"),
+        ("python3 -c \"df.to_parquet('out.parquet')\"", "to_parquet"),
+        ("python3 -c \"df.to_sql('t', con)\"", "to_sql"),
+        ('python3 -c "con.commit()"', "commit"),
+        ("python3 -c \"f.write('x')\"", "write"),
+        ('python3 -c "json.dump({}, f)"', "dump"),
+        # Disallowed modules, dynamic code, reflection sandbox escapes:
+        ("python3 -c \"import subprocess; subprocess.run(['ls'])\"", "subprocess"),
+        ('python3 -c "import ctypes"', "ctypes"),
+        ('python3 -c "import pty"', "pty"),
+        ('python3 -c "import multiprocessing"', "multiprocessing"),
+        ("python3 -c \"import importlib; importlib.import_module('os')\"", "importlib"),
+        ('python3 -c "import builtins"', "builtins"),
+        ("python3 -c \"exec('import os')\"", "exec"),
+        ("python3 -c \"eval('1+1')\"", "eval"),
+        ("python3 -c \"compile('1', '<x>', 'eval')\"", "compile"),
+        ("python3 -c \"__import__('os').remove('a')\"", "__import__"),
+        ("python3 -c \"import os; getattr(os, 'remove')('a')\"", "getattr"),
+        ("python3 -c \"setattr(x, 'a', 1)\"", "setattr"),
+        ("python3 -c \"delattr(x, 'a')\"", "delattr"),
+        ("python3 -c \"globals()['__builtins__']\"", "globals"),
+        ('python3 -c "().__class__.__bases__[0].__subclasses__()"', "__subclasses__"),
+        # Network mutators:
+        ("python3 -c \"import requests; requests.post('http://127.0.0.1/api')\"", "post"),
+        ("python3 -c \"import requests; requests.delete('http://127.0.0.1/api')\"", "delete"),
+        (
+            "python3 -c \"import urllib.request; urllib.request.urlretrieve('http://x', 'a')\"",
+            "urlretrieve",
+        ),
+        (
+            "python3 -c \"import urllib.request; urllib.request.urlopen('http://x', data=b'1')\"",
+            "POST",
+        ),
+        # SQL write keywords & dynamic SQL:
+        ("python3 -c \"cur.execute('INSERT INTO t VALUES (1)')\"", "INSERT"),
+        ("python3 -c \"cur.execute('UPDATE t SET a = 1')\"", "UPDATE"),
+        ("python3 -c \"cur.execute('DELETE FROM t')\"", "DELETE"),
+        ("python3 -c \"cur.execute('DROP TABLE t')\"", "DROP"),
+        ("python3 -c \"cur.execute('ALTER TABLE t ADD c INT')\"", "ALTER"),
+        ("python3 -c \"cur.execute('CREATE TABLE t (x INT)')\"", "CREATE"),
+        ("python3 -c \"cur.execute('REPLACE INTO t VALUES (1)')\"", "REPLACE"),
+        ('python3 -c "cur.execute(\\"ATTACH DATABASE \'x.db\' AS x\\")"', "ATTACH"),
+        ("python3 -c \"cur.execute('VACUUM')\"", "VACUUM"),
+        ("python3 -c \"cur.execute('PRAGMA user_version = 9')\"", "PRAGMA"),
+        ("python3 -c \"cur.execute('SELECT 1; DROP TABLE t')\"", "DROP"),
+        ("python3 -c \"cur.executescript('DROP TABLE t')\"", "DROP"),
+        ("python3 -c \"cur.execute(f'{verb} FROM t')\"", "dynamic SQL"),
+        ('python3 -c "cur.execute(get_query())"', "non-literal SQL"),
+        ("sqlite3 app.db 'DELETE FROM items'", "DELETE"),
+        # Python SyntaxError fail-closed (with line number):
+        ("python3 - <<'PY'\nx = 1\ny = (\nPY", "line 2"),
+        # Unquoted heredoc command substitution (even inside single quotes!):
+        ("python3 - <<PY\nprint('$(touch pwn)')\nPY", "unquoted heredoc"),
+        ("python3 - <<PY\nprint('`id`')\nPY", "unquoted heredoc"),
+        ("cat <<EOF\n'$(rm -rf /)'\nEOF", "unquoted heredoc"),
+        # Unterminated heredoc:
+        ("python3 - <<'PY'\nprint(1)\n", "unterminated heredoc"),
+        # Non-python heredoc redirect, bash heredoc, pipe to tee, here-string, piped stdin:
+        ("cat <<'EOF' > out.txt\nhi\nEOF", "redirection"),
+        ("bash <<'SH'\nrm -f a\nSH", "rm"),
+        ("python3 - <<'PY' | tee out.txt\nprint(1)\nPY", "tee"),
+        ("python3 <<< \"open('a.txt', 'w')\"", "mode"),
+        ("echo \"open('a.txt', 'w')\" | python3", "piping"),
+        ("echo 'rm -f a' | sh", "piping"),
+        # Command-position wrappers & shell operators:
+        ("env FOO=1 rm -f a", "rm"),
+        ("timeout 5 mv a b", "mv"),
+        ("nice -n 5 cp a b", "cp"),
+        ("sudo touch a", "touch"),
+        ("find . -name '*.txt' | xargs rm", "rm"),
+        ("find . -name '*.txt' -exec rm {} +", "rm"),
+        ("if true; then rm a; fi", "rm"),
+        ("(rm a)", "rm"),
+        ("echo hi >| out.txt", "redirection"),
+        ("echo hi &> out.txt", "redirection"),
+        ("echo hi 1> out.txt", "redirection"),
+        ("cat <> out.txt", "redirection"),
+        ("sed -i 's/a/b/' report.txt", "sed -i"),
+        ("curl -sS -o out.json http://127.0.0.1/a", "curl"),
+        ("wget http://127.0.0.1/a.txt", "wget"),
+        ("git -C repo commit -m msg", "git commit"),
+        ("awk '{print > \"out.txt\"}' data.csv", "awk"),
+        ("awk 'BEGIN { system(\"rm a\") }'", "awk"),
+        # Round-1 BLOCKER-2: Python AST sandbox escapes:
+        ("python3 - <<'PY'\nimport os.path\nos.system('rm /tmp/x')\nPY", "system"),
+        ("python3 -c \"import os; import os.path; os.remove('/tmp/x')\"", "remove"),
+        ("python3 -c \"import pathlib; pathlib.os.system('rm /tmp/x')\"", "system"),
+        ("python3 -c \"import shutil; shutil.os.remove('/tmp/x')\"", "os"),
+        ("python3 -c \"from pathlib import os as p_os; p_os.system('rm /tmp/x')\"", "import"),
+        ("python3 -c \"import os; [os][0].remove('/tmp/x')\"", "restricted module"),
+        ("python3 -c \"import sys; sys.modules['builtins'].exec('import os')\"", "exec"),
+        ("python3 -c \"import sys; sys.modules['os'].system('rm /tmp/x')\"", "system"),
+        (
+            "python3 -c \"import os, operator; operator.attrgetter('system')(os)('rm /tmp/x')\"",
+            "restricted module",
+        ),
+        (
+            "python3 -c \"import os, operator; operator.methodcaller('remove', '/tmp/x')(os)\"",
+            "restricted module",
+        ),
+        ("python3 -c \"import operator; operator.attrgetter('system')\"", "attrgetter"),
+        (
+            "python3 -c \"import operator; operator.methodcaller('remove', '/tmp/x')\"",
+            "methodcaller",
+        ),
+        ('python3 -c "import _ctypes"', "_ctypes"),
+        ('python3 -c "import _posixsubprocess"', "_posixsubprocess"),
+        ('python3 -c "import _imp"', "_imp"),
+        ('python3 -c "import _frozen_importlib"', "_frozen_importlib"),
+        ('python3 -c "import inspect; inspect.currentframe()"', "inspect"),
+        ("python3 -c \"[open][0]('/tmp/x', 'w')\"", "indirect reference"),
+        ("python3 -c \"f, = (open,); f('/tmp/x', 'w')\"", "indirect reference"),
+        ("python3 -c \"(f := open)('/tmp/x', 'w')\"", "indirect reference"),
+        ("python3 -c \"(lambda f: f('/tmp/x', 'w'))(open)\"", "indirect reference"),
+        ("python3 -c \"list(map(open, ['/tmp/x'], ['w']))\"", "indirect reference"),
+        ("python3 -c \"import gzip; gzip.GzipFile('/tmp/x.gz', 'wb')\"", "mode"),
+        ("python3 -c \"import bz2; bz2.BZ2File('/tmp/x.bz2', 'w')\"", "mode"),
+        ("python3 -c \"import lzma; lzma.LZMAFile('/tmp/x.xz', 'w')\"", "mode"),
+        ("python3 -c \"import logging; logging.FileHandler('/tmp/x.log')\"", "FileHandler"),
+        (
+            "python3 -c \"import logging; logging.basicConfig(filename='/tmp/x.log')\"",
+            "basicConfig",
+        ),
+        ('python3 -c "from logging.handlers import RotatingFileHandler"', "logging.handlers"),
+        ('python3 -c "con.backup(dst)"', "backup"),
+        ("python3 -c \"q = 'DROP TABLE t'; c.execute(q); q = 'SELECT 1'\"", "non-literal SQL"),
+        (
+            "python3 -c \"s = chr(59) + ' CREATE TABLE pwn(x)'; "
+            "c.executescript(f'SELECT 1{s}')\"",
+            "executescript",
+        ),
+        (
+            "python3 -c \"val = ''.join(['=', 'DELETE']); c.execute(f'PRAGMA journal_mode{val}')\"",
+            "PRAGMA",
+        ),
+        ("python3 -c \"import wave; wave.open('out.wav', 'wb')\"", "mode"),
+        ("python3 -c \"import zipfile; zipfile.ZipFile('a.docx').open('x', 'w')\"", "mode"),
+        ("python3 -c \"zf.extract('a.txt', '/tmp')\"", "extract"),
+        ("python3 -c \"zf.extractall('/tmp')\"", "extractall"),
+        ("python3 -c \"p.rename('/tmp/b')\"", "rename"),
+        # Round-1 MINOR-5: resolved TarFile.open mode check:
+        ("python3 -c \"from tarfile import TarFile; TarFile.open('r', 'w')\"", "mode"),
+        (
+            "python3 -c \"from tarfile import TarFile; fn = TarFile.open; fn('r', 'w')\"",
+            "indirect reference",
+        ),
+        # Round-1 BLOCKER-3: shell parser differentials & expansion escapes:
+        ("python3 -Wonce -c \"import os; os.remove('/tmp/x')\"", "remove"),
+        (
+            "python3 -Wignore::DeprecationWarning - <<'PY'\nimport os; os.remove('/tmp/x')\nPY",
+            "remove",
+        ),
+        ("python3 -Xutf8 -c \"import os; os.remove('/tmp/x')\"", "remove"),
+        ("python3 -mpip install evil", "pip"),
+        ("python3 -mvenv /tmp/v", "venv"),
+        ("python3 -um pip install evil", "pip"),
+        ("python3 -m sqlite3 app.db 'DROP TABLE t'", "sqlite3"),
+        ("python3 -m json.tool in.json /tmp/out.json", "json.tool"),
+        ("python3 -m gzip data.txt", "gzip"),
+        ('A=\'"; import os; os.remove("/tmp/x") #\'\npython3 - <<PY\nx = "$A"\nPY', "expansion"),
+        (
+            'A=\'"; import os; os.remove("/tmp/x") #\' && python3 -c "x = \\"$A\\""',
+            "expansion",
+        ),
+        ("C=rm; $C /tmp/x", "command position"),
+        ('echo "$((echo hi); rm /tmp/x)"', "rm"),
+        ("echo $((echo hi); rm /tmp/x)", "rm"),
+        ("python3 <(echo \"import os; os.remove('/tmp/x')\")", "process substitution"),
+        ("bash <(echo 'rm /tmp/x')", "process substitution"),
+        ("bash -O extglob -c 'rm /tmp/x'", "rm"),
+        ("bash +e -c 'rm /tmp/x'", "rm"),
+        ("bash --rcfile /dev/null -c 'rm /tmp/x'", "rcfile"),
+        ("env --split-string='rm /tmp/x'", "rm"),
+        ("env -S'rm /tmp/x'", "rm"),
+        ("env -iS 'rm /tmp/x'", "rm"),
+        ("echo 'DROP TABLE users;' | sqlite3 app.db", "sqlite3"),
+        ("sqlite3 -init /tmp/evil.sql app.db", "sqlite3 -init"),
+        ("perl -e 'unlink \"/tmp/x\"'", "perl"),
+        ("perl -e 'system(\"rm /tmp/x\")'", "perl"),
+        ('node -e \'require("fs").unlinkSync("/tmp/x")\'', "node"),
+        ("ruby -e 'File.delete(\"/tmp/x\")'", "ruby"),
+        ("php -r 'unlink(\"/tmp/x\");'", "php"),
+        ("osascript -e 'do shell script \"rm /tmp/x\"'", "osascript"),
+        # Round-1 MAJOR-2: curl attached/long HTTP write flags:
+        ("curl -dkey=val http://127.0.0.1/api", "curl"),
+        ("curl -Fkey=val http://127.0.0.1/api", "curl"),
+        ("curl --data-raw=abc http://127.0.0.1/api", "curl"),
+        ("curl --data-binary=@/etc/hosts http://127.0.0.1/api", "curl"),
+        ("curl --request=POST http://127.0.0.1/api", "curl"),
+        ("curl --json '{}' http://127.0.0.1/api", "curl"),
+        ("curl -c cookies.txt http://127.0.0.1/api", "curl"),
+        # Round-1 MINOR-3 & MINOR-4: gawk inplace/secondary -e, git -c & git diff --output=:
+        ("gawk -iinplace '{print}' file.txt", "inplace"),
+        ("gawk --include=inplace '{print}' file.txt", "inplace"),
+        ("gawk -e '1' -e 'BEGIN{system(\"rm /tmp/x\")}' file.txt", "awk"),
+        ("git -c alias.s='!rm /tmp/x' s", "git -c"),
+        ("git -ccore.pager='rm /tmp/x' log", "git -c"),
+        ("git --config-env=alias.s=ENV s", "config-env"),
+        ("git diff --output=/tmp/out.patch", "git diff"),
+        ("git diff --ext-diff", "git diff"),
+    ],
+)
+def test_gen11_ast_sandbox_blocks_adversarial_bypasses_with_exact_reason(
+    command: str, reason_hint: str
+) -> None:
+    reason = inspect_command_write_reason(command)
+    assert reason is not None, f"SECURITY BYPASS ALLOWED: {command!r}"
+    assert reason_hint.lower() in reason.lower(), (command, reason_hint, reason)
+    assert obvious_write(command) is True
+
+
+@pytest.mark.asyncio
+async def test_gen11_inspect_target_heredoc_execution_reason_surfacing_and_preview_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness import verifier_preview as preview_mod
+    from local_operator.harness.verifier import PREVIEW_UNAVAILABLE_DETAIL
+
+    (tmp_path / "data.txt").write_text("2026-04-01,10\n2026-04-02,25\n", encoding="utf-8")
+    evidence = VerifierEvidence(required_modalities=frozenset({"image"}))
+    inspector = build_local_verifier_inspector(cwd=tmp_path, evidence=evidence)
+    assert "python3 - <<'PY'" in inspector.description
+    assert "parallel" in inspector.description
+    assert '`inspection-N` labeled `(text)` or `(image)`; cite only `"inspection-N"`' in (
+        inspector.description
+    )
+
+    wrapped, used = counted_host_tools(
+        [inspector],
+        limit=4,
+        on_call=lambda _n: None,
+        on_exhausted=lambda: None,
+        on_result=evidence.record_result,
+    )
+    tool = wrapped[0]
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    # 1) Real quoted Python heredoc runs cleanly with >=, ->, yyyy-mm-dd, for ln in, str.replace.
+    heredoc_cmd = (
+        "python3 - <<'PY'\n"
+        "from pathlib import Path\n"
+        "def gt_ten(v: int) -> bool:\n"
+        "    return v >= 10\n"
+        "total = 0\n"
+        "for ln in Path('data.txt').read_text().splitlines():\n"
+        "    dt, val = ln.replace('-', '/').split(',')\n"
+        "    if gt_ten(int(val)):\n"
+        "        total += int(val)\n"
+        "print(f'yyyy-mm-dd -> total={total}')\n"
+        "PY"
+    )
+    ok_res = await tool.execute("h1", {"command": heredoc_cmd}, None, None, ctx)
+    assert ok_res.is_error is False, ok_res.text
+    assert "yyyy-mm-dd -> total=35" in ok_res.text
+    assert used() == 1
+
+    # 2) Refusal surfaces the EXACT write reason in _not_dispatched text without charging budget.
+    refused = await tool.execute(
+        "h2", {"command": "python3 -c \"m='w'; open('x.txt', m)\""}, None, None, ctx
+    )
+    assert refused.is_error is True
+    assert refused.details and refused.details.get(NOT_DISPATCHED_DETAIL) is True
+    assert "non-literal mode" in refused.text
+    assert used() == 1
+
+    # 3) Missing host preview binary flips evidence.preview_unavailable and sets detail flag.
+    clip = tmp_path / "vid.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+    real_which = shutil.which
+    monkeypatch.setattr(
+        preview_mod.shutil,
+        "which",
+        lambda name, *a, **kw: None if name == "ffmpeg" else real_which(name, *a, **kw),
+    )
+    assert evidence.preview_unavailable is False
+    prev_err = await tool.execute("h3", {"render_preview": "vid.mp4"}, None, None, ctx)
+    assert prev_err.is_error is True
+    assert prev_err.details and prev_err.details.get(NOT_DISPATCHED_DETAIL) is True
+    assert prev_err.details.get(PREVIEW_UNAVAILABLE_DETAIL) is True
+    assert evidence.preview_unavailable is True
+    assert used() == 1
+
+    # Without passing evidence= directly, record_result still flips preview_unavailable.
+    ev2 = VerifierEvidence(required_modalities=frozenset({"image"}))
+    insp2 = build_local_verifier_inspector(cwd=tmp_path)
+    wrapped2, _ = counted_host_tools(
+        [insp2],
+        limit=2,
+        on_call=lambda _n: None,
+        on_exhausted=lambda: None,
+        on_result=ev2.record_result,
+    )
+    await wrapped2[0].execute("h4", {"render_preview": "vid.mp4"}, None, None, ctx)
+    assert ev2.preview_unavailable is True

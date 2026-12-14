@@ -69,8 +69,11 @@ _MAX_EXTRACTED_PATHS_PER_CALL = 12
 DEFAULT_MANIFEST_MAX_CHARS = 3_800
 #: Default turn-end workspace scan budgets.
 DEFAULT_SCAN_BUDGET_MS = 200.0
-DEFAULT_SCAN_MAX_DENTRIES = 2_000
+DEFAULT_SCAN_MAX_DENTRIES = 5_000
 DEFAULT_GIT_TIMEOUT_S = 2.0
+#: Bounded ``git diff --stat`` ceiling and fast timeout inside ``render_manifest``.
+MAX_GIT_DIFF_STAT_CHARS = 400
+DEFAULT_GIT_DIFF_STAT_TIMEOUT_S = 1.0
 
 #: Primary data and source extensions prioritized in ``source_files_read`` so the
 #: verifier always retains primary inputs even after many exploratory reads.
@@ -298,11 +301,31 @@ SKIP_DIR_NAMES: frozenset[str] = frozenset(
         ".git",
         "node_modules",
         ".venv",
+        "venv",
+        "site-packages",
         "__pycache__",
+        "__MACOSX",
         ".cache",
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".mozilla",
+        ".thunderbird",
+        ".npm",
+        ".yarn",
+        ".pnpm-store",
+        ".cargo",
+        ".rustup",
+        ".conda",
+        ".pyenv",
+        ".nvm",
+        ".gradle",
+        ".m2",
+        ".docker",
+        ".var",
+        ".snap",
+        ".thumbnails",
+        ".nv",
     }
 )
 
@@ -634,10 +657,13 @@ class GitActivitySnapshot:
     commits: tuple[str, ...] = ()
     dirty_files: tuple[str, ...] = ()
     pushed_refs: tuple[str, ...] = ()
+    diff_stat: str | None = None
 
     @property
     def has_activity(self) -> bool:
-        return bool(self.branch or self.commits or self.dirty_files or self.pushed_refs)
+        return bool(
+            self.branch or self.commits or self.dirty_files or self.pushed_refs or self.diff_stat
+        )
 
 
 @dataclass(frozen=True)
@@ -1635,6 +1661,90 @@ def _run_git(cwd: Path, args: Sequence[str], *, timeout_s: float) -> str | None:
     return completed.stdout.decode("utf-8", errors="replace")
 
 
+_GIT_BRACE_RENAME_RE = re.compile(
+    r"^(?P<prefix>[^{]*)\{(?P<old>[^{}]*)\s+=>\s+(?P<new>[^{}]*)\}(?P<suffix>.*)$"
+)
+
+
+def _expand_git_stat_paths(path_part: str) -> tuple[str, ...]:
+    """Expand ``git diff --stat`` path specs (including ``a => b`` and ``{a => b}`` renames)."""
+    cleaned = path_part.strip()
+    if not cleaned:
+        return ()
+
+    def _norm(p: str) -> str:
+        s = p.strip().strip('"').strip("'")
+        while "//" in s:
+            s = s.replace("//", "/")
+        return s.strip("/") if s.startswith("/") and not path_part.startswith("/") else s
+
+    m = _GIT_BRACE_RENAME_RE.match(cleaned)
+    if m is not None:
+        prefix = m.group("prefix")
+        suffix = m.group("suffix")
+        old_p = _norm(f"{prefix}{m.group('old')}{suffix}")
+        new_p = _norm(f"{prefix}{m.group('new')}{suffix}")
+        return tuple(p for p in (old_p, new_p) if p)
+    if " => " in cleaned:
+        old_raw, new_raw = cleaned.split(" => ", 1)
+        old_p = _norm(old_raw)
+        new_p = _norm(new_raw)
+        return tuple(p for p in (old_p, new_p) if p)
+    normed = _norm(cleaned)
+    return (normed,) if normed else ()
+
+
+def _collect_git_diff_stat(
+    cwd: Path,
+    *,
+    git_root: Path,
+    git_start_head: str | None = None,
+    timeout_s: float = DEFAULT_GIT_DIFF_STAT_TIMEOUT_S,
+    secrets: Sequence[str] = (),
+    max_chars: int = MAX_GIT_DIFF_STAT_CHARS,
+) -> str | None:
+    """Collect a bounded, secret-scrubbed ``git diff --stat`` summary (<= ``max_chars``)."""
+    bounded_timeout = min(DEFAULT_GIT_DIFF_STAT_TIMEOUT_S, max(0.0, float(timeout_s)))
+    if bounded_timeout <= 0.05 or max_chars <= 0:
+        return None
+    raw: str | None = None
+    if git_start_head and git_start_head.strip():
+        raw = _run_git(
+            cwd,
+            ("diff", "--stat", git_start_head.strip()),
+            timeout_s=bounded_timeout,
+        )
+    if raw is None:
+        raw = _run_git(cwd, ("diff", "--stat", "HEAD"), timeout_s=bounded_timeout)
+    if raw is None:
+        raw = _run_git(cwd, ("diff", "--stat"), timeout_s=bounded_timeout)
+    if not raw or not raw.strip():
+        return None
+
+    safe_lines: list[str] = []
+    for raw_line in raw.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if "|" in stripped:
+            path_part = stripped.split("|", 1)[0].strip()
+            candidates = _expand_git_stat_paths(path_part)
+            if not candidates or any(
+                _has_skipped_path_segment(cand)
+                or _is_sensitive_candidate(str(git_root / cand), cwd)
+                or _is_sensitive_path(cand)
+                for cand in candidates
+            ):
+                continue
+        safe_lines.append(scrub_secrets(stripped, secrets))
+    if not safe_lines:
+        return None
+    joined = "\n".join(safe_lines)
+    if len(joined) <= max_chars:
+        return joined
+    return _truncate_command_summary(joined, max_chars)
+
+
 def _parse_git_status_porcelain_z(raw: str) -> list[str]:
     """Parse ``git status --porcelain -z`` into clean workspace-relative paths."""
     paths: list[str] = []
@@ -2141,14 +2251,19 @@ class ExecutionArtifactLedger:
             seen_real.add(real)
             roots.append(Path(real))
 
-        queue: deque[Path] = deque(roots)
+        # Two-tier BFS: completely drain non-hidden user directories before
+        # descending into dot-directories (e.g. ``.config`` / ``.local``) so
+        # Deliverables in ``Desktop``/``Documents``/project trees are always
+        # discovered ahead of hidden runtime state.
+        user_dirs: deque[Path] = deque(roots)
+        dot_dirs: deque[Path] = deque()
         visited_dirs: set[str] = set(seen_real)
 
-        while queue:
+        while user_dirs or dot_dirs:
             if time.monotonic() >= deadline or scanned >= dentry_limit:
                 truncated = True
                 break
-            current_dir = queue.popleft()
+            current_dir = user_dirs.popleft() if user_dirs else dot_dirs.popleft()
             try:
                 with os.scandir(current_dir) as it:
                     for entry in it:
@@ -2169,7 +2284,10 @@ class ExecutionArtifactLedger:
                                 dir_key = str(child_dir)
                                 if dir_key not in visited_dirs:
                                     visited_dirs.add(dir_key)
-                                    queue.append(child_dir)
+                                    if entry_name.startswith("."):
+                                        dot_dirs.append(child_dir)
+                                    else:
+                                        user_dirs.append(child_dir)
                             elif entry.is_file(follow_symlinks=False):
                                 st = entry.stat(follow_symlinks=False)
                                 if st.st_mtime_ns >= turn_start_ns and not _is_sensitive_path(
@@ -2261,11 +2379,20 @@ class ExecutionArtifactLedger:
                             if cleaned not in discovered:
                                 discovered.append(cleaned)
 
+            diff_stat = _collect_git_diff_stat(
+                cwd_path,
+                git_root=git_root,
+                git_start_head=git_start_head,
+                timeout_s=min(DEFAULT_GIT_DIFF_STAT_TIMEOUT_S, git_deadline - time.monotonic()),
+                secrets=all_secrets,
+            )
+
             git_snapshot = GitActivitySnapshot(
                 branch=branch,
                 commits=tuple(commits_list[:MAX_GIT_COMMITS]),
                 dirty_files=tuple(dirty_list[:MAX_GIT_DIRTY_FILES]),
                 pushed_refs=self.git_pushed_refs,
+                diff_stat=diff_stat,
             )
             self._git_activity = git_snapshot
         elif self._git_pushed_refs:
@@ -2297,6 +2424,41 @@ class ExecutionArtifactLedger:
 
         def _clean(text: str) -> str:
             return scrub_secrets(text, all_secrets)
+
+        def _format_path_with_size(path_str: str) -> str:
+            label = _clean(path_str)
+            try:
+                candidate = Path(path_str).expanduser()
+                if not candidate.is_absolute():
+                    if self._cwd is None:
+                        return label
+                    candidate = self._cwd / candidate
+                st = candidate.stat()
+                if stat.S_ISREG(st.st_mode):
+                    return f"{label} ({st.st_size} B)"
+            except OSError:
+                return label
+            return label
+
+        # Resolve git info once outside compaction passes so lazy ``git diff --stat``
+        # runs at most once (only when inside a git repo and not already captured).
+        resolved_git_info = self._git_activity
+        if resolved_git_info is None:
+            lazy_diff_stat: str | None = None
+            if self._cwd is not None:
+                git_root = _find_git_root(self._cwd)
+                if git_root is not None:
+                    lazy_diff_stat = _collect_git_diff_stat(
+                        self._cwd,
+                        git_root=git_root,
+                        timeout_s=DEFAULT_GIT_DIFF_STAT_TIMEOUT_S,
+                        secrets=all_secrets,
+                    )
+            if self._git_pushed_refs or lazy_diff_stat:
+                resolved_git_info = GitActivitySnapshot(
+                    pushed_refs=self.git_pushed_refs,
+                    diff_stat=lazy_diff_stat,
+                )
 
         normalized_tabs: list[tuple[str, str, str]] = []
         if open_browser_tabs:
@@ -2335,13 +2497,16 @@ class ExecutionArtifactLedger:
             block_limit: int,
             dirty_limit: int,
             cmd_limit: int,
+            include_diff_stat: bool,
         ) -> str:
             sections: list[str] = []
 
             sources = self.source_files_read
             if sources:
                 shown_src = sources[:src_limit]
-                lines = ["Source files read:"] + [f"- {_clean(p)}" for p in shown_src]
+                lines = ["Source files read:"] + [
+                    f"- {_format_path_with_size(p)}" for p in shown_src
+                ]
                 if len(sources) > len(shown_src):
                     lines.append(f"- (+{len(sources) - len(shown_src)} more)")
                 sections.append("\n".join(lines))
@@ -2349,7 +2514,9 @@ class ExecutionArtifactLedger:
             all_mutated = list(self._mutated_files.keys())
             if all_mutated:
                 shown_mut = all_mutated[-mut_limit:]
-                lines = ["Files created/modified:"] + [f"- {_clean(p)}" for p in shown_mut]
+                lines = ["Files created/modified:"] + [
+                    f"- {_format_path_with_size(p)}" for p in shown_mut
+                ]
                 if len(all_mutated) > len(shown_mut):
                     lines.append(f"- (+{len(all_mutated) - len(shown_mut)} earlier)")
                 sections.append("\n".join(lines))
@@ -2394,23 +2561,31 @@ class ExecutionArtifactLedger:
                 ]
                 sections.append("\n".join(block_lines))
 
-            git_info = self._git_activity
-            if git_info is None and self._git_pushed_refs:
-                git_info = GitActivitySnapshot(pushed_refs=self.git_pushed_refs)
-            if git_info is not None and git_info.has_activity:
+            if resolved_git_info is not None and resolved_git_info.has_activity:
                 git_lines = ["Git activity:"]
-                if git_info.branch:
-                    git_lines.append(f"- branch: {_clean(git_info.branch)}")
-                if git_info.commits:
+                if resolved_git_info.branch:
+                    git_lines.append(f"- branch: {_clean(resolved_git_info.branch)}")
+                if resolved_git_info.commits:
                     git_lines.append("- commits:")
-                    git_lines.extend(f"  - {_clean(c)}" for c in git_info.commits[:MAX_GIT_COMMITS])
-                if git_info.pushed_refs:
+                    git_lines.extend(
+                        f"  - {_clean(c)}" for c in resolved_git_info.commits[:MAX_GIT_COMMITS]
+                    )
+                if resolved_git_info.pushed_refs:
                     git_lines.append("- pushed refs:")
-                    git_lines.extend(f"  - {_clean(r)}" for r in git_info.pushed_refs)
-                if git_info.dirty_files:
+                    git_lines.extend(f"  - {_clean(r)}" for r in resolved_git_info.pushed_refs)
+                if resolved_git_info.dirty_files:
                     git_lines.append("- dirty/untracked files:")
-                    git_lines.extend(f"  - {_clean(d)}" for d in git_info.dirty_files[:dirty_limit])
-                sections.append("\n".join(git_lines))
+                    git_lines.extend(
+                        f"  - {_clean(d)}" for d in resolved_git_info.dirty_files[:dirty_limit]
+                    )
+                if include_diff_stat and resolved_git_info.diff_stat:
+                    cleaned_stat = _truncate_command_summary(
+                        _clean(resolved_git_info.diff_stat), MAX_GIT_DIFF_STAT_CHARS
+                    )
+                    git_lines.append("- diff stat:")
+                    git_lines.extend(f"  {line}" for line in cleaned_stat.splitlines())
+                if len(git_lines) > 1:
+                    sections.append("\n".join(git_lines))
 
             if self._mutating_commands and cmd_limit > 0:
                 cmds = list(self._mutating_commands)[-cmd_limit:]
@@ -2425,6 +2600,15 @@ class ExecutionArtifactLedger:
                         f"- [{entry.tool} exit={entry.exit_status}] {scrubbed_summary}"
                     )
                 sections.append("\n".join(cmd_lines))
+
+            if (
+                self._mutation_count > 0
+                or self._mutated_files
+                or self._post_mutation_read_checks > 0
+            ):
+                sections.append(
+                    f"Worker post-mutation read checks: {self._post_mutation_read_checks}"
+                )
 
             if todo_state and todo_state.strip():
                 sections.append(f"Todo state:\n{_clean(todo_state.strip())}")
@@ -2446,6 +2630,7 @@ class ExecutionArtifactLedger:
                 "block_limit": MAX_GUARDRAIL_BLOCKS,
                 "dirty_limit": MAX_GIT_DIRTY_FILES,
                 "cmd_limit": MAX_MUTATING_COMMANDS,
+                "include_diff_stat": True,
             },
             {
                 "src_limit": MAX_SOURCE_FILES_READ,
@@ -2456,6 +2641,7 @@ class ExecutionArtifactLedger:
                 "block_limit": MAX_GUARDRAIL_BLOCKS,
                 "dirty_limit": 10,
                 "cmd_limit": 4,
+                "include_diff_stat": True,
             },
             {
                 "src_limit": MAX_SOURCE_FILES_READ,
@@ -2466,6 +2652,7 @@ class ExecutionArtifactLedger:
                 "block_limit": 2,
                 "dirty_limit": 6,
                 "cmd_limit": 2,
+                "include_diff_stat": False,
             },
             {
                 "src_limit": 8,
@@ -2476,6 +2663,7 @@ class ExecutionArtifactLedger:
                 "block_limit": 2,
                 "dirty_limit": 6,
                 "cmd_limit": 3,
+                "include_diff_stat": False,
             },
         )
         body = ""
