@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "wire.push_alert",
-  "history_sha256": "19488ac26f0d9eec1ed11373b6fec4952ef4f86576d4e5a5984c99280a7d1bb8",
+  "history_sha256": "310ea568fff70f73714a2466e98cf19f1d39139d062df3e4a16739ed1538c9ce",
   "entries": [
     {
       "locale": "es",
@@ -75,6 +75,40 @@
       },
       "status": "passed",
       "note": "Second independent full audit of the same, unchanged bytes (target_sha256 re-derived at write time): clean-with-findings (0 blocker, 0 major, 0 minor, 2 nit). Evidence is the translators' and auditors' own reports, not coder-invented output; verdicts are as reported to the coder and verdict counts span both namespaces of the locale (wire.outcome_notices and wire.push_alert), repeated in both rows. Per-finding text lives in the audit reports and the PR thread (damianvtran/local-operator#3543); unresolved minors/nits are deferred, not fixed. Dates are the day the coder recorded the row."
+    },
+    {
+      "locale": "es",
+      "namespace": "wire.push_alert",
+      "source_sha256": "2f75ca9a6a3314fa53d8d710a9c2dcaa591f2e4d8feeee2a8677b2b65d1229e8",
+      "context_sha256": "0f872a3a291b7314c56e0a15ee29a2bf441a504ff4cc7b273d5854031131c1a1",
+      "target_sha256": "67686ac0a680303cee73112835231ecb24de7e3a3a2d2baa2b34fab9019cf112",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "commit": "1d8823239e32ad34ff65408d78b8deab75e84988",
+        "provenance_note": "Commit 1d8823239e32 carried no embedded translator session/model; manager to fill actual translator agent/session/model before ledger.py append.",
+        "session": "5203925e-f520-440c-bfb5-8321721b6ca9"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (Antigravity independent translation auditor subagent)",
+        "session": "b8639823-668f-452f-915a-cc61bd82146d",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "fallback": "none observed in this session",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "R1 independent delta audit (2026-12-14, auditor b8639823-668f-452f-915a-cc61bd82146d): 9 new key(s), 10 at parity; 0 blocker/major/minor/nit. Head 1d8823239e32; max cell_len 55 <= maxCells; check.py & ICU render pass."
     }
   ]
 }
