@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.errors.desktop",
-  "history_sha256": "63d30ff63449edebbeca6e98751840a3c104d6c16acd9fbcd4e84e5fe6ef30e7",
+  "history_sha256": "98b80d4c954ec49c6b980ea04c1ee2e345befe589e55726f3a977a60eb7bcb20",
   "entries": [
     {
       "locale": "ur",
@@ -277,6 +277,29 @@
         "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
       },
       "note": "Only side_conversation_unavailable: calm, session-specific refusal; no arguments or markup. Previous 106 values unchanged; prior en/target/context hashes verified. Catalogue validator and direct ICU render passed. No UI fit or activation claim."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "9e60b00a0eeaea52c970a2fe2d83c4259afde633003b07b2d93232b9f72cbe80",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of ur/wire.errors.desktop (2 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, consistent with namespace siblings (پرووائیڈر/استقبالی پیغام), 0 findings."
     }
   ]
 }

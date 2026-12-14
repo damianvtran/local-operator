@@ -1,0 +1,9 @@
+{
+  "cli.login.unknown_provider": "Fournisseur inconnu : {provider}. Exécutez `lop login` pour voir tous les fournisseurs pris en charge, ou `lop login radient` pour commencer.",
+  "cli.login.no_interactive": "Le fournisseur « {provider} » ne dispose pas de connexion interactive. Définissez sa clé API dans votre environnement ou exécutez `lop login` pour choisir un autre fournisseur.",
+  "cli.login.failed_cta": "Échec de la connexion : {error}\nVérifiez vos identifiants ou votre connexion réseau, puis réessayez avec : lop login {provider}",
+  "cli.login.local_setup_failed_cta": "Échec de la configuration locale pour {label} : {error}\nRéessayez avec : lop login {provider}",
+  "cli.login.unavailable_build": "Erreur : la connexion aux fournisseurs n’est pas disponible dans cette version. Réinstallez avec `lop-update` ou `pip install -e '.[all]'`, puis réessayez.",
+  "cli.login.non_chat_unchanged": "Rien n’a changé — connectez un fournisseur de chat avec `lop login <provider>` ou `lop config edit hosting <provider>`.",
+  "cli.login.not_chat_hint": "Exécutez `lop login radient` pour connecter un fournisseur de chat, ou `lop config edit hosting <provider>`."
+}

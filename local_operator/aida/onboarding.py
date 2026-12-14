@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -147,7 +148,9 @@ def greeting_record(config_dir: Path | str) -> dict[str, Any]:
 
     The desktop's ``GET /v1/desktop/aida`` exposes this as ``greeting`` so the
     renderer can tell "she is about to say hello" (requested/armed) from "she
-    already has" (delivered) without inferring it from a boolean.
+    already has" (delivered) without inferring it from a boolean. When a
+    greeting turn failed before emitting visible output, additive ``last_error``
+    and ``failed_at`` fields appear beside the frozen five keys.
     """
     data = _ledger(config_dir)
     raw = data.get("greeting") if isinstance(data.get("greeting"), dict) else {}
@@ -162,16 +165,41 @@ def greeting_record(config_dir: Path | str) -> dict[str, Any]:
     if delivered_at is None and isinstance(legacy, int) and not isinstance(legacy, bool):
         delivered_at = legacy if greeting_state(config_dir) == GREETING_DELIVERED else None
     surface = raw.get("surface")
-    return {
+    record: dict[str, Any] = {
         "state": greeting_state(config_dir),
         "surface": surface if isinstance(surface, str) and surface else None,
         "requested_at": _int("requested_at"),
         "armed_at": _int("armed_at"),
         "delivered_at": delivered_at,
     }
+    last_error = raw.get("last_error")
+    if isinstance(last_error, str) and last_error.strip():
+        record["last_error"] = last_error.strip()
+    failed_at = _int("failed_at")
+    if failed_at is not None:
+        record["failed_at"] = failed_at
+    return record
 
 
-def _set_greeting(config_dir: Path | str, new_state: str, now_ms: int, **fields: Any) -> None:
+def _sanitize_greeting_error(reason: str) -> str:
+    """Short single-line sanitized error summary safe for onboarding.json."""
+    cleaned = "".join(
+        ch if (ch >= " " and ch != "\x7f") else " " for ch in str(reason or "")
+    ).strip()
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return "Greeting turn did not complete"
+    return cleaned[:240]
+
+
+def _set_greeting(
+    config_dir: Path | str,
+    new_state: str,
+    now_ms: int,
+    *,
+    clear_error: bool = False,
+    **fields: Any,
+) -> None:
     """Move the ledger under the aida lock (read-modify-write of a shared file).
 
     The nudge and tip ledgers write the same file from the cadence path, so an
@@ -191,6 +219,11 @@ def _set_greeting(config_dir: Path | str, new_state: str, now_ms: int, **fields:
         }.get(new_state)
         if stamp_key:
             greeting[stamp_key] = now_ms
+        if new_state == GREETING_REQUESTED:
+            greeting.pop("armed_at", None)
+        if clear_error:
+            greeting.pop("last_error", None)
+            greeting.pop("failed_at", None)
         greeting.update({k: v for k, v in fields.items() if v is not None})
         data["greeting"] = greeting
         if new_state == GREETING_DELIVERED:
@@ -246,6 +279,11 @@ def greeting_message(config_dir: Path | str, *, surface: str = "") -> str:
         parts.append(f"providers={','.join(providers)}")
     parts.append(f"teams={_team_count(root)}")
     parts.append(f"mcp={_mcp_count(root)}")
+    installed_plugins = _installed_plugins(root)
+    parts.append(f"plugins={','.join(installed_plugins) if installed_plugins else '0'}")
+    parts.append(f"global_memory={'present' if _has_global_memory(root) else 'empty'}")
+    harnesses = _importable_harnesses(root)
+    parts.append(f"importable_harnesses={','.join(harnesses) if harnesses else 'none'}")
     parts.append(f"mobile={'configured' if _mobile_configured(root) else 'not_configured'}")
     browser_paired = _browser_extension_paired_state(root)
     if browser_paired is not None:
@@ -339,6 +377,84 @@ def _mcp_count(config_dir: Path) -> int:
         return len(_active_mcp_server_names(mcp_path))
     except Exception:  # noqa: BLE001
         return 0
+
+
+def _installed_plugins(config_dir: Path) -> list[str]:
+    """Non-secret IDs of enabled built-in plugins plus active MCP servers. Never raises."""
+    found: set[str] = set()
+    try:
+        from local_operator.plugins.builtins import BUILTIN_PLUGIN_IDS
+        from local_operator.plugins.store import PluginStore
+
+        plugin_state = PluginStore(config_dir).load_state(strict=False)
+        for plugin_id in BUILTIN_PLUGIN_IDS:
+            flag = plugin_state.builtins.get(plugin_id)
+            if flag is not None and flag.enabled:
+                found.add(plugin_id)
+    except Exception:  # noqa: BLE001 — readiness hint is best-effort
+        logger.debug("aida: could not read built-in plugin state", exc_info=True)
+    try:
+        mcp_path = config_dir / "mcp.json"
+        if mcp_path.exists():
+            found.update(_active_mcp_server_names(mcp_path))
+    except Exception:  # noqa: BLE001 — readiness hint is best-effort
+        logger.debug("aida: could not read active MCP servers for plugins token", exc_info=True)
+    return sorted(found)
+
+
+def _has_global_memory(config_dir: Path) -> bool:
+    """Fast read-only check for stored global memory notes or operator profile notes."""
+    db_path = config_dir / "memory" / "memory.db"
+    if db_path.exists():
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.2)
+            row = conn.execute("SELECT 1 FROM current WHERE scope = 'global' LIMIT 1").fetchone()
+            if row is not None:
+                return True
+        except Exception:  # noqa: BLE001 — read-only hint must never fail wake
+            logger.debug("aida: could not inspect memory.db global scope", exc_info=True)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    try:
+        from local_operator.aida.profile import (
+            SECTION_END,
+            SECTION_START,
+            instruction_file,
+        )
+
+        prompt_path = instruction_file(config_dir)
+        if prompt_path.exists():
+            text = prompt_path.read_text(encoding="utf-8", errors="replace")
+            if SECTION_START in text and SECTION_END in text:
+                inner = text.split(SECTION_START, 1)[1].split(SECTION_END, 1)[0]
+                if any(line.strip().startswith(("-", "*")) for line in inner.splitlines()):
+                    return True
+    except Exception:  # noqa: BLE001 — read-only hint must never fail wake
+        logger.debug("aida: could not inspect operator profile notes", exc_info=True)
+    return False
+
+
+def _importable_harnesses(config_dir: Path) -> list[str]:
+    """Fast read-only presence check of installed local harnesses. Never raises."""
+    found: list[str] = []
+    try:
+        from local_operator.harness_import.sources.registry import build_adapters
+
+        for source_id, adapter in build_adapters(config_dir).items():
+            try:
+                info = adapter.probe()
+                if getattr(info, "detected", False):
+                    found.append(source_id)
+            except Exception:  # noqa: BLE001 — isolate per-adapter probe failure
+                continue
+    except Exception:  # noqa: BLE001 — readiness hint is best-effort
+        logger.debug("aida: could not probe importable harnesses", exc_info=True)
+    return sorted(found)
 
 
 def _mobile_configured(config_dir: Path) -> bool:
@@ -486,21 +602,21 @@ def mark_greeted(config_dir: Path | str, now_ms: int) -> None:
     """
     if greeting_state(config_dir) in (GREETING_DELIVERED, GREETING_SKIPPED):
         return
-    _set_greeting(config_dir, GREETING_ARMED, now_ms)
+    _set_greeting(config_dir, GREETING_ARMED, now_ms, clear_error=True)
 
 
 def mark_delivered(config_dir: Path | str, now_ms: int | None = None) -> None:
-    """armed → delivered, at the actual fire. Best-effort, never raises.
+    """armed → delivered, once the greeting turn actually emits visible output.
 
-    Called by the session's wake delivery for the ``aida-greeting`` row, the one
-    moment the greeting truly reaches her turn. Idempotent: a catch-up or a
-    second fire after delivery moves nothing.
+    Called by ``Session`` after the ``aida-greeting`` turn completes cleanly
+    with non-empty visible assistant text. Idempotent: a second call after
+    delivery moves nothing. Best-effort, never raises.
     """
     now = int(time.time() * 1000) if now_ms is None else int(now_ms)
     try:
         if greeting_state(config_dir) == GREETING_DELIVERED:
             return
-        _set_greeting(config_dir, GREETING_DELIVERED, now)
+        _set_greeting(config_dir, GREETING_DELIVERED, now, clear_error=True)
     except (WakeLockBusy, WakeLockUnavailable) as exc:
         # The delivery is the turn's fact, not the ledger's: a refused lock here
         # leaves the stamp for the next fire, and the caller's turn runs either
@@ -508,6 +624,70 @@ def mark_delivered(config_dir: Path | str, now_ms: int | None = None) -> None:
         state.note_lock_refusal("the greeting delivery stamp", exc)
     except Exception:  # noqa: BLE001 — the turn runs regardless of the ledger
         logger.warning("aida: could not stamp the greeting delivery", exc_info=True)
+
+
+def mark_skipped(config_dir: Path | str, now_ms: int | None = None) -> None:
+    """Settle an unsettled greeting as ``skipped`` (e.g. user spoke first).
+
+    Never overwrites ``delivered``; idempotent on ``skipped``. Best-effort.
+    """
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    try:
+        if greeting_state(config_dir) in (GREETING_DELIVERED, GREETING_SKIPPED):
+            return
+        _set_greeting(config_dir, GREETING_SKIPPED, now, clear_error=True)
+    except (WakeLockBusy, WakeLockUnavailable) as exc:
+        state.note_lock_refusal("the greeting skip stamp", exc)
+    except Exception:  # noqa: BLE001
+        logger.warning("aida: could not mark the greeting skipped", exc_info=True)
+
+
+def record_greeting_failure(
+    config_dir: Path | str,
+    *,
+    reason: str = "",
+    now_ms: int | None = None,
+) -> bool:
+    """armed → requested on turn failure/abort/disposal/empty reply, recording why.
+
+    Never overwrites a settled ledger (``delivered`` or ``skipped``). Sets
+    additive ``last_error`` and ``failed_at`` inside ``greeting`` so surfaces
+    can explain what went wrong and background ticks do not enter a retry storm
+    while the provider is broken. An explicit :func:`greet` clears these fields
+    and re-arms cleanly. Best-effort, never raises.
+    """
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    try:
+        with state.locked(config_dir):
+            data = _ledger(config_dir)
+            raw_greeting = data.get("greeting")
+            current = GREETING_OWED
+            if isinstance(raw_greeting, dict):
+                val = raw_greeting.get("state")
+                if isinstance(val, str) and val in GREETING_STATES:
+                    current = val
+            elif isinstance(data.get("greeted_at"), int) and not isinstance(
+                data.get("greeted_at"), bool
+            ):
+                current = GREETING_DELIVERED
+            if current in (GREETING_DELIVERED, GREETING_SKIPPED):
+                return False
+            greeting = dict(raw_greeting) if isinstance(raw_greeting, dict) else {}
+            greeting["state"] = GREETING_REQUESTED
+            greeting.setdefault("requested_at", now)
+            greeting.pop("armed_at", None)
+            greeting["last_error"] = _sanitize_greeting_error(reason)
+            greeting["failed_at"] = now
+            data["greeting"] = greeting
+            data.pop("greeted_at", None)
+            _write_ledger(config_dir, data)
+        return True
+    except (WakeLockBusy, WakeLockUnavailable) as exc:
+        state.note_lock_refusal("the greeting failure record", exc)
+        return False
+    except Exception:  # noqa: BLE001
+        logger.warning("aida: could not record greeting failure", exc_info=True)
+        return False
 
 
 def clear_greeted(config_dir: Path | str) -> None:
@@ -537,13 +717,35 @@ def clear_greeted(config_dir: Path | str) -> None:
         logger.warning("aida: could not re-owe the greeting", exc_info=True)
 
 
-def greeting_armable(config_dir: Path | str) -> bool:
-    """Whether an engine path may arm the row now: requested, and a provider.
+def _greeting_failed_pending_retry(config_dir: Path | str) -> bool:
+    """True when ``greeting`` recorded a failure awaiting an explicit retry."""
+    raw = _ledger(config_dir).get("greeting")
+    if not isinstance(raw, dict):
+        return False
+    failed_at = raw.get("failed_at")
+    return isinstance(failed_at, int) and not isinstance(failed_at, bool)
 
-    The ONE gate ``proactive.reconcile`` and ``resume`` ask. ``owed`` never
-    arms — that is the whole headless-runtime fix.
+
+def greeting_armable(config_dir: Path | str) -> bool:
+    """Whether an engine path may arm the row now: requested, unfailed, not held, and a provider.
+
+    The ONE gate ``proactive.reconcile``, ``resume``, runtime ticks, and desktop
+    lease nudges ask. ``owed`` never arms — that is the whole headless-runtime
+    fix. A paused or disabled install (``proactive.hold_active``) short-circuits
+    before touching provider/auth checks so paused fresh installs never spin
+    into reconcile on lease beats or heartbeats. A greeting with a recorded
+    ``failed_at`` waits for an explicit ``greet()`` retry rather than spinning
+    on background ticks while a provider is broken.
     """
-    return greeting_state(config_dir) == GREETING_REQUESTED and provider_configured(config_dir)
+    from local_operator.aida import proactive
+
+    if greeting_state(config_dir) != GREETING_REQUESTED:
+        return False
+    if _greeting_failed_pending_retry(config_dir):
+        return False
+    if proactive.hold_active(config_dir):
+        return False
+    return provider_configured(config_dir)
 
 
 def _settles_the_greeting(config_dir: Path | str, others: list[str]) -> bool:
@@ -809,16 +1011,138 @@ def _her_conversation_had(config_dir: Path | str) -> bool:
         return True
 
 
-def provider_configured(config_dir: Path | str) -> bool:
-    """Whether a provider/model pair is resolvable — the boot path's predicate.
+def her_conversation_has_user_message(config_dir: Path | str) -> bool:
+    """Whether Aida's transcript already holds a real ``role == 'user'`` turn.
 
-    Deliberately the SAME resolution ``create_session`` performs
+    Narrower than :func:`_her_conversation_had`: a failed first-run greeting
+    attempt may persist an assistant error row or empty assistant message while
+    never having heard from the operator. Retrying that greeting must NOT treat
+    a leftover error row as a user conversation and silently mark ``skipped``.
+    """
+    hers = state.session_id_of(config_dir)
+    if not hers:
+        return False
+    from local_operator.session import compression
+
+    try:
+        path = compression.transcript_for_read(_sessions_root(config_dir) / hers)
+        if path is None:
+            return False
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for row in handle:
+                try:
+                    entry = json.loads(row)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or entry.get("type") != "message":
+                    continue
+                payload = entry.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("kind", "message") != "message":
+                    continue
+                if payload.get("role") == "user":
+                    return True
+    except (OSError, compression.ArchiveError):
+        return False
+    return False
+
+
+def _provider_has_local_credential(hosting: str, config_dir: Path) -> bool:
+    """Check synchronously (no network calls, no disk writes) whether ``hosting`` has credentials.
+
+    Keyless / local-server providers (``allows_missing_api_key`` or mock wire,
+    e.g. ``ollama``, ``lmstudio``, ``vllm``, ``test``) return ``True`` because
+    resolving hosting + model is all they need. Cloud providers (including
+    OAuth-only providers whose ``env_keys`` is ``None``) require at least one
+    stored credential row in ``config_dir / "auth.db"``, a mesh-borrowed
+    placement entry for ``config_dir``, or a matching environment/Bedrock
+    ambient credential so we never arm a doomed greeting on an unauthenticated
+    config — and never create ``auth.db`` or read another root's store.
+    """
+    from local_operator.providers.registry import (
+        credential_provider_id,
+        get_provider_definition,
+        resolve_env_key,
+    )
+
+    canonical = "test" if hosting == "noop" else hosting
+    definition = get_provider_definition(canonical)
+    if definition is None:
+        return False
+    if definition.allows_missing_api_key or definition.wire == "mock":
+        return True
+    if canonical == "bedrock":
+        # Routing already selected Bedrock for this config_dir: check bearer
+        # token, AWS compute/env markers, AWS_PROFILE/AWS_ACCESS_KEY_ID, and
+        # this root's own `providers.bedrock.auth` (never ambient config_dir).
+        try:
+            from local_operator.config import read_config_values
+            from local_operator.providers.bedrock.profiles import ambient_sources
+
+            cfg_values = read_config_values(config_dir) or {}
+            enabled, sources = ambient_sources(values=cfg_values)
+            if enabled or sources:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            if resolve_env_key(canonical):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+
+    storage_provider = credential_provider_id(canonical)
+    # Read ONLY `config_dir / "auth.db"` in read-only mode when it already
+    # exists: never fall back to ambient default_db_path() and never create an
+    # empty auth.db inside a read-only predicate.
+    db_path = config_dir / "auth.db"
+    if db_path.is_file():
+        try:
+            from local_operator.providers.auth_store import AuthStore
+
+            auth_store = AuthStore.open_read_only(db_path)
+            try:
+                if auth_store.list_credentials(provider=storage_provider):
+                    return True
+            finally:
+                auth_store.close()
+        except Exception:  # noqa: BLE001 — unreadable store degrades safely to False
+            logger.debug("aida: could not verify credentials for %s", canonical, exc_info=True)
+
+    # Check mesh-borrowed credentials scoped to `config_dir` without creating
+    # auth.db on disk.
+    try:
+        from local_operator.network.credentials.client import MeshCredentialClient
+        from local_operator.network.credentials.types import is_mcp_key
+
+        mesh_client = MeshCredentialClient.for_this_device(config_dir, include_bridged=True)
+        if mesh_client is not None:
+            try:
+                placement = mesh_client.placement
+                if placement is not None:
+                    for key in placement.borrowable_keys(mesh_client.self_device):
+                        if is_mcp_key(key):
+                            continue
+                        if key == storage_provider and placement.entry(key) is not None:
+                            return True
+            finally:
+                mesh_client.close()
+    except Exception:  # noqa: BLE001 — unavailable mesh degrades safely to False
+        logger.debug("aida: could not check mesh credentials for %s", canonical, exc_info=True)
+    return False
+
+
+def provider_configured(config_dir: Path | str) -> bool:
+    """Whether a provider/model pair AND usable credential exist — the boot gate.
+
+    Uses the SAME resolution ``create_session`` performs
     (``resolve_hosting_model_with_source`` with no agent and no explicit
-    selection), because "the greeting can run" must mean exactly "a session
-    could boot here". Import is lazy: ``session_factory`` is heavy and this
-    module is imported by boot paths. Unknown failures answer False: the
-    refusal is retryable (nothing is stamped), so the safe direction of an
-    unreadable config is "greet later", not "greet into a turn that cannot run".
+    selection) AND verifies a credential exists for non-local providers without
+    making any network calls, so an unauthenticated ``config.yml`` never arms a
+    doomed greeting turn. Unknown failures answer False: the refusal is
+    retryable (nothing is stamped), so the safe direction is "greet later".
     """
     import argparse
 
@@ -826,9 +1150,12 @@ def provider_configured(config_dir: Path | str) -> bool:
         from local_operator.config import ConfigManager
         from local_operator.session_factory import resolve_hosting_model_with_source
 
+        root = Path(config_dir)
         args = argparse.Namespace(hosting=None, model=None, agent_name=None, agent_id=None)
-        resolve_hosting_model_with_source(None, args, ConfigManager(config_dir=Path(config_dir)))
-        return True
+        hosting, _model, _source = resolve_hosting_model_with_source(
+            None, args, ConfigManager(config_dir=root)
+        )
+        return _provider_has_local_credential(hosting, root)
     except Exception:  # noqa: BLE001 — unconfigured or unreadable => not yet
         return False
 
@@ -881,10 +1208,15 @@ async def greet(
             if not provider_configured(root):
                 return "no-provider"
             if _her_conversation_had(root):
-                _set_greeting(root, GREETING_SKIPPED, now)
+                _set_greeting(root, GREETING_SKIPPED, now, clear_error=True)
                 return "skipped"
-            if not request_greeting(root, surface, now_ms=now):
-                return "skipped" if greeting_state(root) == GREETING_SKIPPED else "failed"
+            if not fresh_install(root):
+                others = other_user_sessions(root)
+                if others:
+                    _set_greeting(root, GREETING_SKIPPED, now, clear_error=True)
+                    return "skipped"
+                return "failed"
+            _set_greeting(root, GREETING_REQUESTED, now, clear_error=True, surface=surface)
             current = GREETING_REQUESTED
         if pol.paused:
             # Requested and HELD: the user asked, so the resume arms it.
@@ -893,6 +1225,17 @@ async def greet(
             return "already"
         if not provider_configured(root):
             return "no-provider"
+        if current == GREETING_REQUESTED and _greeting_failed_pending_retry(root):
+            # Explicit retry clears the failure marker BEFORE arming (and even
+            # if a live owner returns 503 below) so the live owner sees
+            # ``greeting_armable() == True`` and fresh mtime on onboarding.json.
+            _set_greeting(
+                root,
+                GREETING_REQUESTED,
+                now,
+                clear_error=True,
+                surface=surface or None,
+            )
 
         from local_operator.wakes.arm import WakeWriteError, arm_wake
 
@@ -908,23 +1251,26 @@ async def greet(
         except WakeWriteError as exc:
             # 409 = the row already exists (a racing second greet): the
             # greeting IS armed, which is the fact this call exists to
-            # establish. 503 = a live owner; the state stays ``requested`` so
-            # the owner's own reconcile arms it (``greeting_armable``).
+            # establish. 503 = a live owner (or contended write lock); for a
+            # live owner the state stays ``requested`` so the owner's reconcile
+            # arms it (``greeting_armable``).
             if exc.status == 409:
                 mark_greeted(root, now)
                 return "greeted"
             if exc.status == 503:
+                if exc.code == "wake_write_busy":
+                    return "busy"
                 return "owner"
             logger.warning("aida: greeting arm refused: %s", exc)
             return "failed"
         mark_greeted(root, now)
         return "greeted"
     except (WakeLockBusy, WakeLockUnavailable) as exc:
-        # A greeting must never fail its caller, and a refused lock is a refusal
-        # like any other here: the row stays ``requested`` and the next attended
-        # moment — or the live owner's reconcile — arms it (:func:`greeting_armable`).
+        # A greeting must never fail its caller, and a refused lock is a
+        # retryable busy refusal: the row stays ``requested`` and the next
+        # attended moment — or the live owner's reconcile — arms it.
         state.note_lock_refusal("the greeting arm", exc)
-        return "failed"
+        return "busy"
     except Exception:  # noqa: BLE001 — a greeting must never fail its caller
         logger.warning("aida: greet failed", exc_info=True)
         return "failed"

@@ -1603,6 +1603,10 @@ class CustomMessage(BaseModel):
     # A hub note / ask a parent agent wrote: the sender's person stamp, in
     # memory only (see ``Message._delegated_input``).
     _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
+    # Attended surface + inline-UI viewer capability for Aida's first-run
+    # hidden greeting wake (in memory only, never serialized to transcript).
+    _aida_greeting_surface: str | None = PrivateAttr(default=None)
+    _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
 
 
 class StaleAside:

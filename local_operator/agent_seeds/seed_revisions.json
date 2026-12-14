@@ -401,6 +401,16 @@
         "effort": null,
         "delegate": true,
         "class": "proactive"
+      },
+      {
+        "sha": "a3fd3e372d146fec4499d72b5526e61cf92eb5bf",
+        "version": "1.10.0",
+        "instructions_sha256": "a02e3ef8cb054c39b62f8bdc4b2259211e9e6086e13f152f2348398dcffe1b45",
+        "description": "Handing a request to a team or specialist, starting parallel work across agents, or asking for a status roll-up of everything in flight.",
+        "tools": null,
+        "effort": null,
+        "delegate": true,
+        "class": "proactive"
       }
     ],
     "architect": [

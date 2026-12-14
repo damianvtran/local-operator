@@ -845,33 +845,88 @@ def probe_login_list(env: dict[str, str]) -> Result:
 
 
 def probe_login_api_key(env: dict[str, str]) -> Result:
-    """A paste-key login with a DUMMY key through a pipe: store + defaults, no noise.
+    """Paste-key login through a pipe against a local probe server: reject + store, no noise.
 
-    Exercises the CLI login path that has no browser at all — the one a
-    headless or scripted first run uses — and pins two first-run findings on
-    every OS: a piped key prints no ``GetPassWarning`` (Q10), and the chat
-    API-key row stores under the chat provider and sets hosting (Q1). The key
-    is a fixed fake in the probe's isolated root; nothing is sent anywhere.
+    Exercises the headless CLI paste-key path on every OS without hitting any
+    external provider endpoint, pinning three contracts:
+    1. A piped key prints no ``GetPassWarning`` (Q10).
+    2. A definitively rejected key (HTTP 401) exits non-zero with a surface-
+       accurate retry command and stores nothing.
+    3. An accepted key (HTTP 200) stores under the canonical provider, applies
+       login defaults (Q1), and appears in ``lop login status``.
     """
-    proc = run(
-        _cli_argv("login", "anthropic-key"),
-        env,
-        timeout=180.0,
-        stdin="sk-ant-xplat-probe-not-a-key\n",
-    )
-    text = proc.stdout + proc.stderr
-    if proc.returncode != 0:
-        return Result("login.api_key", "FAIL", _tail(text), {"rc": proc.returncode})
-    noisy = "GetPassWarning" in text or "may be echoed" in text
-    stored = "Stored API key for 'anthropic'" in text
-    status = run(_cli_argv("login", "status"), env, timeout=120.0)
-    listed = "anthropic" in status.stdout and "api_key" in status.stdout
-    ok = stored and listed and not noisy
-    return Result(
-        "login.api_key",
-        "PASS" if ok else "FAIL",
-        f"stored={stored} listed={listed} getpass_noise={noisy}",
-    )
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    valid_key = "sk-rad-xplat-probe-valid-key"
+    bad_key = "sk-rad-xplat-probe-rejected-key"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            auth = self.headers.get("Authorization", "")
+            if auth == f"Bearer {valid_key}":
+                body = b'{"data":[]}'
+                self.send_response(200)
+            else:
+                body = b'{"error":{"message":"Invalid API key"}}'
+                self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    probe_env = {**env, "RADIENT_API_BASE_URL": f"http://127.0.0.1:{port}/v1"}
+    try:
+        # 1. Invalid key must be rejected (rc != 0) without storing a credential.
+        bad_proc = run(
+            _cli_argv("login", "radient-key"),
+            probe_env,
+            timeout=180.0,
+            stdin=f"{bad_key}\n",
+        )
+        bad_text = bad_proc.stdout + bad_proc.stderr
+        bad_noisy = "GetPassWarning" in bad_text or "may be echoed" in bad_text
+        bad_rejected = bad_proc.returncode != 0 and "lop login radient-key" in bad_text
+        status_before = run(_cli_argv("login", "status"), probe_env, timeout=120.0)
+        not_stored_on_reject = "radient" not in status_before.stdout
+        if not (bad_rejected and not_stored_on_reject and not bad_noisy):
+            return Result(
+                "login.api_key",
+                "FAIL",
+                f"reject_rc={bad_proc.returncode} cta={bad_rejected} "
+                f"unlisted={not_stored_on_reject} noise={bad_noisy}: {_tail(bad_text)}",
+            )
+
+        # 2. Valid key must store cleanly with no GetPassWarning noise.
+        proc = run(
+            _cli_argv("login", "radient-key"),
+            probe_env,
+            timeout=180.0,
+            stdin=f"{valid_key}\n",
+        )
+        text = proc.stdout + proc.stderr
+        if proc.returncode != 0:
+            return Result("login.api_key", "FAIL", _tail(text), {"rc": proc.returncode})
+        noisy = "GetPassWarning" in text or "may be echoed" in text
+        stored = "Stored API key for 'radient'" in text
+        status = run(_cli_argv("login", "status"), probe_env, timeout=120.0)
+        listed = "radient" in status.stdout and "api_key" in status.stdout
+        ok = stored and listed and not noisy
+        return Result(
+            "login.api_key",
+            "PASS" if ok else "FAIL",
+            f"rejected_401=True stored={stored} listed={listed} getpass_noise={noisy}",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
 
 
 def probe_sessions_list(env: dict[str, str]) -> Result:

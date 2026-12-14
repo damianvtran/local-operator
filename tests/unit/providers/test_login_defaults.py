@@ -489,11 +489,13 @@ def test_apply_login_defaults_writes_nothing_and_says_so_for_typesafe(
     assert manager.get_config_value("model_name") == "deepseek-chat"
 
     # The same on a config with no hosting at all, and still nothing written.
+    # CLI uses CLI-appropriate guidance (`lop login` / `lop config edit`) instead of `/model`.
     fresh = tmp_path / "fresh"
     monkeypatch.setenv(CONFIG_DIR_ENV, str(fresh))
     auth_cli._apply_login_defaults("typesafe")
     fresh_out = capsys.readouterr().out
-    assert "Nothing changed — pick a chat model with /model first." in fresh_out
+    assert "Nothing changed — connect a chat provider with `lop login <provider>`" in fresh_out
+    assert "/model" not in fresh_out
     # One full stop, from the receipt itself — not the CLI's own punctuation (D6).
     assert fresh_out.count(".") == 1, fresh_out
     # The lowercase-start case, which is where the two front ends used to diverge: the

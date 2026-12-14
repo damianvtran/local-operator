@@ -7122,6 +7122,12 @@ class Session:
         #: the connection table it owns. ``None`` until then, which the greeting
         #: gate reads as "no runtime to ask" — see :meth:`_aida_greeting_may_land`.
         self._aida_attended_probe: Callable[[], bool] | None = None
+        #: Attended surface + inline-UI capability for Aida's first-run greeting
+        #: wake, installed by ``serving`` beside ``_aida_attended_probe``.
+        self._aida_inline_ui_probe: Callable[[], tuple[str, bool] | None] | None = None
+        #: Set when a greeting turn settles to ``delivered`` so ``_aida_after_turn``
+        #: triggers an immediate reconcile to arm her daily cadence.
+        self._aida_greeting_just_delivered = False
         #: Set by the deliver trampoline, consumed by the next persist, which
         #: is what stamps ``last_fired_at`` on the wake index entry. See
         #: :meth:`_persist_wake_schedules`.
@@ -13615,6 +13621,12 @@ class Session:
             # over-cancel costs one re-arm (the agent attaches a fresh wait
             # when it responds).
             await self.cancel_pending_patience(reason="prompt")
+            # USER-REPLIES-BEFORE-WAKE COLLISION: if the operator starts talking
+            # to Aida before her first-run greeting fires, disarm any pending
+            # ``aida-greeting`` wake and settle the greeting as skipped so she
+            # never interrupts mid-turn or sends a duplicate unsolicited intro.
+            if not harness_injected and getattr(self, "_aida_duty", False):
+                await self._disarm_pending_aida_greeting_for_user_turn()
             # A team re-derivation restored during construction is journaled
             # BEFORE this turn's user row. Some hosts (``lop exec``'s in-process
             # owner) never call ``async_init``, so the first prompt is their
@@ -15080,6 +15092,19 @@ class Session:
                 and getattr(message, "_inline_ui_viewer_capable", False) is True
             )
             return
+        custom_type = getattr(message, "custom_type", None)
+        if custom_type == WAKE_PROMPT_MESSAGE_TYPE:
+            details = getattr(message, "details", None)
+            if (
+                isinstance(details, Mapping)
+                and details.get("wake_id") == "aida-greeting"
+                and getattr(message, "_aida_greeting_surface", None) in {"desktop", "tui"}
+            ):
+                self._run_input_surface = str(getattr(message, "_aida_greeting_surface"))
+                self._run_inline_ui_viewer_capable = (
+                    getattr(message, "_inline_ui_viewer_capable", False) is True
+                )
+                return
         if ask_answer_is_person(message):
             details = getattr(message, "details", None) or {}
             ask_id = details.get("ask_id") if isinstance(details, Mapping) else None
@@ -27103,6 +27128,12 @@ class Session:
             _APPROVAL_RUN.reset(approval_origin)
             self._turn_task = None
             await self._flush_held_end()
+            # Capture the turn outcome BEFORE ``_publish_attention_outcome``
+            # consumes ``_attention_outcome`` so Aida's greeting settles on the
+            # actual turn result rather than prematurely at wake dispatch time.
+            turn_outcome = self._attention_outcome
+            if getattr(self, "_aida_duty", False):
+                self._settle_aida_greeting_turn(turn_outcome)
             await self._publish_attention_outcome()
             if logically_settled:
                 self._commit_todo_check()
@@ -44474,13 +44505,15 @@ class Session:
         """
         try:
             from local_operator.aida import proactive, state
-            from local_operator.paths import config_dir
 
-            root = config_dir()
+            root = self._config_dir
+            just_delivered = self._aida_greeting_just_delivered
+            self._aida_greeting_just_delivered = False
             if not state.is_aida_session(root, self._session_id):
                 return
             if not (
-                state.escalate_path(root).exists()
+                just_delivered
+                or state.escalate_path(root).exists()
                 or proactive.has_pending_triggers(root, self._session_id)
             ):
                 return
@@ -46557,24 +46590,109 @@ class Session:
         """Full-list update from the monitor tool: persists then re-arms."""
         await self._monitors.update(schedules)
 
+    def _aida_has_user_exchange(self) -> bool:
+        """Whether this Aida session already has a real operator message."""
+        if any(
+            isinstance(m, Message)
+            and m.role == "user"
+            and not getattr(m, "_harness_injected", False)
+            for m in self._context.messages
+        ):
+            return True
+        try:
+            from local_operator.aida import onboarding
+
+            return onboarding.her_conversation_has_user_message(self._config_dir)
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _disarm_pending_aida_greeting_for_user_turn(self) -> None:
+        """Retire a pending ``aida-greeting`` wake when the operator speaks first."""
+        try:
+            from local_operator.aida import onboarding
+
+            state_word = onboarding.greeting_state(self._config_dir)
+            if state_word not in (onboarding.GREETING_REQUESTED, onboarding.GREETING_ARMED):
+                return
+            kept = [s for s in self._wake.schedules if s.id != onboarding.GREETING_WAKE_ID]
+            if len(kept) != len(self._wake.schedules):
+                await self.set_wake_schedules(kept)
+            onboarding.mark_skipped(self._config_dir)
+        except Exception:  # noqa: BLE001 — never block the operator's prompt
+            logger.debug("aida: could not disarm pending greeting on user prompt", exc_info=True)
+
+    def _settle_aida_greeting_turn(self, outcome: AgentEndEvent | None) -> None:
+        """Settle ``aida-greeting`` based on actual turn output, never prematurely.
+
+        Marks ``delivered`` ONLY when the turn completed cleanly (no error,
+        abort, involuntary cut-off, or mid-turn disposal) AND emitted non-empty
+        visible assistant text. Otherwise reverts ``armed -> requested`` with
+        a sanitized ``last_error``/``failed_at`` so the user is never stranded
+        with a burned greeting.
+        """
+        try:
+            from local_operator.aida import onboarding
+
+            if onboarding.GREETING_WAKE_ID not in self._run_wake_ids:
+                return
+            has_visible_reply = outcome is not None and any(
+                getattr(message, "role", None) == "assistant"
+                and str(getattr(message, "text", "") or "").strip()
+                for message in outcome.messages
+            )
+            clean = (
+                outcome is not None
+                and not outcome.error
+                and not outcome.aborted
+                and not outcome.cut_off_cause
+                and not self._disposed
+                and has_visible_reply
+            )
+            if clean:
+                onboarding.mark_delivered(self._config_dir)
+                self._aida_greeting_just_delivered = True
+                return
+            if outcome is not None and outcome.error:
+                reason = str(outcome.error)
+            elif outcome is not None and outcome.cut_off_cause:
+                reason = str(outcome.cut_off_cause)
+            elif outcome is not None and outcome.aborted:
+                reason = "greeting turn aborted"
+            elif self._disposed:
+                reason = "session closed before greeting finished"
+            else:
+                reason = "greeting turn produced no reply"
+            onboarding.record_greeting_failure(self._config_dir, reason=reason)
+        except Exception:  # noqa: BLE001 — ledger observation never fails teardown
+            logger.debug("aida: could not settle greeting turn outcome", exc_info=True)
+
+    async def _deliver_aida_greeting_turn(self, wake_message: CustomMessage) -> None:
+        """Run ``aida-greeting`` and revert the ledger if it never reaches settle."""
+        from local_operator.aida import onboarding
+
+        failure_reason = ""
+        try:
+            await self._prompt_messages([wake_message], opener="wake")
+        except asyncio.CancelledError:
+            failure_reason = "greeting turn cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            failure_reason = str(exc) or type(exc).__name__
+            logger.warning("aida: greeting turn failed before completion: %s", failure_reason)
+        finally:
+            try:
+                if onboarding.greeting_state(self._config_dir) == onboarding.GREETING_ARMED:
+                    onboarding.record_greeting_failure(
+                        self._config_dir,
+                        reason=failure_reason or "greeting turn did not run",
+                    )
+            except Exception:  # noqa: BLE001
+                logger.debug("aida: could not revert unsettled greeting state", exc_info=True)
+
     def _stamp_aida_greeting_delivered(self, due: DueWake) -> None:
-        """Move Aida's greeting ledger to ``delivered`` at the actual fire.
+        """Retained helper for direct callers.
 
-        The ledger used to stamp at ARM time, so a row armed and then lost (a
-        crash before the fire, a runtime that never came up) was reported as a
-        greeting the user had seen, and the cadence it now gates would have
-        started on the strength of it. Stamped HERE, after the hold guard has
-        let the fire through and before the turn is spawned, so the stamp
-        means "her greeting turn is running". Best-effort: the ledger is
-        observation, never the delivery's dependency.
-
-        Writes to ``self._config_dir`` (the root resolved when THIS session was
-        built), never to a fresh ``paths.config_dir()`` read: the row this
-        stamp settles was armed by an attended surface against the root that
-        surface named, and a host whose environment moved since (or that built
-        this session against an injected root) would otherwise stamp
-        ``delivered`` in a different root — leaving the arming root pinned at
-        ``armed`` forever, its cadence withheld and its ledger never settling.
+        Production settles via ``_settle_aida_greeting_turn``.
         """
         try:
             from local_operator.aida import onboarding
@@ -46734,11 +46852,10 @@ class Session:
             # and never announced. See :meth:`_deliver_patience_wake`.
             await self._deliver_patience_wake(due)
             return
+        is_aida_greeting = False
         if getattr(self, "_aida_duty", False):
-            # Two fire-time guards, both keyed on facts the ledger records and
-            # neither of which the state machine can express: the HOLD (a pause
-            # that landed in another process) and the ATTENDED gate (R-3 — the
-            # request was a person's, so the fire must reach a person).
+            # Fire-time guards: HOLD (paused), ATTENDED (R-3), and
+            # user-spoke-first collision (never interrupt or duplicate).
             try:
                 from local_operator.aida import onboarding, proactive
 
@@ -46747,19 +46864,28 @@ class Session:
                 ):
                     logger.info("aida: dropping held wake %s (%s)", due.schedule.id, "paused")
                     return
-                if (
-                    due.schedule.id == onboarding.GREETING_WAKE_ID
-                    and not self._aida_greeting_may_land()
-                ):
-                    # FIRE-TIME ATTENDANCE (R-3). Withheld BEFORE any text is
-                    # composed or any turn spawned: a greeting delivered into a
-                    # headless turn is both unreadable to the person who asked
-                    # for it and, until this guard, stamped ``delivered`` —
-                    # spending it where nobody could engage with her. Returning
-                    # here leaves the transcript untouched and re-owes the
-                    # ledger through ``_withhold_aida_greeting``.
-                    self._withhold_aida_greeting(due)
-                    return
+                if due.schedule.id == onboarding.GREETING_WAKE_ID:
+                    is_aida_greeting = True
+                    if not self._aida_greeting_may_land():
+                        # FIRE-TIME ATTENDANCE (R-3). Withheld BEFORE any text
+                        # is composed or any turn spawned.
+                        self._withhold_aida_greeting(due)
+                        return
+                    if (
+                        self._operator_turn_open
+                        or self._run_typed_user
+                        or self._aida_has_user_exchange()
+                    ):
+                        # The user already spoke to Aida (or has a user turn in
+                        # flight): settle as skipped rather than colliding
+                        # mid-turn or firing a duplicate unsolicited intro.
+                        onboarding.mark_skipped(self._config_dir)
+                        return
+                    if self._is_streaming or self._turn_lock.locked():
+                        # Another non-user turn is in flight: withhold cleanly
+                        # instead of injecting busy-resume text mid-turn.
+                        self._withhold_aida_greeting(due)
+                        return
             except Exception:  # noqa: BLE001 — fail OPEN: the wake is already due
                 logger.debug("aida: delivery guard could not read the hold", exc_info=True)
         elif getattr(self, "_librarian_duty", False):
@@ -46828,8 +46954,33 @@ class Session:
             attribution="user",
             details=details,
         )
+        if is_aida_greeting:
+            # Propagate the attended surface and inline-UI capability onto the
+            # hidden greeting trigger so Aida can emit interactive preference/
+            # action cards on turn 1 when the attached viewer supports them.
+            surface_info: tuple[str, bool] | None = None
+            probe = self._aida_inline_ui_probe
+            if callable(probe):
+                try:
+                    surface_info = probe()
+                except Exception:  # noqa: BLE001
+                    surface_info = None
+            if surface_info is None:
+                try:
+                    from local_operator.aida import onboarding
+
+                    recorded_surface = onboarding.greeting_record(self._config_dir).get("surface")
+                    if recorded_surface in {"desktop", "tui"}:
+                        surface_info = (str(recorded_surface), True)
+                except Exception:  # noqa: BLE001
+                    surface_info = None
+            if surface_info is not None:
+                wake_message._aida_greeting_surface = surface_info[0]
+                wake_message._inline_ui_viewer_capable = bool(surface_info[1])
         if getattr(self, "_aida_duty", False):
-            self._stamp_aida_greeting_delivered(due)
+            # Note: ``aida-greeting`` is NO LONGER stamped ``delivered`` here;
+            # it settles in ``_settle_aida_greeting_turn`` only after the turn
+            # completes cleanly with visible assistant output.
             if due.schedule.id == "aida-cadence":
                 # Aida-only accepted occurrence, consumed by the existing persist
                 # boundary after retirement. No generic fire/dedup behavior changes.
@@ -46902,6 +47053,9 @@ class Session:
             # last: the woken tool returns into a drain, and the drain must
             # find the message already queued.
             self._peer_arrival.mark(WAKE_PROMPT_MESSAGE_TYPE)
+            return
+        if is_aida_greeting:
+            self._spawn_background(self._deliver_aida_greeting_turn(wake_message))
             return
         self._spawn_background(self._prompt_messages([wake_message], opener="wake"))
 

@@ -151,7 +151,9 @@ def test_server_on_linux_without_pkexec_is_refused_with_the_sentence(
     assert not trust.staging_path(host.root).exists()
     sentence = authority_setup.outcome_message("no_password_prompt").envelope(locale="en")["text"]
     assert sentence == (
-        "This computer can't show a password prompt, so approvals can't be turned on from here."
+        "This computer can't show a password prompt, so approvals can't be turned on from here. "
+        "Open Local Operator in a local desktop session with a graphical password dialog (or "
+        "install polkit on Linux), then try again."
     )
     # The TUI owns a terminal, so the same host may use sudo there.
     tui = authority_setup.setup_authority(

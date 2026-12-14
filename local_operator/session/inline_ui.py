@@ -7,9 +7,10 @@ from typing import TypedDict
 # Request-only discovery pointer. Store schemas and examples in the packaged
 # guide so adding a component doesn't expand the provider prompt.
 INSTRUCTIONS = (
-    "Inline charts and data grids are available on this turn. When useful, read "
-    "guide://inline-ui for the component catalog, then emit a standalone lop-ui "
-    "fenced JSON block in the answer. Keep the takeaway in normal prose."
+    "Inline charts, data grids, and interactive preference/action cards are available "
+    "on this turn. When useful, read guide://inline-ui for the component catalog, then "
+    "emit a standalone lop-ui fenced JSON block in the answer. Keep the takeaway in "
+    "normal prose."
 )
 
 

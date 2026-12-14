@@ -263,6 +263,33 @@ def test_hub_pull_and_team_subscription_consent_render_without_the_eager_bundle(
         text.set_active_locale(previous_locale)
 
 
+def test_providers_connect_renders_without_the_eager_bundle(monkeypatch) -> None:
+    """Deferred ``wire.providers.connect`` renders in-process with no bundle entry."""
+    from local_operator.i18n import resolve
+    from local_operator.model import defaults
+    from local_operator.providers import key_check
+    from local_operator.providers.registry import get_provider_definition
+
+    namespace = "wire.providers.connect"
+    assert namespace in catalogues.DEFERRED_NAMESPACES
+    google = get_provider_definition("google")
+    assert google is not None
+
+    for locale in ("en", "hi"):
+        monkeypatch.setattr(resolve, "resolve_language", lambda loc=locale: loc)
+        bundle = catalogues.wire_bundle(locale)
+        assert namespace not in bundle["namespaces"]
+        assert namespace in {entry["namespace"] for entry in bundle["deferred"]}
+        messages = catalogues.load_catalogue(locale, namespace)
+        verdict = key_check.classify(google, 401, "")
+        assert verdict.reason == messages[f"{namespace}.key_rejected"].replace("{label}", "Google")
+        assert namespace not in (verdict.reason or "")
+        suggestion = defaults.suggested_model_for("radient")
+        assert suggestion is not None
+        assert suggestion.name == messages[f"{namespace}.suggested_automatic"]
+        assert namespace not in suggestion.name
+
+
 def test_the_census_catches_one_added_reference(
     i18n_deferred_watch: ModuleType, tmp_path: Path
 ) -> None:

@@ -150,7 +150,9 @@ async def test_linux_server_without_pkexec_is_refused(
     state = (await desktop.client.get(PATH)).json()["result"]
     assert state["blocked"] == "no_password_prompt"
     assert state["message"]["text"] == (
-        "This computer can't show a password prompt, so approvals can't be turned on from here."
+        "This computer can't show a password prompt, so approvals can't be turned on from here. "
+        "Open Local Operator in a local desktop session with a graphical password dialog (or "
+        "install polkit on Linux), then try again."
     )
     response = await desktop.client.post(PATH, json={})
 

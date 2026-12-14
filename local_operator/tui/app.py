@@ -5298,6 +5298,7 @@ class OperatorApp(App[None]):
         on_config_changed: Callable[[], None] | None = None,
         warm_session_imports: bool = True,
         start_temporary: bool = False,
+        explicit_target: bool = False,
     ) -> None:
         # Dark is the product's island night and the fallback: `theme_name`
         # arrives from config.yml, and a saved name a build no longer ships
@@ -5334,6 +5335,12 @@ class OperatorApp(App[None]):
         # is the 30 s window ``/temporary on`` waits for its repeat, and
         # ``_temporary_flag`` is the bound chat's state for the band/composer.
         self._temporary_pending: tuple[str] | None = ("",) if start_temporary else None
+        self._explicit_target = bool(explicit_target)
+        self._aida_waking_greeting = False
+        self._aida_waking_timer: Any = None
+        self._aida_waking_deadline = 0.0
+        self._aida_first_run_outcome: tuple[str, str] | None = None
+        self._aida_last_first_run_outcome: str | None = None
         self._temporary_confirm_at = 0.0
         self._temporary_flag = False
         self._interaction = SessionInteraction(None)
@@ -13772,6 +13779,10 @@ class OperatorApp(App[None]):
         # than being scrolled away by it, the same ordering constraint
         # ``_report_attachment_restore`` documents above.
         self._check_build_skew(reason="adopt")
+        # When landing in Aida's fresh conversation with a pending first-run
+        # greeting, mount a live waking indicator immediately so the user sees
+        # she is active during the brief window before TurnStarted arrives.
+        self._maybe_start_aida_waking_indicator(session)
 
     def _invalidate_pending_frontend_state(self) -> None:
         """Retire queued paints before another session becomes authoritative."""
@@ -17980,32 +17991,29 @@ class OperatorApp(App[None]):
         # setup UI — no separate wizard. Imported lazily beside every other
         # session_factory reference in this module.
         from local_operator.session_factory import (
+            HostingNotChatError,
             HostingNotConfiguredError,
             HostingUnknownError,
             ModelNotConfiguredError,
         )
 
         if isinstance(error, HostingNotConfiguredError):
-            # HostingUnknownError is a SUBCLASS, so a config naming a provider
-            # the registry does not own lands here too, and deliberately: its
-            # remedy is the same `/login` / `/provider` the unconfigured case
-            # uses, and treating it as a crash instead left the user unable to
-            # switch away from the bad value from inside the app (`_session`
-            # stayed None, so every provider command answered "session is still
-            # starting..."). The bad value is carried into the setup state so
-            # the guidance can name what is actually wrong.
-            #
-            # ModelNotConfiguredError is the THIRD member of the family and is
-            # routed here for the same reason, but it is passed separately: the
-            # provider is correct and the MODEL is missing, so reusing the
-            # unknown-provider wording would send the user to fix the one part
-            # of their config that is right. It has no `source` -- `/model`
-            # writes config whatever the empty model came from.
+            # HostingUnknownError, HostingNotChatError, and
+            # ModelNotConfiguredError are all SUBCLASSES of
+            # HostingNotConfiguredError so every recoverable config-boot defect
+            # enters setup instead of stranding the user on a dead screen.
+            # HostingNotChatError is checked explicitly before generic
+            # HostingNotConfiguredError so non-chat providers (e.g. typesafe,
+            # elevenlabs, fal) name the real mismatch and exact fix command.
+            not_chat = isinstance(error, HostingNotChatError)
             unknown = isinstance(error, HostingUnknownError)
             no_model = isinstance(error, ModelNotConfiguredError)
             self._enter_setup_state(
                 unknown_hosting=getattr(error, "hosting", None) if unknown else None,
-                hosting_source=getattr(error, "source", "config") if unknown else "config",
+                not_chat_hosting=getattr(error, "hosting", None) if not_chat else None,
+                hosting_source=(
+                    getattr(error, "source", "config") if (unknown or not_chat) else "config"
+                ),
                 model_missing_for=getattr(error, "hosting", None) if no_model else None,
             )
             return
@@ -18014,7 +18022,7 @@ class OperatorApp(App[None]):
         # (U7-1); the picker is refreshed below so the change is visible
         # without waiting for the next keystroke.
         self._boot_failed = True
-        self._system_notice(f"session failed to start: {error}", "error")
+        self._system_notice(_t(_x.setup_boot_failed_cta(error=str(error))), "error")
         self._retire_name_list_reserve()
         assert self._status is not None
         # `model_name` goes with the label it belongs to. Leaving it set is not
@@ -18028,6 +18036,7 @@ class OperatorApp(App[None]):
         self,
         *,
         unknown_hosting: str | None = None,
+        not_chat_hosting: str | None = None,
         hosting_source: str = "config",
         model_missing_for: str | None = None,
     ) -> None:
@@ -18083,7 +18092,7 @@ class OperatorApp(App[None]):
         # it is wrong -- so a successful `/login` would write nothing, the
         # rebuild would resolve the same bad hosting, and the app would drop
         # straight back into this state having told the user it was starting.
-        self._invalid_hosting = unknown_hosting
+        self._invalid_hosting = unknown_hosting or not_chat_hosting
         # A notice, not a red error: the splash paints this in the warning voice
         # beside its `/login` hint, which is exactly the affordance the user
         # needs. Toast headline included so it is noticed on a busy first frame.
@@ -18123,6 +18132,27 @@ class OperatorApp(App[None]):
                 f"/model to pick one — '{model_missing_for}' has no default model.",
                 "warning",
                 headline=f"No model set for '{model_missing_for}'",
+            )
+        elif not_chat_hosting and hosting_source != "config":
+            origin = (
+                "--hosting"
+                if hosting_source == "flag"
+                else ("the environment" if hosting_source == "env" else "the agent")
+            )
+            self._announce_on_splash(
+                _t(_x.setup_not_chat_source(hosting=not_chat_hosting, origin=origin)),
+                "warning",
+                headline=_t(_x.setup_not_chat_headline(hosting=not_chat_hosting)),
+            )
+        elif not_chat_hosting:
+            self._announce_on_splash(
+                _t(
+                    _x.setup_not_chat_config(
+                        command=RECOMMENDED_LOGIN_COMMAND, hosting=not_chat_hosting
+                    )
+                ),
+                "warning",
+                headline=_t(_x.setup_not_chat_headline(hosting=not_chat_hosting)),
             )
         elif unknown_hosting and hosting_source != "config":
             # `/login` writes config, and config is NOT what produced this
@@ -36481,6 +36511,7 @@ class OperatorApp(App[None]):
             await asyncio.gather(*connections, return_exceptions=True)
         await self._sidebar_navigation.close()
         await self._sidebar_drafts.close()
+        self._stop_aida_waking_indicator()
         if self._sidebar_timer is not None:
             self._sidebar_timer.stop()
 
@@ -57563,8 +57594,7 @@ class OperatorApp(App[None]):
             from local_operator.aida import naming as aida_naming
 
             self._system_notice(
-                f"opening {aida_naming.display_name()} requires a session-capable "
-                "launcher — see the CLI",
+                _t(_x.aida_no_launcher(name=aida_naming.display_name())),
                 "warning",
             )
             return
@@ -57583,6 +57613,7 @@ class OperatorApp(App[None]):
         """
         from local_operator.aida import ensure_session
         from local_operator.aida import naming as aida_naming
+        from local_operator.aida import state as aida_state
 
         # The configured display name, read ONCE for every sentence below.
         # Never raises: the default stands in when the key is unset or the
@@ -57592,15 +57623,21 @@ class OperatorApp(App[None]):
             session_id = await ensure_session()
         except Exception as error:  # noqa: BLE001 — a boot path never raises
             logger.warning("aida: ensure failed", exc_info=True)
-            self._system_notice(f"{AIDA_MARKER} could not reach {name}: {error}", "warning")
+            self._system_notice(
+                _t(_x.aida_ensure_failed(marker=AIDA_MARKER, name=name, error=str(error))),
+                "warning",
+            )
             return
         if session_id is None:
-            notice(f"{AIDA_MARKER} {name} is disabled on this install (aida.enabled is false).")
+            if aida_state.env_disabled():
+                notice(_t(_x.aida_disabled_env(marker=AIDA_MARKER, name=name)), "warning")
+            else:
+                notice(_t(_x.aida_disabled_config(marker=AIDA_MARKER, name=name)), "warning")
             return
         if self._conversation_id() == session_id:
             if text:
                 self._submit_command_prompt(text, attachments)
-            else:
+            elif not await self._aida_retry_greeting_in_place(session_id, name):
                 notice(f"{AIDA_MARKER} This conversation is {name}'s — already open.")
             return
         if text:
@@ -57661,8 +57698,12 @@ class OperatorApp(App[None]):
         run (a sessions scan plus hosting resolution), off the loop; an install
         with conversations is marked ``skipped`` by that scan's caller
         (``cadence_allowed``) so it never pays this again. Best-effort: every
-        failure boots exactly as before.
+        failure boots exactly as before. Explicit launch targets
+        (``--temporary``, ``--agent``, ``--team``, ``--resume``) are never
+        hijacked.
         """
+        if self._temporary_pending is not None or self._explicit_target:
+            return False
         # ORDER, NOT RACE — and this is what removes the park. Two attended
         # armers exist at boot: the launch hook's task (`tui/__init__.py`'s
         # `_aida_boot_ensure`, scheduled as a task at launch) and this route.
@@ -57704,6 +57745,87 @@ class OperatorApp(App[None]):
         # return value is how it tells this route's rebind from a `/resume`'s.
         return await self._open_aida_first_run(self._notice)
 
+    def _announce_aida_waking_outcome(self, outcome: str, name: str) -> None:
+        """Paint the single-line waking status/warning splash with a state-carrying toast."""
+        if outcome == "paused":
+            self._announce_on_splash(
+                _t(_x.aida_waking_paused(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_paused_headline(name=name)),
+            )
+        elif outcome == "no-provider":
+            self._announce_on_splash(
+                _t(_x.aida_waking_no_provider(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_no_provider_headline(name=name)),
+            )
+        elif outcome in ("failed", "busy"):
+            self._announce_on_splash(
+                _t(_x.aida_waking_retry(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_failed_headline(name=name)),
+            )
+        else:
+            self._announce_on_splash(
+                _t(_x.aida_waking_splash(name=name)),
+                "info",
+                headline=_t(_x.aida_waking_headline(name=name)),
+            )
+
+    async def _aida_retry_greeting_in_place(self, session_id: str, name: str) -> bool:
+        """Retry an unsettled or failed greeting when ``/aida`` runs in her open session.
+
+        Returns ``True`` when the command acted on a pending/failed greeting
+        (so the caller should not print the generic "already open" receipt).
+        """
+        if self._turn_open:
+            return False
+        try:
+            from local_operator.aida import onboarding
+            from local_operator.paths import config_dir
+
+            root = config_dir()
+            record = onboarding.greeting_record(root)
+            state = record.get("state")
+            failed = record.get("failed_at") is not None
+            if not failed and state not in (
+                onboarding.GREETING_OWED,
+                onboarding.GREETING_REQUESTED,
+                onboarding.GREETING_ARMED,
+            ):
+                return False
+            try:
+                outcome = await onboarding.greet(root, session_id, surface=onboarding.SURFACE_TUI)
+            except Exception:  # noqa: BLE001
+                logger.warning("aida: in-place greeting retry failed", exc_info=True)
+                outcome = "failed"
+            if outcome in ("skipped", "disabled"):
+                return False
+            if outcome in ("paused", "no-provider", "failed", "busy"):
+                self._announce_aida_waking_outcome(outcome, name)
+                return True
+            session = self._session
+            if session is not None:
+                # Reconcile immediately when this TUI owns the live Session in-process.
+                # Attached viewers have no local Session (nor an ``aida_attended`` hook);
+                # ``onboarding.greet`` already updated ``onboarding.json``, which the
+                # owning runtime's ``ServingSessionHandle.tick_aida_triggers`` picks up.
+                reconcile: Any = getattr(session, "_aida_reconcile_now", None)
+                if callable(reconcile):
+                    try:
+                        result = reconcile()
+                        if isinstance(result, Awaitable):
+                            await result
+                    except Exception:  # noqa: BLE001
+                        logger.debug("aida: in-place reconcile failed", exc_info=True)
+                self._maybe_start_aida_waking_indicator(session)
+            else:
+                self._announce_aida_waking_outcome(outcome, name)
+            return True
+        except Exception:  # noqa: BLE001 — never fail /aida open
+            logger.debug("aida: in-place greeting retry check failed", exc_info=True)
+            return False
+
     async def _open_aida_first_run(self, notice: NoticeFn) -> bool:
         """R26: on a fresh install, bind the post-setup rebuild to her session.
 
@@ -57723,6 +57845,8 @@ class OperatorApp(App[None]):
         from local_operator.aida import onboarding
         from local_operator.paths import config_dir
 
+        if self._temporary_pending is not None or self._explicit_target:
+            return False
         if self._resume_factory is None:
             return False
         try:
@@ -57740,20 +57864,152 @@ class OperatorApp(App[None]):
         if not session_id:
             return False
         try:
-            # Best-effort: "paused"/"owner"/"no-provider" leave the greeting
-            # owed (it re-arms on the next resume/reconcile), and a failed arm
-            # must not cost the first conversation itself.
-            # ``surface`` is what makes this an ATTENDED request: the TUI is
-            # the person's own window, so this is one of the two places the
-            # ledger may leave ``owed`` (audit A1).
-            await onboarding.greet(root, session_id, surface=onboarding.SURFACE_TUI)
+            # Best-effort: "paused"/"owner"/"no-provider"/"busy" leave the
+            # greeting retryable, and a failed arm must not cost the first
+            # conversation itself. ``surface`` marks this an ATTENDED request.
+            outcome = await onboarding.greet(root, session_id, surface=onboarding.SURFACE_TUI)
         except Exception:  # noqa: BLE001
             logger.warning("aida: first-run greet failed", exc_info=True)
+            outcome = "failed"
+        self._aida_first_run_outcome = (session_id, outcome)
+        self._aida_last_first_run_outcome = outcome
         self._session_factory = lambda: self._resume_factory(session_id)  # type: ignore[misc]
         from local_operator.aida import naming as aida_naming
 
-        notice(f"{AIDA_MARKER} opening {aida_naming.display_name()}, your chief of staff…")
+        name = aida_naming.display_name()
+        # Do not collapse the splash with an ordinary transcript notice before
+        # adoption: `_maybe_start_aida_waking_indicator` paints the waking
+        # status and animated working line once her session adopts.
+        self._announce_aida_waking_outcome(outcome, name)
         return True
+
+    def _stop_aida_waking_indicator(self) -> None:
+        """Clear the pre-turn Aida waking indicator state and stop its watchdog."""
+        self._aida_waking_greeting = False
+        self._aida_waking_deadline = 0.0
+        timer = self._aida_waking_timer
+        self._aida_waking_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _maybe_start_aida_waking_indicator(self, session: Any) -> None:
+        """Show live waking activity when landing in Aida's pending first-run chat.
+
+        Bridges the brief gap between adopting Aida's fresh conversation and the
+        first ``TurnStarted`` event emitted by the hidden ``aida-greeting`` wake,
+        so the user immediately sees she is working rather than staring at an
+        apparently idle screen.
+        """
+        self._stop_aida_waking_indicator()
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return
+        try:
+            from local_operator.aida import naming as aida_naming
+            from local_operator.aida import onboarding
+            from local_operator.aida import proactive as aida_proactive
+            from local_operator.aida import state as aida_state
+            from local_operator.paths import config_dir
+
+            root = config_dir()
+            if not aida_state.is_aida_session(root, sid):
+                return
+            name = aida_naming.display_name()
+            prior = self._aida_first_run_outcome
+            outcome: str | None = None
+            if prior is not None and prior[0] == sid:
+                outcome = prior[1]
+                self._aida_first_run_outcome = None
+            if outcome in ("paused", "no-provider", "failed", "busy"):
+                self._announce_aida_waking_outcome(outcome, name)
+                return
+            if self._turn_open or aida_proactive.policy(root).paused:
+                return
+            history_fn: Any = getattr(session, "history", None)
+            if callable(history_fn):
+                try:
+                    # Only skip when the operator already sent a user turn; a
+                    # failed greeting attempt can leave an error/empty assistant
+                    # row that must not suppress retrying the waking indicator.
+                    rows: Any = history_fn() or ()
+                    if any(getattr(msg, "role", None) == "user" for msg in rows):
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+            record = onboarding.greeting_record(root)
+            state = record.get("state")
+            if state not in (onboarding.GREETING_REQUESTED, onboarding.GREETING_ARMED):
+                return
+            if record.get("failed_at") is not None:
+                reason = str(record.get("last_error") or "provider error")
+                self._system_notice(
+                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)), "warning"
+                )
+                self._announce_aida_waking_outcome("failed", name)
+                return
+            self._aida_waking_greeting = True
+            self._aida_waking_deadline = time.monotonic() + 30.0
+            self._working_fallback = _t(_x.aida_waking_activity(name=name))
+            self._start_working_block(ends_empty_state=False)
+            if self._status is not None:
+                self._status.update(streaming=True)
+            self._announce_aida_waking_outcome("greeted", name)
+            self._aida_waking_timer = self.set_interval(1.0, self._poll_aida_waking_state)
+        except Exception:  # noqa: BLE001 — indicator is best-effort
+            logger.debug("aida: could not start waking indicator", exc_info=True)
+
+    def _poll_aida_waking_state(self) -> None:
+        """Bounded watchdog so the waking spinner never hangs on silent failure."""
+        if not self._aida_waking_greeting:
+            self._stop_aida_waking_indicator()
+            return
+        if self._turn_open:
+            self._stop_aida_waking_indicator()
+            return
+        try:
+            from local_operator.aida import naming as aida_naming
+            from local_operator.aida import onboarding
+            from local_operator.aida import proactive as aida_proactive
+            from local_operator.paths import config_dir
+
+            root = config_dir()
+            name = aida_naming.display_name()
+            record = onboarding.greeting_record(root)
+            state = record.get("state")
+            failed_at = record.get("failed_at")
+            if failed_at is not None:
+                reason = str(record.get("last_error") or "provider error")
+                self._stop_aida_waking_indicator()
+                self._dismiss_working_block()
+                if self._status is not None:
+                    self._status.update(streaming=False)
+                # Emit the unbounded failure detail ONCE in a wrapped transcript
+                # NoticeBlock and keep the single-line splash concise (<=74 cells).
+                self._system_notice(
+                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)), "warning"
+                )
+                self._announce_aida_waking_outcome("failed", name)
+                return
+            if aida_proactive.policy(root).paused or state in (
+                onboarding.GREETING_DELIVERED,
+                onboarding.GREETING_SKIPPED,
+            ):
+                self._stop_aida_waking_indicator()
+                self._dismiss_working_block()
+                if self._status is not None:
+                    self._status.update(streaming=False)
+                return
+            if self._aida_waking_deadline and time.monotonic() >= self._aida_waking_deadline:
+                self._stop_aida_waking_indicator()
+                self._dismiss_working_block()
+                if self._status is not None:
+                    self._status.update(streaming=False)
+                self._announce_aida_waking_outcome("failed", name)
+        except Exception:  # noqa: BLE001
+            logger.debug("aida: waking watchdog check failed", exc_info=True)
 
     def _aida_resume_targets_her(self, resume_id: str) -> bool:
         """Whether ``resume_id`` is her conversation (best-effort, False on doubt).
@@ -59310,7 +59566,7 @@ class OperatorApp(App[None]):
             # appended a blank block that retired the splash and rendered
             # nothing at all.
             if not groups:
-                self._system_notice("no providers support interactive login", "warning")
+                self._system_notice(_t(_x.login_none_available()), "warning")
                 return
             for caption, items in groups:
                 self._append_block(RichBlock(_tree_listing(items, caption)))
@@ -59322,13 +59578,13 @@ class OperatorApp(App[None]):
             self._login_status_block()
             return
         if self._providers.provider(provider) is None:
-            self._system_notice(f"unknown provider: {provider}", "warning")
+            self._system_notice(_t(_x.login_unknown_provider(provider=provider)), "warning")
             return
         definition = self._providers.provider(provider)
         if getattr(definition, "login", None) is None and not getattr(
             definition, "local_setup", False
         ):
-            self._system_notice(f"provider '{provider}' has no interactive login.", "warning")
+            self._system_notice(_t(_x.login_no_interactive(provider=provider)), "warning")
             return
         notice(
             f"configuring {definition.name}…"
@@ -59395,7 +59651,7 @@ class OperatorApp(App[None]):
         try:
             lines = format_logins(self._providers.auth_store, self._providers.config_dir)
         except Exception as error:  # noqa: BLE001 - a status read must not take the app down
-            self._system_notice(f"login status unavailable: {error}", "error")
+            self._system_notice(_t(_x.login_status_unavailable(error=str(error))), "error")
             return
         text = Text()
         for line in lines:
@@ -61009,7 +61265,9 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — an unreadable state is assumed busy
             return False
 
-    async def _offer_phone_access(self, notice: Callable[..., Awaitable[None]]) -> None:
+    async def _offer_phone_access(
+        self, notice: Callable[..., Awaitable[None]], *, ends_empty_state: bool = True
+    ) -> None:
         """One line after a Radient sign-in on a machine with NO phone access.
 
         WHY: teammates signed in and never learned the phone app needed one more
@@ -61035,7 +61293,8 @@ class OperatorApp(App[None]):
             self._append_block(
                 NoticeBlock(
                     tr("mobile.setup")(_ms_keys.login_offer()), "note", accent="/mobile enable"
-                )
+                ),
+                ends_empty_state=ends_empty_state,
             )
         except Exception:  # noqa: BLE001 — an offer must not fail a completed sign-in
             logger.debug("phone access offer skipped", exc_info=True)
@@ -61096,7 +61355,12 @@ class OperatorApp(App[None]):
             self._providers.set_login_callbacks(self._login_callbacks)
             message = await self._providers.login(provider, signal=signal)
             await notice(message, "success")
-            if provider == "radient":
+            # When exiting setup state, `_boot_after_setup()` -> `_reload_session()`
+            # clears the transcript; defer the one-time phone access offer until
+            # after the reload so it isn't wiped immediately and its latch isn't
+            # spent unseen.
+            defer_phone_offer = provider == "radient" and self._setup_state
+            if provider == "radient" and not defer_phone_offer:
                 await self._offer_phone_access(notice)
             # Make the fresh login usable as the boot default when nothing is
             # configured yet: set hosting to this provider and model_name to its
@@ -61156,21 +61420,29 @@ class OperatorApp(App[None]):
                 if self._on_config_changed is not None:
                     self._on_config_changed()
                 receipt = self._connected_receipt(provider)
+                self._aida_last_first_run_outcome = None
                 # R26: a fresh install's first conversation is hers; every
                 # other install rebuilds exactly as before.
                 await self._boot_after_setup()
                 # THE RECEIPT GOES ON THE SPLASH, AFTER THE REBUILD (design round
-                # 1, D8). Appended to the transcript BEFORE it, the line was
-                # replaced before it could be read: the rebuild swaps the
-                # session and the transcript is a projection of the new one, so
-                # the receipt described a conversation that no longer existed on
-                # screen — measured, and a splash row set before the rebuild did
-                # not survive it either. It cannot go in the NEW transcript now:
-                # her greeting must be the first row a person sees. The splash
-                # is the empty-state surface, so the receipt stays there —
-                # naming who is connected and what opens next — until her
-                # message retires it.
-                self._announce_on_splash(receipt, "success", headline="Connected")
+                # 1, D8). If first-run greeting failed/paused, keep the warning
+                # splash intact so the actionable CTA isn't overwritten; when
+                # Aida is actively waking, keep the waking headline alongside
+                # the connected receipt and animated working line.
+                if self._aida_last_first_run_outcome not in (
+                    "paused",
+                    "no-provider",
+                    "failed",
+                    "busy",
+                ):
+                    headline = "Connected"
+                    if self._aida_waking_greeting:
+                        from local_operator.aida import naming as aida_naming
+
+                        headline = _t(_x.aida_waking_headline(name=aida_naming.display_name()))
+                    self._announce_on_splash(receipt, "success", headline=headline)
+                if defer_phone_offer:
+                    await self._offer_phone_access(notice, ends_empty_state=False)
             elif getattr(self._providers.provider(provider), "local_setup", False):
                 if self._on_config_changed is not None:
                     self._on_config_changed()
@@ -61235,8 +61507,17 @@ class OperatorApp(App[None]):
                 "warning",
             )
         except Exception as error:
-            local = getattr(self._providers.provider(provider), "local_setup", False)
-            await notice(f"{'setup' if local else 'login'} failed: {error}", "error")
+            if getattr(error, "has_cta", False):
+                msg = str(error)
+            else:
+                local = getattr(self._providers.provider(provider), "local_setup", False)
+                err_text = str(error).rstrip(".")
+                msg = (
+                    _t(_x.login_local_setup_failed_cta(error=err_text, provider=provider))
+                    if local
+                    else _t(_x.login_failed_cta(error=err_text, provider=provider))
+                )
+            await notice(msg, "error")
         finally:
             self._login_lock.release()
             # Cleared unconditionally and alongside the lock: a stale signal
@@ -61256,7 +61537,7 @@ class OperatorApp(App[None]):
             )
             return
         if not arg:
-            self._system_notice("usage: /logout <provider>", "warning")
+            self._system_notice(_t(_x.logout_usage()), "warning")
             return
         provider = arg.lower()
         self.run_worker(self._logout_worker(provider), thread=False, group="login")
@@ -61270,7 +61551,7 @@ class OperatorApp(App[None]):
             message = await self._providers.logout(provider)
             notice(message)
         except Exception as error:
-            notice(f"logout failed: {error}", "error")
+            notice(_t(_x.logout_failed(error=str(error))), "error")
 
     def _help_block(self) -> RichBlock:
         """Two-column help with a gutter wider than every command name."""
@@ -64391,9 +64672,18 @@ class OperatorApp(App[None]):
         # change and was silently never announced. A turn boundary is the one
         # point at which no question can still be outstanding.
         self._waiting_kind = None
-        # D25: the ONE aggregate working line appears for the turn.
+        # D25: the ONE aggregate working line appears for the turn. If Aida's
+        # pre-turn waking indicator is already mounted, retire the empty-state
+        # splash and transition that line seamlessly into "thinking".
+        was_waking = self._aida_waking_greeting
+        if was_waking:
+            self._stop_aida_waking_indicator()
         self._working_fallback = DEFAULT_ACTIVITY
-        self._start_working_block()
+        if was_waking and self._working_block is not None:
+            self._set_welcome_visible(False)
+            self._refresh_working_activity()
+        else:
+            self._start_working_block()
 
     def on_turn_ended(self, message: TurnEnded) -> None:
         assert self._status is not None
@@ -65214,6 +65504,7 @@ class OperatorApp(App[None]):
         The one exit for every way a turn can finish — completed, failed, or
         aborted — because they all arrive as the same ``agent_end``.
         """
+        self._stop_aida_waking_indicator()
         if self._working_block is not None:
             self._working_block.stop()
             self._transcript_view().remove_block(self._working_block)

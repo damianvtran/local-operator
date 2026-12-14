@@ -545,8 +545,14 @@ class DesktopAuth:
                 # ``signal`` is what stops the CREDENTIAL write for an abandoned
                 # flow: the controller stores inside this call, out of this
                 # host's reach, and refuses once the signal is aborted.
+                # Desktop's `/input` route already validates pasted API keys
+                # before resolving `on_manual_code_input`, so skip repeating
+                # the network check inside `create_api_key_login`.
                 await controller.login(
-                    definition.id, open_browser=lambda _url: None, signal=op.signal
+                    definition.id,
+                    open_browser=lambda _url: None,
+                    signal=op.signal,
+                    validate_api_key=False,
                 )
             if not op.abandoned:
                 # Off the event loop: it reads and writes config.yml.

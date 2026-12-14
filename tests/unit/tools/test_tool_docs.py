@@ -848,7 +848,12 @@ MEASURED_TOKENS: dict[str, int] = {
     "notify": 251,
     "patience": 330,
     # Deferred native setup; measured by this test's printed table.
-    "plugins": 241,
+    # RE-MEASURED (PR #5255, plugins op='catalog'): 241 -> 365 (+124) is the ONLY
+    # entry that moved — adds the read-only ``catalog`` op and ``category``/``query``/
+    # ``limit`` parameters so agents (including Aida on first-run) can search the
+    # curated catalog without mutating installs; deferred off-wire so start-context
+    # budget is unchanged. Measured through this test's own printed table.
+    "plugins": 365,
     # RE-MEASURED 2026-10-20 (evidence-attachment discoverability): ``project``
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
     # names its occasion (frame/chart/log) and the copy-and-limit contract;
