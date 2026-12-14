@@ -51,6 +51,11 @@ MAX_DISCOVERED_CDP_PORTS = 6
 DEFAULT_CDP_DISCOVERY_TIMEOUT_S = 3.0
 #: Overall timeout for one read-only CDP WebSocket snapshot + screenshot.
 DEFAULT_CDP_INSPECT_TIMEOUT_S = 10.0
+#: Bounded timeout for the read-only ``Runtime.evaluate`` DOM snapshot step.
+DEFAULT_CDP_DOM_TIMEOUT_S = 4.0
+#: Short bounded timeout for ``Page.captureScreenshot`` so inactive/background
+#: Chromium tabs that refuse to paint never discard the fast DOM snapshot.
+DEFAULT_CDP_SCREENSHOT_TIMEOUT_S = 2.5
 #: Upper bound on formatted DOM text summary returned to the verifier.
 MAX_BROWSER_TEXT_CHARS = 14_000
 #: Upper bound on CDP WebSocket frame size (handles crisp desktop PNGs safely).
@@ -608,13 +613,30 @@ def _format_dom_snapshot(
     return combined
 
 
+def _screenshot_omitted_timeout_note(timeout_s: float) -> str:
+    return (
+        f"Screenshot omitted (tab did not paint within {timeout_s:.1f}s; "
+        "likely background tab); read-only DOM text captured above."
+    )
+
+
 async def _inspect_tab_via_cdp(
     tab: CdpTabInfo,
     *,
     timeout_s: float,
+    dom_timeout_s: float = DEFAULT_CDP_DOM_TIMEOUT_S,
+    screenshot_timeout_s: float = DEFAULT_CDP_SCREENSHOT_TIMEOUT_S,
     secrets: Sequence[str] = (),
 ) -> BrowserInspectResult:
-    """Connect to a loopback CDP WebSocket and capture read-only DOM + screenshot."""
+    """Connect to a loopback CDP WebSocket and capture read-only DOM + screenshot.
+
+    Always runs ``Runtime.evaluate`` first with its own bounded timeout, then
+    runs ``Page.captureScreenshot`` with a short bounded timeout (default 2.5 s).
+    Background/inactive Chromium tabs often stall ``Page.captureScreenshot``
+    until timeout; when that happens (or screenshot data is empty/malformed),
+    the already-captured DOM snapshot is preserved with an explicit omission
+    note rather than failing the whole inspection.
+    """
     from websockets.asyncio.client import connect as ws_connect
 
     from local_operator.harness.verifier_preview import bound_preview_image
@@ -634,8 +656,19 @@ async def _inspect_tab_via_cdp(
     pinned_host = parsed_ws.hostname
     pinned_port = parsed_ws.port or 80
     effective_timeout = max(0.5, float(timeout_s))
+    effective_dom_timeout = max(0.2, min(float(dom_timeout_s), effective_timeout))
+    effective_shot_timeout = max(0.2, min(float(screenshot_timeout_s), effective_timeout))
+    overall_deadline = time.monotonic() + effective_timeout
 
-    async def _run() -> tuple[dict[str, Any], str | None]:
+    snapshot: dict[str, Any] = {}
+    dom_captured = False
+    raw_b64: str | None = None
+    screenshot_note: str | None = None
+
+    try:
+        open_remaining = overall_deadline - time.monotonic()
+        if open_remaining <= 0:
+            raise asyncio.TimeoutError
         # Pinning explicit ``host`` and ``port`` forces ``websockets`` to refuse
         # any cross-origin HTTP 3xx redirect before opening a socket (preventing
         # loopback -> non-loopback SSRF via 302 Location headers).
@@ -643,58 +676,101 @@ async def _inspect_tab_via_cdp(
             ws_url,
             host=pinned_host,
             port=pinned_port,
-            open_timeout=min(3.0, effective_timeout),
-            close_timeout=1.5,
+            open_timeout=min(3.0, open_remaining),
+            close_timeout=0.5,
             proxy=None,
             max_size=MAX_CDP_WS_FRAME_BYTES,
         ) as ws:
-            dom_resp = await _cdp_request(
-                ws,
-                1,
-                "Runtime.evaluate",
-                {
-                    "expression": _READ_ONLY_DOM_SNAPSHOT_JS,
-                    "returnByValue": True,
-                    "awaitPromise": False,
-                },
+            # Step 1 (DOM-first): run the hardcoded read-only DOM extractor with
+            # its own bounded timeout before touching Page.captureScreenshot.
+            dom_remaining = overall_deadline - time.monotonic()
+            if dom_remaining <= 0:
+                raise asyncio.TimeoutError
+            dom_resp = await asyncio.wait_for(
+                _cdp_request(
+                    ws,
+                    1,
+                    "Runtime.evaluate",
+                    {
+                        "expression": _READ_ONLY_DOM_SNAPSHOT_JS,
+                        "returnByValue": True,
+                        "awaitPromise": False,
+                    },
+                ),
+                timeout=min(effective_dom_timeout, dom_remaining),
             )
-            snapshot_val: dict[str, Any] = {}
             res_obj = dom_resp.get("result")
             if isinstance(res_obj, dict):
                 inner = res_obj.get("result")
                 if isinstance(inner, dict) and isinstance(inner.get("value"), dict):
-                    snapshot_val = inner["value"]
+                    snapshot = inner["value"]
+            dom_captured = True
 
-            shot_resp = await _cdp_request(
-                ws,
-                2,
-                "Page.captureScreenshot",
-                {"format": "png"},
+            # Step 2 (Bounded screenshot): inactive/background Chromium tabs may
+            # hang on Page.captureScreenshot indefinitely. Bound it tightly and
+            # preserve the already-captured DOM snapshot on timeout or failure.
+            shot_remaining = overall_deadline - time.monotonic()
+            if shot_remaining <= 0.05:
+                screenshot_note = (
+                    "Screenshot omitted (inspection time budget exhausted before screenshot); "
+                    "read-only DOM text captured above."
+                )
+            else:
+                shot_budget = min(effective_shot_timeout, shot_remaining)
+                try:
+                    shot_resp = await asyncio.wait_for(
+                        _cdp_request(
+                            ws,
+                            2,
+                            "Page.captureScreenshot",
+                            {"format": "png"},
+                        ),
+                        timeout=shot_budget,
+                    )
+                except (TimeoutError, asyncio.TimeoutError):
+                    screenshot_note = _screenshot_omitted_timeout_note(shot_budget)
+                except Exception:  # noqa: BLE001 — preserve DOM text if screenshot call errors
+                    screenshot_note = (
+                        "Screenshot omitted (screenshot capture failed on tab); "
+                        "read-only DOM text captured above."
+                    )
+                else:
+                    shot_res = shot_resp.get("result")
+                    if (
+                        isinstance(shot_res, dict)
+                        and isinstance(shot_res.get("data"), str)
+                        and shot_res["data"]
+                    ):
+                        raw_b64 = shot_res["data"]
+                    else:
+                        screenshot_note = (
+                            "Screenshot omitted (tab returned no screenshot image); "
+                            "read-only DOM text captured above."
+                        )
+    except (TimeoutError, asyncio.TimeoutError):
+        if not dom_captured:
+            msg = (
+                f"Timed out inspecting local browser tab [{tab.index}] via CDP "
+                f"({effective_dom_timeout:.1f}s)."
             )
-            raw_b64: str | None = None
-            shot_res = shot_resp.get("result")
-            if isinstance(shot_res, dict) and isinstance(shot_res.get("data"), str):
-                if shot_res["data"]:
-                    raw_b64 = shot_res["data"]
-            return snapshot_val, raw_b64
-
-    try:
-        snapshot, raw_b64 = await asyncio.wait_for(_run(), timeout=effective_timeout)
-    except asyncio.TimeoutError:
-        msg = (
-            f"Timed out inspecting local browser tab [{tab.index}] via CDP "
-            f"({effective_timeout:.1f}s)."
-        )
-        return BrowserInspectResult(images=[], summary=msg, tabs=(tab,), error=msg)
+            return BrowserInspectResult(images=[], summary=msg, tabs=(tab,), error=msg)
+        if screenshot_note is None and raw_b64 is None:
+            screenshot_note = _screenshot_omitted_timeout_note(effective_shot_timeout)
     except Exception as err:  # noqa: BLE001 — degrade cleanly on closed tab / WS errors
-        msg = scrub_secrets(
-            f"Unable to inspect local browser tab [{tab.index}] via CDP: "
-            f"{type(err).__name__}: {err}",
-            secrets,
-        )
-        return BrowserInspectResult(
-            images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
-        )
+        if not dom_captured:
+            msg = scrub_secrets(
+                f"Unable to inspect local browser tab [{tab.index}] via CDP: "
+                f"{type(err).__name__}: {err}",
+                secrets,
+            )
+            return BrowserInspectResult(
+                images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
+            )
+        if screenshot_note is None and raw_b64 is None:
+            screenshot_note = (
+                "Screenshot omitted (tab closed during screenshot capture); "
+                "read-only DOM text captured above."
+            )
 
     images: list[ImageContent] = []
     if raw_b64:
@@ -705,9 +781,14 @@ async def _inspect_tab_via_cdp(
         except (
             Exception
         ):  # noqa: BLE001 — DOM text remains valuable even if screenshot decode fails
-            pass
+            screenshot_note = (
+                "Screenshot omitted (malformed screenshot image data); "
+                "read-only DOM text captured above."
+            )
 
     summary = _format_dom_snapshot(snapshot, tab=tab, secrets=secrets)
+    if screenshot_note and not images:
+        summary = f"{summary}\n\n{screenshot_note}"
     return BrowserInspectResult(
         images=images,
         summary=summary,
@@ -722,6 +803,8 @@ async def inspect_local_browser(
     ports: Sequence[int] | None = None,
     discovery_timeout_s: float = DEFAULT_CDP_DISCOVERY_TIMEOUT_S,
     inspect_timeout_s: float = DEFAULT_CDP_INSPECT_TIMEOUT_S,
+    dom_timeout_s: float = DEFAULT_CDP_DOM_TIMEOUT_S,
+    screenshot_timeout_s: float = DEFAULT_CDP_SCREENSHOT_TIMEOUT_S,
 ) -> BrowserInspectResult:
     """Strictly read-only loopback CDP browser inspection.
 
@@ -788,5 +871,7 @@ async def inspect_local_browser(
     return await _inspect_tab_via_cdp(
         matched,
         timeout_s=inspect_timeout_s,
+        dom_timeout_s=dom_timeout_s,
+        screenshot_timeout_s=screenshot_timeout_s,
         secrets=secrets,
     )

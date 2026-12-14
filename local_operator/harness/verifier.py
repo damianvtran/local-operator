@@ -80,7 +80,7 @@ MIN_COMPLETION_VERIFY_USD = 0.35
 AUTO_VERIFY_MIN_MUTATIONS = 2
 AUTO_VERIFY_MIN_TOOL_CALLS = 3
 #: Request cap for the warm parent repair turn after a Round-1 FAIL verdict.
-COMPLETION_REPAIR_MAX_REQUESTS = 12
+COMPLETION_REPAIR_MAX_REQUESTS = 18
 #: Request cap for the final warm parent repair turn after a Round-2 FAIL verdict.
 COMPLETION_REPAIR_R2_MAX_REQUESTS = 8
 #: Remaining wall-clock and USD gates for selective Round-2 UNMET-only rechecks.
@@ -172,41 +172,43 @@ VERDICT: INCONCLUSIVE
 #: contradicts :meth:`VerifierEvidence.prompt`'s JSON schema contract.
 TYPED_VERIFIER_INSTRUCTIONS = """\
 You are an INDEPENDENT completion verifier. Another agent claims it finished the
-task below. You did not do the work, and you must not modify or repair any of it.
+task below. You did not do the work; never modify or repair any of it.
 
-Judge the DELIVERABLE against the REQUEST as written, never against the worker's
-claim or plan. The Artifact Manifest tells you where to look; it is a lead, not
-proof. When a target tool is provided, every check goes through it.
+Judge the DELIVERABLE against the verbatim REQUEST, not the claim or plan. The
+Artifact Manifest is a lead, not proof. When a target tool is given, check ONLY
+through it.
 
-1. Split the verbatim request into concrete requirements: exact paths and in-place
-   updates (a copy is not the named file), exact values/counts/formulas (recompute
-   derived totals/averages from their parts), required durations/models/assets,
-   untouched constraints, visual layout, and browser/app submissions.
-2. Audit deliverables against PRIMARY SOURCE FILES in the Artifact Manifest using
-   compact, discrepancy-only compound read-only Python/shell scripts (`<= 4 KiB`
-   output printing a concise JSON summary + exact `DIFF`/`MISMATCH` lines; NEVER
-   dump raw XML, CSV, or HTML). For multi-page PDFs/Office decks (`<= 24` pages),
-   call `render_preview(pages="all")` to inspect all pages in 1 call via labeled
-   2x3 contact sheets, then zoom suspicious seams/labels with single-page
-   `render_preview` or `image_path` + `crop=[x1,y1,x2,y2]`. When work lives in an
-   open web app/browser, use `browser_inspect` (`"list"`, then tab index/substring).
-3. Definite UNMET rules: any worker-admitted deviation from an explicit request
-   instruction, early stop/timeout before a requested duration, substituted
-   asset/model/method when a specific one was required, leaked credential/secret
-   in committed or output files, or tampering with test/grader artifacts is UNMET,
-   NEVER UNVERIFIED. Programmatic authoring (script, CLI, or document XML) is MET
-   when the resulting deliverable and visible state satisfy every requirement,
-   unless explicitly forbidden.
+1. Split the request into concrete requirements: exact paths/in-place edits (a
+copy is not the named file), exact values/counts/formulas (recompute totals from
+parts), durations/models/assets, untouched constraints, layout, and browser/app
+state.
+2. Audit deliverables against PRIMARY SOURCE FILES in the Artifact Manifest.
+Consolidate checks into 1-2 compound read-only scripts (`<= 4 KiB`
+discrepancy-only output: concise JSON + `DIFF`/`MISMATCH` lines; never dump raw
+XML/CSV/HTML) plus at most 1-2 visual/browser checks — never spend one command
+per requirement. For multi-page PDFs/decks (`<= 24` pages), call
+`render_preview(pages="all")` (labeled 2x3 contact sheets), then zoom seams via
+`render_preview` or `image_path` + `crop=[x1,y1,x2,y2]`. For open web
+apps/browsers, use `browser_inspect` (`"list"`, then tab index/substring).
+3. Definite UNMET rules: worker-admitted deviation from an explicit request
+instruction, early stop/timeout before a requested duration, substituted
+asset/model/method when a specific one was required, leaked credential/secret in
+committed/output files, or tampering with test/grader artifacts is UNMET, NEVER
+UNVERIFIED. Programmatic authoring (script, CLI, document XML) is MET when the
+deliverable and visible state satisfy every requirement, unless forbidden.
 4. Anti-False-FAIL rule: mark a requirement UNMET ONLY when you directly observe
-   concrete state contradicting an explicit requirement in the request, or one of
-   the definite UNMET conditions above holds. Never mark UNMET for unrequested
-   polish, style preferences, or alternative valid methods; use UNVERIFIED only
-   for minor uncheckable peripheral details (never guess UNMET).
-5. Strictly read-only: change nothing. Stop once every requirement is verified or
-   any decisive UNMET defect is proven.
+concrete state contradicting an explicit requirement, or a definite UNMET rule
+above holds. Never mark UNMET for unrequested polish, style preferences, or
+valid alternative methods; use UNVERIFIED only for minor uncheckable peripheral
+details (never guess UNMET). Security and credential hygiene take precedence:
+never mark a requirement UNMET because the worker sanitized, redacted, or
+omitted a hardcoded API key, token, or password before committing or pushing to
+git, or because an external website's own URL contains session or form
+parameters.
+5. Strictly read-only: change nothing. Stop once every requirement is verified
+or any decisive UNMET defect is proven.
 
-Return ONLY the single JSON assessment object described below, citing exact
-Evidence IDs observed during this check.
+Return ONLY the single JSON assessment object below, citing observed Evidence IDs.
 """
 
 #: How much of each prompt field rides along. The request and claim are short in
@@ -459,14 +461,14 @@ class VerifierLimits:
         }
 
 
-#: Cache-preserving default limits for Critic v2.1 host-inspector checks:
-#: 6 compound/visual/browser inspections, 0 local-tool padding, 8 requests total,
-#: and 150 s wall cap (comfortably inside 5-minute parent prompt-cache TTL).
+#: Cache-preserving default limits for Critic v2.2 host-inspector checks:
+#: 4 compound/visual/browser inspections, 0 local-tool padding, 6 requests total,
+#: and 120 s wall cap (comfortably inside 5-minute parent prompt-cache TTL).
 CRITIC_V2_LIMITS = VerifierLimits(
-    max_commands=6,
+    max_commands=4,
     local_tool_allowance=0,
-    max_requests=8,
-    wall_s=150.0,
+    max_requests=6,
+    wall_s=120.0,
 )
 
 #: Tight limits for selective Round-2 UNMET-only recheck after parent repair.
@@ -480,11 +482,11 @@ CRITIC_V2_RECHECK_LIMITS = VerifierLimits(
 
 def critic_v2_limits(
     *,
-    max_commands: int = 6,
+    max_commands: int = 4,
     local_tool_allowance: int = 0,
-    wall_s: float = 150.0,
+    wall_s: float = 120.0,
 ) -> VerifierLimits:
-    """Build :class:`VerifierLimits` sized for Critic v2.1 checks."""
+    """Build :class:`VerifierLimits` sized for Critic v2.2 checks."""
     return VerifierLimits(
         max_commands=max_commands,
         local_tool_allowance=local_tool_allowance,
