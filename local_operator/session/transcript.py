@@ -1106,6 +1106,10 @@ class _PrefixSink:
         self.offsets = array("Q")
         self.lengths = array("Q")
         self.ids: list[str] = []
+        # User turns can be separated by thousands of tool results. Keep raw
+        # positions, not bodies or a policy about which turns count as chrome.
+        self.user_indices = array("Q")
+        self.user_index_complete = True
         #: Entry time of each prefix row, parallel to ``ids`` (8 bytes/row).
         #: WHY: a compaction's preserved user turns sit BEFORE its anchor, so
         #: the display page hoists prefix rows and must stamp their true entry
@@ -1153,6 +1157,12 @@ class _PrefixSink:
     def positions(self, value: dict[str, int]) -> None:
         self._positions = value
 
+    def last_position(self, entry_id: str) -> int | None:
+        """A one-off join must not allocate a journal-sized dict just for one key."""
+        if self._positions is not None:
+            return self._positions.get(entry_id)
+        return next((i for i in reversed(range(len(self.ids))) if self.ids[i] == entry_id), None)
+
     @property
     def entry_ids_set(self) -> set[str]:
         """Lazy set of all prefix row ids for constant-time ``has_entry`` lookups."""
@@ -1192,6 +1202,10 @@ class _PrefixSink:
         sink.lengths = loaded.lengths
         sink.ts = loaded.ts
         sink.ids = loaded.ids
+        # A v1 sidecar knows only the last user. Reconstruct the sparse index
+        # newest first, and only as far as readers actually walk.
+        sink.user_indices = array("Q")
+        sink.user_index_complete = loaded.latest_user is None
         sink._positions = None
         sink._entry_ids_set = None
         sink.compactions = [
@@ -1252,6 +1266,8 @@ class _PrefixSink:
             self.has_message = True
             if payload.get("role") == "assistant":
                 self.has_assistant = True
+            if payload.get("role") == "user":
+                self.user_indices.append(idx)
             if payload.get("kind") == CUSTOM_KIND_CUSTOM and custom_type:
                 self.injection_ids.add(entry.id)
         if not is_bookkeeping_entry(entry):
@@ -1301,12 +1317,13 @@ class _PrefixSink:
         new_ts = array("d")
         new_ids: list[str] = []
         remap: dict[int, int] = {}
-        residue_set = set(self.residue_index)
+        indexed_slots = set(self.residue_index)
+        indexed_slots.update(self.user_indices)
         for old_idx in range(len(self.ids)):
             if old_idx in dropped_indices:
                 continue
             new_idx = len(new_ids)
-            if old_idx in residue_set:
+            if old_idx in indexed_slots:
                 remap[old_idx] = new_idx
             new_offsets.append(self.offsets[old_idx])
             new_lengths.append(self.lengths[old_idx])
@@ -1327,6 +1344,8 @@ class _PrefixSink:
         self._residue_cache = new_residue
         self._residue_zlib = None
         self.residue_index = new_residue_index
+        # Only custom rows collapse, but their removal shifts user slots.
+        self.user_indices = array("Q", (remap[i] for i in self.user_indices))
         self._positions = None
         self._entry_ids_set = None
 
@@ -5939,6 +5958,7 @@ class Transcript:
         sink.latest_user = prefix_latest_user
         sink.admitted_command_ids = prefix_admitted
         sink.identity = (st.st_ino, st.st_dev)
+        sink.user_indices.reverse()  # same newest-first order as the sidecar fallback
         self._prefix = sink
         self._latest_by_type = dict(prefix_latest_by_type)
         self._latest_custom_entries = dict(prefix_latest_custom)
@@ -6069,6 +6089,7 @@ class Transcript:
             return
         stat = os.stat(self.path) if self._open_folded else os.fstat(handle.fileno())
         sink.identity = (stat.st_ino, stat.st_dev)
+        sink.user_indices.reverse()
         self._prefix = sink
         # Superseded rows left on disk inside the prefix are copied verbatim by
         # ``compact_file``, so they are not bytes a fold can free.
@@ -6248,7 +6269,7 @@ class Transcript:
             yield from list(self._entries)
             return
         self._note_materialisation()
-        yield from self._stream_prefix_rows(0, len(self._prefix.ids))
+        yield from self._stream_prefix_rows(range(len(self._prefix.ids)))
         yield from list(self._entries)
 
     def entry_ids(self) -> set[str]:
@@ -6371,8 +6392,8 @@ class Transcript:
             "transcript: %s changed inode under its prefix; verifying rows by id", self.path
         )
 
-    def _stream_prefix_rows(self, lo: int, hi: int) -> Iterator[TranscriptEntry]:
-        """Prefix rows ``[lo, hi)`` read back by offset, verified by id.
+    def _stream_prefix_rows(self, indices: Iterable[int]) -> Iterator[TranscriptEntry]:
+        """Read the requested slots in caller order on one handle, verified by id.
 
         Each row's bytes must parse to the id the index recorded; anything else
         means the file changed under the index (a foreign replace, an archive
@@ -6380,12 +6401,9 @@ class Transcript:
         """
         prefix = self._prefix
         assert prefix is not None
-        if lo >= hi:
-            return
         with self.path.open("rb") as handle:
             self._verify_prefix_read_source(handle)
-            handle.seek(prefix.offsets[lo])
-            for index in range(lo, hi):
+            for index in indices:
                 handle.seek(prefix.offsets[index])
                 raw = handle.read(prefix.lengths[index])
                 entry = TranscriptEntry.from_json(raw.decode("utf-8"))
@@ -6394,7 +6412,34 @@ class Transcript:
                 yield entry
 
     def _read_prefix_rows(self, lo: int, hi: int) -> list[TranscriptEntry]:
-        return list(self._stream_prefix_rows(lo, hi))
+        return list(self._stream_prefix_rows(range(lo, hi)))
+
+    def _prefix_users_newest_first(self) -> Iterator[TranscriptEntry]:
+        """Seek known users directly, extending an incomplete sidecar index on demand."""
+        prefix = self._prefix
+        assert prefix is not None
+        known = prefix.user_indices
+        if known:
+            yield from filter(_is_user_entry, self._stream_prefix_rows(known))
+        if prefix.user_index_complete:
+            return
+        # A warm cache without role metadata still knows the latest raw user.
+        # Its LAST id occurrence is a safe upper bound even for reused ids.
+        if known:
+            start = known[-1] - 1
+        else:
+            assert prefix.latest_user is not None
+            last = prefix.last_position(prefix.latest_user.id)
+            start = last if last is not None else len(prefix.ids) - 1
+        indices = range(start, -1, -1)
+        for index, entry in zip(indices, self._stream_prefix_rows(indices)):
+            if _is_user_entry(entry):
+                # Record only proven positions, before yielding: a caller stops
+                # on its last match. An interrupted walk can resume below it.
+                if not known or index < known[-1]:
+                    known.append(index)
+                yield entry
+        prefix.user_index_complete = True
 
     def recent_entries(self, limit: int) -> list[TranscriptEntry]:
         """The newest ``limit`` entries in append order, without copying the rest.
@@ -8278,16 +8323,44 @@ def resident_entries(transcript: Any) -> list[TranscriptEntry]:
 
 
 def entries_newest_first(transcript: Any) -> Iterator[TranscriptEntry]:
-    """Every row NEWEST first, reading the dropped prefix only if walked into.
-
-    For backward "find the newest X" walks that usually stop in the resident
-    suffix: the prefix is materialised (counted) only when the caller keeps
-    iterating past the suffix, which is exactly when eager would have needed it.
-    """
+    """Every row newest first, reading only as far back as the caller walks."""
     yield from reversed(resident_entries(transcript))
     if getattr(transcript, "has_prefix", False) is True:
-        rows = transcript.entries()
-        yield from reversed(rows[: transcript.prefix_rows])
+        if isinstance(transcript, Transcript):
+            yield from transcript._stream_prefix_rows(reversed(range(transcript.prefix_rows)))
+        else:
+            # Older embedders can expose a suffix but no indexed reader.
+            yield from reversed(transcript.entries()[: transcript.prefix_rows])
+
+
+def _is_user_entry(entry: TranscriptEntry) -> bool:
+    payload = getattr(entry, "payload", None) or {}
+    return getattr(entry, "type", None) == ENTRY_MESSAGE and payload.get("role") == "user"
+
+
+def user_entries_newest_first(transcript: Any) -> Iterator[TranscriptEntry]:
+    """Raw user turns, including notices; each routing policy filters its own."""
+    if isinstance(transcript, Transcript):
+        yield from filter(_is_user_entry, reversed(transcript.live_entries()))
+        if transcript.has_prefix:
+            yield from transcript._prefix_users_newest_first()
+    else:
+        yield from filter(_is_user_entry, entries_newest_first(transcript))
+
+
+def newest_entry_by_id(transcript: Any, entry_id: str) -> TranscriptEntry | None:
+    """Join a replay id to the newest durable occurrence, or none for synthetic ids."""
+    if not isinstance(transcript, Transcript) or not transcript.has_prefix:
+        return next((row for row in entries_newest_first(transcript) if row.id == entry_id), None)
+    for row in reversed(transcript.live_entries()):
+        if row.id == entry_id:
+            return row
+    prefix = transcript._prefix
+    assert prefix is not None
+    index = prefix.last_position(entry_id)
+    if index is None:
+        return None
+    return transcript._read_prefix_rows(index, index + 1)[0]
 
 
 def projection_entries(transcript: Any) -> list[TranscriptEntry]:

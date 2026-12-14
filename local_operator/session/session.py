@@ -5045,6 +5045,9 @@ class Session:
         #: answered; reset at each ``_run_turn``. Read by the loop's opening
         #: drain (``_opening_drain_held_input``) so such a run keeps its call.
         self._steering_held_unanswered: bool = False
+        #: Initial rows committed but not yet in context. Only the opening
+        #: drain needs this view; later boundaries see them in the context.
+        self._opening_drain_ids: set[str] | None = None
         self._run_notify_requested: bool = False
         #: Set when a consumed ``wake_prompt`` carries ``notify=True`` AND
         #: ``one_shot=True`` (``every_ms is None``). Keeps accidental
@@ -26831,8 +26834,8 @@ class Session:
         opening drain finds the queue already emptied (the in-flight drain
         took the row first) retires before its first event and spends no call
         at all (see ``harness/loop.py``'s opening-drain comment). Set only by
-        :meth:`_ensure_steering_wake`; every other caller keeps the
-        historical shape (a steer can never appear in a turn's first request).
+        :meth:`_ensure_steering_wake` here. An unsolicited delivery that wins
+        the lock ahead of a person's steer can also opt in inside ``_run_turn``.
 
         ``guard`` is the under-lock re-check for deliveries whose dispatch
         condition can change while they wait for the lock; a False return
@@ -28292,7 +28295,7 @@ class Session:
         below for why a caller that is waiting must not be dropped silently.
 
         ``drain_steering_on_open`` rides into the run's :class:`LoopConfig`: see
-        :meth:`_ensure_steering_wake` for the one caller that sets it. The
+        :meth:`_ensure_steering_wake` and the delivery check below. The
         continuation runs ``_drain_continuation`` opens call this method
         directly and inherit the default — a continuation is not an opening.
 
@@ -28506,14 +28509,10 @@ class Session:
             # next model call. Do not re-describe this as "visible in the same
             # turn's first request": that was never true.
             #
-            # ONE EXCEPTION, added with the idle-steer wake: a run opened to
-            # drain the steering queue takes that drain before its first request
-            # (``drain_steering_on_open``, set only by
-            # ``_ensure_steering_wake``). A row steered into such a wake — the
-            # spooled owner row delivered mid-turn above is exactly one — DOES
-            # ride the run's first request, one boundary EARLIER than every
-            # sentence above assumes. Same row, same order in the transcript;
-            # only the request that carries it moved up.
+            # EXCEPTION: an opening drain takes steering BEFORE the first
+            # request. This includes an idle-steer wake and an unsolicited
+            # delivery with a person waiting, including one queued by this
+            # spool drain. The transcript order is the same either way.
             #
             # And nothing is consumed before the turn can deliver it — the
             # once-per-lifetime flag is set inside the drain, so a turn dropped
@@ -28931,6 +28930,19 @@ class Session:
                 if self._pending_body_turn is not None and self._context.messages
                 else None
             )
+            # A wake, peer, monitor or parked batch can win the turn lock
+            # ahead of the person's own steering wake. Check AFTER the spool
+            # and body claim: a person waiting now belongs on request one,
+            # never behind a delivery-only round trip or on a Bridge frame.
+            # Keep the queue recallable until the loop's usual drain. With
+            # initial input, even a last-moment recall cannot retire the turn.
+            if (
+                initial
+                and self._pending_body_turn is None
+                and (unattended_team_opening or self._turn_opener == "parked_flush")
+                and self._person_steer_queued()
+            ):
+                drain_steering_on_open = True
             config = LoopConfig(
                 # The conversation BODY goes in HERE and nowhere else: the loop
                 # calls this once per PHYSICAL request, so a turn that makes
@@ -29002,11 +29014,6 @@ class Session:
                 ),
                 get_steering_messages=self._drain_steering,
                 has_steering_messages=lambda: not self._steering_queue.empty(),
-                # The idle-steer wake's opening drain: this run exists because
-                # the queue holds a message no live turn was going to take, so
-                # its FIRST request carries that message instead of spending a
-                # paid no-op call (see ``_ensure_steering_wake`` and the loop's
-                # opening-drain comment).
                 drain_steering_on_open=drain_steering_on_open,
                 opening_drain_held_input=self._opening_drain_held_input,
                 # A body-carrying turn also stops at the next safe boundary
@@ -29165,6 +29172,8 @@ class Session:
             except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn setup
                 pass
             new_messages = []
+            if drain_steering_on_open and initial:
+                self._opening_drain_ids = {message.id for message in initial}
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
@@ -29521,6 +29530,7 @@ class Session:
             self._arm_cache_keepalive()
             _guard_turn_settled_normally = True
         finally:
+            self._opening_drain_ids = None  # The loop may exit before its first drain.
             # The join comes FIRST (stop the in-turn pings before the turn's own
             # teardown) but must not be a way past it. ``gather(...,
             # return_exceptions=True)`` absorbs the PING's cancellation, yet it still
@@ -29965,8 +29975,8 @@ class Session:
         self.refresh_frontend_state()
         if any(not isinstance(item, CustomMessage) for item in drained):
             # Parked plain steers were just re-queued beside the CM batch.
-            # The spawned CM run drains them at its first boundary, but its
-            # success is not something to lean on (a provider failure past
+            # The CM run can take them on open, but its success is not
+            # something to lean on (a provider failure past
             # the spawn, a pre-aborted drop): open the steer's own consumer
             # too, and let the one that gets there first win -- the other
             # finds the queue empty and retires (see the docstring).
@@ -34573,6 +34583,8 @@ class Session:
         # extra provider call to tell the model something the next turn would
         # have carried for free. Already persisted at park time, so there is no
         # transcript write here either.
+        opening_ids = self._opening_drain_ids
+        self._opening_drain_ids = None
         self._flush_context_journal()
         messages: list[AgentMessage] = []
         while not self._steering_queue.empty():
@@ -34606,6 +34618,11 @@ class Session:
                     # Durable already, so any spooled copy is a duplicate — the
                     # same rule the append path below applies.
                     await self._forget_spooled_steer(producer_command_id)
+                # A peer retry can queue during the initial append. The loop
+                # extends context with initial AFTER this drain, so that row
+                # already has a ride and must not count as a delivered steer.
+                if opening_ids is not None and message.id in opening_ids:
+                    continue
                 # Durable AND already in live context: consumed, not returned
                 # (see ``_drop_already_held_input``). Returning it made the loop
                 # extend the context with a second copy and buy a call for it.
