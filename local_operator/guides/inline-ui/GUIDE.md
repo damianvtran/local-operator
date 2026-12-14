@@ -1,6 +1,6 @@
 ---
 name: inline-ui
-description: Choose an inline chart, graph, plot, table, spreadsheet, or interactive action/preference card for an answer. Read for the component catalog and JSON shapes.
+description: Choose an inline chart, scatter plot, heatmap, table, spreadsheet, or interactive action/preference card for an answer. Read for schemas and JSON shapes.
 ---
 
 # Inline UI catalog
