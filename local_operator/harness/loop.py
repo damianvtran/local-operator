@@ -3191,6 +3191,34 @@ def _divergence_turn_index(messages: Sequence[AgentMessage]) -> int:
     return total
 
 
+@dataclass(slots=True)
+class _StreamProse:
+    """Accumulate one call's text, but announce boundaries only for published prose."""
+
+    assistant: Message
+    text_parts: list[str]
+    secret_active: bool
+    _open: bool = False
+
+    def feed(self, event: StreamEvent) -> MessageUpdateEvent | None:
+        if isinstance(event, StreamTextDelta):
+            self.text_parts.append(event.delta)
+            if self.secret_active:
+                return None
+            if event.delta:
+                self._open = True
+            return MessageUpdateEvent(message=self.assistant, delta=event.delta)
+        # Responses can report just the boundary. Other providers may switch
+        # to reasoning, or signal both; close each published burst only once.
+        if self._open and (
+            isinstance(event, StreamProseEndEvent)
+            or (isinstance(event, StreamReasoningDelta) and event.delta)
+        ):
+            self._open = False
+            return MessageUpdateEvent(message=self.assistant, prose_ended=True)
+        return None
+
+
 class _StreamCacheDiag:
     """Per-request cache-diagnosis accumulator (kept out of _model_turn for pyright CFG bounds)."""
 
@@ -5886,22 +5914,15 @@ class AgentLoop:
             stream = _abortable_stream(provider_stream, signal, degeneration_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
 
-            prose_open = False
+            prose = _StreamProse(assistant, text_parts, secret_active=secret_active)
             async for event in stream:
                 if secret_active:
                     # Failover already applies this boundary. Reapplying it here
                     # is idempotent and covers custom/direct streams and test
                     # hosts, so provider metadata cannot bypass this seam.
                     event = _one_turn_scrub_stream_event(request, event)
-                # Responses reports only the boundary; other providers may
-                # actually switch back to a reasoning channel. Announce it once
-                # per published burst, never for a held one-turn secret reply.
-                if prose_open and (
-                    isinstance(event, StreamProseEndEvent)
-                    or (isinstance(event, StreamReasoningDelta) and event.delta)
-                ):
-                    prose_open = False
-                    yield MessageUpdateEvent(message=assistant, prose_ended=True)
+                if update := prose.feed(event):
+                    yield update
                 if isinstance(event, StreamModelEvent):
                     model = event.model
                     yield ModelChangeEvent(
@@ -5927,12 +5948,6 @@ class AgentLoop:
                     # yielded from a placeholder before the request is even
                     # built, so it cannot carry that meaning.
                     yield _provider_turn_start(request, event, model)
-                elif isinstance(event, StreamTextDelta):
-                    text_parts.append(event.delta)
-                    if not secret_active:
-                        if event.delta:
-                            prose_open = True
-                        yield MessageUpdateEvent(message=assistant, delta=event.delta)
                 elif isinstance(event, StreamReasoningDelta):
                     # The model is THINKING, and the user can see it from here.
                     #
