@@ -271,14 +271,41 @@ def test_diverted_tool_reanchors_only_to_a_durable_predecessor(predecessor: bool
             ),
         )
     )
-    assert fold.projection.steer_journal_order == (
-        {"s1": "tc-before", "s2": "tc-before"} if predecessor else {}
-    )
     frame = steer_journal_order_frame(_projection_frame(fold.projection), declared=True)
     keys = _content_keys(frame["transcript"])
     assert keys[-1] == "tool:after"
     if predecessor:
         assert keys[:4] == ["tool:before", "user:s1", "user:s2", "steer:held"]
+        assert fold.projection.steer_journal_order == {"s1": "tc-before", "s2": "tc-before"}
+    else:
+        assert keys[:3] == ["user:s1", "user:s2", "steer:held"]
+        assert fold.projection.steer_journal_order == {"s1": "s1", "s2": "s2"}
+    assert "tc-gate" not in {row["id"] for row in frame["transcript"]}
+
+
+def test_transient_only_delivery_settles_in_place_even_after_redelivery() -> None:
+    fold = ProjectionFold(SessionProjection(session_id=SESSION_ID, pid=0))
+    fold.note_user_message("first", steer=True, message_id="s1")
+    fold.note_user_message("held", steer=True, message_id="held")
+    fold.fold_event(ReasoningDeltaEvent(message_id="reply", delta="thinking"))
+    message = Message.user("first", id="s1")
+    fold.absorb_user_event(message)
+    assert fold.projection.steer_journal_order == {"s1": "s1"}
+    _tool_round(fold, "after")
+    assert not fold.absorb_user_event(message)
+    assert fold.projection.steer_journal_order == {"s1": "s1"}
+
+    shared = _projection_frame(fold.projection)
+    pre = {k: v for k, v in shared.items() if k != "steer_journal_order"}
+    expected = _sse("projection", pre)
+    frame = steer_journal_order_frame(shared, declared=True)
+    legacy = steer_journal_order_frame(shared, declared=False)
+    keys = _content_keys(frame["transcript"])
+    assert keys[:2] == ["user:s1", "steer:held"]
+    assert keys[-1] == "tool:after"
+    assert [row["id"] for row in frame["transcript"]] == [row["id"] for row in legacy["transcript"]]
+    assert _content_keys(legacy["transcript"])[:2] == ["steer:s1", "steer:held"]
+    assert _sse("projection", legacy) == expected
 
 
 def test_stale_or_cyclic_hints_do_not_move_or_lose_rows() -> None:

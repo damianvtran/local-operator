@@ -634,6 +634,13 @@ def _settled_tool_summary(
         and path.strip()
     ):
         return _compact(path, 80)
+    return _settled_bridge_summary(tool_name, args, details, failed=failed)
+
+
+def _settled_bridge_summary(
+    tool_name: str, args: Mapping[str, Any], details: object, *, failed: bool
+) -> str | None:
+    """The settled bridge summary, or None for any other tool (keep the row's)."""
     if tool_name != "bridge":
         return None
     return (
@@ -1699,10 +1706,9 @@ def steer_journal_order_frame(frame: dict[str, Any], *, declared: bool) -> dict[
     rows: list[dict[str, Any]] = list(out.get("transcript") or [])
     present = {row.get("id") for row in rows}
     delivered = {sid for sid in order if sid in present}
-    # A row moves only to an anchor that is in this frame and is not itself
-    # moving: the fold never anchors a steer to another delivered steer (it
-    # resolves to that steer's anchor), so this only guards a hand-built map
-    # against a cycle that would drop rows.
+    # Membership settles the kind even without a durable anchor. A self-id
+    # means keep the painted slot; excluding delivered targets also guards
+    # against cycles in a hand-built map that would otherwise drop rows.
     movers = {
         sid: order[sid]
         for sid in delivered
@@ -6130,14 +6136,16 @@ class ProjectionFold:
             # its divert at settle. Never move its steers past later arrivals.
             order = self.projection.steer_journal_order
             order.pop(entry_id, None)
-            affected = [sid for sid, anchor in order.items() if anchor == entry_id]
-            if affected:
+            if entry_id in order.values():
                 replacement = self._steer_anchor(before=entry_id)
-                for sid in affected:
-                    if replacement is None:
-                        del order[sid]
-                    else:
-                        order[sid] = replacement
+                # Losing a slot cannot undo delivery. Keep live steers in
+                # place by their own id if no durable predecessor survives.
+                live = {row.id for row in self.projection.transcript}
+                self.projection.steer_journal_order = {
+                    sid: (replacement or sid) if anchor == entry_id else anchor
+                    for sid, anchor in order.items()
+                    if sid in live
+                }
             self.projection.transcript = [
                 row for row in self.projection.transcript if row.id != entry_id
             ]
@@ -6290,23 +6298,18 @@ class ProjectionFold:
         neighbour: undelivered echoes are skipped (they are not in the journal
         yet), and an earlier delivered steer resolves to ITS anchor, so steers
         drained at one boundary share it and keep their send order instead of
-        chaining through each other. First delivery wins (``setdefault``): a
+        chaining through each other. With no durable neighbour a self-id
+        records delivery without moving the row. First delivery wins: a
         replayed event must not re-anchor the row past rows that came since.
         """
         order = self.projection.steer_journal_order
         if entry.id in order:
             return
-        anchor = self._steer_anchor(entry=entry)
-        if anchor is None:
-            return
+        order[entry.id] = self._steer_anchor(entry=entry) or entry.id
         # Bound the map to rows still in the tail: a trimmed steer can no longer
-        # be moved, so its slot is dead weight. Pruned only here (a delivery is
-        # rare) rather than on every append.
+        # be moved, so prune on delivery rather than on every append.
         live = {row.id for row in self.projection.transcript}
-        self.projection.steer_journal_order = {
-            **{k: v for k, v in order.items() if k in live},
-            entry.id: anchor,
-        }
+        self.projection.steer_journal_order = {k: v for k, v in order.items() if k in live}
 
     def _find(self, entry_id: str | None) -> TranscriptEntry | None:
         if not entry_id:
