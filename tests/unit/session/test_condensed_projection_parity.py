@@ -24,6 +24,7 @@ from local_operator.session.condensed_projection import (
     FOLD_MIN_ACTIONS,
     SEGMENT_INTENT_MAX_CHARS,
     SEGMENT_MAX_INTENTS,
+    CondensedRunSummary,
     CondensedSegmentSummary,
     CondenseRecord,
     HubReceipt,
@@ -321,6 +322,17 @@ def test_condense_parity_all_cases_zero_skips() -> None:
     assert not mismatches, "Condense parity mismatches:\n" + "\n".join(mismatches)
 
 
+def test_display_modes_share_the_same_settled_plan() -> None:
+    """Keep the single-plan optimization honest if the visibility rules change."""
+    cases = {case["tokens"] for case in CONDENSE_FIXTURE["cases"]}
+    for tokens in sorted(cases):
+        rows = build_rows(_seq(tokens))
+        for older in (False, True):
+            by_turn = collapse_plan(rows, mode="by-turn", older_rows_exist=older)
+            by_response = collapse_plan(rows, mode="by-response", older_rows_exist=older)
+            assert by_turn == by_response, (tokens, older)
+
+
 def test_condense_parity_latch_sequence() -> None:
     """Assert exact match with the fixture's multi-pass live fold latch."""
     latched: set[str] = set()
@@ -549,7 +561,9 @@ def test_project_run_positive_collapse_failsafe_and_empty_assistant_span() -> No
 
 
 def test_project_run_by_turn_vs_by_response_and_hide_cross_session() -> None:
-    """Verify narration split (`has_narration_rows`) and `all_cross_session` tracking."""
+    """Verify shared narration visibility and `all_cross_session` tracking."""
+    from unittest.mock import patch
+
     entries = [
         {
             "id": "u1",
@@ -600,7 +614,13 @@ def test_project_run_by_turn_vs_by_response_and_hide_cross_session() -> None:
         )
         for i, e in enumerate(entries)
     ]
-    summary = project_run(raw_rows, settled=True)
+    # Count the real work, not elapsed time: this is paid for every turn in
+    # a cold page and again for every turn in a background index scan.
+    with patch(
+        "local_operator.session.condensed_projection.collapse_plan", wraps=collapse_plan
+    ) as plan:
+        summary = project_run(raw_rows, settled=True)
+    assert plan.call_count == 1
     assert summary is not None
     # Paintable between-call assistant narration stays visible in both by-turn
     # and by-response modes, splitting tool groups around it rather than being
@@ -614,6 +634,17 @@ def test_project_run_by_turn_vs_by_response_and_hide_cross_session() -> None:
     assert seg_turn.cross_session_action_count == 1
     assert seg_turn.cross_session_worked_seconds == 1.25
     assert summary.segments_by_response is None
+
+    # Already published runs may have a distinct response override. A reader
+    # must not normalize these away just because new plans share visibility.
+    legacy = summary.to_payload()
+    legacy.update(has_narration_rows=True, narration_seqs=[1], visible_seqs_by_turn=[0, 3])
+    legacy["segments_by_response"] = [seg_turn.to_dict()]
+    legacy["segments_by_turn"][0].update(
+        has_narration_rows=True, span_start_id="a_narr", first_seq=1, row_count=2
+    )
+    restored = CondensedRunSummary.from_payload(legacy)
+    assert restored is not None and restored.to_payload() == legacy
 
     # Cross-session filter helper drops peer + send
     recs = [r.record for r in raw_rows if r.record is not None]

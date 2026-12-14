@@ -4469,7 +4469,7 @@ def _segment_starts_invocation(seg: SegmentPlan) -> bool:
     return False
 
 
-def _project_mode_segments(
+def _project_segments(
     *,
     run_plan: RunCollapsePlan,
     all_rows: Sequence[Row],
@@ -4478,10 +4478,8 @@ def _project_mode_segments(
     call_owner_seq: Mapping[str, int],
     heads: set[str],
     complete: bool,
-    is_by_turn: bool,
-    narration_seqs_set: set[int],
 ) -> tuple[list[int], list[CondensedSegmentSummary]]:
-    """Build visible seqs and collapsed segment summaries for one mode."""
+    """Build visible seqs and collapsed segment summaries for both display modes."""
     hidden_row_ids: set[str] = set()
     for seg in run_plan.segments:
         if seg.collapsed:
@@ -4574,12 +4572,6 @@ def _project_mode_segments(
             if is_quiet_turn_close(r.record):
                 quiet_close_id = r.record.id
         closes_quietly = quiet_close_id is not None
-
-        seg_has_narration = (
-            any((r.record.seq in narration_seqs_set) for r in seg.rows if r.record.seq is not None)
-            if is_by_turn
-            else False
-        )
 
         # Cross-session facts for hide_cross_session filtering.
         # Exclude non-painting quiet-close ``no_reply`` rows so a pure
@@ -4681,7 +4673,7 @@ def _project_mode_segments(
                 quiet_close_id=quiet_close_id,
                 after_answer=seg.after_answer,
                 completed=seg.completed,
-                has_narration_rows=seg_has_narration,
+                has_narration_rows=False,
                 all_cross_session=all_cross,
                 label_kind=dict(seg.label_kind) if seg.label_kind is not None else None,
                 action_count=seg.facts.actions,
@@ -4920,43 +4912,17 @@ def project_run(
             segments_by_response=None,
         )
 
-    # Settled run: compute both by-turn and by-response plans.
-    # For a single run, `collapse_plan` produces 1 run (unless a quiet close/marker
-    # split it inside an indexed RunRecord, in which case we merge all sub-runs cleanly).
+    # Since #4719, partition_run pins every paintable assistant row in BOTH
+    # modes. There are no response-only narration rows. Planning twice used to
+    # repeat the same work for every settled run on both cold pages and full
+    # index scans. Keep the existing compact encoding (no response override);
+    # readers still honor distinct segments in already persisted summaries.
     plan_turn = collapse_plan(rows, live=False, mode="by-turn", older_rows_exist=older_rows_exist)
-    plan_resp = collapse_plan(
-        rows, live=False, mode="by-response", older_rows_exist=older_rows_exist
-    )
-
-    # Identify narration rows: rows visible in by-response that were collapsed in by-turn.
-    turn_hidden_ids = {
-        rid
-        for rp in plan_turn.runs
-        for seg in rp.segments
-        if seg.collapsed
-        for rid in seg.segment_ids
-    }
-    resp_hidden_ids = {
-        rid
-        for rp in plan_resp.runs
-        for seg in rp.segments
-        if seg.collapsed
-        for rid in seg.segment_ids
-    }
-    narration_seqs_set: set[int] = set()
-    for row in rows:
-        if (
-            row.record.id in turn_hidden_ids
-            and row.record.id not in resp_hidden_ids
-            and row.record.seq is not None
-        ):
-            narration_seqs_set.add(row.record.seq)
-    has_narration = bool(narration_seqs_set)
 
     vis_turn_all: set[int] = set()
     segs_turn_all: list[CondensedSegmentSummary] = []
     for rp in plan_turn.runs:
-        v_seqs, s_list = _project_mode_segments(
+        v_seqs, s_list = _project_segments(
             run_plan=rp,
             all_rows=rows,
             raw_rows=raw_rows,
@@ -4964,28 +4930,9 @@ def project_run(
             call_owner_seq=call_owner_seq,
             heads=heads,
             complete=complete,
-            is_by_turn=True,
-            narration_seqs_set=narration_seqs_set,
         )
         vis_turn_all.update(v_seqs)
         segs_turn_all.extend(s_list)
-
-    segs_resp_all: list[CondensedSegmentSummary] | None = None
-    if has_narration:
-        segs_resp_all = []
-        for rp in plan_resp.runs:
-            _, s_list = _project_mode_segments(
-                run_plan=rp,
-                all_rows=rows,
-                raw_rows=raw_rows,
-                raw_by_seq=raw_by_seq,
-                call_owner_seq=call_owner_seq,
-                heads=heads,
-                complete=complete,
-                is_by_turn=False,
-                narration_seqs_set=narration_seqs_set,
-            )
-            segs_resp_all.extend(s_list)
 
     # Track visible cross-session seqs so hide_cross_session=1 can omit them in O(1)
     cross_vis_seqs = sorted(
@@ -5011,8 +4958,6 @@ def project_run(
     # Therefore if `not is_tail_run`, fix `segment_key` and `group.open` for any trailing segment!
     if not is_tail_run:
         segs_turn_all = _finalize_non_tail_segments(segs_turn_all, rows, plan_turn.runs)
-        if segs_resp_all is not None:
-            segs_resp_all = _finalize_non_tail_segments(segs_resp_all, rows, plan_resp.runs)
 
     return CondensedRunSummary(
         run_key=run_key_override or primary_run.key,
@@ -5025,12 +4970,12 @@ def project_run(
         quiet_close_id=primary_run.run.quiet_close_id,
         settled=True,
         complete=complete,
-        has_narration_rows=has_narration,
+        has_narration_rows=False,
         visible_seqs_by_turn=tuple(sorted(vis_turn_all)),
-        narration_seqs=tuple(sorted(narration_seqs_set)),
+        narration_seqs=(),
         cross_session_visible_seqs=tuple(cross_vis_seqs),
         segments_by_turn=tuple(segs_turn_all),
-        segments_by_response=tuple(segs_resp_all) if segs_resp_all is not None else None,
+        segments_by_response=None,
     )
 
 
