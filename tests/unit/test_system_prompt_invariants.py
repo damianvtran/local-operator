@@ -283,3 +283,38 @@ def test_inline_session_mention_syntax_pinned_in_sessions_arm(queued: str) -> No
     assert "cite [Name](session://<id>)." in queued
     without_sessions = _flat({**_FULL, "has_sessions": False})
     assert "session://<id>" not in without_sessions
+
+
+def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queued: str) -> None:
+    """Gen 11 PR 11-A: optional 6+-item ``todo`` activation and workspace-gated
+    candidate comparison / raw-source diff / visual inspection stay pinned while
+    ``no_workspace=True, has_todo=False`` (``automation_pipeline``) stays
+    100% byte-identical."""
+    import hashlib
+
+    assert "use `todo` only when tracking 6+ items or long multi-stage work" in queued
+    assert "(never a solo turn)" in queued
+    assert "for requests with 3+ distinct requirements" not in queued
+    assert (
+        "On selection/optimization, compare all viable candidates before committing; "
+        "fully diff saved deliverables against raw sources; inspect rendered visuals."
+    ) in queued
+
+    no_ws = render_template(
+        "system.md",
+        {
+            "has_workspace": False,
+            "no_workspace": True,
+            "has_todo": False,
+            "has_ask": False,
+            "no_ask": True,
+        },
+    )
+    assert "compare all viable candidates" not in no_ws
+    assert "fully diff saved deliverables" not in no_ws
+    assert "inspect rendered visuals" not in no_ws
+    assert "6+ items or long multi-stage work" not in no_ws
+    assert (
+        hashlib.sha256(no_ws.encode("utf-8")).hexdigest()
+        == "9f8846281022463ff33af96ca5361fd9a58b4be6b3f6d2b6168ea48ab2c88197"
+    )
