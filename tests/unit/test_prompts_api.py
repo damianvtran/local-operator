@@ -2082,7 +2082,8 @@ def test_tail_splits_into_sections_built_by_the_real_renderer() -> None:
     cases: list[tuple[dict[str, Any], set[str]]] = [
         ({}, {"knowledge"}),
         ({"goal": "ship it"}, {"knowledge", "goal"}),
-        ({"team_brief": "brief"}, {"knowledge", "team"}),
+        ({"team_brief": "brief"}, {"knowledge", "team", "coordination"}),
+        ({"coordinator": True}, {"knowledge", "coordination"}),
         ({"agent_brief": "role"}, {"knowledge", "agent"}),
         ({"interactive": True, "channel": CHANNEL_NONE}, {"knowledge", "interactivity"}),
         ({"credentials": ["FOO"]}, {"knowledge", "credentials"}),
@@ -2099,10 +2100,10 @@ def test_tail_splits_into_sections_built_by_the_real_renderer() -> None:
             {"open_asks": "<open-asks>\n- a-1\n</open-asks>", "credentials": ["FOO"]},
             {"knowledge", "open_asks", "credentials"},
         ),
-        ({"goal": "ship it", "team_brief": "brief"}, {"knowledge", "goal", "team"}),
+        ({"goal": "ship it", "team_brief": "brief"}, {"knowledge", "goal", "team", "coordination"}),
         (
             {"team_brief": "brief", "interactive": True, "channel": CHANNEL_NONE},
-            {"knowledge", "team", "interactivity"},
+            {"knowledge", "team", "coordination", "interactivity"},
         ),
         (
             {"interactive": True, "channel": CHANNEL_NONE, "credentials": ["FOO"]},
@@ -2123,6 +2124,7 @@ def test_tail_splits_into_sections_built_by_the_real_renderer() -> None:
                 "goal",
                 "team",
                 "agent",
+                "coordination",
                 "interactivity",
                 "open_asks",
                 "credentials",
@@ -2174,7 +2176,7 @@ def test_the_knowledge_argument_splits_into_its_own_pieces() -> None:
         TOOLS, "\n\n".join([listing, catalogue, recs]), ENV, DATE, team_brief="brief"
     )[3]
     sections = split_tail_sections(tail)
-    assert set(sections) == {"knowledge", "mcps", "recs", "team"}
+    assert set(sections) == {"knowledge", "mcps", "recs", "team", "coordination"}
     assert sections["knowledge"] == listing
     assert sections["mcps"] == catalogue
     assert sections["recs"] == recs

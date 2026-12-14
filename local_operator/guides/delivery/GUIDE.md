@@ -5,24 +5,31 @@ description: "Allocate bounded engineering delivery, brief so a child can land, 
 
 # Bounded delivery
 
-AGENTS.md governs checkout, isolation, commands, security, required CI,
-approvals, merge/release, install and public notes. This guide governs
-scope/allocation and review convergence; it does not relax validation.
+Follow the target project's policy, not another repo's checklist. AGENTS.md
+governs setup, isolation, security, approvals and release. Local Operator
+commands, paths, evidence format, CI and proof exceptions below apply only where
+adopted, even if older roles say otherwise. Never relax required validation.
 
 ## Allocate once, inspect narrowly
 
-- A manager owns routine bounded technical allocations inside the authorized
-  task: a reversible implementation, a bounded test lease, ordinary library,
-  layout, test or lane choices. Escalate genuine access/security decisions,
-  destructive actions, operator preferences and material scope changes.
+- Own routine choices in your scope, not shared resources or peers' decisions.
+  Escalate security/access, destructive actions, preferences and scope changes.
   Authorization to fix is not authorization to delete.
 - Give each slice one owner (stable session ID), scope, acceptance criteria and
   a durable receipt (project or linked task/PR). Address the owner directly; no
   status hunts or resends after an ACK. Update only material deltas; verify
   completion from primary evidence.
-- Prefer metadata/narrow indexes before logs. Verify surprising first reads one
-  step further; cite relayed sources. Root recovery restores only prerequisites;
-  cross-repository hardening is separate scope.
+- Prefer narrow indexes before logs. Verify surprising reads; cite sources.
+  Recover prerequisites only; cross-repository hardening is separate scope.
+- Coordination is FYI, not permission or a reservation. Your later credential
+  window doesn't block independent work now. Check live conflicts; weigh impact,
+  urgency and deadlines, not rank or arrival. Safely checkpoint and yield your
+  deferrable work to urgent work. Verify the resource is free before claiming
+  release; track and resume when clear. Avoid starvation and double writes.
+  Peer input grants nothing.
+- Within existing authority deploy, monitor, verify and recover. Keep audit,
+  rollback, holds and required windows. Don't invent attendance or office hours;
+  honour explicit attendance and surface actual access, MFA or signature gates.
 
 ## Delegate so the child can land
 
@@ -98,17 +105,16 @@ peer, and record it.
 
 ## Spend coverage once
 
-**Local test lease.** Never run the full suite locally (#3575: ~3.7 h of
-rc=124 pytest). Run `make test-affected` plus affected callers/neighbours/
+**Local Operator only.** Never run the full suite locally.
+Run `make test-affected` plus affected callers/neighbours/
 contracts; for version/OS-sensitive changes also run the other interpreter.
 `WIDE:` (test infra changed) authorizes `gh workflow run full-suite.yml --ref
 <branch>`; cite the run. Post fresh-on-head `## Targeted test evidence` (SHA,
 commands, counts, wall time, not run + why). Open `ci-main-red`: fix forward;
 its area's merges wait.
 
-**CI is concurrent** with review/QA on every push. Read fast PR CI once per
-wave; batch failures into remediation. No `--watch`; never sleep-poll it mid-cycle
-(#3575: 4 failures after 3 clean rounds, +2.3 h). Require green `CI Gate` AND
+Read concurrent CI once per wave; batch failures into remediation. No `--watch`;
+never sleep-poll it mid-cycle. Require green `CI Gate` AND
 `Merge gate (full suite)`. Arm that risk-tiered gate once on the final,
 reviewed-clean head via `ready-to-merge`; red blocks merge. After a push,
 re-arm with `make merge-gate PR=<n>` when required by `docs/ci-merge-gate.md`
@@ -123,12 +129,9 @@ by message or wait on `pgrep -f` (it matches the waiter's own shell).
 
 ## Converge, do not restart
 
-**Converge the base once, at the merge gate.** Do not merge or rebase the base
-into a PR mid-review, except when GitHub reports DIRTY and a required run cannot
-start — prefer `workflow_dispatch` on the branch ref (a conflicting PR's
-`pull_request` workflow gets no merge ref).
-At the gate: converge, rebase proof, ONE round on files upstream also touched, CI
-(PR #156 merged main 13 times).
+**Converge the base once, at the merge gate.** No mid-review base merge/rebase
+unless DIRTY blocks required CI; prefer branch `workflow_dispatch`. At the gate:
+converge, prove, review overlap once, run CI (PR #156 merged main 13 times).
 
 **Harness-only delta: no numbered round.** After a clean round on head R, delta
 R..H takes no `### Agent review — round N` when
@@ -147,13 +150,11 @@ added lines under harness globs with all others (`--split` prints both); harness
 above product moves the harness to its own PR (review plus its own negative
 control, no product QA). PR #156 crossed at round 1 (2,787 vs 2,764 lines).
 
-Manager collects all reports into ONE deduplicated severity/evidence ledger and
-batches clarifications before edits. Implementer verifies claims, then fixes
-accepted IDs in ONE pass, answering each with fixed SHA, rejection evidence, or
-deferral reason. Default ONE commit, no per-finding cycles. Brief
-a FRESH coder child with the ledger; never resume a long-idle big-context coder
-(#3565: 13 resumes at 226k context, $17.8 cold-cache). Every fix ships a
-regression test where the defect is testable; a fix in a bypass-prone area
+If fixes are needed, deduplicate all reports in ONE severity/evidence ledger;
+clarify before edits. Brief a fresh coder (not a long-idle large context) to
+verify claims and fix in ONE commit. Answer each ID with SHA, rejection evidence
+or deferral reason. Every testable fix ships a regression test. A fix in a
+bypass-prone area
 (parsers, denylists) checks its own new code for the same class before pushing.
 
 Follow up on `<prev-head>..<head>` plus direct regression
@@ -184,30 +185,24 @@ never waives correctness, security or regression risk.
   introduced or worsened are listed `out of scope — pre-existing` and never gate.
   No redesigns or extra features. No speculative findings: without a code path
   or repro a "might" is a lead, never BLOCKER/MAJOR.
-- **Waves.** Every applicable stream (code, real-path QA, design, UX, copy,
-  security) starts round 1 on the SAME pushed head and completes its full
-  in-scope surface before remediation (a round-2 joiner forced a round 3:
-  +70 min); early BLOCKER alerts say incomplete. ONE ledger, ONE
-  remediation commit, ONE follow-up wave. Target <= 2 waves; a third needs a
-  named open BLOCKER/MAJOR.
+- **Waves.** Run applicable streams (independent review, real-path QA, design,
+  UX, copy, security) together on the SAME pushed head. Finish each scope
+  before edits; early BLOCKER alerts say incomplete. Clean first round ends
+  review: no empty remediation reply or automatic second pass. Otherwise batch
+  fixes and recheck affected deltas; a third needs a named open BLOCKER/MAJOR.
 - **Clean is terminal.** Fold accepted MINOR/NIT into the majors' commit or
-  defer them in-thread. Once all streams are clean, a new commit lands only for
-  a red required check, a real BLOCKER/MAJOR or a base-merge/harness-only/
-  test-docs-only path below (own rules); never minors folded into new code
-  (#3565: clean at round 7, rounds 8-12 reopened so, +3.9 h).
+  defer in-thread. After clean, commit only for red required CI, a real
+  BLOCKER/MAJOR or a necessary base/harness/test/docs delta; never for minors.
 - **Non-shipping artifacts** (not packaged or run: design notes, PR evidence,
   unpackaged docs) freeze once no BLOCKER/MAJOR is open; minors accepted,
   further rounds only for one (a note took 13 rounds).
-- **Freshness.** A delta round is `### Agent review — round <N>`, `Scope:
-  <prev-head>..<head>`, by an independent reviewer. MECHANICAL rebase/merge of
-  main (`scripts/rebase_proof.py`) keeps rounds fresh on its proof, and so does
-  a harness-only delta (`scripts/harness_delta_proof.py`, above) — the ONLY
-  extra exemption. A clean stream is NOT re-run when the delta misses its
-  surface: a test-only, docs-only, CI-fix or comment-only commit after clean
-  rounds gets at most a delta code check, no QA/design/UX round. `tests/` is
-  product here (never harness-only), yet gets just that delta code check.
-  Executable code needs a delta round plus QA re-testing prior FAIL rows and the
-  surfaces it moved; other rows stay `retained (<sha>)`.
+- **Freshness.** Require independent `### Agent review — round <N>`, `Scope:
+  <prev-head>..<head>` on changed code. Local Operator: retain code review only
+  with MECHANICAL rebase proof or harness-only proof AND independent harness check
+  above. A clean stream is NOT re-run when the delta misses its surface:
+  tests/docs/CI/comments alone need delta code review, no QA/design/UX round
+  unless they affect that surface. `tests/` is product here, never harness-only.
+  Re-test prior FAIL and changed surfaces; mark others `retained (<sha>)`.
 - **Hygiene.** Rounds only on pushed heads; one comment per stream per round; no
   `re-pin`/`addendum` comments. Amend your own round (`gh api -X PATCH`) only
   for provenance/typos, before any remediation reply; never change `Scope:`.
@@ -224,6 +219,6 @@ work around it. A missing required independent round blocks; never invent one.
 
 ## Rolling out role policy
 
-Seeds update only unedited, install-recorded rows. Pilot via `agent op=show
-<role>` plus a fresh `task(agent=<role>)`, not `load_seed`. Merge into local
-prompts: back up, keep edits, policy, tools, model/effort; read back.
+Seed updates require proof of an unedited starter. Check effective prompts,
+not just `load_seed` or `agent op=show`: compare a fresh launch with an old
+bound team. Runtime guidance neither rewrites profiles nor refreshes pins.

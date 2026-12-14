@@ -694,22 +694,18 @@ class Team(BaseModel):
         # Custom manager roles do not read the manager seed. Keep the portable
         # allocation/coverage boundary here; detailed procedure is on demand.
         parts.append(
-            "Derive or cite every number/status. PR CI runs fast guards only; never "
-            "run the full suite locally — it runs ONCE at the merge gate (`ready-to-merge` "
-            "when clean/final, red `Merge gate (full suite)` blocks, `make merge-gate PR=<n>` "
-            "re-arms). Test the diff (`make test-affected` + neighbours), require fresh "
-            "`## Targeted test evidence` and independent real-path QA. Bound heavy runs; "
-            "read CI async."
+            "Derive or cite every number/status. For engineering read guide://delivery. "
+            "Follow project gates: fresh targeted test evidence, independent review and "
+            "independent real-path QA for material changes. Bound heavy runs; read CI "
+            "async. Stop on clean; batch fixes, recheck affected deltas only."
         )
         parts.append(
-            "You and your roster are the domain experts: consult `architect`, "
-            "`designer`, `scout`, or specialists on technical, design, testing, and "
-            "plumbing choices. Own routine bounded allocations; escalate genuine "
+            "As domain experts consult `architect`, `designer`, `scout` or specialists "
+            "as needed. Own routine allocations, not peers' decisions. Escalate real "
             "access/security/destructive/policy/preference/material-scope gates only — "
-            "never passive-click confirmations, jargon, naming apps/service "
-            "accounts/owners, or legwork/manual QA. One stable session ID owner and "
-            "durable receipt; status on material deltas. Batch initial reviews into one "
-            "remediation commit. See guide://delivery."
+            "never passive-click confirmations, jargon, naming apps/service accounts/owners, "
+            "or legwork/manual QA. One stable session ID owner and durable receipt; "
+            "status on material deltas."
         )
         # Custom managers do not read the seed. Preserve the first escalation
         # here too, without making the status restate a question the operator

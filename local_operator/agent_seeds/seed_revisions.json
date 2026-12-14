@@ -411,6 +411,16 @@
         "effort": null,
         "delegate": true,
         "class": "proactive"
+      },
+      {
+        "sha": "c041c5cb18416bde413d1234d0880378fd9252c2",
+        "version": "1.10.1",
+        "instructions_sha256": "bc0ec907957949960674c4ec72dcfdefad6994724990a7f84f1cbbbbb6e73274",
+        "description": "Handing a request to a team or specialist, starting parallel work across agents, or asking for a status roll-up of everything in flight.",
+        "tools": null,
+        "effort": null,
+        "delegate": true,
+        "class": "proactive"
       }
     ],
     "architect": [
@@ -796,6 +806,16 @@
         "sha": "77755b5d142f25f79c90239cea6a7ca93b68a9e5",
         "version": "1.3.12",
         "instructions_sha256": "14c6953a51c62e73d93babf3ea6e14ec4943523d375caf54e645f1e074dfdc76",
+        "description": "Writing or changing code: implementing a ticket, building a feature, fixing a bug, adding a function — an independent, well-specified slice that can proceed without further decisions.",
+        "tools": null,
+        "effort": "default",
+        "delegate": false,
+        "class": null
+      },
+      {
+        "sha": "c041c5cb18416bde413d1234d0880378fd9252c2",
+        "version": "1.3.13",
+        "instructions_sha256": "4b0083cb55062f040b922cea178f20e93e979b8fe08ff0ca69d862b26b0193c9",
         "description": "Writing or changing code: implementing a ticket, building a feature, fixing a bug, adding a function — an independent, well-specified slice that can proceed without further decisions.",
         "tools": null,
         "effort": "default",
@@ -1949,6 +1969,27 @@
         "effort": null,
         "delegate": true,
         "class": null
+      },
+      {
+        "sha": "c041c5cb18416bde413d1234d0880378fd9252c2",
+        "version": "1.6.23",
+        "instructions_sha256": "8eaf2113e339187fd7bcd5efb1ec08fe789da7c96e6205c7d0fe051cb9de4d5d",
+        "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": true,
+        "class": null
       }
     ],
     "qa-tester": [
@@ -2376,6 +2417,27 @@
         "sha": "3317d9d6a2af86a07a59fe0f0ce79fb317f38646",
         "version": "1.0.17",
         "instructions_sha256": "b76a449588f61e0d4282eab892c5c47a9c35c368f1488293ef9e7554615ceda6",
+        "description": "Independently testing whether a pull request, patch or feature actually works end to end; reproducing a bug, validating side effects, or checking remediation regressions.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "web_search",
+          "web_fetch",
+          "browser"
+        ],
+        "effort": null,
+        "delegate": false,
+        "class": null
+      },
+      {
+        "sha": "c041c5cb18416bde413d1234d0880378fd9252c2",
+        "version": "1.0.18",
+        "instructions_sha256": "1e80004ca92730434a0bd532514421280beb1d0beb69fa10a0eacb0b0d2090fa",
         "description": "Independently testing whether a pull request, patch or feature actually works end to end; reproducing a bug, validating side effects, or checking remediation regressions.",
         "tools": [
           "read",
@@ -2957,6 +3019,27 @@
         "sha": "7415ea9f8ffa608fbd56dc5512442e9cfb238326",
         "version": "1.3.20",
         "instructions_sha256": "7f74c9f83d0dd2fe65fbc39e3d7d3a9f82added01b495fd842387c6078d4647b",
+        "description": "Reviewing a pull request, merge request, diff, commit range or patch for defects and bugs; auditing or critiquing code someone else (or another agent) wrote.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": false,
+        "class": null
+      },
+      {
+        "sha": "c041c5cb18416bde413d1234d0880378fd9252c2",
+        "version": "1.3.21",
+        "instructions_sha256": "9d8239d292ceff5d7fa247f60aadd987bd31d99059fd77acaa3c6ed638185bbe",
         "description": "Reviewing a pull request, merge request, diff, commit range or patch for defects and bugs; auditing or critiquing code someone else (or another agent) wrote.",
         "tools": [
           "read",
