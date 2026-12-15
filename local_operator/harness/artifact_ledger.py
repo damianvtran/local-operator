@@ -3719,7 +3719,9 @@ class ExecutionArtifactLedger:
         scan_start = time.monotonic()
         scan_start_ns = time.time_ns()
         upper_mtime_ns = scan_start_ns + _UPPER_MTIME_SLACK_NS
-        current_euid: int | None = os.geteuid() if hasattr(os, "geteuid") else None
+        current_euid: int | None = None
+        if hasattr(os, "geteuid"):
+            current_euid = os.geteuid()
         effective_baseline = baseline_stats if baseline_stats is not None else self._baseline_stats
         effective_git_start_head = (
             git_start_head if git_start_head is not None else self._git_start_head

@@ -24,6 +24,7 @@ from local_operator.harness.loop import (
     _is_non_gui_image_tool,
 )
 from local_operator.harness.types import (
+    CapturedFrame,
     Content,
     ImageContent,
     Message,
@@ -34,7 +35,7 @@ from local_operator.harness.types import (
 from tests.unit.harness.test_no_progress import run_calls
 
 
-def _sample_image(variant: int = 0) -> ImageContent:
+def _sample_image(variant: int = 0, *, captured_frame: CapturedFrame | None = None) -> ImageContent:
     img = Image.new("RGB", (320, 200), (245, 246, 250))
     draw = ImageDraw.Draw(img)
     color = (30, 100, 200) if variant % 2 == 0 else (200, 70, 40)
@@ -44,6 +45,7 @@ def _sample_image(variant: int = 0) -> ImageContent:
     return ImageContent(
         data=base64.b64encode(buf.getvalue()).decode("ascii"),
         mime_type="image/png",
+        captured_frame=captured_frame,
     )
 
 
@@ -109,9 +111,28 @@ def test_is_gui_tool_step_ignores_eval_images_and_counts_desktop_screenshots() -
 
 @pytest.mark.asyncio
 async def test_repeated_eval_show_image_calls_never_trigger_gui_nudges() -> None:
-    """Twelve alternating eval show_image() calls never trigger stagnation or oscillation."""
+    """Twelve alternating eval show_image() calls (with CapturedFrame provenance)
+    never classify as GUI steps or trigger stagnation/oscillation nudges."""
     calls = [("eval", {"code": f"show_image(plot_{i})"}) for i in range(12)]
-    results = [[_sample_image(i % 2)] for i in range(12)]
+    results = [
+        [
+            _sample_image(
+                i % 2,
+                captured_frame=CapturedFrame(
+                    producer_scope="builtin:eval",
+                    stream_id="show_image:0",
+                    revision_id=f"tc-eval-{i}:0",
+                ),
+            )
+        ]
+        for i in range(12)
+    ]
+    # Direct step check with CapturedFrame-stamped eval image.
+    stamped_call = ToolCall(id="tc-eval-0", name="eval", arguments={"code": "show_image(plot_0)"})
+    stamped_content: list[Content] = list(results[0])
+    stamped_res = ToolResult(tool_call_id="tc-eval-0", tool_name="eval", content=stamped_content)
+    assert _is_gui_tool_step([stamped_call], [stamped_res]) is False
+
     _, _, _, end = await run_calls(calls, results=results)
     assert end.error is None
     assert not any(

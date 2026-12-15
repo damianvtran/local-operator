@@ -2565,8 +2565,9 @@ def test_todo_prompt_surfaces_an_operator_block_once(has_ask: bool, has_wake: bo
         },
     )
     todo = " ".join(rendered.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0].split())
-    assert "use `todo` only when tracking 6+ items or long multi-stage work" in todo
-    assert "(never a solo turn)" in todo
+    assert "use `todo` only for 6+ items or multi-stage work" in todo
+    assert "always batch `todo` calls in the same turn as real tool work" in todo
+    assert "(never a solo `todo` turn)" in todo
     assert "for requests with 3+ distinct requirements" not in todo
     assert "operator-only decision not yet raised with the operator" in todo
     assert "Do not repeat an unchanged decision already raised with the operator." in todo

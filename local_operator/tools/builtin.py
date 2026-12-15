@@ -17417,8 +17417,8 @@ def build_todo_tool() -> AgentTool:
         name="todo",
         label="Todo",
         description=(
-            "Track a visible task list: op='init', items=[...] (or add/start/done/block/drop/"
-            "view), optionally grouped into named phases."
+            "Track a visible task list (init / add / start / done / block / drop / view), "
+            "optionally grouped into named phases."
         ),
         parameters=TodoParams.model_json_schema(),
         # read tier exemption: todo mutates only session-local bookkeeping

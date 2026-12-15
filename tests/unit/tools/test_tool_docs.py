@@ -1025,7 +1025,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # ``op='init', items=[...]`` call shape in ``build_todo_tool`` description.
     # RE-MEASURED (parallel activity): 541 -> 564 (+23) for the `start` op and
     # lookup rules, with shorter always-on items/phase descriptions.
-    "todo": 564,
+    # RE-MEASURED (Gen 15 PR 1): 564 -> 560 (-4), reverting ``build_todo_tool``
+    # description to neutral op list without the ``op='init', items=[...]``
+    # call template.
+    "todo": 560,
     # NEW (video phase, 2026-10-10): the ``video_status`` doc — the cold-safe
     # read side: states, the at-most-once registration and the watcher handoff.
     "video_status": 202,

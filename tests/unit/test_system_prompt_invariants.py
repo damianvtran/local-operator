@@ -292,8 +292,9 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
     100% byte-identical."""
     import hashlib
 
-    assert "use `todo` only when tracking 6+ items or long multi-stage work" in queued
-    assert "(never a solo turn)" in queued
+    assert "use `todo` only for 6+ items or multi-stage work" in queued
+    assert "always batch `todo` calls in the same turn as real tool work" in queued
+    assert "(never a solo `todo` turn)" in queued
     assert "for requests with 3+ distinct requirements" not in queued
     assert (
         "Claim success only when observable; otherwise state the uncertainty. "
