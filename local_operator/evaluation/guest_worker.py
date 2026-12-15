@@ -371,7 +371,9 @@ class GuestWorkerConfig(BaseModel):
     verifier_rounds: int = Field(default=0, ge=0, le=2)
     warm_audit_rounds: int = Field(default=0, ge=0, le=2)
     completion_verification: Literal["off", "auto", "on"] = "auto"
-    completion_verification_strategy: Literal["finisher", "critic"] = "finisher"
+    completion_verification_strategy: Literal["deterministic", "finisher", "critic"] = (
+        "deterministic"
+    )
     finisher_max_requests: int = Field(default=12, ge=1)
     finisher_wall_s: float = Field(default=180.0, gt=0.0)
     warm_audit_only_on_caveats: bool = False
@@ -1806,6 +1808,7 @@ async def run_guest_worker(
             include_resources_catalog=False,
             completion_verification=config.completion_verification,
             completion_verification_effort=config.verifier_reasoning_effort,
+            completion_verification_strategy=config.completion_verification_strategy,
             completion_screenshot_provider=_provide_completion_screenshot,
         )
         roots = SessionRoots(
@@ -2728,7 +2731,7 @@ async def run_guest_worker(
             raw_strategy = core_cv_telemetry.get("strategy")
             core_strategy = (
                 str(raw_strategy)
-                if raw_strategy in ("finisher", "critic")
+                if raw_strategy in ("deterministic", "finisher", "critic")
                 else config.completion_verification_strategy
             )
             core_finisher_outcome = core_cv_telemetry.get("finisher_outcome")
@@ -2918,6 +2921,45 @@ async def run_guest_worker(
                 if isinstance(raw_session_todos, int) and not isinstance(raw_session_todos, bool)
                 else event_todo_calls
             )
+            raw_integrity_count = core_cv_telemetry.get("integrity_gate_triggered_count", 0)
+            core_integrity_gate_triggered_count = (
+                int(raw_integrity_count)
+                if isinstance(raw_integrity_count, int)
+                and not isinstance(raw_integrity_count, bool)
+                else 0
+            )
+            raw_integrity_defects = core_cv_telemetry.get("integrity_gate_defects")
+            core_integrity_gate_defects = (
+                [str(item) for item in raw_integrity_defects if item]
+                if isinstance(raw_integrity_defects, Sequence)
+                and not isinstance(raw_integrity_defects, (str, bytes))
+                else []
+            )
+            raw_integrity_reqs = core_cv_telemetry.get("integrity_gate_requests", 0)
+            core_integrity_gate_requests = (
+                int(raw_integrity_reqs)
+                if isinstance(raw_integrity_reqs, int) and not isinstance(raw_integrity_reqs, bool)
+                else 0
+            )
+            raw_visual_count = core_cv_telemetry.get("visual_gate_triggered_count", 0)
+            core_visual_gate_triggered_count = (
+                int(raw_visual_count)
+                if isinstance(raw_visual_count, int) and not isinstance(raw_visual_count, bool)
+                else 0
+            )
+            raw_visual_paths = core_cv_telemetry.get("visual_gate_paths")
+            core_visual_gate_paths = (
+                [str(item) for item in raw_visual_paths if item]
+                if isinstance(raw_visual_paths, Sequence)
+                and not isinstance(raw_visual_paths, (str, bytes))
+                else []
+            )
+            raw_visual_reqs = core_cv_telemetry.get("visual_gate_requests", 0)
+            core_visual_gate_requests = (
+                int(raw_visual_reqs)
+                if isinstance(raw_visual_reqs, int) and not isinstance(raw_visual_reqs, bool)
+                else 0
+            )
 
             elapsed_s = round(time.monotonic() - started_monotonic, 3)
             outcome: dict[str, Any] = {
@@ -2977,6 +3019,12 @@ async def run_guest_worker(
                 ),
                 "artifact_ledger_mutation_count": core_ledger_mutation_count,
                 "todo_calls": total_todo_calls,
+                "integrity_gate_triggered_count": core_integrity_gate_triggered_count,
+                "integrity_gate_defects": core_integrity_gate_defects,
+                "integrity_gate_requests": core_integrity_gate_requests,
+                "visual_gate_triggered_count": core_visual_gate_triggered_count,
+                "visual_gate_paths": core_visual_gate_paths,
+                "visual_gate_requests": core_visual_gate_requests,
                 "warm_audit_triggered": warm_audit_triggered,
                 "warm_audit_rounds_completed": warm_audit_rounds_completed,
                 "warm_audit_caveats_detected": warm_audit_caveats_detected,
@@ -3070,11 +3118,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--completion-verification-strategy",
-        choices=("finisher", "critic"),
+        choices=("deterministic", "finisher", "critic"),
         default=None,
         help=(
-            "Override config.completion_verification_strategy ('finisher' or 'critic'; "
-            "default 'finisher' in GuestWorkerConfig)."
+            "Override config.completion_verification_strategy "
+            "('deterministic', 'finisher', or 'critic'; "
+            "default 'deterministic' in GuestWorkerConfig)."
         ),
     )
     parser.add_argument(

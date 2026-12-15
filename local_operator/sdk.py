@@ -883,11 +883,19 @@ async def _build_session(
         session.set_public_research(spec.public_research)
     if hasattr(session, "set_completion_verification"):
         try:
-            session.set_completion_verification(
-                spec.completion_verification,
-                effort=spec.completion_verification_effort,
-                screenshot_provider=spec.completion_screenshot_provider,
-            )
+            try:
+                session.set_completion_verification(
+                    spec.completion_verification,
+                    effort=spec.completion_verification_effort,
+                    screenshot_provider=spec.completion_screenshot_provider,
+                    strategy=spec.completion_verification_strategy,
+                )
+            except TypeError:
+                session.set_completion_verification(
+                    spec.completion_verification,
+                    effort=spec.completion_verification_effort,
+                    screenshot_provider=spec.completion_screenshot_provider,
+                )
         except ValueError as error:
             raise SessionSpecError(str(error)) from error
     _install_approval_policy(session, spec.approvals)
@@ -1221,6 +1229,8 @@ def _refuse_attach_extras(spec: SessionSpec, *, warm_tool_prefix: bool = False) 
         set_fields.append("include_resources_catalog")  # i18n: ignore spec field identifier
     if spec.completion_verification != "off":
         set_fields.append("completion_verification")  # i18n: ignore spec field identifier
+    if spec.completion_verification_strategy != "deterministic":
+        set_fields.append("completion_verification_strategy")  # i18n: ignore spec field identifier
     if spec.completion_verification_effort != "adaptive":
         set_fields.append("completion_verification_effort")  # i18n: ignore spec field identifier
     if spec.completion_screenshot_provider is not None:
@@ -1276,6 +1286,8 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
         blockers.append("include_resources_catalog")  # i18n: ignore spec field identifier
     if spec.completion_verification != "off":
         blockers.append("completion_verification")  # i18n: ignore spec field identifier
+    if spec.completion_verification_strategy != "deterministic":
+        blockers.append("completion_verification_strategy")  # i18n: ignore spec field identifier
     if spec.completion_verification_effort != "adaptive":
         blockers.append("completion_verification_effort")  # i18n: ignore spec field identifier
     if spec.completion_screenshot_provider is not None:

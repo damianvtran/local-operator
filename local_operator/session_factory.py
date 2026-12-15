@@ -7847,6 +7847,43 @@ def _warm_mcp_wiring_imports() -> None:
 _WARM_MCP_WIRING_IMPORTS_IMPL = _warm_mcp_wiring_imports
 
 
+def _normalize_config_completion_verification_mode(
+    raw_cv: Any,
+) -> Literal["off", "auto", "on"] | None:
+    """Normalize YAML 1.1 bools and string tokens for ``completion_verification``."""
+    if raw_cv is True:
+        return "on"
+    if raw_cv is False:
+        return "off"
+    if isinstance(raw_cv, str):
+        norm = raw_cv.strip().lower()
+        if norm == "off":
+            return "off"
+        if norm == "auto":
+            return "auto"
+        if norm == "on":
+            return "on"
+    return None
+
+
+def _config_completion_verification_strategy(
+    config_values: Any,
+) -> Literal["deterministic", "finisher", "critic"] | None:
+    """Resolve optional ``completion_verification_strategy`` from ``config.yml``."""
+    if not isinstance(config_values, Mapping):
+        return None
+    raw_strategy = config_values.get("completion_verification_strategy")
+    if isinstance(raw_strategy, str):
+        norm = raw_strategy.strip().lower()
+        if norm == "deterministic":
+            return "deterministic"
+        if norm == "finisher":
+            return "finisher"
+        if norm == "critic":
+            return "critic"
+    return None
+
+
 def _config_completion_verification(
     config_values: Any,
 ) -> tuple[Literal["off", "auto", "on"], str | None] | None:
@@ -7858,24 +7895,13 @@ def _config_completion_verification(
     """
     if not isinstance(config_values, Mapping):
         return None
-    raw_cv = config_values.get("completion_verification")
-    mode: Literal["off", "auto", "on"] | None = None
-    if raw_cv is True:
-        mode = "on"
-    elif raw_cv is False:
-        mode = "off"
-    elif isinstance(raw_cv, str):
-        norm = raw_cv.strip().lower()
-        if norm == "off":
-            mode = "off"
-        elif norm == "auto":
-            mode = "auto"
-        elif norm == "on":
-            mode = "on"
+    mode = _normalize_config_completion_verification_mode(
+        config_values.get("completion_verification")
+    )
     if mode is None:
         # Allow users to configure ``completion_verification_effort`` in
-        # ``config.yml`` (e.g. for ``lop exec``) without turning verification on
-        # for interactive TUI/Desktop/Mobile sessions.
+        # ``config.yml`` (e.g. for ``lop exec``) without explicitly overriding
+        # ``completion_verification`` mode.
         if "completion_verification_effort" in config_values:
             raw_effort = config_values.get("completion_verification_effort")
             if isinstance(raw_effort, str) or raw_effort is None:
@@ -8133,14 +8159,34 @@ async def create_session(
     # frozen prefix is taken. See `apply_config_run_shape` for what it reads.
     apply_config_run_shape(session)
 
-    # Optional opt-in completion verification via config.yml (TUI / Desktop /
-    # Mobile default to "off"; SDK and `lop exec` explicitly override via
-    # `Session.set_completion_verification` after construction).
+    # Completion verification policy: for workspace sessions where config.yml
+    # does NOT explicitly override ``completion_verification``, default to
+    # zero-cost deterministic gates (``mode="auto"``, ``strategy="deterministic"``).
+    # No-workspace sessions stay ``"off"``; SDK (``SessionSpec``, including
+    # ``automation_pipeline``) and ``lop exec`` explicitly apply their own
+    # policy via ``Session.set_completion_verification`` after construction.
     config_values = getattr(config_manager.get_config(), "values", None)
     cv_opt_in = _config_completion_verification(config_values)
-    if cv_opt_in is not None:
+    cv_strategy = _config_completion_verification_strategy(config_values) or "deterministic"
+    has_explicit_cv_mode = (
+        isinstance(config_values, Mapping)
+        and _normalize_config_completion_verification_mode(
+            config_values.get("completion_verification")
+        )
+        is not None
+    )
+    if cv_opt_in is not None and has_explicit_cv_mode:
         cv_mode, cv_effort = cv_opt_in
-        session.set_completion_verification(cv_mode, effort=cv_effort)
+        session.set_completion_verification(cv_mode, effort=cv_effort, strategy=cv_strategy)
+    else:
+        default_cv_mode: Literal["off", "auto"] = "auto" if session.has_workspace_tools() else "off"
+        if cv_opt_in is not None:
+            _, cv_effort = cv_opt_in
+            session.set_completion_verification(
+                default_cv_mode, effort=cv_effort, strategy=cv_strategy
+            )
+        else:
+            session.set_completion_verification(default_cv_mode, strategy=cv_strategy)
 
     # Auth seam (CL-08): the AuthStore's SQLite connection is owned by this
     # session; fold its close into dispose so every front end releases the
