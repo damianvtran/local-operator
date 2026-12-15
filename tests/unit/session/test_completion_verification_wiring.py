@@ -5245,3 +5245,309 @@ async def test_gen11_wave1_major3_minor1_empty_image_filtering_and_cited_image_r
     tel2 = sess2.completion_verification_telemetry
     assert tel2["verdicts"][0]["repair_attached_screenshot"] is False
     assert tel2["verdicts"][0]["repair_attached_unmet_images"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Gen 12 PR 12-A: Step 2.5 zero-cost warm self-confession auto-fix wiring
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_gen12_self_confession_step25_fires_once_hands_off_to_critic_and_uninstalls_budget(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 2.5 fires ONCE on a confessed gap before Step 3 Critic, runs warm
+    under ``ScopedRequestBudget(8, scope="self-confession-fix")``, records
+    scrubbed telemetry, uninstalls the scoped budget cleanly, and hands the
+    updated clean draft to Step 3 inside a single ``AgentEndEvent``."""
+    del config_dir
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+    from local_operator.harness.completion_gate import SELF_CONFESSION_FIX_MAX_REQUESTS
+    from local_operator.harness.rows import is_harness_injection
+    from local_operator.harness.types import Message
+    from local_operator.harness.verifier import VerifierVerdict
+
+    ws = tmp_path / "ws_gen12_confess"
+    ws.mkdir()
+    secret_tok = "sk-gen12-confession-secret-999"
+    parent_step = 0
+    fix_prompt_seen: list[str] = []
+    critic_claims: list[str] = []
+    agent_ends: list[AgentEndEvent] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal parent_step
+        parent_step += 1
+        if parent_step == 1:
+            return _usage_tool_turn(
+                "write",
+                {"path": "slide.txt", "content": "draft"},
+                call_id="w-1",
+            )
+        if parent_step == 2:
+            # Draft 1 confesses a defect (and includes a secret token to test scrubbing).
+            return _usage_text_turn(
+                f"Saved slide.txt ({secret_tok}). Three things look slightly off on slide 2."
+            )
+        if parent_step == 3:
+            last_user = next(m for m in reversed(request.messages) if m.role == "user")
+            fix_prompt_seen.append(last_user.text or "")
+            assert (last_user.provider_payload or {}).get(RENDERED_INJECTION_KEY) is True
+            assert is_harness_injection(last_user)
+            return _usage_tool_turn(
+                "write",
+                {"path": "slide.txt", "content": "fixed"},
+                call_id="w-2",
+            )
+        if parent_step == 4:
+            return _usage_tool_turn("read", {"path": "slide.txt"}, call_id="r-1")
+        return _usage_text_turn("Fixed slide 2 alignment and verified saved output cleanly.")
+
+    stream = _ScopedTreeStream(reply)
+    sess = _make_session(
+        tmp_path / "sess_gen12_confess",
+        stream,
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto", effort="medium")
+    sess.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: 300.0,
+        remaining_usd_provider=lambda: 2.0,
+        secrets=(secret_tok,),
+    )
+    sess.subscribe(lambda evt: agent_ends.append(evt) if isinstance(evt, AgentEndEvent) else None)
+
+    async def spy_verify(**kwargs: Any) -> VerifierVerdict:
+        # Step 2.5's ScopedRequestBudget MUST be uninstalled BEFORE Step 3 runs.
+        assert stream._scoped_request_budgets == []
+        critic_claims.append(str(kwargs.get("claim") or ""))
+        return VerifierVerdict(status="PASS", findings="MET: fixed", ended_by="verdict", commands=1)
+
+    monkeypatch.setattr(sess, "verify_completion", spy_verify)
+    try:
+        await sess.prompt("Update slide 2.")
+    finally:
+        await sess.dispose()
+
+    assert SELF_CONFESSION_FIX_MAX_REQUESTS == 8
+    assert len(agent_ends) == 1
+    assert len(fix_prompt_seen) == 1
+    assert '"Three things look slightly off on slide 2."' in fix_prompt_seen[0]
+    assert secret_tok not in fix_prompt_seen[0]
+    assert critic_claims == ["Fixed slide 2 alignment and verified saved output cleanly."]
+    assert (ws / "slide.txt").read_text(encoding="utf-8") == "fixed"
+
+    tel = sess.completion_verification_telemetry
+    assert tel["self_confession_fix_triggered"] is True
+    assert tel["self_confession_fix_snippets"] == ["Three things look slightly off on slide 2."]
+    assert tel["self_confession_fix_requests"] == 3
+    assert tel["triggered"] is True
+    assert len(tel["verdicts"]) == 1
+    assert tel["verdicts"][0]["status"] == "PASS"
+
+    # Strict 1/turn latch: if Draft 2 STILL confesses a caveat, Step 2.5 does NOT
+    # re-fire a second time in the same turn and hands off directly to Step 3.
+    ws_latch = tmp_path / "ws_gen12_latch"
+    ws_latch.mkdir()
+    latch_step = 0
+    latch_verify_claims: list[str] = []
+
+    def reply_latch(request: ChatRequest) -> list[Any]:
+        nonlocal latch_step
+        del request
+        latch_step += 1
+        if latch_step == 1:
+            return _usage_tool_turn("write", {"path": "out.txt", "content": "v1"}, call_id="l-1")
+        if latch_step == 2:
+            return _usage_text_turn("The bars still have their Q1 proportions.")
+        return _usage_text_turn("Checked again; the bars still have their Q1 proportions.")
+
+    sess_latch = _make_session(
+        tmp_path / "sess_gen12_latch",
+        _ScopedTreeStream(reply_latch),
+        tools=_make_workspace_tools(ws_latch),
+        cwd=ws_latch,
+    )
+    sess_latch.set_completion_verification("on", effort="medium")
+
+    async def spy_verify_latch(**kwargs: Any) -> VerifierVerdict:
+        latch_verify_claims.append(str(kwargs.get("claim") or ""))
+        return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict", commands=1)
+
+    monkeypatch.setattr(sess_latch, "verify_completion", spy_verify_latch)
+    try:
+        await sess_latch.prompt("Update chart.")
+    finally:
+        await sess_latch.dispose()
+
+    assert latch_step == 3
+    assert latch_verify_claims == ["Checked again; the bars still have their Q1 proportions."]
+    tel_latch = sess_latch.completion_verification_telemetry
+    assert tel_latch["self_confession_fix_triggered"] is True
+    assert tel_latch["self_confession_fix_requests"] == 1
+    assert isinstance(sess_latch._context.messages[-1], Message)
+
+
+@pytest.mark.asyncio
+async def test_gen12_self_confession_step25_skips_clean_off_no_workspace_and_low_budgets(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 2.5 short-circuits with zero extra requests on clean drafts,
+    ``mode="off"``, ``no_workspace`` (even when ``mode="on"``), and wall/USD
+    budgets below ``45.0s`` / ``$0.15`` (or ``NaN``)."""
+    del config_dir
+    import math
+
+    from local_operator.harness.verifier import VerifierVerdict
+
+    cases = [
+        ("clean_draft", "on", True, 300.0, 2.0, "Updated and verified cleanly."),
+        ("mode_off", "off", True, 300.0, 2.0, "Three things look slightly off."),
+        ("no_workspace_on", "on", False, 300.0, 2.0, "Three things look slightly off."),
+        ("low_wall", "on", True, 44.9, 2.0, "Three things look slightly off."),
+        ("nan_wall", "on", True, math.nan, 2.0, "Three things look slightly off."),
+        ("low_usd", "on", True, 300.0, 0.14, "Three things look slightly off."),
+        ("nan_usd", "on", True, 300.0, math.nan, "Three things look slightly off."),
+    ]
+
+    for name, mode, has_ws, wall_s, usd, draft in cases:
+        ws = tmp_path / f"ws_skip_{name}"
+        ws.mkdir()
+        parent_calls = 0
+
+        def make_reply(text_out: str, use_tool: bool) -> Any:
+            def _reply(request: ChatRequest) -> list[Any]:
+                nonlocal parent_calls
+                del request
+                parent_calls += 1
+                if use_tool and parent_calls == 1:
+                    return _usage_tool_turn(
+                        "write", {"path": "a.txt", "content": "ok"}, call_id="w-0"
+                    )
+                return _usage_text_turn(text_out)
+
+            return _reply
+
+        async def _mcp_exec(
+            tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+        ) -> ToolResult:
+            del args
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="mcp__catalog_search",
+                content=[TextContent(text="ok")],
+            )
+
+        mcp_only_tool = AgentTool(
+            name="mcp__catalog_search",
+            label="Search",
+            description="Search catalog.",
+            parameters={"type": "object", "properties": {}},
+            approval_tier="read",
+            execute=_mcp_exec,
+        )
+        tools = _make_workspace_tools(ws) if has_ws else [mcp_only_tool]
+        sess = _make_session(
+            tmp_path / f"sess_skip_{name}",
+            _ScopedTreeStream(make_reply(draft, has_ws)),
+            tools=tools,
+            cwd=ws,
+        )
+        sess.set_completion_verification(mode, effort="medium")  # type: ignore[arg-type]
+        sess.set_completion_verification_context(
+            remaining_wall_s_provider=lambda w=wall_s: w,
+            remaining_usd_provider=lambda u=usd: u,
+        )
+
+        async def _pass_verify(**_kw: Any) -> VerifierVerdict:
+            return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict")
+
+        monkeypatch.setattr(sess, "verify_completion", _pass_verify)
+        try:
+            await sess.prompt("Do work.")
+        finally:
+            await sess.dispose()
+
+        expected_calls = 2 if has_ws else 1
+        assert parent_calls == expected_calls, name
+        tel = sess.completion_verification_telemetry
+        assert tel["self_confession_fix_triggered"] is False, name
+        assert tel["self_confession_fix_snippets"] == [], name
+        assert tel["self_confession_fix_requests"] == 0, name
+
+
+@pytest.mark.asyncio
+async def test_gen12_self_confession_step25_enforces_8_request_cap_and_resets_across_turns(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 2.5 enforces ``ScopedRequestBudget(8, scope="self-confession-fix")``
+    (issuing the ``Self-fix request budget reached`` cue at request 7, stopping
+    at 8, uninstalling before Step 3) and resets its per-turn latch cleanly on
+    subsequent user turns."""
+    del config_dir
+    from local_operator.harness.verifier import VerifierVerdict
+
+    ws = tmp_path / "ws_gen12_cap"
+    ws.mkdir()
+    turn_step = 0
+    saw_self_fix_budget_cue = False
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal turn_step, saw_self_fix_budget_cue
+        turn_step += 1
+        for msg in request.messages:
+            if msg.role == "tool" and "Self-fix request budget reached" in (msg.text or ""):
+                saw_self_fix_budget_cue = True
+        if turn_step == 1:
+            return _usage_tool_turn("write", {"path": "x.txt", "content": "0"}, call_id="t1")
+        if turn_step == 2:
+            return _usage_text_turn("A faint patch of background shows between his legs.")
+        # Step 2.5 warm fix requests 1..7 keep calling write; request 7's tool
+        # call is refused by the reserved handoff gate -> request 8 concludes!
+        if 3 <= turn_step <= 9:
+            return _usage_tool_turn(
+                "write",
+                {"path": "x.txt", "content": f"fix-{turn_step}"},
+                call_id=f"fix-{turn_step}",
+            )
+        if turn_step == 10:
+            return _usage_text_turn("Wrapped up fix cleanly within request budget.")
+        # Turn 2: fresh turn should re-arm Step 2.5 latch!
+        if turn_step == 11:
+            return _usage_text_turn("The imported bookmarks won't show up in the Chrome tab.")
+        return _usage_text_turn("Reloaded Chrome and verified bookmarks appear cleanly.")
+
+    stream = _ScopedTreeStream(reply)
+    sess = _make_session(
+        tmp_path / "sess_gen12_cap",
+        stream,
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    sess.set_completion_verification("on", effort="medium")
+    verify_calls = 0
+
+    async def spy_verify(**_kw: Any) -> VerifierVerdict:
+        nonlocal verify_calls
+        verify_calls += 1
+        assert stream._scoped_request_budgets == []
+        return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict")
+
+    monkeypatch.setattr(sess, "verify_completion", spy_verify)
+    try:
+        await sess.prompt("Turn 1 task.")
+        tel_t1 = sess.completion_verification_telemetry
+        assert saw_self_fix_budget_cue is True
+        assert tel_t1["self_confession_fix_triggered"] is True
+        assert tel_t1["self_confession_fix_requests"] == 8
+        assert verify_calls == 1
+
+        # Turn 2: latch must reset cleanly and fire Step 2.5 once more.
+        await sess.prompt("Turn 2 task.")
+        tel_t2 = sess.completion_verification_telemetry
+        assert tel_t2["self_confession_fix_requests"] == 9
+        assert len(tel_t2["self_confession_fix_snippets"]) == 2
+        assert verify_calls == 2
+    finally:
+        await sess.dispose()

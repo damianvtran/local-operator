@@ -109,6 +109,11 @@ from local_operator.divergence import (
 from local_operator.harness import chrome_prompts as _chrome_prompts
 from local_operator.harness.approval import ApprovalGate, ask_approval
 from local_operator.harness.comms import SubagentComms
+from local_operator.harness.completion_gate import (
+    SELF_CONFESSION_FIX_MAX_REQUESTS,
+    SELF_CONFESSION_FIX_MIN_USD,
+    SELF_CONFESSION_FIX_MIN_WALL_S,
+)
 from local_operator.harness.guard_area import source_is_exempt
 from local_operator.harness.intent import DelegatedInput, InputEpoch
 from local_operator.harness.jobs import (
@@ -5379,6 +5384,9 @@ class Session:
         self._completion_verification_verdicts: list[dict[str, Any]] = []
         self._completed_turns_mutation_count: int = 0
         self._session_todo_calls: int = 0
+        self._self_confession_fix_triggered: bool = False
+        self._self_confession_fix_snippets: list[str] = []
+        self._self_confession_fix_completed_requests: int = 0
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
         #: waits for it to pass the mark frozen on its provenance, so the answer, the
         #: attention marker and the banner always precede any supplement work. A counter
@@ -6912,6 +6920,11 @@ class Session:
         self._turn_repair_cache_read_tokens: int = 0
         self._turn_repair_requests: int = 0
         self._turn_completion_verdict_record: dict[str, Any] | None = None
+        self._turn_self_confession_fix_attempted: bool = False
+        self._turn_in_self_confession_fix: bool = False
+        self._turn_self_confession_fix_budget: Any = None
+        self._turn_self_confession_fix_uninstall: Callable[[], None] | None = None
+        self._turn_self_confession_fix_requests: int = 0
 
         # ``_disposed`` is the ADMISSION latch and liveness marker every gate
         # reads -- never a completion receipt. Completion is the canonical
@@ -20845,6 +20858,16 @@ class Session:
             if self._turn_artifact_ledger is not None and not self._turn_ledger_folded
             else 0
         )
+        active_self_confession_requests = 0
+        if self._turn_in_self_confession_fix:
+            active_sc_budget_used = (
+                int(getattr(self._turn_self_confession_fix_budget, "used", 0) or 0)
+                if self._turn_self_confession_fix_budget is not None
+                else 0
+            )
+            active_self_confession_requests = max(
+                active_sc_budget_used, self._turn_self_confession_fix_requests
+            )
         return {
             "mode": self._completion_verification_mode,
             "effort": self._completion_verification_effort,
@@ -20880,6 +20903,11 @@ class Session:
                 self._completed_turns_mutation_count + current_turn_mutations
             ),
             "todo_calls": self._session_todo_calls,
+            "self_confession_fix_triggered": self._self_confession_fix_triggered,
+            "self_confession_fix_snippets": list(self._self_confession_fix_snippets),
+            "self_confession_fix_requests": (
+                self._self_confession_fix_completed_requests + active_self_confession_requests
+            ),
         }
 
     def _has_active_scoped_request_budget(self) -> bool:
@@ -29610,6 +29638,8 @@ class Session:
                     await self._stop_in_turn_keepalive(clear_tools=True)
                     if self._turn_in_completion_repair and isinstance(event.message, Message):
                         self._record_completion_repair_turn_usage(event.message.usage)
+                    if self._turn_in_self_confession_fix and isinstance(event.message, Message):
+                        self._turn_self_confession_fix_requests += 1
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -35657,6 +35687,11 @@ class Session:
         self._turn_repair_cache_read_tokens = 0
         self._turn_repair_requests = 0
         self._turn_completion_verdict_record = None
+        self._turn_self_confession_fix_attempted = False
+        self._turn_in_self_confession_fix = False
+        self._turn_self_confession_fix_budget = None
+        self._turn_self_confession_fix_uninstall = None
+        self._turn_self_confession_fix_requests = 0
         self._turn_hard_human_denial = False
         self._turn_unrecovered_denial = False
 
@@ -35838,8 +35873,36 @@ class Session:
         self._turn_repair_requests = 0
         return exhausted
 
+    def _finalize_active_self_confession_fix(self) -> bool:
+        """Uninstall any active self-confession fix budget and fold its request count once."""
+        budget = self._turn_self_confession_fix_budget
+        uninstall = self._turn_self_confession_fix_uninstall
+        self._turn_self_confession_fix_budget = None
+        self._turn_self_confession_fix_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("self-confession fix budget uninstall failed", exc_info=True)
+
+        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        was_active = bool(
+            self._turn_in_self_confession_fix
+            or budget is not None
+            or self._turn_self_confession_fix_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._self_confession_fix_completed_requests += max(
+                budget_used, self._turn_self_confession_fix_requests
+            )
+        self._turn_in_self_confession_fix = False
+        self._turn_self_confession_fix_requests = 0
+        return exhausted
+
     def _finalize_completion_verification_turn(self) -> None:
-        """Unconditionally clean up any repair budget and fold turn telemetry."""
+        """Unconditionally clean up any repair/self-fix budgets and fold turn telemetry."""
+        self._finalize_active_self_confession_fix()
         self._finalize_active_completion_repair()
         if self._turn_artifact_ledger is not None and not self._turn_ledger_folded:
             self._completed_turns_mutation_count += int(
@@ -36401,6 +36464,76 @@ class Session:
             logger.debug("completion screenshot provider failed", exc_info=True)
         return None
 
+    async def _self_confession_continuation(self) -> list[AgentMessage]:
+        """Step 2.5 of ``_guardrail_continuations``: zero-cost warm self-confession fix.
+
+        Runs immediately before the cold fresh-context Critic (Step 3) on clean
+        workspace turns when completion verification is active (``mode != "off"``).
+        Scans the draft final answer locally via :func:`extract_caveat_snippets`
+        (zero LLM calls on clean drafts) and, only when the model explicitly
+        confesses an unresolved fixable gap, pushes ONE warm in-session fix turn
+        bounded by ``ScopedRequestBudget(SELF_CONFESSION_FIX_MAX_REQUESTS,
+        scope="self-confession-fix")`` before handing the updated draft to Step 3.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_self_confession_fix_attempted:
+            self._finalize_active_self_confession_fix()
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s) or remaining_wall_s < SELF_CONFESSION_FIX_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < SELF_CONFESSION_FIX_MIN_USD
+        ):
+            return []
+
+        from local_operator.harness.completion_gate import (
+            build_self_confession_fix_prompt,
+            extract_caveat_snippets,
+        )
+
+        final_text = self._last_turn_assistant_text()
+        snippets = extract_caveat_snippets(final_text or "")
+        if not snippets:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+        from local_operator.redaction_shapes import scrub_secrets
+
+        # Latch 1/turn BEFORE installing the scoped budget so any subsequent
+        # error, abort, or yield never re-enters Step 2.5 in this turn.
+        self._turn_self_confession_fix_attempted = True
+        secrets = self._verification_secrets()
+        scrubbed_snippets = [scrub_secrets(snippet, secrets) for snippet in snippets]
+        self._self_confession_fix_triggered = True
+        self._self_confession_fix_snippets.extend(scrubbed_snippets)
+
+        fix_budget = ScopedRequestBudget(
+            SELF_CONFESSION_FIX_MAX_REQUESTS,
+            scope="self-confession-fix",
+        )
+        uninstall = self.install_scoped_request_budget(fix_budget)
+        self._turn_self_confession_fix_budget = fix_budget
+        self._turn_self_confession_fix_uninstall = uninstall
+        self._turn_in_self_confession_fix = True
+        self._turn_self_confession_fix_requests = 0
+
+        return [
+            Message.user(
+                build_self_confession_fix_prompt(scrubbed_snippets),
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
         """Step 3 of ``_guardrail_continuations``: fresh-context Critic v4 check.
 
@@ -36919,18 +37052,24 @@ class Session:
         ``LoopConfig`` carries a single follow-up slot and the loop's
         per-producer charging is written against it (a batch holding any
         follow-up re-enters ONCE and charges the follow-up budget — see
-        ``_collect_yield_injections`` / the outer-loop tail), so all three
-        producers compose here instead of registering through a second seam
-        the charging rule does not know about. Order is stable — todos first,
-        then projects, then completion verification ONLY when both return ``[]``
-        — so a turn finishes its open todos and project syncs before the
-        fresh-context Critic v2 checks the final deliverables (hard 1/turn latch,
-        single ``AgentEndEvent``).
+        ``_collect_yield_injections`` / the outer-loop tail), so all producers
+        compose here instead of registering through a second seam the charging
+        rule does not know about. Order is stable — todos first, then projects,
+        then Step 2.5 warm self-confession auto-fix (0-cost local regex scan,
+        hard 1/turn latch), then Step 3 fresh-context completion verification
+        on the final draft (single ``AgentEndEvent``).
         """
+        if self._turn_in_self_confession_fix:
+            # Uninstall the Step 2.5 scoped budget and fold its request count
+            # before evaluating open todos, projects, or Step 3 Critic.
+            self._finalize_active_self_confession_fix()
         todos = await self._todo_continuation()
         projects = await self._project_continuation(allow_sync_fork=not todos)
         if todos or projects:
             return [*todos, *projects]
+        confession_fix = await self._self_confession_continuation()
+        if confession_fix:
+            return confession_fix
         return await self._completion_verification_continuation()
 
     # -- compaction ------------------------------------------------------------

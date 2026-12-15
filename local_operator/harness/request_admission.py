@@ -84,6 +84,12 @@ class ScopedRequestBudget:
                 "requests used): stop calling tools and concisely summarize your verified "
                 "findings and any targeted fixes for the listed unverified items."
             )
+        if self.scope.startswith("self-confession-fix"):
+            return (
+                f"Self-fix request budget reached ({self.used} of {self.max_requests} "
+                "requests used): stop calling tools and concisely summarize what you fixed "
+                "and verified."
+            )
         return (
             f"Subagent request budget reached ({self.used} of {self.max_requests} "
             "requests used): stop calling tools and return your final concise handoff "

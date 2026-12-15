@@ -922,17 +922,17 @@ SLEEP_POLL_WARNING = 4
 MAX_SLEEP_POLL_NUDGES = 2
 #: Step counts at which long autonomous turns receive a compact strategic
 #: checkpoint injection (appended as ``RENDERED_INJECTION_KEY`` user message;
-#: zero prefix wipe; zero fires on turns shorter than 80 steps).
-AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (80, 140)
+#: zero prefix wipe; zero fires on turns shorter than 65 steps).
+AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 120)
 #: Fraction of tool steps spent on GUI/browser driving at or above which an
 #: autonomous strategic checkpoint switches to a GUI-runaway pivot prompt.
 AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
-#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (42+/50).
+#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (28+/35).
 #: Fires at most once per run when ``config.autonomous_checkpoints`` is enabled
 #: and workspace/shell tools are available so click-heavy loops batch or pivot
-#: before burning 80 screenshots.
-AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 50
-AUTONOMOUS_GUI_EARLY_MIN_STEPS = 42
+#: before burning 65 screenshots.
+AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 35
+AUTONOMOUS_GUI_EARLY_MIN_STEPS = 28
 #: Lowercase workspace/shell tool names that make a GUI-to-shell pivot viable.
 _WORKSPACE_OR_SHELL_TOOL_NAMES = frozenset(
     {"bash", "shell", "eval", "read", "read_file", "write", "write_file", "edit", "edit_file"}
@@ -1071,7 +1071,7 @@ def autonomous_gui_early_checkpoint_prompt(
     *,
     gui_steps: int = AUTONOMOUS_GUI_EARLY_MIN_STEPS,
 ) -> str:
-    """Compact (~50-token) early GUI-runaway efficiency nudge injected at step 50."""
+    """Compact (~50-token) early GUI-runaway efficiency nudge injected at step 35."""
     return (
         f"GUI efficiency check (step {step}): {gui_steps}/{step} steps were GUI clicks. "
         "Batch predictable UI actions per call instead of single-clicking turn-by-turn, "

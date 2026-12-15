@@ -286,8 +286,8 @@ def test_inline_session_mention_syntax_pinned_in_sessions_arm(queued: str) -> No
 
 
 def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queued: str) -> None:
-    """Gen 11 PR 11-A: optional 6+-item ``todo`` activation and workspace-gated
-    candidate comparison / raw-source diff / visual inspection stay pinned while
+    """Gen 12 PR 12-A: optional 6+-item ``todo`` activation and lean workspace-gated
+    ``Inspect rendered visuals.`` stay pinned while
     ``no_workspace=True, has_todo=False`` (``automation_pipeline``) stays
     100% byte-identical."""
     import hashlib
@@ -296,9 +296,10 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
     assert "(never a solo turn)" in queued
     assert "for requests with 3+ distinct requirements" not in queued
     assert (
-        "On selection/optimization, compare all viable candidates before committing; "
-        "fully diff saved deliverables against raw sources; inspect rendered visuals."
+        "Claim success only when observable; otherwise state the uncertainty. "
+        "Inspect rendered visuals."
     ) in queued
+    assert "On selection/optimization, compare all viable candidates" not in queued
 
     no_ws = render_template(
         "system.md",
@@ -310,9 +311,9 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
             "no_ask": True,
         },
     )
+    assert "Inspect rendered visuals." not in no_ws
     assert "compare all viable candidates" not in no_ws
     assert "fully diff saved deliverables" not in no_ws
-    assert "inspect rendered visuals" not in no_ws
     assert "6+ items or long multi-stage work" not in no_ws
     assert (
         hashlib.sha256(no_ws.encode("utf-8")).hexdigest()
