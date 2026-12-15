@@ -959,6 +959,11 @@ _NON_GUI_DESKTOP_TOOL_NAMES = frozenset(
         "desktop_ui_tree",
     }
 )
+#: Lowercase non-GUI tool names (besides file readers and read-only desktop
+#: helpers) that can legitimately emit ``ImageContent`` blocks — notably
+#: ``eval`` cells calling inline ``show_image(...)`` — and must never increment
+#: ``gui_tool_steps`` or trigger GUI-runaway checkpoints.
+_NON_GUI_IMAGE_TOOL_NAMES = frozenset({"eval"})
 #: Exact lowercase tool names (after stripping any ``mcp__`` prefix) that drive
 #: a GUI or browser surface even when a call returns text rather than an image.
 _GUI_TOOL_EXACT_NAMES = frozenset({"browser", "computer", "gui_actions"})
@@ -988,7 +993,11 @@ def _is_gui_tool_name(name: str) -> bool:
 def _is_non_gui_image_tool(name: str) -> bool:
     """Return True for tools whose ``ImageContent`` output is not a GUI-driving screen frame."""
     lowered = _normalize_tool_name(name)
-    return lowered in _FILE_READ_TOOL_NAMES or lowered in _NON_GUI_DESKTOP_TOOL_NAMES
+    return (
+        lowered in _FILE_READ_TOOL_NAMES
+        or lowered in _NON_GUI_DESKTOP_TOOL_NAMES
+        or lowered in _NON_GUI_IMAGE_TOOL_NAMES
+    )
 
 
 def _is_gui_driving_visual_call(name: str) -> bool:
@@ -1018,10 +1027,12 @@ def _is_gui_tool_step(calls: Sequence[ToolCall], results: Sequence[ToolResult]) 
     ``desktop_actions``, ``mcp__desktop_actions``, or ``browser``) or whose
     non-excluded result carries an ``ImageContent`` block (e.g. screenshots
     returned by any third-party GUI MCP server). File-read tools (``read``,
-    ``read_file``) and read-only desktop helpers (``desktop_inspect_region``,
-    ``desktop_ui_tree``, ``desktop_start_service``, ``desktop_ask_user``) are
-    excluded from the ``ImageContent`` fallback so reading PNGs / contact sheets
-    or inspecting screen regions never increments ``gui_tool_steps``.
+    ``read_file``), read-only desktop helpers (``desktop_inspect_region``,
+    ``desktop_ui_tree``, ``desktop_start_service``, ``desktop_ask_user``), and
+    ``eval`` (which returns inline plots/images via ``show_image(...)``) are
+    excluded from the ``ImageContent`` fallback so reading PNGs / contact
+    sheets, inspecting screen regions, or plotting inside ``eval`` never
+    increments ``gui_tool_steps``.
     """
     if any(_is_gui_tool_name(call.name) for call in calls):
         return True
