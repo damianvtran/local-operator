@@ -644,7 +644,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # The alternative was the eval DESCRIPTION, which every session pays for on
     # every request; this is read only by a session about to run a sequence.
     # 3,142 chars of 8,192.
-    "eval": 763,
+    # 763 -> 768 (+5, Gen 14 PR #5319 `show_image`): updated the wire eval
+    # description to document `show_image(source, caption='')` while shrinking
+    # total wire chars (-13 chars).
+    "eval": 768,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured
