@@ -699,3 +699,239 @@ def test_image_sink_enforces_ipc_budget_under_half_protocol_frame_limit() -> Non
     serialized = json.dumps(sink.finish()).encode("utf-8")
     assert accepted_count >= 3
     assert len(serialized) <= eval_tool._PROTOCOL_FRAME_LIMIT // 2
+
+
+# ---------------------------------------------------------------------------
+# CapturedFrame wire provenance, compaction/pruning, and session elision
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_show_image_stamps_captured_frame_provenance_and_bounds_long_call_ids(
+    context: ToolContext, tmp_path: Path
+) -> None:
+    """Every eval show_image ImageContent carries 0-based CapturedFrame wire provenance."""
+    from local_operator.harness.types import CapturedFrame
+
+    png_a = _make_png_bytes(200, 120, (10, 90, 200))
+    png_b = _make_png_bytes(200, 120, (200, 90, 10))
+    b64_a = base64.b64encode(png_a).decode("ascii")
+    b64_b = base64.b64encode(png_b).decode("ascii")
+
+    code = (
+        "import base64\n"
+        f"show_image(base64.b64decode({b64_a!r}), 'first')\n"
+        f"show_image(base64.b64decode({b64_b!r}), 'second')\n"
+    )
+    tool = eval_tool.build_eval_tool()
+    assert tool.execute is not None
+    result = await tool.execute("tc-eval-42", {"code": code}, None, None, context)
+    assert result.is_error is False, result.text
+
+    images = _image_blocks(result)
+    assert len(images) == 2
+    assert images[0].captured_frame == CapturedFrame(
+        producer_scope="builtin:eval",
+        stream_id="show_image:0",
+        revision_id="tc-eval-42:0",
+    )
+    assert images[1].captured_frame == CapturedFrame(
+        producer_scope="builtin:eval",
+        stream_id="show_image:1",
+        revision_id="tc-eval-42:1",
+    )
+
+    # Overlong provider tool_call_id (>256 chars) hashes cleanly inside the 256-char bound.
+    long_id = "call_" + ("x" * 300)
+    long_result = await tool.execute(
+        long_id,
+        {"code": f"import base64\nshow_image(base64.b64decode({b64_a!r}), 'long')"},
+        None,
+        None,
+        context,
+    )
+    assert long_result.is_error is False, long_result.text
+    long_imgs = _image_blocks(long_result)
+    assert len(long_imgs) == 1
+    assert long_imgs[0].captured_frame is not None
+    assert long_imgs[0].captured_frame.producer_scope == "builtin:eval"
+    assert long_imgs[0].captured_frame.stream_id == "show_image:0"
+    assert long_imgs[0].captured_frame.revision_id.endswith(":0")
+    assert len(long_imgs[0].captured_frame.revision_id) <= 256
+
+
+@pytest.mark.asyncio
+async def test_eval_captured_frame_participates_in_pruning_downscaling_and_session_elision(
+    context: ToolContext, tmp_path: Path
+) -> None:
+    """Superseded eval show_image frames downscale/prune while latest renders stay crisp,
+    and session wire elision never collides siblings inside the same cell."""
+    from local_operator.compaction.pruning import (
+        estimate_wire_bytes,
+        fit_frames_to_wire_budget,
+        partition_captures,
+        prune_stale_frames_in_place,
+    )
+    from local_operator.harness.types import Message
+    from local_operator.session.session import Session
+
+    tool = eval_tool.build_eval_tool()
+    assert tool.execute is not None
+
+    # Generate 4 distinct photographic frames (1024x768) across 4 separate eval cells.
+    cell_results: list[ToolResult] = []
+    for idx in range(4):
+        img = Image.new("RGB", (1024, 768))
+        px = img.load()
+        assert px is not None
+        seed = (idx + 1) * 17
+        for y in range(768):
+            for x in range(1024):
+                px[x, y] = (
+                    ((x * 3 + seed) * (y + 1)) % 256,
+                    ((y * 5 + seed * 3) ^ x) % 256,
+                    ((x + y) * 7 + seed * 11) % 256,
+                )
+        p = tmp_path / f"render_{idx}.png"
+        img.save(p, format="PNG")
+        res = await tool.execute(
+            f"tc-cell-{idx}",
+            {"code": f"show_image({str(p)!r}, 'render {idx}', max_edge=1024)"},
+            None,
+            None,
+            context,
+        )
+        assert res.is_error is False, res.text
+        cell_results.append(res)
+
+    user_upload_png = _make_png_bytes(320, 200, (120, 30, 180))
+    user_upload = ImageContent(
+        data=base64.b64encode(user_upload_png).decode("ascii"),
+        mime_type="image/png",
+    )
+
+    messages: list[Message] = [
+        Message(id="u0", role="user", content=[TextContent(text="inspect"), user_upload]),
+    ]
+    for idx, res in enumerate(cell_results):
+        messages.append(Message(id=f"a{idx}", role="assistant", content=[TextContent(text="run")]))
+        messages.append(
+            Message(
+                id=f"t{idx}",
+                role="tool",
+                tool_call_id=res.tool_call_id,
+                tool_name="eval",
+                content=list(res.content),
+            )
+        )
+
+    # 1. partition_captures marks the 3 older eval show_image:0 frames reclaimable while
+    #    protecting the user upload and the latest eval show_image:0 render.
+    part = partition_captures(messages)
+    assert len(part.reclaimable) == 3
+    assert all(
+        c.producer_scope == "builtin:eval" and c.stream_id == "show_image:0"
+        for c in part.reclaimable
+    )
+    assert (0, 1) in part.protected  # user upload
+    assert (len(messages) - 1, 1) in part.protected  # latest eval render
+
+    # 2. fit_frames_to_wire_budget downscales older eval renders while keeping the latest crisp!
+    total_bytes = estimate_wire_bytes(messages)
+    tight_budget = max(1, int(total_bytes * 0.6))
+    fitted, downscaled, _dropped, _rung = fit_frames_to_wire_budget(
+        messages, budget=tight_budget, keep_recent_frames=1
+    )
+    assert downscaled >= 1
+    assert estimate_wire_bytes(fitted) < total_bytes
+    latest_before = [b for b in messages[-1].content if isinstance(b, ImageContent)][0]
+    latest_after = [b for b in fitted[-1].content if isinstance(b, ImageContent)][0]
+    assert latest_after.data == latest_before.data  # newest eval render stays crisp!
+    assert _decoded_dimensions(latest_after) == _decoded_dimensions(latest_before)
+
+    # 3. prune_stale_frames_in_place reclaims superseded eval frames while keeping
+    #    the newest render and the user upload intact.
+    pruned_msgs = [m.model_copy(deep=True) for m in messages]
+    pruned_count = prune_stale_frames_in_place(
+        pruned_msgs,
+        now_ms=1_000_000,
+        last_activity_ms=0,
+        keep_recent_frames=1,
+        flush=True,
+    )
+    assert pruned_count >= 1
+    assert any(isinstance(b, ImageContent) for b in pruned_msgs[0].content)  # user upload kept
+    assert any(isinstance(b, ImageContent) for b in pruned_msgs[-1].content)  # latest render kept
+
+    # 4. Session._wire_image_stream & _elide_duplicate_captured_frames:
+    #    - Identical images in ONE cell (show_image:0 vs show_image:1) NEVER elide each other.
+    #    - Consecutive cells emitting the exact same image at show_image:0 elide the duplicate.
+    dup_png = _make_png_bytes(160, 100, (44, 88, 132))
+    dup_b64 = base64.b64encode(dup_png).decode("ascii")
+    same_cell = await tool.execute(
+        "tc-dup-1",
+        {
+            "code": (
+                "import base64\n"
+                f"raw = base64.b64decode({dup_b64!r})\n"
+                "show_image(raw, 'slot 0')\n"
+                "show_image(raw, 'slot 1')\n"
+            )
+        },
+        None,
+        None,
+        context,
+    )
+    next_cell = await tool.execute(
+        "tc-dup-2",
+        {
+            "code": (
+                "import base64\n"
+                f"raw = base64.b64decode({dup_b64!r})\n"
+                "show_image(raw, 'slot 0 repeat')\n"
+            )
+        },
+        None,
+        None,
+        context,
+    )
+    msg_a = Message(
+        id="t-dup-1",
+        role="tool",
+        tool_call_id="tc-dup-1",
+        tool_name="eval",
+        content=list(same_cell.content),
+    )
+    msg_b = Message(
+        id="t-dup-2",
+        role="tool",
+        tool_call_id="tc-dup-2",
+        tool_name="eval",
+        content=list(next_cell.content),
+    )
+    slot0_blk = _image_blocks(same_cell)[0]
+    slot1_blk = _image_blocks(same_cell)[1]
+    assert Session._wire_image_stream(msg_a, slot0_blk, pos=1) == (
+        "builtin:eval",
+        "show_image:0",
+        True,
+    )
+    assert Session._wire_image_stream(msg_a, slot1_blk, pos=2) == (
+        "builtin:eval",
+        "show_image:1",
+        True,
+    )
+
+    dummy_session = Session.__new__(Session)
+    dummy_session._duplicate_frame_wire_elisions = {}
+    wire = dummy_session._elide_duplicate_captured_frames(
+        [
+            Message(id="a-prev", role="assistant", content=[TextContent(text="inspect")]),
+            msg_a,
+            msg_b,
+        ]
+    )
+    # Both siblings in msg_a keep their pixels; duplicate show_image:0 in msg_b elides on wire.
+    assert len([b for b in wire[1].content if isinstance(b, ImageContent)]) == 2
+    assert len([b for b in wire[2].content if isinstance(b, ImageContent)]) == 0
+    assert "unchanged" in wire[2].text.lower()

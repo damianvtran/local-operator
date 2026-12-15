@@ -34,6 +34,7 @@ import io
 import posixpath
 import re
 import shutil
+import stat
 import tempfile
 import zipfile
 from collections.abc import Callable, Sequence
@@ -59,6 +60,9 @@ from local_operator.harness.verifier_preview import (
     DEFAULT_MAX_PREVIEW_PAGES,
     MAX_FULL_RES_PREVIEW_PAGES,
     PreviewRenderResult,
+    _find_soffice,
+    _isolated_render_env,
+    _run_isolated_subprocess,
     render_deliverable_preview,
 )
 from local_operator.imaging import IMAGE_SCREEN_MAX_EDGE, bound_image_for_model
@@ -88,15 +92,42 @@ PDF_SCAN_PAGE_MIN_NON_WS_CHARS = 40
 PDF_SCAN_TOTAL_MIN_NON_WS_CHARS = 120
 PDF_SCAN_SPARSE_PAGE_RATIO = 0.5
 
-#: Per-format visual render timeouts (seconds).
+#: Per-format visual render and legacy conversion timeouts (seconds).
 PDF_VISUAL_TIMEOUT_S = 15.0
 OFFICE_VISUAL_TIMEOUT_S = 20.0
+LEGACY_OLE2_CONVERT_TIMEOUT_S = 15.0
 VIDEO_VISUAL_TIMEOUT_S = 20.0
 IMAGE_VISUAL_TIMEOUT_S = 15.0
+
+#: Leading window inspected for content-first magic-byte sniffing (1 KiB per PDF spec §7.5.2).
+_MAGIC_SNIFF_BYTES = 1024
+#: Standard Microsoft Compound File Binary (OLE2) magic signature.
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+#: Matches a real PDF version header (e.g. ``%PDF-1.4`` or ``%PDF-2.0``).
+_PDF_VERSION_MAGIC_RE = re.compile(rb"%PDF-\d+\.\d")
 
 #: Existing native raster extensions kept 100% byte-identical on builtin ``read``.
 _PASSTHROUGH_RASTER_EXTS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif"}
+)
+#: Generic archive / package / non-OOXML container extensions explicitly bypassed so
+#: content-first ZIP sniffing never hijacks archives or non-OOXML containers.
+_NON_DOC_ARCHIVE_EXTS: frozenset[str] = frozenset(
+    {
+        ".zip",
+        ".whl",
+        ".jar",
+        ".egg",
+        ".apk",
+        ".epub",
+        ".ipa",
+        ".nupkg",
+        ".crx",
+        ".xpi",
+        ".odt",
+        ".ods",
+        ".odp",
+    }
 )
 _VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"})
 _OOXML_EXT_TO_KIND: dict[str, Literal["xlsx", "pptx", "docx"]] = {
@@ -105,23 +136,102 @@ _OOXML_EXT_TO_KIND: dict[str, Literal["xlsx", "pptx", "docx"]] = {
     ".pptx": "pptx",
     ".docx": "docx",
 }
+_LEGACY_OLE2_EXT_TO_KIND: dict[str, Literal["ole_doc", "ole_xls", "ole_ppt"]] = {
+    ".doc": "ole_doc",
+    ".xls": "ole_xls",
+    ".ppt": "ole_ppt",
+}
 
 #: Range grammar: ``'start-end'``, ``'start-'``, or bare ``'start'``.
 _RICH_RANGE_RE = re.compile(r"^(\d+)(?:\s*(-\s*(\d+)?))?$")
 
-RichKind = Literal["pdf", "xlsx", "pptx", "docx", "video", "ics", "svg", "bmp"]
-
-
-#: Extensions eligible for rich-document dispatch (checked before any I/O so
-#: ordinary text/code/raster reads pay zero extra stat/open syscalls).
-_CANDIDATE_RICH_EXTS: frozenset[str] = (
-    frozenset({".pdf", ".ics", ".svg", ".bmp"}) | _VIDEO_EXTS | frozenset(_OOXML_EXT_TO_KIND)
-)
+RichKind = Literal[
+    "pdf",
+    "xlsx",
+    "pptx",
+    "docx",
+    "ole_doc",
+    "ole_xls",
+    "ole_ppt",
+    "video",
+    "ics",
+    "svg",
+    "bmp",
+]
 
 
 # ---------------------------------------------------------------------------
 # Candidate sniffing & classification
 # ---------------------------------------------------------------------------
+
+
+def _is_valid_utf8_prefix(data: bytes) -> bool:
+    """Return True if ``data`` decodes as UTF-8, allowing up to 3 trailing cut bytes."""
+    for trim in range(min(4, len(data) + 1)):
+        chunk = data if trim == 0 else data[:-trim]
+        try:
+            chunk.decode("utf-8")
+            return True
+        except UnicodeDecodeError:
+            continue
+    return False
+
+
+def _has_pdf_magic(head: bytes, *, is_pdf_ext: bool) -> bool:
+    """Detect ``%PDF-`` within the first 1 KiB without misclassifying UTF-8 source text.
+
+    A genuine PDF starts with ``%PDF-`` or carries ``%PDF-x.y`` within the first
+    1024 bytes after a BOM, whitespace/NUL padding, HP PJL / binary preamble, or
+    followed by the standard non-UTF-8 PDF binary header comment. UTF-8 code or
+    docs mentioning ``"%PDF-1.4"`` mid-file are rejected unless the suffix is
+    explicitly ``.pdf``.
+    """
+    if head.startswith(b"%PDF-"):
+        return True
+    pdf_window = head[:_MAGIC_SNIFF_BYTES]
+    match = _PDF_VERSION_MAGIC_RE.search(pdf_window)
+    if match is None:
+        return False
+    if is_pdf_ext:
+        return True
+    prefix = pdf_window[: match.start()]
+    if prefix.startswith(b"\xef\xbb\xbf"):
+        prefix = prefix[3:]
+    if all(b in b" \t\r\n\x00" for b in prefix):
+        return True
+    if prefix.startswith(b"\x1b%-12345X") or any(
+        b == 0 or (b < 0x20 and b not in (9, 10, 13)) for b in prefix
+    ):
+        return True
+    return not _is_valid_utf8_prefix(pdf_window)
+
+
+def _sniff_ooxml_kind(
+    path: Path,
+    *,
+    fallback_kind: Literal["xlsx", "pptx", "docx"] | None,
+    file_size: int,
+) -> Literal["xlsx", "pptx", "docx"] | None:
+    """Inspect a ``PK\\x03\\x04`` ZIP central directory for OOXML document parts."""
+    if file_size > MAX_RICH_DOC_BYTES:
+        return fallback_kind
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > OOXML_MAX_ENTRIES:
+                # Let OOXML reader emit the explicit ZIP-bomb error for Office files,
+                # while leaving huge generic non-Office ZIPs untouched.
+                return fallback_kind
+            names = {posixpath.normpath(info.filename.lstrip("/")).lower() for info in infos}
+            if "xl/workbook.xml" in names:
+                return "xlsx"
+            if "ppt/presentation.xml" in names:
+                return "pptx"
+            if "word/document.xml" in names:
+                return "docx"
+    except (zipfile.BadZipFile, OSError):
+        return fallback_kind
+    return None
 
 
 def _detect_rich_kind(
@@ -133,15 +243,20 @@ def _detect_rich_kind(
 ) -> RichKind | None:
     """Classify whether ``path`` should dispatch to rich-document reading.
 
-    Gates on extension before performing any filesystem I/O so standard text
-    (including streamed ranged reads) and raster image reads
-    (``.png``/``.jpg``/``.gif``/``.webp``/``.heic``) incur zero extra syscalls
-    and stay byte-identical. Plain-text ``.svg`` (``visual=False``), non-visual
-    ``.bmp`` (``visual=False``), and ``raw=True`` / ranged ``.ics`` also fall
-    through untouched.
+    Uses content-first magic-byte sniffing for PDFs (``%PDF-`` within the first
+    1 KiB) and OOXML documents (``PK\\x03\\x04`` containing ``xl/workbook.xml``,
+    ``ppt/presentation.xml``, or ``word/document.xml``) regardless of filename
+    extension, plus legacy OLE2 binary ``.doc``/``.xls``/``.ppt`` detection.
+
+    Raster images (``.png``/``.jpg``/``.gif``/``.webp``/``.heic``), generic
+    archive/package suffixes (``.zip``/``.whl``/``.jar``/``.egg``/``.apk``/
+    ``.epub``/``.ipa``/``.nupkg``), plain-text ``.svg`` (``visual=False``),
+    non-visual ``.bmp`` (``visual=False``), and ``raw=True`` / ranged ``.ics``
+    bypass immediately with zero filesystem I/O so existing paths stay
+    byte-identical. All other files perform at most a single bounded header read.
     """
     suffix = path.suffix.lower()
-    if suffix in _PASSTHROUGH_RASTER_EXTS or suffix not in _CANDIDATE_RICH_EXTS:
+    if suffix in _PASSTHROUGH_RASTER_EXTS or suffix in _NON_DOC_ARCHIVE_EXTS:
         return None
     if suffix == ".svg":
         return "svg" if visual else None
@@ -149,58 +264,41 @@ def _detect_rich_kind(
         return "bmp" if visual else None
     if suffix in _VIDEO_EXTS:
         return "video"
+    if suffix == ".ics" and (raw or range_spec):
+        return None
 
     try:
         st = path.stat()
     except OSError:
         return None
-    if st.st_size <= 0:
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
         return None
 
-    if suffix == ".ics":
-        if raw or range_spec:
-            return None
-        try:
-            with open(path, "rb") as handle:
-                head = handle.read(4096)
-        except OSError:
-            return None
-        if b"begin:vcalendar" in head.lower():
-            return "ics"
-        return None
-
+    sniff_size = 4096 if suffix == ".ics" else _MAGIC_SNIFF_BYTES
     try:
         with open(path, "rb") as handle:
-            head = handle.read(16)
+            head = handle.read(sniff_size)
     except OSError:
         return None
 
-    # PDF magic sniff (%PDF-).
-    if suffix == ".pdf":
-        if head.startswith(b"%PDF-"):
-            return "pdf"
-        return None
+    if suffix == ".ics" and b"begin:vcalendar" in head.lower():
+        return "ics"
 
-    # OOXML ZIP sniff (PK\x03\x04 + required part).
-    ooxml_kind = _OOXML_EXT_TO_KIND.get(suffix)
-    if ooxml_kind is not None and head.startswith(b"PK\x03\x04"):
-        if st.st_size > MAX_RICH_DOC_BYTES:
-            return ooxml_kind
-        try:
-            with zipfile.ZipFile(path, "r") as zf:
-                infos = zf.infolist()
-                if len(infos) > OOXML_MAX_ENTRIES:
-                    # Let OOXML reader emit the explicit ZIP-bomb error for Office files.
-                    return ooxml_kind
-                names = {posixpath.normpath(info.filename.lstrip("/")).lower() for info in infos}
-                if ooxml_kind == "xlsx" and "xl/workbook.xml" in names:
-                    return "xlsx"
-                if ooxml_kind == "pptx" and "ppt/presentation.xml" in names:
-                    return "pptx"
-                if ooxml_kind == "docx" and "word/document.xml" in names:
-                    return "docx"
-        except (zipfile.BadZipFile, OSError):
-            return ooxml_kind
+    # Content-first PDF magic sniff (%PDF- within first 1 KiB, regardless of extension).
+    if _has_pdf_magic(head, is_pdf_ext=(suffix == ".pdf")):
+        return "pdf"
+
+    # Content-first OOXML ZIP sniff (PK\x03\x04 + required part, regardless of extension).
+    if head.startswith(b"PK\x03\x04"):
+        return _sniff_ooxml_kind(
+            path,
+            fallback_kind=_OOXML_EXT_TO_KIND.get(suffix),
+            file_size=st.st_size,
+        )
+
+    # Legacy OLE2 binary Office (.doc / .xls / .ppt).
+    if head.startswith(_OLE2_MAGIC):
+        return _LEGACY_OLE2_EXT_TO_KIND.get(suffix)
 
     return None
 
@@ -311,15 +409,24 @@ def _finalize_preview_images(
     return finalized
 
 
-def _render_office_preview_safe(
+def _render_preview_with_canonical_suffix(
     path: Path,
     *,
+    canonical_suffix: str,
     pages: Sequence[int] | Literal["all"] | None,
     timeout_s: float,
     max_edge: int = IMAGE_SCREEN_MAX_EDGE,
 ) -> PreviewRenderResult:
-    """Delegate to ``render_deliverable_preview``, staging ``.xlsm`` as ``.xlsx`` if needed."""
-    if path.suffix.lower() != ".xlsm":
+    """Delegate to ``render_deliverable_preview``, staging with ``canonical_suffix`` if needed.
+
+    Content-first sniffing can dispatch extensionless or misnamed documents (such
+    as an OOXML ``.docx`` named ``meetings.doc``, an ``.xlsm`` macro workbook,
+    or a PDF saved without ``.pdf``). ``verifier_preview`` routes by filename
+    extension, so copying read-only into a private tempdir with the canonical
+    extension ensures LibreOffice / ``pdftoppm`` use the right filter without
+    touching the workspace.
+    """
+    if path.suffix.lower() == canonical_suffix:
         return render_deliverable_preview(
             path,
             pages=pages,
@@ -327,10 +434,9 @@ def _render_office_preview_safe(
             timeout_s=timeout_s,
             max_edge=max_edge,
         )
-    # ``verifier_preview.OFFICE_EXTENSIONS`` lists ``.xlsx`` but not ``.xlsm``; copying
-    # read-only into a private tempdir as ``.xlsx`` lets headless soffice render it safely.
-    with tempfile.TemporaryDirectory(prefix="lop-rich-xlsm-") as tmp_dir:
-        staged = Path(tmp_dir) / f"{path.stem}.xlsx"
+    with tempfile.TemporaryDirectory(prefix="lop-rich-stage-") as tmp_dir:
+        stem = path.stem or "document"
+        staged = Path(tmp_dir) / f"{stem}{canonical_suffix}"
         shutil.copyfile(path, staged)
         return render_deliverable_preview(
             staged,
@@ -339,6 +445,24 @@ def _render_office_preview_safe(
             timeout_s=timeout_s,
             max_edge=max_edge,
         )
+
+
+def _render_office_preview_safe(
+    path: Path,
+    *,
+    pages: Sequence[int] | Literal["all"] | None,
+    timeout_s: float,
+    max_edge: int = IMAGE_SCREEN_MAX_EDGE,
+    canonical_suffix: str = ".xlsx",
+) -> PreviewRenderResult:
+    """Delegate Office visual rendering, staging misnamed/``.xlsm`` files cleanly."""
+    return _render_preview_with_canonical_suffix(
+        path,
+        canonical_suffix=canonical_suffix,
+        pages=pages,
+        timeout_s=timeout_s,
+        max_edge=max_edge,
+    )
 
 
 def _format_findings_banner(
@@ -601,10 +725,10 @@ def _read_pdf(
 
     if should_render:
         render_pages = page_numbers[:DEFAULT_MAX_PREVIEW_PAGES]
-        preview = render_deliverable_preview(
+        preview = _render_preview_with_canonical_suffix(
             path,
+            canonical_suffix=".pdf",
             pages=render_pages,
-            max_pages=DEFAULT_MAX_PREVIEW_PAGES,
             timeout_s=PDF_VISUAL_TIMEOUT_S,
             max_edge=IMAGE_SCREEN_MAX_EDGE,
         )
@@ -760,6 +884,7 @@ def _read_xlsx(
             pages=visual_pages,
             timeout_s=OFFICE_VISUAL_TIMEOUT_S,
             max_edge=IMAGE_SCREEN_MAX_EDGE,
+            canonical_suffix=".xlsx",
         )
         finalized = (
             _finalize_preview_images(preview.images, max_edge=IMAGE_SCREEN_MAX_EDGE)
@@ -932,6 +1057,7 @@ def _read_pptx(
             pages=render_slide_nums,
             timeout_s=OFFICE_VISUAL_TIMEOUT_S,
             max_edge=IMAGE_SCREEN_MAX_EDGE,
+            canonical_suffix=".pptx",
         )
         if preview.ok:
             finalized_images = _finalize_preview_images(
@@ -1055,6 +1181,7 @@ def _read_docx(
             pages=visual_pages,
             timeout_s=OFFICE_VISUAL_TIMEOUT_S,
             max_edge=IMAGE_SCREEN_MAX_EDGE,
+            canonical_suffix=".docx",
         )
         finalized = (
             _finalize_preview_images(preview.images, max_edge=IMAGE_SCREEN_MAX_EDGE)
@@ -1422,6 +1549,255 @@ def _read_visual_image_format(
     )
 
 
+def _read_legacy_ole2(
+    tool_call_id: str,
+    path: Path,
+    *,
+    kind: Literal["ole_doc", "ole_xls", "ole_ppt"],
+    range_spec: str | None,
+    visual: bool,
+    display: str,
+    suffix: str,
+    redact: Callable[[str], str] | None,
+) -> ToolResult:
+    """Read legacy binary OLE2 Office files (``.doc``/``.xls``/``.ppt``) in isolation.
+
+    Prefers fast ``antiword`` for non-visual ``.doc`` text extraction when
+    installed on ``PATH``, and otherwise converts inside a private
+    ``TemporaryDirectory`` using isolated-profile headless ``soffice`` with
+    process-group reaping before delegating to the native OOXML reader.
+    Degrades cleanly to a clear binary-format message if neither tool is present.
+    """
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return _rich_result(
+            tool_call_id,
+            f"Cannot read legacy Office file {display}: {exc}",
+            path=path,
+            range_key="error",
+            suffix=suffix,
+            is_error=True,
+            redact=redact,
+        )
+    if st.st_size > MAX_RICH_DOC_BYTES:
+        return _size_limit_error(
+            tool_call_id,
+            path,
+            size=st.st_size,
+            limit=MAX_RICH_DOC_BYTES,
+            suffix=suffix,
+            redact=redact,
+        )
+
+    ole_meta: dict[
+        Literal["ole_doc", "ole_xls", "ole_ppt"],
+        tuple[str, str, Callable[..., ToolResult]],
+    ] = {
+        "ole_doc": ("docx", "Word document", _read_docx),
+        "ole_xls": ("xlsx", "Excel workbook", _read_xlsx),
+        "ole_ppt": ("pptx", "PowerPoint presentation", _read_pptx),
+    }
+    target_ext, format_label, delegate_reader = ole_meta[kind]
+
+    antiword_error: str | None = None
+    if kind == "ole_doc" and not visual:
+        # Validate range syntax upfront so malformed ranges always fail consistently.
+        parsed_range = (
+            _parse_rich_range(range_spec, bare_is_single=False) if range_spec is not None else None
+        )
+        antiword = shutil.which("antiword")
+        if antiword:
+            try:
+                with tempfile.TemporaryDirectory(prefix="lop-rich-ole2-") as tmp_dir:
+                    tmp_root = Path(tmp_dir)
+                    staged = tmp_root / f"input{suffix}"
+                    shutil.copyfile(path, staged)
+                    env = _isolated_render_env(tmp_root)
+                    rc, out_bytes, err_bytes, timed_out = _run_isolated_subprocess(
+                        [antiword, "-w", "0", str(staged)],
+                        cwd=tmp_root,
+                        env=env,
+                        timeout_s=LEGACY_OLE2_CONVERT_TIMEOUT_S,
+                    )
+            except OSError as exc:
+                rc, out_bytes, err_bytes, timed_out = -1, b"", str(exc).encode("utf-8"), False
+            if not timed_out and rc == 0:
+                decoded = out_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                blocks = [b.strip() for b in re.split(r"\n\s*\n", decoded) if b.strip()]
+                total_blocks = len(blocks)
+                if parsed_range is not None:
+                    start, parsed_end = parsed_range
+                    end = (
+                        min(total_blocks, parsed_end)
+                        if parsed_end is not None
+                        else min(total_blocks, start + DEFAULT_DOCX_WINDOW_BLOCKS - 1)
+                    )
+                else:
+                    start = 1
+                    end = min(total_blocks, DEFAULT_DOCX_WINDOW_BLOCKS)
+                if total_blocks > 0 and start > total_blocks:
+                    return _rich_result(
+                        tool_call_id,
+                        (
+                            f"(block range {range_spec} is beyond end of document {display} "
+                            f"({total_blocks} blocks))"
+                        ),
+                        path=path,
+                        range_key=f"blocks:{range_spec}",
+                        suffix=suffix,
+                        useless=True,
+                        redact=redact,
+                    )
+                parts: list[str] = [
+                    f"=== Document: {display} (legacy {suffix} via antiword; "
+                    f"{total_blocks} block(s)) ==="
+                ]
+                for idx in range(start, end + 1):
+                    parts.append(f"[{idx}] {blocks[idx - 1]}")
+                if total_blocks == 0:
+                    parts.append("(no extractable text)")  # i18n: ignore model-facing prompt
+                footer = ""
+                if end < total_blocks:
+                    next_start = end + 1
+                    next_end = min(total_blocks, next_start + DEFAULT_DOCX_WINDOW_BLOCKS - 1)
+                    footer = (
+                        f"blocks {next_start}-{total_blocks} not shown; continue with "
+                        f'read(path="{display}", range="{next_start}-{next_end}")'
+                    )
+                    parts.append(f"[{footer}]")
+                return _rich_result(
+                    tool_call_id,
+                    "\n\n".join(parts),
+                    path=path,
+                    range_key=f"blocks:{start}-{end}",
+                    suffix=suffix,
+                    redact=redact,
+                    footer=footer,
+                )
+            if timed_out:
+                antiword_error = f"antiword timed out after {LEGACY_OLE2_CONVERT_TIMEOUT_S:.1f}s"
+            else:
+                detail = err_bytes.decode("utf-8", errors="replace").strip()[:200]
+                antiword_error = f"antiword failed (exit {rc}): {detail or 'no output'}"
+
+    soffice = _find_soffice()
+    if soffice is not None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="lop-rich-ole2-") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                staged = tmp_root / f"input{suffix}"
+                shutil.copyfile(path, staged)
+                profile_dir = tmp_root / "lo_profile"
+                profile_dir.mkdir(exist_ok=True)
+                env = _isolated_render_env(tmp_root)
+                argv = [
+                    soffice,
+                    "--headless",
+                    "--nologo",
+                    "--nodefault",
+                    "--nofirststartwizard",
+                    "--norestore",
+                    f"-env:UserInstallation={profile_dir.resolve().as_uri()}",
+                    "--convert-to",
+                    target_ext,
+                    "--outdir",
+                    str(tmp_root),
+                    str(staged),
+                ]
+                rc, _out, err_bytes, timed_out = _run_isolated_subprocess(
+                    argv,
+                    cwd=tmp_root,
+                    env=env,
+                    timeout_s=LEGACY_OLE2_CONVERT_TIMEOUT_S,
+                )
+                if timed_out:
+                    return _rich_result(
+                        tool_call_id,
+                        (
+                            f"Timed out converting legacy binary {format_label} {display} "
+                            f"to .{target_ext} with LibreOffice "
+                            f"({LEGACY_OLE2_CONVERT_TIMEOUT_S:.1f}s)."
+                        ),
+                        path=path,
+                        range_key="error",
+                        suffix=suffix,
+                        is_error=True,
+                        redact=redact,
+                    )
+                expected = tmp_root / f"input.{target_ext}"
+                if rc == 0 and expected.is_file():
+                    converted: Path | None = expected
+                elif rc == 0:
+                    matches = sorted(tmp_root.glob(f"*.{target_ext}"))
+                    converted = matches[0] if matches else None
+                else:
+                    converted = None
+                if converted is not None:
+                    delegated = delegate_reader(
+                        tool_call_id,
+                        converted,
+                        range_spec=range_spec,
+                        visual=visual,
+                        display=display,
+                        suffix=suffix,
+                        redact=redact,
+                    )
+                    if delegated.details is not None:
+                        delegated.details["path"] = str(path)
+                    return delegated
+                detail = err_bytes.decode("utf-8", errors="replace").strip()[:240]
+                return _rich_result(
+                    tool_call_id,
+                    (
+                        f"Failed to convert legacy binary {format_label} {display} to "
+                        f".{target_ext} via LibreOffice (exit {rc}): "
+                        f"{detail or 'no converted file produced'}."
+                    ),
+                    path=path,
+                    range_key="error",
+                    suffix=suffix,
+                    is_error=True,
+                    redact=redact,
+                )
+        except OSError as exc:
+            return _rich_result(
+                tool_call_id,
+                (
+                    f"Failed to convert legacy binary {format_label} {display} to "
+                    f".{target_ext} via LibreOffice: {exc}."
+                ),
+                path=path,
+                range_key="error",
+                suffix=suffix,
+                is_error=True,
+                redact=redact,
+            )
+
+    if kind == "ole_doc":
+        extra = f" ({antiword_error})" if antiword_error else ""
+        msg = (
+            f"Legacy binary OLE2 {format_label} ({display}) is not readable directly{extra}: "
+            "neither 'antiword' nor LibreOffice ('soffice') is available on PATH. "
+            f"Install 'antiword' or LibreOffice, or convert the file to .{target_ext}."
+        )
+    else:
+        msg = (
+            f"Legacy binary OLE2 {format_label} ({display}) is not readable directly: "
+            "LibreOffice ('soffice') is not available on PATH. "
+            f"Install LibreOffice or convert the file to .{target_ext}."
+        )
+    return _rich_result(
+        tool_call_id,
+        msg,
+        path=path,
+        range_key="error",
+        suffix=suffix,
+        is_error=True,
+        redact=redact,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
@@ -1484,6 +1860,17 @@ def read_rich_document(
         return _read_docx(
             tool_call_id,
             path,
+            range_spec=range_spec,
+            visual=visual,
+            display=display,
+            suffix=suffix,
+            redact=redact,
+        )
+    if kind in ("ole_doc", "ole_xls", "ole_ppt"):
+        return _read_legacy_ole2(
+            tool_call_id,
+            path,
+            kind=kind,
             range_spec=range_spec,
             visual=visual,
             display=display,

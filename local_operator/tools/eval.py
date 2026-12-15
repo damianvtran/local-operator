@@ -75,6 +75,7 @@ from local_operator.harness.types import (
     AbortSignal,
     AgentTool,
     AgentToolUpdate,
+    CapturedFrame,
     Content,
     ImageContent,
     TextContent,
@@ -1849,7 +1850,10 @@ def _tool_failures_notice(failures: list[dict[str, Any]], total: int) -> str:
 
 
 def _process_eval_images(
-    raw_images: list[Any] | None, context: ToolContext | None
+    raw_images: list[Any] | None,
+    context: ToolContext | None,
+    *,
+    tool_call_id: str = "",
 ) -> tuple[list[ImageContent], list[str]]:
     """Decode, validate, bound, and label inline ``show_image()`` entries off-loop.
 
@@ -1858,6 +1862,14 @@ def _process_eval_images(
     the Textual render loop. Corrupt, unrecognized, or undecodable entries emit
     a compact text error line and NEVER produce a broken :class:`ImageContent`
     block (which would trigger an unrecoverable provider 400).
+
+    Every emitted :class:`ImageContent` is stamped with a harness-owned
+    :class:`CapturedFrame` (``producer_scope="builtin:eval"``,
+    ``stream_id=f"show_image:{slot_index}"``,
+    ``revision_id=f"{rev_prefix}:{slot_index}"`` for 0-based ``slot_index`` in
+    ``0..3``) so the latest ``show_image()`` renders stay crisp and protected
+    while older superseded renders across long turns participate in wire-budget
+    downscaling and stale-frame pruning rather than triggering compaction wipes.
     """
     if not raw_images:
         return [], []
@@ -1875,10 +1887,16 @@ def _process_eval_images(
     blocks: list[ImageContent] = []
     lines: list[str] = []
 
-    for index, entry in enumerate(raw_images[:EVAL_IMAGE_MAX_COUNT], 1):
+    # Keep CapturedFrame.revision_id strictly within its 256-char schema bound.
+    rev_prefix = tool_call_id or "eval"
+    if len(rev_prefix) > 250:
+        rev_prefix = hashlib.sha256(rev_prefix.encode("utf-8")).hexdigest()
+
+    for slot_index, entry in enumerate(raw_images[:EVAL_IMAGE_MAX_COUNT]):
+        display_index = slot_index + 1
         if not isinstance(entry, dict):
             lines.append(  # i18n: ignore model-facing tool result
-                f"[image {index} error: malformed image payload]"
+                f"[image {display_index} error: malformed image payload]"
             )
             continue
 
@@ -1889,7 +1907,7 @@ def _process_eval_images(
             else ""
         )
         caption = " ".join(caption.splitlines()).strip()
-        label = f"image {index}: {caption}" if caption else f"image {index}"
+        label = f"image {display_index}: {caption}" if caption else f"image {display_index}"
 
         data_b64 = entry.get("data_b64")
         if not isinstance(data_b64, str) or not data_b64:
@@ -1937,6 +1955,11 @@ def _process_eval_images(
                 data=base64.b64encode(payload).decode("ascii"),
                 mime_type=wire_mime,
                 source_sha256=source_sha256,
+                captured_frame=CapturedFrame(
+                    producer_scope="builtin:eval",
+                    stream_id=f"show_image:{slot_index}",
+                    revision_id=f"{rev_prefix}:{slot_index}",
+                ),
             )
         )
         lines.append(f"[{label} ({summary})]")
@@ -1971,7 +1994,7 @@ def _build_render_result(
     """
     stdout = _scrub_eval_stream(stdout, context)
     stderr = _scrub_eval_stream(stderr, context)
-    image_blocks, image_lines = _process_eval_images(images, context)
+    image_blocks, image_lines = _process_eval_images(images, context, tool_call_id=tool_call_id)
     # FIRST line of the body in BOTH renderings: the model must read that
     # earlier state is gone before any output or error text it could otherwise
     # interpret against a namespace it built three calls ago. Leading the body

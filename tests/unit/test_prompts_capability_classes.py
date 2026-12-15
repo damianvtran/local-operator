@@ -859,10 +859,11 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
     for absent in (
         'initialize `todo` (`op="init"',
         "for requests with 3+ distinct requirements",
-        "6+ items or long multi-stage work",
+        "6+ items or multi-stage work",
         "Inspect rendered visuals.",
         "compare all viable candidates before committing",
         "fully diff saved deliverables against raw sources",
+        "Before destructive actions (`delete`/`terminate`)",
         "Before irreversible actions (terminate/delete/submit/pay)",
         "`stop` vs `terminate`",
     ):
@@ -882,13 +883,14 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
         )[0].split()
     )
     assert (
-        "use `todo` only when tracking 6+ items or long multi-stage work (never a solo turn)"
-        in ws_head
-    )
+        "use `todo` only for 6+ items or multi-stage work, and always batch `todo` calls "
+        "in the same turn as real tool work (never a solo `todo` turn)."
+    ) in ws_head
     assert "for requests with 3+ distinct requirements" not in ws_head
     assert "Inspect rendered visuals." in ws_head
     assert "On selection/optimization, compare all viable candidates" not in ws_head
     assert (
-        "Before irreversible actions (terminate/delete/submit/pay), verify exact user "
-        "constraints and verb (`stop` vs `terminate`) against the request."
+        "Before destructive actions (`delete`/`terminate`), verify the exact verb "
+        "(`stop` vs `terminate`) against the request."
     ) in ws_head
+    assert "submit/pay" not in ws_head

@@ -645,3 +645,354 @@ async def test_read_rich_document_redacts_secrets_on_error_and_size_limit_paths(
     assert size_res.is_error is True
     assert secret not in size_res.text
     assert "[redacted]" in size_res.text
+
+
+# ---------------------------------------------------------------------------
+# Content-first magic-byte sniffing (%PDF-, OOXML PK\x03\x04) + archive bypass
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_content_first_ooxml_sniffing_reads_misnamed_doc_xls_ppt_and_extensionless(
+    tools: dict[str, AgentTool],
+    context: ToolContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. OOXML .docx saved as meetings.doc (the t043 misnamed-extension case) reads on Call 1!
+    meetings_doc = _make_simple_docx(
+        tmp_path / "meetings.doc",
+        ["Weekly Staff Meeting Agenda", "Action item: finalize Q4 launch milestones."],
+    )
+    res_doc = await _read(tools, context, path="meetings.doc")
+    assert res_doc.is_error is False, res_doc.text
+    assert "Weekly Staff Meeting Agenda" in res_doc.text
+    assert "finalize Q4 launch milestones." in res_doc.text
+    assert res_doc.details == {
+        "path": str(meetings_doc),
+        "range": "blocks:1-2",
+        "rich_document": ".doc",
+    }
+
+    # 2. OOXML meetings.doc with visual=True stages a .docx copy for verifier_preview.
+    png = _make_png_bytes(300, 200)
+    seen_render_suffixes: list[str] = []
+
+    def _fake_render(path: Path | str, **kwargs: Any) -> PreviewRenderResult:
+        seen_render_suffixes.append(Path(path).suffix.lower())
+        return PreviewRenderResult(
+            images=[
+                ImageContent(data=base64.b64encode(png).decode("ascii"), mime_type="image/png")
+            ],
+            summary="Rendered misnamed docx",
+            rendered_pages=(1,),
+            total_pages=1,
+            renderer="soffice+pdftoppm",
+        )
+
+    monkeypatch.setattr(rich_documents, "render_deliverable_preview", _fake_render)
+    vis_doc = await _read(tools, context, path="meetings.doc", visual=True)
+    assert vis_doc.is_error is False, vis_doc.text
+    assert seen_render_suffixes == [".docx"]
+    assert any(isinstance(b, ImageContent) for b in vis_doc.content)
+
+    # 3. OOXML .xlsx saved as legacy_model.xls reads natively with formula annotations.
+    sheet_xml = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1"><c r="A1"><f>1+2</f><v>3</v></c></row></sheetData></worksheet>'
+    )
+    _make_xlsx(tmp_path / "legacy_model.xls", sheet_xml=sheet_xml)
+    res_xls = await _read(tools, context, path="legacy_model.xls")
+    assert res_xls.is_error is False, res_xls.text
+    assert "3 [=1+2]" in res_xls.text
+
+    # 4. OOXML .pptx saved as deck.ppt AND extensionless OOXML file both read natively.
+    _make_simple_pptx(tmp_path / "deck.ppt", [("Q1 Highlights", "ARR grew 42% YoY.")])
+    res_ppt = await _read(tools, context, path="deck.ppt")
+    assert res_ppt.is_error is False, res_ppt.text
+    assert "Q1 Highlights" in res_ppt.text
+    assert "ARR grew 42% YoY." in res_ppt.text
+
+    extless = _make_simple_docx(tmp_path / "memo_no_ext", ["Extensionless OOXML content."])
+    res_extless = await _read(tools, context, path="memo_no_ext")
+    assert res_extless.is_error is False, res_extless.text
+    assert "Extensionless OOXML content." in res_extless.text
+    assert (res_extless.details or {}).get("path") == str(extless)
+    assert (res_extless.details or {}).get("rich_document") == ".docx"
+
+
+@pytest.mark.asyncio
+async def test_content_first_pdf_magic_within_1kib_and_zero_text_false_positives(
+    tools: dict[str, AgentTool],
+    context: ToolContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prose = "Executive summary content with sufficient extractable prose for text mode. " * 3
+    real_pdf = _make_pdf_with_text(tmp_path / "_template.pdf", [prose])
+    raw_pdf = real_pdf.read_bytes()
+
+    # 1. Extensionless PDF and .dat PDF read natively via magic bytes.
+    extless_pdf = tmp_path / "statement"
+    extless_pdf.write_bytes(raw_pdf)
+    res_extless = await _read(tools, context, path="statement")
+    assert res_extless.is_error is False, res_extless.text
+    assert "Executive summary content" in res_extless.text
+    assert (res_extless.details or {}).get("rich_document") == ".pdf"
+
+    # 2. PDF with UTF-8 BOM / leading NUL preamble within first 1 KiB (misnamed .bin).
+    bom_pdf = tmp_path / "bom_report.bin"
+    bom_pdf.write_bytes(b"\xef\xbb\xbf" + b"\x00" * 32 + raw_pdf)
+    assert rich_documents.is_rich_document_candidate(bom_pdf) is True
+    res_bom = await _read(tools, context, path="bom_report.bin")
+    assert res_bom.is_error is False, res_bom.text
+    assert "Executive summary content" in res_bom.text
+
+    # 3. Scanned extensionless PDF stages a .pdf copy for verifier_preview.
+    scan_template = _make_pdf_with_text(tmp_path / "_scan_tpl.pdf", [""])
+    scan_extless = tmp_path / "scanned_blob"
+    scan_extless.write_bytes(scan_template.read_bytes())
+    png = _make_png_bytes(320, 240)
+    seen_suffixes: list[str] = []
+
+    def _fake_render(path: Path | str, **kwargs: Any) -> PreviewRenderResult:
+        seen_suffixes.append(Path(path).suffix.lower())
+        return PreviewRenderResult(
+            images=[
+                ImageContent(data=base64.b64encode(png).decode("ascii"), mime_type="image/png")
+            ],
+            summary="Rendered extensionless PDF",
+            rendered_pages=(1,),
+            total_pages=1,
+            renderer="pdftoppm",
+        )
+
+    monkeypatch.setattr(rich_documents, "render_deliverable_preview", _fake_render)
+    res_scan = await _read(tools, context, path="scanned_blob")
+    assert res_scan.is_error is False, res_scan.text
+    assert seen_suffixes == [".pdf"]
+    assert any(isinstance(b, ImageContent) for b in res_scan.content)
+
+    # 4. Negative control: UTF-8 Python/Markdown source quoting "%PDF-1.4" MUST stay plain text!
+    py_file = tmp_path / "check_pdf.py"
+    py_file.write_text(
+        '"""Verify %PDF-1.4 magic detection."""\n\nHEADER = b"%PDF-1.7\\n"\n',
+        encoding="utf-8",
+    )
+    assert rich_documents.is_rich_document_candidate(py_file) is False
+    res_py = await _read(tools, context, path="check_pdf.py")
+    assert res_py.is_error is False
+    assert "rich_document" not in (res_py.details or {})
+    assert "HEADER = b" in res_py.text
+
+    md_file = tmp_path / "notes.md"
+    md_file.write_text("# PDF Spec\n\nFiles begin with `%PDF-1.4` header.\n", encoding="utf-8")
+    assert rich_documents.is_rich_document_candidate(md_file) is False
+    res_md = await _read(tools, context, path="notes.md")
+    assert res_md.is_error is False
+    assert "rich_document" not in (res_md.details or {})
+
+
+@pytest.mark.asyncio
+async def test_generic_archives_and_non_ooxml_zips_are_cleanly_bypassed(
+    tools: dict[str, AgentTool], context: ToolContext, tmp_path: Path
+) -> None:
+    # Even if an archive carries word/document.xml inside, bypassed archive extensions
+    # MUST never be hijacked by rich-document sniffing.
+    for ext in (".zip", ".whl", ".jar", ".egg", ".apk", ".epub", ".ipa", ".nupkg"):
+        arch = _make_simple_docx(tmp_path / f"bundle{ext}", ["Archive payload"])
+        assert rich_documents.is_rich_document_candidate(arch) is False, ext
+
+    # A generic .zip read falls through to standard binary refusal (no rich_document).
+    res_zip = await _read(tools, context, path="bundle.zip")
+    assert res_zip.is_error is True
+    assert "rich_document" not in (res_zip.details or {})
+
+    # A non-OOXML ZIP with an arbitrary extension (.dat) is also NOT classified as rich.
+    generic_dat = tmp_path / "payload.dat"
+    with zipfile.ZipFile(generic_dat, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("hello.txt", "not an office doc")
+    assert rich_documents.is_rich_document_candidate(generic_dat) is False
+
+
+def test_detect_rich_kind_performs_single_open_without_double_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_detect_rich_kind opens non-bypassed files at most once (zero double-open)."""
+    import builtins
+
+    txt = tmp_path / "readme.txt"
+    txt.write_text("Plain text file with no rich magic.", encoding="utf-8")
+    real_open = builtins.open
+    open_calls: list[Path] = []
+
+    def _counting_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, Path) and file == txt:
+            open_calls.append(file)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _counting_open)
+    assert rich_documents._detect_rich_kind(txt) is None
+    assert len(open_calls) == 1
+
+    # Bypassed raster and archive extensions incur ZERO open calls.
+    png = tmp_path / "pic.png"
+    png.write_bytes(_make_png_bytes(16, 16))
+    zip_f = tmp_path / "pkg.whl"
+    zip_f.write_bytes(b"PK\x03\x04dummy")
+    open_calls.clear()
+    assert rich_documents._detect_rich_kind(png) is None
+    assert rich_documents._detect_rich_kind(zip_f) is None
+    assert open_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Legacy OLE2 binary .doc / .xls / .ppt support
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_legacy_ole2_doc_via_antiword_and_graceful_fallback(
+    tools: dict[str, AgentTool],
+    context: ToolContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ole_header = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 512
+    doc_path = tmp_path / "legacy_memo.doc"
+    doc_path.write_bytes(ole_header)
+    assert rich_documents.is_rich_document_candidate(doc_path) is True
+
+    # Non-Office OLE2 binary (e.g. .msi) is NOT treated as legacy Office.
+    msi_path = tmp_path / "installer.msi"
+    msi_path.write_bytes(ole_header)
+    assert rich_documents.is_rich_document_candidate(msi_path) is False
+
+    # 1. antiword fast path (isolated tempdir staging + 15.0s timeout).
+    captured: dict[str, Any] = {}
+
+    def _fake_antiword(
+        argv: Any, *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        captured["argv"] = list(argv)
+        captured["cwd"] = cwd
+        captured["timeout_s"] = timeout_s
+        # Staged input must live inside isolated tempdir, never mutating workspace.
+        assert Path(argv[-1]).parent == cwd
+        assert cwd != tmp_path
+        return (
+            0,
+            b"Quarterly Planning Memo\n\nBudget approved for Q3.\n\nFollow up Friday.\n",
+            b"",
+            False,
+        )
+
+    monkeypatch.setattr(
+        rich_documents.shutil,
+        "which",
+        lambda name: "/usr/bin/antiword" if name == "antiword" else None,
+    )
+    monkeypatch.setattr(rich_documents, "_run_isolated_subprocess", _fake_antiword)
+
+    res_aw = await _read(tools, context, path="legacy_memo.doc", range="1-2")
+    assert res_aw.is_error is False, res_aw.text
+    assert captured["timeout_s"] == rich_documents.LEGACY_OLE2_CONVERT_TIMEOUT_S == 15.0
+    assert "Quarterly Planning Memo" in res_aw.text
+    assert "Budget approved for Q3." in res_aw.text
+    assert "Follow up Friday." not in res_aw.text
+    assert res_aw.details == {
+        "path": str(doc_path),
+        "range": "blocks:1-2",
+        "rich_document": ".doc",
+    }
+
+    # 2. Neither antiword nor soffice installed -> clear, actionable binary-format error.
+    monkeypatch.setattr(rich_documents.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(rich_documents, "_find_soffice", lambda: None)
+
+    res_missing = await _read(tools, context, path="legacy_memo.doc")
+    assert res_missing.is_error is True
+    assert "OLE2" in res_missing.text
+    assert "antiword" in res_missing.text
+    assert "soffice" in res_missing.text
+    assert ".docx" in res_missing.text
+    assert (res_missing.details or {}).get("path") == str(doc_path)
+
+
+@pytest.mark.asyncio
+async def test_legacy_ole2_xls_ppt_and_doc_via_isolated_soffice(
+    tools: dict[str, AgentTool],
+    context: ToolContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ole_header = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 512
+    xls_path = tmp_path / "forecast.xls"
+    ppt_path = tmp_path / "board.ppt"
+    doc_path = tmp_path / "brief.doc"
+    xls_path.write_bytes(ole_header)
+    ppt_path.write_bytes(ole_header)
+    doc_path.write_bytes(ole_header)
+
+    monkeypatch.setattr(rich_documents.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(rich_documents, "_find_soffice", lambda: "/usr/bin/soffice")
+
+    seen_argvs: list[list[str]] = []
+
+    def _fake_soffice(
+        argv: Any, *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        args = list(argv)
+        seen_argvs.append(args)
+        assert "--headless" in args
+        assert any(a.startswith("-env:UserInstallation=file://") for a in args)
+        assert timeout_s == rich_documents.LEGACY_OLE2_CONVERT_TIMEOUT_S == 15.0
+        target_ext = args[args.index("--convert-to") + 1]
+        outdir = Path(args[args.index("--outdir") + 1])
+        out_file = outdir / f"input.{target_ext}"
+        if target_ext == "xlsx":
+            _make_xlsx(
+                out_file,
+                sheet_xml=(
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    '<sheetData><row r="1"><c r="A1"><v>4242</v></c></row></sheetData></worksheet>'
+                ),
+            )
+        elif target_ext == "pptx":
+            _make_simple_pptx(out_file, [("Board Update", "Legacy deck converted cleanly.")])
+        elif target_ext == "docx":
+            _make_simple_docx(out_file, ["Converted legacy Word brief."])
+        return 0, b"", b"", False
+
+    monkeypatch.setattr(rich_documents, "_run_isolated_subprocess", _fake_soffice)
+
+    res_xls = await _read(tools, context, path="forecast.xls")
+    assert res_xls.is_error is False, res_xls.text
+    assert "4242" in res_xls.text
+    assert (res_xls.details or {}).get("path") == str(xls_path)
+    assert (res_xls.details or {}).get("rich_document") == ".xls"
+
+    res_ppt = await _read(tools, context, path="board.ppt")
+    assert res_ppt.is_error is False, res_ppt.text
+    assert "Board Update" in res_ppt.text
+    assert "Legacy deck converted cleanly." in res_ppt.text
+    assert (res_ppt.details or {}).get("path") == str(ppt_path)
+    assert (res_ppt.details or {}).get("rich_document") == ".ppt"
+
+    res_doc = await _read(tools, context, path="brief.doc")
+    assert res_doc.is_error is False, res_doc.text
+    assert "Converted legacy Word brief." in res_doc.text
+    assert (res_doc.details or {}).get("path") == str(doc_path)
+    assert (res_doc.details or {}).get("rich_document") == ".doc"
+    assert len(seen_argvs) == 3
+
+    # Timeout degrades cleanly with clear error message.
+    monkeypatch.setattr(
+        rich_documents,
+        "_run_isolated_subprocess",
+        lambda *_a, **_kw: (-1, b"", b"", True),
+    )
+    res_timeout = await _read(tools, context, path="forecast.xls")
+    assert res_timeout.is_error is True
+    assert "Timed out" in res_timeout.text
+    assert (res_timeout.details or {}).get("path") == str(xls_path)
