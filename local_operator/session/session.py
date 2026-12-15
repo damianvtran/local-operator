@@ -264,7 +264,7 @@ from local_operator.harness.wake import (
 from local_operator.i18n.keys import session_attachment as _attach_copy
 from local_operator.i18n.keys import tui_notices as _nt
 from local_operator.i18n.messages import Msg, render_resolved
-from local_operator.imaging import is_clock_only_screen_diff, rebound_oversize_image
+from local_operator.imaging import rebound_oversize_image
 from local_operator.incidents import (
     DELIBERATE_CUT_OFF_CAUSE,
     format_cut_off_notice,
@@ -3969,10 +3969,9 @@ DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
     "identical pixels to previous frame already in context]"
 )
 
-#: Wire-projection notice replacing a newly arrived captured image whose bytes
-#: differ from the prior pixel-bearing frame on the same stream ONLY within a
-#: bounded OS clock box (``<= 160x32 px`` strictly inside the top 4% or bottom
-#: 5% strip, lossless zero-threshold RGB diff). Canonical pixels stay intact.
+#: Retained for backwards compatibility only. Clock-only OS strip diff elision
+#: was disabled because top/bottom 4–5% bars frequently carry real UI state
+#: (unsaved ``*`` markers, browser/editor tabs, active sheet tabs, status bars).
 CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE = (
     "[Unchanged capture on stream '{stream_id}' — "
     "clock-only OS bar tick from previous frame already in context]"
@@ -3989,6 +3988,13 @@ DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE = (
 #: block to be eligible for duplicate-read wire elision. Short reads cost very
 #: few tokens and stay verbatim.
 DUPLICATE_READ_TEXT_MIN_CHARS = 1_200
+
+#: Maximum age (in assistant turns) between a live un-elided ``read`` anchor and
+#: a newly arrived identical tail re-read for duplicate-read wire elision to
+#: fire. Tight-loop re-reads within 6 assistant turns still compress, while late
+#: re-reads after long work arrive verbatim so the model never suffers
+#: lost-in-the-middle grounding drift against an ancient spec/file in scrollback.
+DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS = 6
 
 #: Wire-projection notice replacing a newly arrived duplicate filesystem
 #: ``read`` / ``read_file`` text block whose ``(canonical_path, range_key,
@@ -7963,13 +7969,21 @@ class Session:
         )
 
     @staticmethod
-    def _wire_image_stream(msg: Message, blk: ImageContent) -> tuple[str, str, bool] | None:
+    def _wire_image_stream(
+        msg: Message, blk: ImageContent, *, pos: int = 0
+    ) -> tuple[str, str, bool] | None:
         """Return ``(producer_scope, stream_id, is_captured_frame)`` or ``None``.
 
         Covers both harness-stamped ``captured_frame`` images (eligible for
-        exact pre-compression ``source_sha256`` and lossless bounded clock-box
-        diff elision) and ``read`` tool images carrying ``source_sha256`` +
+        exact pre-compression ``source_sha256`` and exact raw byte-equality
+        elision) and ``read`` tool images carrying ``source_sha256`` +
         ``details.path`` (strictly exact ``source_sha256`` only).
+
+        When a ``read`` result carries multiple ``ImageContent`` blocks or
+        ``details["rich_document"]`` is set (multi-page/slide visual document
+        renders), ``stream_id`` is scoped by ``(read_path, range_key, pos)`` so
+        two identical or blank pages/slides inside one ``read`` call never elide
+        each other. Single-image raster reads preserve the bare ``read_path`` key.
         """
         if blk.captured_frame is not None:
             return (
@@ -7987,6 +8001,16 @@ class Session:
             details = payload.get("details") if isinstance(payload, dict) else None
             read_path = details.get("path") if isinstance(details, dict) else None
             if isinstance(read_path, str) and read_path:
+                is_rich = bool(details.get("rich_document")) if isinstance(details, dict) else False
+                image_count = sum(1 for b in msg.content if isinstance(b, ImageContent))
+                if image_count > 1 or is_rich:
+                    raw_range = details.get("range") if isinstance(details, dict) else None
+                    range_key = (
+                        raw_range.strip()
+                        if isinstance(raw_range, str) and raw_range.strip()
+                        else "full"
+                    )
+                    return ("builtin:read", f"{read_path}#{range_key}#pos{pos}", False)
                 return ("builtin:read", read_path, False)
         return None
 
@@ -8001,13 +8025,14 @@ class Session:
 
         1. Harness-stamped ``captured_frame`` provenance, matching the most
            recent still-present (unpruned) pixel-bearing frame on the same
-           ``(producer_scope, stream_id)`` by exact pre-compression
-           ``source_sha256`` OR lossless bounded clock-box diff
-           (:func:`~local_operator.imaging.is_clock_only_screen_diff`,
-           ``<= 160x32 px`` strictly inside the top 4% or bottom 5% OS bar).
+           ``(producer_scope, stream_id)`` strictly by exact pre-compression
+           ``source_sha256`` (or exact raw byte equality when ``source_sha256``
+           is absent — never heuristic top/bottom strip diffs, which can hide
+           real UI state such as dirty markers, tabs, or status indicators).
         2. Built-in ``read`` tool images carrying ``source_sha256`` and
-           ``provider_payload["details"]["path"]`` (``("builtin:read", path)``),
-           matching strictly by exact ``source_sha256`` (never clock-diff).
+           ``provider_payload["details"]["path"]`` (scoped by ``(path, range,
+           pos)`` for multi-image or ``rich_document`` reads), matching strictly
+           by exact ``source_sha256``.
 
         In both cases, ONLY the wire projection becomes a concise text notice;
         canonical pixels stay intact in ``_context.messages`` and the durable
@@ -8024,10 +8049,11 @@ class Session:
         _wire_image_stream = self._wire_image_stream
 
         has_candidate = any(
-            isinstance(block, ImageContent) and _wire_image_stream(message, block) is not None
+            isinstance(block, ImageContent)
+            and _wire_image_stream(message, block, pos=pos) is not None
             for message in messages
             if message.role == "tool" and not message.is_error
-            for block in message.content
+            for pos, block in enumerate(message.content)
         )
         if not has_candidate:
             return messages
@@ -8067,7 +8093,7 @@ class Session:
                     if new_content is not None:
                         new_content.append(block)
                     continue
-                stream_info = _wire_image_stream(message, block)
+                stream_info = _wire_image_stream(message, block, pos=pos)
                 if stream_info is None:
                     if new_content is not None:
                         new_content.append(block)
@@ -8133,7 +8159,16 @@ class Session:
                             if is_captured_frame
                             else DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE.format(path=stream_id)
                         )
-                    elif is_captured_frame:
+                    elif is_captured_frame and (sha is None or prior_sha is None):
+                        # Only exact byte-for-byte identity of a recognized image
+                        # payload may elide a captured frame lacking
+                        # ``source_sha256``. Strip/clock-box diff elision is
+                        # intentionally disabled so top/bottom bar state changes
+                        # (dirty ``*``, tabs, status banners) never get silently
+                        # hidden, and non-image bytes fail closed just as image
+                        # decoding previously did.
+                        from local_operator.media import sniff_image
+
                         prior_id = id(prior_block)
                         if prior_id not in raw_cache:
                             raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
@@ -8143,13 +8178,13 @@ class Session:
                             if cur_id not in raw_cache:
                                 raw_cache[cur_id] = _captured_block_raw_bytes(block)
                             cur_raw = raw_cache[cur_id]
-                            if cur_raw is not None and is_clock_only_screen_diff(prev_raw, cur_raw):
-                                elided_notice = (
-                                    DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=stream_id)
-                                    if prev_raw == cur_raw
-                                    else CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE.format(
-                                        stream_id=stream_id
-                                    )
+                            if (
+                                cur_raw is not None
+                                and prev_raw == cur_raw
+                                and sniff_image(cur_raw) is not None
+                            ):
+                                elided_notice = DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                    stream_id=stream_id
                                 )
                     if elided_notice is not None:
                         if new_content is None:
@@ -8249,10 +8284,13 @@ class Session:
           tool results (never ``skill://``, ``guide://``, ``spill://``,
           ``memory://``, error results, or image-bearing reads).
         - Only elides newly arrived tail blocks (``index >= sent_end``) whose
-          text length is ``>= DUPLICATE_READ_TEXT_MIN_CHARS`` (1,200 chars) and
+          text length is ``>= DUPLICATE_READ_TEXT_MIN_CHARS`` (1,200 chars),
           whose ``(canonical_path, range_key, content_sha256)`` matches the most
           recent still-live un-elided read of that ``(canonical_path, range_key)``
-          earlier in ``messages``.
+          earlier in ``messages``, AND whose age since that anchor is
+          ``<= DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS`` (6 assistant turns).
+          Late re-reads beyond the recency window arrive verbatim and refresh
+          the live anchor turn so immediate follow-up duplicates still compress.
         - Freezes each elision decision in ``_duplicate_read_text_wire_elisions``
           for the remainder of the current wire epoch so already-sent messages
           stay byte-identical across subsequent turns (zero prompt-cache breaks).
@@ -8283,16 +8321,21 @@ class Session:
                 break
 
         # Forward-only tracking of still-live un-elided reads already emitted
-        # earlier in this render pass.
+        # earlier in this render pass. ``latest_live_read`` also records the
+        # assistant-turn ordinal so late re-reads (> 6 assistant turns later)
+        # arrive verbatim instead of pointing back into ancient scrollback.
         seen_live_anchors: set[tuple[str, tuple[str, str], str]] = set()
         seen_live_shas: set[tuple[tuple[str, str], str]] = set()
         live_msg_by_sha: dict[tuple[tuple[str, str], str], str] = {}
-        latest_live_read: dict[tuple[str, str], tuple[str, str]] = {}
+        latest_live_read: dict[tuple[str, str], tuple[str, str, int]] = {}
+        cur_turn = 0
         out: list[Message] = []
         any_changed = False
         invalidate: Any = None
 
         for index, message in enumerate(messages):
+            if message.role == "assistant":
+                cur_turn += 1
             target = _wire_read_text_target(message)
             if target is None:
                 out.append(message)
@@ -8346,7 +8389,12 @@ class Session:
                     active_elisions.pop(key, None)
 
                 prior = latest_live_read.get(read_key)
-                if index >= sent_end and prior is not None and prior[0] == content_sha:
+                if (
+                    index >= sent_end
+                    and prior is not None
+                    and prior[0] == content_sha
+                    and (cur_turn - prior[2]) <= DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS
+                ):
                     elided_notice = DUPLICATE_READ_TEXT_NOTICE_TEMPLATE.format(
                         path=canonical_path,
                         range_label=range_label,
@@ -8370,7 +8418,7 @@ class Session:
                     seen_live_anchors.add((message.id, read_key, content_sha))
                     live_msg_by_sha[(read_key, content_sha)] = message.id
                 seen_live_shas.add((read_key, content_sha))
-                latest_live_read[read_key] = (content_sha, message.id)
+                latest_live_read[read_key] = (content_sha, message.id, cur_turn)
 
             if new_content is not None:
                 copied = message.model_copy(update={"content": new_content})
@@ -41667,15 +41715,28 @@ class Session:
         has_read_text_elisions = bool(getattr(self, "_duplicate_read_text_wire_elisions", None))
         has_wire_elisions = has_frame_wire_elisions or has_read_text_elisions
 
+        canonical_by_id: dict[str, Message] = (
+            {m.id: m for m in self._context.messages if isinstance(m, Message) and m.id}
+            if has_frame_wire_elisions
+            else {}
+        )
+
         def _collect_wire_anchors() -> set[tuple[str, str, str]]:
             anchors: set[tuple[str, str, str]] = set()
             for msg in swept:
                 if not msg.id:
                     continue
-                for block in msg.content:
+                # Compute stream keys against the canonical message so a partially
+                # elided multi-image ``read`` without ``details["rich_document"]``
+                # retains its canonical image count (e.g. ``#full#pos1`` instead
+                # of drifting to the bare path when only 1 wire image survives),
+                # while iterating ``msg.content`` on ``swept`` to inspect which
+                # positions currently carry live wire pixels.
+                src_msg = canonical_by_id.get(msg.id, msg)
+                for pos, block in enumerate(msg.content):
                     if not isinstance(block, ImageContent):
                         continue
-                    stream_info = self._wire_image_stream(msg, block)
+                    stream_info = self._wire_image_stream(src_msg, block, pos=pos)
                     if stream_info is not None:
                         anchors.add((msg.id, stream_info[0], stream_info[1]))
             return anchors
@@ -41770,8 +41831,10 @@ class Session:
                 rematerialized_in_swept = self._reconcile_output_pruned_anchors(
                     swept, output_pruned_anchors, compaction_api
                 )
+                # Refresh baseline anchors after reconciliation so ``prune_frames``
+                # diffs only anchors removed by the frame sweep itself.
+                anchors_after_outputs = _collect_wire_anchors()
                 if rematerialized_in_swept:
-                    anchors_after_outputs = _collect_wire_anchors()
                     # Recompute ``stale`` so ``_excess_tool_read_image_positions``
                     # evaluates any newly restored ``read`` image without falling
                     # into legacy every-image mode when ``frames`` is False.
@@ -41886,7 +41949,22 @@ class Session:
         if not elisions or not output_pruned_anchors:
             return False
 
+        swept_by_id = {m.id: m for m in swept if m.id}
+        canonical_by_id = {
+            m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
+        }
+        superseded_msg_ids: set[str] = set()
+        try:
+            from local_operator.compaction.pruning import _superseded_indices
+
+            superseded_msg_ids = {
+                swept[idx].id for idx in _superseded_indices(swept) if swept[idx].id
+            }
+        except Exception:  # noqa: BLE001 — optional pruning hook
+            superseded_msg_ids = set()
+
         newest_unpruned_read_by_path: dict[str, str] = {}
+        newest_unpruned_read_by_stream: dict[str, str] = {}
         for msg in swept:
             if (
                 msg.id
@@ -41900,11 +41978,14 @@ class Session:
                 rpath = details.get("path") if isinstance(details, dict) else None
                 if isinstance(rpath, str) and rpath:
                     newest_unpruned_read_by_path[rpath] = msg.id
+                src_msg = canonical_by_id.get(msg.id, msg)
+                for b_pos, blk in enumerate(src_msg.content):
+                    if not isinstance(blk, ImageContent):
+                        continue
+                    info = self._wire_image_stream(src_msg, blk, pos=b_pos)
+                    if info is not None and info[0] == "builtin:read":
+                        newest_unpruned_read_by_stream[info[1]] = msg.id
 
-        swept_by_id = {m.id: m for m in swept if m.id}
-        canonical_by_id = {
-            m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
-        }
         rematerialized = False
         preserve_keys: list[tuple[str, int]] = []
         for (msg_id, pos), entry in list(elisions.items()):
@@ -41913,17 +41994,26 @@ class Session:
                 continue
             if msg_id not in swept_by_id:
                 continue
-            if scope == "builtin:read" and newest_unpruned_read_by_path.get(stream_id) == msg_id:
+            # Never rematerialize a ranged ``rich_document`` duplicate that is
+            # already superseded by a later covering wider-range or full read.
+            if (
+                scope == "builtin:read"
+                and msg_id not in superseded_msg_ids
+                and (
+                    newest_unpruned_read_by_stream.get(stream_id) == msg_id
+                    or newest_unpruned_read_by_path.get(stream_id) == msg_id
+                )
+            ):
                 preserve_keys.append((msg_id, pos))
 
         if preserve_keys:
             from local_operator.compaction.tokens import invalidate_message_cache
 
-            restored_msg_ids: set[str] = set()
+            restored_positions_by_msg: dict[str, set[int]] = {}
             for msg_id, pos in preserve_keys:
                 elisions.pop((msg_id, pos), None)
-                restored_msg_ids.add(msg_id)
-            for msg_id in restored_msg_ids:
+                restored_positions_by_msg.setdefault(msg_id, set()).add(pos)
+            for msg_id, restored_positions in restored_positions_by_msg.items():
                 canonical = canonical_by_id.get(msg_id)
                 swept_msg = swept_by_id.get(msg_id)
                 if (
@@ -41932,9 +42022,24 @@ class Session:
                     and canonical is not swept_msg
                     and not (canonical.provider_payload or {}).get("pruned")
                 ):
-                    swept_msg.content = list(canonical.content)
-                    invalidate_message_cache(swept_msg)
-                    rematerialized = True
+                    if len(swept_msg.content) == len(canonical.content):
+                        # Restore only the preserved positions so sibling
+                        # positions still frozen-elided to unpruned anchors stay
+                        # aligned with ``elisions`` during ``prune_frames``.
+                        new_content = list(swept_msg.content)
+                        changed = False
+                        for pos in restored_positions:
+                            if 0 <= pos < len(canonical.content):
+                                new_content[pos] = canonical.content[pos]
+                                changed = True
+                        if changed:
+                            swept_msg.content = new_content
+                            invalidate_message_cache(swept_msg)
+                            rematerialized = True
+                    else:
+                        swept_msg.content = list(canonical.content)
+                        invalidate_message_cache(swept_msg)
+                        rematerialized = True
 
         # Every remaining duplicate anchored to ``output_pruned_anchors`` is
         # itself superseded: prune it in both canonical history and ``swept``.

@@ -4927,7 +4927,12 @@ class TestMatchedEvaluationHooks:
         ) in kickoff
         assert "Combine independent checks into one call" in kickoff
         assert "prefer `edit` over rewriting files with `write`" in kickoff
-        assert "contact-sheet grid + `read`" in kickoff
+        assert "inspect documents/slides/videos directly with `read`" in kickoff
+        assert "`visual=true`" in kickoff
+        assert "`eval` `show_image`" in kickoff
+        assert "contact sheet for overview" in kickoff
+        assert "full-resolution pages/slides for fine text, numbers, or layout" in kickoff
+        assert "contact-sheet grid + `read`" not in kickoff
         assert "batch predictable GUI actions (avoid standalone screenshot-only turns)" in kickoff
         assert (
             "Before irreversible commits (purchases, bookings, submissions, sends), "
@@ -4947,7 +4952,7 @@ class TestMatchedEvaluationHooks:
             for line in kickoff.splitlines()
             if line.startswith("Prefer direct native file/shell/Python tools (")
         )
-        assert 105 <= len(guidance_line.split()) <= 130
+        assert 105 <= len(guidance_line.split()) <= 155
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -5481,7 +5486,8 @@ class TestMatchedEvaluationHooks:
         assert "clarify instead of guessing" in with_ask
         assert "active user-clarification channel" in with_ask
         assert "abandoning the task incomplete" in with_ask
-        assert "contact-sheet grid" in without_ask
+        assert "full-resolution pages/slides" in without_ask
+        assert "`visual=true`" in without_ask
         assert "in place" in without_ask
 
     @pytest.mark.asyncio

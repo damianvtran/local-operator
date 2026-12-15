@@ -735,16 +735,16 @@ async def test_stale_flush_prunes_and_journals_elided_duplicates_on_anchor_prune
 
 
 @pytest.mark.asyncio
-async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrome_and_highlights(
+async def test_captured_frame_wire_elision_keeps_strip_diffs_and_elides_exact_duplicates(
     tmp_path,
 ):
     """Wire elision on ``captured_frame`` streams uses exact pre-compression
-    ``source_sha256`` PLUS lossless bounded clock-box diff (<= 160x32 px strictly
-    inside top 4% / bottom 5%): exact duplicates and tiny OS clock ticks are
-    elided with frozen prefix stability, while wider top-bar changes (browser tab
-    switch / 200px title bar), bottom-bar changes (sheet tab / status bar), and
-    subtle low-contrast selection highlights (luma delta < 48) ALWAYS ship full
-    pixels, and already-sent frames are never retroactively mutated."""
+    ``source_sha256`` (or exact raw byte equality when ``source_sha256`` is
+    absent) ONLY: exact duplicates are elided with frozen prefix stability,
+    while top/bottom 4-5% strip diffs (dirty ``*`` indicators, clock/status
+    bars, browser/sheet tabs) and subtle low-contrast selection highlights
+    ALWAYS ship full pixels, and already-sent frames are never retroactively
+    mutated."""
     import hashlib
     import io
     import time
@@ -756,7 +756,8 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
 
     def _desktop_png(
         *,
-        top_clock_tick: bool = False,
+        top_dirty_star: bool = False,
+        bottom_status_badge: bool = False,
         top_tab_active: bool = False,
         bottom_sheet_active: bool = False,
         subtle_highlight: bool = False,
@@ -765,13 +766,16 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
         draw = ImageDraw.Draw(img)
         # Top 4% (0..14px) tab/title strip; bottom 5% (342..360px) sheet/status strip.
         draw.rectangle((0, 0, 640, 12), fill=(32, 36, 44))
-        if top_clock_tick:
-            # Tiny 48x10 px clock tick strictly inside top 4% bar -> MUST elide.
+        if top_dirty_star:
+            # Tiny 48x10 px dirty ``*`` / clock diff strictly inside top 4% bar -> MUST keep pixels.
             draw.rectangle((580, 2, 627, 11), fill=(220, 224, 232))
         if top_tab_active:
             # 201 px wide browser tab switch / title bar change -> MUST keep pixels.
             draw.rectangle((80, 2, 280, 11), fill=(255, 255, 255))
         draw.rectangle((0, 344, 640, 360), fill=(28, 32, 40))
+        if bottom_status_badge:
+            # Tiny 48x10 px status indicator strictly inside bottom 5% bar -> MUST keep pixels.
+            draw.rectangle((580, 346, 627, 355), fill=(230, 234, 242))
         if bottom_sheet_active:
             # 201 px wide sheet/status bar change -> MUST keep pixels.
             draw.rectangle((40, 346, 240, 358), fill=(245, 248, 252))
@@ -784,7 +788,8 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
         return buf.getvalue()
 
     png_base = _desktop_png()
-    png_clock_tick = _desktop_png(top_clock_tick=True)
+    png_top_strip = _desktop_png(top_dirty_star=True)
+    png_bottom_strip = _desktop_png(bottom_status_badge=True)
     png_top_change = _desktop_png(top_tab_active=True)
     png_bottom_change = _desktop_png(bottom_sheet_active=True)
     png_subtle = _desktop_png(subtle_highlight=True)
@@ -792,25 +797,27 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
         len(
             {
                 hashlib.sha256(p).hexdigest()
-                for p in (png_base, png_clock_tick, png_top_change, png_bottom_change, png_subtle)
+                for p in (
+                    png_base,
+                    png_top_strip,
+                    png_bottom_strip,
+                    png_top_change,
+                    png_bottom_change,
+                    png_subtle,
+                )
             }
         )
-        == 5
+        == 6
     )
 
     frames = [
         ("r1", base64.b64encode(png_base).decode("ascii")),
         ("r2", base64.b64encode(png_base).decode("ascii")),  # exact duplicate -> elide
-        ("r3", base64.b64encode(png_clock_tick).decode("ascii")),  # 48x10 clock tick -> elide
-        ("r4", base64.b64encode(png_top_change).decode("ascii")),  # 201px top tab -> keep pixels
-        (
-            "r5",
-            base64.b64encode(png_bottom_change).decode("ascii"),
-        ),  # 201px bottom bar -> keep pixels
-        (
-            "r6",
-            base64.b64encode(png_subtle).decode("ascii"),
-        ),  # subtle <48 luma highlight -> keep pixels
+        ("r3", base64.b64encode(png_top_strip).decode("ascii")),  # 48x10 top strip -> keep pixels
+        ("r4", base64.b64encode(png_bottom_strip).decode("ascii")),  # 48x10 bottom strip -> keep
+        ("r5", base64.b64encode(png_top_change).decode("ascii")),  # 201px top tab -> keep pixels
+        ("r6", base64.b64encode(png_bottom_change).decode("ascii")),  # 201px bottom bar -> keep
+        ("r7", base64.b64encode(png_subtle).decode("ascii")),  # subtle <48 luma highlight -> keep
     ]
 
     async def execute_shot(tool_call_id, args, signal, on_update, context):
@@ -842,7 +849,7 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
         execute=execute_shot,
     )
 
-    class SixShotStream:
+    class SevenShotStream:
         def __init__(self) -> None:
             self.sent_messages: list[list[Message]] = []
 
@@ -851,7 +858,7 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
             idx = len(self.sent_messages)
 
             async def gen():
-                if idx <= 6:
+                if idx <= 7:
                     yield StreamToolCallDelta(
                         index=0,
                         id=f"c{idx}",
@@ -871,19 +878,19 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
 
             return gen()
 
-    stream = SixShotStream()
+    stream = SevenShotStream()
     session = Session(
         model=VISION_MODEL,
         stream_fn=stream,
         tools=[shot_tool],
-        transcript=Transcript(tmp_path / "clock-box-dup-elide"),
+        transcript=Transcript(tmp_path / "exact-dup-only-elide"),
         system_blocks_provider=lambda: ["stable"],
         compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
     )
     session._last_provider_request_ms = int(time.time() * 1000)
     try:
         await session.prompt("watch screen")
-        assert len(stream.sent_messages) == 7
+        assert len(stream.sent_messages) == 8
 
         # Request 2 (after r1): r1 carries real pixels.
         req2_tools = [m for m in stream.sent_messages[1] if m.role == "tool"]
@@ -898,18 +905,10 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
         assert not any(isinstance(b, ImageContent) for b in req3_tools[1].content)
         assert "Unchanged capture on stream 'screen'" in req3_tools[1].text
 
-        # Request 4 (after 48x10 top-bar clock tick r3): r3 is elided with frozen prefix stability!
-        req4_msgs = stream.sent_messages[3]
-        req4_tools = [m for m in req4_msgs if m.role == "tool"]
-        assert [m.model_dump() for m in req4_msgs[: len(req3_msgs)]] == [
-            m.model_dump() for m in req3_msgs
-        ]
-        assert not any(isinstance(b, ImageContent) for b in req4_tools[2].content)
-        assert "clock-only OS bar tick" in req4_tools[2].text
-
-        # Requests 5, 6, 7 (201px top tab switch, 201px bottom bar change, subtle highlight):
-        # ALL THREE ship full pixels while keeping frozen elisions of r2 & r3 prefix-stable.
-        for req_idx, tool_idx in ((4, 3), (5, 4), (6, 5)):
+        # Requests 4..8 (48x10 top strip diff, 48x10 bottom strip diff, 201px top tab
+        # switch, 201px bottom bar change, subtle highlight): ALL FIVE ship full pixels
+        # while keeping the frozen elision of r2 prefix-stable.
+        for req_idx, tool_idx in ((3, 2), (4, 3), (5, 4), (6, 5), (7, 6)):
             cur_msgs = stream.sent_messages[req_idx]
             prev_msgs = stream.sent_messages[req_idx - 1]
             assert [m.model_dump() for m in cur_msgs[: len(prev_msgs)]] == [
@@ -917,14 +916,13 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
             ], f"sent prefix drifted at request {req_idx + 1}"
             cur_tools = [m for m in cur_msgs if m.role == "tool"]
             assert not any(isinstance(b, ImageContent) for b in cur_tools[1].content)
-            assert not any(isinstance(b, ImageContent) for b in cur_tools[2].content)
             assert any(
                 isinstance(b, ImageContent) for b in cur_tools[tool_idx].content
             ), f"real UI change at r{tool_idx + 1} was falsely elided"
 
         # Anchor-loss rematerialization: if r1 (sha=base) leaves history while only
-        # r4 (sha=top_change) survives on the same stream, BOTH r2 (exact dup) and
-        # r3 (clock-only dup) MUST rematerialize pixels (zero dangling pointers).
+        # r3/r5 (different pixels) survive on the same stream, r2 MUST rematerialize
+        # pixels (zero dangling pointers).
         from local_operator.harness.types import AgentMessage
 
         canonical_tools = [
@@ -935,9 +933,9 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
             Message.assistant("a2"),
             canonical_tools[1],  # r2 (sha=base, previously elided)
             Message.assistant("a3"),
-            canonical_tools[2],  # r3 (clock tick, previously elided)
-            Message.assistant("a4"),
-            canonical_tools[3],  # r4 (sha=top_change, different pixels)
+            canonical_tools[2],  # r3 (top strip diff, different pixels)
+            Message.assistant("a5"),
+            canonical_tools[4],  # r5 (top tab change, different pixels)
         ]
         snapshot_before = dict(session._duplicate_frame_wire_elisions)
         out_trimmed = session._render_history(trimmed, read_only=True)
@@ -957,9 +955,9 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
             Message.user("sliced"),
             Message.assistant("a2"),
             canonical_tools[1],  # r2 (sha=base, anchor=r1 now missing)
-            Message.assistant("a4"),
-            canonical_tools[3],  # r4 (sha=top_change)
             Message.assistant("a5"),
+            canonical_tools[4],  # r5 (sha=top_change)
+            Message.assistant("a6"),
             later_same,  # future frame with sha=base
         ]
         out_sliced = session._render_history(sliced_with_future_dup, read_only=True)
@@ -970,8 +968,9 @@ async def test_captured_frame_wire_elision_elides_clock_only_and_preserves_chrom
 
 @pytest.mark.asyncio
 async def test_read_image_never_uses_clock_only_diff_elision(tmp_path) -> None:
-    """``is_clock_only_screen_diff`` applies strictly to ``captured_frame`` streams —
-    a ``read`` tool image with a tiny top-bar diff MUST always ship full pixels."""
+    """Clock-only strip diff elision is disabled across both ``captured_frame``
+    and ``read`` streams — a ``read`` tool image with a tiny top-bar diff MUST
+    always ship full pixels."""
     import io
 
     from PIL import Image, ImageDraw
@@ -988,7 +987,8 @@ async def test_read_image_never_uses_clock_only_diff_elision(tmp_path) -> None:
     ctx = ToolContext(cwd=str(tmp_path), session_id="read-no-clock-elide")
     res1 = await execute_read("tc-1", {"path": str(img_path)}, None, None, ctx)
 
-    # Modify ONLY a 48x18 px box inside the top 4% strip (would match clock-only on captured_frame).
+    # Modify ONLY a 48x18 px box inside the top 4% strip
+    # (matches imaging.is_clock_only_screen_diff).
     ticked = base.copy()
     ImageDraw.Draw(ticked).rectangle((1160, 4, 1207, 21), fill=(255, 255, 255))
     buf2 = io.BytesIO()
@@ -1033,17 +1033,14 @@ async def test_captured_frame_without_source_sha_uses_identical_notice_for_equal
     tmp_path,
 ) -> None:
     """When ``source_sha256`` is absent on a ``captured_frame`` stream, byte-identical
-    frames still emit ``DUPLICATE_CAPTURE_NOTICE_TEMPLATE`` while a clock-only tick
-    emits ``CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE``."""
+    frames still emit ``DUPLICATE_CAPTURE_NOTICE_TEMPLATE`` while a top-strip pixel
+    diff (previously treated as clock-only) ships full pixels."""
     import io
 
     from PIL import Image, ImageDraw
 
     from local_operator.harness.types import AgentMessage, TextContent
-    from local_operator.session.session import (
-        CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE,
-        DUPLICATE_CAPTURE_NOTICE_TEMPLATE,
-    )
+    from local_operator.session.session import DUPLICATE_CAPTURE_NOTICE_TEMPLATE
 
     base = Image.new("RGB", (640, 360), (242, 244, 248))
     buf_base = io.BytesIO()
@@ -1090,8 +1087,9 @@ async def test_captured_frame_without_source_sha_uses_identical_notice_for_equal
 
         hist.extend([Message.assistant("a3"), _frame("f3", "r3", b64_ticked)])
         out2 = session._render_history(hist)
-        assert not any(isinstance(b, ImageContent) for b in out2[6].content)
-        assert CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen") in out2[6].text
+        # f2 remains frozen-elided, while f3 (top-strip diff) MUST ship full pixels.
+        assert not any(isinstance(b, ImageContent) for b in out2[4].content)
+        assert any(isinstance(b, ImageContent) for b in out2[6].content)
     finally:
         await session.dispose()
 
@@ -1471,3 +1469,559 @@ async def test_read_image_elision_sweep_no_resurrection_desync_or_chain_remateri
         assert live_cap_ids == expected_keep
     finally:
         await session_cap.dispose()
+
+
+@pytest.mark.asyncio
+async def test_multi_image_and_rich_document_read_stream_key_scoping(tmp_path) -> None:
+    """Gen 14 Pillar 4.2: multi-image or ``rich_document`` ``read`` tool results
+    scope wire-dedup stream keys by ``(path, range, pos)`` so identical/blank
+    slides or pages inside one call never elide each other, different ranges
+    never collide, repeated identical range reads still elide, and sweep
+    reconciliation preserves the surviving multi-image read."""
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import AgentMessage, Content, TextContent
+
+    buf_blank = io.BytesIO()
+    Image.new("RGB", (128, 128), (255, 255, 255)).save(buf_blank, format="PNG")
+    raw_blank = buf_blank.getvalue()
+    b64_blank = base64.b64encode(raw_blank).decode("ascii")
+    sha_blank = hashlib.sha256(raw_blank).hexdigest()
+
+    def _deck_read(
+        mid: str,
+        *,
+        path: str = "/work/deck.pptx",
+        range_spec: str | None = "1-4",
+        rich_document: str | None = ".pptx",
+        slides: int = 2,
+    ) -> Message:
+        details: dict[str, object] = {"path": path}
+        if range_spec is not None:
+            details["range"] = range_spec
+        if rich_document is not None:
+            details["rich_document"] = rich_document
+        content: list[Content] = [TextContent(text=f"Rendered {path}")]
+        for _ in range(slides):
+            content.append(
+                ImageContent(
+                    data=b64_blank,
+                    mime_type="image/png",
+                    source_sha256=sha_blank,
+                )
+            )
+        return Message(
+            id=mid,
+            role="tool",
+            tool_call_id=f"tc-{mid}",
+            tool_name="read",
+            content=content,
+            provider_payload={"details": details},
+        )
+
+    session = make_session(tmp_path / "sess_multi_img_read", ScriptedStream(["ok"]))
+    try:
+        # 1. One multi-image read with 2 identical blank slides: slide 2 MUST NOT
+        #    elide against slide 1.
+        m1 = _deck_read("deck-1", range_spec="1-4", slides=2)
+        hist: list[AgentMessage] = [Message.user("inspect deck"), Message.assistant("a1"), m1]
+        out1 = session._render_history(hist)
+        imgs_m1 = [b for b in out1[2].content if isinstance(b, ImageContent)]
+        assert len(imgs_m1) == 2
+
+        # 2. A second identical read of the same range DOES elide each slide
+        #    against its matching position from m1.
+        m2 = _deck_read("deck-2", range_spec="1-4", slides=2)
+        hist.extend([Message.assistant("a2"), m2])
+        out2 = session._render_history(hist)
+        assert len([b for b in out2[2].content if isinstance(b, ImageContent)]) == 2
+        assert len([b for b in out2[4].content if isinstance(b, ImageContent)]) == 0
+        assert "/work/deck.pptx#1-4#pos1" in out2[4].text
+        assert "/work/deck.pptx#1-4#pos2" in out2[4].text
+
+        # 3. A different range (5-8) with the same blank slide pixels MUST NOT
+        #    elide against range 1-4.
+        m3 = _deck_read("deck-3", range_spec="5-8", slides=2)
+        hist.extend([Message.assistant("a3"), m3])
+        out3 = session._render_history(hist)
+        assert len([b for b in out3[6].content if isinstance(b, ImageContent)]) == 2
+
+        # 4. Single-image rich_document reads of different pages (range 1 vs 2)
+        #    with identical blank pixels do not collide, while repeating range 1 elides.
+        pdf1 = _deck_read(
+            "pdf-1", path="/work/doc.pdf", range_spec="1", rich_document=".pdf", slides=1
+        )
+        pdf2 = _deck_read(
+            "pdf-2", path="/work/doc.pdf", range_spec="2", rich_document=".pdf", slides=1
+        )
+        pdf1_dup = _deck_read(
+            "pdf-1-dup", path="/work/doc.pdf", range_spec="1", rich_document=".pdf", slides=1
+        )
+        hist.extend([Message.assistant("a4"), pdf1])
+        session._render_history(hist)
+        hist.extend([Message.assistant("a5"), pdf2])
+        out_pdf2 = session._render_history(hist)
+        assert len([b for b in out_pdf2[-1].content if isinstance(b, ImageContent)]) == 1
+        hist.extend([Message.assistant("a6"), pdf1_dup])
+        out_pdf1_dup = session._render_history(hist)
+        assert len([b for b in out_pdf1_dup[-1].content if isinstance(b, ImageContent)]) == 0
+        assert "/work/doc.pdf#1#pos1" in out_pdf1_dup[-1].text
+
+        # 5. Multi-image read WITHOUT rich_document metadata still scopes by pos
+        #    so identical images in one read result never elide each other.
+        plain_multi = _deck_read(
+            "plain-multi",
+            path="/work/sheet.png",
+            range_spec=None,
+            rich_document=None,
+            slides=2,
+        )
+        hist.extend([Message.assistant("a7"), plain_multi])
+        out_multi = session._render_history(hist)
+        assert len([b for b in out_multi[-1].content if isinstance(b, ImageContent)]) == 2
+
+        # 6. Stale-output sweep reconciliation for multi-image rich_document read:
+        #    pruning m1 (superseded by m2) rematerializes m2 cleanly instead of
+        #    pruning both copies.
+        sess_sweep = make_session(tmp_path / "sess_multi_img_sweep", ScriptedStream(["ok"]))
+        try:
+            s1 = _deck_read("s-deck-1", range_spec="1-4", slides=2)
+            s2 = _deck_read("s-deck-2", range_spec="1-4", slides=2)
+            hs: list[AgentMessage] = [
+                Message.user("sweep"),
+                Message.assistant("sa1"),
+                s1,
+                Message.assistant("sa2"),
+                s2,
+            ]
+            assert (
+                len(
+                    [
+                        b
+                        for b in sess_sweep._render_history(hs)[4].content
+                        if isinstance(b, ImageContent)
+                    ]
+                )
+                == 0
+            )
+            hs.append(Message.assistant("done"))
+            sess_sweep._context.messages = list(hs)
+            for msg in hs:
+                if isinstance(msg, Message):
+                    await sess_sweep._transcript.append_message(msg)
+            sess_sweep._last_provider_request_ms = 1
+            await sess_sweep._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                sess_sweep._render_for_compaction(),
+            )
+            assert (s1.provider_payload or {}).get("pruned") is True
+            assert not (s2.provider_payload or {}).get("pruned")
+            rendered_after = sess_sweep._render_history(sess_sweep._context.messages)
+            assert len([b for b in rendered_after[4].content if isinstance(b, ImageContent)]) == 2
+        finally:
+            await sess_sweep.dispose()
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_partially_elided_multi_image_read_sweep_reconciliation(tmp_path) -> None:
+    """Regression for PR #5320 MAJOR-1: ``_collect_wire_anchors`` must resolve
+    stream keys against the canonical message so a partially elided multi-image
+    ``read`` without ``details["rich_document"]`` keeps its ``#full#pos1`` key
+    instead of drifting to the bare path when only 1 wire image remains."""
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.pruning import MIN_PRUNE_TOKENS
+    from local_operator.compaction.tokens import estimate_tokens
+    from local_operator.harness.types import AgentMessage, Content
+
+    def _img(rgb: tuple[int, int, int]) -> ImageContent:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), rgb).save(buf, format="PNG")
+        raw = buf.getvalue()
+        return ImageContent(
+            data=base64.b64encode(raw).decode("ascii"),
+            mime_type="image/png",
+            source_sha256=hashlib.sha256(raw).hexdigest(),
+        )
+
+    img_a = _img((10, 20, 30))
+    img_b = _img((40, 50, 60))
+    img_c = _img((70, 80, 90))
+    img_d = _img((100, 110, 120))
+    img_e = _img((130, 140, 150))
+
+    def _multi_read(mid: str, images: list[ImageContent], *, path: str = "x") -> Message:
+        # Plain multi-image read WITHOUT details["rich_document"].
+        content: list[Content] = [img.model_copy() for img in images]
+        return Message(
+            id=mid,
+            role="tool",
+            tool_call_id=f"tc-{mid}",
+            tool_name="read",
+            content=content,
+            provider_payload={"details": {"path": path}},
+        )
+
+    # Case 1: m1=[A,B] -> m2=[A,C] -> m3=[A,C] (wire < MIN_PRUNE_TOKENS) -> m4=[D,E].
+    # Sweep must prune m1, m2, AND m3 cleanly with zero dangling elisions and zero
+    # resurrection of superseded img_c.
+    sess_superseded = make_session(tmp_path / "sess_partial_multi_sup", ScriptedStream(["ok"]))
+    try:
+        m1 = _multi_read("m1", [img_a, img_b])
+        m2 = _multi_read("m2", [img_a, img_c])
+        m3 = _multi_read("m3", [img_a, img_c])
+        m4 = _multi_read("m4", [img_d, img_e])
+
+        hist: list[AgentMessage] = [Message.user("u"), Message.assistant("a1"), m1]
+        sess_superseded._render_history(hist)
+        hist.extend([Message.assistant("a2"), m2])
+        out_m2 = sess_superseded._render_history(hist)
+        # m2[0] is elided to m1; m2[1] stays live (only 1 ImageContent on wire).
+        assert [type(b).__name__ for b in out_m2[4].content] == ["TextContent", "ImageContent"]
+
+        hist.extend([Message.assistant("a3"), m3])
+        out_m3 = sess_superseded._render_history(hist)
+        assert [type(b).__name__ for b in out_m3[6].content] == ["TextContent", "TextContent"]
+        assert estimate_tokens(out_m3[6]) < MIN_PRUNE_TOKENS
+
+        hist.extend([Message.assistant("a4"), m4, Message.assistant("done")])
+        sess_superseded._render_history(hist)
+        sess_superseded._context.messages = list(hist)
+        for msg in hist:
+            if isinstance(msg, Message):
+                await sess_superseded._transcript.append_message(msg)
+
+        sess_superseded._last_provider_request_ms = 1
+        await sess_superseded._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            sess_superseded._render_for_compaction(),
+        )
+
+        assert (m1.provider_payload or {}).get("pruned") is True
+        assert (m2.provider_payload or {}).get("pruned") is True
+        assert (m3.provider_payload or {}).get("pruned") is True
+        assert not (m4.provider_payload or {}).get("pruned")
+        assert sess_superseded._duplicate_frame_wire_elisions == {}
+
+        rendered = sess_superseded._render_history(sess_superseded._context.messages)
+        live_image_shas = [
+            (m.id, [b.source_sha256 for b in m.content if isinstance(b, ImageContent)])
+            for m in rendered
+            if any(isinstance(b, ImageContent) for b in m.content)
+        ]
+        assert live_image_shas == [("m4", [img_d.source_sha256, img_e.source_sha256])]
+    finally:
+        await sess_superseded.dispose()
+
+    # Case 2: m1=[A,B] -> m2=[A,C] -> m3=[A,C] (m3 is newest surviving read).
+    # Sweep must prune m1 & m2, drop all dangling elisions, and keep both [A, C] live on m3.
+    sess_newest = make_session(tmp_path / "sess_partial_multi_newest", ScriptedStream(["ok"]))
+    try:
+        q1 = _multi_read("q1", [img_a, img_b])
+        q2 = _multi_read("q2", [img_a, img_c])
+        q3 = _multi_read("q3", [img_a, img_c])
+
+        hist2: list[AgentMessage] = [Message.user("u"), Message.assistant("a1"), q1]
+        sess_newest._render_history(hist2)
+        hist2.extend([Message.assistant("a2"), q2])
+        sess_newest._render_history(hist2)
+        hist2.extend([Message.assistant("a3"), q3])
+        out_q3 = sess_newest._render_history(hist2)
+        assert [type(b).__name__ for b in out_q3[6].content] == ["TextContent", "TextContent"]
+
+        hist2.append(Message.assistant("done"))
+        sess_newest._context.messages = list(hist2)
+        for msg in hist2:
+            if isinstance(msg, Message):
+                await sess_newest._transcript.append_message(msg)
+
+        sess_newest._last_provider_request_ms = 1
+        await sess_newest._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            sess_newest._render_for_compaction(),
+        )
+
+        assert (q1.provider_payload or {}).get("pruned") is True
+        assert (q2.provider_payload or {}).get("pruned") is True
+        assert not (q3.provider_payload or {}).get("pruned")
+        assert sess_newest._duplicate_frame_wire_elisions == {}
+
+        rendered2 = sess_newest._render_history(sess_newest._context.messages)
+        live_image_shas2 = [
+            (m.id, [b.source_sha256 for b in m.content if isinstance(b, ImageContent)])
+            for m in rendered2
+            if any(isinstance(b, ImageContent) for b in m.content)
+        ]
+        assert live_image_shas2 == [("q3", [img_a.source_sha256, img_c.source_sha256])]
+    finally:
+        await sess_newest.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ranged_rich_document_read_sweep_superseded_vs_disjoint(tmp_path) -> None:
+    """Regression for PR #5320 MAJOR-2: ``_reconcile_output_pruned_anchors``
+    must prune superseded ranged ``rich_document`` duplicates when covered by a
+    later wider-range (``1-1 -> 1-1 -> 1-2``) or full (``1-1 -> 1-1 -> full``)
+    read, while preserving disjoint ranges (``1-1 -> 1-1 -> 2-2``)."""
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.pruning import MIN_PRUNE_TOKENS
+    from local_operator.compaction.tokens import estimate_tokens
+    from local_operator.harness.types import AgentMessage, Content
+
+    def _page(rgb: tuple[int, int, int]) -> ImageContent:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), rgb).save(buf, format="PNG")
+        raw = buf.getvalue()
+        return ImageContent(
+            data=base64.b64encode(raw).decode("ascii"),
+            mime_type="image/png",
+            source_sha256=hashlib.sha256(raw).hexdigest(),
+        )
+
+    page1 = _page((20, 40, 60))
+    page1_v2 = _page((25, 45, 65))
+    page2 = _page((80, 100, 120))
+
+    def _pdf_read(
+        mid: str,
+        *,
+        range_spec: str | None,
+        pages: list[ImageContent],
+        path: str = "/d.pdf",
+    ) -> Message:
+        details: dict[str, object] = {"path": path, "rich_document": ".pdf"}
+        if range_spec is not None:
+            details["range"] = range_spec
+        content: list[Content] = [p.model_copy() for p in pages]
+        return Message(
+            id=mid,
+            role="tool",
+            tool_call_id=f"tc-{mid}",
+            tool_name="read",
+            content=content,
+            provider_payload={"details": details},
+        )
+
+    async def _run_case(
+        name: str,
+        *,
+        m3_range: str | None,
+        m3_pages: list[ImageContent],
+        expect_m2_pruned: bool,
+    ) -> None:
+        sess = make_session(tmp_path / f"sess_rich_{name}", ScriptedStream(["ok"]))
+        try:
+            m1 = _pdf_read("m1", range_spec="1-1", pages=[page1])
+            m2 = _pdf_read("m2", range_spec="1-1", pages=[page1])
+            m3 = _pdf_read("m3", range_spec=m3_range, pages=m3_pages)
+
+            hist: list[AgentMessage] = [Message.user("u"), Message.assistant("a1"), m1]
+            sess._render_history(hist)
+            hist.extend([Message.assistant("a2"), m2])
+            out_m2 = sess._render_history(hist)
+            assert not any(isinstance(b, ImageContent) for b in out_m2[4].content)
+            assert estimate_tokens(out_m2[4]) < MIN_PRUNE_TOKENS
+
+            hist.extend([Message.assistant("a3"), m3, Message.assistant("done")])
+            sess._render_history(hist)
+            sess._context.messages = list(hist)
+            for msg in hist:
+                if isinstance(msg, Message):
+                    await sess._transcript.append_message(msg)
+
+            sess._last_provider_request_ms = 1
+            await sess._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                sess._render_for_compaction(),
+            )
+
+            assert (m1.provider_payload or {}).get("pruned") is True
+            assert not (m3.provider_payload or {}).get("pruned")
+            assert sess._duplicate_frame_wire_elisions == {}
+
+            rendered = sess._render_history(sess._context.messages)
+            live_ids = [
+                m.id for m in rendered if any(isinstance(b, ImageContent) for b in m.content)
+            ]
+            if expect_m2_pruned:
+                assert (m2.provider_payload or {}).get("pruned") is True
+                assert not any(isinstance(b, ImageContent) for b in m2.content)
+                assert live_ids == ["m3"]
+            else:
+                assert not (m2.provider_payload or {}).get("pruned")
+                assert any(isinstance(b, ImageContent) for b in m2.content)
+                assert live_ids == ["m2", "m3"]
+        finally:
+            await sess.dispose()
+
+    # Covering wider range (1-1 -> 1-1 -> 1-2): m2 must be pruned, not resurrected.
+    await _run_case(
+        "covering_wider", m3_range="1-2", m3_pages=[page1_v2, page2], expect_m2_pruned=True
+    )
+    # Covering full read (1-1 -> 1-1 -> full): m2 must be pruned, not resurrected.
+    await _run_case(
+        "covering_full", m3_range=None, m3_pages=[page1_v2, page2], expect_m2_pruned=True
+    )
+    # Disjoint range (1-1 -> 1-1 -> 2-2): m2 stays preserved and rematerialized.
+    await _run_case("disjoint", m3_range="2-2", m3_pages=[page2], expect_m2_pruned=False)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_output_pruned_anchors_partial_position_restore(tmp_path) -> None:
+    """Regression for PR #5320 MINOR-1: restoring one preserved image position
+    on a multi-image ``swept`` message must leave sibling positions still
+    frozen-elided to unpruned anchors intact (e.g. behind Radient Saver's
+    frozen frontier)."""
+    import hashlib
+    import io
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import AgentMessage, Content, TextContent
+
+    def _slide(rgb: tuple[int, int, int]) -> ImageContent:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), rgb).save(buf, format="PNG")
+        raw = buf.getvalue()
+        return ImageContent(
+            data=base64.b64encode(raw).decode("ascii"),
+            mime_type="image/png",
+            source_sha256=hashlib.sha256(raw).hexdigest(),
+        )
+
+    img_a = _slide((10, 20, 30))
+    img_x = _slide((40, 50, 60))
+    img_b = _slide((100, 110, 120))
+
+    def _deck(mid: str, s1: ImageContent, s2: ImageContent) -> Message:
+        content: list[Content] = [
+            TextContent(text="Rendered /work/deck.pptx"),
+            s1.model_copy(),
+            s2.model_copy(),
+        ]
+        return Message(
+            id=mid,
+            role="tool",
+            tool_call_id=f"tc-{mid}",
+            tool_name="read",
+            content=content,
+            provider_payload={
+                "details": {
+                    "path": "/work/deck.pptx",
+                    "range": "1-2",
+                    "rich_document": ".pptx",
+                }
+            },
+        )
+
+    # 1. Direct reconciliation test verifying swept_msg.content keeps pos=1 elided
+    #    while restoring only pos=2 from canonical content.
+    #    Sequence m1=[A, X] -> m2=[A, B] -> m3=[A, B] anchors m3[1] to m1 and m3[2] to m2.
+    sess_direct = make_session(tmp_path / "sess_partial_restore_direct", ScriptedStream(["ok"]))
+    try:
+        m1 = _deck("m1", img_a, img_x)
+        m2 = _deck("m2", img_a, img_b)
+        m3 = _deck("m3", img_a, img_b)
+        hist: list[AgentMessage] = [Message.user("u"), Message.assistant("a1"), m1]
+        sess_direct._render_history(hist)
+        hist.extend([Message.assistant("a2"), m2])
+        sess_direct._render_history(hist)
+        hist.extend([Message.assistant("a3"), m3])
+        sess_direct._render_history(hist)
+        hist.append(Message.assistant("done"))
+        sess_direct._context.messages = list(hist)
+
+        # Confirm m3 has pos=1 anchored to m1 and pos=2 anchored to m2.
+        assert sess_direct._duplicate_frame_wire_elisions[("m3", 1)][2] == "m1"
+        assert sess_direct._duplicate_frame_wire_elisions[("m3", 2)][2] == "m2"
+
+        swept = sess_direct._render_for_compaction()
+        swept_by_id = {m.id: m for m in swept if m.id}
+        # Simulate prune_outputs pruning m2 (leaving m1 unpruned behind a frozen frontier).
+        swept_m2 = swept_by_id["m2"]
+        swept_m2.content = [TextContent(text="[pruned]")]
+        swept_m2.provider_payload = {**(swept_m2.provider_payload or {}), "pruned": True}
+
+        remat = sess_direct._reconcile_output_pruned_anchors(
+            swept,
+            {("m2", "builtin:read", "/work/deck.pptx#1-2#pos2")},
+            compaction_api,
+        )
+        assert remat is True
+        assert ("m3", 1) in sess_direct._duplicate_frame_wire_elisions
+        assert ("m3", 2) not in sess_direct._duplicate_frame_wire_elisions
+
+        swept_m3 = swept_by_id["m3"]
+        assert isinstance(swept_m3.content[0], TextContent)
+        assert isinstance(swept_m3.content[1], TextContent)
+        assert isinstance(swept_m3.content[2], ImageContent)
+        assert swept_m3.content[2].source_sha256 == img_b.source_sha256
+    finally:
+        await sess_direct.dispose()
+
+    # 2. End-to-end sweep with Radient Saver freezing s1 behind the frontier:
+    #    s2 is pruned by sweep, s3 restores pos=2 while keeping pos=1 frozen-elided to s1.
+    sess_saver = make_session(tmp_path / "sess_partial_restore_saver", ScriptedStream(["ok"]))
+    try:
+        s1 = _deck("s1", img_a, img_x)
+        s2 = _deck("s2", img_a, img_b)
+        s3 = _deck("s3", img_a, img_b)
+        hist2: list[AgentMessage] = [Message.user("u"), Message.assistant("a1"), s1]
+        sess_saver._render_history(hist2)
+        hist2.extend([Message.assistant("a2"), s2])
+        sess_saver._render_history(hist2)
+        hist2.extend([Message.assistant("a3"), s3])
+        sess_saver._render_history(hist2)
+        hist2.append(Message.assistant("done"))
+        sess_saver._context.messages = list(hist2)
+        for msg in hist2:
+            if isinstance(msg, Message):
+                await sess_saver._transcript.append_message(msg)
+
+        # Freeze s1 behind Saver's frontier so sweep runs on [a2, s2, a3, s3, done].
+        setattr(sess_saver._stream_fn, "_saver_chain", SimpleNamespace(frozen_ids={"s1"}))
+        sess_saver._last_provider_request_ms = 1
+        await sess_saver._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            sess_saver._render_for_compaction(),
+        )
+
+        assert not (s1.provider_payload or {}).get("pruned")
+        assert (s2.provider_payload or {}).get("pruned") is True
+        assert not (s3.provider_payload or {}).get("pruned")
+        assert ("s3", 1) in sess_saver._duplicate_frame_wire_elisions
+        assert ("s3", 2) not in sess_saver._duplicate_frame_wire_elisions
+
+        rendered = sess_saver._render_history(sess_saver._context.messages)
+        rendered_s3 = next(m for m in rendered if m.id == "s3")
+        assert [type(b).__name__ for b in rendered_s3.content] == [
+            "TextContent",
+            "TextContent",
+            "ImageContent",
+        ]
+        assert isinstance(rendered_s3.content[2], ImageContent)
+        assert rendered_s3.content[2].source_sha256 == img_b.source_sha256
+    finally:
+        await sess_saver.dispose()

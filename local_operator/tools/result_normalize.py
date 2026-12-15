@@ -1491,6 +1491,15 @@ def snapshot_exact_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
+# Matches interactive screen/pixel coordinate markers in UI/accessibility tree
+# snapshots (e.g. ``coords=model_visible``, ``@ (100,60)``, ``@(300, 200)``,
+# ``(120, 60)``). Partial line-elision (Cases 2/3/4) is bypassed whenever a
+# snapshot carries coordinates so live clickable ``(x, y)`` positions are never
+# dropped when part of the UI tree mutates (consecutive exact duplicates still
+# collapse via Case 1).
+_SNAPSHOT_COORDINATE_RE: Final = re.compile(r"(?i)\bcoords\s*=|\(\s*-?\d+\s*,\s*-?\d+\s*\)")
+
+
 def elide_unchanged_snapshot_lines(
     text: str,
     *,
@@ -1500,23 +1509,29 @@ def elide_unchanged_snapshot_lines(
     last_exact_hash: str | None = None,
     tool_name: str = "",
 ) -> tuple[str, bool]:
-    """Collapse lines already shown in recent in-context snapshots of ``tool_name``.
+    """Collapse lines already shown in the immediately preceding snapshot of ``tool_name``.
 
     Pure and deterministic given its inputs. Returns ``(output_text, changed)``:
 
-    * Emits the single-line identical-snapshot receipt ONLY when
+    * Case 1 — Emits the single-line identical-snapshot receipt ONLY when
       ``last_exact_hash`` matches ``snapshot_exact_hash(text)`` (byte-for-byte
       identical to the immediately preceding untruncated snapshot — never on
       deletions, reorders, or duplicate-count shifts).
+    * Partial line-elision (Cases 2/3/4) is bypassed whenever
+      ``previous_header is None or header != previous_header`` (top-level
+      view/window/URL changed) OR the snapshot carries interactive coordinate
+      tuples (``coords=``, ``@(x,y)``, ``(x, y)``), so live clickable
+      coordinates and switched views are never partially dropped.
     * Pure reorders (same line set in different order) return ``(text, False)``
       so order changes are never hidden.
     * Pure deletions (zero added lines, some lines removed from
       ``last_snapshot_lines``) surface the exact removed lines when at most
       :data:`SNAPSHOT_DIFF_MAX_SURFACED_REMOVALS` disappeared and savings reach
       :data:`SNAPSHOT_DIFF_MIN_SAVED_CHARS`; otherwise return ``(text, False)``.
-    * Mixed updates with ``>= 50%`` overlap and ``>= 800`` chars saved keep the
-      header and every new/changed line in order, collapse runs of unchanged
-      lines, and note any removed-line count when lines disappeared.
+    * Mixed updates on non-coordinate, same-header snapshots with ``>= 50%``
+      overlap and ``>= 800`` chars saved keep the header and every new/changed
+      line in order, collapse runs of unchanged lines, and note any
+      removed-line count when lines disappeared.
     """
     if not previous_lines or not is_eligible_snapshot_text(text):
         return text, False
@@ -1538,6 +1553,14 @@ def elide_unchanged_snapshot_lines(
             return receipt, True
         return text, False
 
+    # Bypass partial line-elision whenever the top-level view header changed or
+    # the snapshot carries interactive coordinates (dropping unchanged UI-tree
+    # lines with clickable (x, y) positions blinds GUI actions).
+    if previous_header is None or header != previous_header:
+        return text, False
+    if _SNAPSHOT_COORDINATE_RE.search(text) is not None:
+        return text, False
+
     matched = sum(1 for line in non_empty if line in previous_lines)
     if matched / len(non_empty) < SNAPSHOT_DIFF_MIN_OVERLAP_RATIO:
         return text, False
@@ -1551,20 +1574,6 @@ def elide_unchanged_snapshot_lines(
     # 2. Pure reorder or duplicate-count shift (no new lines, no removed lines):
     # keep full snapshot so ordering/multiplicity changes are never hidden.
     if added_count == 0 and not removed_lines:
-        if previous_header is not None and header == previous_header:
-            return text, False
-        # Header changed while body lines are all present in recent history
-        # (e.g. returning to View A after View B): keep header + concise note.
-        if last_snapshot_lines is not None and current_set.issubset(last_snapshot_lines):
-            return text, False
-        out_lines = [
-            header,
-            f"[... {len(non_empty)} unchanged lines from recent "
-            f"{label}snapshot in context omitted ...]",
-        ]
-        candidate = "\n".join(out_lines)
-        if len(text) - len(candidate) >= SNAPSHOT_DIFF_MIN_SAVED_CHARS:
-            return candidate, True
         return text, False
 
     # 3. Pure deletion (no new lines, lines disappeared since immediately previous snapshot):
