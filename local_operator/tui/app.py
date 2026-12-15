@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import inspect
 import logging
@@ -14724,8 +14725,14 @@ class OperatorApp(App[None]):
         result: asyncio.Future[Any] = loop.create_future()
         task: asyncio.Task[Any] | None = None
 
+        # Textual's callback runs in its own context. Bridge ONLY this
+        # observation, not the origin task's authority or other ContextVars.
+        evidence = sys.modules.get("local_operator.guard.approval_evidence")
+        observation = evidence.relay() if evidence is not None else contextlib.nullcontext()
+
         async def run_gate() -> Any:
-            return await build()
+            with observation:
+                return await build()
 
         def start() -> None:
             nonlocal task
@@ -29086,6 +29093,8 @@ class OperatorApp(App[None]):
                 title=tool_name,
                 sensitive_reference=sensitive_reference,
             ):
+                if evidence := sys.modules.get("local_operator.guard.approval_evidence"):
+                    evidence.gate_result(source.session, automatic=True)
                 return True
             # Auto without foreground authority is not Ask. Do not substitute
             # a card (or a mobile notification) for a missing grant.
@@ -29215,6 +29224,9 @@ class OperatorApp(App[None]):
         # this is the one wait in a turn that the agent is not responsible for.
         self._refresh_working_activity()
         try:
+            evidence = sys.modules.get("local_operator.guard.approval_evidence")
+            if evidence is not None and job_id is None and not prompt.answered:
+                evidence.gate_result(source.session, automatic=False)
             return await prompt.wait()
         finally:
             # Clear the registration BEFORE unmounting. `_unmount_prompt` hands
@@ -29391,7 +29403,14 @@ class OperatorApp(App[None]):
         # how a session gets abandoned.
         self._refresh_working_activity()
         try:
-            return await future
+            evidence = sys.modules.get("local_operator.guard.approval_evidence")
+            wait = (
+                evidence.ask_wait(source.session)
+                if evidence is not None and not future.done()
+                else contextlib.nullcontext()
+            )
+            with wait:
+                return await future
         except asyncio.CancelledError:
             # The tool call was cancelled out from under the question (steering,
             # a stop, or teardown). Take the card down: a question left up for a

@@ -7558,6 +7558,19 @@ class AgentLoop:
         pending call while the user decides, and a denied call never executed.
         """
         call = item.call
+        # Never let a refused call leave its pending milestone for a sibling.
+        # Only the optional, consented producer loads this module.
+        _evidence = sys.modules.get("local_operator.guard.approval_evidence")
+        observation = (
+            _evidence.claim(
+                context.tool_context,
+                excluded=context.one_turn_secret_run_active
+                or bool(context.one_turn_secret_leases)
+                or not allow_one_turn_secret,
+            )
+            if _evidence is not None
+            else None
+        )
         if item.failure is not None or item.tool is None:
             return item.failure or self._synthetic_result(call, "Tool not found.")
         tool = item.tool
@@ -7641,7 +7654,14 @@ class AgentLoop:
                     from local_operator.guard import _trace_recorder as _guard_tr
                     from local_operator.guard import work_runtime as _guard_rt
 
-                    with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT):
+                    # An awaited callback can answer Auto. Only the actual
+                    # host can distinguish that from parking on a person.
+                    gate = (
+                        _evidence.scope(observation, gating=True)
+                        if _evidence is not None
+                        else contextlib.nullcontext()
+                    )
+                    with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT), gate:
                         approved = await ask_approval(
                             tool_context.request_approval,
                             sanitize_prompt_line(call.name, limit=120),
@@ -8076,13 +8096,23 @@ class AgentLoop:
                     from local_operator.guard import decisions as _guard_dec
                     from local_operator.guard import work_runtime as _guard_rt
 
-                    with _guard_rt.trace_span(
-                        _guard_tr._SpanKind.TOOL_WORK,
-                        tool_class=_guard_dec.tool_class_of(tool.name),
+                    dispatch = (
+                        _evidence.scope(observation, execution_context)
+                        if _evidence is not None
+                        else contextlib.nullcontext()
+                    )
+                    with (
+                        _guard_rt.trace_span(
+                            _guard_tr._SpanKind.TOOL_WORK,
+                            tool_class=_guard_dec.tool_class_of(tool.name),
+                        ),
+                        dispatch,
                     ):
                         result = await tool.execute(
                             call.id, item.args, signal, on_update, execution_context
                         )
+                        if observation is not None:
+                            observation.returned(tool, result, execution_context)
                 else:
                     result = await tool.execute(
                         call.id, item.args, signal, on_update, execution_context
