@@ -1467,11 +1467,14 @@ def _check_readonly_zero_write_bin(
 
 
 def _expr_has_non_dash_prefix(node: ast.AST) -> bool:
-    """Return True iff ``node`` provably evaluates to a string not starting with ``'-'``.
+    """Return True iff ``node`` provably evaluates to an exact ``str`` not starting with ``'-'``.
 
-    Used by ``unzip`` to allow ``f"./{z}"`` or ``"./" + str(z)`` before trailing
-    member names while blocking bare dynamic variables that could smuggle
-    Info-ZIP option-negation flags like ``--p`` / ``--l`` / ``---v``.
+    Used by ``unzip`` to allow ``f"./{z}"`` before trailing member names while
+    blocking dynamic variables and ``+`` concatenation (where a ``str``
+    subclass overriding ``__radd__`` runs before ``str.__add__``) that could
+    smuggle Info-ZIP option-negation flags like ``--p`` / ``--l`` / ``---v``.
+    CPython ``BUILD_STRING`` on an f-string always produces a plain ``str``
+    beginning with the leading literal constant.
     """
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return bool(node.value) and not node.value.startswith("-")
@@ -1483,8 +1486,6 @@ def _expr_has_non_dash_prefix(node: ast.AST) -> bool:
             and bool(first.value)
             and not first.value.startswith("-")
         )
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _expr_has_non_dash_prefix(node.left)
     return False
 
 
@@ -1639,7 +1640,7 @@ def _check_safe_subprocess_bin_args(
         # args could cancel read-only mode and extract the trailing arg. Allow a
         # dynamic archive before trailing args ONLY in ``-Z*`` ZipInfo mode
         # (first arg, which has no extraction path) or with a provably non-``-``
-        # prefix (e.g. ``f"./{z}"`` / ``"./" + z``). Sole dynamic archive
+        # f-string prefix (e.g. ``f"./{z}"``). Sole dynamic archive
         # (``i + 1 == n``) stays safe because no trailing archive exists.
         is_zipinfo_mode = bool(
             resolved_args and resolved_args[0] is not None and resolved_args[0].startswith("-Z")

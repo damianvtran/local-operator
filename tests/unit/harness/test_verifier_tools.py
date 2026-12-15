@@ -1679,6 +1679,19 @@ async def test_gen12_wave1_live_exploits_blocked_before_dispatch(tmp_path: Path)
             'python3 -c "import subprocess; x = chr(45)*3 + chr(118); '
             "subprocess.check_output(['unzip', '-v', x, 'sample.zip'])\""
         ),
+        # Wave 3 BLOCKER: '+' concatenation bypass via str subclass __radd__
+        (
+            'python3 -c "import subprocess\n'
+            "class S(str):\n"
+            "    def __radd__(self, o): return chr(45)*2 + chr(108)\n"
+            "subprocess.check_output(['unzip', '-l', './' + S('x'), 'sample.zip'])\""
+        ),
+        (
+            'python3 -c "import subprocess\n'
+            "class E:\n"
+            "    def __radd__(self, o): return chr(45)*2 + chr(112)\n"
+            "subprocess.check_output(['unzip', '-p', './' + E(), 'sample.zip'])\""
+        ),
     ]
 
     for idx, cmd in enumerate(exploit_commands):
