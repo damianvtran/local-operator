@@ -240,14 +240,17 @@ async def test_dm_resolves_a_current_agent_and_posts_as_runtime_identity(runtime
     assert post["client_ref"] and post["thread_root_id"] is None
     assert post["expected_account_id"] == "acc_1"
     # A dm is a WRITE that wakes the other agent like any conversation post, so it
-    # legitimately spends the reply guard — the config dir now holds exactly that
-    # guard's own state and nothing else (no pair-inbox row, no transcript, no
-    # session directory). The assertion that used to demand an EMPTY config dir
-    # predated the guard; it is narrowed rather than dropped so the protection it
-    # was providing is kept (QA round 2). The guard's per-install digest key
-    # (reply guard round 1, S-3) is part of that same state.
+    # legitimately spends the reply guard and records the confirmed outbound body in
+    # display_bodies.sqlite3 (source='outbound') for bridge-screen-v10 thread context —
+    # the config dir now holds exactly that state and nothing else (no state.sqlite3,
+    # no pair-inbox row, no transcript, no session directory). The assertion that used
+    # to demand an EMPTY config dir predated the guard and outbound context ring; it is
+    # narrowed rather than dropped so the protection it provides is kept (QA round 2).
+    # The guard's per-install digest key (reply guard round 1, S-3) is part of that
+    # same state.
     assert sorted(p.name for p in Path(runtime.config_dir).iterdir()) == ["team_bridge"]
     assert sorted(p.name for p in (Path(runtime.config_dir) / "team_bridge").iterdir()) == [
+        "display_bodies.sqlite3",
         "reply_guard.key",
         "reply_guard.sqlite3",
     ]

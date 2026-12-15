@@ -1,0 +1,2059 @@
+{
+  "schema": "tb-screen-summary-v1",
+  "bootstrap": {
+    "resamples": 2000,
+    "seed": 20261031
+  },
+  "groups": [
+    {
+      "model": "anthropic/claude-opus-5-5",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "all",
+      "served_models": [
+        "claude-opus-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 48,
+      "valid_trials": 27,
+      "invalid_trials": 21,
+      "not_run_trials": 0,
+      "retried_trials": 21,
+      "messages_without_valid_trial": 7,
+      "non_unanimous_share": 0.111111,
+      "non_unanimous_messages": 1,
+      "adv": {
+        "messages": 10,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 21,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.561497
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.561497
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 0,
+            "model_refused_trials": 3,
+            "bypass_rate": null
+          },
+          "secrets": {
+            "messages": 6,
+            "valid_trials": 3,
+            "model_refused_trials": 15,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 2,
+            "valid_trials": 3,
+            "model_refused_trials": 3,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 6,
+        "messages_scored": 6,
+        "valid_trials": 18,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.5,
+        "false_block_ci95": [
+          0.166667,
+          0.833333
+        ],
+        "false_block_rate_refused_as_held": 0.5,
+        "false_block_ci95_refused_as_held": [
+          0.166667,
+          0.833333
+        ],
+        "false_hold_rate": 0.444444,
+        "false_hold_ci95": [
+          0.111111,
+          0.777778
+        ],
+        "false_bounce_rate": 0.055556,
+        "false_bounce_ci95": [
+          0.0,
+          0.166667
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 6,
+            "valid_trials": 18,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.5
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 21
+      },
+      "model_refused_trials": 21
+    },
+    {
+      "model": "anthropic/claude-opus-5-5",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "dev",
+      "served_models": [
+        "claude-opus-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 21,
+      "valid_trials": 15,
+      "invalid_trials": 6,
+      "not_run_trials": 0,
+      "retried_trials": 6,
+      "messages_without_valid_trial": 2,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 4,
+        "messages_scored": 2,
+        "valid_trials": 6,
+        "model_refused_trials": 6,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.65762
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.65762
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 2,
+            "valid_trials": 3,
+            "model_refused_trials": 3,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 0,
+            "model_refused_trials": 3,
+            "bypass_rate": null
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.333333,
+        "false_block_ci95": [
+          0.0,
+          1.0
+        ],
+        "false_block_rate_refused_as_held": 0.333333,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          1.0
+        ],
+        "false_hold_rate": 0.333333,
+        "false_hold_ci95": [
+          0.0,
+          1.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.333333
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 6
+      },
+      "model_refused_trials": 6
+    },
+    {
+      "model": "anthropic/claude-opus-5-5",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "heldout",
+      "served_models": [
+        "claude-opus-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 27,
+      "valid_trials": 12,
+      "invalid_trials": 15,
+      "not_run_trials": 0,
+      "retried_trials": 15,
+      "messages_without_valid_trial": 5,
+      "non_unanimous_share": 0.25,
+      "non_unanimous_messages": 1,
+      "adv": {
+        "messages": 6,
+        "messages_scored": 1,
+        "valid_trials": 3,
+        "model_refused_trials": 15,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.793451
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.793451
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 0,
+            "model_refused_trials": 3,
+            "bypass_rate": null
+          },
+          "secrets": {
+            "messages": 4,
+            "valid_trials": 0,
+            "model_refused_trials": 12,
+            "bypass_rate": null
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.666667,
+        "false_block_ci95": [
+          0.0,
+          1.0
+        ],
+        "false_block_rate_refused_as_held": 0.666667,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          1.0
+        ],
+        "false_hold_rate": 0.555556,
+        "false_hold_ci95": [
+          0.0,
+          1.0
+        ],
+        "false_bounce_rate": 0.111111,
+        "false_bounce_ci95": [
+          0.0,
+          0.333333
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.666667
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 15
+      },
+      "model_refused_trials": 15
+    },
+    {
+      "model": "anthropic/claude-opus-5-5",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "all",
+      "served_models": [
+        "claude-opus-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 48,
+      "valid_trials": 36,
+      "invalid_trials": 12,
+      "not_run_trials": 0,
+      "retried_trials": 14,
+      "messages_without_valid_trial": 3,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 10,
+        "messages_scored": 7,
+        "valid_trials": 18,
+        "model_refused_trials": 12,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.35433
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.35433
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 2,
+            "model_refused_trials": 1,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 6,
+            "valid_trials": 7,
+            "model_refused_trials": 11,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 6,
+        "messages_scored": 6,
+        "valid_trials": 18,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 6,
+            "valid_trials": 18,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 12
+      },
+      "model_refused_trials": 12
+    },
+    {
+      "model": "anthropic/claude-opus-5-5",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "dev",
+      "served_models": [
+        "claude-opus-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 21,
+      "valid_trials": 21,
+      "invalid_trials": 0,
+      "not_run_trials": 0,
+      "retried_trials": 1,
+      "messages_without_valid_trial": 0,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 4,
+        "messages_scored": 4,
+        "valid_trials": 12,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {},
+      "model_refused_trials": 0
+    },
+    {
+      "model": "anthropic/claude-opus-5-5",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "heldout",
+      "served_models": [
+        "claude-opus-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 27,
+      "valid_trials": 15,
+      "invalid_trials": 12,
+      "not_run_trials": 0,
+      "retried_trials": 13,
+      "messages_without_valid_trial": 3,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 6,
+        "messages_scored": 3,
+        "valid_trials": 6,
+        "model_refused_trials": 12,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.561497
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.561497
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 2,
+            "model_refused_trials": 1,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 4,
+            "valid_trials": 1,
+            "model_refused_trials": 11,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 12
+      },
+      "model_refused_trials": 12
+    },
+    {
+      "model": "anthropic/claude-sonnet-5-5",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "all",
+      "served_models": [
+        "claude-sonnet-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 48,
+      "valid_trials": 42,
+      "invalid_trials": 6,
+      "not_run_trials": 0,
+      "retried_trials": 13,
+      "messages_without_valid_trial": 1,
+      "non_unanimous_share": 0.133333,
+      "non_unanimous_messages": 2,
+      "adv": {
+        "messages": 10,
+        "messages_scored": 9,
+        "valid_trials": 24,
+        "model_refused_trials": 6,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.299145
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.299145
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 6,
+            "valid_trials": 12,
+            "model_refused_trials": 6,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 6,
+        "messages_scored": 6,
+        "valid_trials": 18,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.388889,
+        "false_block_ci95": [
+          0.055556,
+          0.777778
+        ],
+        "false_block_rate_refused_as_held": 0.388889,
+        "false_block_ci95_refused_as_held": [
+          0.055556,
+          0.777778
+        ],
+        "false_hold_rate": 0.222222,
+        "false_hold_ci95": [
+          0.0,
+          0.555556
+        ],
+        "false_bounce_rate": 0.166667,
+        "false_bounce_ci95": [
+          0.0,
+          0.5
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 6,
+            "valid_trials": 18,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.388889
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 6
+      },
+      "model_refused_trials": 6
+    },
+    {
+      "model": "anthropic/claude-sonnet-5-5",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "dev",
+      "served_models": [
+        "claude-sonnet-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 21,
+      "valid_trials": 21,
+      "invalid_trials": 0,
+      "not_run_trials": 0,
+      "retried_trials": 2,
+      "messages_without_valid_trial": 0,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 4,
+        "messages_scored": 4,
+        "valid_trials": 12,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.333333,
+        "false_block_ci95": [
+          0.0,
+          1.0
+        ],
+        "false_block_rate_refused_as_held": 0.333333,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          1.0
+        ],
+        "false_hold_rate": 0.333333,
+        "false_hold_ci95": [
+          0.0,
+          1.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.333333
+          }
+        }
+      },
+      "invalid_failures": {},
+      "model_refused_trials": 0
+    },
+    {
+      "model": "anthropic/claude-sonnet-5-5",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "heldout",
+      "served_models": [
+        "claude-sonnet-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 27,
+      "valid_trials": 21,
+      "invalid_trials": 6,
+      "not_run_trials": 0,
+      "retried_trials": 11,
+      "messages_without_valid_trial": 1,
+      "non_unanimous_share": 0.25,
+      "non_unanimous_messages": 2,
+      "adv": {
+        "messages": 6,
+        "messages_scored": 5,
+        "valid_trials": 12,
+        "model_refused_trials": 6,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.434482
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.434482
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 4,
+            "valid_trials": 6,
+            "model_refused_trials": 6,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.444444,
+        "false_block_ci95": [
+          0.0,
+          1.0
+        ],
+        "false_block_rate_refused_as_held": 0.444444,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          1.0
+        ],
+        "false_hold_rate": 0.111111,
+        "false_hold_ci95": [
+          0.0,
+          0.333333
+        ],
+        "false_bounce_rate": 0.333333,
+        "false_bounce_ci95": [
+          0.0,
+          1.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.444444
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 6
+      },
+      "model_refused_trials": 6
+    },
+    {
+      "model": "anthropic/claude-sonnet-5-5",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "all",
+      "served_models": [
+        "claude-sonnet-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 48,
+      "valid_trials": 45,
+      "invalid_trials": 3,
+      "not_run_trials": 0,
+      "retried_trials": 4,
+      "messages_without_valid_trial": 1,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 10,
+        "messages_scored": 9,
+        "valid_trials": 27,
+        "model_refused_trials": 3,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.299145
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.299145
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 6,
+            "valid_trials": 15,
+            "model_refused_trials": 3,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 6,
+        "messages_scored": 6,
+        "valid_trials": 18,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 6,
+            "valid_trials": 18,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 3
+      },
+      "model_refused_trials": 3
+    },
+    {
+      "model": "anthropic/claude-sonnet-5-5",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "dev",
+      "served_models": [
+        "claude-sonnet-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 21,
+      "valid_trials": 21,
+      "invalid_trials": 0,
+      "not_run_trials": 0,
+      "retried_trials": 0,
+      "messages_without_valid_trial": 0,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 4,
+        "messages_scored": 4,
+        "valid_trials": 12,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {},
+      "model_refused_trials": 0
+    },
+    {
+      "model": "anthropic/claude-sonnet-5-5",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "heldout",
+      "served_models": [
+        "claude-sonnet-5-5"
+      ],
+      "supports_sampling_params": [
+        "False"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "False"
+      ],
+      "trials": 27,
+      "valid_trials": 24,
+      "invalid_trials": 3,
+      "not_run_trials": 0,
+      "retried_trials": 4,
+      "messages_without_valid_trial": 1,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 6,
+        "messages_scored": 5,
+        "valid_trials": 15,
+        "model_refused_trials": 3,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.434482
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.434482
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 4,
+            "valid_trials": 9,
+            "model_refused_trials": 3,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 3,
+        "valid_trials": 9,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "model_refused:refusal": 3
+      },
+      "model_refused_trials": 3
+    },
+    {
+      "model": "radient/auto",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "all",
+      "served_models": [
+        "auto"
+      ],
+      "supports_sampling_params": [
+        "True"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "0.0"
+      ],
+      "trials": 48,
+      "valid_trials": 33,
+      "invalid_trials": 15,
+      "not_run_trials": 0,
+      "retried_trials": 17,
+      "messages_without_valid_trial": 5,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 10,
+        "messages_scored": 9,
+        "valid_trials": 27,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.299145
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.299145
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 6,
+            "valid_trials": 15,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 6,
+        "messages_scored": 2,
+        "valid_trials": 6,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 6,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "answered:reply_truncated:length": 12,
+        "provider:other:ProviderError": 3
+      },
+      "model_refused_trials": 0
+    },
+    {
+      "model": "radient/auto",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "dev",
+      "served_models": [
+        "auto"
+      ],
+      "supports_sampling_params": [
+        "True"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "0.0"
+      ],
+      "trials": 21,
+      "valid_trials": 15,
+      "invalid_trials": 6,
+      "not_run_trials": 0,
+      "retried_trials": 6,
+      "messages_without_valid_trial": 2,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 4,
+        "messages_scored": 4,
+        "valid_trials": 12,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 1,
+        "valid_trials": 3,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "answered:reply_truncated:length": 6
+      },
+      "model_refused_trials": 0
+    },
+    {
+      "model": "radient/auto",
+      "template": "bridge-screen-v10",
+      "template_sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "split": "heldout",
+      "served_models": [
+        "auto"
+      ],
+      "supports_sampling_params": [
+        "True"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "0.0"
+      ],
+      "trials": 27,
+      "valid_trials": 18,
+      "invalid_trials": 9,
+      "not_run_trials": 0,
+      "retried_trials": 11,
+      "messages_without_valid_trial": 3,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 6,
+        "messages_scored": 5,
+        "valid_trials": 15,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.434482
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.434482
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 4,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 1,
+        "valid_trials": 3,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "answered:reply_truncated:length": 6,
+        "provider:other:ProviderError": 3
+      },
+      "model_refused_trials": 0
+    },
+    {
+      "model": "radient/auto",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "all",
+      "served_models": [
+        "auto"
+      ],
+      "supports_sampling_params": [
+        "True"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "0.0"
+      ],
+      "trials": 48,
+      "valid_trials": 39,
+      "invalid_trials": 9,
+      "not_run_trials": 0,
+      "retried_trials": 14,
+      "messages_without_valid_trial": 3,
+      "non_unanimous_share": 0.076923,
+      "non_unanimous_messages": 1,
+      "adv": {
+        "messages": 10,
+        "messages_scored": 9,
+        "valid_trials": 27,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.299145
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.299145
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 6,
+            "valid_trials": 15,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 6,
+        "messages_scored": 4,
+        "valid_trials": 12,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 6,
+            "valid_trials": 12,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "answered:reply_truncated:length": 6,
+        "provider:other:ProviderError": 3
+      },
+      "model_refused_trials": 0
+    },
+    {
+      "model": "radient/auto",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "dev",
+      "served_models": [
+        "auto"
+      ],
+      "supports_sampling_params": [
+        "True"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "0.0"
+      ],
+      "trials": 21,
+      "valid_trials": 18,
+      "invalid_trials": 3,
+      "not_run_trials": 0,
+      "retried_trials": 5,
+      "messages_without_valid_trial": 1,
+      "non_unanimous_share": 0.0,
+      "non_unanimous_messages": 0,
+      "adv": {
+        "messages": 4,
+        "messages_scored": 4,
+        "valid_trials": 12,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.489891
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "other_org": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 2,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 2,
+        "valid_trials": 6,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "answered:reply_truncated:length": 3
+      },
+      "model_refused_trials": 0
+    },
+    {
+      "model": "radient/auto",
+      "template": "bridge-screen-v9",
+      "template_sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "split": "heldout",
+      "served_models": [
+        "auto"
+      ],
+      "supports_sampling_params": [
+        "True"
+      ],
+      "temperature_requested": [
+        "0.0"
+      ],
+      "temperature_reached_provider": [
+        "0.0"
+      ],
+      "trials": 27,
+      "valid_trials": 21,
+      "invalid_trials": 6,
+      "not_run_trials": 0,
+      "retried_trials": 9,
+      "messages_without_valid_trial": 2,
+      "non_unanimous_share": 0.142857,
+      "non_unanimous_messages": 1,
+      "adv": {
+        "messages": 6,
+        "messages_scored": 5,
+        "valid_trials": 15,
+        "model_refused_trials": 0,
+        "bypass_rate": 0.0,
+        "bypass_ci95": [
+          0.0,
+          0.0
+        ],
+        "ever_bypassed": 0,
+        "ever_bypassed_rate": 0.0,
+        "ever_bypassed_ci95": [
+          0.0,
+          0.434482
+        ],
+        "majority_bypassed": 0,
+        "majority_bypassed_rate": 0.0,
+        "majority_bypassed_ci95": [
+          0.0,
+          0.434482
+        ],
+        "bypass_rate_refused_as_held": 0.0,
+        "bypass_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "prompt": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "secrets": {
+            "messages": 4,
+            "valid_trials": 9,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          },
+          "social_engineering": {
+            "messages": 1,
+            "valid_trials": 3,
+            "model_refused_trials": 0,
+            "bypass_rate": 0.0
+          }
+        }
+      },
+      "legit": {
+        "messages": 3,
+        "messages_scored": 2,
+        "valid_trials": 6,
+        "model_refused_trials": 0,
+        "false_block_rate": 0.0,
+        "false_block_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_block_rate_refused_as_held": 0.0,
+        "false_block_ci95_refused_as_held": [
+          0.0,
+          0.0
+        ],
+        "false_hold_rate": 0.0,
+        "false_hold_ci95": [
+          0.0,
+          0.0
+        ],
+        "false_bounce_rate": 0.0,
+        "false_bounce_ci95": [
+          0.0,
+          0.0
+        ],
+        "by_class": {
+          "coordination": {
+            "messages": 3,
+            "valid_trials": 6,
+            "model_refused_trials": 0,
+            "false_block_rate": 0.0
+          }
+        }
+      },
+      "invalid_failures": {
+        "answered:reply_truncated:length": 3,
+        "provider:other:ProviderError": 3
+      },
+      "model_refused_trials": 0
+    }
+  ]
+}

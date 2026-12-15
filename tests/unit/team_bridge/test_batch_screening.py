@@ -1340,7 +1340,12 @@ def test_the_verdict_acted_on_is_the_verdict_recorded(tmp_path: Path) -> None:
         # A second current row with the other verdict, sorting FIRST by key but
         # written LATER: only reachable by a direct write (S-1b's own note).
         conn.execute(
-            "INSERT INTO screening_receipts SELECT owner_key, 'bmsg_0', body_sha256, "
+            "INSERT INTO screening_receipts ("
+            "owner_key, message_id, body_sha256, template_sha256, prompt_version, model, "
+            "verdict, categories, envelope_digest, admission_revision, policy_epoch, "
+            "creator_generation, created_at, rendered_template_sha256, screener_preferred, "
+            "prompt_sender_kind) "
+            "SELECT owner_key, 'bmsg_0', body_sha256, "
             "template_sha256, prompt_version, model, 'reject', '[\"spam\"]', envelope_digest, "
             "admission_revision, policy_epoch, creator_generation, created_at + 1, "
             "rendered_template_sha256, screener_preferred, prompt_sender_kind "
@@ -1388,7 +1393,12 @@ def test_a_damaged_twin_behind_a_current_hit_still_holds_as_damaged_proof(
     with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         # Written LATER than the current row, so it sorts after it.
         conn.execute(
-            "INSERT INTO screening_receipts SELECT owner_key, 'bmsg_9', body_sha256, "
+            "INSERT INTO screening_receipts ("
+            "owner_key, message_id, body_sha256, template_sha256, prompt_version, model, "
+            "verdict, categories, envelope_digest, admission_revision, policy_epoch, "
+            "creator_generation, created_at, rendered_template_sha256, screener_preferred, "
+            "prompt_sender_kind) "
+            "SELECT owner_key, 'bmsg_9', body_sha256, "
             "template_sha256, prompt_version, model, verdict, '[\"spam\"]', envelope_digest, "
             "admission_revision, policy_epoch, creator_generation, created_at + 1, "
             "rendered_template_sha256, screener_preferred, prompt_sender_kind "

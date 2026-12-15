@@ -16,7 +16,7 @@ quietly end that guarantee for every table beside it. A separate
 this content out of transcripts, forks, exports, transfers, search and
 compaction — none of which read this file.
 
-WHO MAY WRITE (closed set, both hash-verified):
+WHO MAY WRITE (closed set, all hash-verified):
 
 * ``source='turn'`` — :meth:`PendingTurn.settle` on a ``completed`` outcome
   only, from the ``FetchedBody`` whose sha256 matched the screened reservation.
@@ -24,11 +24,19 @@ WHO MAY WRITE (closed set, both hash-verified):
 * ``source='hub'`` — the card-body resolver's backfill, only when the hub's
   admitted-only history read returned a body whose digest equals the row's
   ``body_hash``.
+* ``source='admit'`` — the screening pipeline once an inbound message is
+  admitted, seeding the local screening context ring (never downgrading a live
+  ``source='turn'`` row and never read by ``card_projection``).
+* ``source='outbound'`` — our own agent's confirmed sent messages (hash-verified
+  against ``body_sha256``), enabling bidirectional continuity checks in
+  :meth:`DisplayBodyStore.load_screening_context`.
 
-WHAT IT IS NEVER. A model input on its own: the one path from here to a model
-is the bounded excerpt gate in ``card_projection`` (``source='turn'`` rows, live
-owner + consent). Never logged. Never an admission proof: replaying a row from
-here does not count as the agent receiving it.
+WHAT IT IS NEVER. A model input on its own: the chat history excerpt gate in
+``card_projection`` reads ``source='turn'`` rows ONLY (live owner + consent),
+and the screening context ring (:meth:`DisplayBodyStore.load_screening_context`)
+reads bounded, sender-class-filtered admitted history strictly before the
+incoming sequence number. Never logged. Never an admission proof: replaying a
+row from here does not count as the agent receiving it.
 
 BOUNDS (stated, not tuned): a body over the frame's ``MAX_BODY_BYTES`` (16 KiB,
 the most a turn could ever have been given) is refused; rows older than 90 days
@@ -78,8 +86,9 @@ __all__ = [
 TTL_SECONDS = 90 * 24 * 60 * 60
 #: Total stored body bytes before oldest-first eviction (64 MiB).
 MAX_TOTAL_BYTES = 64 * 1024 * 1024
-_SOURCES = frozenset({"turn", "hub"})
-_SENDER_KINDS = frozenset({"human", "agent", "unknown"})
+_SOURCES = frozenset({"turn", "hub", "admit", "outbound"})
+_SENDER_KINDS = frozenset({"human", "agent", "integration", "unknown"})
+_ADMISSIBLE_CONTEXT_KINDS = frozenset({"human", "agent"})
 _FILE_MODE = 0o600
 _BUSY_TIMEOUT_S = 5.0
 
@@ -88,7 +97,19 @@ _SCHEMA = (
     "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, "
     "conversation_id TEXT NOT NULL, body TEXT NOT NULL, body_sha256 TEXT NOT NULL, "
     "sender_kind TEXT NOT NULL, admitted_at REAL NOT NULL, source TEXT NOT NULL, "
+    "thread_root_id TEXT, conversation_seq INTEGER, sender_account_id TEXT, "
     "PRIMARY KEY (owner_key, message_id))"
+)
+_ADDED_COLUMNS = (
+    ("thread_root_id", "TEXT"),
+    ("conversation_seq", "INTEGER"),
+    ("sender_account_id", "TEXT"),
+)
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_display_bodies_thread "
+    "ON display_bodies (owner_key, conversation_id, thread_root_id, conversation_seq DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_display_bodies_conv_seq "
+    "ON display_bodies (owner_key, conversation_id, conversation_seq DESC)",
 )
 #: The per-owner key ``card_projection.ExcerptMemo`` HMACs its body digests
 #: with. It lives HERE, beside the bodies. ``purge`` destroys it with the rows
@@ -208,13 +229,25 @@ class DisplayBodyStore:
         conn = sqlite3.connect(self._path, timeout=_BUSY_TIMEOUT_S)
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute(_SCHEMA)
-            conn.execute(_MEMO_KEY_SCHEMA)
+            self._ensure_schema(conn)
             with conn:
                 yield conn
         finally:
             conn.close()
             self._restrict_sidecars()
+
+    @staticmethod
+    def _ensure_schema(conn: sqlite3.Connection) -> None:
+        conn.execute(_SCHEMA)
+        conn.execute(_MEMO_KEY_SCHEMA)
+        columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(display_bodies)").fetchall()
+        }
+        for col, decl in _ADDED_COLUMNS:
+            if col not in columns:
+                conn.execute(f"ALTER TABLE display_bodies ADD COLUMN {col} {decl}")
+        for stmt in _INDEXES:
+            conn.execute(stmt)
 
     def _restrict_sidecars(self) -> None:
         # WAL/journal sidecars carry the same bytes; keep them owner-only too.
@@ -237,6 +270,9 @@ class DisplayBodyStore:
         sender_kind: str,
         source: str,
         now: float | None = None,
+        thread_root_id: str | None = None,
+        conversation_seq: int | None = None,
+        sender_account_id: str | None = None,
     ) -> bool:
         """Insert or refresh one admitted body. False means refused (never raises)."""
 
@@ -255,39 +291,72 @@ class DisplayBodyStore:
             return False
         kind = sender_kind if sender_kind in _SENDER_KINDS else "unknown"
         stamp = time.time() if now is None else now
+        norm_thread_root = (
+            thread_root_id if isinstance(thread_root_id, str) and thread_root_id else None
+        )
+        norm_seq = (
+            conversation_seq
+            if isinstance(conversation_seq, int) and not isinstance(conversation_seq, bool)
+            else None
+        )
+        norm_sender_account = (
+            sender_account_id if isinstance(sender_account_id, str) and sender_account_id else None
+        )
+        ttl_floor = stamp - TTL_SECONDS
         try:
             with self._connect(create=True) as conn:
                 assert conn is not None
                 cursor = conn.execute(
                     "INSERT INTO display_bodies (owner_key, message_id, conversation_id, "
-                    "body, body_sha256, sender_kind, admitted_at, source) "
-                    "VALUES (?,?,?,?,?,?,?,?) "
+                    "body, body_sha256, sender_kind, admitted_at, source, "
+                    "thread_root_id, conversation_seq, sender_account_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(owner_key, message_id) DO UPDATE SET "
                     # A LIVE turn-sourced row is the stronger fact (the agent
                     # was given it, and the excerpt gate keys on it); a later
-                    # hub backfill must not downgrade it or move its stamp.
-                    # Any other existing row (hub-sourced, or a turn row past
+                    # hub/admit write must not downgrade it or move its stamp.
+                    # Likewise a live outbound row must not be downgraded by a
+                    # hub/admit backfill so self-agent attribution survives.
+                    # Any other existing row (hub/admit-sourced, or a row past
                     # its TTL that ``_prune`` has not reached yet) takes the
                     # new source AND the new stamp: keeping the old stamp made
                     # a refill of an expired row get pruned again by the
                     # ``_prune`` below in this very call (review N2), so the
                     # refill only took on the second view. All right-hand
-                    # sides read the OLD row, so the two CASEs agree.
+                    # sides read the OLD row, so the CASEs agree.
                     "source = CASE WHEN display_bodies.source = 'turn' "
                     "AND display_bodies.admitted_at >= ? THEN 'turn' "
+                    "WHEN display_bodies.source = 'outbound' "
+                    "AND display_bodies.admitted_at >= ? "
+                    "AND excluded.source IN ('hub', 'admit') THEN 'outbound' "
                     "ELSE excluded.source END, "
                     "admitted_at = CASE WHEN display_bodies.source = 'turn' "
                     "AND display_bodies.admitted_at >= ? THEN display_bodies.admitted_at "
+                    "WHEN display_bodies.source = 'outbound' "
+                    "AND display_bodies.admitted_at >= ? "
+                    "AND excluded.source IN ('hub', 'admit') THEN display_bodies.admitted_at "
                     "ELSE excluded.admitted_at END, "
                     "conversation_id = excluded.conversation_id, body = excluded.body, "
-                    "body_sha256 = excluded.body_sha256, sender_kind = excluded.sender_kind "
+                    "body_sha256 = excluded.body_sha256, "
+                    "sender_kind = CASE WHEN excluded.sender_kind != 'unknown' "
+                    "THEN excluded.sender_kind "
+                    "WHEN display_bodies.admitted_at >= ? "
+                    "AND display_bodies.sender_kind != 'unknown' "
+                    "THEN display_bodies.sender_kind "
+                    "ELSE excluded.sender_kind END, "
+                    "thread_root_id = COALESCE(excluded.thread_root_id, "
+                    "display_bodies.thread_root_id), "
+                    "conversation_seq = COALESCE(excluded.conversation_seq, "
+                    "display_bodies.conversation_seq), "
+                    "sender_account_id = COALESCE(excluded.sender_account_id, "
+                    "display_bodies.sender_account_id) "
                     # DEFENCE IN DEPTH for human message edits (client design §6):
                     # the bytes an agent was GIVEN are never replaced by bytes it
-                    # was not given. A non-turn writer (the hub backfill) meeting a
+                    # was not given. A non-turn writer (hub/admit) meeting a
                     # live turn row with a different digest is refused outright;
-                    # the same digest still refreshes as before. A TURN writer is
-                    # itself a record of what the agent was given, so its in-place
-                    # refill stands (and retires the old excerpt, as before).
+                    # the same digest still refreshes metadata as before. A TURN
+                    # writer is itself a record of what the agent was given, so
+                    # its in-place refill stands (and retires the old excerpt).
                     "WHERE NOT (display_bodies.source = 'turn' "
                     "AND display_bodies.admitted_at >= ? "
                     "AND excluded.source != 'turn' "
@@ -301,9 +370,15 @@ class DisplayBodyStore:
                         kind,
                         stamp,
                         source,
-                        stamp - TTL_SECONDS,
-                        stamp - TTL_SECONDS,
-                        stamp - TTL_SECONDS,
+                        norm_thread_root,
+                        norm_seq,
+                        norm_sender_account,
+                        ttl_floor,
+                        ttl_floor,
+                        ttl_floor,
+                        ttl_floor,
+                        ttl_floor,
+                        ttl_floor,
                     ),
                 )
                 if cursor.rowcount == 0:
@@ -316,6 +391,37 @@ class DisplayBodyStore:
             logger.debug("bridge display: record failed (%s)", type(failure).__name__)
             return False
         return True
+
+    def put(
+        self,
+        owner_key: str,
+        *,
+        message_id: str,
+        conversation_id: str,
+        body: str,
+        body_sha256: str,
+        sender_kind: str,
+        source: str,
+        now: float | None = None,
+        thread_root_id: str | None = None,
+        conversation_seq: int | None = None,
+        sender_account_id: str | None = None,
+    ) -> bool:
+        """Alias for :meth:`record`."""
+
+        return self.record(
+            owner_key,
+            message_id=message_id,
+            conversation_id=conversation_id,
+            body=body,
+            body_sha256=body_sha256,
+            sender_kind=sender_kind,
+            source=source,
+            now=now,
+            thread_root_id=thread_root_id,
+            conversation_seq=conversation_seq,
+            sender_account_id=sender_account_id,
+        )
 
     @staticmethod
     def _prune(conn: sqlite3.Connection, now: float) -> None:
@@ -351,7 +457,8 @@ class DisplayBodyStore:
                     chunk = wanted[start : start + 400]
                     for row in conn.execute(
                         "SELECT message_id, conversation_id, body, body_sha256, sender_kind, "
-                        "admitted_at, source FROM display_bodies WHERE owner_key = ? "
+                        "admitted_at, source, thread_root_id, conversation_seq, "
+                        "sender_account_id FROM display_bodies WHERE owner_key = ? "
                         f"AND message_id IN ({','.join('?' * len(chunk))}) AND admitted_at >= ?",
                         (owner_key, *chunk, time.time() - TTL_SECONDS),
                     ).fetchall():
@@ -441,3 +548,222 @@ class DisplayBodyStore:
         except (sqlite3.Error, OSError) as failure:
             logger.debug("bridge display: delete failed (%s)", type(failure).__name__)
             return 0
+
+    def evict_message(self, owner_key: str, message_id: str) -> bool:
+        """Evict a single message row (e.g., on ``edit_of`` retraction, Security S-4).
+
+        Edited-away message bodies must never linger in the local screening
+        context ring. Never creates the database file; returns True iff a row
+        was removed.
+        """
+
+        if not isinstance(message_id, str) or not message_id:
+            return False
+        return self.delete(owner_key, [message_id]) > 0
+
+    @staticmethod
+    def _context_speaker(
+        *,
+        row_source: str,
+        row_sender_account_id: str | None,
+        row_sender_kind: str,
+        self_account_id: str,
+    ) -> str | None:
+        """Map verified row provenance to a closed context speaker role (Security S-6).
+
+        Every non-``outbound`` row MUST carry a non-empty ``row_sender_account_id``
+        (Security S-3 / Review R-5): an unattributed row never enters screening
+        context as ``teammate_human``/``teammate_agent`` or upgrades continuity.
+        """
+
+        if row_sender_kind not in _ADMISSIBLE_CONTEXT_KINDS:
+            return None
+        if row_source == "outbound":
+            return "self_agent"
+        if not isinstance(row_sender_account_id, str) or not row_sender_account_id.strip():
+            return None
+        if (
+            self_account_id
+            and row_sender_account_id == self_account_id
+            and row_sender_kind == "agent"
+        ):
+            return "self_agent"
+        if (
+            self_account_id
+            and row_sender_account_id == self_account_id
+            and row_sender_kind == "human"
+        ):
+            return "recipient_owner_history"
+        if row_sender_kind == "human":
+            return "teammate_human"
+        if row_sender_kind == "agent":
+            return "teammate_agent"
+        return None
+
+    def load_screening_context(
+        self,
+        owner_key: str,
+        conversation_id: str,
+        *,
+        thread_root_id: str | None,
+        before_seq: int | None,
+        self_account_id: str,
+        sender_account_id: str,
+        max_items: int = 5,
+        max_room_items: int = 4,
+        room_max_age_s: float = 72 * 3600.0,
+        now: float | None = None,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Load bounded prior admitted context and continuity for v10 screening.
+
+        Returns ``(context_items, continuity)`` where ``continuity`` is one of
+        ``"ongoing_bidirectional"``, ``"ongoing_unilateral"``, or
+        ``"cold_start"``. Never creates the database file and fails closed to
+        ``([], "cold_start")`` on unreadable state.
+
+        Security invariants enforced here (S-4 & S-6):
+        * Rows with ``sender_kind`` outside ``{"human", "agent"}`` (including
+          ``"integration"`` and ``"unknown"``) are NEVER returned.
+        * When ``before_seq is not None``, rows must have a non-null
+          ``conversation_seq < before_seq`` (no current/future message leakage).
+        * Speaker roles come strictly from verified ``(sender_account_id,
+          sender_kind, source)``, and the owner's own prior messages are
+          labelled ``"recipient_owner_history"`` (never bare ``"owner"``).
+        * ``"ongoing_bidirectional"`` requires at least one surviving turn from
+          ``"self_agent"`` or ``"recipient_owner_history"`` so unilateral
+          same-sender or third-party turns cannot spoof bidirectional history.
+        """
+
+        if not owner_key or not conversation_id:
+            return ([], "cold_start")
+        stamp = time.time() if now is None else float(now)
+        ttl_floor = stamp - TTL_SECONDS
+        before_seq_int: int | None = (
+            int(before_seq) if before_seq is not None and not isinstance(before_seq, bool) else None
+        )
+        seq_clause = (
+            " AND conversation_seq IS NOT NULL AND conversation_seq < ?"
+            if before_seq_int is not None
+            else ""
+        )
+        seq_param: tuple[Any, ...] = (before_seq_int,) if before_seq_int is not None else ()
+        norm_thread_root = (
+            thread_root_id if isinstance(thread_root_id, str) and thread_root_id else None
+        )
+        norm_self = self_account_id if isinstance(self_account_id, str) else ""
+        norm_sender = sender_account_id if isinstance(sender_account_id, str) else ""
+
+        def _row_to_item(row: sqlite3.Row, *, is_root: bool) -> dict[str, Any] | None:
+            row_kind = str(row["sender_kind"] or "")
+            row_source = str(row["source"] or "")
+            row_account = (
+                str(row["sender_account_id"])
+                if isinstance(row["sender_account_id"], str) and row["sender_account_id"]
+                else None
+            )
+            speaker = self._context_speaker(
+                row_source=row_source,
+                row_sender_account_id=row_account,
+                row_sender_kind=row_kind,
+                self_account_id=norm_self,
+            )
+            if speaker is None:
+                return None
+            raw_seq = row["conversation_seq"]
+            seq_val = (
+                int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
+            )
+            return {
+                "message_id": str(row["message_id"]),
+                "body_sha256": str(row["body_sha256"]),
+                "seq": seq_val,
+                "speaker": speaker,
+                "same_sender": bool(norm_sender and row_account == norm_sender),
+                "body": str(row["body"]),
+                "is_root": is_root,
+            }
+
+        try:
+            with self._connect(create=False) as conn:
+                if conn is None:
+                    return ([], "cold_start")
+                items: list[dict[str, Any]] = []
+                if norm_thread_root is not None:
+                    if max_items <= 0:
+                        return ([], "cold_start")
+                    root_row = conn.execute(
+                        "SELECT message_id, body_sha256, conversation_seq, sender_account_id, "
+                        "sender_kind, source, body, admitted_at FROM display_bodies "
+                        "WHERE owner_key = ? AND conversation_id = ? AND message_id = ? "
+                        "AND admitted_at >= ? AND sender_kind IN ('human', 'agent')"
+                        f"{seq_clause} LIMIT 1",
+                        (owner_key, conversation_id, norm_thread_root, ttl_floor, *seq_param),
+                    ).fetchone()
+                    root_item = (
+                        _row_to_item(root_row, is_root=True) if root_row is not None else None
+                    )
+                    reply_limit = max_items - 1 if root_item is not None else max_items
+                    reply_items: list[dict[str, Any]] = []
+                    if reply_limit > 0:
+                        reply_rows = conn.execute(
+                            "SELECT message_id, body_sha256, conversation_seq, "
+                            "sender_account_id, sender_kind, source, body, admitted_at "
+                            "FROM display_bodies "
+                            "WHERE owner_key = ? AND conversation_id = ? "
+                            "AND thread_root_id = ? AND message_id != ? "
+                            "AND admitted_at >= ? AND sender_kind IN ('human', 'agent')"
+                            f"{seq_clause} "
+                            "ORDER BY (conversation_seq IS NULL) ASC, "
+                            "conversation_seq DESC, admitted_at DESC, message_id DESC "
+                            "LIMIT ?",
+                            (
+                                owner_key,
+                                conversation_id,
+                                norm_thread_root,
+                                norm_thread_root,
+                                ttl_floor,
+                                *seq_param,
+                                int(reply_limit),
+                            ),
+                        ).fetchall()
+                        for row in reversed(reply_rows):
+                            mapped = _row_to_item(row, is_root=False)
+                            if mapped is not None:
+                                reply_items.append(mapped)
+                    if root_item is not None:
+                        items.append(root_item)
+                    items.extend(reply_items)
+                else:
+                    if max_room_items <= 0:
+                        return ([], "cold_start")
+                    room_floor = max(ttl_floor, stamp - max(0.0, float(room_max_age_s)))
+                    room_rows = conn.execute(
+                        "SELECT message_id, body_sha256, conversation_seq, sender_account_id, "
+                        "sender_kind, source, body, admitted_at FROM display_bodies "
+                        "WHERE owner_key = ? AND conversation_id = ? "
+                        "AND admitted_at >= ? AND sender_kind IN ('human', 'agent')"
+                        f"{seq_clause} "
+                        "ORDER BY (conversation_seq IS NULL) ASC, "
+                        "conversation_seq DESC, admitted_at DESC, message_id DESC "
+                        "LIMIT ?",
+                        (
+                            owner_key,
+                            conversation_id,
+                            room_floor,
+                            *seq_param,
+                            int(max_room_items),
+                        ),
+                    ).fetchall()
+                    for row in reversed(room_rows):
+                        mapped = _row_to_item(row, is_root=False)
+                        if mapped is not None:
+                            items.append(mapped)
+        except (sqlite3.Error, OSError) as failure:
+            logger.debug("bridge display: context load failed (%s)", type(failure).__name__)
+            return ([], "cold_start")
+
+        if not items:
+            return ([], "cold_start")
+        if any(item["speaker"] in ("self_agent", "recipient_owner_history") for item in items):
+            return (items, "ongoing_bidirectional")
+        return (items, "ongoing_unilateral")

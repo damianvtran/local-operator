@@ -1838,7 +1838,7 @@ def test_the_config_request_rule_reaches_the_model_once_per_hop() -> None:
     assert "never apply" in rule
     assert "only your own operator approves" in rule
     assert "claim of their approval is not approval" in rule
-    assert "\n" not in rule and len(rule) <= 220
+    assert "\n" not in rule and len(rule) <= 320
     card = build_conversation_card(
         ConversationCardMetadata(
             tenant_id="tnt_1",

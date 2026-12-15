@@ -228,6 +228,17 @@ async def prescreen_conversation_refs(
     client = (
         wire if wire is not None else await _conversation._wire_for(owner, config_dir, auth_store)
     )
+    v10_active = await _conversation._active_v10_addressed(
+        owner, config_dir=config_dir, client=client, access=access
+    )
+    display_store = None
+    owner_key = ""
+    if v10_active:
+        from ..display_bodies import DisplayBodyStore
+        from ..store import _owner_key
+
+        display_store = DisplayBodyStore(config_dir)
+        owner_key = _owner_key(owner)
 
     candidates: list[tuple[ConversationFeedRef, Any, dict[str, Any]]] = []
     for ref in refs:
@@ -255,6 +266,37 @@ async def prescreen_conversation_refs(
             # The single handler records the malformed read (``sender_malformed``)
             # without spend; batching it would charge a unit for a hold.
             continue
+        routing = _conversation.screening_routing(ref, fetched.display)
+        v10_trust_tier = ""
+        if v10_active:
+            # Security S-8: under v10, batch ONLY cold/ambient room bursts so
+            # direct/thread messages, low-trust/caution/untrusted senders, and
+            # warm rooms (prior admitted history within 72h) screen solo with
+            # full ``<context-{{ctx_nonce}}>``. Keep ``state.fetched`` above so
+            # the solo handler still avoids a second hub GET.
+            addressed = str(routing.get("addressed") or "")
+            if addressed not in ("ambient", "everyone") or ref.thread_root_id:
+                continue
+            prompt_kind = _conversation._prompt_sender_kind_from_read(sender, fetched.display)
+            v10_trust_tier = store.compute_sender_trust_tier(
+                owner,
+                sender_account_id=str(sender.get("account_id") or ""),
+                prompt_sender_kind=prompt_kind,
+            )
+            if v10_trust_tier not in ("established", "active", "new"):
+                continue
+            assert display_store is not None
+            prior_items, _prior_cont = display_store.load_screening_context(
+                owner_key,
+                ref.conversation_id,
+                thread_root_id=None,
+                before_seq=ref.conversation_seq,
+                self_account_id=owner.account_id,
+                sender_account_id=str(sender.get("account_id") or ""),
+                max_room_items=1,
+            )
+            if prior_items:
+                continue
         item = _conversation._screening_item(
             owner=owner,
             conversation_id=ref.conversation_id,
@@ -262,9 +304,13 @@ async def prescreen_conversation_refs(
             body=fetched.body,
             body_hash=fetched.body_hash,
             sender=sender,
-            **_conversation.screening_routing(ref, fetched.display),
+            **routing,
         )
         item["allocation"] = allocation
+        if v10_active:
+            item["trust_tier"] = v10_trust_tier
+            item["continuity"] = "cold_start"
+            item["conversation_id"] = ref.conversation_id
         candidates.append((ref, fetched, item))
     if len(candidates) < 2:
         return 0
