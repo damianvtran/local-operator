@@ -187,6 +187,45 @@ def _b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+def base_terms_digest_v1(
+    tenant: str,
+    collection_rev: int,
+    scopes: Sequence[str],
+) -> str:
+    """Canonical SHA-256 base terms digest matching Go ``TermsDigest`` (v1)."""
+
+    return _digest(
+        {
+            "v": "radient-guard-terms-v1",
+            "tenant": tenant,
+            "collection_rev": int(collection_rev),
+            "scopes": sorted(set(scopes)),
+        }
+    )
+
+
+def team_attribution_terms_digest_v2(
+    tenant: str,
+    collection_rev: int,
+    scopes: Sequence[str],
+    base_gen: int,
+    era: str,
+) -> str:
+    """Canonical SHA-256 digest matching Go ``TeamAttributionTermsDigest``."""
+
+    return _digest(
+        {
+            "v": "radient-guard-terms-team-attribution-v2",
+            "tenant": tenant,
+            "collection_rev": int(collection_rev),
+            "scopes": sorted(set(scopes)),
+            "added": [SCOPE_TEAM_ATTRIBUTION],
+            "era": era,
+            "base_gen": int(base_gen),
+        }
+    )
+
+
 def optional_terms_digest_work_safety(
     tenant: str,
     collection_rev: int,
@@ -2430,6 +2469,25 @@ class GuardConsentHost:
         }
         if card.rendered_terms_digest in prompt_digests:
             return False
+        # Unconditionally reject canonical base TermsDigest and team-attribution
+        # offer digests even for an unseen bumped collection_rev (S-10).
+        forbidden_digests: set[str] = {
+            base_terms_digest_v1(card.tenant, card.collection_rev, card.scopes)
+        }
+        if SCOPE_TEAM_ATTRIBUTION in card.scopes:
+            without_ta = [s for s in card.scopes if s != SCOPE_TEAM_ATTRIBUTION]
+            if without_ta:
+                forbidden_digests.add(
+                    base_terms_digest_v1(card.tenant, card.collection_rev, without_ta)
+                )
+            if card.base_gen >= 1:
+                forbidden_digests.add(
+                    team_attribution_terms_digest_v2(
+                        card.tenant, card.collection_rev, card.scopes, card.base_gen, card.era
+                    )
+                )
+        if card.rendered_terms_digest in forbidden_digests:
+            return False
         if card.item == SCOPE_WORK_SAFETY:
             offer_like = optional_terms_digest_work_safety(
                 card.tenant,
@@ -2582,10 +2640,20 @@ class GuardConsentHost:
                             " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
                             (tenant, namespace_epoch, OFFER_WORK_SAFETY_V1),
                         )
+                    elif known_status and has_safety_withdrawal:
+                        # Server transitioned the grant from active to retired (e.g.
+                        # org_off, entitlement_lapsed, rev bump, or era change): clear
+                        # stale was_active so the retired withdrawal digest succeeds (S-9).
+                        conn.execute(
+                            "UPDATE guard_optional_declined SET was_active = 0"
+                            " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                            (tenant, namespace_epoch, OFFER_WORK_SAFETY_V1),
+                        )
                     elif known_status and not has_safety_withdrawal:
                         # Server confirms neither active grant nor withdrawal card remains.
                         conn.execute(
-                            "UPDATE guard_optional_declined SET state = 'withdrawn', at = ?"
+                            "UPDATE guard_optional_declined"
+                            " SET state = 'withdrawn', was_active = 0, at = ?"
                             " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
                             (now, tenant, namespace_epoch, OFFER_WORK_SAFETY_V1),
                         )
@@ -3204,6 +3272,7 @@ class GuardConsentHost:
         # OUTSIDE the SQLite transaction (S-5 lock order).
         self._strip_local_work_safety(self._config_dir, tenant)
 
+        refreshed = False
         if _retry or withdrawal is None:
             # Refresh status to fetch a fresh server withdrawal descriptor (or
             # detect that the server already removed the grant, e.g. from Console).
@@ -3221,7 +3290,7 @@ class GuardConsentHost:
         if withdrawal is None:
             return AcceptOutcome("failed", "guard_withdraw_pending")
 
-        # Validate withdrawal descriptor strictly against local held scopes & digest (S-2).
+        # Validate withdrawal descriptor strictly against local held scopes & digest (S-2/S-9).
         conn = self._store.connect()
         try:
             conn.execute("BEGIN")
@@ -3233,9 +3302,14 @@ class GuardConsentHost:
                 " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
                 (tenant, epoch, card_key),
             ).fetchone()
-            effective_active = had_active_grant or (
-                prior_dec is not None and bool(prior_dec["was_active"])
-            )
+            if refreshed:
+                # Post-refresh status is authoritative: if server moved the grant to
+                # retired, sync_optional_status already cleared was_active=0 (S-9).
+                effective_active = prior_dec is not None and bool(prior_dec["was_active"])
+            else:
+                effective_active = had_active_grant or (
+                    prior_dec is not None and bool(prior_dec["was_active"])
+                )
             if not self._validate_optional_withdrawal_against_local(
                 conn, tenant, epoch, withdrawal, had_active_grant=effective_active
             ):

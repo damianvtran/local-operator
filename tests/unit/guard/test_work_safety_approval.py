@@ -2183,3 +2183,154 @@ async def test_tui_wave1_compact_layout_60x20_keyboard_esc_stepback_pending_and_
             assert not screen4.query("#guard-stop-safety")
             body_lines = [str(w.render()) for w in screen4.query(".guard-line")]
             assert any("Stopped collecting safety signals" in line for line in body_lines)
+
+
+def test_s9_offline_active_withdraw_completes_when_server_transitions_to_retired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-9: active grant -> offline withdraw -> server retired digest succeeds cleanly."""
+
+    with _optional_fixture() as fx:
+        key_store = _CountingKeyStore()
+        host = _seed_live_base_consent(tmp_path, fx=fx, key_store=key_store, epoch=2)
+        host.sync_optional_status(
+            TENANT,
+            {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "active_grants": {C.OFFER_WORK_SAFETY_V1: {"grant_gen": GRANT_GEN_1}},
+            },
+            namespace_epoch=2,
+        )
+        # Withdraw while offline -> persists withdraw_pending with was_active=1.
+        offline = C.GuardConsentHost(tmp_path, transport=None, key_store=key_store, mirror=False)
+        res = offline.withdraw_optional(TENANT, C.SCOPE_WORK_SAFETY)
+        assert res.status == "failed" and res.code == "guard_withdraw_pending"
+        assert offline.optional_withdraw_pending(TENANT) is True
+
+        # Before reconnect, server transitions the grant to RETIRED (active_grants={},
+        # withdrawal carries retired consent_id/consent_gen digest at bumped rev=2).
+        retired_digest = C.optional_withdraw_digest_work_safety(
+            TENANT,
+            2,
+            ERA_1,
+            retired_consent_id="cons_retired_123",
+            consent_gen=4,
+        )
+        retired_card = {
+            "item": C.SCOPE_WORK_SAFETY,
+            "tenant": TENANT,
+            "collection_rev": 2,
+            "revocation_gen": 0,
+            "scopes": ["decisions", "trace_detail"],
+            "rendered_terms_digest": retired_digest,
+            "era": ERA_1,
+        }
+        fx.requests.clear()
+        monkeypatch.setattr(C, "team_tenants", lambda _r: [(TENANT, "Acme")])
+        fx.status_reply = {
+            "status": "org_off",
+            "namespace_epoch": 2,
+            "active_grants": {},
+            "withdrawals": {C.OFFER_WORK_SAFETY_V1: retired_card},
+        }
+
+        def _after_retired_withdraw(_body: Any) -> None:
+            fx.status_reply = {
+                "status": "org_off",
+                "namespace_epoch": 2,
+                "active_grants": {},
+            }
+
+        fx.on_grant = _after_retired_withdraw
+        C.check_point(
+            tmp_path,
+            boundary="reconnect_retired",
+            transport_factory=lambda: _radient_client(fx),
+            key_store=key_store,
+        )
+        grant_posts = [r for r in fx.requests if r["path"] == "/v1/guard/consents"]
+        assert len(grant_posts) == 1
+        assert grant_posts[0]["body"]["payload"]["terms_digest"] == retired_digest
+        assert host.optional_withdraw_pending(TENANT) is False
+        assert host.active_optional_grant(TENANT) is None
+
+
+def test_s10_retired_withdrawal_unconditionally_rejects_base_and_team_attr_terms_digests(
+    tmp_path: Path,
+) -> None:
+    """S-10: retired withdrawal smuggling unseen-rev base or team-attr TermsDigest is refused."""
+
+    with _optional_fixture() as fx:
+        key_store = _CountingKeyStore()
+        host = _seed_live_base_consent(
+            tmp_path,
+            fx=fx,
+            key_store=key_store,
+            epoch=2,
+            scopes=["decisions", "trace_detail"],
+        )
+        fx.requests.clear()
+
+        unseen_rev = 99
+        base_scopes = ["decisions", "trace_detail"]
+        ta_scopes = ["decisions", "team_attribution", "trace_detail"]
+        smuggled_cards = [
+            # 1. Base radient-guard-terms-v1 over card.scopes at unseen rev 99.
+            {
+                "item": C.SCOPE_WORK_SAFETY,
+                "tenant": TENANT,
+                "collection_rev": unseen_rev,
+                "revocation_gen": 0,
+                "scopes": base_scopes,
+                "rendered_terms_digest": C.base_terms_digest_v1(TENANT, unseen_rev, base_scopes),
+                "era": ERA_1,
+            },
+            # 2. Base radient-guard-terms-v1 over card.scopes minus team_attribution.
+            {
+                "item": C.SCOPE_WORK_SAFETY,
+                "tenant": TENANT,
+                "collection_rev": unseen_rev,
+                "revocation_gen": 0,
+                "scopes": ta_scopes,
+                "rendered_terms_digest": C.base_terms_digest_v1(TENANT, unseen_rev, base_scopes),
+                "era": ERA_1,
+            },
+            # 3. Team-attribution v2 offer digest at unseen rev 99.
+            {
+                "item": C.SCOPE_WORK_SAFETY,
+                "tenant": TENANT,
+                "collection_rev": unseen_rev,
+                "revocation_gen": 0,
+                "scopes": ta_scopes,
+                "rendered_terms_digest": C.team_attribution_terms_digest_v2(
+                    TENANT, unseen_rev, ta_scopes, 3, ERA_1
+                ),
+                "era": ERA_1,
+                "base_gen": 3,
+            },
+        ]
+        # Mark team_attribution locally held in guard_active_grants after each sync
+        # so ta_scopes passes scope-subset checks and rejection proves S-10 digest checks.
+        for smuggled in smuggled_cards:
+            host.sync_optional_status(
+                TENANT,
+                {
+                    "status": "sharing",
+                    "namespace_epoch": 2,
+                    "active_grants": {},
+                    "withdrawals": {C.OFFER_WORK_SAFETY_V1: smuggled},
+                },
+                namespace_epoch=2,
+            )
+            with closing(host.store.connect()) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO guard_active_grants"
+                    " (tenant, namespace_epoch, grant_key, grant_gen, updated_at)"
+                    " VALUES (?, 2, ?, ?, 1.0)",
+                    (TENANT, C.OFFER_TEAM_ATTRIBUTION_V1, "44" * 16),
+                )
+            outcome = host.withdraw_optional(TENANT, C.SCOPE_WORK_SAFETY)
+            assert outcome.status == "failed"
+            assert outcome.code == "guard_optional_card_invalid"
+        assert not [r for r in fx.requests if r["path"] == "/v1/guard/consents"]
