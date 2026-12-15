@@ -517,6 +517,156 @@ async def test_show_image_caption_secret_scrubbing_worker_and_parent(tmp_path: P
 
 
 @pytest.mark.asyncio
+async def test_show_image_caption_scrubs_multiline_and_boundary_straddling_secrets(
+    tmp_path: Path,
+) -> None:
+    """Secrets in captions must be scrubbed BEFORE newline collapse and 512-char slicing."""
+    multiline_secret = "MULTI_LINE_BEGIN_1111\nMULTI_LINE_END_2222"
+    straddle_secret = "STRADDLE_SECRET_AABBCCDD11223344"
+
+    store = VariableStore()
+    store.store_credential("K_MULTI", multiline_secret, "vault", trim=False)
+    store.store_credential("K_STRAD", straddle_secret, "vault", trim=False)
+    ctx = ToolContext(cwd=str(tmp_path), session_id="eval-img-secret-edge", variables=store)
+
+    png = _make_png_bytes(64, 64)
+    b64 = base64.b64encode(png).decode("ascii")
+
+    # Cell 1 binds both secrets; Cell 2 passes them into show_image() captions so
+    # runtime scrubbing inside show_image() is exercised end-to-end.
+    bind_res = await _call(ctx, "m = secrets['K_MULTI']\ns = secrets['K_STRAD']\n(len(m), len(s))")
+    assert bind_res.is_error is False, bind_res.text
+
+    code = (
+        "import base64\n"
+        f"raw = base64.b64decode({b64!r})\n"
+        "m = globals()['m']\n"
+        "s = globals()['s']\n"
+        "r1 = show_image(raw, 'hdr ' + m)\n"
+        "r2 = show_image(raw, 'a' * 500 + s)\n"
+        "r3 = show_image(raw, 'b' * 508 + s)\n"
+        "(r1, r2, r3)\n"
+    )
+    result = await _call(ctx, code)
+    assert result.is_error is False, result.text
+    assert len(_image_blocks(result)) == 3
+
+    for leaked_fragment in (
+        "MULTI_LINE_BEGIN",
+        "MULTI_LINE_END",
+        "1111",
+        "2222",
+        "STRADDLE_SECRET",
+        "STRADDLE_SE",
+        "STRADDLE",
+        "STRAD",
+        "AABBCCDD",
+    ):
+        assert leaked_fragment not in result.text, f"leaked {leaked_fragment!r} in {result.text!r}"
+    assert "[image 1: hdr [redacted] (" in result.text
+    assert "Queued image 1/4" in result.text
+    assert "[redacted]" in result.text
+
+    # Also exercise worker _handle directly (independent of parent redaction) to
+    # confirm both stored captions and show_image()'s return string are scrubbed
+    # before .splitlines() and before slicing to IMAGE_CAPTION_CHAR_LIMIT.
+    worker_ns: dict[str, Any] = {"secrets": eval_worker._LazySecrets()}
+    worker_resp = eval_worker._handle(
+        worker_ns,
+        {
+            "id": "scrub-edge-direct",
+            "code": (
+                "import base64\n"
+                f"raw = base64.b64decode({b64!r})\n"
+                "m = secrets['DIRECT_MULTI']\n"
+                "s = secrets['DIRECT_STRAD']\n"
+                "r1 = show_image(raw, 'hdr ' + m)\n"
+                "r2 = show_image(raw, 'a' * 500 + s)\n"
+                "(r1, r2)\n"
+            ),
+            "session_credentials": {
+                "DIRECT_MULTI": multiline_secret,
+                "DIRECT_STRAD": straddle_secret,
+            },
+        },
+    )
+    assert worker_resp["ok"] is True, worker_resp
+    assert len(worker_resp["images"]) == 2
+    cap_multi = worker_resp["images"][0]["caption"]
+    cap_straddle = worker_resp["images"][1]["caption"]
+    result_str = worker_resp["result"] or ""
+    assert cap_multi == "hdr [redacted]"
+    assert cap_straddle == ("a" * 500) + "[redacted]"
+    for text_surface in (cap_multi, cap_straddle, result_str):
+        for leaked_fragment in ("MULTI_LINE", "1111", "2222", "STRADDLE", "AABBCCDD"):
+            assert leaked_fragment not in text_surface
+
+
+def test_shrink_image_for_ipc_defaults_to_ingest_max_edge() -> None:
+    """Omitted max_edge shrinks directly to 1024px to avoid a second parent resize."""
+    # Wide noisy RGB image that exceeds a tight target_bytes so _shrink_image_for_ipc
+    # must downscale and JPEG-encode.
+    raw = _make_photographic_png_bytes(1600, 800)
+    target = max(len(raw) // 2, 128 * 1024)
+
+    shrunk_default = eval_worker._shrink_image_for_ipc(raw, target, max_edge_hint=None)
+    assert shrunk_default is not None
+    with Image.open(io.BytesIO(shrunk_default)) as img_default:
+        assert max(img_default.size) == IMAGE_INGEST_MAX_EDGE
+
+    shrunk_explicit = eval_worker._shrink_image_for_ipc(raw, target, max_edge_hint=1280)
+    assert shrunk_explicit is not None
+    with Image.open(io.BytesIO(shrunk_explicit)) as img_explicit:
+        assert max(img_explicit.size) == IMAGE_SCREEN_MAX_EDGE
+
+
+def test_shrink_image_for_ipc_composites_pa_and_rgba_premultiplied_alpha_onto_white(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """JPEG fallback composites transparent PA and RGBa modes onto white, not black."""
+    from PIL import ImageOps
+
+    # 1) Real PA TIFF with fully transparent background + high-entropy center so
+    # lossless PNG (~54 KiB) exceeds target_bytes (25 KiB) while JPEG (~12.5 KiB) fits.
+    base = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+    px = base.load()
+    assert px is not None
+    state = 0x12345678
+    for y in range(64, 192):
+        for x in range(64, 192):
+            state = (1103515245 * state + 12345) & 0x7FFFFFFF
+            px[x, y] = ((state >> 16) & 255, (state >> 8) & 255, state & 255, 255)
+
+    pa_img = base.convert("PA")
+    pa_buf = io.BytesIO()
+    pa_img.save(pa_buf, format="TIFF")
+    pa_raw = pa_buf.getvalue()
+
+    target = 25_000
+    shrunk_pa = eval_worker._shrink_image_for_ipc(pa_raw, target, max_edge_hint=256)
+    assert shrunk_pa is not None
+    with Image.open(io.BytesIO(shrunk_pa)) as decoded_pa:
+        assert decoded_pa.format == "JPEG"
+        # Top-left transparent corner must composite onto white (~255), not black (0).
+        corner = decoded_pa.convert("RGB").getpixel((2, 2))
+        assert isinstance(corner, tuple) and min(corner) >= 245
+
+    # 2) Premultiplied RGBa image (returned via exif_transpose) must likewise
+    # composite transparent pixels onto white rather than falling through to black.
+    rgba_buf = io.BytesIO()
+    base.save(rgba_buf, format="PNG")
+    rgba_raw = rgba_buf.getvalue()
+
+    monkeypatch.setattr(ImageOps, "exif_transpose", lambda img: img.convert("RGBa"))
+    shrunk_premult = eval_worker._shrink_image_for_ipc(rgba_raw, target, max_edge_hint=256)
+    assert shrunk_premult is not None
+    with Image.open(io.BytesIO(shrunk_premult)) as decoded_premult:
+        assert decoded_premult.format == "JPEG"
+        corner_premult = decoded_premult.convert("RGB").getpixel((2, 2))
+        assert isinstance(corner_premult, tuple) and min(corner_premult) >= 245
+
+
+@pytest.mark.asyncio
 async def test_show_image_in_namespace_doc_and_reserved_in_code_memory(
     context: ToolContext,
 ) -> None:

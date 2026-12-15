@@ -108,8 +108,12 @@ IMAGE_IPC_BUDGET_BYTES = 16 * 1024 * 1024 - 32 * 1024
 #: Matches ``local_operator.imaging.IMAGE_MAX_PIXELS`` without eagerly
 #: importing ``imaging`` / Pillow in the worker.
 _IMAGE_SHRINK_MAX_PIXELS = 50_000_000
-#: Matches ``local_operator.imaging.IMAGE_SCREEN_MAX_EDGE`` so worker-side
-#: downscaling for >3 MiB inputs preserves full parent-side fidelity up to 1280px.
+#: Matches ``local_operator.imaging.IMAGE_INGEST_MAX_EDGE`` so worker-side
+#: downscaling when ``max_edge`` is omitted lands directly at the parent's
+#: 1024px ingest cap without a second resize / JPEG generation in ``eval.py``.
+_IMAGE_SHRINK_DEFAULT_EDGE = 1024
+#: Matches ``local_operator.imaging.IMAGE_SCREEN_MAX_EDGE`` so explicit
+#: ``max_edge`` hints up to 1280px preserve full parent-side fidelity.
 _IMAGE_SHRINK_MAX_EDGE = 1280
 _IMAGE_SHRINK_MIN_EDGE = 256
 
@@ -1006,8 +1010,9 @@ def _shrink_image_for_ipc(
     except Exception:  # noqa: BLE001 — unreadable/corrupt bytes fall back to caller's error
         return None
 
-    base_edge = _IMAGE_SHRINK_MAX_EDGE
-    if max_edge_hint is not None:
+    if max_edge_hint is None:
+        base_edge = _IMAGE_SHRINK_DEFAULT_EDGE
+    else:
         base_edge = max(_IMAGE_SHRINK_MIN_EDGE, min(max_edge_hint, _IMAGE_SHRINK_MAX_EDGE))
 
     edges: list[int] = [base_edge]
@@ -1023,9 +1028,18 @@ def _shrink_image_for_ipc(
             new_size = (max(1, round(cur.width * scale)), max(1, round(cur.height * scale)))
             cur = cur.resize(new_size, Image.Resampling.LANCZOS)
 
+        has_alpha = cur.mode in ("RGBA", "LA", "PA", "RGBa") or (
+            cur.mode == "P" and "transparency" in cur.info
+        )
+
         # Try lossless PNG first at the top edge so charts/diagrams stay crisp.
         if edge == base_edge:
-            png_img = cur if cur.mode in ("L", "LA", "RGB", "RGBA") else cur.convert("RGB")
+            if cur.mode in ("L", "LA", "RGB", "RGBA"):
+                png_img = cur
+            elif has_alpha:
+                png_img = cur.convert("RGBA")
+            else:
+                png_img = cur.convert("RGB")
             buf = io.BytesIO()
             try:
                 png_img.save(buf, format="PNG", optimize=True)
@@ -1037,7 +1051,7 @@ def _shrink_image_for_ipc(
 
         # Fall back to JPEG (compositing alpha onto white so transparent plots
         # never render onto black).
-        if cur.mode in ("RGBA", "LA") or (cur.mode == "P" and "transparency" in cur.info):
+        if has_alpha:
             rgba = cur.convert("RGBA")
             flat = Image.new("RGB", rgba.size, (255, 255, 255))
             flat.paste(rgba, mask=rgba.getchannel("A"))
@@ -1179,7 +1193,12 @@ def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
         if caption is None:
             clean_caption = ""
         else:
-            clean_caption = " ".join(str(caption).splitlines()).strip()
+            # Scrub BEFORE newline-collapsing and slicing so a multi-line secret
+            # (whose '\n' would become ' ') or a secret straddling the 512-char
+            # boundary is redacted whole rather than altered or half-sliced past
+            # the scrubber (S-1 / S-6). `_handle()` re-scrubs as defense-in-depth.
+            scrubbed_caption = _scrub_secrets(str(caption))
+            clean_caption = " ".join(scrubbed_caption.splitlines()).strip()
             if len(clean_caption) > IMAGE_CAPTION_CHAR_LIMIT:
                 clean_caption = clean_caption[: IMAGE_CAPTION_CHAR_LIMIT - 1].rstrip() + "…"
 
