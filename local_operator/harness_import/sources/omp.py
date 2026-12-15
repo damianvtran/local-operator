@@ -40,7 +40,11 @@ from local_operator.harness_import.sources.base import (
     matches_query,
     parse_ts,
 )
-from local_operator.harness_import.titles import SOURCE_LABELS, topic_title
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
+)
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
     Availability,
@@ -469,6 +473,7 @@ def _quick_browse_meta(
             handle, file_size=size, head_bytes=65_536, tail_bytes=32_768
         )
         header: dict[str, Any] | None = None
+        slot_title: str | None = None
         for number, record in _decode_jsonl_lines(head_lines):
             is_header = record.get("type") == "session"
             pi_v3 = (
@@ -479,6 +484,19 @@ def _quick_browse_meta(
             if is_header:
                 header = record
                 break
+            # omp rewrites the 256-byte v1 slot in place, before the header.
+            # A sampled title_change can predate a rename hidden in the gap.
+            if (
+                not covered
+                and not pi
+                and number == 1
+                and len(head_lines[0]) == 256
+                and record.get("type") == "title"
+                and record.get("v") == 1
+            ):
+                value = record.get("title")
+                if isinstance(value, str):
+                    slot_title = value.strip()
             if number > 64:
                 return None
         if header is None:
@@ -578,7 +596,7 @@ def _quick_browse_meta(
         return {
             "id": sid,
             "cwd": cwd,
-            "title": title,
+            "title": slot_title if usable_title(slot_title, sid) else title,
             "model": model,
             "messages": None,
             "compactions": 0,

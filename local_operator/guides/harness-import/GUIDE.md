@@ -64,6 +64,22 @@ Pi (`source="pi"`) and omp (`source="omp"`) keep the source's active branch and
 compaction boundaries. They are separate sources even when their local stores
 share a directory.
 
+## Conversation names
+
+Browse, search, preview and newly imported sessions prefer the source's sidebar
+name. If no usable name is available, the importer falls back to a heading from a
+visible turn or a source label. Names are redacted for display. Select by ID, not
+by name: two conversations can share a title. Re-importing into an existing
+session preserves a local rename.
+
+- Claude Code prefers `custom-title`, then the matching Claude Desktop **Code**
+  session name, then `ai-title`. This does not import Claude cloud chats.
+- Codex uses the last usable `thread_name` for that ID in `session_index.jsonl`
+  before the stored thread title.
+- ChatGPT uses the export's `title`, not a live Desktop account. OpenCode uses
+  `info.title`, Pi uses `session_info.name`, and omp uses its title records.
+- Grok Bot and Antigravity can use optional local names as described below.
+
 ## ChatGPT exports
 
 [Download an official ChatGPT export](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data)
@@ -106,19 +122,26 @@ and [convoviz's pinned export format notes](https://github.com/mohamed-chs/convo
 
 Use `source="grokbot"` for the **captured desktop cache**, not Grok web, Grok
 Build or a cloud export. List sessions first: there is one opaque ID per cached
-account and Bot, including accounts that may no longer be signed in. No roster
-or account selector is read. For one Bot use `session_ids={"grokbot": ["…"]}`;
+account and Bot, including accounts that may no longer be signed in. No account
+selector is read. For one Bot use `session_ids={"grokbot": ["…"]}`;
 use `source="grokbot", all=true` only for all listed snapshots. Set
 `include_memory=false` in both preview and import. There is no portable memory.
 
 Discovery looks in `~/Library/Application Support/Grok Bot/sand-client-persistence/`
 on macOS or `~/.config/Grok Bot/sand-client-persistence/` on Linux. To limit the
 scope or use a nonstandard installation, create `<config>/imports/inbox/grokbot/`
-and copy only the wanted v1 transcript `.blob` files there **without renaming**.
+and copy the wanted v1 transcript `.blob` files there **without renaming**.
 That directory overrides native discovery even when empty. Use regular files,
-not links, at most 16 MiB each. Only lowercase, unpadded Base32 filenames for
-`sand.client.slice.account.<slot>.transcript.replicas.<bot-uuid>` are read;
-the supported slots start with `grok%7Cuser_` or `google-oauth2%7Cuser_`.
+not links, at most 16 MiB each. Transcript filenames are lowercase, unpadded
+Base32 encodings of `sand.client.slice.account.<slot>.transcript.replicas.<bot-uuid>`
+with a `.blob` suffix. Supported slots start with `grok%7Cuser_` or `google-oauth2%7Cuser_`.
+
+For sidebar names you can also stage the exact same-account sibling blob for
+`sand.client.slice.account.<slot>.roster.last-roster`. The importer looks only
+beside a transcript in the selected native or staged directory, never in another
+account or across directories. A roster alone never triggers source detection
+or adds a session.
+
 Do not copy credentials or the whole store. The importer does not read
 `~/.grokbot`, authenticate, or follow links, paths or URLs in the snapshot.
 
@@ -176,8 +199,25 @@ Use `source="antigravity"` for the local step journals at the
 `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<conversation-uuid>/.system_generated/logs/transcript.jsonl`.
 Conversation IDs have distinct `app:`, `cli:`, or `ide:` prefixes even when their
 UUIDs match. Supported journals import chat and verified historical tool call/result
-pairs without running those tools. Checkpoints and recognized system steps are
-redacted provenance only, not context-compaction boundaries or live instructions.
+pairs without running those tools. A native request keeps its text, not the
+surrounding metadata or settings change. Repeated progress updates, tool batches
+with missing arguments or results, checkpoints and recognized system steps stay
+in redacted history only, not replay or live instructions.
+
+The sidebar name comes from `conversation_summaries.db` beside `brain/`,
+matching the exact journal UUID in the same product. The importer makes a
+private temporary copy of the database and any write-ahead log. It queries only
+`conversation_id` and `title` in the [summary table](https://seanthegeek.net/doubleagent/research/antigravity.html#summaries-database),
+never `preview`. The index cannot add sessions.
+Without a usable title the importer tries a user request, then a visible reply.
+
+A leading `/name` in a wrapped user request can select an existing Local Operator
+team by name or alias, ignoring case. A native skill marker must agree if present;
+its path is never opened. A new session binds to the local team's identity, so a
+replacement team cannot inherit the conversation by reusing the name. Missing,
+conflicting or unreadable team information leaves an ordinary conversation.
+Re-importing into the same session preserves later team changes.
+
 The adapter does not read arbitrary exports or stream formats, follow attachment
 URIs, import unverified media payloads, or migrate Antigravity memory or settings.
 A missing or unsupported journal is reported per conversation without hiding

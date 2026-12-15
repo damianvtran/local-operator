@@ -6,11 +6,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from typing import NoReturn
 
 import httpx
 import pytest
 
-from local_operator.harness.types import Message
+from local_operator import resume
+from local_operator.agents import AgentRegistry
+from local_operator.analytics.recorder import reset_recorder_for_test
+from local_operator.harness.types import Message, ModelSpec
 from local_operator.harness_import import manifest
 from local_operator.harness_import import service as import_service
 from local_operator.harness_import import store
@@ -20,10 +24,17 @@ from local_operator.harness_import.service import (
 )
 from local_operator.harness_import.sources import antigravity
 from local_operator.harness_import.types import IMAGE_BLOB_MISSING, ImportRequest
+from local_operator.network.move_team import (
+    LOCAL_BINDING_NAME,
+    recorded_team_restore_id,
+)
 from local_operator.providers.clients import _messages_to_openai_responses
 from local_operator.redaction_shapes import REDACTION_MARKER
 from local_operator.session import compression
+from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
+from local_operator.teams import TeamEditFields, TeamRegistry
+from local_operator.types import TeamRegistryRecoveryError
 
 FIXTURE = Path(__file__).parent / "fixtures" / "antigravity" / "antigravity-native.jsonl"
 CONVERSATION = "ab13ebf9-0cba-4100-8142-c61503f6c587"
@@ -68,7 +79,7 @@ def _replay(directory: Path) -> list[Message]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
-async def test_settings_suffix_is_only_a_display_hint(isolated, newline):
+async def test_settings_suffix_replays_only_an_unambiguous_request(isolated, newline):
     home, config = isolated
     marker = f"</USER_REQUEST>{newline}<ADDITIONAL_METADATA>"
     wrapper = (
@@ -90,7 +101,10 @@ async def test_settings_suffix_is_only_a_display_hint(isolated, newline):
     for variant in ("cli", "ide"):
         assert preview[f"{variant}:{CONVERSATION}"]["title"].startswith("Antigravity · 2023-11-14")
     assert len({row["title"] for row in preview.values()}) == 3
-    assert all(row["availability"] == "unsupported" for row in preview.values())
+    assert preview[f"app:{CONVERSATION}"]["availability"] == "full"
+    assert all(
+        preview[f"{v}:{CONVERSATION}"]["availability"] == "unsupported" for v in ("cli", "ide")
+    )
     assert "Hidden" not in str(preview)
     adapter = antigravity.AntigravityAdapter()
     assert {r.source_id: r.display_title for r in adapter.browse_page().sessions} == {
@@ -101,8 +115,276 @@ async def test_settings_suffix_is_only_a_display_hint(isolated, newline):
     assert hit.source_id == f"app:{CONVERSATION}"
     results = (await service.import_sessions(request)).sessions
     assert len(results) == 3
-    assert all(row.outcome == "metadata_only" and not row.target_session_id for row in results)
-    assert all(row.warnings == ["antigravity_ambiguous_user_envelope: line 1"] for row in results)
+    for row in results:
+        if row.source_id == hit.source_id:
+            assert row.outcome == "imported" and hit.availability == "full"
+            directory = config / "sessions" / row.target_session_id
+            (user,) = _replay(directory)
+            assert user.text == f"{newline}Plan the trip{newline}HiddenBody"
+            raw = Transcript(directory).path.read_text()
+            assert not any(
+                text in raw for text in ("HiddenContext", "HiddenSkill", "HiddenSettings")
+            )
+        else:
+            assert row.outcome == "metadata_only" and not row.target_session_id
+            assert row.warnings == ["antigravity_ambiguous_user_envelope: line 1"]
+
+
+def _envelope(request, metadata=""):
+    return (
+        f"<USER_REQUEST>{request}</USER_REQUEST>\n"
+        f"<ADDITIONAL_METADATA>{metadata}</ADDITIONAL_METADATA>\n"
+        "<USER_SETTINGS_CHANGE>Ambient settings</USER_SETTINGS_CHANGE>"
+    )
+
+
+def _skill(name):
+    return (
+        f'<SKILL>The user requested you read and use the "{name}" skill. '
+        f"The path to the skill file is:\n/nonexistent/skills/{name}/SKILL.md</SKILL>"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", ["", _skill("ops")])
+async def test_only_a_new_target_gets_the_canonical_local_team(isolated, metadata):
+    home, config = isolated
+    TeamRegistry(config).create_team(TeamEditFields(name="Dispatch", aliases=["Ops"]))
+    prompt = "\n/oPs Inspect a drawing.\nKeep literal <SKILL> in the answer.\n"
+    rows = _rows(
+        _row(0, "user", "First request"),
+        _row(1, "user", _envelope(prompt, "Context\n" + metadata)),
+        _row(2, "assistant", "Ready"),
+    )
+    path = _journal(home, data=rows)
+    service = HarnessImportService(config)
+    request = ImportRequest(sources=["antigravity"], all=True)
+    (listed,) = (await service.browse_page("antigravity")).sessions
+    (preview,) = (await service.preview(request)).sessions
+    assert preview["availability"] == listed.availability == "full"
+    assert preview["message_count"] == listed.message_count == 3
+    assert not (config / "sessions").exists()
+    (result,) = (await service.import_sessions(request)).sessions
+    assert result.outcome == "imported" and result.messages == 3
+    directory = config / "sessions" / result.target_session_id
+    assert resume.read_session_attachment(directory) == resume.SessionAttachment("Dispatch", "", "")
+    assert [m.text for m in _replay(directory)] == ["First request", prompt, "Ready"]
+    raw = Transcript(directory).path.read_text()
+    assert not any(value in raw for value in ("Ambient settings", "Context", "/nonexistent/"))
+    saved = manifest.read_manifest(directory)
+    assert saved is not None
+    assert saved["source_fingerprint"]["sha256_full"] == hashlib.sha256(rows).hexdigest()
+
+    resume.write_session_attachment(directory, team="", agent="Analyst", goal="Review")
+    (again,) = (await service.import_sessions(request)).sessions
+    assert again.outcome == "skipped_already_imported"
+    path.write_bytes(rows + _rows(_row(3, "user", _envelope("/dispatch Check again"))))
+    (grown,) = (await service.import_sessions(request)).sessions
+    assert grown.outcome == "resumed" and grown.target_session_id == directory.name
+    assert resume.read_session_attachment(directory) == resume.SessionAttachment(
+        "", "Analyst", "Review"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["stable", "reused", "during_bind", "missing", "refused"])
+async def test_first_open_can_only_activate_the_original_local_identity(
+    isolated, monkeypatch, case
+):
+    home, config = isolated
+    teams = TeamRegistry(config)
+    original = teams.create_team(
+        TeamEditFields(
+            name="Dispatch",
+            aliases=["Ops"],
+            instructions="Original local brief",
+            manager="absent-manager" if case == "refused" else "manager",
+        )
+    )
+
+    def recycle_name():
+        teams.update_team(original.id, TeamEditFields(name="Renamed"))
+        replacement = teams.create_team(
+            TeamEditFields(name="Dispatch", instructions="Replacement brief")
+        )
+        assert replacement.id != original.id
+
+    if case == "during_bind":
+        native_bind = resume.bind_session_attachment
+
+        def recycle_before_bind(*args, **kwargs):
+            recycle_name()
+            return native_bind(*args, **kwargs)
+
+        monkeypatch.setattr(resume, "bind_session_attachment", recycle_before_bind)
+
+    prompt = "/missing Check" if case == "missing" else "/oPS Check"
+    _journal(home, data=_rows(_row(0, "user", _envelope(prompt))))
+    service = HarnessImportService(config)
+    request = ImportRequest(sources=["antigravity"], all=True, include_memory=False)
+    (row,) = (await service.import_sessions(request)).sessions
+    assert row.outcome == "imported"
+    directory = config / "sessions" / row.target_session_id
+    assert [m.text for m in _replay(directory)] == [prompt]
+    if case in {"stable", "reused"}:
+        assert recorded_team_restore_id(directory, "Dispatch") == original.id
+    else:
+        assert not (directory / LOCAL_BINDING_NAME).exists()
+        assert resume.read_session_attachment(directory) is None
+    if case == "reused":
+        recycle_name()
+        (retry,) = (await service.import_sessions(request)).sessions
+        assert retry.outcome == "skipped_already_imported"
+        assert recorded_team_restore_id(directory, "Dispatch") == original.id
+
+    def no_send(*args) -> NoReturn:
+        raise AssertionError("Opening an import must not send a turn")
+
+    session = Session(
+        model=ModelSpec(provider="test", model_id="test"),
+        stream_fn=no_send,
+        tools=[],
+        transcript=Transcript(directory),
+        cwd=str(home),
+        system_blocks_provider=lambda: [],
+        agent_registry=AgentRegistry(config),
+        team_registry=TeamRegistry(config),
+    )
+    try:
+        if case == "stable":
+            assert session.active_team is not None and session.active_team.id == original.id
+            assert session.active_agent == "manager"
+            assert "Original local brief" in session._goal_state.team_brief
+        else:
+            assert session.active_team is None and not session.active_agent
+            assert "Replacement brief" not in session._goal_state.team_brief
+        assert bool(session.attachment_restore_notice) == (case == "reused")
+    finally:
+        await session.dispose()
+        # Restoring the imported title starts a process-wide analytics writer.
+        reset_recorder_for_test()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_fields_or_wrappers_veto_the_whole_journal_not_chat(isolated):
+    home, config = isolated
+    for name in ("red", "blue"):
+        TeamRegistry(config).create_team(TeamEditFields(name=name))
+    red = "<USER_REQUEST>/red first</USER_REQUEST>"
+    blue = "<USER_REQUEST>/blue second</USER_REQUEST>"
+    pair = red + "\n" + blue
+    preserved = "/red first</USER_REQUEST>\n<USER_REQUEST>/blue second"
+    duplicate = _row(0, "user", red)[:-1] + ', "content": ' + json.dumps(blue) + "}"
+    cases = [
+        (_rows(duplicate), ["/blue second"]),
+        (_rows(_row(0, "user", pair)), [preserved]),
+        (
+            _rows(_row(0, "user", pair + "\n<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>")),
+            [preserved],
+        ),
+        # A separate good command must not override a veto on another row.
+        (_rows(_row(0, "user", red), _row(1, "user", pair)), ["/red first", preserved]),
+        (
+            _rows(
+                _row(0, "user", red), _row(1, "assistant", "Done")[:-1] + ', "extra":{"k":1,"k":2}}'
+            ),
+            ["/red first", "Done"],
+        ),
+    ]
+    expected = {}
+    for i, (data, messages) in enumerate(cases):
+        sid = f"12345678-0000-0000-0000-{i:012d}"
+        _journal(home, sid, data=data)
+        expected[f"app:{sid}"] = messages
+    result = await HarnessImportService(config).import_sessions(
+        ImportRequest(sources=["antigravity"], all=True)
+    )
+    assert len(result.sessions) == len(cases)
+    for row in result.sessions:
+        assert row.outcome == "imported"
+        directory = config / "sessions" / row.target_session_id
+        assert resume.read_session_attachment(directory) is None
+        assert [m.text for m in _replay(directory)] == expected[row.source_id]
+
+
+@pytest.mark.asyncio
+async def test_only_consistent_wrapped_user_commands_can_nominate_a_team(isolated):
+    home, config = isolated
+    registry = TeamRegistry(config)
+    for name in ("ops", "desk"):
+        registry.create_team(TeamEditFields(name=name))
+    skill = _skill("ops")
+    prompts = [
+        ["/ops Plain text"],
+        [_envelope("Read about /ops", skill)],
+        [_envelope("/ops/file")],
+        [_envelope("/absent")],
+        [_envelope("/ops", _skill("desk"))],
+        [_envelope("/ops", skill.replace("skills/ops/", "skills/desk/"))],
+        [_envelope("/ops", skill + skill)],
+        [_envelope("/ops", "<SKILL>unclosed")],
+        [_envelope("/ops /desk")],
+        [_envelope("/ops"), _envelope("/desk")],
+        [_envelope("/ops"), "/desk Check"],
+        [_envelope("/ops"), _envelope("Check", _skill("desk"))],
+        [_envelope("/ops"), _envelope("/ops", _skill("desk"))],
+    ]
+    for i, texts in enumerate(prompts):
+        _journal(
+            home,
+            f"12345678-0000-0000-0000-{i:012d}",
+            data=_rows(
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "SYSTEM_MESSAGE",
+                        "source": "SYSTEM",
+                        "content": _envelope("/ops"),
+                    }
+                ),
+                _row(1, "assistant", _envelope("/ops", skill)),
+                *(_row(index, "user", text) for index, text in enumerate(texts, 2)),
+            ),
+        )
+    result = await HarnessImportService(config).import_sessions(
+        ImportRequest(sources=["antigravity"], all=True)
+    )
+    assert len(result.sessions) == len(prompts)
+    for row in result.sessions:
+        assert row.outcome == "imported"
+        directory = config / "sessions" / row.target_session_id
+        assert resume.read_session_attachment(directory) is None
+        assert _replay(directory)[-1].role == "user"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registry", ["missing", "unreadable", "ambiguous"])
+async def test_unavailable_team_does_not_block_conversation(isolated, monkeypatch, registry):
+    home, config = isolated
+    if registry == "unreadable":
+
+        def unavailable(self, *, recovery_wait=None):
+            assert not recovery_wait
+            raise TeamRegistryRecoveryError("cannot recover")
+
+        monkeypatch.setattr(TeamRegistry, "list_teams", unavailable)
+    elif registry == "ambiguous":
+        # Writers reject alias/name collisions; a hand-edited roster may have one.
+        teams = TeamRegistry(config)
+        a = teams.create_team(TeamEditFields(name="Ops"))
+        b = teams.create_team(TeamEditFields(name="Desk"))
+        monkeypatch.setattr(
+            TeamRegistry, "list_teams", lambda self: [a, b.model_copy(update={"aliases": ["ops"]})]
+        )
+    _journal(home, data=_rows(_row(0, "user", _envelope("/ops Check"))))
+    result = await HarnessImportService(config).import_sessions(
+        ImportRequest(sources=["antigravity"], all=True)
+    )
+    (row,) = result.sessions
+    assert row.outcome == "imported"
+    directory = config / "sessions" / row.target_session_id
+    assert resume.read_session_attachment(directory) is None
+    assert [m.text for m in _replay(directory)] == ["/ops Check"]
 
 
 @pytest.mark.asyncio
@@ -369,6 +651,115 @@ async def test_snapshot_refuses_late_symlink(isolated, monkeypatch, during_read)
     (failed,) = result.sessions
     assert failed.outcome == "failed" and result.warnings[0].code == "import_failed"
     assert transcript.path.read_bytes() == original_target and outside.read_bytes() == grown
+
+
+@pytest.mark.asyncio
+async def test_repeated_progress_and_incomplete_batches_are_inert_without_shifting_slots(isolated):
+    home, config = isolated
+    running = {"created_at": "2026-01-01T00:00:00Z", "status": "RUNNING"}
+    progress = _row(2, "tool", "Started", **running)
+    complete = {"name": "read_file", "args": {}}
+    data = _rows(
+        _row(0, "user", _envelope("Check the notes")),
+        _row(1, "assistant", "Looking", tool_calls=[complete]),
+        progress,
+        # Split same-step updates across the two bounded browse windows.
+        json.dumps(
+            {
+                "step_index": 3,
+                "type": "EPHEMERAL_MESSAGE",
+                "source": "SYSTEM",
+                "content": "." * 100_000,
+            }
+        ),
+        progress,
+        _row(2, "tool", "SYNTHETIC_API_TOKEN=synthetic-progress-secret", **running),
+        _row(4, "assistant", "Checking", tool_calls=[{"name": "unknown"}, complete]),
+        _row(6, "tool", "Not for replay either", status="DONE"),
+        _row(5, "tool", "Not for replay", status="DONE"),
+        _row(7, "assistant", tool_calls=[{"name": "missing"}]),
+        _row(8, "tool", "No arguments", status="ERROR"),
+        _row(9, "assistant", tool_calls=[complete]),
+        _row(10, "tool", "Verified answer", status="DONE"),
+    )
+    path = _journal(home, data=data)
+    service = HarnessImportService(config)
+    (listed,) = (await service.browse_page("antigravity")).sessions
+    assert listed.availability == "full" and listed.message_count is None
+    request = ImportRequest(
+        sources=["antigravity"], session_ids={"antigravity": [listed.source_id]}
+    )
+    (preview,) = (await service.preview(request)).sessions
+    assert preview["availability"] == "full" and preview["title"] == "Check the notes"
+    (result,) = (await service.import_sessions(request)).sessions
+    assert result.outcome == "imported" and result.tool_calls == result.tool_results == 1
+    directory = config / "sessions" / result.target_session_id
+    history = _replay(directory)
+    assert [m.text for m in history] == [
+        "Check the notes",
+        "Looking",
+        "Checking",
+        "",
+        "Verified answer",
+    ]
+    assert history[-1].tool_call_id == history[-2].tool_calls[0].id == "call_ag_9_0"
+    transcript = Transcript(directory)
+    records = [
+        row.payload["details"]
+        for row in transcript.entries()
+        if row.payload.get("custom_type") == "import_source_provenance"
+    ]
+    updates = [row for row in records if row.get("status") == "RUNNING"]
+    assert len(updates) == len({row["source_event_id"] for row in updates}) == 3
+    assert REDACTION_MARKER in updates[-1]["text"]
+    batches = [row["calls"] for row in records if row["entry_type"] == "unpaired_tool_calls"]
+    assert batches[1] == [
+        {"id": "call_ag_4_0", "name": "unknown"},
+        {"id": "call_ag_4_1", "name": "read_file", "arguments": {}},
+    ]
+    assert batches[2] == [{"id": "call_ag_7_0", "name": "missing"}]
+    assert b"synthetic-progress-secret" not in transcript.path.read_bytes()
+    assert path.read_bytes() == data
+    (again,) = (await service.import_sessions(request)).sessions
+    assert again.outcome == "skipped_already_imported"
+
+
+@pytest.mark.asyncio
+async def test_conflicting_steps_bad_arguments_and_malformed_suffixes_stay_unsupported(isolated):
+    home, config = isolated
+    running = {"created_at": "2026-01-01T00:00:00Z", "status": "RUNNING"}
+    progress = _row(0, "tool", "Initial", **running)
+    no_time = _row(0, "tool", status="RUNNING")
+    reply = _row(0, "assistant", "Duplicate", **running)
+    wrapper = _envelope("Question")
+    malformed = [
+        _rows(no_time, no_time),
+        _rows(reply, reply),
+        _rows(progress, reply),
+        _rows(progress, _row(0, "tool", **{**running, "status": "DONE"})),
+        _rows(progress, _row(0, "tool", **{**running, "created_at": "2026-01-01T00:00:01Z"})),
+        _rows(progress, _row(0, "tool", tool_call_id="other", **running)),
+        _rows(_row(0, "assistant", tool_calls=[{"name": " "}])),
+        _rows(_row(0, "assistant", tool_calls=[{"name": "read_file", "args": None}])),
+        _rows(
+            _row(0, "user", wrapper.replace("\n<USER_SETTINGS_CHANGE>", "<USER_SETTINGS_CHANGE>"))
+        ),
+        _rows(_row(0, "user", wrapper + "\n<USER_SETTINGS_CHANGE>extra</USER_SETTINGS_CHANGE>")),
+        _rows(_row(0, "user", wrapper.replace("Ambient", "</ADDITIONAL_METADATA>Ambient"))),
+        _rows(_row(0, "user", "<USER_REQUEST>outer" + wrapper)),
+    ]
+    for i, data in enumerate(malformed):
+        _journal(home, f"12345678-0000-0000-0000-{i:012d}", data=data)
+    service = HarnessImportService(config)
+    request = ImportRequest(sources=["antigravity"], all=True)
+    listed = (await service.browse_page("antigravity")).sessions
+    preview = (await service.preview(request)).sessions
+    imported = (await service.import_sessions(request)).sessions
+    assert len(listed) == len(preview) == len(imported) == len(malformed)
+    assert all(row.availability == "unsupported" for row in listed)
+    assert all(row["availability"] == "unsupported" for row in preview)
+    assert all(row.outcome == "metadata_only" and not row.target_session_id for row in imported)
+    assert "Ambient" not in str(preview)
 
 
 @pytest.mark.asyncio

@@ -77,6 +77,10 @@ normalise_title = titles.normalise_title
 SOURCE_CACHE_SECONDS = 30.0
 
 
+class _TeamBindingUnavailable(RuntimeError):
+    """Discard an incomplete new binding before importing the chat unassigned."""
+
+
 class _ImportCancelled(RuntimeError):
     """Raised between write batches when the operator cancelled the job."""
 
@@ -902,7 +906,56 @@ class HarnessImportService:
             outcome,
             latest,
             mapped,
+            team_keys=snapshot.team_keys,
         )
+
+    def _local_team_identity(self, keys: frozenset[str]) -> tuple[str, str] | None:
+        if not keys or "" in keys:
+            return None
+        from local_operator.teams import TeamRegistry
+        from local_operator.types import TeamRegistryRecoveryError
+
+        try:
+            # Resolve candidates from metadata only. The checked native bind
+            # loads the local definition only for a single unambiguous match.
+            teams = TeamRegistry(self.config).list_teams()
+        except (OSError, ValueError, TeamRegistryRecoveryError):
+            return None
+        # Hand-edited rows may collide even though registry writers refuse
+        # this. Neither a requested alias nor the persisted name may be ambiguous.
+        names: dict[str, tuple[str, str] | None] = {}
+        for team in teams:
+            for key in (team.name, *team.aliases):
+                folded = key.casefold()
+                names[folded] = None if folded in names else (team.name, team.id)
+        matches = {names.get(key) for key in keys}
+        if len(matches) != 1:
+            return None
+        match = matches.pop()
+        return match if match and names.get(match[0].casefold()) == match else None
+
+    def _bind_local_team(self, directory: Path, keys: frozenset[str]) -> None:
+        match = self._local_team_identity(keys)
+        if match is None:
+            return
+        from local_operator.network.move_team import recorded_team_restore_id
+        from local_operator.resume import bind_session_attachment
+        from local_operator.types import TeamRegistryRecoveryError
+
+        # A name-only sidecar is a legacy grant on first open. Bind as a native
+        # create instead, then check the ID actually recorded, not just the name:
+        # a rename can recycle it even between lookup and bind.
+        name, team_id = match
+        try:
+            if (
+                bind_session_attachment(directory, team=name, agent="", root=self.config)
+                and recorded_team_restore_id(directory, name) == team_id
+                and self._local_team_identity(keys) == match
+            ):
+                return
+        except (OSError, ValueError, TeamRegistryRecoveryError) as error:
+            raise _TeamBindingUnavailable from error
+        raise _TeamBindingUnavailable
 
     def _check_read_cancelled(self) -> None:
         if self._cancel.is_set():
@@ -926,6 +979,8 @@ class HarnessImportService:
         outcome: SessionResult,
         predecessor: dict[str, Any] | None,
         mapped: MappedSession | None = None,
+        *,
+        team_keys: frozenset[str] = frozenset(),
     ) -> SessionResult:
         target_id = directory.name
         outcome.target_session_id = target_id
@@ -937,7 +992,13 @@ class HarnessImportService:
         # created and only while it still has no transcript; a partial import
         # with committed rows keeps its manifest so a resume can continue.
         created_here = not directory.exists()
+        if created_here and team_keys:
+            # Claim the new directory exclusively before binding. A partial
+            # retry must preserve even a deliberate detach.
+            directory.mkdir(mode=0o700)
         try:
+            if created_here and team_keys:
+                self._bind_local_team(directory, team_keys)
             self._materialise_target(directory, session, mapped)
             manifest_store.write_manifest(
                 directory,
@@ -970,7 +1031,7 @@ class HarnessImportService:
                     predecessor=predecessor,
                 ),
             )
-        except Exception:
+        except Exception as error:
             # ``created_here`` is taken BEFORE the materialise and is
             # ``not directory.exists()``, so a pre-existing session — archived or
             # not — can never reach this removal: its directory exists from the
@@ -982,6 +1043,12 @@ class HarnessImportService:
 
             if created_here and not compression.has_transcript(directory):
                 shutil.rmtree(directory, ignore_errors=True)
+                # A refused bind can leave either sidecar behind. Only publish
+                # a plain chat from a clean target, without attempting to rebind.
+                if isinstance(error, _TeamBindingUnavailable) and not directory.exists():
+                    return self._create(
+                        adapter, session, directory, fingerprint, outcome, predecessor, mapped
+                    )
             raise
         self._apply_stats(outcome, mapped)
         outcome.outcome = "imported"
@@ -1179,9 +1246,23 @@ class HarnessImportService:
         session: SourceSession,
         mapped: MappedSession,
     ) -> None:
+        from local_operator.resume import stored_session_title, write_session_title
+
+        # A partial retry can re-enter this directory after a local rename.
+        # Seed a missing title only; preserve both the name and its history.
+        named = directory.exists() and stored_session_title(directory)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         ensure_session_created_at(directory, session.created_ts or 0.0)
+        if named:
+            return
         native_title = titles.usable_title(mapped.title, session.source_id)
+        user_set = bool(native_title) and mapped.title_user_set
+        # A full replay can uncover an explicit rename outside the browse sample.
+        # Otherwise prefer the sidebar to an older generated transcript title.
+        sidebar = titles.usable_title(session.sidebar_title, session.source_id)
+        if sidebar and not user_set:
+            native_title = sidebar
+            user_set = session.sidebar_title_user_set
         title = (
             native_title
             or titles.usable_title(session.title, session.source_id)
@@ -1190,11 +1271,7 @@ class HarnessImportService:
             or titles.topic_title(mapped.first_user_text, session.source_id)
             or session.display_title
         )
-        from local_operator.resume import write_session_title
-
-        write_session_title(
-            directory, title, user_set=bool(native_title) and mapped.title_user_set, past_names=[]
-        )
+        write_session_title(directory, title, user_set=user_set, past_names=[])
 
     def _manifest(
         self,
