@@ -55,5 +55,12 @@
   "relay.transcript.tool_group.past_web": "{count, plural, =1 {已搜索网页} other {搜索了#次网页}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, other {搜索了#次}}",
   "relay.transcript.tool_group.past_tasks": "{count, plural, other {运行了#项任务}}",
-  "relay.transcript.checklist_failed": "无法更新此任务列表。请重试。"
+  "relay.transcript.checklist_failed": "无法更新此任务列表。请重试。",
+  "relay.transcript.todos.progress": "{closed, number}/{total, plural, other {#项待办}}",
+  "relay.transcript.todos.active": "进行中",
+  "relay.transcript.todos.paused": "已暂停",
+  "relay.transcript.todos.pending": "待处理",
+  "relay.transcript.todos.done": "已完成",
+  "relay.transcript.todos.blocked": "受阻",
+  "relay.transcript.todos.dropped": "已取消"
 }

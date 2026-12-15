@@ -283,5 +283,40 @@
     "role": "Transcript checklist update error",
     "tone": "Concise, helpful, not blaming the reader.",
     "note": "Shown when checking or unchecking a task in an assistant message fails. Keep it brief and calm, with an invitation to retry. No placeholders."
+  },
+  "relay.transcript.todos.progress": {
+    "role": "Conversation plan toggle beside the work summary",
+    "tone": "Compact, neutral count.",
+    "note": "Opens or closes a read-only list of to-dos. Keep the ratio first, e.g. 3/5 to-dos. {closed} counts both done and dropped items, not just successes. The positive {total} counts all items and controls the plural; # prints that total."
+  },
+  "relay.transcript.todos.active": {
+    "role": "Screen-reader status for a read-only to-do",
+    "tone": "Brief state, not an action.",
+    "note": "The agent is working on this item now."
+  },
+  "relay.transcript.todos.paused": {
+    "role": "Screen-reader status for a read-only to-do",
+    "tone": "Brief state, not an action.",
+    "note": "Work on this item is temporarily paused, not blocked or dropped."
+  },
+  "relay.transcript.todos.pending": {
+    "role": "Screen-reader status for a read-only to-do",
+    "tone": "Brief state, not an action.",
+    "note": "This item is waiting to be started."
+  },
+  "relay.transcript.todos.done": {
+    "role": "Screen-reader status for a read-only to-do",
+    "tone": "Brief state, not an action.",
+    "note": "The agent finished this item. It counts toward the closed total."
+  },
+  "relay.transcript.todos.blocked": {
+    "role": "Screen-reader status for a read-only to-do",
+    "tone": "Brief state, not an action.",
+    "note": "The agent cannot proceed with this item until an obstacle is resolved. It is still open."
+  },
+  "relay.transcript.todos.dropped": {
+    "role": "Screen-reader status for a read-only to-do",
+    "tone": "Brief state, not an action.",
+    "note": "This item is no longer planned. It counts as closed, not successfully completed."
   }
 }
