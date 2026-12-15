@@ -512,7 +512,7 @@
   "tui.guard.optional_ai_details": {
     "role": "TUI /guard optional member consent · ai details",
     "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
-    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+    "note": "Only new activity after opt-in qualifies, even in eligible selected work sessions already open. No backfill. This is independent of sharing safety signals. Wrap in a scrollable 80-column card."
   },
   "tui.guard.optional_ai_allow": {
     "role": "TUI /guard optional member consent · ai allow",
@@ -537,7 +537,7 @@
   "tui.guard.optional_stop_help": {
     "role": "TUI /guard optional member consent · stop help",
     "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
-    "note": "Keep /guard verbatim. Wrap in a scrollable 80-column card."
+    "note": "Keep /guard verbatim as a Local Operator terminal command. Guard settings are in Console. Deselecting one team stops future uploads for that team only, on this computer. Wrap in a scrollable 80-column card."
   },
   "tui.guard.optional_safety_stop": {
     "role": "TUI /guard optional member consent · safety stop",

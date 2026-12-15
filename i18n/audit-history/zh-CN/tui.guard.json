@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tui.guard",
-  "history_sha256": "724e6e62f1a523119a97c1cd940f2441c569bc9411354a32c5decea332545bc8",
+  "history_sha256": "b14ab314b49b3aa31c77a2e51aa967459d2cff78809c487e0df595f600b7c7a4",
   "entries": [
     {
       "locale": "zh-CN",
@@ -462,6 +462,83 @@
       },
       "details": [],
       "note": "R1 second independent audit: 22 new optional_* keys vs English. No findings. Catalogue/ICU, RTL and static fit checked; no native frames or generation."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.guard",
+      "reviewed_head": "ed40abc5cc7b7a4714f1b8be6368322e74c513d0",
+      "scope": "Security clearance round 1; independent primary audit of frozen working delta vs reviewed_head only: tui.guard.optional_ai_details, tui.guard.optional_stop_help. Other values unchanged from previous audited bytes. No native frames.",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0f861a9fc876",
+        "job": "8a7b2a666db3",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none observed"
+      },
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "3e6e2ffc506493b451215ec86d651041acc1aaf8bc3e6a60d4c28c99bd36dd52",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "f5fced14c08372c3e762aae3f78c9000e9390811d19ad618e56c96d15f9ebbeb",
+      "target_path": "local_operator/i18n/catalogues/zh-CN/tui.guard.json",
+      "target_sha256": "e5b6c711bbd90721c46fad60b0f0d24eb631b9ce122e6755849c0c926affe852",
+      "reference_repo": "local-operator",
+      "reference_head": "ed40abc5cc7b7a4714f1b8be6368322e74c513d0",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/zh-CN.md",
+      "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "70eb129a2cfa",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "details": [],
+      "note": "Clearance R1: 2 corrected keys. Post-opt-in activity incl. open eligible sessions; team/device scope and both stop routes preserved. ICU, logical RTL and wrap checked; no native frames. No findings."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.guard",
+      "reviewed_head": "ed40abc5cc7b7a4714f1b8be6368322e74c513d0",
+      "round": 1,
+      "scope": "Guard security clearance R1, second independent audit. Working delta vs reviewed_head only: tui.guard.optional_ai_details, tui.guard.optional_stop_help. No unchanged messages re-audited; no native frames.",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "3e6e2ffc506493b451215ec86d651041acc1aaf8bc3e6a60d4c28c99bd36dd52",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "f5fced14c08372c3e762aae3f78c9000e9390811d19ad618e56c96d15f9ebbeb",
+      "target_path": "local_operator/i18n/catalogues/zh-CN/tui.guard.json",
+      "target_sha256": "e5b6c711bbd90721c46fad60b0f0d24eb631b9ce122e6755849c0c926affe852",
+      "core_reference_head": "ed40abc5cc7b7a4714f1b8be6368322e74c513d0",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/zh-CN.md",
+      "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+      "style_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0f861a9fc876",
+        "job": "8a7b2a666db3",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null
+      },
+      "status": "passed",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "a55ae4af27a5",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null,
+        "result": "passed",
+        "findings": 0
+      },
+      "details": [],
+      "note": "Clearance R1: 2 changed keys only. Post-opt-in activity in already-open eligible sessions, team/device upload cutoff, /guard and Console verified. Catalogue, ICU and static fit passed. No findings."
     }
   ]
 }
