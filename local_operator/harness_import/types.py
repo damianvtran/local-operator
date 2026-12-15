@@ -201,11 +201,16 @@ class SourceSession:
     # A derived heading is display-only. In particular the raw ChatGPT title
     # participates in the snapshot hash; never overwrite it with a suggestion.
     topic: str = ""
+    # Optional native sidebar metadata is independent of the approved transcript.
+    # Adapters leave this unset when the transcript has an explicit user rename.
+    sidebar_title: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    sidebar_title_user_set: bool = field(default=False, repr=False, compare=False, kw_only=True)
 
     @property
     def display_title(self) -> str:
         return (
-            usable_title(self.title, self.source_id)
+            usable_title(self.sidebar_title, self.source_id)
+            or usable_title(self.title, self.source_id)
             or self.topic
             or fallback_title(self.source, self.source_id, self.updated_ts or self.created_ts)
         )

@@ -38,6 +38,7 @@ from local_operator.harness_import.sources.base import (
     parse_ts,
     session_rank_key_ns,
 )
+from local_operator.harness_import.sources.claude_desktop import DesktopTitles
 from local_operator.harness_import.sources.claude_project_memory import (
     ClaudeMemoryRead,
     ClaudeSession,
@@ -404,6 +405,15 @@ def _history_only(root: Path, seen: set[str]) -> list[SourceSession]:
         )
         for sid, entry in rows.items()
     ]
+
+
+def _enrich_titles(
+    root: Path, rows: list[SourceSession], groups: dict[str, dict[str, Any]]
+) -> None:
+    desktop = DesktopTitles(root)
+    for row in rows:
+        group = groups.get(row.source_id)
+        desktop.enrich(row, group["scan"]["titles"].get("custom") if group else None)
 
 
 def _worst_availability(rows: list[SourceSession]) -> Availability:
@@ -828,6 +838,7 @@ class ClaudeAdapter(SourceAdapter):
             candidates.sort(key=lambda item: (-item[0], item[1]))
 
             matched: list[tuple[int, str, SourceSession]] = []
+            desktop = DesktopTitles(root)
             seen_sids: set[str] = set()
             need = limit + 1 if limit is not None else None
             for rank_key_ns, cid, kind, payload in candidates:
@@ -853,6 +864,7 @@ class ClaudeAdapter(SourceAdapter):
                             warnings=["conversation body unavailable; prompt history only"],
                         )
                     )
+                    desktop.enrich(emitted_rows[-1])
                 elif kind == "job":
                     sid, jg = payload
                     if sid in seen_sids:
@@ -882,6 +894,7 @@ class ClaudeAdapter(SourceAdapter):
                             model=scan["model"],
                         )
                     )
+                    desktop.enrich(emitted_rows[-1], scan["titles"].get("custom"))
                 else:
                     group_paths: list[Path] = payload
                     local_groups: dict[str, dict[str, Any]] = {}
@@ -961,6 +974,7 @@ class ClaudeAdapter(SourceAdapter):
                                 model=merged["model"],
                             )
                         )
+                        desktop.enrich(emitted_rows[-1], merged["titles"].get("custom"))
 
                 for row in emitted_rows:
                     if include_subagents:
@@ -1245,6 +1259,7 @@ class ClaudeAdapter(SourceAdapter):
                     raise
                 status.complete = False
 
+        _enrich_titles(root, rows, groups)
         rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
         if include_subagents:
             for row in rows:
@@ -1398,6 +1413,7 @@ class ClaudeAdapter(SourceAdapter):
                 if status is None:
                     raise
                 status.complete = False
+        _enrich_titles(root, rows, groups)
         rows.sort(key=lambda row: row.updated_ts, reverse=True)
         if include_subagents:
             for row in rows:

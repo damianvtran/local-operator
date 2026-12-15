@@ -1213,9 +1213,23 @@ class HarnessImportService:
         session: SourceSession,
         mapped: MappedSession,
     ) -> None:
+        from local_operator.resume import stored_session_title, write_session_title
+
+        # A partial retry can re-enter this directory after a local rename.
+        # Seed a missing title only; preserve both the name and its history.
+        named = directory.exists() and stored_session_title(directory)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         ensure_session_created_at(directory, session.created_ts or 0.0)
+        if named:
+            return
         native_title = titles.usable_title(mapped.title, session.source_id)
+        user_set = bool(native_title) and mapped.title_user_set
+        # A full replay can uncover an explicit rename outside the browse sample.
+        # Otherwise prefer the sidebar to an older generated transcript title.
+        sidebar = titles.usable_title(session.sidebar_title, session.source_id)
+        if sidebar and not user_set:
+            native_title = sidebar
+            user_set = session.sidebar_title_user_set
         title = (
             native_title
             or titles.usable_title(session.title, session.source_id)
@@ -1224,11 +1238,7 @@ class HarnessImportService:
             or titles.topic_title(mapped.first_user_text, session.source_id)
             or session.display_title
         )
-        from local_operator.resume import write_session_title
-
-        write_session_title(
-            directory, title, user_set=bool(native_title) and mapped.title_user_set, past_names=[]
-        )
+        write_session_title(directory, title, user_set=user_set, past_names=[])
 
     def _manifest(
         self,

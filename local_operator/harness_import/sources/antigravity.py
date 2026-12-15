@@ -3,7 +3,8 @@
 https://antigravity.google/docs/hooks.md documents the paths, not the schema.
 The accepted dialect and step-index association are from the pinned native
 fixture and TestAntigravityNative in amxv/agentscript (58dbb7a). This is not a
-reader for its stream/ACP formats, arbitrary exports, or Antigravity state.
+reader for its stream/ACP formats or arbitrary exports. The optional sidebar
+index supplies names only; it never establishes a conversation's presence.
 """
 
 from __future__ import annotations
@@ -15,13 +16,17 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Final, NoReturn
 
 from local_operator.harness_import import store
+from local_operator.harness_import.sources.antigravity_titles import (
+    CONVERSATION_ID as _CONVERSATION_ID,
+)
+from local_operator.harness_import.sources.antigravity_titles import ConversationTitles
 from local_operator.harness_import.sources.base import (
     UnsupportedBody,
     cursor_tie_breaker,
@@ -47,7 +52,6 @@ from local_operator.harness_import.types import (
 
 _SOURCE: Final = "antigravity"
 _ROOTS = {"app": "antigravity", "cli": "antigravity-cli", "ide": "antigravity-ide"}
-_CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _LOG_DIR = (".system_generated", "logs")
 _FILENAME = "transcript.jsonl"
 # Native system steps describe foreign state, not instructions for this agent.
@@ -303,9 +307,10 @@ class _JournalTitle:
             return
         self.saw_user |= step.kind == "USER_INPUT"
         rank = (step.kind != "USER_INPUT", step.index)
-        if self.rank is None or rank < self.rank:
-            if heading := topic_title(step.content, self.source_id):
-                self.rank, self.text = rank, heading
+        if (self.rank is None or rank < self.rank) and (
+            heading := topic_title(step.content, self.source_id)
+        ):
+            self.rank, self.text = rank, heading
 
 
 def _journal_state(info: os.stat_result) -> tuple[int, ...]:
@@ -540,11 +545,22 @@ def _result_failed(step: _Step, name: str) -> bool:
     return bool(match and match[1].lstrip("-0"))
 
 
+@contextmanager
+def _open_product(home: Path, product: str) -> Iterator[tuple[int, int]]:
+    # Pin the same product directory for the journal tree and its sibling index.
+    with (
+        store.open_source_directory(home, ".gemini", product) as root,
+        store.open_source_directory(root, "brain") as brain,
+    ):
+        yield root, brain
+
+
 class AntigravityAdapter:
     source = _SOURCE
     label = SOURCE_LABELS[_SOURCE]
 
     def __init__(self) -> None:
+        self._titles = ConversationTitles()
         self._browse_lock = threading.Lock()
         self._browse_cache: dict[tuple[str, str], tuple[tuple[int, ...], dict[str, Any]]] = {}
         self._browse_cache_bytes = 0
@@ -633,17 +649,17 @@ class AntigravityAdapter:
 
         candidates: list[tuple[int, str, str, str, tuple[int, ...] | None]] = []
         with ExitStack() as stack:
-            brain_fds: dict[str, int] = {}
+            products: dict[str, tuple[int, int]] = {}
+            titles: dict[str, Mapping[str, str]] = {}
             for variant, product in _ROOTS.items():
-                components = (".gemini", product, "brain")
                 try:
-                    brain = stack.enter_context(store.open_source_directory(home, *components))
+                    root, brain = stack.enter_context(_open_product(home, product))
                 except FileNotFoundError:
                     continue
                 except OSError:
                     status.complete = False
                     continue
-                brain_fds[variant] = brain
+                products[variant] = root, brain
                 try:
                     with os.scandir(brain) as entries:
                         for entry in entries:
@@ -692,11 +708,15 @@ class AntigravityAdapter:
                     continue
                 product = _ROOTS[variant]
                 path = home.joinpath(".gemini", product, "brain", name, *_LOG_DIR, _FILENAME)
-                found = self._materialize_browse(
-                    brain_fds[variant], variant, name, path, stat_stamp, status
-                )
+                root, brain = products[variant]
+                found = self._materialize_browse(brain, variant, name, path, stat_stamp, status)
                 if found is None:
                     continue
+                # The journal cache holds only the fallback. An independent rename
+                # must change both the visible label and search on a warm page.
+                if variant not in titles:
+                    titles[variant] = self._titles.for_root(variant, root)
+                found.sidebar_title = titles[variant].get(name)
                 if needle and not matches_query(found, needle):
                     continue
                 matched.append((rank_key, cid, found))
@@ -747,13 +767,14 @@ class AntigravityAdapter:
                 product = _ROOTS[variant]
                 components = (".gemini", product, "brain")
                 try:
-                    brain = stack.enter_context(store.open_source_directory(home, *components))
+                    root, brain = stack.enter_context(_open_product(home, product))
                 except FileNotFoundError:
                     continue
                 except OSError:
                     if status is not None:
                         status.complete = False
                     continue
+                titles = self._titles.for_root(variant, root)
                 for name in names:
                     try:
                         dir_stat = os.stat(name, dir_fd=brain, follow_symlinks=False)
@@ -771,21 +792,20 @@ class AntigravityAdapter:
                     if full_validation:
                         session = SourceSession(_SOURCE, f"{variant}:{name}", path)
                         found = _session_from_file(brain, name, session)
-                        if found is not None:
-                            rows.append(found)
-                            if (
-                                status is not None
-                                and found.availability == "unsupported"
-                                and any(
-                                    w
-                                    in (
-                                        "antigravity_transcript_unreadable",
-                                        "antigravity_transcript_changed_during_read",
-                                    )
-                                    for w in found.warnings
+                        if (
+                            status is not None
+                            and found is not None
+                            and found.availability == "unsupported"
+                            and any(
+                                w
+                                in (
+                                    "antigravity_transcript_unreadable",
+                                    "antigravity_transcript_changed_during_read",
                                 )
-                            ):
-                                status.complete = False
+                                for w in found.warnings
+                            )
+                        ):
+                            status.complete = False
                     else:
                         rel_transcript = f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}/{_FILENAME}"
                         stat_stamp: tuple[int, ...] | None = None
@@ -802,8 +822,9 @@ class AntigravityAdapter:
                         found = self._materialize_browse(
                             brain, variant, name, path, stat_stamp, status
                         )
-                        if found is not None:
-                            rows.append(found)
+                    if found is not None:
+                        found.sidebar_title = titles.get(name)
+                        rows.append(found)
         rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
         return rows
 
@@ -851,12 +872,13 @@ class AntigravityAdapter:
             components = (".gemini", product, "brain")
             try:
                 with (
-                    store.open_source_directory(home, *components) as brain,
+                    _open_product(home, product) as (root, brain),
                     os.scandir(brain) as entries,
                 ):
                     if presence_only:
                         return True, []
                     detected = True
+                    titles = self._titles.for_root(variant, root)
                     for entry in entries:
                         name = entry.name
                         if not _CONVERSATION_ID.fullmatch(name):
@@ -875,6 +897,7 @@ class AntigravityAdapter:
                         )
                         found = _session_from_file(brain, name, session)
                         if found is not None:
+                            found.sidebar_title = titles.get(name)
                             rows.append(found)
                         if status is not None and (
                             found is None or found.availability == "unsupported"

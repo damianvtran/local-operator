@@ -1,8 +1,8 @@
 """Grok Bot desktop v1 transcript replicas, not an export of cloud history.
 
 See the pinned synthetic replicas and independent examples in the import guide.
-One key is a sliding window on one Bot in one account. Never consult the roster,
-account selector, journal, drafts or daemon, even to resolve a missing field.
+One key is a sliding window on one Bot in one account. Only its exact sibling
+roster may supply a name; never consult an account selector, journal or drafts.
 """
 
 from __future__ import annotations
@@ -35,7 +35,11 @@ from local_operator.harness_import.sources.base import (
     matches_query,
     paginate_sessions,
 )
-from local_operator.harness_import.titles import SOURCE_LABELS, topic_title
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
+)
 from local_operator.harness_import.types import (
     ImportDiagnostic,
     ImportWarning,
@@ -51,9 +55,10 @@ from local_operator.redaction_shapes import REDACTION_MARKER
 _LABEL = SOURCE_LABELS["grokbot"]
 _INBOX = ("imports", "inbox", "grokbot")
 _NATIVE = (_LABEL, "sand-client-persistence")
+_BOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _KEY = re.compile(
     rb"sand\.client\.slice\.account\.(?:grok|google-oauth2)%7Cuser_[A-Za-z0-9_-]+"
-    rb"\.transcript\.replicas\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    rb"\.transcript\.replicas\." + _BOT_ID.pattern.encode("ascii")
 )
 _TOKEN = re.compile(r"[a-zA-Z0-9_-]+(?:[.:][a-zA-Z0-9_-]+)*")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
@@ -85,7 +90,7 @@ def snapshot_label(sid: str) -> str:
     return f"{_LABEL} · {sid[:8]}"
 
 
-def _identity(name: str) -> str | None:
+def _transcript_key(name: str) -> bytes | None:
     # Decode the directory entry, never the file. Even a different spelling of
     # the same key (unused bits in the final quintet) is not a second authority.
     match = re.fullmatch(r"([a-z2-7]+)\.blob", name)
@@ -97,6 +102,13 @@ def _identity(name: str) -> str | None:
     except ValueError:
         return None
     if base64.b32encode(key).rstrip(b"=") != stem or not _KEY.fullmatch(key):
+        return None
+    return key
+
+
+def _identity(name: str) -> str | None:
+    key = _transcript_key(name)
+    if key is None:
         return None
     # The complete key includes both the account slot and Bot UUID. Neither the
     # slot nor its reversible filename belongs in paths, titles or manifests.
@@ -120,6 +132,10 @@ def _stamp(meta: os.stat_result) -> tuple[int, ...]:
 def _read(directory: int, name: str, sid: str) -> bytes:
     if not sid or _identity(name) != sid:
         raise OSError
+    return _read_blob(directory, name)
+
+
+def _read_blob(directory: int, name: str) -> bytes:
     # Check the named file, opened inode and final directory entry. A live
     # client can replace a window by rename as well as rewriting it in place.
     before = _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False))
@@ -383,6 +399,63 @@ def _document(raw: bytes) -> dict[str, Any]:
     )
 
 
+def _blob_name(key: bytes) -> str:
+    return base64.b32encode(key).rstrip(b"=").decode("ascii").lower() + ".blob"
+
+
+class _RosterTitles:
+    """One optional read per encountered account, outside the transcript cache."""
+
+    def __init__(self, directory: int):
+        self.directory = directory
+        self.entries = frozenset(os.listdir(directory))
+        self._titles: dict[bytes, dict[str, str]] = {}
+
+    def enrich(self, row: _Replica) -> None:
+        if row.availability == "unsupported" or not (key := _transcript_key(row.filename)):
+            return
+        account, bot = key.split(b".transcript.replicas.")
+        if account not in self._titles:
+            self._titles[account] = self._load(account)
+        if title := self._titles[account].get(bot.decode("ascii")):
+            row.sidebar_title = title
+
+    def _load(self, account: bytes) -> dict[str, str]:
+        name = _blob_name(account + b".roster.last-roster")
+        # Even on a case-insensitive volume require the exact canonical spelling.
+        if name not in self.entries:
+            return {}
+        try:
+            document = _document(_read_blob(self.directory, name))
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return {}
+        version = document.get("schemaVersion")
+        rows = json_object(document.get("value")).get("rows")
+        if type(version) is not int or version != 1 or not isinstance(rows, list):
+            return {}
+        titles: dict[str, str] = {}
+        for item in rows:
+            record = json_object(item)
+            bot = record.get("id")
+            if not isinstance(bot, str) or not _BOT_ID.fullmatch(bot):
+                continue
+            key = account + b".transcript.replicas." + bot.encode("ascii")
+            if _blob_name(key) not in self.entries:
+                continue
+            if bot in titles:  # No file-order tie breaking for ambiguous IDs.
+                titles[bot] = ""
+                continue
+            titles[bot] = ""
+            for field_name in ("name", "title"):
+                text = _chat_text(record.get(field_name))
+                if not text or _BOT_ID.search(text.lower()):
+                    continue
+                if title := usable_title(text, hashlib.sha256(key).hexdigest()):
+                    titles[bot] = title
+                    break
+        return titles
+
+
 def _timestamp(value: Any) -> TypeGuard[int]:
     return _number(value) and 0 < value < 253402300800000  # UTC through year 9999
 
@@ -574,7 +647,8 @@ class GrokBotAdapter:
                 parent = os.fstat(directory)
                 dir_id = (parent.st_dev, parent.st_ino)
                 candidates: list[tuple[int, str, str, str]] = []
-                for name in sorted(os.listdir(directory)):
+                rosters = _RosterTitles(directory)
+                for name in sorted(rosters.entries):
                     sid = _identity(name)
                     if sid is None:
                         continue
@@ -592,6 +666,7 @@ class GrokBotAdapter:
                     if cursor_key is not None and (-rank_key, cid) <= cursor_key:
                         continue
                     row, _ = self._inspect_one(directory, dir_id, name, sid, full_validation=False)
+                    rosters.enrich(row)
                     if needle and not matches_query(row, needle):
                         continue
                     matched.append((rank_key, cid, row))
@@ -650,13 +725,15 @@ class GrokBotAdapter:
             with self._directory() as (directory, _detail):
                 parent = os.fstat(directory)
                 dir_id = (parent.st_dev, parent.st_ino)
-                for name in sorted(os.listdir(directory)):
+                rosters = _RosterTitles(directory)
+                for name in sorted(rosters.entries):
                     sid = _identity(name)
                     if sid is None or sid not in wanted:
                         continue
                     row, row_warnings = self._inspect_one(
                         directory, dir_id, name, sid, full_validation=full_validation
                     )
+                    rosters.enrich(row)
                     rows.append(row)
                     if warnings_out is not None:
                         warnings_out.extend(row_warnings)
@@ -733,7 +810,8 @@ class GrokBotAdapter:
         try:
             with self._directory() as (directory, detail):
                 parent = os.fstat(directory)
-                for name in sorted(os.listdir(directory)):
+                rosters = _RosterTitles(directory)
+                for name in sorted(rosters.entries):
                     sid = _identity(name)
                     if sid is None:
                         continue
@@ -747,6 +825,7 @@ class GrokBotAdapter:
                         directory_id=(parent.st_dev, parent.st_ino),
                     )
                     self._inspect(directory, row, warnings)
+                    rosters.enrich(row)
                     sessions.append(row)
         except FileNotFoundError:
             pass

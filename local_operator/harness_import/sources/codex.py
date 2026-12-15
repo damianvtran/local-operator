@@ -27,7 +27,7 @@ import os
 import re
 import sqlite3
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TextIO
@@ -366,6 +366,33 @@ def _db_stamp(database: Path) -> tuple[tuple[int, ...] | None, ...]:
         _file_stamp(Path(str(database) + "-wal")),
         _file_stamp(Path(str(database) + "-shm")),
     )
+
+
+def _sidebar_titles(root: Path, source_ids: Collection[str]) -> dict[str, str]:
+    """Join Codex's optional name journal to known IDs, never discover from it."""
+    if not source_ids:
+        return {}
+    try:
+        data = store.read_agent_file(root, "session_index.jsonl", limit=store.MAX_LINE_BYTES)
+    except (OSError, store.AgentFileTooLarge):
+        return {}
+
+    # codex-rs/rollout/src/session_index.rs takes the last usable name in
+    # append order, not the greatest updated_at. A torn tail is not a rename.
+    titles: dict[str, str] = {}
+    for line in io.BytesIO(data):
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(entry, dict) or not isinstance(entry.get("updated_at"), str):
+            continue
+        sid, name = entry.get("id"), entry.get("thread_name")
+        if not isinstance(sid, str) or sid not in source_ids or not isinstance(name, str):
+            continue
+        if title := usable_title(name, sid):
+            titles[sid] = title
+    return titles
 
 
 def _thread_metadata(root: Path, thread: dict[str, Any], archived_index_fn: Any) -> SourceSession:
@@ -770,6 +797,7 @@ class CodexAdapter(SourceAdapter):
         for unindexed in self._unindexed_sessions(
             root, indexed_ids, indexed_rollout_paths, status, use_cache=True
         ):
+            indexed_ids.add(unindexed.source_id)
             candidates.append(
                 (
                     session_rank_key_ns(unindexed.updated_ts),
@@ -778,6 +806,9 @@ class CodexAdapter(SourceAdapter):
                 )
             )
 
+        # Renaming needn't touch SQLite or a rollout. Overlay a fresh index
+        # for both search and display, never mutate cached thread dictionaries.
+        sidebar_titles = _sidebar_titles(root, indexed_ids)
         candidates.sort(key=lambda item: (-item[0], item[1]))
         total_unfiltered = len(candidates)
 
@@ -800,6 +831,7 @@ class CodexAdapter(SourceAdapter):
                     if isinstance(item, SourceSession)
                     else _thread_metadata(root, item, get_archived_index)
                 )
+                row.sidebar_title = sidebar_titles.get(row.source_id)
                 if not matches_query(row, needle):
                     continue
             selected.append((rank_key_ns, cid, item))
@@ -821,6 +853,8 @@ class CodexAdapter(SourceAdapter):
                 page_sessions.append(item)
             else:
                 page_sessions.append(_thread_to_session(root, item, reason, get_archived_index))
+        for row in page_sessions:
+            row.sidebar_title = sidebar_titles.get(row.source_id)
 
         return SessionPage(
             sessions=page_sessions,
@@ -895,6 +929,8 @@ class CodexAdapter(SourceAdapter):
             ):
                 rows.setdefault(unindexed.source_id, unindexed)
 
+        for sid, title in _sidebar_titles(root, rows).items():
+            rows[sid].sidebar_title = title
         result = list(rows.values())
         result.sort(key=lambda row: (-row.updated_ts, row.source_id))
         return result
@@ -928,6 +964,8 @@ class CodexAdapter(SourceAdapter):
         ):
             rows.setdefault(unindexed.source_id, unindexed)
 
+        for sid, title in _sidebar_titles(root, rows).items():
+            rows[sid].sidebar_title = title
         result = list(rows.values())
         result.sort(key=lambda row: row.updated_ts, reverse=True)
         if status is not None and any(row.availability == "unsupported" for row in result):
