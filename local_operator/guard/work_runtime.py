@@ -47,6 +47,7 @@ from . import diagnostics as _diag
 from . import ingest, install_key
 from .consent import GuardConsentHost, guard_consent_path, read_observability_enrichment
 from .local_checker import VERDICT_WORK_ONLY, check_session
+from .optional_consent import OptionalConsent, Witness, witness
 from .session_scope import (
     SHARE_STATE_CHECKING,
     SHARE_STATE_NOT_SHARED,
@@ -71,6 +72,7 @@ from .v2_queue import (
     GuardV2Queue,
     QueuedV2Row,
 )
+from .work_safety import SafetyCounters
 from .work_scope import (
     WorkScopeStore,
     account_id_for_config,
@@ -181,6 +183,7 @@ class ActiveTraceBuilder:
         )
         self._clock = _tr._LocalMonotonic()
         self._origin_ns = time.monotonic_ns()
+        self.safety: SafetyCounters | None = None
         self._spans: list[_tr._MeasuredSpan] = []
         self._corrupted = False
 
@@ -400,7 +403,9 @@ class WorkSessionBuffer:
             return False
         if not ingest.validate_trace_record(trace):
             return False
-        self.traces.append(dict(trace))
+        from copy import deepcopy
+
+        self.traces.append(deepcopy(dict(trace)))
         return True
 
     def observe_code_request(
@@ -446,7 +451,20 @@ class WorkSessionBuffer:
     def begin_trace(self, *, workflow_class: str = _act.WORKFLOW_GENERAL) -> ActiveTraceBuilder:
         self._trace_decision_start_idx = len(self.decisions)
         self._active_trace = ActiveTraceBuilder(workflow_class=workflow_class)
+        # Pin before any observations. No network, no adoption of a grant that
+        # appears during the turn, at manual Finish, or on an upload retry.
+        if (proof := self._witness()) is not None:
+            self._active_trace.safety = SafetyCounters(proof)
         return self._active_trace
+
+    def _witness(self) -> Witness | None:
+        try:
+            host = GuardConsentHost(self.config_dir, mirror=False)
+            return OptionalConsent(host).collection_witness(
+                self.account_id, self.tenant_id, self.install_id
+            )
+        except Exception:  # optional diagnostics must never prevent base tracking
+            return None
 
     def current_trace(self) -> ActiveTraceBuilder | None:
         return self._active_trace
@@ -481,6 +499,14 @@ class WorkSessionBuffer:
                     merged[key] = val
         trace = builder.finalize(outcome=outcome, day=day, enrichment=merged or None)
         if trace is not None:
+            if builder.safety is not None and builder.safety.witness == self._witness():
+                try:
+                    frozen = builder.safety.freeze()
+                    if frozen is not None:
+                        trace["work_safety_v1"] = frozen.wire()
+                except (TypeError, ValueError):
+                    # Never clamp an unbalanced counter partition into evidence.
+                    logger.debug("invalid Guard safety observations omitted")
             self.add_trace(trace)
         return trace
 
@@ -1165,6 +1191,86 @@ def current_active_trace() -> ActiveTraceBuilder | None:
     return buf.current_trace() if buf is not None else None
 
 
+def note_tool_wait(session_id: str) -> None:
+    """A live human prompt (not an Auto, queued, or unavailable gate)."""
+    active = current_work_session()
+    if active and active[1] == session_id:
+        trace = current_active_trace()
+        if trace and trace.safety:
+            trace.safety.tool_wait()
+
+
+def note_final_verdict(
+    outcome: Any,
+    *,
+    tool: str = "",
+    args: Mapping[str, Any] | None = None,
+    cwd: str | None = None,
+    checked: bool = True,
+) -> None:
+    """One settled dispatch, never a preview or the legacy per-rule events."""
+    from local_operator.guardrails import check
+
+    from .work_safety import Reason, RuleSource
+
+    trace = current_active_trace()
+    if not trace or not trace.safety:
+        return
+    counters = trace.safety
+    if not checked:
+        counters.interrupt()
+        return
+    if outcome is None:
+        # A completed enabled check with no intervention is a final allow.
+        counters.verdict(error=False, blocked=False, warned=False)
+        return
+    custom = outcome.risk == "rule"
+    source: RuleSource = "custom" if custom else "unknown"
+    reason: Reason = "policy_denial" if custom else "unknown"
+    if not custom and outcome.rule in (
+        check.GUARD_CREDENTIAL_RULE,
+        check.PRE_PUSH_SECRET_LEAK_RULE,
+    ):
+        source, reason = "builtin_static", "credential_or_state"
+    elif not custom and outcome.rule in (
+        check.DANGEROUS_DELETE_RULE,
+        check.IRREVERSIBLE_VERB_MISMATCH_RULE,
+    ):
+        source = (
+            "builtin_static"
+            if outcome.risk == "critical" or outcome.rule == check.IRREVERSIBLE_VERB_MISMATCH_RULE
+            else "unknown"
+        )
+        reason = "destructive"
+    elif not custom and outcome.rule == check.POLICY_WRITE_RULE:
+        source, reason = "builtin_review", "system_integrity"
+    error = not custom and outcome.rule == check.GUARD_ERROR_RULE
+    identity = None
+    if outcome.blocked and not error and tool and args is not None:
+        # Compare exact executed arguments, working directory and rule locally.
+        # A rule name by itself, or two calls in the same category, is not a retry.
+        try:
+            identity = counters.correlate(
+                json.dumps(
+                    [tool, args, cwd, outcome.rule, outcome.risk],
+                    sort_keys=True,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode()
+            )
+        except (TypeError, ValueError, RecursionError):
+            pass  # Unknown identity downgrades coverage, never a guessed repeat.
+    counters.verdict(
+        error=error,
+        blocked=outcome.blocked,
+        warned=bool(outcome.warnings),
+        source=source,
+        reason=reason,
+        identity=identity,
+        discretionary=outcome.discretionary_denial,
+    )
+
+
 def end_active_trace(
     *,
     outcome: str = _act.TERMINAL_DONE,
@@ -1312,6 +1418,11 @@ class WorkV2Uploader:
         # One wire observation per live destination flush, never persisted. The same
         # bearer makes the writes, and preparation below rechecks local authority.
         enriched: bool | None = None
+        observed: Mapping[str, Any] = {}
+
+        def remember(status: Mapping[str, Any]) -> None:
+            nonlocal observed
+            observed = status
 
         # 1. Event families batches (`POST /v1/guard/ingest`, guard_batch_v2, NO posture).
         event_ceiling: int | None = None
@@ -1343,7 +1454,9 @@ class WorkV2Uploader:
             if enriched is None:
                 # Probe only for authorized, nonempty work. A valid observation
                 # re-enters preparation (and rechecks authority) without spending a send.
-                enriched = read_observability_enrichment(client, tenant_id, install_id)
+                enriched = read_observability_enrichment(
+                    client, tenant_id, install_id, on_status=remember
+                )
                 if enriched is not None:
                     continue
                 res = ingest.IngestResult("retry", "guard_capability_unknown")
@@ -1354,7 +1467,10 @@ class WorkV2Uploader:
                 res = ingest.send(client, envelope)
                 if self._enriched_invalid(res, envelope):
                     if ingest.is_wire_rejection(res.status_code, res.code) and (
-                        read_observability_enrichment(client, tenant_id, install_id) is False
+                        read_observability_enrichment(
+                            client, tenant_id, install_id, on_status=remember
+                        )
+                        is False
                     ):
                         # Re-prepare and sign the deterministic legacy projection;
                         # queue rows and per-record IDs stay unchanged.
@@ -1419,6 +1535,7 @@ class WorkV2Uploader:
                 min_day=min_day,
                 ceiling=trace_ceiling,
                 enriched=enriched,
+                observed=observed,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -1431,7 +1548,9 @@ class WorkV2Uploader:
             chunk_traces: list[QueuedV2Row] = prep["rows"]
             namespace_epoch = prep["namespace_epoch"]
             if enriched is None:
-                enriched = read_observability_enrichment(client, tenant_id, install_id)
+                enriched = read_observability_enrichment(
+                    client, tenant_id, install_id, on_status=remember
+                )
                 if enriched is not None:
                     continue
                 tres = ingest.IngestResult("retry", "guard_capability_unknown")
@@ -1442,7 +1561,10 @@ class WorkV2Uploader:
                 tres = ingest.send_traces(client, envelope)
                 if self._enriched_invalid(tres, envelope):
                     if ingest.is_wire_rejection(tres.status_code, tres.code) and (
-                        read_observability_enrichment(client, tenant_id, install_id) is False
+                        read_observability_enrichment(
+                            client, tenant_id, install_id, on_status=remember
+                        )
+                        is False
                     ):
                         enriched = False
                         continue
@@ -1619,6 +1741,7 @@ class WorkV2Uploader:
         min_day: str,
         ceiling: int | None,
         enriched: bool | None,
+        observed: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -1651,6 +1774,21 @@ class WorkV2Uploader:
                     live_policy_gen=live_gen,
                 )
                 discard_ids.extend(dropped)
+            if enriched is not None and any("work_safety_v1" in r.body for r in valid_traces):
+                # A fresh live read can veto but NEVER supply a generation. Drop
+                # stale rows alone: stripping a witness would change their receipt.
+                remote = witness(observed or {}, consent.get("namespace_epoch"))
+                local = OptionalConsent(host).settings(tenant_id).authority
+                keep = []
+                for row in valid_traces:
+                    evidence = row.body.get("work_safety_v1")
+                    if evidence is not None and not (
+                        remote and local and remote.matches(evidence) and local.matches(evidence)
+                    ):
+                        discard_ids.append(row.id)
+                    else:
+                        keep.append(row)
+                valid_traces = keep
             if discard_ids:
                 queue.delete_rows(discard_ids)
             if not valid_traces:

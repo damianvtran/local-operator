@@ -256,7 +256,11 @@ _TRACE_RECORD_OPTIONAL_KEYS: Final = (
     | _TRACE_SMALL_COUNT_FIELDS
     | _TRACE_BOOL_FIELDS
 )
-_TRACE_RECORD_KEYS: Final = _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL_KEYS
+# Deliberately NOT an enrichment: a model/environment mapping cannot inject
+# evidence and a legacy projection may not strip or repair a witness.
+_TRACE_RECORD_KEYS: Final = (
+    _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL_KEYS | {"work_safety_v1"}
+)
 # Only keys added after agent-server 7c73938d; trace attribution, counters
 # and the estimated total already worked on that server.
 _TRACE_ENRICHMENT_KEYS: Final = frozenset(
@@ -1182,7 +1186,12 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
         done.update(path)
     if len(canonical_json(list(spans))) > _TRACE_MAX_BYTES:
         return False
-    for opt_key in keys - _TRACE_RECORD_REQUIRED_KEYS:
+    if "work_safety_v1" in record:
+        from .work_safety import validated
+
+        if validated(record["work_safety_v1"]) is None:
+            return False
+    for opt_key in keys & _TRACE_RECORD_OPTIONAL_KEYS:
         if not _valid_trace_optional_field(opt_key, record[opt_key]):
             return False
     return _valid_cost_split(record)
@@ -1454,6 +1463,15 @@ def build_trace_payload(
             "outcome": trace["outcome"],
             "spans": [dict(s) for s in trace["spans"]],
         }
+        if "work_safety_v1" in trace:
+            from .work_safety import validated
+
+            evidence = validated(trace["work_safety_v1"])
+            if evidence is None or namespace_epoch is None:
+                raise ValueError("signed work safety requires valid evidence and namespace epoch")
+            # Fresh containers: nested counters cannot mutate between validation
+            # and signing via the queue row or a producer's mutable dictionary.
+            entry["work_safety_v1"] = evidence.wire()
         for opt_key in sorted(_TRACE_RECORD_OPTIONAL_KEYS):
             if opt_key in trace:
                 val = trace[opt_key]

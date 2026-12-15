@@ -1640,7 +1640,10 @@ class RadientClient:
 
         params = {"tenant": tenant_id}
         if install_id:
+            # Only this install can receive signed cards and prospective witnesses.
+            # Legacy servers ignore the additive negotiation, never infer a grant.
             params["install_id"] = install_id
+            params["offers"] = "guard_work_safety_v1,advisory_processor,guard_ai_review_v1"
         return self._guard_call("GET", "status", action="read Radient Guard status", params=params)
 
     def guard_grant(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:

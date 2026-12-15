@@ -1688,6 +1688,9 @@ class _PlannedCall:
     removal_paths: dict[str, bool] = field(default_factory=dict, repr=False)
     recursive_removals: set[str] = field(default_factory=set, repr=False)
     eval_removal_cwd: tuple[str, str, float] | None = field(default=None, repr=False)
+    # A skipped/failed-open checkpoint and an enabled check that allowed the
+    # call both return None. Only the latter belongs in the safety denominator.
+    guard_checked: bool = field(default=False, repr=False, compare=False)
 
 
 #: Appended to a bash TIMEOUT whose command the guardrail classified as
@@ -7755,6 +7758,22 @@ class AgentLoop:
         # mode still meets the CRITICAL hard stop here. Refusals come back as the
         # call's own result so the model reads them as the outcome of its call.
         guard = await self._guardrail_outcome(item, context, config)
+        if "local_operator.guard.work_runtime" in sys.modules:
+            # Only the resolved checkpoint counts; previews and intermediate
+            # rule events are not final verdicts. Built-ins may run independently
+            # even when user rules are disabled.
+            try:
+                from local_operator.guard.work_runtime import note_final_verdict
+
+                note_final_verdict(
+                    guard,
+                    tool=tool.name,
+                    args=item.args,
+                    cwd=getattr(tool_context, "cwd", None),
+                    checked=item.guard_checked or guard is not None,
+                )
+            except Exception:  # diagnostics must never change enforcement
+                logger.debug("Guard final verdict not recorded")
         if guard is not None and guard.blocked:
             return self._synthetic_result(
                 call, guard.text, details={FAULT_KEY: FAULT_DENIED, "__guardrail": guard.rule}
@@ -9290,7 +9309,7 @@ class AgentLoop:
                 forge_auth=forge_auth,
                 ephemeral_sandbox_deletes=bool(config.guard_ephemeral_sandbox_deletes),
             )
-            return await guard_check.check_tool_call(
+            result = await guard_check.check_tool_call(
                 tool.name,
                 item.args,
                 ctx,
@@ -9298,6 +9317,8 @@ class AgentLoop:
                 settings=settings,
                 forked_judge=config.guard_judge_forked,
             )
+            item.guard_checked = settings.enabled
+            return result
         except asyncio.CancelledError:
             raise
         except Exception:

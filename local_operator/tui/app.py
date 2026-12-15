@@ -29202,6 +29202,15 @@ class OperatorApp(App[None]):
         self._show_sidebar_connection(source)
         if not prompt.answered:
             self._notify_mobile_approval_pending(prompt)
+            # A request_approval call or span alone also counts Auto. Only the
+            # foreground tool card actually waiting here is a measured pause.
+            if job_id is None and "local_operator.guard.work_runtime" in sys.modules:
+                try:
+                    from local_operator.guard.work_runtime import note_tool_wait
+
+                    note_tool_wait(getattr(source.session, "session_id", ""))
+                except Exception:  # never let optional diagnostics decide an approval
+                    logger.debug("Guard tool wait not recorded")
         # The turn is now parked on the user, and the working line says so —
         # this is the one wait in a turn that the agent is not responsible for.
         self._refresh_working_activity()

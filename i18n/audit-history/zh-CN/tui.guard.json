@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tui.guard",
-  "history_sha256": "d22dd4eb4b98a299b614e9d7e7b3ae875160748039e81dde5ccd79874e10435b",
+  "history_sha256": "724e6e62f1a523119a97c1cd940f2441c569bc9411354a32c5decea332545bc8",
   "entries": [
     {
       "locale": "zh-CN",
@@ -385,6 +385,83 @@
       "rendered_evidence_executed": true,
       "note": "Fresh semantic reading of 8/94 keys at 026e1520bdf. Checked who sees what, report sender vs contents, event timestamps, thresholds and retention against English; 86 untouched keys byte-identical to origin/main. Independent clocked GuardScreen top/end captures (width,height,scroll,button overrun): [(80, 24, 18, 0), (60, 20, 31, 0)]; all buttons fit vertically. 166 named tests passed; catalogue check 0 problems. Not native-speaker or live terminal shaping certification.",
       "second_independent_audit_completed": true
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.guard",
+      "reviewed_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "scope": "Round 1, independent primary audit of all 22 new tui.guard.optional_* messages, frozen working delta vs HEAD. Consent, disclosure, idiom, terms, markup, ICU, RTL and source-level fit only. No app or native frames.",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0f861a9fc876",
+        "job": "f060be78ef17",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none reported"
+      },
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "e7f5083ef039960300faf688dced1dccf2519ae21d34839648aca755998b3ae5",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "fbf07cee71c26569b95e302320c80e60d221edba21ea348ddabbc3b35b82ca56",
+      "target_path": "local_operator/i18n/catalogues/zh-CN/tui.guard.json",
+      "target_sha256": "36abc31d7fa16e4d697b2b8d968f10fd1e6fa46fd907b23654459016474f19d2",
+      "reference_repo": "local-operator",
+      "reference_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/zh-CN.md",
+      "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "70eb129a2cfa",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "details": [],
+      "note": "R1 primary: 22 new tui.guard.optional_* keys; check_catalogues, ICU, synthetic wrap and logical RTL; no native frames. No unresolved BLOCKER/MAJOR. No MINOR/NIT."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.guard",
+      "reviewed_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "round": 1,
+      "scope": "Second independent audit, R1: all 22 new tui.guard.optional_* values in zh-CN against the frozen English working delta vs HEAD. No unchanged keys or rendered UI sign-off.",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "target_path": "local_operator/i18n/catalogues/zh-CN/tui.guard.json",
+      "source_sha256": "e7f5083ef039960300faf688dced1dccf2519ae21d34839648aca755998b3ae5",
+      "context_sha256": "fbf07cee71c26569b95e302320c80e60d221edba21ea348ddabbc3b35b82ca56",
+      "target_sha256": "36abc31d7fa16e4d697b2b8d968f10fd1e6fa46fd907b23654459016474f19d2",
+      "core_reference_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/zh-CN.md",
+      "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+      "style_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0f861a9fc876",
+        "job": "f060be78ef17",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null
+      },
+      "status": "passed",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "a55ae4af27a5",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null,
+        "result": "passed",
+        "findings": 0
+      },
+      "details": [],
+      "note": "R1 second independent audit: 22 new optional_* keys vs English. No findings. Catalogue/ICU, RTL and static fit checked; no native frames or generation."
     }
   ]
 }

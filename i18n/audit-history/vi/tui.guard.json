@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.guard",
-  "history_sha256": "8855b8ff860d8ad4fdc0943df37ddd98bd806c0f3fad0419d8f63ee04c00d3eb",
+  "history_sha256": "1384a33ba768baa28ce0f6b9be2ae62d8e69a3a5d79e816f3559b66557b85f0a",
   "entries": [
     {
       "locale": "vi",
@@ -434,6 +434,170 @@
       "rendered_evidence_executed": true,
       "note": "Fresh semantic reading of 8/94 keys at 026e1520bdf. Checked who sees what, report sender vs contents, event timestamps, thresholds and retention against English; 86 untouched keys byte-identical to origin/main. Independent clocked GuardScreen top/end captures (width,height,scroll,button overrun): [(80, 24, 32, 0), (60, 20, 49, 0)]; all buttons fit vertically. 166 named tests passed; catalogue check 0 problems. Not native-speaker or live terminal shaping certification.",
       "second_independent_audit_completed": true
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "reviewed_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "scope": "Round 1, independent primary audit of all 22 new tui.guard.optional_* messages, frozen working delta vs HEAD. Consent, disclosure, idiom, terms, markup, ICU, RTL and source-level fit only. No app or native frames.",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0f861a9fc876",
+        "job": "f060be78ef17",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none reported"
+      },
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "e7f5083ef039960300faf688dced1dccf2519ae21d34839648aca755998b3ae5",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "fbf07cee71c26569b95e302320c80e60d221edba21ea348ddabbc3b35b82ca56",
+      "target_path": "local_operator/i18n/catalogues/vi/tui.guard.json",
+      "target_sha256": "ea11ee0027ac6612435d7e7030e628fb81f4df2103a59c5f1c18a5a3830f9729",
+      "reference_repo": "local-operator",
+      "reference_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/vi.md",
+      "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "70eb129a2cfa",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "details": [],
+      "note": "R1 primary: 22 new tui.guard.optional_* keys; check_catalogues, ICU, synthetic wrap and logical RTL; no native frames. No unresolved BLOCKER/MAJOR. No MINOR/NIT."
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "reviewed_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "round": 1,
+      "scope": "Second independent audit, R1: all 22 new tui.guard.optional_* values in vi against the frozen English working delta vs HEAD. No unchanged keys or rendered UI sign-off.",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "target_path": "local_operator/i18n/catalogues/vi/tui.guard.json",
+      "source_sha256": "e7f5083ef039960300faf688dced1dccf2519ae21d34839648aca755998b3ae5",
+      "context_sha256": "fbf07cee71c26569b95e302320c80e60d221edba21ea348ddabbc3b35b82ca56",
+      "target_sha256": "ea11ee0027ac6612435d7e7030e628fb81f4df2103a59c5f1c18a5a3830f9729",
+      "core_reference_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/vi.md",
+      "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "style_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0f861a9fc876",
+        "job": "f060be78ef17",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null
+      },
+      "status": "failed",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "a55ae4af27a5",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null,
+        "result": "failed",
+        "findings": 1
+      },
+      "details": [
+        {
+          "severity": "MAJOR",
+          "key": "tui.guard.optional_stop_help",
+          "id": "VI-TUI-01",
+          "detail": "“Dữ liệu mới” means new data. It leaves open whether older, unsent data can still upload. The cutoff concerns future uploads for the deselected team from this computer, regardless of when data was collected. Previously uploaded data is addressed separately.",
+          "disposition": "Open — translation change requested; verify this key in round 2.",
+          "current": "Cách dừng: Bạn có thể tắt một trong hai tùy chọn trong /guard mà không cần tắt Guard. Khi bạn bỏ chọn một nhóm, máy tính này sẽ ngừng tải dữ liệu mới lên. Dữ liệu đã tải lên được giữ cho đến khi bạn rút lại quyền chia sẻ, xóa dữ liệu Guard trong Console hoặc hết thời hạn 14 ngày. Xóa dữ liệu Guard không xóa các bản ghi trên máy.",
+          "replacement": "Cách dừng: Bạn có thể tắt một trong hai tùy chọn trong /guard mà không cần tắt Guard. Khi bạn bỏ chọn một nhóm, máy tính này sẽ ngừng tải lên dữ liệu về các phiên làm việc của nhóm đó. Dữ liệu đã tải lên được giữ cho đến khi bạn rút lại quyền chia sẻ, xóa dữ liệu Guard trong Console hoặc hết thời hạn 14 ngày. Xóa dữ liệu Guard không xóa các bản ghi trên máy."
+        }
+      ],
+      "note": "R1 second independent audit: 22 new optional_* keys vs English. VI-TUI-01 MAJOR open: stop future uploads, not only new data. Catalogue/ICU, RTL and static fit checked; no native frames or generation."
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "reviewed_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "scope": "Round 2, independent primary delta verification only: tui.guard.optional_stop_help. All other values retained from R1; no native frames.",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0f861a9fc876",
+        "job": "f060be78ef17",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none reported"
+      },
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "e7f5083ef039960300faf688dced1dccf2519ae21d34839648aca755998b3ae5",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "fbf07cee71c26569b95e302320c80e60d221edba21ea348ddabbc3b35b82ca56",
+      "target_path": "local_operator/i18n/catalogues/vi/tui.guard.json",
+      "target_sha256": "28d9a7383eae849fb71a1d1dd14c15b241d532e7bfcdf0b74f34559e22e7a078",
+      "reference_repo": "local-operator",
+      "reference_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/vi.md",
+      "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "70eb129a2cfa",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "details": [],
+      "note": "R2: Deselecting stops all subsequent uploads for that team, including previously unsent work; retention and local transcripts remain distinct. No open findings. Focused ICU, context, RTL and 70-cell wrap checks only; no native frames."
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "reviewed_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "round": 2,
+      "scope": "Second independent auditor, R2 remediation only (vi): tui.guard.optional_stop_help. Other values carried forward from R1; unchanged bytes verified against R1 SHA-256. No native-frame claim.",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "target_path": "local_operator/i18n/catalogues/vi/tui.guard.json",
+      "source_sha256": "e7f5083ef039960300faf688dced1dccf2519ae21d34839648aca755998b3ae5",
+      "context_sha256": "fbf07cee71c26569b95e302320c80e60d221edba21ea348ddabbc3b35b82ca56",
+      "target_sha256": "28d9a7383eae849fb71a1d1dd14c15b241d532e7bfcdf0b74f34559e22e7a078",
+      "core_reference_head": "428148634d699ab07735c8d6ff000d43a9963fab",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/vi.md",
+      "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "style_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0f861a9fc876",
+        "job": null,
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null
+      },
+      "status": "passed",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "a55ae4af27a5",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null,
+        "result": "passed",
+        "findings": 0
+      },
+      "details": [],
+      "note": "R2: 1 corrected key(s) only. VI-TUI-01 resolved: deselecting a team stops subsequent uploads for its sessions, not just uploads of new data. ICU, literal integrity and static wrap checked; no open findings."
     }
   ]
 }

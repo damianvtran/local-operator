@@ -63,8 +63,10 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
 from local_operator.guard import surface
+from local_operator.guard.optional_consent import AI, Choice, OptionalConsent, Settings
 from local_operator.i18n.keys import tui_guard as _keys
 from local_operator.i18n.text import tr
+from local_operator.tui.widgets import guard_choices
 
 _t = tr("tui.guard")
 
@@ -272,6 +274,11 @@ class GuardScreen(ModalScreen[str]):
         self._card: surface.NonTeamCard | None = None
         #: The non-Team card's eligibility read is still in flight (D4).
         self._card_loading = eligibility_loader is not None
+        self._optional: dict[str, Settings] = {}
+        self._actions: dict[str, Choice | surface.OrgState] = {}
+        self._disclosure: guard_choices.Card | None = None
+        self._expanded = False
+        self._receipts: list[str] = []
         self._message = ""
         self._busy = False
         self._load()
@@ -294,8 +301,28 @@ class GuardScreen(ModalScreen[str]):
         self._row = next((s.prompt for s in self._states if s.prompt is not None), None)
         known = {s.tenant for s in self._states}
         self._draft = next((d for d in drafts if d.tenant in known), None)
+        self._optional = {}
+        self._disclosure = None
+        self._expanded = False
+        if not self._row and self._states and not self._revoke:
+            opt = OptionalConsent(self._host())
+            for state in self._states:
+                if not surface.is_sharing(state):
+                    continue
+                try:
+                    choices = opt.settings(state.tenant)
+                except Exception:  # A damaged optional snapshot cannot hide a base stop.
+                    continue
+                self._optional[state.tenant] = choices
+                if choices.prompt and not self._row:
+                    card = guard_choices.disclosure(choices.prompt, _device_name())
+                    if card:
+                        self._row = choices.prompt
+                        self._disclosure = card
         if self._revoke is not None:
             self._mode = "revoke"
+        elif self._disclosure:
+            self._mode = "optional"
         elif self._row is not None:
             self._mode = "prompt"
         elif self._draft is not None:
@@ -345,10 +372,35 @@ class GuardScreen(ModalScreen[str]):
                     row = Static(Content(text), classes="guard-line", markup=False)
                     row.styles.padding = (0, 0, 0, depth)
                     yield row
-            with Horizontal(id="guard-buttons", classes="gap-above"):
+                if self._mode == "overview" and self._capable:
+                    yield from self._settings_actions()
+            with Horizontal(id="guard-buttons", classes="gap-above") as footer:
+                footer.set_class(self._mode == "optional", "guard-buttons-narrow")
                 yield from self._buttons()
 
+    def _settings_actions(self) -> ComposeResult:
+        self._actions.clear()
+        for i, state in enumerate(self._states):
+            view = self._optional.get(state.tenant)
+            if not view or not (view.stops or view.reviewable):
+                continue
+            labels = guard_choices.names(state.org, _device_name())
+            yield Static(_t(_keys.optional_device(**labels)), markup=False, classes="guard-line")
+            for choice in view.stops:
+                key = f"guard-withdraw-{i}-{choice.item}"
+                self._actions[key] = choice
+                text = (
+                    _keys.optional_ai_stop() if choice.item == AI else _keys.optional_safety_stop()
+                )
+                yield Button(_t(text), id=key, classes="guard-work-team")
+            if view.reviewable:
+                key = f"guard-review-{i}"
+                self._actions[key] = state
+                yield Button(_t(_keys.optional_review()), id=key, classes="guard-work-team")
+
     def _title(self) -> str:
+        if self._disclosure:
+            return self._disclosure.title
         if self._mode == "prompt":
             return prompt_lines(self._row)[0]
         if self._mode == "report":
@@ -362,14 +414,24 @@ class GuardScreen(ModalScreen[str]):
     def _read_only(self) -> bool:
         """A decision card this process may not answer upward (S-1)."""
 
-        return not self._capable and self._mode in ("prompt", "report")
+        return not self._capable and self._mode in ("prompt", "report", "optional")
 
     def _body(self) -> list[str]:
         lines: list[str] = []
         if self._read_only():
             lines += [_t(_keys.readonly_agent()), ""]
+        if self._disclosure:
+            card = self._disclosure
+            lines += [card.identity, card.summary]
+            if self._expanded:
+                lines += ["", card.details, "", card.how_to_stop]
         if self._message:
             lines += [self._message, ""]
+        lines.extend(self._receipts)
+        if self._disclosure:
+            return lines
+        if self._receipts:
+            lines.append(_t(_keys.optional_stop_help()))
         if self._mode == "unavailable":
             return lines + [_t(_keys.screen_unavailable())]
         if self._mode == "prompt":
@@ -416,6 +478,24 @@ class GuardScreen(ModalScreen[str]):
         # variant; focus, on the non-sharing choice, is the only emphasis. The
         # one coloured button is "Stop sharing", which only goes the safe way.
         busy = self._busy
+        if self._disclosure:
+            card = self._disclosure
+            # Three compact rows reserve the rest of an 80x24 screen for the
+            # entire route and retention summary, even with a prior receipt.
+            actions = [
+                (card.skip, "guard-no"),
+                (card.less if self._expanded else card.more, "guard-details"),
+                (
+                    (card.allow, "guard-yes")
+                    if self._capable
+                    else (_t(_keys.screen_close()), "guard-close")
+                ),
+            ]
+            for label, key in actions:
+                button = Button(label, id=key, disabled=busy, compact=True)
+                button.styles.border = ("none", "transparent")
+                yield button
+            return
         if self._mode == "prompt":
             no = _keys.button_keep_current() if self._row.widening else _keys.button_dont_share()
             yes = _keys.button_share_new() if self._row.widening else _keys.button_share()
@@ -492,6 +572,23 @@ class GuardScreen(ModalScreen[str]):
         height = max(1, size.height - gutter.height)
         inner = max(10, min(_CARD_WIDTH, int(width * 0.95)) - _CARD_PAD_X)
         rows = _CARD_PAD_Y + _FIXED_ROWS + len(Content(self._title()).wrap(inner))
+        if self._disclosure:
+            # Three equally weighted, stacked actions at all widths. A clipped
+            # affirmative label can never be the source of an increasing answer.
+            summary_rows = sum(
+                len(Content(line).wrap(inner - 1))
+                for line in (self._disclosure.identity, self._disclosure.summary)
+            )
+            yes = self.query("#guard-yes")
+            if yes:
+                yes.first(Button).disabled = (
+                    self._busy
+                    or int(height * _CARD_SHARE) < rows + summary_rows
+                    or any(
+                        len(Content(label).wrap(max(1, inner - 4))) != 1
+                        for label in (self._disclosure.allow, self._disclosure.skip)
+                    )
+                )
         budget = max(3, int(height * _CARD_SHARE) - rows)
         found = self.query("#guard-body")
         if found:
@@ -563,6 +660,14 @@ class GuardScreen(ModalScreen[str]):
     async def _recheck(self) -> None:
         """Close a card answered on another surface with "Answered on <surface>"."""
 
+        if self._mode == "optional" and not self._busy:
+            try:
+                if OptionalConsent(self._host()).settings(self._row.tenant).prompt == self._row:
+                    return
+            except Exception:  # A replaced card is no longer actionable.
+                pass
+            await self._rerender()
+            return
         if self._mode != "prompt" or self._busy or self._row is None:
             return
         from local_operator.guard.consent import GuardConsentHost
@@ -605,6 +710,26 @@ class GuardScreen(ModalScreen[str]):
         if button == "guard-cta" and self._card is not None:
             self.app.open_url(self._card.url)
             return
+        if self._disclosure and button == "guard-details":
+            self._expanded = not self._expanded
+            await self.recompose()
+            self._fit(self.app.size)
+            self._arm()
+            self.query_one("#guard-details", Button).focus()
+            if self._expanded:
+                self.call_after_refresh(self.query_one("#guard-body").scroll_end, animate=False)
+            return
+        if self._mode == "overview" and self._capable and button in self._actions:
+            await self._optional_action(self._actions[button], yes=True)
+            return
+        if self._disclosure:
+            if not self._capable and button == "guard-no":
+                self.action_later()
+            elif (
+                self._capable and button in ("guard-no", "guard-yes") and not event.button.disabled
+            ):
+                await self._optional_action(self._row, yes=button == "guard-yes")
+            return
         if button == "guard-stop":
             self._revoke = self._sharing()
             self._message = ""
@@ -623,6 +748,43 @@ class GuardScreen(ModalScreen[str]):
             self.run_worker(self._ask_again_now(), exclusive=True, group="guard-again")
             return
         await self._answer(yes=button == "guard-yes")
+
+    async def _optional_action(self, choice: Choice | surface.OrgState, *, yes: bool) -> None:
+        self._busy = True
+        self._show_working()
+        self._message = ""
+        opt = OptionalConsent(self._host())
+        try:
+            if not isinstance(choice, Choice):
+                await asyncio.to_thread(opt.refresh, choice.tenant, choice.org, review=True)
+            elif not choice.removing and (
+                not self._disclosure
+                or self._disclosure != guard_choices.disclosure(choice, _device_name())
+            ):
+                self._message = _t(_keys.optional_failed())
+            else:
+                outcome = await asyncio.to_thread(
+                    opt.answer, choice, yes=yes, capability=self._capable
+                )
+                if outcome.status in ("granted", "revoked"):
+                    if choice.item == AI:
+                        receipt = _keys.optional_ai_off if choice.removing else _keys.optional_ai_on
+                    else:
+                        receipt = (
+                            _keys.optional_safety_off
+                            if choice.removing
+                            else _keys.optional_safety_on
+                        )
+                    self._receipts.append(
+                        _t(receipt(**guard_choices.names(choice.org_display_name, _device_name())))
+                    )
+                elif outcome.status != "skipped":
+                    self._message = _t(_keys.optional_failed())
+        except Exception:
+            self._message = _t(_keys.optional_failed())
+        finally:
+            self._busy = False
+        await self._rerender()
 
     async def _ask_again_now(self) -> None:
         from local_operator.guard import consent
