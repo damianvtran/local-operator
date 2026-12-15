@@ -2950,6 +2950,19 @@ def test_sessions_summary_leads_with_the_op_and_the_visibility() -> None:
     )
 
 
+def test_sessions_goal_and_loop_rows_show_requests_not_outcomes() -> None:
+    cases: list[tuple[dict[str, object], str]] = [
+        ({"op": "goal"}, "goal · status"),
+        ({"op": "goal", "prompt": "fix\nCSV"}, "goal · set · fix CSV"),
+        ({"op": "loop"}, "loop · status"),
+        ({"op": "loop", "prompt": "123"}, "loop · start · 123"),
+        ({"op": "loop", "iterations": 3}, "loop · start · ×3"),
+        ({"op": "loop", "stop": True}, "loop · stop"),
+    ]
+    for args, request in cases:
+        assert request in ToolCard("t", "sessions", args)._build_row(80).plain
+
+
 def test_sessions_ops_never_collide_at_narrow_widths() -> None:
     """The defect class the leading op exists for, pinned on rendered rows.
 

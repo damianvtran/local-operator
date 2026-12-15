@@ -46,6 +46,7 @@ from typing import (
     Protocol,
     TypeGuard,
     cast,
+    runtime_checkable,
 )
 from weakref import ReferenceType, ref
 
@@ -210,6 +211,7 @@ from local_operator.session.goal_loop import (
     _BOTCHED_COUNT_RE,
     DEFAULT_LOOP_ITERATIONS,
     LOOP_CLEAR_ARGS,
+    LOOP_GOAL_CHARS,
     LOOP_GOAL_PROMPT,
     LOOP_JUDGE_PROMPT,
     LOOP_PROMPT,
@@ -4156,6 +4158,22 @@ class NoticeFn(Protocol):
     """
 
     def __call__(self, body: str, kind: NoticeKind = "info") -> None: ...
+
+
+@runtime_checkable
+class _SessionControlOwner(Protocol):
+    """Optional even on local owners: older hosts can run loops without agent controls."""
+
+    def set_session_control(
+        self,
+        *,
+        available: Callable[[], bool],
+        loop_revision: Callable[[], object],
+        loop: Callable[
+            [str, str | None, int | None, Callable[[], Awaitable[bool]]], dict[str, Any]
+        ],
+        notify: Callable[[], None],
+    ) -> None: ...
 
 
 class _QueuedPrompt(NamedTuple):
@@ -13654,6 +13672,9 @@ class OperatorApp(App[None]):
             partial(self._request_tool_approval_on_app_loop, source=source)
         )
         self._watch_bridge_latch(session, source)
+        # Reselecting a parked conversation must not revoke its live turn.
+        if first_adoption:
+            self._bind_session_control(source, session)
         # Installing this hook is what makes the ask tool exist for a UI host.
         session.set_ask_handler(partial(self._request_user_choice_on_app_loop, source=source))
         # A gate reply the OWNER refuses (issue #1310) is not a race and must not
@@ -14150,6 +14171,7 @@ class OperatorApp(App[None]):
                 ),
             ),
         )
+        self._refresh_goal_panel()
         # Refresh data, not the interaction. The picker may have opened against
         # a cold facade with no catalogue; set_rows retains its query, highlight
         # and dismissal while leaving composer text/selection/focus untouched.
@@ -14301,6 +14323,7 @@ class OperatorApp(App[None]):
         source.gate_view_generation += 1
         self._interactions[id(session)] = source
         self._sidebar_sources[session.session_id] = source
+        self._bind_session_control(source, session)
         session.set_approval_handler(
             partial(self._request_tool_approval_on_app_loop, source=source)
         )
@@ -26603,8 +26626,7 @@ class OperatorApp(App[None]):
             return False
         name = entry.name
         if name in {"credential", "loop"}:
-            # The credential store and each locally scheduled loop iteration
-            # belong to the owner, even though their invoking UI is local.
+            # Credential storage and loop scheduling both belong to the owner.
             return True
         if name in _FRONTEND_LOCAL_SLASHES:
             return False
@@ -28389,7 +28411,7 @@ class OperatorApp(App[None]):
             self._abort_shell_command()
             return
         if self._loop_running:
-            self._loop_cancelled = True
+            self._stop_loop(self._interaction)
         # A turn parked on an approval cannot see the abort signal until the
         # callback returns, so the prompt is denied first: aborting alone would
         # leave the engine waiting on a future nobody is going to answer.
@@ -37708,13 +37730,9 @@ class OperatorApp(App[None]):
         has to hold at all of them. It did not: the loop workers wrote a bare
         `update(streaming=False)`, so a `/loop` on a follower reproduced D-1
         verbatim, `⣾ → › → ⣾ → ›` with the owner live throughout, on the most
-        unattended surface in the app (review round 1, MAJOR-1/U1). The gate
-        was originally inlined at the composer's path only, on the incorrect
-        premise that `/loop` always routes to the owner; it does not on a COLD
-        viewer, whose `_synthesise_cold_state` advertises no
-        `slash_capabilities`, so the `route_shared_slash` branch is not taken
-        and the LOCAL worker drives the `AttachedSession` (see the corrected
-        note in `_run_slash_command`'s routing branch).
+        unattended surface in the app (review round 1, MAJOR-1/U1). Even
+        though attached loops now route to the owner, all local workers follow
+        the same retirement rule as the composer.
 
         WITHHELD on a follower whose owner is still streaming: that worker
         returned on the owner's ACK, mid-turn, so `streaming=False` there
@@ -47003,12 +47021,7 @@ class OperatorApp(App[None]):
         # NOT THE WHOLE `_FOLLOWER_LOCAL_SLASHES` SET, and the difference is
         # what the set means: a membership there says "this frontend paints the
         # interaction and the owner need not be told about it", which for `/btw`
-        # and `/loop` is true of the OVERLAY while the work still crosses the
-        # authoritative seam (`/btw`'s question rides `complete_aside`, and every
-        # `/loop` iteration submits through the source's own owner). Pulling
-        # those two back would break both — pinned by
-        # `test_every_authoritative_slash_routes_to_owner_with_supported_images`,
-        # which is why they keep their own pullbacks below.
+        # is true of the OVERLAY while the question still rides `complete_aside`.
         #
         # The six here are different: the store they write is
         # `config_dir()/archived-sessions.json`, the directory they remove is in
@@ -47047,10 +47060,9 @@ class OperatorApp(App[None]):
             )
         }
         remote_capability = remote_capabilities.get(command)
-        if command in {"/loop", "/sidebar", "/view"}:
-            # The invoking TUI owns scheduling/interaction, even when a legacy
-            # owner advertises the older authoritative classification. Each
-            # loop iteration still uses the source's real owner prompt route.
+        if command in {"/sidebar", "/view"}:
+            # The invoking TUI owns these interactions, even when a legacy
+            # owner advertises the older authoritative classification.
             remote_capability = None
         if command in _LOCAL_WORK_SLASHES:
             # ...and the same pullback for the commands whose WORK is here: an
@@ -47111,11 +47123,23 @@ class OperatorApp(App[None]):
             # recovery/stop retain their existing refusal paths.
             self._bind_then_dispatch(text, attachments)
             return
-        if (
-            callable(remote_route)
-            and remote_capability is not None
-            and getattr(remote_capability.scope, "value", remote_capability.scope)
-            == "authoritative_session"
+        # A loop has one driver, including on older owners advertising a
+        # frontend-local loop or a cold facade with no capability list yet.
+        # Route their start AND stop over the same seam; never drive prompts
+        # from a second pane or fall back to a local scheduler on refusal.
+        if callable(remote_route) and (
+            (
+                command == "/loop"
+                and (
+                    not remote_capabilities
+                    or getattr(remote_capability, "scope", None) == "frontend_local"
+                )
+            )
+            or (
+                remote_capability is not None
+                and getattr(remote_capability.scope, "value", remote_capability.scope)
+                == "authoritative_session"
+            )
         ):
             # Bare ``/model`` opens the INVOKING terminal's own picker — there
             # is nothing for the owner to paint, and hosting the widget here is
@@ -47221,9 +47245,8 @@ class OperatorApp(App[None]):
                         Callable[[str, str, Sequence[ImageContent]], Awaitable[Any]], remote_route
                     )
                     images = resolve_markers(arg, attachments or {})
-                    # The owner stores the standing goal, so its copy must
-                    # contain paste payloads, not this terminal's private chips.
-                    routed_arg = prompt_arg if command == "/goal" else arg
+                    # Objectives must carry paste payloads, not this terminal's private chips.
+                    routed_arg = prompt_arg if command in {"/goal", "/loop"} else arg
                     if command == "/approvals" and _accepts_bridge_ack(remote_route):
                         # Typed (or picked) text is the deliberate loosening the
                         # Team Bridge rule allows (team-bridge-egress.md: "bridge_ack"): mark it,
@@ -47256,7 +47279,7 @@ class OperatorApp(App[None]):
 
         if (
             callable(remote_route)
-            and remote_capability is None
+            and (remote_capability is None or command == "/loop")
             and remote_capabilities
             and entry is not None
             and entry.name not in _FOLLOWER_LOCAL_SLASHES
@@ -52665,13 +52688,13 @@ class OperatorApp(App[None]):
             self._system_notice("goal panel unavailable", "warning")
             return
         self._goal_focus_restore = self.focused
-        self._refresh_goal_panel()
+        self._refresh_goal_panel(opening=True)
         panel.focus()
 
-    def _refresh_goal_panel(self) -> None:
+    def _refresh_goal_panel(self, *, opening: bool = False) -> None:
         """Repaint the card from the session — the record is the ONE source.
 
-        Called on open and after each action, always from the session, so the
+        Called on open, owner actions and live frontend updates, so the
         card cannot show a copy of a record that has since moved (the desktop
         chip's lesson: the goal repaints from the stream, never from local UI
         state).
@@ -52683,9 +52706,9 @@ class OperatorApp(App[None]):
 
         panel = self._goal_panel()
         session = self._session
-        record = self._goal_record()
-        if panel is None or session is None:
+        if panel is None or session is None or not (opening or panel.is_open):
             return
+        record = self._goal_record()
         # The WIRE's own truncation flag, read the way the footer reads the
         # catalogue's sibling clause: a clipped record must not render like a
         # complete one, and the flag is absent on a facade with no frontend state
@@ -52705,6 +52728,8 @@ class OperatorApp(App[None]):
         source = record if record is not None else state
         panel.show(
             goal=getattr(session, "goal", "") or "",
+            owner_record=record,
+            token=getattr(record, "goal_token", ""),
             status=getattr(source, "goal_status", "") or "",
             judge=getattr(source, "goal_judge", None),
             history=list(getattr(source, "goal_history", []) or []),
@@ -52723,12 +52748,28 @@ class OperatorApp(App[None]):
         else:
             self._editor().focus()
 
+    def _goal_action_record(self, message: GoalDelete | GoalMarkDone) -> Any:
+        # Textual posts asynchronously. A tool can replace the goal, or a
+        # sidebar switch can change the owner, even after the final keypress.
+        # A done chip may retain the active goal's token but permits only dismissal.
+        record = self._goal_record()
+        if (
+            record is None
+            or record is not message.record
+            or record.goal_token != message.token
+            or record.goal_status != message.status
+            or getattr(record, "goal", "") != message.goal
+        ):
+            self._refresh_goal_panel()
+            return None
+        return record
+
     def on_goal_mark_done(self, message: GoalMarkDone) -> None:
         """`d` in the card — the same call `/goal --done` makes, same receipt."""
         from local_operator.session.goal import goal_done_answer
 
         message.stop()
-        record = self._goal_record()
+        record = self._goal_action_record(message)
         if record is None:
             return
         entry = record.mark_goal_done()
@@ -52749,7 +52790,7 @@ class OperatorApp(App[None]):
         )
 
         message.stop()
-        record = self._goal_record()
+        record = self._goal_action_record(message)
         if record is None:
             return
         if record.goal_status == "done":
@@ -52767,65 +52808,177 @@ class OperatorApp(App[None]):
         message.stop()
         self._dismiss_keys_legend()
 
-    def _cmd_loop(self, arg: str, notice: NoticeFn) -> None:
+    def _bind_session_control(self, source: SessionInteraction, session: Any) -> None:
+        """Install the tools on the writer, not on a pane following that writer."""
+        from local_operator.session.goal_judge import owns_the_session
+
+        def available() -> bool:
+            # Selection is not ownership: an in-flight sidebar source can be
+            # parked, but retirement or takeover must revoke the old callback.
+            return (
+                not source.retired
+                and not source.display_only
+                and source.session is session
+                and self._interactions.get(id(session)) is source
+                and owns_the_session(session)
+            )
+
+        # Capability is not authority. Never even probe a follower for a writer hook.
+        if not available():
+            return
+        owner = session if isinstance(session, _SessionControlOwner) else None
+        if owner is None:
+            return
+        bind = owner.set_session_control
+        if not callable(bind):
+            return
+
+        def notify() -> None:
+            if available() and self._is_current(source):
+                self._refresh_goal_panel()
+
+        def loop(
+            action: str,
+            prompt: str | None,
+            iterations: int | None,
+            after_turn: Callable[[], Awaitable[bool]],
+        ) -> dict[str, Any]:
+            if action == "start":
+                if source.loop.running:
+                    raise ValueError("A loop is already running")
+                if source.goal.judge_in_flight:
+                    raise ValueError("The standing goal judge is still active.")
+                # Unlike slash arguments, an objective is literal even when it
+                # looks like a count. The shared turn control validated the pair.
+                self._launch_loop(source, prompt or "", iterations, after_turn=after_turn)
+            elif action == "stop":
+                if not source.loop.running:
+                    raise ValueError("No loop is running")
+                self._stop_loop(source)
+            state = source.loop.state or getattr(
+                getattr(session, "frontend_state", None), "loop", None
+            )
+            return dict(state or {"status": "idle", "completed": 0})
+
+        bind(
+            available=available,
+            loop_revision=lambda: source.loop.revision,
+            loop=loop,
+            notify=notify,
+        )
+
+    @staticmethod
+    def _publish_loop(source: SessionInteraction, **changes: Any) -> None:
+        """Mirror the driver on the owner's canonical frame, including while parked."""
+        from local_operator.session.goal_judge import owns_the_session
+
+        source.loop.state = {**(source.loop.state or {}), **changes}
+        session = source.session
+        if not source.retired and owns_the_session(session):
+            store = getattr(session, "_frontend_state_store", None)
+            if store is not None:
+                store.mutate(loop=source.loop.state)
+
+    def _stop_loop(self, source: SessionInteraction, *, clear: bool = False) -> None:
+        # Even an idle operator stop supersedes a request still being composed.
+        # Never abort or join an iteration from a tool inside that iteration.
+        source.loop.revision += 1
+        if source.loop.running:
+            source.loop.cancelled = True
+            self._publish_loop(source, status="cancelled")
+        elif clear:
+            source.loop.state = None
+            self._publish_loop(source, status="idle", completed=0)
+
+    def _launch_loop(
+        self,
+        source: SessionInteraction,
+        goal: str,
+        iterations: int | None,
+        *,
+        after_turn: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
+        """Reserve synchronously; only the worker may wait for the requesting turn."""
+        session = source.session
+        loop = source.loop
+        loop.revision += 1
+        loop.running = True
+        loop.cancelled = False
+        loop.suppress_judge = True
+        loop.state = None
+        self._publish_loop(
+            source,
+            status="running",
+            completed=0,
+            goal=goal[:LOOP_GOAL_CHARS],
+            iterations=iterations,
+        )
+
+        def release() -> None:
+            # A fast final iteration can finish before Textual drains its
+            # TurnEnded. It still belongs to this loop, not the standing judge.
+            if not loop.running:
+                loop.suppress_judge = False
+
+        async def drive() -> None:
+            try:
+                if after_turn is not None and not await after_turn():
+                    return
+                if loop.cancelled or source.retired or source.session is not session:
+                    return
+                if iterations is None:
+                    await self._loop_goal_worker(goal, source)
+                else:
+                    await self._loop_worker(iterations, source)
+            finally:
+                loop.running = False
+                if source.session is not session:
+                    # A takeover replaced this binding while the gate waited.
+                    # Its successor owns its own snapshot.
+                    loop.state = None
+                elif loop.state and loop.state["status"] in {"running", "judging"}:
+                    loop.cancelled = True
+                    self._publish_loop(source, status="cancelled")
+                self.call_later(release)
+                self.call_later(self._source_frontend_changed, source)
+
+        try:
+            self.run_worker(drive, thread=False, group=source.worker_group("loop"))
+        except Exception:
+            loop.running = loop.suppress_judge = False
+            self._publish_loop(source, status="failed")
+            raise
+
+    def _cmd_loop(self, arg: str, notice: NoticeFn, *, routed: bool = False) -> None:
         """``/loop [n]`` — iterate toward the goal; ``/loop --stop`` cancels.
 
         Each iteration is a real turn that asks the agent to advance the
         standing goal, so the loop is bounded, interruptible, and visible in
         the transcript rather than a hidden background process.
 
-        ``--clear`` is the owner-path dismissal of a FINISHED loop's published
-        state (``ServingSessionHandle._slash_result``, reached over the
-        authoritative seam by ``run_slash_authoritative``). THIS terminal
-        publishes no such state — its loop lives in ``_loop_running`` and is
-        written nowhere — so here `--clear` means the only thing it CAN mean:
-        end this terminal's loop, exactly as `--stop` does. It used to refuse
-        while a loop ran (citing `--stop`) and answer the idle `--stop`
-        sentence otherwise, which made the flag `/help` advertised read as a
-        no-op or a typo in the one host that offers no other meaning for it
-        (round 1: UX U4, reviewer NIT-6).
+        As on the routed path, a clear dismisses a finished snapshot or
+        cooperatively stops this terminal's running loop.
         """
+        # A routed request has no local composer to preserve. Return every
+        # receipt (including count typos) to its invoker, not the owner pane.
+        system_notice: NoticeFn = notice if routed else self._system_notice
         session = self._session
+        arg = arg.strip()
         if arg.lower() in LOOP_STOP_ARGS or arg.lower() in LOOP_CLEAR_ARGS:
             clearing = arg.lower() in LOOP_CLEAR_ARGS
+            self._stop_loop(self._interaction, clear=clearing)
             if self._loop_running:
-                self._loop_cancelled = True
                 notice(
                     "loop cleared — stopping after the current turn"
                     if clearing
                     else "loop will stop after the current turn"
                 )
+            elif routed:
+                notice(
+                    "nothing to clear — no loop is running" if clearing else "no loop is running"
+                )
             else:
-                # Say only what THIS terminal knows, and nothing more.
-                #
-                # A loop DRIVES the session from the terminal that started it:
-                # each iteration is an ordinary turn submitted over the socket,
-                # which is what keeps it bounded, interruptible and visible in
-                # the transcript. So a second viewer of the same session has no
-                # loop of its own to cancel even while it watches turns arrive,
-                # and it CANNOT tell a loop's turn from a plain prompt's —
-                # `_loop_running` is app-local state the owner never publishes.
-                #
-                # Two predecessors of this line were each wrong in a different
-                # direction, which is why the branch is one flat sentence now:
-                # a bare "no loop is running" reads as a flat contradiction of
-                # a viewer's own screen, while "a loop is cancelled where it
-                # was started, or use /stop to end the session" (guarded by the
-                # `_session_is_busy` probe) asserted a loop elsewhere and
-                # offered a SESSION-ENDING action as the remedy for a no-op —
-                # and fired in the owner's own terminal during an ordinary turn,
-                # where no loop exists at all. The scoped sentence is true in
-                # every one of those states: this terminal is not running a
-                # loop, and this terminal cannot answer for another one.
-                #
-                # The tint is the plain notice, not `warning`: the request is
-                # legitimate, the answer is an explanation, and nothing here
-                # says the user did anything wrong.
-                #
-                # `--clear` gets its own WORDING, not its own behaviour: the
-                # same true fact answers a different question, and replying to
-                # "clear the finished loop" with a sentence about RUNNING named
-                # the wrong thing entirely (NIT-6).
+                # Scope the idle receipt to this terminal, not other writers.
                 notice(
                     "nothing to clear in THIS terminal — no loop is running here"
                     if clearing
@@ -52845,7 +52998,7 @@ class OperatorApp(App[None]):
             # A rejected command changed nothing, so the conversation has not
             # started: `_system_notice` keeps the boot composition intact where
             # `notice` would collapse it for a typo.
-            self._system_notice("session is still starting…", "warning")
+            system_notice("session is still starting…", "warning")
             return
         if self._loop_running:
             notice("a loop is already running — /loop --stop to cancel", "warning")
@@ -52866,7 +53019,7 @@ class OperatorApp(App[None]):
                 # happens to begin with a digit (`2fa work`) is written as more
                 # than one token and so is not caught here.
                 if _looks_like_botched_count(arg):
-                    self._system_notice(
+                    system_notice(
                         f"'{arg.strip()}' looks like a mistyped count — "
                         f"use /loop <n> (1..{MAX_LOOP_ITERATIONS}) for a bounded run, "
                         "or /loop <goal in words> for a goal",
@@ -52879,9 +53032,7 @@ class OperatorApp(App[None]):
                 self._start_goal_loop(arg, notice)
                 return
             if iterations < 1 or iterations > MAX_LOOP_ITERATIONS:
-                self._system_notice(
-                    f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}", "warning"
-                )
+                system_notice(f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}", "warning")
                 return
         else:
             iterations = DEFAULT_LOOP_ITERATIONS
@@ -52895,25 +53046,11 @@ class OperatorApp(App[None]):
                 "warning",
             )
             return
-        self._loop_cancelled = False
         notice(f"looping toward the goal ({iterations} iteration(s)) — /loop --stop to cancel")
-        self.run_worker(
-            self._loop_worker(iterations, self._interaction),
-            thread=False,
-            group=self._interaction.worker_group("loop"),
-        )
+        self._launch_loop(self._interaction, "", iterations)
 
     def _start_goal_loop(self, goal: str, notice: NoticeFn) -> None:
-        """Launch goal mode (`/loop <goal text>`) — loop turns until a judge
-        says the goal is achieved, then notify once.
-
-        Kept separate from `_cmd_loop`'s numeric path because the two modes
-        differ in almost everything (unbounded vs bounded, judge vs count,
-        embedded goal vs standing goal, suppressed vs per-turn toast); a shared
-        launcher would only obscure that. Reuses the same worker `group="loop"`
-        so the `_loop_running` guard still enforces one loop at a time.
-        """
-        self._loop_cancelled = False
+        """Launch goal mode (`/loop <goal text>`) — judge, then notify once."""
         # NAME the goal in the launch notice. Goal mode deliberately does not
         # paint a user row or set the band (it never calls `set_goal`), so
         # without this line there is NO on-screen record of what the loop is
@@ -52924,11 +53061,7 @@ class OperatorApp(App[None]):
         # sequence must not rewrite the terminal) and length-capped for the
         # notice only — the full string still drives the loop.
         notice(f"looping toward: {_loop_goal_label(goal)} — /loop --stop to cancel")
-        self.run_worker(
-            self._loop_goal_worker(goal, self._interaction),
-            thread=False,
-            group=self._interaction.worker_group("loop"),
-        )
+        self._launch_loop(self._interaction, goal, None)
 
     async def _admit_goal_continuation(
         self, session: Any, text: str, echo: Any, *, current: Callable[[], bool]
@@ -52977,7 +53110,9 @@ class OperatorApp(App[None]):
                 await asyncio.sleep(_GOAL_CONTINUATION_ADMISSION_RETRY_S)
 
     @staticmethod
-    async def _prompt_loop_turn(session: SessionProtocol, prompt: str, **kwargs: Any) -> None:
+    async def _prompt_loop_turn(
+        session: SessionProtocol, prompt: str, *, iteration: bool = False, **kwargs: Any
+    ) -> None:
         """Admit ONE harness-authored turn — the ONE route all three of them use.
 
         ``/loop``'s next iteration, the goal-mode loop's working turn and the goal
@@ -53006,9 +53141,39 @@ class OperatorApp(App[None]):
         # Local Session.prompt already awaits the pipeline. Remote interactive
         # prompt only admits it; a loop needs its explicit terminal-outcome API.
         complete = getattr(session, "prompt_and_wait", session.prompt)
-        if "harness_injected" in inspect.signature(complete).parameters:
+        parameters = inspect.signature(complete).parameters
+        if "harness_injected" in parameters:
             kwargs.setdefault("harness_injected", True)
+        # Standing-judge continuations share this helper, not the driver's
+        # permission to stop its own loop.
+        if iteration and "_loop_iteration" in parameters:
+            kwargs["_loop_iteration"] = True
         await cast(Callable[..., Awaitable[None]], complete)(prompt, **kwargs)
+
+    def _loop_goal_identity(self, session: Any) -> tuple[str, str]:
+        # Re-arming the same words is a new goal; marking done keeps its token.
+        record = self._goal_record_for(session)
+        return (record.goal_token, record.goal_status) if record is not None else ("", "")
+
+    def _loop_goal_serial(self, session: Any) -> int | None:
+        # Recheck ownership across the verdict await, even without a standing goal.
+        record = self._goal_record_for(session)
+        return record.goal_turn_serial if record is not None else None
+
+    def _loop_can_continue(
+        self, source: SessionInteraction, session: Any, identity: tuple[str, str]
+    ) -> bool:
+        # A local prompt can return normally after an aborted/failed end. No
+        # further turn or paid verdict belongs to that run or a replacement goal.
+        if source.retired or source.session is not session:
+            return False
+        if not source.loop.cancelled and (
+            self._loop_goal_identity(session) != identity
+            or getattr(session, "_last_turn_outcome", "") in {"aborted", "error"}
+            or getattr(session, "_last_turn_cut_off", False)
+        ):
+            self._stop_loop(source)
+        return not source.loop.cancelled
 
     async def _loop_worker(self, iterations: int, source: SessionInteraction | None = None) -> None:
         """Run up to ``iterations`` goal-advancing turns, sequentially."""
@@ -53024,6 +53189,7 @@ class OperatorApp(App[None]):
         source.loop.running = True
         source.active_workers += 1
         source.loop.operation += 1
+        identity = self._loop_goal_identity(session)
         completed = 0
         #: Whether the loop ended by CRASHING rather than by running out of
         #: iterations. Without it a loop whose first prompt died signed off
@@ -53065,7 +53231,9 @@ class OperatorApp(App[None]):
                 )
                 loop_error: str | None = None
                 try:
-                    await self._prompt_loop_turn(session, LOOP_PROMPT, **echo.prompt_kwargs())
+                    await self._prompt_loop_turn(
+                        session, LOOP_PROMPT, iteration=True, **echo.prompt_kwargs()
+                    )
                 except Exception as error:  # surface and stop; never spin
                     loop_error = str(error)
                     # Same pipeline, same reason as the composer's turn — the
@@ -53101,12 +53269,17 @@ class OperatorApp(App[None]):
                         source, aborted=False, error=loop_error, operation=turn_operation
                     )
                 completed = index + 1
+                if not self._loop_can_continue(source, session, identity):
+                    break
+                self._publish_loop(source, completed=completed)
         finally:
             source.active_workers -= 1
-            self.call_later(self._source_frontend_changed, source)
             source.loop.running = False
             self.call_later(self._source_frontend_changed, source)
+        if source.session is not session:
+            return
         if source.loop.cancelled:
+            self._publish_loop(source, status="cancelled", completed=completed)
             notice(f"loop cancelled after {completed} iteration(s)")
         elif source.retired:
             # Reported as stopped, not finished: the remaining iterations never
@@ -53118,8 +53291,9 @@ class OperatorApp(App[None]):
             # it contradicts that in the calmer of the two voices. Same reasoning
             # as the reload branch — "finished" is a claim about completion, and
             # a loop that died did not complete.
-            pass
+            self._publish_loop(source, status="failed")
         else:
+            self._publish_loop(source, status="completed", completed=completed)
             notice(f"loop finished after {completed} iteration(s)")
 
     async def _ask_judge(self, session: Any, question: str) -> str | None:
@@ -53395,7 +53569,7 @@ class OperatorApp(App[None]):
         session: Any = self._session
         if quiet_completion_accepted(message) or session is None or not owns_the_session(session):
             return
-        if source.goal.judge_in_flight:
+        if source.goal.judge_in_flight or source.loop.suppress_judge:
             return
         source.goal.judge_in_flight = True
         try:
@@ -53472,6 +53646,7 @@ class OperatorApp(App[None]):
         source.loop.operation += 1
         operation = source.loop.operation
         source.loop.goal = goal
+        identity = self._loop_goal_identity(session)
         # Suppress the per-turn completion toast for the whole held loop; the
         # release path below fires the single toast. Set here, cleared in the
         # `finally` — the reset is load-bearing (see the field's init comment).
@@ -53507,7 +53682,9 @@ class OperatorApp(App[None]):
                     source, prompt, message_id=self._echo_message_id(session.prompt)
                 )
                 try:
-                    await self._prompt_loop_turn(session, prompt, **echo.prompt_kwargs())
+                    await self._prompt_loop_turn(
+                        session, prompt, iteration=True, **echo.prompt_kwargs()
+                    )
                 except Exception as error:  # surface and stop; never spin
                     if self._is_current(source):
                         self._retire_turn_band(session)
@@ -53541,7 +53718,7 @@ class OperatorApp(App[None]):
                 # loop never looks frozen while the verdict is being computed.
                 completed += 1
                 # --- yield boundary reached: judge the settled turn ---
-                if source.loop.cancelled or source.retired:
+                if not self._loop_can_continue(source, session, identity):
                     if self._is_current(source):
                         self._retire_turn_band(session)
                     break
@@ -53550,9 +53727,16 @@ class OperatorApp(App[None]):
                 # take seconds; without this the surface looks frozen between
                 # `loop N` and `loop N+1` while it is in fact spending tokens on
                 # the verdict. Cleared once the verdict is in hand (below).
+                serial = self._loop_goal_serial(session)
+                self._publish_loop(source, status="judging", completed=completed)
                 achieved, reason = await self._judge_goal(session, goal)
                 if self._is_current(source):
                     self._retire_turn_band(session)
+                if not self._loop_can_continue(source, session, identity):
+                    break
+                if self._loop_goal_serial(session) != serial:
+                    self._stop_loop(source)
+                    break
                 if achieved is True:
                     released = True
                     break
@@ -53576,6 +53760,7 @@ class OperatorApp(App[None]):
                     # when the judge gave a reason, to avoid an empty line.
                     if reason:
                         notice(f"continuing: {reason}", "note")
+                self._publish_loop(source, status="running", reason=reason)
         finally:
             # `_loop_running`/`_loop_goal` reset synchronously and
             # unconditionally: the next `/loop` reads them immediately to answer
@@ -53605,11 +53790,15 @@ class OperatorApp(App[None]):
         # Terminal outcome (mirrors the numeric worker's tail). Only the release
         # path fires the toast — one notification, exactly when the judge said
         # the goal was met, which is the whole notify-once contract.
+        if source.session is not session:
+            return
         if source.loop.cancelled:
+            self._publish_loop(source, status="cancelled", completed=completed)
             notice(f"loop cancelled after {completed} turn(s)")
         elif source.retired:
             notice(f"loop stopped by reload after {completed} turn(s)", "warning")
         elif released:
+            self._publish_loop(source, status="achieved", reason=reason)
             # The NoticeBlock is the unconditional in-transcript receipt (visible
             # whether or not the terminal is focused); `_notify` is the
             # focus-gated attention-grab, and it passes the real outstanding-child
@@ -53619,7 +53808,9 @@ class OperatorApp(App[None]):
             notice(f"goal achieved after {completed} turn(s): {reason}", "info")
             if self._is_current(source):
                 self._notify("complete", running_children=self._outstanding_delegated_jobs())
-        # (judge-failure and turn-error paths already emitted their own notice.)
+        else:
+            # The notice is local. Never put a provider error body on the wire.
+            self._publish_loop(source, status="failed")
 
     def _release_loop_completion_suppression(
         self, source: SessionInteraction | None = None, operation: int | None = None
@@ -56638,19 +56829,15 @@ class OperatorApp(App[None]):
             picker.set_notice("")
             return
         if message.command == "loop":
-            # The same offer for the loop, gated on the loop THIS terminal is
-            # running: `_loop_running` is app-local and unpublished, and the
-            # published state a detached owner clears is not visible here, so
-            # `--clear` would name something no surface can show. While a loop is
-            # running `--stop` is the flag that does something, and it is the word
-            # the launch and busy notices name.
+            # An attached pane controls the owner's loop, never a local driver.
+            state = getattr(getattr(self._session, "frontend_state", None), "loop", None) or {}
             # `alert=True` for the goal row's reason: one Enter on a
             # pre-selected single match would otherwise stop a running loop,
             # where the same keystroke on the base tree only refused with
             # "a loop is already running" (round 1, UX U2).
             picker.set_choices(
                 [ArgumentChoice("--stop", "Stop the running loop", alert=True)]
-                if self._loop_running
+                if self._loop_running or state.get("status") in {"running", "judging"}
                 else []
             )
             picker.set_notice("")
@@ -63585,93 +63772,16 @@ class OperatorApp(App[None]):
         return SlashResult(kind="notice", text=text, style="info")
 
     def _loop_slash_result(self, arg: str, SlashResult: Any) -> Any:
-        """The routed ``/loop``: start/stop the owner's goal loop for real.
+        """Run the same parser and single owner worker as a local submission."""
+        receipt = None
 
-        The loop drives provider turns through the session, which lives here;
-        a follower-local loop would either drive nothing (its own facade has
-        no loop worker worth running — each iteration's prompt must cross the
-        socket anyway) or double-drive the session. The stop and validation
-        branches mirror ``_cmd_loop`` in SUBSTANCE but not word for word: this
-        handler runs on the AUTHORITATIVE host
-        (``OperatorApp.run_slash_authoritative``), so its ``_loop_running`` IS
-        the loop's own terminal-local state — nothing about it crosses a
-        process boundary, so the receipt may name what the loop is doing. The
-        local path cannot: there the flag belongs to whichever terminal asked
-        (see ``_cmd_loop``'s stop branch). Only the transport of the receipt
-        differs for the branches that DO agree — the launch and validation
-        notices.
-        """
-        session = self._session
-        # Strip ONCE, as `_goal_slash_result` does: the flags below are matched as
-        # the WHOLE argument, and a routed control frame carries the CLIENT's
-        # string verbatim — so `/loop --stop ` with a trailing space used to fall
-        # through to the count parser and report a bad count while the loop kept
-        # running (round 1, reviewer MAJOR-2; the same fix in `serving.py`).
-        arg = arg.strip()
-        if arg.lower() in LOOP_STOP_ARGS or arg.lower() in LOOP_CLEAR_ARGS:
-            clearing = arg.lower() in LOOP_CLEAR_ARGS
-            if self._loop_running:
-                # `--clear` here means what it means in the local handler: this
-                # host IS the loop's own terminal whenever it is the one running
-                # it, so there is no published snapshot to distinguish a clear
-                # from a stop — and no reason to teach a flag that only refuses.
-                self._loop_cancelled = True
-                return SlashResult(
-                    kind="notice",
-                    text=(
-                        "loop cleared — stopping after the current turn"
-                        if clearing
-                        else "loop will stop after the current turn"
-                    ),
-                    style="info",
-                )
-            return SlashResult(
-                kind="notice",
-                text="nothing to clear — no loop is running" if clearing else "no loop is running",
-                style="info",
-            )
-        refusal = unknown_flag_refusal("loop", arg)
-        if refusal is not None:
-            return SlashResult(kind="notice", text=refusal, style="warning")
-        if session is None:
-            return SlashResult(kind="notice", text="session is still starting…", style="warning")
-        if self._loop_running:
-            return SlashResult(
-                kind="notice",
-                text="a loop is already running — /loop --stop to cancel",
-                style="warning",
-            )
-        if not getattr(session, "goal", ""):
-            return SlashResult(
-                kind="notice", text="set a goal first: /goal <text>", style="warning"
-            )
-        iterations = DEFAULT_LOOP_ITERATIONS
-        if arg:
-            try:
-                iterations = int(arg)
-            except ValueError:
-                return SlashResult(
-                    kind="notice",
-                    text=f"usage: /loop [n] (1..{MAX_LOOP_ITERATIONS})",
-                    style="warning",
-                )
-        if iterations < 1 or iterations > MAX_LOOP_ITERATIONS:
-            return SlashResult(
-                kind="notice",
-                text=f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}",
-                style="warning",
-            )
-        self._loop_cancelled = False
-        self.run_worker(
-            self._loop_worker(iterations, self._interaction),
-            thread=False,
-            group=self._interaction.worker_group("loop"),
-        )
-        return SlashResult(
-            kind="notice",
-            text=f"looping toward the goal ({iterations} iteration(s)) — /loop --stop to cancel",
-            style="info",
-        )
+        def capture(body: str, kind: NoticeKind = "info") -> None:
+            nonlocal receipt
+            receipt = SlashResult(kind="notice", text=body, style=kind)
+
+        self._cmd_loop(arg, capture, routed=True)
+        assert receipt is not None
+        return receipt
 
     def _compact_slash_result(self, SlashResult: Any) -> Any:
         """The routed ``/compact``: kick the owner's real pass, honestly.

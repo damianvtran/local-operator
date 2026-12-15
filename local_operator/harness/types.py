@@ -1229,6 +1229,9 @@ class Message(BaseModel):
 
     # Admitted input intent only; replay must not reauthorize a future run.
     _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # Only the live driver's own prompt may self-stop. The durable harness
+    # injection stamp also covers unrelated continuations and replayed rows.
+    _loop_iteration: bool = PrivateAttr(default=False)
     # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
     # a child's launch prompt): not a person's message, plus the sender's own
     # person stamp (``intent.DelegatedInput``). In memory only, for the same
@@ -2605,6 +2608,11 @@ class ToolContext(BaseModel):
 
     # Host-owned presence only: never serialize a callback onto the tool wire.
     note_waiting: Callable[[int], None] | None = Field(default=None, exclude=True, repr=False)
+    #: Only the live conversation owner can control its own goal and loop. The
+    #: host binds this capability per turn; there is deliberately no target ID.
+    session_control: Callable[..., Awaitable[dict[str, Any]]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
 
     cwd: str = "."
     #: Explicit host-owned attention-turn identity. No value means the host has

@@ -3,7 +3,7 @@ name: sessions
 description: "Use the `sessions` tool to list, inspect, spawn, resume, stop, park or peek at other local lop sessions; `lop sessions` and `lop exec --workstream` remain the CLI fallback."
 ---
 
-# The `sessions` tool — other local sessions, tool-first
+# The `sessions` tool — local sessions, tool-first
 
 The `sessions` tool manages other local `lop` sessions from inside a session:
 top-level sessions and stored conversations. It is the tool-first path for
@@ -27,6 +27,8 @@ the message protocol.
 | `stop` | end a running session gracefully; `force=true` is the operator-safety escalation (signals, cuts work); its wakes and monitors go DORMANT until it is reopened | exec |
 | `park` | end an idle session's runtime to free memory while its wakes and monitors stay ARMED; no address parks THIS session once the current turn ends | exec |
 | `peek` | a bounded transcript read — a window, a search, or a digest | read |
+| `goal` | where advertised, read or set THIS conversation's standing objective | read / write |
+| `loop` | where advertised, inspect, start or stop a loop in THIS conversation | read / write |
 | `help` | the full per-op reference — accepted inputs with types and defaults, one example and the refusals per op | read |
 
 Address a session with exactly one of `session` (exact id), `target`
@@ -35,6 +37,24 @@ ambiguous target comes back with the candidate rows rather than a guess.
 
 Cite a session inline in prose as `[Build fix](session://a1b2c3d4e5f6)` using
 its `session_id` from `sessions(op='list')` (never a `task` `job_id`).
+
+### This conversation's goal and loop
+
+Only use these ops when the current `sessions` tool offers them. Never pass an
+address, use a peer, or send the prompt back as another user message. A mention
+of a goal or loop is not a request to change one. Change only what the user asks
+for; setting a goal does **not** request a loop.
+
+- `sessions(op='goal')` reads the standing objective. Add `prompt` to set or
+  update it. Preserve exact wording when requested. Otherwise write a concrete
+  outcome, the user's constraints, and how to verify completion or when to stop.
+  For example: `sessions(op='goal', prompt='Fix the CSV export without changing
+  column order. Stop when the sample round-trips and the export tests pass.')`
+- `sessions(op='loop')` reads loop status. Start with **one** of `iterations=3`
+  (repeat the standing goal) or `prompt='…'` (a temporary objective, not a
+  replacement goal). Use the user's count or stopping criteria; don't invent
+  extra work. `sessions(op='loop', stop=True)` stops the loop, not the session.
+  Check the receipt before reporting a change. Neither op grants new permissions.
 
 ### Spawn inputs
 

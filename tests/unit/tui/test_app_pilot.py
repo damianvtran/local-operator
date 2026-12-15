@@ -1695,12 +1695,9 @@ async def test_every_authoritative_slash_routes_to_owner_with_supported_images()
             arg = "coder inspect [Image #1]" if attachments else "value"
             app._run_slash_command(f"/{capability.command} {arg}", attachments)
             await pilot.pause()
-    # A legacy owner's loop classification cannot move the terminal's local
-    # source-bound scheduler to the owner (which explicitly refuses /loop).
+    # The owner's scheduler is shared with self-control and other viewers.
     assert [name for name, _, _ in routed] == [
-        capability.command
-        for capability in session.frontend_state.slash_capabilities
-        if capability.command != "loop"
+        capability.command for capability in session.frontend_state.slash_capabilities
     ]
     assert [(name, count) for name, _, count in routed if name in {"agent", "team"}] == [
         ("agent", 1),

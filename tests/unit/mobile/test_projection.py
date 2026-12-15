@@ -3002,6 +3002,15 @@ def test_summarize_args_sessions_rows_are_the_shared_decision() -> None:
     assert _summarize_args("sessions", {"op": "park", "pid": 48213}) == "park · pid 48213"
     assert _summarize_args("sessions", {"op": "park", "target": "crew"}) == "park · crew"
     assert _summarize_args("sessions", {"op": "park"}) == "park · self"
+    # A live row describes a request; success belongs to the runtime receipt.
+    assert _summarize_args("sessions", {"op": "goal"}) == "goal · status"
+    assert (
+        _summarize_args("sessions", {"op": "goal", "prompt": "fix\nCSV"}) == "goal · set · fix CSV"
+    )
+    assert _summarize_args("sessions", {"op": "loop"}) == "loop · status"
+    assert _summarize_args("sessions", {"op": "loop", "prompt": "123"}) == "loop · start · 123"
+    assert _summarize_args("sessions", {"op": "loop", "iterations": 3}) == "loop · start · ×3"
+    assert _summarize_args("sessions", {"op": "loop", "stop": True}) == "loop · stop"
     assert _summarize_args("sessions", {"op": "frobnicate"}) == "frobnicate"
     # R2 (round 1): a degenerate call stands on the tool name, exactly as the
     # TUI's row does — `sessions_row_summary` returns "" when even the op is
