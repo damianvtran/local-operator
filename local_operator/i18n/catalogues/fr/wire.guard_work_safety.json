@@ -8,6 +8,6 @@
   "wire.guard_work_safety.deploy_autonomous.label": "Déploiements autonomes",
   "wire.guard_work_safety.merge_autonomous.help": "Indique si les merges courants de PR/MR peuvent se poursuivre sans demander une fois la revue et la CI réussies. Local uniquement ; ne lève jamais un vrai contrôle.",
   "wire.guard_work_safety.merge_autonomous.label": "Merge autonome de PR/MR",
-  "wire.guard_work_safety.section.description": "Valeurs permanentes uniquement locales utilisées par Radient Guard pour détecter les pauses d’approbation inutiles. Jamais téléversées ni levées par les fichiers du dépôt.",
+  "wire.guard_work_safety.section.description": "Valeurs par défaut permanentes uniquement locales utilisées par Radient Guard pour détecter les pauses d’approbation inutiles. Jamais téléversées ni contournées par les fichiers du dépôt.",
   "wire.guard_work_safety.section.title": "Politique de sécurité Guard (travail)"
 }

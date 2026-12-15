@@ -3,7 +3,7 @@
   "wire.guard_work_safety.choice.unknown": "неизвестно (не считать паузы)",
   "wire.guard_work_safety.choice.yes": "да (разрешено без запроса)",
   "wire.guard_work_safety.continue_in_scope.help": "Может ли разрешённая многошаговая работа продолжаться без запросов между шагами. Только локально; никогда не отменяет реальную проверку.",
-  "wire.guard_work_safety.continue_in_scope.label": "Продолжать работу в рамках",
+  "wire.guard_work_safety.continue_in_scope.label": "Продолжать в рамках задачи",
   "wire.guard_work_safety.deploy_autonomous.help": "Могут ли разрешённые развёртывания и релизы выполняться без запроса. Только локально; никогда не отменяет реальную проверку.",
   "wire.guard_work_safety.deploy_autonomous.label": "Автономные развёртывания",
   "wire.guard_work_safety.merge_autonomous.help": "Могут ли рутинные merge PR/MR выполняться без запроса после прохождения ревью и CI. Только локально; никогда не отменяет реальную проверку.",
