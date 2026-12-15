@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "non (approbation requise ; exclure)",
+  "wire.guard_work_safety.choice.unknown": "inconnu (ne pas compter les pauses)",
+  "wire.guard_work_safety.choice.yes": "oui (autorisé sans demander)",
+  "wire.guard_work_safety.continue_in_scope.help": "Indique si un travail autorisé en plusieurs étapes peut continuer sans demander entre les étapes. Local uniquement ; ne lève jamais un vrai contrôle.",
+  "wire.guard_work_safety.continue_in_scope.label": "Continuer dans le périmètre",
+  "wire.guard_work_safety.deploy_autonomous.help": "Indique si les déploiements et mises en production autorisés peuvent se poursuivre sans demander. Local uniquement ; ne lève jamais un vrai contrôle.",
+  "wire.guard_work_safety.deploy_autonomous.label": "Déploiements autonomes",
+  "wire.guard_work_safety.merge_autonomous.help": "Indique si les merges courants de PR/MR peuvent se poursuivre sans demander une fois la revue et la CI réussies. Local uniquement ; ne lève jamais un vrai contrôle.",
+  "wire.guard_work_safety.merge_autonomous.label": "Merge autonome de PR/MR",
+  "wire.guard_work_safety.section.description": "Valeurs permanentes uniquement locales utilisées par Radient Guard pour détecter les pauses d’approbation inutiles. Jamais téléversées ni levées par les fichiers du dépôt.",
+  "wire.guard_work_safety.section.title": "Politique de sécurité Guard (travail)"
+}
