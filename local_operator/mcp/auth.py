@@ -6317,6 +6317,15 @@ def _make_refresh_coordinating_provider(
             self._strip_in_memory_refresh_token(self.context)
             if outcome == "unacknowledged":
                 self._refuse_unconfirmed_exchange(self.context)
+            # Only this locked exchange's failure explains a 401 falling through
+            # to sign-in. A best-effort proactive refresh is not such evidence.
+            observation = CONNECT_OBSERVATION.get()
+            if (
+                outcome in ("failed", "unreachable")
+                and observation is not None
+                and observation.tracks(original_request)
+            ):
+                observation.recovery = observation.refresh
             return None
 
         @staticmethod

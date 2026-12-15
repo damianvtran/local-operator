@@ -94,7 +94,7 @@ from local_operator.mcp.connection_failure import (
     ConnectionFailure,
     ConnectObservation,
 )
-from local_operator.mcp.secret_refs import resolve_config_secrets
+from local_operator.mcp.secret_refs import McpSecretRefError, resolve_config_secrets
 from local_operator.mcp.tool_bridge import (
     DEFAULT_UI_VISIBILITY,
     McpUiResource,
@@ -534,6 +534,36 @@ def _is_network_failure(exc: BaseException, url: str | None = None) -> bool:
     return found is not None and _host_of(found[1]) is not None
 
 
+def _observe_http_errors(
+    leaves: list[BaseException], observation: ConnectObservation, url: str
+) -> None:
+    # Like _TRANSPORT_EXC_DETAIL, work across SDK versions without importing
+    # either client's transport stack. httpx2 has a separate exception tree.
+    for error in leaves:
+        for cls in type(error).__mro__:
+            if cls.__module__.partition(".")[0] not in ("httpx", "httpx2"):
+                continue
+            if cls.__name__ in (
+                "LocalProtocolError",
+                "PoolTimeout",
+                "InvalidURL",
+                "UnsupportedProtocol",
+            ):
+                observation.local_failure = True
+            elif cls.__name__ == "HTTPStatusError" and observation.endpoint_status is None:
+                # The hook already covers followed redirects. A status found
+                # only on an exception still has to belong to this MCP dial.
+                request = getattr(error, "request", None)
+                key = _AuthChallengeWatcher._endpoint_key
+                if (
+                    request is not None
+                    and observation.tracks(request)
+                    and key(str(request.url)) == key(url)
+                ):
+                    response = getattr(error, "response", None)
+                    observation.endpoint_status = getattr(response, "status_code", None)
+
+
 def _connection_failure(
     exc: Exception, observation: ConnectObservation, url: str | None
 ) -> ConnectionFailure | None:
@@ -551,20 +581,16 @@ def _connection_failure(
                 return observation.refresh
             return None
         if isinstance(error, (McpAuthRequiredError, McpAuthChallengeError)):
-            return None
+            return observation.recovery if observation.endpoint_status == 401 else None
+    _observe_http_errors(leaves, observation, url)
+    if observation.local_failure:
+        return None
     # Streamable HTTP often hands us only an SDK error or cancellation. The
     # dedicated endpoint hooks still saw the actual response. A 4xx outside
     # the allowlist is NOT a network failure, even if the stream then closed.
     status = observation.endpoint_status
     if isinstance(status, int) and status >= 400:
         return ConnectionFailure.from_http(status)
-    import httpx
-
-    for error in leaves:
-        if isinstance(error, httpx.HTTPStatusError):
-            return ConnectionFailure.from_http(error.response.status_code)
-        if isinstance(error, httpx.PoolTimeout):
-            return None
     return ConnectionFailure("network") if _is_network_failure(exc, url) else None
 
 
@@ -1941,6 +1967,7 @@ class _AuthChallengeWatcher:
     def __init__(self, server_url: str) -> None:
         self.server_url = server_url
         self.status_code: int | None = None
+        self._redirect_tag = object()
         #: The challenge seen at ANY point during this attempt, unlike
         #: :attr:`status_code`. One attempt, one watcher, so this never has to be
         #: reset BETWEEN attempts; it is cleared by an endpoint response that is
@@ -1964,6 +1991,7 @@ class _AuthChallengeWatcher:
                 # optional streamable-HTTP GET is not the dial's result either.
                 if (observation := CONNECT_OBSERVATION.get()) and observation.tracks(request):
                     observation.endpoint_status = None
+                    observation.recovery = None
         except Exception:  # noqa: BLE001 — an observer must never break a connect
             logger.debug("auth challenge request observation failed", exc_info=True)
 
@@ -1984,7 +2012,8 @@ class _AuthChallengeWatcher:
     async def observe(self, response: Any) -> None:
         """Record this request's verdict from the MCP endpoint itself.
 
-        Responses from other URLs are ignored entirely. The same client also
+        Only the configured endpoint can establish an auth challenge, even
+        when tracking a redirect for diagnostics. The same client also
         carries the OAuth provider's discovery and token requests, and a 401
         from a metadata probe is a normal part of discovery rather than the
         server refusing us — so such a response must neither set a verdict nor
@@ -1997,11 +2026,22 @@ class _AuthChallengeWatcher:
         is up and content — the state an earlier 401 must not outlive.
         """
         try:
-            if self._endpoint_key(str(response.request.url)) != self._endpoint_key(self.server_url):
-                return
+            request = response.request
+            endpoint = self._endpoint_key(str(request.url)) == self._endpoint_key(self.server_url)
             status = response.status_code
-            if (observation := CONNECT_OBSERVATION.get()) and observation.tracks(response.request):
-                observation.endpoint_status = status
+            observation = CONNECT_OBSERVATION.get()
+            if observation is not None and (
+                (endpoint and observation.tracks(request))
+                or getattr(request, "extensions", {}).get("lop_mcp_dial") is self._redirect_tag
+            ):
+                if 300 <= status < 400:
+                    # Both httpx clients copy request extensions along redirects.
+                    # This tag stays off the wire and grants no challenge trust.
+                    request.extensions["lop_mcp_dial"] = self._redirect_tag
+                else:
+                    observation.endpoint_status = status
+            if not endpoint:
+                return
             # 3xx is the redirect itself, not a verdict: the client is about to
             # re-request the canonical URL, and the request hook will clear the
             # slot again for that follow-up.
@@ -3278,6 +3318,22 @@ class McpManager:
             return None
         except Exception as exc:
             logger.warning("Manual MCP reconnect failed for %r: %s", name, exc)
+            if epoch == self._epoch and name not in self._connections:
+                # Keep actionable local guidance, not arbitrary exception text:
+                # SDK errors can include a provider's reason phrase or RPC body.
+                failure = self.connection_failure(name)
+                network = failure is not None and failure.kind == "network"
+                if isinstance(exc, (McpSecretRefError, McpRefreshContendedError)) or (
+                    isinstance(cfg, MCPStdioServerConfig) and isinstance(exc, OSError)
+                ):
+                    message = self._auth_failure_text(name, exc)
+                elif failure is not None and failure.http_status is not None:
+                    message = f"HTTP {failure.http_status}"
+                elif network:
+                    message = self._auth_failure_text(name, exc, self._server_url(name))
+                else:
+                    message = type(exc).__name__
+                self._note_startup_failure(name, message, network=network)
             # Restore the retry state, never orphan: the reset above dropped
             # the probe and the ladder, and with the connection torn down no
             # transport close will ever reach ``_schedule_reconnect`` again, so
@@ -3815,6 +3871,10 @@ class McpManager:
                 # a user needs to act. Falls back to "unreachable" when the
                 # group holds only the cancellation (an abandoned grant, a
                 # cancelled request): nothing there identifies a layer.
+                # The synthetic transport error below loses the sibling type.
+                # Preserve only bounded facts, never the exception or its text.
+                if close_exc is not None and url and (observation := CONNECT_OBSERVATION.get()):
+                    _observe_http_errors(_exception_leaves(close_exc), observation, url)
                 sibling = _transport_failure(close_exc, url) if close_exc is not None else None
                 detail = sibling[0] if sibling is not None else "unreachable"
                 # Converted and then FALLEN THROUGH to the shared tail below,

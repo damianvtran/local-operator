@@ -56,6 +56,8 @@ class ConnectObservation:
 
     endpoint_status: int | None = None
     refresh: ConnectionFailure | None = None
+    recovery: ConnectionFailure | None = None
+    local_failure: bool = False
     sse: bool = False
 
     def tracks(self, request: Any) -> bool:

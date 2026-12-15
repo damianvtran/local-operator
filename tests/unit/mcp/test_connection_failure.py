@@ -9,7 +9,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
+from mcp.shared.auth import OAuthToken
 
 from local_operator.mcp import auth
 from local_operator.mcp.catalog import live_facts_from_snapshot
@@ -17,6 +19,7 @@ from local_operator.mcp.config import (
     MCPHttpServerConfig,
     MCPStdioServerConfig,
     add_server,
+    remove_server,
 )
 from local_operator.mcp.connection_failure import (
     CONNECT_OBSERVATION,
@@ -112,6 +115,49 @@ class FailingEndpoint(FakeTokenEndpoint):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code", "expected"),
+    [
+        (502, "private provider detail", {"kind": "provider", "http_status": 502}),
+        (400, "temporarily_unavailable", {"kind": "provider"}),
+        (400, "invalid_client", None),
+        (400, "invalid_grant", None),
+    ],
+)
+async def test_401_recovery_keeps_only_its_own_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, code: str, expected: object
+) -> None:
+    server = FailingEndpoint()
+    server.status = 401
+    async with server, FakeTokenEndpoint(refuse_before_rotation=(status, code)) as ep:
+        url = server.token_endpoint.replace("/token", "/mcp")
+        monkeypatch.setattr(rotation, "SERVER_URL", url)
+        rotation._stub_discovery(monkeypatch, ep.token_endpoint)
+        store = ManagedFakeStore()
+        storage = await rotation._seed_expired_grant(store)
+        # Locally valid: it takes an actual initialize challenge to trigger refresh.
+        await storage.set_tokens(
+            OAuthToken(access_token="valid", refresh_token="refresh-0", expires_in=3600)
+        )
+        add_server("remote", url=url, oauth=True, scope="project", cwd=tmp_path)
+        manager = McpManager(tmp_path, auth_store=store)
+        ui = desktop(manager)
+        try:
+            await manager.discover_and_connect()
+            assert await manager.wait_settled(10)
+            assert ui.snapshot()["servers"][0]["status"] == "auth-required"
+            for action in ("list", "connect"):
+                data = await ui.execute(MCPControl(action=action, name="remote"))
+                row = data["servers"][0]
+                assert row.get("connection_failure") == expected
+                assert row["startup_failure"] and "private provider detail" not in json.dumps(data)
+                assert storage.send_unconfirmed("refresh-0") is (code != "invalid_grant")
+                assert len(ep.requests) == 1 and ep.reuse_attempts == 0
+        finally:
+            await manager.disconnect_all()
+
+
+@pytest.mark.asyncio
 async def test_remote_status_on_session_catalog_and_test(tmp_path: Path) -> None:
     cwd = str(tmp_path)
     host = McpHost()
@@ -133,6 +179,7 @@ async def test_remote_status_on_session_catalog_and_test(tmp_path: Path) -> None
                 live = live_facts_from_snapshot(result["servers"])
                 catalog = await host.catalog(cwd, session_id="synthetic", live=live)
                 for row in (result["servers"][0], catalog["servers"][0]):
+                    assert "untrusted response body" not in json.dumps(row)
                     if status in (503, 429, 408):
                         assert row["connection_failure"] == {
                             "kind": "provider",
@@ -155,6 +202,140 @@ async def test_remote_status_on_session_catalog_and_test(tmp_path: Path) -> None
         assert result["servers"][0]["connection_failure"] == {"kind": "network"}
         result = await ui.execute(MCPControl(action="disconnect", name="remote", confirmed=True))
         assert "connection_failure" not in result["servers"][0]
+    finally:
+        await host.close()
+        await manager.disconnect_all()
+
+
+@pytest.mark.asyncio
+async def test_same_name_replacement_cannot_inherit_a_live_failure(tmp_path: Path) -> None:
+    manager = McpManager(tmp_path)
+    host = McpHost()
+    ui = desktop(manager)
+    async with FailingEndpoint() as ep:
+        try:
+            add_server("remote", url=ep.token_endpoint, scope="project", cwd=tmp_path)
+            await manager.discover_and_connect()
+            assert await manager.wait_settled(10)
+            original = live_facts_from_snapshot(ui.snapshot()["servers"])
+            assert original["remote"].connection_failure == ConnectionFailure("provider", 502)
+            # Sessionless edits don't reload a warm manager. Even an unchanged
+            # URL can now identify a different account via headers.
+            for url, headers, command in (
+                (ep.token_endpoint + "/new", None, None),
+                (ep.token_endpoint, {"X-Account": "other"}, None),
+                (None, None, "missing-local-command"),
+            ):
+                remove_server("remote", scope="project", cwd=tmp_path)
+                add_server(
+                    "remote",
+                    url=url,
+                    headers=headers,
+                    command=command,
+                    scope="project",
+                    cwd=tmp_path,
+                )
+                rows = ui.snapshot()["servers"]
+                assert not rows[0]["loaded"] and rows[0]["startup_failure"] is None
+                assert "connection_failure" not in rows[0]
+                assert live_facts_from_snapshot(rows) == {}
+            # An older runtime can still send the stale overlay to a new host.
+            catalog = await host.catalog(str(tmp_path), live=original, session_id="synthetic")
+            assert "connection_failure" not in catalog["servers"][0]
+        finally:
+            await host.close()
+            await manager.disconnect_all()
+
+
+@pytest.mark.asyncio
+async def test_local_protocol_failure_survives_sdk_cancellation(tmp_path: Path) -> None:
+    manager = McpManager(tmp_path)
+    async with FailingEndpoint() as ep:
+        try:
+            add_server(
+                "remote",
+                url=ep.token_endpoint,
+                headers={"X-Test": " trailing "},
+                scope="project",
+                cwd=tmp_path,
+            )
+            await manager.discover_and_connect()
+            assert await manager.wait_settled(10)
+            for action in ("list", "connect"):
+                data = await desktop(manager).execute(MCPControl(action=action, name="remote"))
+                assert data["servers"][0]["status"] == "disconnected"
+                assert "connection_failure" not in data["servers"][0]
+            assert not ep.request_headers
+        finally:
+            await manager.disconnect_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [502, 401])
+async def test_followed_redirect_affects_only_diagnostics(status: int) -> None:
+    url = "https://remote.test/redirect"
+    watcher = _AuthChallengeWatcher(url)
+    observation = ConnectObservation()
+    token = CONNECT_OBSERVATION.set(observation)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if str(request.url) == url:
+            return httpx2.Response(307, headers={"Location": "/mcp"})
+        return httpx2.Response(status)
+
+    try:
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(respond),
+            follow_redirects=True,
+            event_hooks={"request": [watcher.begin], "response": [watcher.observe]},
+        ) as client:
+            response = await client.post(url)
+            assert response.status_code == status and len(response.history) == 1
+            # An independent call to the exact same redirect destination is
+            # not evidence about the dial, and cannot change challenge trust.
+            other = httpx2.Request("POST", "https://remote.test/mcp")
+            await watcher.begin(other)
+            await watcher.observe(httpx2.Response(503, request=other))
+            assert observation.endpoint_status == status
+            assert watcher.status_code is None and watcher.saw_challenge is None
+    finally:
+        CONNECT_OBSERVATION.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stdio", [False, True])
+async def test_reconnect_keeps_current_local_error_until_disconnect(
+    tmp_path: Path, stdio: bool
+) -> None:
+    if stdio:
+        expected = "missing-test-executable"
+        add_server("broken", command=expected, scope="project", cwd=tmp_path)
+    else:
+        expected = "NOT_SET"
+        add_server(
+            "broken",
+            url="https://remote.test/mcp",
+            headers={"X-Test": "${NOT_SET}"},
+            scope="project",
+            cwd=tmp_path,
+        )
+    manager = McpManager(tmp_path)
+    host = McpHost()
+    ui = desktop(manager)
+    try:
+        await manager.discover_and_connect()
+        assert await manager.wait_settled(10)
+        for action in ("list", "connect"):
+            data = await ui.execute(MCPControl(action=action, name="broken"))
+            assert expected in data["servers"][0]["startup_failure"]
+            live = live_facts_from_snapshot(data["servers"])
+            row = (await host.catalog(str(tmp_path), live=live, session_id="synthetic"))["servers"][
+                0
+            ]
+            assert row["status"] == "error" and expected in row["status_reason"]
+            assert "connection_failure" not in row
+        await manager.disconnect_server("broken")
+        assert ui.snapshot()["servers"][0]["startup_failure"] is None
     finally:
         await host.close()
         await manager.disconnect_all()
@@ -249,12 +430,31 @@ def test_overlay_rebuilds_only_trusted_fields(status: object) -> None:
 
 def test_no_provider_blame_for_auth_local_or_unrelated_errors() -> None:
     url = "https://remote.test/mcp"
-    observed = ConnectObservation(refresh=ConnectionFailure("provider", 502))
+    observed = ConnectObservation(endpoint_status=401, refresh=ConnectionFailure("provider", 502))
+    assert _connection_failure(auth.McpAuthRequiredError(url), observed, url) is None
     for exc in (
         ValueError("HTTP 503"),
         httpx.PoolTimeout("local"),
+        httpx2.PoolTimeout("local"),
+        httpx2.LocalProtocolError("local"),
         auth.McpRefreshContendedError(url, reason_code=auth.REFRESH_REFUSAL_LOCK),
         auth.McpRefreshContendedError(url, reason_code=auth.REFRESH_REFUSAL_UNSENT),
         auth.McpAuthRequiredError(url),
     ):
-        assert _connection_failure(exc, observed, url) is None
+        assert _connection_failure(exc, ConnectObservation(refresh=observed.refresh), url) is None
+
+
+@pytest.mark.parametrize("client", [httpx, httpx2])
+def test_only_dial_status_errors_count(client: Any) -> None:
+    url = "https://remote.test/mcp"
+    for method, target, expected in (
+        ("POST", url, ConnectionFailure("provider", 503)),
+        ("POST", "https://remote.test/token", None),
+        ("GET", url, None),
+        ("DELETE", url, None),
+    ):
+        request = client.Request(method, target)
+        status = client.HTTPStatusError(
+            "private", request=request, response=client.Response(503, request=request)
+        )
+        assert _connection_failure(status, ConnectObservation(), url) == expected

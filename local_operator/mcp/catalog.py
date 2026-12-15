@@ -623,7 +623,7 @@ def _row(
         status, basis = "connecting", "operation"
     elif facts is not None:
         basis, observed = "live", now
-        if facts.status != "connected":
+        if remote and facts.status != "connected":
             connection_failure = facts.connection_failure
         if facts.status == "connected":
             status, tool_count, tool_basis = "connected", facts.tool_count, "live"
@@ -638,7 +638,7 @@ def _row(
             status = "not_started"
     elif probe is not None and probe.digest == digest and now - probe.observed_at <= PROBE_TTL_S:
         status, reason, basis, observed = probe.status, probe.reason, "probe", probe.observed_at
-        if probe.status != "connected":
+        if remote and probe.status != "connected":
             connection_failure = probe.connection_failure
         if probe.tool_count is not None and probe.status == "connected":
             tool_count, tool_basis = probe.tool_count, "probe"
