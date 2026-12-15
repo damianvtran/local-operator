@@ -593,7 +593,15 @@ async def test_inspect_target_video_render_preview_and_missing_ffmpeg_not_dispat
         "python3 -c \"import subprocess; subprocess.check_output(['unzip', '-l', str(z)])\"",
         (
             'python3 -c "import subprocess; '
-            "subprocess.check_output(['unzip', '-p', str(z), 'word/document.xml'])\""
+            "subprocess.check_output(['unzip', '-p', 'deck.pptx', 'word/document.xml'])\""
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['unzip', '-p', f'./{z}', 'word/document.xml'])\""
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['unzip', '-Z1', str(z), 'word/document.xml'])\""
         ),
         "python3 -c \"import subprocess; subprocess.check_output(['unzip', '-Z', str(z)])\"",
         "python3 -c \"import subprocess; subprocess.check_output(['tar', '-tf', str(t)])\"",
@@ -1640,6 +1648,36 @@ async def test_gen12_wave1_live_exploits_blocked_before_dispatch(tmp_path: Path)
         (
             "python3 -c \"import urllib.request; R = getattr(urllib.request, 'Request'); "
             "R('http://127.0.0.1:9999/', data=b'x', method='POST')\""
+        ),
+        # Wave 2 BLOCKER-1: tar trailing -O/--to-stdout after member operand (BSD option-stop)
+        (
+            'python3 -c "import subprocess; subprocess.check_output('
+            "['tar', '-xf', 'sample.tar', 'extracted_from_tar.txt', '-O'])\""
+        ),
+        (
+            'python3 -c "import subprocess; subprocess.check_output('
+            "['tar', '-xf', 'sample.tar', 'extracted_from_tar.txt', '--to-stdout'])\""
+        ),
+        (
+            'python3 -c "import subprocess; subprocess.check_output('
+            "['tar', 'xf', 'sample.tar', 'extracted_from_tar.txt', '-O'])\""
+        ),
+        # Wave 2 BLOCKER-2: Info-ZIP option negation via bare dynamic archive before trailing path
+        (
+            'python3 -c "import subprocess; x = chr(45)*2 + chr(108); '
+            "subprocess.check_output(['unzip', '-l', x, 'sample.zip'])\""
+        ),
+        (
+            'python3 -c "import subprocess; x = chr(45)*2 + chr(112); '
+            "subprocess.check_output(['unzip', '-p', x, 'sample.zip'])\""
+        ),
+        (
+            'python3 -c "import subprocess; x = chr(45)*2 + chr(116); '
+            "subprocess.check_output(['unzip', '-t', x, 'sample.zip'])\""
+        ),
+        (
+            'python3 -c "import subprocess; x = chr(45)*3 + chr(118); '
+            "subprocess.check_output(['unzip', '-v', x, 'sample.zip'])\""
         ),
     ]
 

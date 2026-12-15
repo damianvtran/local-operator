@@ -1466,10 +1466,34 @@ def _check_readonly_zero_write_bin(
     return None
 
 
+def _expr_has_non_dash_prefix(node: ast.AST) -> bool:
+    """Return True iff ``node`` provably evaluates to a string not starting with ``'-'``.
+
+    Used by ``unzip`` to allow ``f"./{z}"`` or ``"./" + str(z)`` before trailing
+    member names while blocking bare dynamic variables that could smuggle
+    Info-ZIP option-negation flags like ``--p`` / ``--l`` / ``---v``.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return bool(node.value) and not node.value.startswith("-")
+    if isinstance(node, ast.JoinedStr) and node.values:
+        first = node.values[0]
+        return (
+            isinstance(first, ast.Constant)
+            and isinstance(first.value, str)
+            and bool(first.value)
+            and not first.value.startswith("-")
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _expr_has_non_dash_prefix(node.left)
+    return False
+
+
 def _check_safe_subprocess_bin_args(
     bin_name: str,
     resolved_args: list[str | None],
     label: str,
+    *,
+    arg_nodes: Sequence[ast.AST] | None = None,
 ) -> str | None:
     """Enforce strict per-binary read-only flag & shape allowlists on subprocess bins.
 
@@ -1609,8 +1633,29 @@ def _check_safe_subprocess_bin_args(
             return f"disallowed subprocess unzip without -l/-p/-Z/-v/-t before archive in {label}()"
         if i >= n:
             return f"missing archive path in subprocess unzip in {label}()"
-        # ``resolved_args[i]`` is the archive path (may be dynamic or constant);
-        # trailing member paths MUST be constant non-flag strings.
+        # ``resolved_args[i]`` is the archive path. Info-ZIP UnZip 6.00 supports
+        # option negation (``--l``, ``--p``, ``--t``, ``---v``) and ignores
+        # ``--`` as end-of-options, so a bare dynamic archive before trailing
+        # args could cancel read-only mode and extract the trailing arg. Allow a
+        # dynamic archive before trailing args ONLY in ``-Z*`` ZipInfo mode
+        # (first arg, which has no extraction path) or with a provably non-``-``
+        # prefix (e.g. ``f"./{z}"`` / ``"./" + z``). Sole dynamic archive
+        # (``i + 1 == n``) stays safe because no trailing archive exists.
+        is_zipinfo_mode = bool(
+            resolved_args and resolved_args[0] is not None and resolved_args[0].startswith("-Z")
+        )
+        if resolved_args[i] is None and i + 1 < n and not is_zipinfo_mode:
+            has_safe_prefix = (
+                arg_nodes is not None
+                and i < len(arg_nodes)
+                and _expr_has_non_dash_prefix(arg_nodes[i])
+            )
+            if not has_safe_prefix:
+                return (
+                    "disallowed dynamic archive before trailing args in subprocess unzip "
+                    f"(use constant path, './' prefix, or zipfile.ZipFile) in {label}()"
+                )
+        # Trailing member paths MUST be constant non-flag strings.
         for member in resolved_args[i + 1 :]:
             if member is None:
                 return f"non-constant member argument in subprocess unzip in {label}()"
@@ -1643,6 +1688,7 @@ def _check_safe_subprocess_bin_args(
         has_stdout = False
         need_file_arg = False
         after_sep = False
+        seen_member = False
         for i, val in enumerate(resolved_args):
             if need_file_arg:
                 if val is not None and (not val or (val.startswith("-") and val != "-")):
@@ -1655,6 +1701,18 @@ def _check_safe_subprocess_bin_args(
                 continue
             if val is None:
                 return f"non-constant flag/argument in subprocess tar in {label}()"
+            if seen_member:
+                # Reject any trailing option (including ``-O`` / ``--to-stdout``
+                # / ``--``) after a member operand: BSD/POSIX ``tar`` stops
+                # parsing flags at the first non-option operand, so a trailing
+                # ``-O`` would be treated as a member name while ``-xf``
+                # extracts earlier members to disk.
+                if val.startswith("-"):
+                    return (
+                        f"disallowed trailing option {val!r} after member in subprocess tar "
+                        f"in {label}()"
+                    )
+                continue
             if val == "--":
                 after_sep = True
                 continue
@@ -1714,6 +1772,7 @@ def _check_safe_subprocess_bin_args(
             if val == "-":
                 return f"disallowed subprocess 'tar -' in {label}()"
             # Constant non-flag member name.
+            seen_member = True
         if need_file_arg:
             return f"missing archive operand for tar -f/--file in {label}()"
         if has_list and has_extract:
@@ -2797,7 +2856,12 @@ def _inspect_python_code(code: str) -> str | None:
             return f"disallowed subprocess binary {raw_bin!r} in {label}()"
 
         resolved_args = [_resolve_constant_string(elt, string_vars) for elt in seq_node.elts[1:]]
-        return _check_safe_subprocess_bin_args(bin_name, resolved_args, label)
+        return _check_safe_subprocess_bin_args(
+            bin_name,
+            resolved_args,
+            label,
+            arg_nodes=seq_node.elts[1:],
+        )
 
     # Pass 2: walk every node fail-closed.
     for node in ast.walk(tree):
