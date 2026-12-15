@@ -2111,6 +2111,8 @@ class AskQueue:
             return
         guard_rt = sys.modules.get("local_operator.guard.work_runtime")
         if guard_rt is not None:
+            active_team = getattr(self._session, "active_team", None)
+            team_id = str(getattr(active_team, "id", "") or "").strip() or None
             guard_rt.observe_settled_queued_ask(
                 self._config_dir,
                 self._session_id,
@@ -2118,6 +2120,7 @@ class AskQueue:
                 outcome=outcome,
                 start_ns=start_ns,
                 end_ns=time.monotonic_ns(),
+                team_id=team_id,
             )
 
     def _settled(self, ask_id: str) -> None:

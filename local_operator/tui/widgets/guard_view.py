@@ -53,6 +53,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from rich.cells import cell_len
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, VerticalScroll
@@ -64,9 +65,24 @@ from textual.widgets import Button, Static
 
 from local_operator.guard import surface
 from local_operator.i18n.keys import tui_guard as _keys
-from local_operator.i18n.text import tr
+from local_operator.tui.i18n_status import display_tr
 
-_t = tr("tui.guard")
+_t = display_tr(
+    "tui.guard",
+    technical_params=("org", "device", "date", "time", "backup_days", "trial_days"),
+    technical_literals=(
+        "/guard work",
+        "/guard",
+        "Radient Guard",
+        "Radient Team",
+        "Radient",
+        "Guard",
+        "Console",
+        "OS",
+        "14",
+        "lop",
+    ),
+)
 
 #: §5.2.3: input within 500 ms of a card rendering is ignored.
 DEBOUNCE_S = 0.5
@@ -247,7 +263,13 @@ def prompt_lines(row: Any) -> tuple[str, list[str]]:
 class GuardScreen(ModalScreen[str]):
     """One Guard decision at a time; Esc = Decide later (never a decline)."""
 
-    BINDINGS = [Binding("escape", "later", "Decide later", show=False)]
+    BINDINGS = [
+        Binding("escape", "later", "Decide later", show=False),
+        Binding("up", "nav_prev", "Previous", show=False),
+        Binding("left", "nav_prev", "Previous", show=False),
+        Binding("down", "nav_next", "Next", show=False),
+        Binding("right", "nav_next", "Next", show=False),
+    ]
 
     def __init__(
         self,
@@ -273,6 +295,7 @@ class GuardScreen(ModalScreen[str]):
         self._safety_details_open = False
         self._safety_stop_open = False
         self._restore_focus_id: str | None = None
+        self._scroll_to_id: str | None = None
         self._states: list[surface.OrgState] = []
         self._card: surface.NonTeamCard | None = None
         #: The non-Team card's eligibility read is still in flight (D4).
@@ -355,7 +378,12 @@ class GuardScreen(ModalScreen[str]):
         """The org "Stop sharing safety signals" acts on (remove-only, always safe)."""
 
         return next(
-            (s for s in self._states if s.safety_active or s.safety_withdrawal is not None),
+            (
+                s
+                for s in self._states
+                if not s.safety_withdraw_pending
+                and (s.safety_active or s.safety_withdrawal is not None)
+            ),
             None,
         )
 
@@ -385,6 +413,7 @@ class GuardScreen(ModalScreen[str]):
                         yield row
             with Horizontal(id="guard-buttons", classes="gap-above"):
                 yield from self._buttons()
+            yield Static("Tab / Shift+Tab / ↑↓ / Enter / Esc", id="guard-hints", markup=False)
 
     def _compose_safety_offer_body(self, state: surface.OrgState) -> ComposeResult:
         """Compose the standalone sequential Safety Signals card body (C4 RFC §9)."""
@@ -418,7 +447,7 @@ class GuardScreen(ModalScreen[str]):
         yield Button(
             Content(details_label),
             id="guard-safety-details-toggle",
-            classes="guard-work-team",
+            classes="guard-safety-toggle",
             disabled=busy,
         )
         if self._safety_details_open:
@@ -436,7 +465,7 @@ class GuardScreen(ModalScreen[str]):
         yield Button(
             Content(stop_label),
             id="guard-safety-stop-toggle",
-            classes="guard-work-team gap-above",
+            classes="guard-safety-toggle gap-above",
             disabled=busy,
         )
         if self._safety_stop_open:
@@ -518,7 +547,9 @@ class GuardScreen(ModalScreen[str]):
             lines.append(indicator_text(state))
             if state.answered_via and state.answered_via != "tui":
                 lines.append(f"  {_t(_keys.answered_on(surface=surface_name(state.answered_via)))}")
-            if state.safety_active:
+            if state.safety_withdraw_pending:
+                lines.append(f"  {_t(_keys.safety_withdraw_pending(device=_device_name()))}")
+            elif state.safety_active:
                 lines.append(
                     f"  {_t(_keys.safety_indicator_active(org=state.org, device=_device_name()))}"
                 )
@@ -643,16 +674,17 @@ class GuardScreen(ModalScreen[str]):
         # the inner card width (critical at 80 columns and in verbose locales, RFC §9).
         button_widgets = [w for w in self.query("#guard-buttons Button") if isinstance(w, Button)]
         button_count = max(1, len(button_widgets))
-        est_row_width = sum(max(16, len(str(btn.label)) + 6) for btn in button_widgets) + (
+        est_row_width = sum(max(16, cell_len(str(btn.label)) + 4) for btn in button_widgets) + (
             max(0, button_count - 1) * 2
         )
         narrow = button_count > 1 and est_row_width > inner
         buttons_bar = self.query("#guard-buttons")
         if buttons_bar:
             buttons_bar.first().set_class(narrow, "guard-buttons-narrow")
-        btn_rows = (button_count * 3) if narrow else 3
-        rows = _CARD_PAD_Y + 2 + btn_rows + len(Content(self._title()).wrap(inner))
-        budget = max(3, int(height * _CARD_SHARE) - rows)
+        btn_rows = button_count if narrow else 3
+        hint_rows = 2 if self.query("#guard-hints") else 0
+        rows = _CARD_PAD_Y + 2 + btn_rows + hint_rows + len(Content(self._title()).wrap(inner))
+        budget = max(1, int(height * _CARD_SHARE) - rows)
         found = self.query("#guard-body")
         if found:
             found.first().styles.max_height = budget
@@ -692,6 +724,15 @@ class GuardScreen(ModalScreen[str]):
         await self.recompose()
         self._fit(self.app.size)
         self._arm()
+        if self._scroll_to_id is not None:
+            target_id = self._scroll_to_id
+            self._scroll_to_id = None
+            self.call_after_refresh(self._scroll_widget_into_view, target_id)
+
+    def _scroll_widget_into_view(self, widget_id: str) -> None:
+        found = self.query(f"#{widget_id}")
+        if found:
+            found.first().scroll_visible(animate=False, top=True)
 
     async def _load_eligibility(self) -> None:
         loader = self._eligibility_loader
@@ -785,11 +826,13 @@ class GuardScreen(ModalScreen[str]):
         if button == "guard-safety-details-toggle" and self._mode == "safety_offer":
             self._safety_details_open = not self._safety_details_open
             self._restore_focus_id = "guard-safety-details-toggle"
+            self._scroll_to_id = "guard-safety-details-toggle"
             await self._rerender()
             return
         if button == "guard-safety-stop-toggle" and self._mode == "safety_offer":
             self._safety_stop_open = not self._safety_stop_open
             self._restore_focus_id = "guard-safety-stop-toggle"
+            self._scroll_to_id = "guard-safety-stop-toggle"
             await self._rerender()
             return
         if button == "guard-again":
@@ -822,6 +865,14 @@ class GuardScreen(ModalScreen[str]):
                 self._message = ""
             await self._rerender()
 
+    def action_nav_prev(self) -> None:
+        if not self._busy:
+            self.focus_previous()
+
+    def action_nav_next(self) -> None:
+        if not self._busy:
+            self.focus_next()
+
     def action_later(self) -> None:
         # Esc and "Decide later" are one decision (§5.2.3), so they give the
         # same feedback (UX round 1, U4).
@@ -830,12 +881,16 @@ class GuardScreen(ModalScreen[str]):
             # its outcome, and a share pressed in regret would still land.
             # "Working…" stays until the result shows.
             return
+        if self._mode == "withdraw_safety":
+            # Step back cleanly to the /guard overview rather than dismissing the screen (T-6).
+            self._withdraw_safety = None
+            self._message = ""
+            self.run_worker(self._rerender(), exclusive=True, group="guard-rerender")
+            return
         if self._mode in ("prompt", "safety_offer", "report"):
             self.app.notify(_t(_keys.screen_later()))
         if self._mode == "revoke":
             self._revoke = None
-        if self._mode == "withdraw_safety":
-            self._withdraw_safety = None
         self.dismiss("later")
 
     def _host(self) -> Any:
@@ -863,15 +918,22 @@ class GuardScreen(ModalScreen[str]):
         self._busy = True
         self._show_working()
         revoke_tenant = ""
+        withdraw_safety_tenant = ""
+        safety_offer_tenant = ""
+        safety_offer_org = ""
         try:
             if self._mode == "prompt":
                 self._message = await self._answer_prompt(yes)
             elif self._mode == "safety_offer":
+                if self._safety_offer_state is not None:
+                    safety_offer_tenant = self._safety_offer_state.tenant
+                    safety_offer_org = self._safety_offer_state.org
                 self._message = await self._answer_safety_offer(yes)
             elif self._mode == "withdraw_safety" and self._withdraw_safety is not None:
                 state = self._withdraw_safety
                 self._withdraw_safety = None
                 if yes:
+                    withdraw_safety_tenant = state.tenant
                     self._message = await self._answer_withdraw_safety(state)
                 else:
                     self._message = ""
@@ -900,8 +962,21 @@ class GuardScreen(ModalScreen[str]):
             # so say why it swapped rather than "Try again".
             if revoke_tenant:
                 self._message = self._indicator_for(revoke_tenant)
-            elif exc.code == "guard_prompt_changed" and self._row is not None:
-                self._message = _t(_keys.screen_prompt_changed(org=self._row.org_display_name))
+            elif withdraw_safety_tenant and self._host().optional_withdraw_pending(
+                withdraw_safety_tenant
+            ):
+                self._message = _t(_keys.safety_withdraw_pending(device=_device_name()))
+            elif exc.code == "guard_prompt_changed":
+                if self._row is not None:
+                    self._message = _t(_keys.screen_prompt_changed(org=self._row.org_display_name))
+                elif safety_offer_org:
+                    if safety_offer_tenant:
+                        await asyncio.to_thread(
+                            self._host().refresh_optional_status, safety_offer_tenant
+                        )
+                    self._message = _t(_keys.screen_prompt_changed(org=safety_offer_org))
+                else:
+                    self._message = _t(_keys.screen_failed())
             else:
                 self._message = _t(_keys.screen_failed())
         except Exception:  # noqa: BLE001 - say so
@@ -909,6 +984,10 @@ class GuardScreen(ModalScreen[str]):
                 # ``revoke`` commits the local stop BEFORE its request, so "nothing
                 # changed" can be false here (C5): show what is true now.
                 self._message = self._indicator_for(revoke_tenant)
+            elif withdraw_safety_tenant and self._host().optional_withdraw_pending(
+                withdraw_safety_tenant
+            ):
+                self._message = _t(_keys.safety_withdraw_pending(device=_device_name()))
             else:
                 self._message = _t(_keys.screen_failed())
         finally:

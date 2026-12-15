@@ -88,6 +88,14 @@ _OPTIONAL_ITEM_TO_KEY: Final[Mapping[str, str]] = {
     SCOPE_WORK_SAFETY: OFFER_WORK_SAFETY_V1,
     OFFER_WORK_SAFETY_V1: OFFER_WORK_SAFETY_V1,
 }
+_OPTIONAL_KEY_TO_ITEM: Final[Mapping[str, str]] = {
+    OFFER_WORK_SAFETY_V1: SCOPE_WORK_SAFETY,
+}
+_OPTIONAL_GRANT_KEY_TO_SCOPE: Final[Mapping[str, str]] = {
+    OFFER_WORK_SAFETY_V1: SCOPE_WORK_SAFETY,
+    OFFER_TEAM_ATTRIBUTION_V1: SCOPE_TEAM_ATTRIBUTION,
+    SCOPE_ADVISORY_PROCESSOR: SCOPE_ADVISORY_PROCESSOR,
+}
 _OPTIONAL_GRANT_GEN_RE: Final = re.compile(r"^[0-9a-f]{32}$")
 
 #: The scopes the RFC defines (§15.4' C4). An offer naming another is refused:
@@ -283,8 +291,8 @@ class OptionalCardDescriptor:
             raise bad("a malformed revocation_gen")
         if not isinstance(terms, str) or _TERMS_DIGEST.fullmatch(terms) is None:
             raise bad("a malformed terms digest")
-        if not isinstance(era, str) or len(era) > 128:
-            raise bad("a malformed era")
+        if not isinstance(era, str) or not 0 < len(era) <= 128:
+            raise bad("a missing or malformed era")
         if type(base_gen) is not int or base_gen < 0:
             raise bad("a malformed base_gen")
         raw_scopes = data.get("scopes")
@@ -296,11 +304,26 @@ class OptionalCardDescriptor:
             raise bad("unknown or duplicate scopes")
         scopes = tuple(sorted(raw_scopes))
         if kind == "offer":
+            if base_gen < 1:
+                raise bad("a missing base_gen")
             if expected_item not in scopes or "trace_detail" not in scopes:
                 raise bad("missing prerequisite or added scope")
+            if expected_item == SCOPE_WORK_SAFETY:
+                expected_digest = optional_terms_digest_work_safety(
+                    tenant, rev, scopes, base_gen, era
+                )
+                if terms != expected_digest:
+                    raise bad("a terms digest mismatch")
         else:
             if expected_item in scopes:
                 raise bad("a withdrawal that still includes the removed scope")
+            if expected_item == SCOPE_WORK_SAFETY:
+                # Never allow an offer digest to masquerade as a withdrawal digest (S-2).
+                offer_like = optional_terms_digest_work_safety(
+                    tenant, rev, sorted(set(scopes) | {expected_item}), max(base_gen, 1), era
+                )
+                if terms == offer_like:
+                    raise bad("an offer terms digest on a withdrawal card")
         return cls(
             card_key=card_key,
             kind=kind,
@@ -541,7 +564,8 @@ _OPTIONAL_DDL: Final = (
     " card_key TEXT NOT NULL,"
     " era TEXT NOT NULL DEFAULT '',"
     " terms_digest TEXT NOT NULL DEFAULT '',"
-    " state TEXT NOT NULL CHECK (state IN ('declined', 'withdrawn')),"
+    " state TEXT NOT NULL CHECK (state IN ('declined', 'withdrawn', 'withdraw_pending')),"
+    " was_active INTEGER NOT NULL DEFAULT 0,"
     " at REAL NOT NULL,"
     " PRIMARY KEY (tenant, namespace_epoch, card_key))",
 )
@@ -598,29 +622,37 @@ class GuardConsentStore:
                 _NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS,
                 _NAMESPACE_SCHEMA_WITHOUT_OPTIONAL,
             ):
-                conn.execute("BEGIN IMMEDIATE")
-                # Re-read under the write lock: another lop process may have
-                # initialized or upgraded the file while we waited (L2b R2-1).
-                before = version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version == 0 and not existed:
-                    for statement in _DDL:
-                        conn.execute(statement)
-                    version = GUARD_CONSENT_SCHEMA_VERSION
-                elif version == 1:
-                    conn.execute("ALTER TABLE prompts ADD COLUMN claim TEXT")
-                    version = GUARD_CONSENT_SCHEMA_VERSION
-                elif version == _NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS:
-                    conn.execute(_BOUND_STOP_DDL)
-                    for statement in _OPTIONAL_DDL:
-                        conn.execute(statement)
-                    version = _NAMESPACE_SCHEMA_VERSION
-                elif version == _NAMESPACE_SCHEMA_WITHOUT_OPTIONAL:
-                    for statement in _OPTIONAL_DDL:
-                        conn.execute(statement)
-                    version = _NAMESPACE_SCHEMA_VERSION
-                if version != before:
-                    conn.execute(f"PRAGMA user_version = {version}")
-                conn.execute("COMMIT")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    # Re-read under the write lock: another lop process may have
+                    # initialized or upgraded the file while we waited (L2b R2-1).
+                    before = version = conn.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 0 and not existed:
+                        for statement in _DDL:
+                            conn.execute(statement)
+                        version = GUARD_CONSENT_SCHEMA_VERSION
+                    elif version == 1:
+                        conn.execute("ALTER TABLE prompts ADD COLUMN claim TEXT")
+                        version = GUARD_CONSENT_SCHEMA_VERSION
+                    elif version == _NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS:
+                        conn.execute(_BOUND_STOP_DDL)
+                        for statement in _OPTIONAL_DDL:
+                            conn.execute(statement)
+                        version = _NAMESPACE_SCHEMA_VERSION
+                    elif version == _NAMESPACE_SCHEMA_WITHOUT_OPTIONAL:
+                        for statement in _OPTIONAL_DDL:
+                            conn.execute(statement)
+                        version = _NAMESPACE_SCHEMA_VERSION
+                    if version != before:
+                        conn.execute(f"PRAGMA user_version = {version}")
+                    conn.execute("COMMIT")
+                except sqlite3.DatabaseError as exc:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise GuardConsentRefused(
+                        "consent_store_damaged",
+                        "the Guard consent store could not be migrated",
+                    ) from exc
             if version not in (GUARD_CONSENT_SCHEMA_VERSION, _NAMESPACE_SCHEMA_VERSION):
                 raise GuardConsentRefused(
                     "consent_store_damaged",
@@ -1182,6 +1214,7 @@ class GuardConsentHost:
             conn.close()
         if found is None:
             return
+        self._strip_all_local_work_safety(self._config_dir)
         store = self._key_store or install_key.default_store(self._config_dir)
         try:
             store.delete(str(found["install_id"]))
@@ -2234,9 +2267,10 @@ class GuardConsentHost:
         finally:
             conn.close()
         self._settle_mirror(row)
+        self._strip_local_work_safety(self._config_dir, row.tenant)
 
     def retry_pending_revokes(self) -> None:
-        """Re-send revokes a previous call could not deliver. Never raises."""
+        """Re-send revokes and optional withdrawals a previous call could not deliver."""
 
         if not self._store.exists():
             return
@@ -2273,11 +2307,30 @@ class GuardConsentHost:
                     self._send_revoke(tenant, self._revoke_name(tenant), self._clock(), bound=bound)
             except Exception:  # noqa: BLE001
                 logger.debug("guard revoke retry failed")
+        self.retry_pending_optional_withdrawals()
 
     # -- optional capabilities (C4 RFC 433f0efb §2: work_safety_signals) ------
 
     @staticmethod
-    def _optional_card_from_row(row: sqlite3.Row) -> OptionalCardDescriptor:
+    def _load_scopes_json(raw: Any) -> tuple[str, ...]:
+        """Parse a stored JSON scope array, raising ``consent_store_damaged`` on corruption."""
+
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            raise GuardConsentRefused(
+                "consent_store_damaged",
+                "the Guard consent store contains corrupt scope data",
+            ) from exc
+        if not isinstance(parsed, list) or any(not isinstance(s, str) for s in parsed):
+            raise GuardConsentRefused(
+                "consent_store_damaged",
+                "the Guard consent store contains corrupt scope data",
+            )
+        return tuple(parsed)
+
+    @classmethod
+    def _optional_card_from_row(cls, row: sqlite3.Row) -> OptionalCardDescriptor:
         return OptionalCardDescriptor(
             card_key=str(row["card_key"]),
             kind=str(row["kind"]),
@@ -2285,12 +2338,115 @@ class GuardConsentHost:
             tenant=str(row["tenant"]),
             collection_rev=int(row["collection_rev"]),
             revocation_gen=int(row["revocation_gen"]),
-            scopes=tuple(json.loads(row["scopes"])),
+            scopes=cls._load_scopes_json(row["scopes"]),
             rendered_terms_digest=str(row["rendered_terms_digest"]),
             era=str(row["era"] or ""),
             base_gen=int(row["base_gen"] or 0),
             namespace_epoch=int(row["namespace_epoch"]),
         )
+
+    @classmethod
+    def _held_local_scopes(
+        cls,
+        conn: sqlite3.Connection,
+        tenant: str,
+        epoch: int,
+        *,
+        require_live: bool = True,
+    ) -> tuple[set[str], bool]:
+        """Return ``(held_scopes, has_base_row)`` from local ``consents`` + active grants."""
+
+        base = conn.execute(
+            "SELECT scopes, state FROM consents WHERE tenant = ?", (tenant,)
+        ).fetchone()
+        if base is None:
+            return set(), False
+        if require_live and base["state"] != "live":
+            return set(), False
+        held = set(cls._load_scopes_json(base["scopes"]))
+        # Include other locally held optional scopes so an add-one or remove-only
+        # check stays accurate alongside peer optional capabilities.
+        for grow in conn.execute(
+            "SELECT grant_key FROM guard_active_grants" " WHERE tenant = ? AND namespace_epoch = ?",
+            (tenant, epoch),
+        ).fetchall():
+            opt_scope = _OPTIONAL_GRANT_KEY_TO_SCOPE.get(str(grow["grant_key"]))
+            if opt_scope is not None:
+                held.add(opt_scope)
+        return held, True
+
+    @classmethod
+    def _validate_optional_offer_against_local(
+        cls,
+        conn: sqlite3.Connection,
+        tenant: str,
+        epoch: int,
+        card: OptionalCardDescriptor,
+    ) -> bool:
+        """Enforce strict add-one delta + canonical digest against local held scopes (S-2)."""
+
+        held, has_live = cls._held_local_scopes(conn, tenant, epoch, require_live=True)
+        if not has_live or "trace_detail" not in held:
+            return False
+        if not card.era or card.base_gen < 1:
+            return False
+        expected_scopes = tuple(sorted((held - {card.item}) | {card.item}))
+        if card.scopes != expected_scopes:
+            return False
+        if card.item == SCOPE_WORK_SAFETY:
+            expected_digest = optional_terms_digest_work_safety(
+                card.tenant, card.collection_rev, card.scopes, card.base_gen, card.era
+            )
+            if card.rendered_terms_digest != expected_digest:
+                return False
+        return True
+
+    @classmethod
+    def _validate_optional_withdrawal_against_local(
+        cls,
+        conn: sqlite3.Connection,
+        tenant: str,
+        epoch: int,
+        card: OptionalCardDescriptor,
+        *,
+        had_active_grant: bool,
+    ) -> bool:
+        """Enforce strict remove-only subset + non-forged digest on withdrawal (S-2)."""
+
+        if not card.era or card.item in card.scopes:
+            return False
+        held, has_base = cls._held_local_scopes(conn, tenant, epoch, require_live=False)
+        if not has_base:
+            return False
+        allowed_remaining = held - {card.item}
+        if not set(card.scopes) <= allowed_remaining:
+            return False
+        # Never sign any stored base-prompt TermsDigest through the withdrawal path.
+        prompt_digests = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT terms_digest FROM prompts WHERE tenant = ?", (tenant,)
+            ).fetchall()
+        }
+        if card.rendered_terms_digest in prompt_digests:
+            return False
+        if card.item == SCOPE_WORK_SAFETY:
+            offer_like = optional_terms_digest_work_safety(
+                card.tenant,
+                card.collection_rev,
+                sorted(set(card.scopes) | {card.item}),
+                max(card.base_gen, 1),
+                card.era,
+            )
+            if card.rendered_terms_digest == offer_like:
+                return False
+            if had_active_grant:
+                expected_withdraw = optional_withdraw_digest_work_safety(
+                    card.tenant, card.collection_rev, card.era
+                )
+                if card.rendered_terms_digest != expected_withdraw:
+                    return False
+        return True
 
     @staticmethod
     def _strip_local_work_safety(config_dir: Path, tenant: str) -> None:
@@ -2312,6 +2468,25 @@ class GuardConsentHost:
                 discard_approval_trackers_for_org(config_dir, tenant)
         except Exception:  # noqa: BLE001 -- local consent update is already committed
             logger.debug("could not strip local work_safety state for %s", tenant, exc_info=True)
+
+    @staticmethod
+    def _strip_all_local_work_safety(config_dir: Path) -> None:
+        """Strip queued ``work_safety_v1`` and clear trackers for every tenant (device revoke)."""
+
+        try:
+            from local_operator.guard.v2_queue import GuardV2Queue
+            from local_operator.guard.work_runtime import discard_all_approval_trackers
+            from local_operator.guard.work_scope import handoff_lock
+
+            v2_queue = GuardV2Queue(config_dir)
+            if v2_queue.exists():
+                with handoff_lock(config_dir):
+                    v2_queue.strip_all_work_safety()
+                    discard_all_approval_trackers(config_dir)
+            else:
+                discard_all_approval_trackers(config_dir)
+        except Exception:  # noqa: BLE001 -- local consent update is already committed
+            logger.debug("could not strip all local work_safety state", exc_info=True)
 
     def sync_optional_status(
         self,
@@ -2370,6 +2545,17 @@ class GuardConsentHost:
                     if type(gen) is str and _OPTIONAL_GRANT_GEN_RE.fullmatch(gen) is not None:
                         parsed_grants[grant_key] = gen
 
+        has_safety_withdrawal = any(
+            c.card_key == OFFER_WORK_SAFETY_V1 and c.kind == "withdrawal" for c in parsed_cards
+        )
+        known_status = answer.get("status") in (
+            "sharing",
+            "consent_required",
+            "org_off",
+            "entitlement_lapsed",
+            "membership_ended",
+        )
+
         lost_or_rotated_safety = False
         conn = self._store.connect()
         try:
@@ -2378,6 +2564,33 @@ class GuardConsentHost:
             if state != _NamespaceState(namespace_epoch, False):
                 conn.execute("ROLLBACK")
                 return
+            declined_row = conn.execute(
+                "SELECT state, was_active FROM guard_optional_declined"
+                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                (tenant, namespace_epoch, OFFER_WORK_SAFETY_V1),
+            ).fetchone()
+            local_declined_state = str(declined_row["state"]) if declined_row is not None else ""
+
+            # Fence (S-3 / BLOCKER-1): while a local withdrawal is pending or completed,
+            # NEVER allow status sync to re-activate guard_work_safety_v1 locally.
+            if local_declined_state in ("withdraw_pending", "withdrawn"):
+                if local_declined_state == "withdraw_pending":
+                    if OFFER_WORK_SAFETY_V1 in parsed_grants:
+                        # Remember that server still sees an active grant for digest check.
+                        conn.execute(
+                            "UPDATE guard_optional_declined SET was_active = 1"
+                            " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                            (tenant, namespace_epoch, OFFER_WORK_SAFETY_V1),
+                        )
+                    elif known_status and not has_safety_withdrawal:
+                        # Server confirms neither active grant nor withdrawal card remains.
+                        conn.execute(
+                            "UPDATE guard_optional_declined SET state = 'withdrawn', at = ?"
+                            " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                            (now, tenant, namespace_epoch, OFFER_WORK_SAFETY_V1),
+                        )
+                parsed_grants.pop(OFFER_WORK_SAFETY_V1, None)
+
             prior_row = conn.execute(
                 "SELECT grant_gen FROM guard_active_grants"
                 " WHERE tenant = ? AND namespace_epoch = ? AND grant_key = ?",
@@ -2453,7 +2666,7 @@ class GuardConsentHost:
             ).fetchone()
             if base is None or base["state"] != "live":
                 return None
-            if "trace_detail" not in set(json.loads(base["scopes"])):
+            if "trace_detail" not in set(self._load_scopes_json(base["scopes"])):
                 return None
             # Already actively held -> no offer card needed.
             active = conn.execute(
@@ -2471,13 +2684,15 @@ class GuardConsentHost:
             if found is None:
                 return None
             card = self._optional_card_from_row(found)
+            if not self._validate_optional_offer_against_local(conn, tenant, state.epoch, card):
+                return None
             declined = conn.execute(
                 "SELECT era, terms_digest, state FROM guard_optional_declined"
                 " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
                 (tenant, state.epoch, card_key),
             ).fetchone()
             if declined is not None:
-                if declined["state"] == "withdrawn":
+                if declined["state"] in ("withdrawn", "withdraw_pending"):
                     return None
                 if (
                     str(declined["era"] or "") == card.era
@@ -2511,6 +2726,26 @@ class GuardConsentHost:
         finally:
             conn.close()
 
+    def optional_withdraw_pending(self, tenant: str, card_key: str = OFFER_WORK_SAFETY_V1) -> bool:
+        """True when a local optional withdrawal is committed and awaiting server delivery."""
+
+        if not self._store.exists():
+            return False
+        conn = self._store.connect()
+        try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state is None or state.pending:
+                return False
+            row = conn.execute(
+                "SELECT state FROM guard_optional_declined"
+                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                (tenant, state.epoch, card_key),
+            ).fetchone()
+            return row is not None and str(row["state"]) == "withdraw_pending"
+        finally:
+            conn.close()
+
     def active_optional_grant(
         self,
         tenant: str,
@@ -2535,7 +2770,17 @@ class GuardConsentHost:
             ).fetchone()
             if base is None or base["state"] != "live":
                 return None
-            if "trace_detail" not in set(json.loads(base["scopes"])):
+            if "trace_detail" not in set(self._load_scopes_json(base["scopes"])):
+                return None
+            declined = conn.execute(
+                "SELECT state FROM guard_optional_declined"
+                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                (tenant, state.epoch, card_key),
+            ).fetchone()
+            if declined is not None and str(declined["state"]) in (
+                "withdraw_pending",
+                "withdrawn",
+            ):
                 return None
             row = conn.execute(
                 "SELECT grant_gen FROM guard_active_grants"
@@ -2562,6 +2807,18 @@ class GuardConsentHost:
             if state is None or state.pending:
                 conn.execute("ROLLBACK")
                 return False
+            # Never downgrade an in-flight or completed withdrawal to a soft decline.
+            existing = conn.execute(
+                "SELECT state FROM guard_optional_declined"
+                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                (tenant, state.epoch, card_key),
+            ).fetchone()
+            if existing is not None and str(existing["state"]) in (
+                "withdraw_pending",
+                "withdrawn",
+            ):
+                conn.execute("COMMIT")
+                return True
             found = conn.execute(
                 "SELECT era, rendered_terms_digest FROM guard_optional_cards"
                 " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ? AND kind = 'offer'",
@@ -2571,8 +2828,8 @@ class GuardConsentHost:
             terms = str(found["rendered_terms_digest"] or "") if found is not None else ""
             conn.execute(
                 "INSERT OR REPLACE INTO guard_optional_declined"
-                " (tenant, namespace_epoch, card_key, era, terms_digest, state, at)"
-                " VALUES (?, ?, ?, ?, ?, 'declined', ?)",
+                " (tenant, namespace_epoch, card_key, era, terms_digest, state, was_active, at)"
+                " VALUES (?, ?, ?, ?, ?, 'declined', 0, ?)",
                 (tenant, state.epoch, card_key, era, terms, now),
             )
             conn.execute("COMMIT")
@@ -2584,19 +2841,21 @@ class GuardConsentHost:
         finally:
             conn.close()
 
-    def refresh_optional_status(self, tenant: str) -> bool:
+    def refresh_optional_status(
+        self, tenant: str, *, transport: GuardTransport | None = None
+    ) -> bool:
         """Refetch ``GET /v1/guard/status?offers=...`` and sync optional cards/grants."""
 
-        transport = self._resolve_transport()
-        if transport is None:
+        client = transport or self._resolve_transport()
+        if client is None:
             return False
         install_id = self.install_id() if self._store.exists() else None
         try:
             answer = _call_guard_status(
-                transport,
+                client,
                 tenant,
                 install_id=install_id,
-                offers=SUPPORTED_OPTIONAL_OFFERS,
+                offers=SUPPORTED_OPTIONAL_OFFERS if install_id else None,
             )
         except Exception:  # noqa: BLE001 -- best-effort status refresh
             return False
@@ -2611,6 +2870,45 @@ class GuardConsentHost:
         self.sync_optional_status(tenant, answer, namespace_epoch=admission.epoch)
         return True
 
+    def invalidate_stale_optional_grant(
+        self,
+        tenant: str,
+        *,
+        rejected_grant_gens: Iterable[str] = (),
+        transport: GuardTransport | None = None,
+        card_key: str = OFFER_WORK_SAFETY_V1,
+    ) -> None:
+        """Clear a server-rejected ``work_safety_v1`` witness and strip pending traces (S-6)."""
+
+        refreshed = self.refresh_optional_status(tenant, transport=transport)
+        rejected = {str(g) for g in rejected_grant_gens if isinstance(g, str) and g}
+        if self._store.exists():
+            conn = self._store.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                state = self._store._namespace(conn)
+                if state is not None and not state.pending:
+                    row = conn.execute(
+                        "SELECT grant_gen FROM guard_active_grants"
+                        " WHERE tenant = ? AND namespace_epoch = ? AND grant_key = ?",
+                        (tenant, state.epoch, card_key),
+                    ).fetchone()
+                    live_gen = str(row["grant_gen"]) if row is not None else None
+                    if not refreshed or (live_gen is not None and live_gen in rejected):
+                        conn.execute(
+                            "DELETE FROM guard_active_grants"
+                            " WHERE tenant = ? AND namespace_epoch = ? AND grant_key = ?",
+                            (tenant, state.epoch, card_key),
+                        )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        self._strip_local_work_safety(self._config_dir, tenant)
+
     def accept_optional(
         self,
         tenant: str,
@@ -2624,9 +2922,10 @@ class GuardConsentHost:
         """Sign and send an add-one optional grant (e.g. ``work_safety_signals``).
 
         Enforces :func:`admit_increasing` (host/operator only, never model-driven),
-        binds exact server ``rendered_terms_digest``, sorted ``scopes``, and clean
-        ``namespace_epoch`` (NO ``enroll``), then refetches ``GET /v1/guard/status``
-        so the live ``grant_gen`` witness and withdrawal descriptor land immediately.
+        strict add-one scope delta + canonical digest (S-2), revoke-wins
+        concurrency fencing (S-7), and clean ``namespace_epoch`` (NO ``enroll``),
+        then refetches ``GET /v1/guard/status`` so the live ``grant_gen`` witness
+        and withdrawal descriptor land immediately.
         """
 
         from local_operator.guard import install_key
@@ -2638,7 +2937,50 @@ class GuardConsentHost:
         if not admit_increasing(capability=capability, signature=signature):
             self._record_refusal(tenant, 0, source, "guard_answer_not_admitted")
             return AcceptOutcome("refused", "guard_answer_not_admitted")
-        card = self.optional_offer(tenant, card_key)
+
+        # Validate offer atomically against local held scopes & digest BEFORE signing (S-2).
+        started_at = self._clock()
+        card: OptionalCardDescriptor | None = None
+        if not self._store.exists():
+            return AcceptOutcome("refused", "guard_optional_offer_unavailable")
+        conn = self._store.connect()
+        try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state is None or state.pending:
+                return AcceptOutcome("refused", "guard_optional_offer_unavailable")
+            found = conn.execute(
+                "SELECT * FROM guard_optional_cards"
+                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ? AND kind = 'offer'",
+                (tenant, state.epoch, card_key),
+            ).fetchone()
+            if found is None:
+                return AcceptOutcome("refused", "guard_optional_offer_unavailable")
+            candidate = self._optional_card_from_row(found)
+            if not self._validate_optional_offer_against_local(
+                conn, tenant, state.epoch, candidate
+            ):
+                return AcceptOutcome("refused", "guard_optional_scope_mismatch")
+            declined = conn.execute(
+                "SELECT era, terms_digest, state FROM guard_optional_declined"
+                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                (tenant, state.epoch, card_key),
+            ).fetchone()
+            if declined is not None and str(declined["state"]) in (
+                "withdraw_pending",
+                "withdrawn",
+            ):
+                return AcceptOutcome("refused", "guard_optional_offer_unavailable")
+            if (
+                declined is not None
+                and str(declined["era"] or "") == candidate.era
+                and str(declined["terms_digest"] or "") == candidate.rendered_terms_digest
+            ):
+                return AcceptOutcome("refused", "guard_optional_offer_unavailable")
+            card = candidate
+        finally:
+            conn.close()
+
         if card is None or card.namespace_epoch is None:
             return AcceptOutcome("refused", "guard_optional_offer_unavailable")
         if expected_digest is not None and expected_digest not in (
@@ -2691,10 +3033,14 @@ class GuardConsentHost:
             if code in _STALE_REVOCATION_CODES:
                 self.observe_console_revoke(tenant, namespace_epoch=card.namespace_epoch)
                 return AcceptOutcome("revoked_first", code)
+            if code == "guard_offer_stale":
+                self.refresh_optional_status(tenant)
             return AcceptOutcome("failed", code)
 
-        # Clear the consumed offer and any prior decline before refetching live
-        # status to receive the new ``active_grants["guard_work_safety_v1"].grant_gen``.
+        # Revoke-wins concurrency fence (S-7): verify neither a base revoke nor
+        # an optional withdraw/decline landed while the HTTP grant was in flight.
+        raced_with_optional_stop = False
+        raced_with_base_revoke = False
         conn = self._store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -2702,17 +3048,56 @@ class GuardConsentHost:
             if state != _NamespaceState(card.namespace_epoch, False):
                 conn.execute("ROLLBACK")
                 return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
-            conn.execute(
-                "DELETE FROM guard_optional_cards"
-                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ? AND kind = 'offer'",
-                (tenant, card.namespace_epoch, card_key),
-            )
-            conn.execute(
-                "DELETE FROM guard_optional_declined"
-                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
-                (tenant, card.namespace_epoch, card_key),
-            )
-            conn.execute("COMMIT")
+            base_row = conn.execute(
+                "SELECT state FROM consents WHERE tenant = ?", (tenant,)
+            ).fetchone()
+            sticky_row = conn.execute(
+                "SELECT state FROM sticky WHERE tenant = ?", (tenant,)
+            ).fetchone()
+            if base_row is None or base_row["state"] != "live" or sticky_row is not None:
+                raced_with_base_revoke = True
+                conn.execute(
+                    "DELETE FROM guard_active_grants"
+                    " WHERE tenant = ? AND namespace_epoch = ? AND grant_key = ?",
+                    (tenant, card.namespace_epoch, card_key),
+                )
+                conn.execute("COMMIT")
+            else:
+                dec_row = conn.execute(
+                    "SELECT state, at FROM guard_optional_declined"
+                    " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                    (tenant, card.namespace_epoch, card_key),
+                ).fetchone()
+                if dec_row is not None and (
+                    str(dec_row["state"]) in ("withdraw_pending", "withdrawn")
+                    or float(dec_row["at"] or 0.0) >= started_at
+                ):
+                    raced_with_optional_stop = True
+                    conn.execute(
+                        "DELETE FROM guard_active_grants"
+                        " WHERE tenant = ? AND namespace_epoch = ? AND grant_key = ?",
+                        (tenant, card.namespace_epoch, card_key),
+                    )
+                    conn.execute(
+                        "UPDATE guard_optional_declined"
+                        " SET state = 'withdraw_pending', was_active = 1"
+                        " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                        (tenant, card.namespace_epoch, card_key),
+                    )
+                    conn.execute("COMMIT")
+                else:
+                    conn.execute(
+                        "DELETE FROM guard_optional_cards"
+                        " WHERE tenant = ? AND namespace_epoch = ?"
+                        " AND card_key = ? AND kind = 'offer'",
+                        (tenant, card.namespace_epoch, card_key),
+                    )
+                    conn.execute(
+                        "DELETE FROM guard_optional_declined"
+                        " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                        (tenant, card.namespace_epoch, card_key),
+                    )
+                    conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -2720,16 +3105,28 @@ class GuardConsentHost:
         finally:
             conn.close()
 
+        if raced_with_base_revoke:
+            self._strip_local_work_safety(self._config_dir, tenant)
+            return AcceptOutcome("revoked_first", "guard_revoked_locally")
+        if raced_with_optional_stop:
+            self._strip_local_work_safety(self._config_dir, tenant)
+            # Undo the raced server grant immediately via withdraw_optional.
+            self.withdraw_optional(tenant, item, _retry=True)
+            return AcceptOutcome("revoked_first", "guard_revoked_locally")
+
         self.refresh_optional_status(tenant)
         return AcceptOutcome("granted")
 
-    def withdraw_optional(self, tenant: str, item: str) -> AcceptOutcome:
+    def withdraw_optional(self, tenant: str, item: str, *, _retry: bool = False) -> AcceptOutcome:
         """Stop sharing one optional item (remove-only, always allowed).
 
-        Commits the local stop FIRST (clearing ``grant_gen``, clearing in-memory
-        approval trackers, and stripping ``work_safety_v1`` from pending queued
-        traces while preserving base traces), then sends the signed remove-only
-        withdrawal envelope carrying ``withdraw-work-safety-v1`` digest.
+        Commits durable local stop FIRST (clearing ``grant_gen``, marking
+        ``withdraw_pending``, clearing in-memory approval trackers, and stripping
+        ``work_safety_v1`` from pending queued traces while preserving base traces),
+        then sends the signed remove-only withdrawal envelope carrying
+        ``withdraw-work-safety-v1`` digest. Offline/failed calls stay
+        ``withdraw_pending`` and replay on reconnect via
+        :meth:`retry_pending_optional_withdrawals`.
         """
 
         from local_operator.guard import install_key
@@ -2742,6 +3139,7 @@ class GuardConsentHost:
 
         now = self._clock()
         withdrawal: OptionalCardDescriptor | None = None
+        had_active_grant = False
         epoch: int | None = None
         conn = self._store.connect()
         try:
@@ -2751,6 +3149,19 @@ class GuardConsentHost:
                 conn.execute("ROLLBACK")
                 return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
             epoch = state.epoch
+            active_row = conn.execute(
+                "SELECT 1 FROM guard_active_grants"
+                " WHERE tenant = ? AND namespace_epoch = ? AND grant_key = ?",
+                (tenant, epoch, card_key),
+            ).fetchone()
+            prior_dec = conn.execute(
+                "SELECT was_active FROM guard_optional_declined"
+                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                (tenant, epoch, card_key),
+            ).fetchone()
+            had_active_grant = active_row is not None or (
+                prior_dec is not None and bool(prior_dec["was_active"])
+            )
             found = conn.execute(
                 "SELECT * FROM guard_optional_cards"
                 " WHERE tenant = ? AND namespace_epoch = ?"
@@ -2759,8 +3170,9 @@ class GuardConsentHost:
             ).fetchone()
             if found is not None:
                 withdrawal = self._optional_card_from_row(found)
-            # Local stop FIRST: clear active grant_gen and mark withdrawn so no
-            # new work_safety_v1 observations or uploads can happen even offline.
+            # Local stop FIRST (S-3 / BLOCKER-1): clear active grant_gen and persist
+            # durable withdraw_pending so no new work_safety_v1 observations, status
+            # re-activations, or uploads can happen even while offline.
             conn.execute(
                 "DELETE FROM guard_active_grants"
                 " WHERE tenant = ? AND namespace_epoch = ? AND grant_key = ?",
@@ -2768,14 +3180,15 @@ class GuardConsentHost:
             )
             conn.execute(
                 "INSERT OR REPLACE INTO guard_optional_declined"
-                " (tenant, namespace_epoch, card_key, era, terms_digest, state, at)"
-                " VALUES (?, ?, ?, ?, ?, 'withdrawn', ?)",
+                " (tenant, namespace_epoch, card_key, era, terms_digest, state, was_active, at)"
+                " VALUES (?, ?, ?, ?, ?, 'withdraw_pending', ?, ?)",
                 (
                     tenant,
                     epoch,
                     card_key,
                     withdrawal.era if withdrawal is not None else "",
                     withdrawal.rendered_terms_digest if withdrawal is not None else "",
+                    1 if had_active_grant else 0,
                     now,
                 ),
             )
@@ -2791,12 +3204,44 @@ class GuardConsentHost:
         # OUTSIDE the SQLite transaction (S-5 lock order).
         self._strip_local_work_safety(self._config_dir, tenant)
 
+        if _retry or withdrawal is None:
+            # Refresh status to fetch a fresh server withdrawal descriptor (or
+            # detect that the server already removed the grant, e.g. from Console).
+            refreshed = self.refresh_optional_status(tenant)
+            if not refreshed and withdrawal is None:
+                return AcceptOutcome("failed", "guard_withdraw_pending")
+            if refreshed:
+                withdrawal = self.optional_withdrawal(tenant, card_key)
+                if withdrawal is None:
+                    # If status refresh proved the server no longer holds the grant,
+                    # sync_optional_status already promoted withdraw_pending -> withdrawn.
+                    if not self.optional_withdraw_pending(tenant, card_key):
+                        return AcceptOutcome("revoked")
+                    return AcceptOutcome("failed", "guard_withdraw_pending")
         if withdrawal is None:
-            # Try one status refresh to obtain a server withdrawal descriptor.
-            self.refresh_optional_status(tenant)
-            withdrawal = self.optional_withdrawal(tenant, card_key)
-        if withdrawal is None:
-            return AcceptOutcome("revoked")
+            return AcceptOutcome("failed", "guard_withdraw_pending")
+
+        # Validate withdrawal descriptor strictly against local held scopes & digest (S-2).
+        conn = self._store.connect()
+        try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state != _NamespaceState(epoch, False):
+                return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
+            prior_dec = conn.execute(
+                "SELECT was_active FROM guard_optional_declined"
+                " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                (tenant, epoch, card_key),
+            ).fetchone()
+            effective_active = had_active_grant or (
+                prior_dec is not None and bool(prior_dec["was_active"])
+            )
+            if not self._validate_optional_withdrawal_against_local(
+                conn, tenant, epoch, withdrawal, had_active_grant=effective_active
+            ):
+                return AcceptOutcome("failed", "guard_optional_card_invalid")
+        finally:
+            conn.close()
 
         install_id = self.enrolled_install_id()
         if not install_id:
@@ -2834,6 +3279,10 @@ class GuardConsentHost:
             transport.guard_grant(envelope)
         except Exception as exc:  # noqa: BLE001
             code = str(getattr(exc, "code", "") or "guard_withdraw_failed")
+            if code == "guard_device_revoked":
+                self.observe_device_revoked(namespace_epoch=epoch)
+            elif code in _STALE_REVOCATION_CODES:
+                self.observe_console_revoke(tenant, namespace_epoch=epoch)
             return AcceptOutcome("failed", code)
 
         conn = self._store.connect()
@@ -2846,11 +3295,54 @@ class GuardConsentHost:
                     " AND card_key = ? AND kind = 'withdrawal'",
                     (tenant, epoch, card_key),
                 )
+                conn.execute(
+                    "UPDATE guard_optional_declined"
+                    " SET state = 'withdrawn', was_active = 0, at = ?"
+                    " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
+                    (self._clock(), tenant, epoch, card_key),
+                )
             conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         finally:
             conn.close()
         self.refresh_optional_status(tenant)
         return AcceptOutcome("revoked")
+
+    def retry_pending_optional_withdrawals(self) -> None:
+        """Re-send any offline/pending optional withdrawals once connectivity returns."""
+
+        if not self._store.exists():
+            return
+        pending: list[tuple[str, str]] = []
+        try:
+            conn = self._store.connect()
+            try:
+                conn.execute("BEGIN")
+                state = self._store._namespace(conn)
+                if state is None or state.pending:
+                    return
+                rows = conn.execute(
+                    "SELECT tenant, card_key FROM guard_optional_declined"
+                    " WHERE namespace_epoch = ? AND state = 'withdraw_pending'",
+                    (state.epoch,),
+                ).fetchall()
+                pending = [(str(r["tenant"]), str(r["card_key"])) for r in rows]
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            logger.debug("guard optional withdrawal retry could not read pending rows")
+            return
+        for tenant, card_key in pending:
+            item = _OPTIONAL_KEY_TO_ITEM.get(card_key)
+            if item is None:
+                continue
+            try:
+                self.withdraw_optional(tenant, item, _retry=True)
+            except Exception:  # noqa: BLE001
+                logger.debug("guard optional withdrawal retry failed for %s", tenant)
 
     # -- the desktop approvals mirror -----------------------------------------
 

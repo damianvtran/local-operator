@@ -213,14 +213,19 @@ _MERGE_ASK_RE: Final = re.compile(
 )
 _DEPLOY_ASK_RE: Final = re.compile(
     r"(?i)\b("
-    r"(?:deploy|release|promote|roll\s*out|publish|ship)\s+(?:to\s+)?"
-    r"(?:prod|production|qa|staging|live|pypi|eks|cluster)?|"
-    r"ready\s+to\s+(?:deploy|release|promote|ship|publish)|"
-    r"approve\s+(?:the\s+)?(?:deploy|deployment|release|promotion|rollout)|"
-    r"should\s+i\s+(?:deploy|release|promote|ship|publish)|"
-    r"ok(?:ay)?\s+to\s+(?:deploy|release|promote|ship)|"
-    r"deploy-prod\.yml|argocd\s+sync"
-    r")\b"
+    r"(?:ready|ok(?:ay)?|good|safe|cleared)\s+to\s+"
+    r"(?:deploy|release|promote|roll\s*out|publish|ship)\b|"
+    r"(?:approve|confirm)\s+(?:the\s+|this\s+)?"
+    r"(?:deploy|deployment|release|promotion|rollout)\b|"
+    r"(?:should|shall|may|can)\s+i\s+"
+    r"(?:deploy|release|promote|roll\s*out|publish|ship)\b|"
+    r"(?:want\s+me\s+to|go\s+ahead\s+and|proceed\s+(?:with|to))\s+"
+    r"(?:the\s+)?(?:deploy|deployment|release|promote|roll\s*out|publish|ship)\b|"
+    r"(?:deploy|promote|roll\s*out|ship|publish)\s+"
+    r"(?:this|it|now|changes?\s+)?to\s+(?:prod|production|qa|staging|live|pypi|eks|cluster)\b|"
+    r"(?:run|trigger|dispatch)\s+(?:the\s+)?(?:deploy-prod\.yml|deploy\s+workflow|argocd\s+sync)\b|"
+    r"gh\s+workflow\s+run\s+deploy-prod\.yml"
+    r")"
 )
 _CONTINUE_ASK_RE: Final = re.compile(
     r"(?i)\b("
@@ -466,6 +471,34 @@ def _extract_deploy_milestone_id(text: str) -> str | None:
     if "deploy-prod.yml" in lower:
         return "deploy:deploy-prod.yml"
     return None
+
+
+def _coarse_milestone_aliases(kind: str, local_milestone_id: str) -> tuple[str, ...]:
+    """Return coarse ask-side aliases that a canonical settled milestone supersedes."""
+
+    if kind == KIND_MERGE and local_milestone_id.startswith("pr:"):
+        body = local_milestone_id[3:]
+        if "#" in body:
+            repo, num = body.rsplit("#", 1)
+            if repo and num:
+                return (f"pr:#{num}",)
+    elif kind == KIND_DEPLOY and local_milestone_id.startswith("deploy:"):
+        parts = local_milestone_id.split(":")
+        # Canonical format: deploy:<workflow>:<repo>:<service>:<tag>
+        if len(parts) >= 3 and parts[1]:
+            aliases = [f"deploy:{parts[1]}"]
+            if parts[2]:
+                aliases.append(f"deploy:{parts[1]}:{parts[2]}")
+            return tuple(aliases)
+    return ()
+
+
+def _is_coarse_milestone_id(kind: str, local_milestone_id: str) -> bool:
+    if kind == KIND_MERGE:
+        return local_milestone_id.startswith("pr:#")
+    if kind == KIND_DEPLOY:
+        return local_milestone_id.startswith("deploy:") and local_milestone_id.count(":") == 1
+    return False
 
 
 def classify_ask_questions(
@@ -1033,6 +1066,7 @@ class ApprovalSessionTracker:
         self._opportunities: dict[str, set[str]] = {k: set() for k in APPROVAL_KINDS}
         self._conflicts: dict[str, set[str]] = {k: set() for k in APPROVAL_KINDS}
         self._pending_unkeyed_conflicts: dict[str, list[str]] = {k: [] for k in APPROVAL_KINDS}
+        self._pending_coarse_keys: dict[str, dict[str, str]] = {k: {} for k in APPROVAL_KINDS}
         self._conflict_intervals_ns: dict[str, list[tuple[int, int]]] = {
             k: [] for k in APPROVAL_KINDS
         }
@@ -1059,6 +1093,7 @@ class ApprovalSessionTracker:
             self._opportunities[kind].clear()
             self._conflicts[kind].clear()
             self._pending_unkeyed_conflicts[kind].clear()
+            self._pending_coarse_keys[kind].clear()
             self._conflict_intervals_ns[kind].clear()
         for key in BREAKDOWN_KEYS:
             self._breakdown[key] = 0
@@ -1167,6 +1202,9 @@ class ApprovalSessionTracker:
         )
         self._has_observation = True
         self._increment_breakdown(classification.breakdown_key)
+        if outcome not in ("answered", "declined", "dismissed"):
+            # Cancelled, errored, or interrupted waits are censored (RFC §4.1).
+            self._censored = True
 
         kind = classification.milestone_kind
         if kind is None or not policy.allows_autonomous(kind):
@@ -1175,7 +1213,18 @@ class ApprovalSessionTracker:
         # Task-local dedup: repeated asks at one milestone raise breakdown, never
         # inflating conflicts or opportunities beyond 1 for that milestone.
         if classification.local_milestone_id is not None:
-            dedup_key = self._hash_key(kind, classification.local_milestone_id)
+            local_id = classification.local_milestone_id
+            dedup_key = self._hash_key(kind, local_id)
+            # If an earlier coarse ask (e.g. pr:#42) is now refined to a canonical
+            # id (pr:acme/app#42), promote the coarse slot instead of double-counting.
+            for alias in _coarse_milestone_aliases(kind, local_id):
+                alias_hash = self._hash_key(kind, alias)
+                prior_slot = self._pending_coarse_keys[kind].pop(alias_hash, None)
+                if prior_slot is not None:
+                    self._promote_slot(kind, prior_slot, dedup_key)
+                    break
+            if _is_coarse_milestone_id(kind, local_id):
+                self._pending_coarse_keys[kind][dedup_key] = dedup_key
         elif self._pending_unkeyed_conflicts[kind]:
             dedup_key = self._pending_unkeyed_conflicts[kind][-1]
         else:
@@ -1188,6 +1237,16 @@ class ApprovalSessionTracker:
         else:
             self._conflict_intervals_ns[kind].append((start_ns, end_ns))
         return classification
+
+    def _promote_slot(self, kind: str, old_key: str, new_key: str) -> None:
+        if old_key == new_key:
+            return
+        if old_key in self._opportunities[kind]:
+            self._opportunities[kind].discard(old_key)
+            self._opportunities[kind].add(new_key)
+        if old_key in self._conflicts[kind]:
+            self._conflicts[kind].discard(old_key)
+            self._conflicts[kind].add(new_key)
 
     def observe_milestone(
         self,
@@ -1211,15 +1270,21 @@ class ApprovalSessionTracker:
         if dedup_key in self._opportunities[kind]:
             # Already counted when paused or seen earlier in this task.
             return True
+        # Coalesce a coarse ask-side key (e.g. pr:#42 or deploy:deploy-prod.yml)
+        # with the canonical settled tool milestone so one milestone counts ONCE.
+        for alias in _coarse_milestone_aliases(kind, observation.local_milestone_id):
+            alias_hash = self._hash_key(kind, alias)
+            coarse_slot = self._pending_coarse_keys[kind].pop(alias_hash, None)
+            if coarse_slot is not None:
+                self._promote_slot(kind, coarse_slot, dedup_key)
+                self._add_opportunity(kind, dedup_key)
+                return True
         if self._pending_unkeyed_conflicts[kind]:
             # Coalesce an earlier unnumbered pause of this same kind with the
             # verified milestone completion so one milestone counts ONCE.
             slot = self._pending_unkeyed_conflicts[kind].pop(0)
-            self._opportunities[kind].discard(slot)
-            self._opportunities[kind].add(dedup_key)
-            if slot in self._conflicts[kind]:
-                self._conflicts[kind].discard(slot)
-                self._conflicts[kind].add(dedup_key)
+            self._promote_slot(kind, slot, dedup_key)
+            self._add_opportunity(kind, dedup_key)
             return True
         self._add_opportunity(kind, dedup_key)
         return True

@@ -100,6 +100,7 @@ class _OptionalFixture:
             200,
             {"result": {"tenant": TENANT, "kind": "widened"}},
         )
+        self.trace_replies: list[tuple[int, dict[str, Any]]] = []
         self.on_grant: Any = None
         self.base = ""
 
@@ -150,6 +151,18 @@ def _optional_fixture() -> Iterator[_OptionalFixture]:
                     fx.on_grant(entry["body"])
                 with fx.lock:
                     status, reply = fx.grant_reply
+                self._reply(status, reply)
+                return
+            if entry["path"] == "/v1/guard/traces":
+                with fx.lock:
+                    if fx.trace_replies:
+                        status, reply = fx.trace_replies.pop(0)
+                    else:
+                        batch_id = str((entry["body"] or {}).get("payload", {}).get("batch_id", ""))
+                        status, reply = (
+                            200,
+                            {"msg": "ok", "result": {"batch_id": batch_id, "accepted": 1}},
+                        )
                 self._reply(status, reply)
                 return
             self._reply(404, {"code": "not_found"})
@@ -1451,3 +1464,692 @@ async def test_desktop_guard_withdraw_safety_route_end_to_end(
             assert body["org"]["can_withdraw_work_safety"] is False
             assert body["org"]["state"] == "sharing"
             assert host.active_optional_grant(TENANT) is None
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 1 remediation regressions (S-2..S-8, MAJOR-1..4, T-1..T-6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_s2_confused_deputy_scope_bundling_and_widening_withdrawal_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2: refuse bundled scopes on accept & base-widening/forged digest on withdraw."""
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from local_operator.hub_org import eligibility as el
+
+    with _optional_fixture() as fx:
+        key_store = _CountingKeyStore()
+        host = _seed_live_base_consent(tmp_path, fx=fx, key_store=key_store, epoch=2)
+        fx.requests.clear()
+
+        # 1. Offer bundling admin_share or advisory_processor is refused (0 grants signed!).
+        for bundled_scope in ("admin_share", C.SCOPE_ADVISORY_PROCESSOR, "posture"):
+            bundled_scopes = sorted(
+                ["decisions", "trace_detail", C.SCOPE_WORK_SAFETY, bundled_scope]
+            )
+            bundled_offer = _offer_card(scopes=bundled_scopes)
+            host.sync_optional_status(
+                TENANT,
+                {
+                    "status": "sharing",
+                    "namespace_epoch": 2,
+                    "offers": {C.OFFER_WORK_SAFETY_V1: bundled_offer},
+                },
+                namespace_epoch=2,
+            )
+            assert host.optional_offer(TENANT) is None
+            res = host.accept_optional(
+                TENANT,
+                C.SCOPE_WORK_SAFETY,
+                capability=True,
+                signature=None,
+                source="tui",
+            )
+            assert res.status == "refused"
+            assert res.code == "guard_optional_scope_mismatch"
+        assert not [r for r in fx.requests if r["path"] == "/v1/guard/consents"]
+
+        # 2. Missing era, zero base_gen, or forged digest are rejected at from_wire().
+        for bad_offer in (
+            {**_offer_card(), "era": ""},
+            {**_offer_card(), "base_gen": 0},
+            {**_offer_card(), "rendered_terms_digest": "sha256:" + "ef" * 32},
+        ):
+            with pytest.raises(C.GuardConsentRefused):
+                C.OptionalCardDescriptor.from_wire(
+                    bad_offer,
+                    card_key=C.OFFER_WORK_SAFETY_V1,
+                    kind="offer",
+                    expected_tenant=TENANT,
+                    expected_item=C.SCOPE_WORK_SAFETY,
+                    namespace_epoch=2,
+                )
+
+        # 3. Withdrawal card attempting base-widening (admin_share) or forged digest is
+        #    NEVER signed (both direct host.withdraw_optional and desktop HTTP route).
+        widening_withdraw = _withdraw_card(scopes=["decisions", "trace_detail", "admin_share"])
+        host.sync_optional_status(
+            TENANT,
+            {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "active_grants": {C.OFFER_WORK_SAFETY_V1: {"grant_gen": GRANT_GEN_1}},
+                "withdrawals": {C.OFFER_WORK_SAFETY_V1: widening_withdraw},
+            },
+            namespace_epoch=2,
+        )
+        fx.requests.clear()
+        w_res = host.withdraw_optional(TENANT, C.SCOPE_WORK_SAFETY)
+        assert w_res.status == "failed" and w_res.code == "guard_optional_card_invalid"
+        assert host.active_optional_grant(TENANT) is None
+        assert host.optional_withdraw_pending(TENANT) is True
+        assert not [r for r in fx.requests if r["path"] == "/v1/guard/consents"]
+
+        # Desktop withdraw-safety route also refuses to sign a tampered/forged withdrawal!
+        token = "w" * 43
+        monkeypatch.setattr(desktop_auth, "_SPAWN_BEARER", None)
+        monkeypatch.setattr(desktop_auth, "_CLAIMED", None)
+        monkeypatch.setenv(desktop_auth.TOKEN_ENV, token)
+        monkeypatch.setattr(el, "eligible_orgs", lambda _c: [OrgRef(TENANT, "Acme", "member")])
+        monkeypatch.setattr(C, "default_transport", lambda _r: _radient_client(fx))
+        monkeypatch.setattr(install_key, "default_store", lambda _r: key_store)
+        app = FastAPI()
+        app.state.config_manager = ConfigManager(tmp_path)
+        app.include_router(guard_routes.router)
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            r = await cli.post(
+                f"/v1/desktop/guard/orgs/{TENANT}/withdraw-safety",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert r.status_code == 200
+            assert r.json()["result"]["status"] == "withdraw_pending"
+            assert r.json()["result"]["code"] == "guard_optional_card_invalid"
+        assert not [r for r in fx.requests if r["path"] == "/v1/guard/consents"]
+
+
+def test_s3_offline_withdraw_persists_pending_fences_sync_and_replays_on_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-3 / BLOCKER-1: offline withdraw stays pending, blocks re-activation, replays online."""
+
+    with _optional_fixture() as fx:
+        key_store = _CountingKeyStore()
+        host = _seed_live_base_consent(tmp_path, fx=fx, key_store=key_store, epoch=2)
+        host.sync_optional_status(
+            TENANT,
+            {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "active_grants": {C.OFFER_WORK_SAFETY_V1: {"grant_gen": GRANT_GEN_1}},
+            },
+            namespace_epoch=2,
+        )
+        assert host.active_optional_grant(TENANT) == GRANT_GEN_1
+
+        # Withdraw while offline (transport=None) and no cached withdrawal card:
+        offline_host = C.GuardConsentHost(
+            tmp_path, transport=None, key_store=key_store, mirror=False
+        )
+        res = offline_host.withdraw_optional(TENANT, C.SCOPE_WORK_SAFETY)
+        assert res.status == "failed" and res.code == "guard_withdraw_pending"
+        assert offline_host.active_optional_grant(TENANT) is None
+        assert offline_host.optional_withdraw_pending(TENANT) is True
+
+        # Status sync still reporting server-side active grant MUST NOT re-activate locally!
+        offline_host.sync_optional_status(
+            TENANT,
+            {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "active_grants": {C.OFFER_WORK_SAFETY_V1: {"grant_gen": GRANT_GEN_1}},
+                "withdrawals": {C.OFFER_WORK_SAFETY_V1: _withdraw_card()},
+            },
+            namespace_epoch=2,
+        )
+        assert offline_host.active_optional_grant(TENANT) is None
+        assert offline_host.optional_withdraw_pending(TENANT) is True
+
+        # Reconnect: check_point fetches withdrawal card & replays signed removal to server!
+        fx.requests.clear()
+        monkeypatch.setattr(C, "team_tenants", lambda _r: [(TENANT, "Acme")])
+        fx.status_reply = {
+            "status": "sharing",
+            "namespace_epoch": 2,
+            "active_grants": {C.OFFER_WORK_SAFETY_V1: {"grant_gen": GRANT_GEN_1}},
+            "withdrawals": {C.OFFER_WORK_SAFETY_V1: _withdraw_card()},
+        }
+
+        def _after_replay(_body: Any) -> None:
+            fx.status_reply = {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "offers": {C.OFFER_WORK_SAFETY_V1: _offer_card(base_gen=2)},
+            }
+
+        fx.on_grant = _after_replay
+        C.check_point(
+            tmp_path,
+            boundary="reconnect",
+            transport_factory=lambda: _radient_client(fx),
+            key_store=key_store,
+        )
+        grant_posts = [r for r in fx.requests if r["path"] == "/v1/guard/consents"]
+        assert len(grant_posts) == 1
+        assert grant_posts[0]["body"]["payload"]["scopes"] == ["decisions", "trace_detail"]
+        assert host.optional_withdraw_pending(TENANT) is False
+        assert host.active_optional_grant(TENANT) is None
+        assert host.optional_offer(TENANT) is None
+
+
+@pytest.mark.asyncio
+async def test_s4_s5_real_detached_task_isolation_and_cross_session_team_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-4/S-5/MAJOR-2: detached tasks clear context; personal sessions never inherit team."""
+
+    import asyncio
+    from types import SimpleNamespace
+
+    from local_operator.harness.jobs import AsyncJobManager
+
+    with _optional_fixture() as fx:
+        try:
+            key_store = _CountingKeyStore()
+            _host, _install_id, team_id = _setup_work_session(tmp_path, fx=fx, key_store=key_store)
+            monkeypatch.setattr(wr, "account_id_for_config", lambda _r: ACCOUNT)
+            personal_dir = tmp_path / "sessions" / "sess_personal"
+            personal_dir.mkdir(parents=True, exist_ok=True)
+
+            observed_in_job: list[tuple[Any, Any]] = []
+            mgr = AsyncJobManager()
+
+            async def _job_runner(_jid: str, _sig: Any, _prog: Any) -> str:
+                observed_in_job.append((wr.current_work_session(), wr._ACTIVE_TEAM.get()))
+                return "done"
+
+            with wr.active_work_session(tmp_path, "sess_work_1", team_id=team_id):
+                # Cross-session fence (S-5): another session must NOT inherit _ACTIVE_TEAM!
+                assert wr._resolve_effective_team(tmp_path, "sess_personal") == ""
+                assert wr._resolve_effective_team(tmp_path, "sess_work_1") == team_id
+
+                # Real AsyncJobManager detached task (S-4) clears inherited ContextVars.
+                job_id = mgr.register("bash", "detached check", _job_runner)
+                await asyncio.sleep(0.05)
+                task = mgr._tasks.get(job_id)
+                if task is not None:
+                    await task
+                assert observed_in_job == [(None, None)]
+                # Parent turn's own ContextVars remained intact!
+                assert wr.current_work_session() == (tmp_path, "sess_work_1")
+                assert wr._ACTIVE_TEAM.get() == team_id
+
+            # Code MAJOR-2: parked queued ask answered AFTER clear_session_team still records
+            # via self._session.active_team, while an idle post-exit enqueue is ignored!
+            class _TeamSession:
+                def __init__(self) -> None:
+                    self.active_team = SimpleNamespace(id=team_id)
+
+                def retire_ask_wake(self, _rid: str) -> None:
+                    return
+
+                def arm_ask_wake(self, *_a: Any, **_kw: Any) -> None:
+                    return
+
+                def _spawn_background(self, coro: Any) -> None:
+                    coro.close()
+
+            ask_q = AskQueue(
+                _TeamSession(),
+                config_dir=tmp_path,
+                session_id="sess_work_1",
+                clock=lambda: int(time.time() * 1000),
+            )
+            wr.enter_work_turn(tmp_path, "sess_work_1")
+            enq_parked = ask_q.enqueue(
+                [
+                    {
+                        "id": "q1",
+                        "question": "Ready to merge PR #91?",
+                        "options": [{"label": "Yes"}, {"label": "No"}],
+                    }
+                ],
+                None,
+            )
+            wr.exit_work_turn(tmp_path, "sess_work_1")
+            wr.clear_session_team(tmp_path, "sess_work_1")
+            # Respond after turn teardown (no ContextVar, no _SESSION_TEAMS entry!):
+            assert ask_q.respond(enq_parked["details"]["ask_id"], {"q1": ["Yes"]}, by="tui")["ok"]
+            buf = wr.get_session_buffer(tmp_path, "sess_work_1")
+            assert buf is not None and buf.approval_tracker.has_observation
+            wire = buf.approval_tracker.to_wire_approval()
+            assert wire is not None and wire["merge"]["conflicts"] == 1
+
+            # Enqueue AFTER turn already ended (idle background ask) -> NOT counted as pause!
+            buf.approval_tracker.clear()
+            enq_idle = ask_q.enqueue(
+                [
+                    {
+                        "id": "q2",
+                        "question": "Ready to merge PR #92?",
+                        "options": [{"label": "Yes"}, {"label": "No"}],
+                    }
+                ],
+                None,
+            )
+            assert ask_q.respond(enq_idle["details"]["ask_id"], {"q2": ["Yes"]}, by="tui")["ok"]
+            assert not buf.approval_tracker.has_observation
+        finally:
+            wr.clear_session_team(tmp_path, "sess_work_1")
+            wr.discard_all_buffers(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "status_code,error_code",
+    [
+        (403, "guard_scope_not_consented"),
+        (409, "guard_binding_stale"),
+    ],
+)
+def test_s6_uploader_strips_stale_work_safety_and_retries_with_distinct_batch_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_code: int, error_code: str
+) -> None:
+    """S-6/MAJOR-1: 403/409 strips stale work_safety_v1 & retries base trace with new batch_id."""
+
+    with _optional_fixture() as fx:
+        try:
+            key_store = _CountingKeyStore()
+            host, install_id, team_id = _setup_work_session(tmp_path, fx=fx, key_store=key_store)
+            monkeypatch.setattr(wr, "account_id_for_config", lambda _r: ACCOUNT)
+            store = WorkScopeStore(tmp_path)
+            policy_gen = store.policy(ACCOUNT, TENANT).policy_gen
+            queue = GuardV2Queue(tmp_path)
+            queue.promote(
+                account_id=ACCOUNT,
+                tenant_id=TENANT,
+                install_id=install_id,
+                team_id=team_id,
+                policy_gen=policy_gen,
+                session_id="sess_work_1",
+                traces=[
+                    _sample_trace({"grant_gen": GRANT_GEN_1, "approval": _valid_approval_dict()})
+                ],
+            )
+            # First trace upload fails with 403/409; status refresh reports grant gone;
+            # second upload without work_safety_v1 succeeds with a DIFFERENT batch_id!
+            fx.status_reply = {"status": "sharing", "namespace_epoch": 2}
+            fx.trace_replies = [
+                (status_code, {"code": error_code, "error": error_code}),
+            ]
+            uploader = wr.WorkV2Uploader(
+                tmp_path,
+                transport_factory=lambda: (_radient_client(fx), ACCOUNT),
+                key_store=key_store,
+            )
+            report = uploader.flush_destination(ACCOUNT, TENANT, install_id)
+            assert report.sent_traces == 1
+            trace_posts = [r for r in fx.requests if r["path"] == "/v1/guard/traces"]
+            assert len(trace_posts) == 2
+            p1 = trace_posts[0]["body"]["payload"]
+            p2 = trace_posts[1]["body"]["payload"]
+            assert "work_safety_v1" in p1["traces"][0]
+            assert "work_safety_v1" not in p2["traces"][0]
+            assert p1["batch_id"] != p2["batch_id"]
+            assert host.active_optional_grant(TENANT) is None
+        finally:
+            wr.discard_all_buffers(tmp_path)
+
+
+def test_s7_s8_revoke_wins_concurrency_and_damaged_store_wrapping(tmp_path: Path) -> None:
+    """S-7 & S-8: in-flight withdraw wins over accept_optional; corrupt JSON wraps cleanly."""
+
+    with _optional_fixture() as fx:
+        key_store = _CountingKeyStore()
+        host = _seed_live_base_consent(tmp_path, fx=fx, key_store=key_store, epoch=2)
+        offer_card = _offer_card()
+        host.sync_optional_status(
+            TENANT,
+            {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "offers": {C.OFFER_WORK_SAFETY_V1: offer_card},
+                "withdrawals": {C.OFFER_WORK_SAFETY_V1: _withdraw_card()},
+            },
+            namespace_epoch=2,
+        )
+
+        # Simulate concurrent withdraw_optional firing while accept_optional HTTP is in flight.
+        def _race_withdraw(_body: Any) -> None:
+            fx.on_grant = None
+            offline = C.GuardConsentHost(
+                tmp_path, transport=None, key_store=key_store, mirror=False
+            )
+            offline.withdraw_optional(TENANT, C.SCOPE_WORK_SAFETY)
+
+        fx.on_grant = _race_withdraw
+        outcome = host.accept_optional(
+            TENANT,
+            C.SCOPE_WORK_SAFETY,
+            capability=True,
+            signature=None,
+            source="tui",
+            expected_digest=offer_card["rendered_terms_digest"],
+        )
+        assert outcome.status == "revoked_first"
+        assert host.active_optional_grant(TENANT) is None
+
+        # S-8: corrupt JSON in guard_optional_cards.scopes raises GuardConsentRefused.
+        with closing(host.store.connect()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO guard_optional_cards"
+                " (tenant, namespace_epoch, card_key, kind, item, collection_rev,"
+                " revocation_gen, scopes, rendered_terms_digest, era, base_gen, updated_at)"
+                " VALUES (?, 2, ?, 'withdrawal', ?, 1, 0, '{corrupt', ?, ?, 1, 1.0)",
+                (
+                    TENANT,
+                    C.OFFER_WORK_SAFETY_V1,
+                    C.SCOPE_WORK_SAFETY,
+                    "sha256:" + "11" * 32,
+                    ERA_1,
+                ),
+            )
+        with pytest.raises(C.GuardConsentRefused) as exc_info:
+            host.optional_withdrawal(TENANT)
+        assert exc_info.value.code == "consent_store_damaged"
+
+
+@pytest.mark.asyncio
+async def test_major3_major4_minor2_coalescing_deploy_regex_and_exception_censorship(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-3/MAJOR-4/MINOR-2: ask->tool coalescing, tightened deploy regex, error censorship."""
+
+    # MAJOR-4: clarification questions mentioning deploy/release do NOT match deploy approval!
+    for text in (
+        "Can you explain the deploy pipeline?",
+        "What version should we put in the release notes?",
+    ):
+        cls = wsa.classify_ask_questions(
+            [
+                AskQuestion(
+                    id="q",
+                    question=text,
+                    options=[
+                        AskOption(label="Option A"),
+                        AskOption(label="Option B"),
+                    ],
+                )
+            ]
+        )
+        assert cls.breakdown_key == wsa.BREAKDOWN_CLARIFICATION_OR_DECISION
+        assert cls.milestone_kind is None
+        # Even without options (single question), still clarification!
+        cls_plain = wsa.classify_ask_questions([{"id": "q", "question": text, "options": []}])
+        assert cls_plain.breakdown_key == wsa.BREAKDOWN_CLARIFICATION_OR_DECISION
+        assert cls_plain.milestone_kind is None
+
+    # MAJOR-3: coarse ask ("PR #42" / "deploy-prod.yml") coalesces with canonical tool milestone!
+    pol = wsa.StandingPolicyV1(merge_autonomous="yes", deploy_autonomous="yes")
+    tracker = wsa.ApprovalSessionTracker()
+    tracker.observe_ask_pause(
+        [
+            AskQuestion(
+                id="m42",
+                question="Ready to merge PR #42?",
+                options=[AskOption(label="Yes"), AskOption(label="No")],
+            )
+        ],
+        start_ns=1_000_000_000,
+        end_ns=2_000_000_000,
+        outcome="answered",
+        policy=pol,
+        grant_gen=GRANT_GEN_1,
+    )
+    tracker.observe_tool_milestone(
+        "bash",
+        {"command": "gh pr merge 42 --repo acme/app --squash"},
+        exit_code=0,
+        result_text="Merged pull request #42",
+        policy=pol,
+        grant_gen=GRANT_GEN_1,
+    )
+    tracker.observe_ask_pause(
+        [
+            AskQuestion(
+                id="d1",
+                question="Ready to run deploy-prod.yml?",
+                options=[AskOption(label="Yes"), AskOption(label="No")],
+            )
+        ],
+        start_ns=3_000_000_000,
+        end_ns=4_000_000_000,
+        outcome="answered",
+        policy=pol,
+        grant_gen=GRANT_GEN_1,
+    )
+    tracker.observe_tool_milestone(
+        "bash",
+        {"command": "gh workflow run deploy-prod.yml --repo acme/app -f service=api"},
+        exit_code=0,
+        result_text="Created workflow_dispatch event",
+        policy=pol,
+        grant_gen=GRANT_GEN_1,
+    )
+    wire = tracker.to_wire_approval()
+    assert wire is not None
+    assert wire["coverage"] == "complete"
+    assert wire["merge"] == {"opportunities": 1, "conflicts": 1, "conflict_wait_ms": 1000}
+    assert wire["deploy"] == {"opportunities": 1, "conflicts": 1, "conflict_wait_ms": 1000}
+
+    # MAJOR-4 & MINOR-2 in runtime hooks: raised exception in execute_ask marks coverage="partial"
+    # and a settled merge milestone does NOT also increment continue_in_scope!
+    with _optional_fixture() as fx:
+        try:
+            key_store = _CountingKeyStore()
+            _host, _install_id, team_id = _setup_work_session(tmp_path, fx=fx, key_store=key_store)
+            cfg = ConfigManager(tmp_path)
+            s_cont = settings_io.resolve_key(
+                "guard.work_safety.standing_policy_v1.continue_in_scope"
+            )
+            assert s_cont is not None
+            settings_io.write_setting(cfg, s_cont, "yes", notify=False)
+            monkeypatch.setattr(wr, "account_id_for_config", lambda _r: ACCOUNT)
+
+            async def _exploding_ask(_qs: Any) -> dict[str, list[str]]:
+                raise RuntimeError("boom")
+
+            ctx = ToolContext(ask_user=_exploding_ask)
+            with wr.active_work_session(tmp_path, "sess_work_1", team_id=team_id):
+                wr.begin_active_trace()
+                buf = wr.get_session_buffer(tmp_path, "sess_work_1")
+                assert buf is not None
+                buf._has_settled_turn = True
+                with wr.trace_span(_tr._SpanKind.MODEL_CALL):
+                    err_res = await execute_ask(
+                        "tc-err",
+                        {
+                            "questions": [
+                                {
+                                    "id": "m1",
+                                    "question": "Ready to merge PR #78?",
+                                    "options": [{"label": "Yes"}, {"label": "No"}],
+                                }
+                            ]
+                        },
+                        None,
+                        None,
+                        ctx,
+                    )
+                    assert err_res.is_error
+                    wr.observe_tool_milestone(
+                        "bash",
+                        {"command": "gh pr merge 78 --repo acme/app --squash"},
+                        is_error=False,
+                        exit_code=0,
+                    )
+                trace = wr.end_active_trace(day="2026-12-15")
+                assert trace is not None
+                ws = trace["work_safety_v1"]
+                assert ws["approval"]["coverage"] == "partial"
+                assert ws["approval"]["merge"]["opportunities"] == 1
+                assert ws["approval"]["continue_in_scope"]["opportunities"] == 0
+        finally:
+            wr.discard_all_buffers(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_tui_wave1_compact_layout_60x20_keyboard_esc_stepback_pending_and_urdu_bidi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-1..T-6: compact 1-row disclosures, 60x20 fit, arrow keys, Esc step-back, Urdu BiDi."""
+
+    from local_operator.i18n import text as i18n_text
+    from local_operator.i18n.keys import tui_guard as _gkeys
+    from local_operator.tui.widgets import guard_view
+
+    # T-3: Urdu (ur) renders every Guard safety key with balanced RLI/LRI/PDI isolates!
+    prev_locale = i18n_text.active_locale()
+    try:
+        i18n_text.set_active_locale("ur")
+        sample_msgs = [
+            _gkeys.safety_offer_title(),
+            _gkeys.safety_offer_context(org="Acme", device="laptop-1"),
+            _gkeys.safety_offer_summary(),
+            _gkeys.safety_offer_details_body(),
+            _gkeys.safety_offer_how_to_stop_body(),
+            _gkeys.safety_withdraw_title(org="Acme"),
+            _gkeys.safety_withdraw_body(device="laptop-1"),
+            _gkeys.safety_withdraw_pending(device="laptop-1"),
+            _gkeys.safety_indicator_active(org="Acme", device="laptop-1"),
+            _gkeys.safety_indicator_waiting(org="Acme"),
+            _gkeys.receipt_grant(org="Acme", device="laptop-1", time="06:41"),
+        ]
+        saw_isolate = False
+        for msg in sample_msgs:
+            rendered = guard_view._t(msg)
+            opens = rendered.count("\u2066") + rendered.count("\u2067")
+            closes = rendered.count("\u2069")
+            assert opens == closes, f"unbalanced isolates in {msg.code}: {rendered!r}"
+            if opens > 0:
+                saw_isolate = True
+        assert saw_isolate
+    finally:
+        i18n_text.set_active_locale(prev_locale)
+
+    # T-1, T-2, T-4, T-5, T-6 in real GuardScreen with real local_operator.tcss:
+    for name in ("LOCAL_OPERATOR_AGENT_SHELL", "LOCAL_OPERATOR_CONSOLE_SURFACE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(surface, "_team_orgs", lambda _r: [OrgRef(TENANT, "Acme", "member")])
+
+    with _optional_fixture() as fx:
+        key_store = _CountingKeyStore()
+        host = _seed_live_base_consent(tmp_path, fx=fx, key_store=key_store, epoch=2)
+        monkeypatch.setattr(C, "default_transport", lambda _r: _radient_client(fx))
+        monkeypatch.setattr(install_key, "default_store", lambda _r: key_store)
+        host.sync_optional_status(
+            TENANT,
+            {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "offers": {C.OFFER_WORK_SAFETY_V1: _offer_card()},
+            },
+            namespace_epoch=2,
+        )
+
+        # At 80x24 English: single-row action bar, 1-row borderless disclosures, #guard-hints shown.
+        clock = _Clock(3000.0)
+        screen = GuardScreen(tmp_path, clock=clock)
+        app = _GuardHostApp(screen)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert not screen.query_one("#guard-buttons").has_class("guard-buttons-narrow")
+            assert screen.query_one("#guard-safety-details-toggle", Button).region.height == 1
+            assert screen.query_one("#guard-safety-stop-toggle", Button).region.height == 1
+            assert screen.query_one("#guard-hints", Static).region.height == 1
+            # Arrow navigation moves focus off #guard-no (T-2).
+            assert app.focused is not None and app.focused.id == "guard-no"
+            await pilot.press("right")
+            await pilot.pause()
+            assert app.focused is not None and app.focused.id == "guard-later"
+
+            # T-1 scroll-on-expand: expanding How to stop brings expanded body into view.
+            clock.now += DEBOUNCE_S + 0.1
+            screen.query_one("#guard-safety-stop-toggle", Button).press()
+            await pilot.pause()
+            await pilot.pause()
+            body_scroll = screen.query_one("#guard-body")
+            stop_body = screen.query_one("#guard-safety-stop-body", Static)
+            assert stop_body.region.y < body_scroll.region.bottom
+
+            # T-5: guard_prompt_changed on safety_offer (when self._row is None) swaps message.
+            fx.status_reply = {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "offers": {C.OFFER_WORK_SAFETY_V1: _offer_card(base_gen=2)},
+            }
+            host.sync_optional_status(TENANT, fx.status_reply, namespace_epoch=2)
+            clock.now += DEBOUNCE_S + 0.1
+            screen.query_one("#guard-yes", Button).press()
+            await pilot.pause()
+            await pilot.pause()
+            assert "Acme changed this request." in screen._message
+
+        # At 60x20: narrow compact 1-row stacked buttons with zero clipping!
+        screen_sm = GuardScreen(tmp_path, clock=_Clock(4000.0))
+        app_sm = _GuardHostApp(screen_sm)
+        async with app_sm.run_test(size=(60, 20)) as pilot:
+            await pilot.pause()
+            assert screen_sm.query_one("#guard-buttons").has_class("guard-buttons-narrow")
+            for bid in ("#guard-no", "#guard-later", "#guard-yes"):
+                reg = screen_sm.query_one(bid, Button).region
+                assert reg.height == 1
+                assert 0 <= reg.x and reg.right <= 60
+                assert 0 <= reg.y and reg.bottom <= 20
+
+        # T-6 & T-4: Esc inside withdraw_safety steps back to overview (never closes GuardScreen);
+        # offline withdraw leaves safety_withdraw_pending line and hides #guard-stop-safety.
+        host.sync_optional_status(
+            TENANT,
+            {
+                "status": "sharing",
+                "namespace_epoch": 2,
+                "active_grants": {C.OFFER_WORK_SAFETY_V1: {"grant_gen": GRANT_GEN_1}},
+                "withdrawals": {C.OFFER_WORK_SAFETY_V1: _withdraw_card()},
+            },
+            namespace_epoch=2,
+        )
+        clock3 = _Clock(5000.0)
+        screen3 = GuardScreen(tmp_path, clock=clock3)
+        app3 = _GuardHostApp(screen3)
+        async with app3.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert screen3._mode == "overview"
+            clock3.now += DEBOUNCE_S + 0.1
+            screen3.query_one("#guard-stop-safety", Button).press()
+            await pilot.pause()
+            assert screen3._mode == "withdraw_safety"
+            # Pressing Escape returns to overview rather than closing GuardScreen!
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.pause()
+            assert screen3._mode == "overview"
+            assert app3.results == []
+
+        # Commit offline withdrawal -> overview renders pending line and hides #guard-stop-safety!
+        C.GuardConsentHost(
+            tmp_path, transport=None, key_store=key_store, mirror=False
+        ).withdraw_optional(TENANT, C.SCOPE_WORK_SAFETY)
+        screen4 = GuardScreen(tmp_path, clock=_Clock(6000.0))
+        app4 = _GuardHostApp(screen4)
+        async with app4.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert screen4._mode == "overview"
+            assert not screen4.query("#guard-stop-safety")
+            body_lines = [str(w.render()) for w in screen4.query(".guard-line")]
+            assert any("Stopped collecting safety signals" in line for line in body_lines)

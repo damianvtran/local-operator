@@ -1467,6 +1467,9 @@ def build_trace_payload(
         if observability_enrichment is True:
             trace = _enriched_trace(trace)
             projected_differently |= trace != legacy
+        # Distinct batch_id whenever work_safety_v1 is carried so a retry after
+        # stripping stale/withdrawn work_safety_v1 never collides with 409 guard_replay.
+        projected_differently |= "work_safety_v1" in trace
         entry: dict[str, Any] = {
             "trace_id": trace["trace_id"],
             "day": trace["day"],

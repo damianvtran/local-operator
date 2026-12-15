@@ -41357,6 +41357,9 @@ async def execute_ask(
     except asyncio.CancelledError:
         _guard_ask_outcome = "cancelled"
         raise
+    except BaseException:
+        _guard_ask_outcome = "error"
+        raise
     finally:
         if _guard_ask_start_ns is not None and _guard_ask_outcome != "unavailable":
             _guard_rt = sys.modules.get("local_operator.guard.work_runtime")

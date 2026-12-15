@@ -127,7 +127,8 @@ def _org(state: surface.OrgState, host: Any, can_answer: bool) -> dict[str, Any]
         "work_safety_offered": state.safety_offer is not None,
         "work_safety_active": bool(state.safety_active),
         "can_withdraw_work_safety": bool(
-            state.safety_active or state.safety_withdrawal is not None
+            not state.safety_withdraw_pending
+            and (state.safety_active or state.safety_withdrawal is not None)
         ),
     }
 
@@ -319,7 +320,9 @@ def withdraw_work_safety(root: Path, tenant: str, *, can_answer: bool) -> dict[s
 
     _require_available(root)
     state = _find(root, tenant)
-    if not (state.safety_active or state.safety_withdrawal is not None):
+    if not (
+        state.safety_active or state.safety_withdrawal is not None or state.safety_withdraw_pending
+    ):
         raise GuardRefusal(
             409,
             "guard_work_safety_not_active",

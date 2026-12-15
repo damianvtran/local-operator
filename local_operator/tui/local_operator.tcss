@@ -3881,14 +3881,61 @@ GuardScreen .guard-card, GuardWorkScreen .guard-card {
     border: tall $lo-fg;
 }
 
+.guard-safety-toggle {
+    width: 100%;
+    height: 1;
+    min-width: 1;
+    border: none;
+    padding: 0 1;
+    margin: 0;
+    background: $lo-raised;
+    color: $lo-fg;
+    content-align: left middle;
+    text-align: left;
+}
+
+.guard-safety-toggle:focus {
+    background: $lo-edge-hi;
+    background-tint: $lo-fg 0%;
+    color: $lo-fg;
+    text-style: bold;
+}
+
 #guard-buttons.guard-buttons-narrow {
     layout: vertical;
     align-horizontal: left;
+    min-height: 1;
 }
 
 #guard-buttons.guard-buttons-narrow Button {
     margin-left: 0;
     width: 100%;
+    height: 1;
+    border: none;
+    padding: 0 1;
+    content-align: left middle;
+}
+
+#guard-buttons.guard-buttons-narrow Button:focus {
+    border: none;
+    background: $lo-edge-hi;
+    background-tint: $lo-fg 0%;
+    color: $lo-fg;
+    text-style: bold;
+}
+
+#guard-buttons.guard-buttons-narrow Button.guard-danger:focus {
+    border: none;
+    background: $lo-tint-danger;
+    color: $lo-danger;
+    text-style: bold;
+}
+
+#guard-hints {
+    width: 100%;
+    height: 1;
+    color: $lo-dim;
+    margin-top: 1;
 }
 
 #guard-title {

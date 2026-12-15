@@ -129,6 +129,8 @@ class OrgState:
     safety_withdrawal: Any = None
     #: True when this install holds a live work_safety_signals grant witness.
     safety_active: bool = False
+    #: True when a local work_safety withdrawal is committed and awaiting server confirmation.
+    safety_withdraw_pending: bool = False
 
 
 def one_line(text: str) -> str:
@@ -540,6 +542,7 @@ def org_states(config_dir: Path | str) -> list[OrgState]:
                 safety_offer=host.optional_offer(tenant),
                 safety_withdrawal=host.optional_withdrawal(tenant),
                 safety_active=host.active_optional_grant(tenant) is not None,
+                safety_withdraw_pending=host.optional_withdraw_pending(tenant),
             )
         )
     return states

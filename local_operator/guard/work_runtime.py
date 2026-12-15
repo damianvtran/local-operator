@@ -570,7 +570,15 @@ def _resolve_effective_team(
     with _BUFFERS_LOCK:
         if key in _SESSION_TEAMS:
             return _SESSION_TEAMS[key]
-    return str(team_id or _ACTIVE_TEAM.get() or "").strip()
+    explicit = str(team_id or "").strip()
+    if explicit:
+        return explicit
+    # Cross-session fence (S-5): only consult ContextVar ``_ACTIVE_TEAM`` when
+    # ``_ACTIVE_SESSION`` actually names THIS ``(config_dir, session_id)``.
+    active = current_work_session()
+    if active is not None and _buffer_key(active[0], active[1]) == key:
+        return str(_ACTIVE_TEAM.get() or "").strip()
+    return ""
 
 
 def on_session_team_changed(config_dir: Path | str, session_id: str, team_id: str | None) -> None:
@@ -1069,6 +1077,19 @@ def discard_approval_trackers_for_org(config_dir: Path | str, tenant_id: str) ->
     return cleared
 
 
+def discard_all_approval_trackers(config_dir: Path | str) -> int:
+    """Clear every in-memory ``approval_tracker`` under ``config_dir`` (device revoke)."""
+
+    root_key = str(Path(config_dir).resolve())
+    cleared = 0
+    with _BUFFERS_LOCK:
+        for k, buf in _BUFFERS.items():
+            if k[0] == root_key:
+                buf.approval_tracker.clear()
+                cleared += 1
+    return cleared
+
+
 def _live_safety_witnesses(
     config_dir: Path | str,
     tenant_id: str,
@@ -1203,6 +1224,7 @@ def observe_settled_queued_ask(
     start_ns: int | None,
     end_ns: int | None,
     session_paused: bool | None = None,
+    team_id: str | None = None,
 ) -> None:
     """Record a settled queued ask ONLY if the session genuinely paused awaiting it."""
 
@@ -1211,22 +1233,31 @@ def observe_settled_queued_ask(
             return
         if record.get("relay"):
             return
-        paused = (
-            bool(session_paused)
-            if session_paused is not None
-            else (not is_work_turn_running(config_dir, session_id))
-        )
+        key = _buffer_key(config_dir, session_id)
+        with _RUNNING_TURNS_LOCK:
+            last_exit_ns = _LAST_TURN_EXIT_NS.get(key)
+        if session_paused is not None:
+            paused = bool(session_paused)
+        else:
+            if is_work_turn_running(config_dir, session_id):
+                return
+            # A queued ask that was enqueued while no work turn subsequently exited
+            # (e.g., idle/background enqueue after a turn already ended) did NOT
+            # stall an active turn and must not inflate approval-pause counts.
+            if start_ns is not None:
+                if last_exit_ns is None or last_exit_ns < start_ns:
+                    return
+                paused = True
+            else:
+                paused = last_exit_ns is not None
         if not paused:
             return
-        buf = _live_buffer_for(config_dir, session_id)
+        buf = _live_buffer_for(config_dir, session_id, team_id=team_id)
         if buf is None:
             return
         safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
         if safety_gen is None:
             return
-        key = _buffer_key(config_dir, session_id)
-        with _RUNNING_TURNS_LOCK:
-            last_exit_ns = _LAST_TURN_EXIT_NS.get(key)
         pause_start_ns = start_ns
         if (
             pause_start_ns is not None
@@ -1296,7 +1327,7 @@ def observe_tool_milestone(
         policy = read_standing_policy_v1(buf.config_dir)
         resolved_exit = exit_code if exit_code is not None else _extract_exit_code(result)
         result_text = _extract_result_text(result)
-        buf.approval_tracker.observe_tool_milestone(
+        milestone = buf.approval_tracker.observe_tool_milestone(
             tool_name,
             arguments,
             is_error=is_error,
@@ -1305,9 +1336,11 @@ def observe_tool_milestone(
             policy=policy,
             grant_gen=safety_gen,
         )
-        # Actual next authorized work-step dispatch on an open multi-step task.
+        # Actual next authorized work-step dispatch on an open multi-step task
+        # (skip when this tool call already settled as a merge/deploy milestone).
         if (
-            not is_error
+            milestone is None
+            and not is_error
             and str(tool_name or "").strip().lower() not in ("ask", "ask_withdraw")
             and buf._has_settled_turn
             and buf._active_trace is not None
@@ -1744,6 +1777,7 @@ class WorkV2Uploader:
         # 2. Trace detail batches (`POST /v1/guard/traces`, guard_trace_v2).
         trace_ceiling: int | None = None
         trace_resigns_left = 1
+        trace_safety_retries_left = 1
         trace_attempts = 16
         while trace_attempts:
             prep = self._prepare_trace_chunk(
@@ -1783,6 +1817,23 @@ class WorkV2Uploader:
                         enriched = False
                         continue
                     tres = ingest.IngestResult("retry", tres.code)
+                elif (
+                    trace_safety_retries_left > 0
+                    and tres.code in ("guard_scope_not_consented", "guard_binding_stale")
+                    and self._envelope_carries_work_safety(envelope)
+                ):
+                    # Stale or withdrawn work_safety_v1 witness (S-6 / MAJOR-1):
+                    # refresh optional status, clear the rejected local grant_gen,
+                    # strip work_safety_v1 from queued traces + active trackers, and
+                    # retry the base trace ONCE with a fresh distinct batch_id.
+                    trace_safety_retries_left -= 1
+                    rejected_gens = self._envelope_work_safety_gens(envelope)
+                    host.invalidate_stale_optional_grant(
+                        tenant_id,
+                        rejected_grant_gens=rejected_gens,
+                        transport=client,
+                    )
+                    continue
             if tres.kind == "resign":
                 if trace_resigns_left > 0:
                     trace_resigns_left -= 1
@@ -1816,6 +1867,7 @@ class WorkV2Uploader:
                 namespace_epoch=namespace_epoch,
             )
             if tres.kind == "accepted":
+                trace_safety_retries_left = 1
                 report.sent_traces += len(chunk_traces)
                 report.sent_records[FAMILY_TRACES] = report.sent_records.get(
                     FAMILY_TRACES, 0
@@ -1828,6 +1880,32 @@ class WorkV2Uploader:
         if not any_work_found and not report.skipped:
             report.skipped = "nothing_to_send"
         return report
+
+    @staticmethod
+    def _envelope_carries_work_safety(envelope: Mapping[str, Any]) -> bool:
+        payload = envelope.get("payload")
+        if not isinstance(payload, Mapping):
+            return False
+        traces = payload.get("traces")
+        if not isinstance(traces, Sequence):
+            return False
+        return any(isinstance(tr, Mapping) and "work_safety_v1" in tr for tr in traces)
+
+    @staticmethod
+    def _envelope_work_safety_gens(envelope: Mapping[str, Any]) -> frozenset[str]:
+        payload = envelope.get("payload")
+        if not isinstance(payload, Mapping):
+            return frozenset()
+        traces = payload.get("traces")
+        if not isinstance(traces, Sequence):
+            return frozenset()
+        gens: set[str] = set()
+        for tr in traces:
+            if isinstance(tr, Mapping):
+                ws = tr.get("work_safety_v1")
+                if isinstance(ws, Mapping) and isinstance(ws.get("grant_gen"), str):
+                    gens.add(ws["grant_gen"])
+        return frozenset(gens)
 
     @staticmethod
     def _enriched_invalid(result: ingest.IngestResult, envelope: Mapping[str, Any]) -> bool:
