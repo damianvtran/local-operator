@@ -36,6 +36,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from local_operator.harness.artifact_integrity import (
+    STRUCTURAL_FINGERPRINT_EXTENSIONS,
+    StructuralFingerprint,
+    capture_structural_fingerprint,
+)
 from local_operator.harness.verifier_browser import _is_blank_browser_tab_url, scrub_url
 from local_operator.redaction_shapes import scrub_secrets
 
@@ -74,6 +79,54 @@ DEFAULT_MANIFEST_MAX_CHARS = 3_800
 DEFAULT_SCAN_BUDGET_MS = 200.0
 DEFAULT_SCAN_MAX_DENTRIES = 5_000
 DEFAULT_GIT_TIMEOUT_S = 2.0
+#: Default turn-start workspace baseline scan bounds (off-loop, zero-FP clock guard).
+DEFAULT_BASELINE_MAX_ENTRIES = 500
+DEFAULT_BASELINE_MAX_WALL_MS = 25.0
+DEFAULT_BASELINE_MAX_FINGERPRINTS = 16
+#: Root-level subdirectories prioritized at the front of
+#: :func:`capture_workspace_baseline` BFS so noisy sibling folders (e.g.
+#: ``Downloads/`` with hundreds of files) never starve primary deliverable
+#: directories under the 500-entry / 25 ms budget.
+_BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
+#: Root-level OS stub/system directories skipped during
+#: :func:`capture_workspace_baseline` (Linux XDG ``Templates/`` and macOS ``Library/``).
+_BASELINE_SKIP_ROOT_DIRS: frozenset[str] = frozenset({"Templates", "Library"})
+#: Hard cap on pre-mutation structural fingerprints retained per turn (<6 KiB).
+MAX_PRE_MUTATION_FINGERPRINTS = 32
+#: Upper clock-skew slack (2 s) on passive mtime delta scans so future-dated OS
+#: image files on backdated VMs never enter ``mutated_files``.
+_UPPER_MTIME_SLACK_NS = 2_000_000_000
+#: Ephemeral, lock, swap, and partial-download filename suffixes excluded from
+#: passive workspace delta scans and deterministic integrity gates.
+_EPHEMERAL_OR_LOCK_SUFFIXES: tuple[str, ...] = (
+    "#",
+    "~",
+    ".tmp",
+    ".temp",
+    ".part",
+    ".crdownload",
+    ".swp",
+    ".swo",
+    ".bak",
+    ".lock",
+)
+#: Git subcommands that stage, commit, rewrite, or push repository state.
+_GIT_WRITE_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "add",
+        "stage",
+        "commit",
+        "push",
+        "mv",
+        "rm",
+        "init",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "am",
+        "apply",
+    }
+)
 #: Bounded ``git diff --stat`` ceiling and fast timeout inside ``render_manifest``.
 MAX_GIT_DIFF_STAT_CHARS = 400
 DEFAULT_GIT_DIFF_STAT_TIMEOUT_S = 1.0
@@ -1110,6 +1163,176 @@ def _is_sensitive_path(raw: str) -> bool:
     return False
 
 
+def _is_ephemeral_or_lock_filename(name: str) -> bool:
+    """Return True for dot-prefixed files, Office locks, Emacs autosaves, and temp/swap files.
+
+    Catches WPS/LibreOffice locks (``.~q1_board_deck.pptx``, ``.~lock.*``),
+    Microsoft Office owner locks (``~$budget.xlsx``), Emacs locks/autosaves
+    (``.#file``, ``#file#``), macOS AppleDouble/metadata (``._file``,
+    ``.DS_Store``), and temp/swap/download artifacts (``.tmp``, ``.part``,
+    ``.swp``, ``.swo``, ``.bak``, ``~``).
+    """
+    base = os.path.basename((name or "").strip())
+    if not base:
+        return False
+    if base.startswith(".") or base.startswith("~$"):
+        return True
+    return base.lower().endswith(_EPHEMERAL_OR_LOCK_SUFFIXES)
+
+
+is_ephemeral_or_lock_filename = _is_ephemeral_or_lock_filename
+
+
+def _is_xdg_template_path(rel_path: str) -> bool:
+    """Return True when ``rel_path`` sits under Linux XDG's ``Templates/`` stub directory.
+
+    Matches exact capitalized ``Templates`` / ``Templates/...`` only so ordinary
+    project directories named lowercase ``templates/`` (e.g. Jinja/HTML templates)
+    are never excluded.
+    """
+    cleaned = (rel_path or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    return cleaned == "Templates" or cleaned.startswith("Templates/")
+
+
+is_xdg_template_path = _is_xdg_template_path
+
+
+def capture_workspace_baseline(
+    cwd: Path | str,
+    *,
+    max_entries: int = DEFAULT_BASELINE_MAX_ENTRIES,
+    max_wall_ms: float = DEFAULT_BASELINE_MAX_WALL_MS,
+    max_fingerprints: int = DEFAULT_BASELINE_MAX_FINGERPRINTS,
+) -> tuple[dict[str, tuple[int, int]], dict[str, StructuralFingerprint]]:
+    """Bounded off-loop turn-start snapshot of workspace file stats & structural fingerprints.
+
+    Walks non-hidden user directories under ``cwd`` (prioritizing root
+    ``Desktop/`` and ``Documents/`` ahead of noisy siblings such as
+    ``Downloads/``, and skipping runtime subpaths, hidden directories,
+    lock/temp filenames, sensitive paths, XDG ``Templates/``, and macOS
+    ``Library/``) within ``max_entries`` and ``max_wall_ms``, returning
+    ``(baseline_stats, initial_fingerprints)``. Captures up to
+    ``max_fingerprints`` structural fingerprints for existing ``.pptx``,
+    ``.xlsx``/``.xlsm``, ``.docx``, and ``.tex`` deliverables while wall budget
+    remains.
+    """
+    scan_start = time.monotonic()
+    budget_s = max(0.001, float(max_wall_ms) / 1000.0)
+    deadline = scan_start + budget_s
+    entry_limit = max(1, int(max_entries))
+    fp_limit = max(0, int(max_fingerprints))
+    # Reserve up to 25% (capped at 5 ms) of wall budget for fingerprinting
+    # discovered deliverables so a slow trailing sibling (e.g. Downloads/)
+    # never starves Desktop/Documents fingerprinting under the wall cap.
+    fp_reserve_s = min(0.005, budget_s * 0.25) if fp_limit > 0 else 0.0
+
+    try:
+        cwd_path = Path(cwd).expanduser()
+        if not cwd_path.is_dir():
+            return {}, {}
+        resolved_cwd = Path(os.path.realpath(str(cwd_path)))
+    except OSError:
+        return {}, {}
+
+    baseline_stats: dict[str, tuple[int, int]] = {}
+    fp_candidates: list[tuple[str, Path]] = []
+    priority_dirs: deque[Path] = deque()
+    other_dirs: deque[Path] = deque([resolved_cwd])
+    visited_dirs: set[str] = {str(resolved_cwd)}
+    scanned = 0
+    priority_rank = {name: idx for idx, name in enumerate(_BASELINE_PRIORITY_ROOT_DIRS)}
+
+    while priority_dirs or other_dirs:
+        walk_deadline = deadline - fp_reserve_s if fp_candidates else deadline
+        if scanned >= entry_limit or time.monotonic() >= walk_deadline:
+            break
+        if priority_dirs:
+            current_dir = priority_dirs.popleft()
+            is_priority = True
+        else:
+            current_dir = other_dirs.popleft()
+            is_priority = False
+        is_root = current_dir == resolved_cwd
+        root_priority_children: list[tuple[int, Path]] = []
+        root_other_children: list[tuple[str, Path]] = []
+        try:
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    scanned += 1
+                    walk_deadline = deadline - fp_reserve_s if fp_candidates else deadline
+                    if scanned > entry_limit or time.monotonic() >= walk_deadline:
+                        break
+                    entry_name = entry.name
+                    if entry_name in SKIP_DIR_NAMES or entry_name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if is_root and entry_name in _BASELINE_SKIP_ROOT_DIRS:
+                                continue
+                            child_dir = Path(entry.path)
+                            if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
+                                continue
+                            dir_key = str(child_dir)
+                            if dir_key not in visited_dirs:
+                                visited_dirs.add(dir_key)
+                                if is_root:
+                                    rank = priority_rank.get(entry_name)
+                                    if rank is not None:
+                                        root_priority_children.append((rank, child_dir))
+                                    else:
+                                        root_other_children.append((entry_name.lower(), child_dir))
+                                elif is_priority:
+                                    priority_dirs.append(child_dir)
+                                else:
+                                    other_dirs.append(child_dir)
+                        elif entry.is_file(follow_symlinks=False):
+                            if _is_ephemeral_or_lock_filename(entry_name) or _is_sensitive_path(
+                                entry.path
+                            ):
+                                continue
+                            rel_path = _normalize_path_str(entry.path, resolved_cwd)
+                            if (
+                                not rel_path
+                                or _is_xdg_template_path(rel_path)
+                                or _is_sensitive_path(rel_path)
+                            ):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            baseline_stats[rel_path] = (st.st_mtime_ns, st.st_size)
+                            if (
+                                fp_limit > 0
+                                and len(fp_candidates) < fp_limit
+                                and Path(entry_name).suffix.lower()
+                                in STRUCTURAL_FINGERPRINT_EXTENSIONS
+                            ):
+                                fp_candidates.append((rel_path, Path(entry.path)))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+        if is_root:
+            for _, child_dir in sorted(root_priority_children, key=lambda item: item[0]):
+                priority_dirs.append(child_dir)
+            for _, child_dir in sorted(root_other_children, key=lambda item: item[0]):
+                other_dirs.append(child_dir)
+
+    initial_fingerprints: dict[str, StructuralFingerprint] = {}
+    for rel_path, file_path in fp_candidates:
+        if time.monotonic() >= deadline:
+            break
+        fp = capture_structural_fingerprint(file_path)
+        if fp is not None:
+            initial_fingerprints[rel_path] = fp
+
+    return baseline_stats, initial_fingerprints
+
+
 def _is_trash_dir(path: Path) -> bool:
     parts = path.parts
     if len(parts) >= 3 and parts[-3:] == (".local", "share", "Trash"):
@@ -1713,6 +1936,34 @@ def _is_mutating_shell_command(command: str) -> bool:
                 return True
             continue
         return True
+    return False
+
+
+def _detect_git_write_activity(command: str) -> bool:
+    """Return True when ``command`` invokes a state-changing git subcommand (add/commit/push)."""
+    stripped = (command or "").strip()
+    if not stripped or "git" not in stripped.lower():
+        return False
+    try:
+        tokens = _tokenize_shell(stripped)
+    except ValueError:
+        return bool(
+            re.search(
+                r"\bgit\b[^\n;&|]*\b(?:add|stage|commit|push|mv|rm|init|merge|rebase)\b",
+                stripped,
+                re.IGNORECASE,
+            )
+        )
+    for segment in _split_shell_segments(tokens):
+        words, _ = _extract_segment_words_and_check_redirects(segment)
+        idx = 0
+        while idx < len(words) and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
+            idx += 1
+        if idx >= len(words) or os.path.basename(words[idx]).lower() != "git":
+            continue
+        sub, _ = _git_subcommand_and_args(words[idx + 1 :])
+        if sub in _GIT_WRITE_SUBCOMMANDS:
+            return True
     return False
 
 
@@ -2786,6 +3037,9 @@ class ExecutionArtifactLedger:
         cwd: Path | str | None = None,
         secrets: Sequence[str] = (),
         turn_start_ns: int | None = None,
+        baseline_stats: Mapping[str, tuple[int, int]] | None = None,
+        initial_fingerprints: Mapping[str, StructuralFingerprint] | None = None,
+        git_start_head: str | None = None,
     ) -> None:
         self._cwd: Path | None = Path(cwd) if cwd is not None else None
         self._secrets: tuple[str, ...] = tuple(secrets)
@@ -2804,6 +3058,18 @@ class ExecutionArtifactLedger:
         self._guardrail_blocks: list[_StoredGuardrailBlock] = []
         self._git_pushed_refs: dict[str, None] = {}
         self._git_activity: GitActivitySnapshot | None = None
+        self._git_start_head: str | None = (
+            git_start_head.strip()
+            if isinstance(git_start_head, str) and git_start_head.strip()
+            else None
+        )
+        self._has_git_write_activity: bool = False
+        self._baseline_stats: dict[str, tuple[int, int]] = (
+            dict(baseline_stats) if baseline_stats else {}
+        )
+        self._pre_mutation_fingerprints: dict[str, StructuralFingerprint] = (
+            dict(initial_fingerprints) if initial_fingerprints else {}
+        )
         self._file_mutation_count: int = 0
         self._gui_tool_calls: int = 0
         self._gui_mutation_count: int = 0
@@ -2816,6 +3082,77 @@ class ExecutionArtifactLedger:
         self._last_image_inspection_seq: int = 0
         self._mutated_file_seqs: dict[str, int] = {}
         self._mutated_file_mtimes: dict[str, int] = {}
+
+    @staticmethod
+    def is_ephemeral_or_lock_filename(name: str) -> bool:
+        """Return True for dot-prefixed, Office lock, autosave, or temp/swap filenames."""
+        return _is_ephemeral_or_lock_filename(name)
+
+    @staticmethod
+    def is_xdg_template_path(rel_path: str) -> bool:
+        """Return True when ``rel_path`` sits under the XDG ``Templates/`` stub directory."""
+        return _is_xdg_template_path(rel_path)
+
+    def set_workspace_baseline(
+        self,
+        baseline_stats: Mapping[str, tuple[int, int]],
+        initial_fingerprints: Mapping[str, StructuralFingerprint] | None = None,
+        *,
+        git_start_head: str | None = None,
+    ) -> None:
+        """Attach a turn-start workspace baseline without overwriting prior fingerprints."""
+        self._baseline_stats = dict(baseline_stats)
+        if initial_fingerprints:
+            for rel_path, fp in initial_fingerprints.items():
+                if (
+                    rel_path not in self._pre_mutation_fingerprints
+                    and len(self._pre_mutation_fingerprints) < MAX_PRE_MUTATION_FINGERPRINTS
+                ):
+                    self._pre_mutation_fingerprints[rel_path] = fp
+        if isinstance(git_start_head, str) and git_start_head.strip():
+            self._git_start_head = git_start_head.strip()
+
+    def capture_pre_mutation_fingerprint(
+        self, raw_path: str | Path
+    ) -> StructuralFingerprint | None:
+        """Lazily capture a pre-mutation :class:`StructuralFingerprint` for ``raw_path``.
+
+        No-ops if the file is unsupported, already fingerprinted, already marked
+        mutated in this turn, missing, or once the per-turn cap is reached.
+        """
+        raw_str = str(raw_path).strip()
+        if not raw_str:
+            return None
+        normalized = _normalize_path_str(raw_str, self._cwd)
+        if not normalized:
+            return None
+        cleaned = scrub_secrets(normalized, self._secrets).strip()
+        if not cleaned:
+            return None
+        existing = self._pre_mutation_fingerprints.get(cleaned)
+        if existing is not None:
+            return existing
+        if cleaned in self._mutated_files:
+            return None
+        if len(self._pre_mutation_fingerprints) >= MAX_PRE_MUTATION_FINGERPRINTS:
+            return None
+        if Path(cleaned).suffix.lower() not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+            return None
+        try:
+            expanded = Path(raw_str).expanduser()
+            disk_path = (
+                expanded
+                if expanded.is_absolute()
+                else ((self._cwd / expanded) if self._cwd is not None else expanded)
+            )
+            if not disk_path.is_file():
+                return None
+        except OSError:
+            return None
+        fp = capture_structural_fingerprint(disk_path)
+        if fp is not None:
+            self._pre_mutation_fingerprints[cleaned] = fp
+        return fp
 
     @property
     def file_mutation_count(self) -> int:
@@ -2957,6 +3294,34 @@ class ExecutionArtifactLedger:
     def git_activity(self) -> GitActivitySnapshot | None:
         return self._git_activity
 
+    @property
+    def has_git_write_activity(self) -> bool:
+        """True when git add/commit/push or tracked git changes occurred in this turn."""
+        if self._has_git_write_activity or self._git_pushed_refs:
+            return True
+        if self._git_activity is not None and bool(
+            self._git_activity.commits
+            or self._git_activity.dirty_files
+            or self._git_activity.pushed_refs
+        ):
+            return True
+        return False
+
+    @property
+    def git_start_head(self) -> str | None:
+        """Turn-start git HEAD SHA when captured inside a git repository."""
+        return self._git_start_head
+
+    @property
+    def baseline_stats(self) -> dict[str, tuple[int, int]]:
+        """Read-only copy of turn-start ``rel_path -> (st_mtime_ns, st_size)`` baseline."""
+        return dict(self._baseline_stats)
+
+    @property
+    def pre_mutation_fingerprints(self) -> dict[str, StructuralFingerprint]:
+        """Read-only copy of captured pre-mutation structural fingerprints."""
+        return dict(self._pre_mutation_fingerprints)
+
     def _add_source_read(
         self,
         raw_path: Any,
@@ -2992,6 +3357,12 @@ class ExecutionArtifactLedger:
                 return
             self._other_source_reads.pop(cleaned, None)
             self._other_source_reads[cleaned] = None
+        if (
+            cleaned not in self._pre_mutation_fingerprints
+            and cleaned not in self._mutated_files
+            and Path(cleaned).suffix.lower() in STRUCTURAL_FINGERPRINT_EXTENSIONS
+        ):
+            self.capture_pre_mutation_fingerprint(raw_path)
 
     def _add_mutated_file(
         self,
@@ -3211,6 +3582,8 @@ class ExecutionArtifactLedger:
             command = arguments.get("command") or arguments.get("cmd")
             if not isinstance(command, str) or not command.strip():
                 return
+            if _detect_git_write_activity(command):
+                self._has_git_write_activity = True
             if not is_error:
                 for ref in _extract_git_push_refs(command, self._secrets):
                     self._git_pushed_refs.pop(ref, None)
@@ -3340,9 +3713,24 @@ class ExecutionArtifactLedger:
         scan_budget_ms: float = DEFAULT_SCAN_BUDGET_MS,
         max_dentries: int = DEFAULT_SCAN_MAX_DENTRIES,
         git_timeout_s: float = DEFAULT_GIT_TIMEOUT_S,
+        baseline_stats: Mapping[str, tuple[int, int]] | None = None,
     ) -> WorkspaceDelta:
         """Scan workspace mtime changes and git delta within strict time/dentry bounds."""
         scan_start = time.monotonic()
+        scan_start_ns = time.time_ns()
+        upper_mtime_ns = scan_start_ns + _UPPER_MTIME_SLACK_NS
+        current_euid: int | None = os.geteuid() if hasattr(os, "geteuid") else None
+        effective_baseline = baseline_stats if baseline_stats is not None else self._baseline_stats
+        effective_git_start_head = (
+            git_start_head if git_start_head is not None else self._git_start_head
+        )
+        if (
+            self._git_start_head is None
+            and isinstance(git_start_head, str)
+            and git_start_head.strip()
+        ):
+            self._git_start_head = git_start_head.strip()
+
         cwd_path = Path(cwd).expanduser()
         if self._cwd is None:
             self._cwd = cwd_path
@@ -3398,6 +3786,10 @@ class ExecutionArtifactLedger:
                                 child_dir = Path(entry.path)
                                 if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
                                     continue
+                                if entry_name == "Templates":
+                                    dir_norm = _normalize_path_str(entry.path, self._cwd)
+                                    if _is_xdg_template_path(dir_norm):
+                                        continue
                                 dir_key = str(child_dir)
                                 if dir_key not in visited_dirs:
                                     visited_dirs.add(dir_key)
@@ -3406,14 +3798,34 @@ class ExecutionArtifactLedger:
                                     else:
                                         user_dirs.append(child_dir)
                             elif entry.is_file(follow_symlinks=False):
+                                if _is_ephemeral_or_lock_filename(entry_name):
+                                    continue
                                 st = entry.stat(follow_symlinks=False)
-                                if st.st_mtime_ns >= turn_start_ns and not _is_sensitive_path(
-                                    entry.path
+                                if not (turn_start_ns <= st.st_mtime_ns <= upper_mtime_ns):
+                                    continue
+                                if (
+                                    current_euid is not None
+                                    and current_euid != 0
+                                    and st.st_uid != current_euid
                                 ):
-                                    norm = _normalize_path_str(entry.path, self._cwd)
-                                    if norm and not _is_sensitive_path(norm):
-                                        self._add_mutated_file(norm, secrets=secrets)
-                                        discovered.append(norm)
+                                    continue
+                                if _is_sensitive_path(entry.path):
+                                    continue
+                                norm = _normalize_path_str(entry.path, self._cwd)
+                                if (
+                                    not norm
+                                    or _is_sensitive_path(norm)
+                                    or _is_xdg_template_path(norm)
+                                ):
+                                    continue
+                                stat_sig = (st.st_mtime_ns, st.st_size)
+                                if effective_baseline and (
+                                    effective_baseline.get(norm) == stat_sig
+                                    or effective_baseline.get(entry.path) == stat_sig
+                                ):
+                                    continue
+                                self._add_mutated_file(norm, secrets=secrets)
+                                discovered.append(norm)
                         except OSError:
                             continue
             except OSError:
@@ -3460,8 +3872,8 @@ class ExecutionArtifactLedger:
                             discovered.append(cleaned)
 
             commits_list: list[str] = []
-            if git_start_head and git_start_head.strip():
-                rev_range = f"{git_start_head.strip()}..HEAD"
+            if effective_git_start_head and effective_git_start_head.strip():
+                rev_range = f"{effective_git_start_head.strip()}..HEAD"
                 log_raw = _run_git(
                     cwd_path,
                     ("log", rev_range, "--oneline", f"-n{MAX_GIT_COMMITS}"),
@@ -3499,7 +3911,7 @@ class ExecutionArtifactLedger:
             diff_stat = _collect_git_diff_stat(
                 cwd_path,
                 git_root=git_root,
-                git_start_head=git_start_head,
+                git_start_head=effective_git_start_head,
                 timeout_s=min(DEFAULT_GIT_DIFF_STAT_TIMEOUT_S, git_deadline - time.monotonic()),
                 secrets=all_secrets,
             )

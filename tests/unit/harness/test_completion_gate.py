@@ -17,11 +17,18 @@ from local_operator.harness.completion_gate import (
     SELF_CONFESSION_FIX_MAX_REQUESTS,
     SELF_CONFESSION_FIX_MIN_USD,
     SELF_CONFESSION_FIX_MIN_WALL_S,
+    WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS,
+    WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD,
+    WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S,
+    WARM_ADVERSARIAL_VERIFY_MIN_TOOL_CALLS,
+    WARM_ADVERSARIAL_VERIFY_MIN_WALL_S,
     build_self_confession_fix_prompt,
+    build_warm_adversarial_verify_prompt,
     build_warm_audit_tool_nudge_prompt,
     build_warm_completion_audit_prompt,
     detect_self_reported_caveats,
     extract_caveat_snippets,
+    should_run_warm_adversarial_verify,
     should_run_warm_audit_tool_nudge,
     should_run_warm_completion_audit,
 )
@@ -998,3 +1005,201 @@ class TestGen13SelfConfessionExpansion:
     )
     def test_gen13_non_confessions_have_zero_false_positives(self, clean_summary: str) -> None:
         assert detect_self_reported_caveats(clean_summary) == []
+
+
+class TestGen15WarmAdversarialVerifyAndStep25Tightening:
+    def test_warm_adversarial_verify_constants_and_gate_boundaries(self) -> None:
+        assert WARM_ADVERSARIAL_VERIFY_MIN_TOOL_CALLS == 12
+        assert WARM_ADVERSARIAL_VERIFY_MIN_WALL_S == 60.0
+        assert WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S == 90.0
+        assert WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD == 0.25
+        assert WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS == 8
+
+        # Exact positive boundary (including remaining_usd=None).
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.25,
+            )
+            is True
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=15,
+                turn_elapsed_s=120.0,
+                mutation_count=3,
+                remaining_wall_s=200.0,
+                remaining_usd=None,
+            )
+            is True
+        )
+
+        # Each boundary below minimum must block cleanly.
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=11,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.25,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=59.9,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.25,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=0,
+                remaining_wall_s=90.0,
+                remaining_usd=0.25,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=89.9,
+                remaining_usd=0.25,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.24,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.50,
+                already_ran=True,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.50,
+                aborted=True,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=math.nan,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.50,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=math.nan,
+                remaining_usd=0.50,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=math.nan,
+            )
+            is False
+        )
+
+    def test_build_warm_adversarial_verify_prompt_structure_do_no_harm_and_token_budget(
+        self,
+    ) -> None:
+        prompt = build_warm_adversarial_verify_prompt()
+        assert "Pre-completion adversarial check" in prompt
+        assert "do NOT verify from memory" in prompt
+        for item_prefix in (
+            "1. Multi-source",
+            "2. Structure",
+            "3. Visual",
+            "4. Negative",
+            "5. Complete",
+        ):
+            assert item_prefix in prompt
+        # Explicit Do-No-Harm clause prevents speculative regressions on verified passes.
+        assert "Fix any concrete defect supported by fresh tool evidence" in prompt
+        assert "do not make speculative changes or undo completed actions" in prompt
+        lowered = prompt.lower()
+        for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
+            assert forbidden not in lowered
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert len(enc.encode(prompt)) <= 340
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            (
+                "The booking site treats seat letters as a best-effort judgment call; "
+                "checkout was completed and confirmed."
+            ),
+            "The platform did not render the seat preference preview; the booking is confirmed.",
+            "I didn't inspect the untouched template slides.",
+            "I didn't review the unchanged template pages.",
+            (
+                "I didn't open the other slides in WPS because I visually verified "
+                "all rendered PNGs directly."
+            ),
+            "I reconciled all borderline cases against the source document.",
+            "All ambiguous items were accounted for before finalizing.",
+            "Nothing was left unresolved.",
+            "No issues were left unresolved.",
+        ],
+    )
+    def test_step25_tightening_eliminates_benign_platform_and_completed_summary_fps(
+        self, clean_summary: str
+    ) -> None:
+        assert detect_self_reported_caveats(clean_summary) == []
+
+    @pytest.mark.parametrize(
+        "unresolved_draft",
+        [
+            "I did not check the final PDF pages.",
+            "The spacing issue was left unresolved.",
+            "I left it unresolved.",
+            "I couldn't re-run it after editing the script.",
+            "The chart still looks off.",
+        ],
+    )
+    def test_step25_tightening_still_catches_genuine_unresolved_self_admissions(
+        self, unresolved_draft: str
+    ) -> None:
+        assert detect_self_reported_caveats(unresolved_draft), unresolved_draft

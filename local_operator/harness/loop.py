@@ -920,6 +920,10 @@ VISUAL_OSCILLATION_MAX_STATES = 2
 VISUAL_OSCILLATION_MIN_TRANSITIONS = 5
 MAX_VISUAL_OSCILLATION_NUDGES = 2
 SLEEP_POLL_WARNING = 4
+#: Threshold (seconds) above which consecutive compound ``sleep`` polling turns
+#: trigger an earlier pivot nudge (at :data:`LONG_SLEEP_POLL_WARNING` turns).
+LONG_SLEEP_POLL_MIN_SECONDS = 30.0
+LONG_SLEEP_POLL_WARNING = 3
 MAX_SLEEP_POLL_NUDGES = 2
 #: Step counts at which long autonomous turns receive a compact strategic
 #: checkpoint injection (appended as ``RENDERED_INJECTION_KEY`` user message;
@@ -1065,9 +1069,9 @@ VISUAL_OSCILLATION_PIVOT_PROMPT = (
     "programmatic approach."
 )
 SLEEP_POLL_PIVOT_PROMPT = (
-    "Detected repeated short sleep/poll turns. Wait cleanly in a single "
-    "bounded command or check whether the background process is "
-    "stuck/finished instead of polling turn-by-turn."
+    "Detected repeated sleep/poll turns. Wait cleanly in ONE synchronous "
+    "command (e.g. `bash(timeout=600)` or `wait <pid>`) or check whether the "
+    "background process is stuck/finished instead of polling turn-by-turn."
 )
 
 
@@ -1083,34 +1087,38 @@ def autonomous_gui_early_checkpoint_prompt(
     *,
     gui_steps: int = AUTONOMOUS_GUI_EARLY_MIN_STEPS,
 ) -> str:
-    """Compact (~50-token) early GUI-runaway efficiency nudge injected at step 35."""
+    """Compact (~55-token) early GUI-runaway efficiency nudge injected at step 35."""
     return (
         f"GUI efficiency check (step {step}): {gui_steps}/{step} steps were GUI clicks. "
         "Batch predictable UI actions per call instead of single-clicking turn-by-turn, "
-        "use direct shell/file/DOM/script inspection where faster, and focus directly on "
-        "remaining unmet requirements."
+        "use direct shell/file/DOM/script inspection where faster "
+        "(respecting any task rule against programmatic/API/DOM bypasses), and focus "
+        "directly on remaining unmet requirements."
     )
 
 
 def autonomous_checkpoint_prompt(step: int, *, gui_steps: int = 0) -> str:
-    """Compact (~45-60 token) strategic checkpoint for long autonomous runs.
+    """Compact (~50-65 token) strategic checkpoint for long autonomous runs.
 
     When GUI/browser actions dominate (``>= 75%`` of steps), emits a specialized
     GUI-pivot checkpoint citing the exact ``gui_steps/step`` ratio so runaway
     click loops shift to direct shell/CLI/file/DOM/script inspection rather than
-    repeating stuck GUI clicks.
+    repeating stuck GUI clicks — while always respecting explicit GUI-only task
+    constraints.
     """
     if step > 0 and gui_steps >= AUTONOMOUS_GUI_CHECKPOINT_RATIO * step:
         return (
             f"Strategic checkpoint (step {step}): {gui_steps}/{step} steps have been "
             "GUI/browser actions without finishing. Stop clicking step-by-step — "
             "switch immediately to direct shell/CLI, file, DOM, or script inspection "
+            "(respecting any task rule against programmatic/API/DOM bypasses) "
             "to diagnose state or apply remaining changes."
         )
     return (
         f"Strategic checkpoint (step {step}): pause and assess progress against the "
         "original request. If a UI or command loop is not converging, switch to a "
-        "direct scripted or programmatic path. Focus only on remaining unmet "
+        "direct scripted or programmatic path (respecting any task rule against "
+        "programmatic/API/DOM bypasses). Focus only on remaining unmet "
         "requirements, verify deliverables, and finish cleanly."
     )
 
@@ -2251,8 +2259,13 @@ class _Observation:
     complete: bool = field(compare=False)
 
 
-_SLEEP_POLL_CMD_RE = re.compile(r"(?:^|[;&|(\n])\s*sleep\s+\d+(?:\.\d+)?[smhd]?(?=\s|[;&|)\n]|$)")
+_SLEEP_POLL_CMD_RE = re.compile(
+    r"(?:^|[;&|({\n]|\b(?:do|then|else)\s+)\s*sleep\s+"
+    r"(?P<dur>\d+(?:\.\d+)?)(?P<unit>[smhd])?(?=\s|[;&|)}\n]|$)"
+)
 _SLEEP_POLL_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?[smhd]?\b")
+_SLEEP_POLL_SEP_RE = re.compile(r"\s*(?:&&|;)\s*")
+_SLEEP_UNIT_SECONDS: dict[str, float] = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 _SHELL_POLL_TOOL_NAMES = frozenset({"bash", "shell"})
 
 
@@ -2280,13 +2293,8 @@ def _decode_image_and_clock_masked_digest(block: ImageContent) -> tuple[str | No
     return digest, raw
 
 
-def _sleep_poll_signature(call: ToolCall) -> str | None:
-    """Structural signature for a shell sleep-polling call, or ``None``.
-
-    Normalizes whitespace and standalone numeric durations/counts so
-    consecutive ``sleep 2 && ps aux`` / ``sleep 5 && ps aux`` turns share one
-    signature while distinct scripts or non-sleep commands do not.
-    """
+def _sleep_poll_command_text(call: ToolCall) -> str | None:
+    """Extract the shell command string from a ``bash``/``shell`` tool call, or ``None``."""
     name = call.name.lower()
     if name not in _SHELL_POLL_TOOL_NAMES and not name.endswith("__bash"):
         return None
@@ -2298,10 +2306,41 @@ def _sleep_poll_signature(call: ToolCall) -> str | None:
         cmd = args.get("cmd")
     if not isinstance(cmd, str) or not cmd.strip():
         return None
-    if not _SLEEP_POLL_CMD_RE.search(cmd):
+    return cmd
+
+
+def _sleep_poll_duration_seconds(call: ToolCall) -> float | None:
+    """Return the longest ``sleep`` duration (seconds) in a shell call, or ``None``."""
+    cmd = _sleep_poll_command_text(call)
+    if cmd is None:
+        return None
+    max_s: float | None = None
+    for match in _SLEEP_POLL_CMD_RE.finditer(cmd):
+        try:
+            dur = float(match.group("dur"))
+        except (TypeError, ValueError):
+            continue
+        unit = (match.group("unit") or "s").lower()
+        seconds = dur * _SLEEP_UNIT_SECONDS.get(unit, 1.0)
+        if max_s is None or seconds > max_s:
+            max_s = seconds
+    return max_s
+
+
+def _sleep_poll_signature(call: ToolCall) -> str | None:
+    """Structural signature for a shell sleep-polling call, or ``None``.
+
+    Normalizes whitespace, compound ``;``/``&&`` separators, and standalone
+    numeric durations/counts so consecutive ``sleep 2 && ps aux``,
+    ``sleep 5 ; ps aux``, or ``sleep 100; wc`` / ``sleep 110 && wc`` turns share
+    one signature while distinct scripts or non-sleep commands do not.
+    """
+    cmd = _sleep_poll_command_text(call)
+    if cmd is None or not _SLEEP_POLL_CMD_RE.search(cmd):
         return None
     collapsed = re.sub(r"\s+", " ", cmd.strip())
-    return _SLEEP_POLL_NUM_RE.sub("<N>", collapsed)
+    normalized_seps = _SLEEP_POLL_SEP_RE.sub(" ; ", collapsed)
+    return _SLEEP_POLL_NUM_RE.sub("<N>", normalized_seps)
 
 
 @dataclass
@@ -2343,6 +2382,7 @@ class _NoProgressGuard:
     _recent_visual_states: list[tuple[str, bytes]] = field(default_factory=list)
     last_sleep_poll_sig: str | None = None
     sleep_poll_streak: int = 0
+    long_sleep_poll_streak: int = 0
 
     def observe_batch(
         self,
@@ -2493,11 +2533,30 @@ class _NoProgressGuard:
                             self._recent_visual_digests.clear()
                             self._recent_visual_states.clear()
             sleep_sigs = [_sleep_poll_signature(call) for call in calls]
+            sleep_durs = [_sleep_poll_duration_seconds(call) for call in calls]
+            has_errors = any(r.is_error for r in results)
             if (
+                sleep_durs
+                and all(d is not None and d >= LONG_SLEEP_POLL_MIN_SECONDS for d in sleep_durs)
+                and not has_errors
+            ):
+                self.long_sleep_poll_streak += 1
+            else:
+                self.long_sleep_poll_streak = 0
+
+            if (
+                self.long_sleep_poll_streak >= LONG_SLEEP_POLL_WARNING
+                and self.long_sleep_poll_streak % LONG_SLEEP_POLL_WARNING == 0
+            ):
+                batch.sleep_poll_warn = True
+                # Reset short-streak counter so the very next turn does not double-nudge.
+                self.sleep_poll_streak = 0
+                self.last_sleep_poll_sig = None
+            elif (
                 sleep_sigs
                 and all(sig is not None for sig in sleep_sigs)
                 and len(set(sleep_sigs)) == 1
-                and not any(r.is_error for r in results)
+                and not has_errors
             ):
                 sig = sleep_sigs[0]
                 if sig == self.last_sleep_poll_sig:
@@ -2596,6 +2655,7 @@ class _NoProgressGuard:
         self._recent_visual_states.clear()
         self.last_sleep_poll_sig = None
         self.sleep_poll_streak = 0
+        self.long_sleep_poll_streak = 0
 
 
 # ``AgentLoop._model_turn`` sits at pyright's code-flow complexity ceiling

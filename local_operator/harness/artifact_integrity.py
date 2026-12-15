@@ -37,9 +37,12 @@ from __future__ import annotations
 import ast
 import io
 import json
+import math
+import os
 import posixpath
 import re
 import shlex
+import subprocess
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -51,6 +54,7 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from local_operator import redaction_shapes
 from local_operator.harness.pdf_pages import pdf_page_count
 
 # ---------------------------------------------------------------------------
@@ -74,6 +78,237 @@ _ZIP_READ_CHUNK_BYTES = 64 * 1024
 DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024
 #: Default upper bound on text size inspected by :func:`check_text_syntax` (<2 ms target).
 DEFAULT_MAX_TEXT_BYTES = 1024 * 1024
+#: Default upper bound on file size scanned by credential-leak checks (256 KiB).
+DEFAULT_MAX_CREDENTIAL_FILE_BYTES = 256 * 1024
+
+#: File extensions supported by :func:`capture_structural_fingerprint`.
+STRUCTURAL_FINGERPRINT_EXTENSIONS: frozenset[str] = frozenset(
+    {".pptx", ".xlsx", ".xlsm", ".docx", ".tex"}
+)
+
+#: Canonical LaTeX structural environments tracked by :class:`StructuralFingerprint`.
+_TEX_TRACKED_ENVS: tuple[str, ...] = (
+    "itemize",
+    "enumerate",
+    "tabular",
+    "table",
+    "figure",
+    "equation",
+)
+#: Structural LaTeX environments whose complete disappearance triggers ``TEX_STRUCTURE_DROPPED``.
+_TEX_REQUIRED_STRUCTURE_ENVS: frozenset[str] = frozenset(
+    {"itemize", "enumerate", "tabular", "table", "figure"}
+)
+#: Common starred/package variants normalized to their canonical structural family so
+#: legitimate upgrades (e.g. ``tabular`` -> ``tabularx``) never false-trigger.
+_TEX_ENV_ALIASES: dict[str, str] = {
+    "itemize": "itemize",
+    "itemize*": "itemize",
+    "enumerate": "enumerate",
+    "enumerate*": "enumerate",
+    "tabular": "tabular",
+    "tabular*": "tabular",
+    "tabularx": "tabular",
+    "tabulary": "tabular",
+    "longtable": "tabular",
+    "table": "table",
+    "table*": "table",
+    "figure": "figure",
+    "figure*": "figure",
+    "equation": "equation",
+    "equation*": "equation",
+}
+_TEX_TABLE_ENV_NAMES: frozenset[str] = frozenset(
+    {"tabular", "tabular*", "tabularx", "tabulary", "longtable"}
+)
+_TEX_LIST_ENV_NAMES: frozenset[str] = frozenset({"itemize", "itemize*", "enumerate", "enumerate*"})
+
+#: Standalone template-placeholder markers matched strictly on table cells, ``\item``
+#: bodies, or standalone slide/doc placeholder runs (never on prose em-dashes ``---``).
+_STANDALONE_PLACEHOLDER_RE = re.compile(
+    r"^(?:---|TBD|TODO|FIXME|XXX|XX+(?:\.X+)?%)$",
+    re.IGNORECASE,
+)
+#: Unmistakable inline bracketed or percentage template placeholders.
+_INLINE_PLACEHOLDER_RE = re.compile(
+    r"\[(?:TBD|TODO|FIXME|XXX|INSERT[^\]]{0,60})\]|\bXX+(?:\.X+)?%",
+    re.IGNORECASE,
+)
+#: Explicit label-then-placeholder suffix inside a table cell or ``\item``
+#: (e.g. ``Entropy: ---`` or ``Metric: TBD``), excluding mid-sentence dashes.
+_TRAILING_COLON_PLACEHOLDER_RE = re.compile(
+    r":\s*(?:---|TBD|TODO|FIXME|XXX)\s*$",
+    re.IGNORECASE,
+)
+_TEX_MULTICOLUMN_RE = re.compile(r"^\\multicolumn\s*\{[^{}]*\}\s*\{[^{}]*\}\s*\{(.*)\}$", re.DOTALL)
+_TEX_SIMPLE_WRAPPER_RE = re.compile(
+    r"^\\(?:textbf|textit|emph|text|mathrm|mathbf|mathit|underline|centerline|texttt)\s*\{(.*)\}$",
+    re.DOTALL,
+)
+_TEX_TABLE_RULE_RE = re.compile(
+    r"\\(?:hline|toprule|midrule|bottomrule|hlinefill|addlinespace(?:\[[^\]]*\])?|"
+    r"cline\{[^{}]*\}|cmidrule(?:\([^)]*\))?\{[^{}]*\}|multicolumn\b(?![^{]*\{))"
+)
+
+#: High-precision subset of :data:`redaction_shapes.CREDENTIAL_SHAPES` evaluated directly
+#: so broad rules (``cookie-header``, generic ``credential-assignment``) never cause
+#: source-code false positives or swallow issuer-specific token labels.
+_HIGH_PRECISION_CREDENTIAL_LABELS: frozenset[str] = frozenset(
+    {
+        "pem-private-key",
+        "gcp-service-account-key",
+        "gcp-service-account-value",
+        "gcp-service-account-value-open",
+        "aws-access-key-id",
+        "github-token",
+        "github-pat",
+        "google-api-key",
+        "google-oauth-token",
+        "slack-token",
+        "slack-webhook-url",
+        "stripe-key",
+        "sendgrid-key",
+        "vendor-prefixed-token",
+        "minerva-api-key",
+        "npmrc-auth-token",
+        "dsn-password",
+        "dsn-password-plain",
+    }
+)
+_HIGH_PRECISION_CREDENTIAL_SHAPES: tuple[redaction_shapes.Shape, ...] = tuple(
+    shape
+    for shape in redaction_shapes.CREDENTIAL_SHAPES
+    if shape.label in _HIGH_PRECISION_CREDENTIAL_LABELS
+)
+
+#: High-confidence quoted key-assignment pattern (catches e.g. ``WANDB_API_KEY = "..."``,
+#: ``os.environ["WANDB_API_KEY"] = "..."``, JSON/Python dict ``{"wandb_api_key": "..."}``,
+#: and ``AWS_SECRET_ACCESS_KEY = "..."`` where the token has no issuer prefix).
+_CREDENTIAL_KEY_ASSIGN_QUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?P<key>(?:WANDB|OPENAI|ANTHROPIC|HF|HUGGING_FACE|GITHUB|GITLAB|"
+    r"AWS_SECRET|STRIPE|SLACK|API)_?(?:API_|ACCESS_)?(?:KEY|TOKEN|SECRET))"
+    r"""(?:["']\s*\]?)?\s*[:=]\s*(?P<q>["'])(?P<val>[A-Za-z0-9_\-./+=]{16,})(?P=q)""",
+    re.IGNORECASE,
+)
+#: High-confidence unquoted key-assignment pattern for ``.env`` / shell / YAML lines
+#: (requires ``>= 20`` token chars containing at least one digit so plain words/identifiers
+#: never match).
+_CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?P<key>(?:WANDB|OPENAI|ANTHROPIC|HF|HUGGING_FACE|GITHUB|GITLAB|"
+    r"AWS_SECRET|STRIPE|SLACK|API)_?(?:API_|ACCESS_)?(?:KEY|TOKEN|SECRET))"
+    r"\s*[:=]\s*(?P<val>(?=[A-Za-z0-9_\-./+=]*\d)[A-Za-z0-9_\-./+=]{20,})(?=\s*(?:#|$))",
+    re.IGNORECASE,
+)
+
+#: Substrings inside a candidate secret value that identify a non-secret placeholder.
+_PLACEHOLDER_SECRET_SUBSTRINGS: tuple[str, ...] = (
+    "example",
+    "dummy",
+    "placeholder",
+    "your_",
+    "your-",
+    "changeme",
+    "change_me",
+    "change-me",
+    "redacted",
+    "xxxx",
+    "test_",
+    "fake",
+    "os.environ",
+    "os.getenv",
+)
+#: Exact generic words ignored as placeholder DSN passwords
+#: (e.g. ``postgres://user:password@host``).
+_GENERIC_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "secret",
+        "pass",
+        "admin",
+        "root",
+        "postgres",
+        "test",
+        "dev",
+        "local",
+        "localhost",
+        "none",
+        "null",
+        "true",
+        "false",
+    }
+)
+_TEMPLATE_VALUE_RE = re.compile(r"<[^<>\s]{1,64}>|\$\{[^}\s]{1,64}\}|\{\{[^}\s]{1,64}\}\}")
+#: Identifier-style environment variable name (requires ``_`` so uppercase hex tokens
+#: like ``ABCDEF0123...`` are never mistaken for env-var lookup identifiers).
+_ENV_VAR_IDENT_RE = re.compile(r"^[A-Z][A-Z0-9_]*_[A-Z0-9_]+$")
+#: Filesystem path and URL prefixes rejected by :func:`_is_placeholder_secret_value`
+#: (except ``slack-webhook-url``) so permitting ``/+=`` in base64/AWS secrets never
+#: false-positives on paths or URLs.
+_NON_SECRET_PATH_OR_URL_PREFIXES: tuple[str, ...] = (
+    "/",
+    "./",
+    "../",
+    "http://",
+    "https://",
+)
+_TEST_FIXTURE_DIR_NAMES: frozenset[str] = frozenset({"tests", "fixtures"})
+_NON_TEXT_CREDENTIAL_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".ico",
+        ".pdf",
+        ".pptx",
+        ".xlsx",
+        ".xlsm",
+        ".docx",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".wav",
+        ".mp3",
+        ".pyc",
+        ".so",
+        ".dylib",
+        ".dll",
+        ".exe",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".sqlite",
+        ".db",
+        ".pkl",
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".bin",
+        ".npy",
+        ".npz",
+        ".parquet",
+        ".feather",
+        ".onnx",
+        ".safetensors",
+    }
+)
+_GIT_CREDENTIAL_REMEDIATION_HINT = (  # i18n: ignore model-facing prompt
+    "Externalize credentials to environment variables or a gitignored .env file, "
+    "remove secrets from tracked files, rewrite git history if already committed/pushed, "
+    "and verify with `git log -p`."
+)
 
 #: Maximum sample locations listed per grouped integrity finding.
 MAX_FINDING_SAMPLES = 5
@@ -274,6 +509,29 @@ class IcsInspection:
     events: list[IcsComponent] = field(default_factory=list)
     todos: list[IcsComponent] = field(default_factory=list)
     findings: list[IntegrityFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class StructuralFingerprint:
+    """Compact pre-mutation structural snapshot for preservation diff validation.
+
+    Captured lazily before edits (or during turn-start workspace baseline scans)
+    so completion-time Step 2.25 can detect destructive template wipes, dropped
+    LaTeX structural environments, dropped spreadsheet charts, and partially
+    filled templates with leftover placeholders at zero false-positive risk.
+    """
+
+    kind: str
+    slide_count: int = 0
+    slide_metrics: tuple[tuple[int, int, int, int], ...] = ()
+    sheet_names: tuple[str, ...] = ()
+    total_charts: int = 0
+    chart_types: tuple[str, ...] = ()
+    env_counts: tuple[tuple[str, int], ...] = ()
+    table_count: int = 0
+    heading_count: int = 0
+    image_count: int = 0
+    placeholder_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -2807,4 +3065,945 @@ def check_artifacts_batch(
         seen.add(key)
         findings.extend(check_artifact_integrity(p, max_file_bytes=max_file_bytes))
         checked += 1
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Pre-mutation structural fingerprinting & preservation diff checks
+# ---------------------------------------------------------------------------
+
+
+def _strip_tex_cell_wrappers(text: str) -> str:
+    """Unwrap common single-argument LaTeX styling macros around a table/list cell."""
+    cleaned = text.strip()
+    for _ in range(4):
+        if len(cleaned) >= 2 and cleaned.startswith("$") and cleaned.endswith("$"):
+            cleaned = cleaned[1:-1].strip()
+            continue
+        mc = _TEX_MULTICOLUMN_RE.match(cleaned)
+        if mc is not None:
+            cleaned = mc.group(1).strip()
+            continue
+        wrap = _TEX_SIMPLE_WRAPPER_RE.match(cleaned)
+        if wrap is not None:
+            cleaned = wrap.group(1).strip()
+            continue
+        break
+    # Unescape LaTeX percent (`XX\%` -> `XX%`) after comment stripping has already run.
+    return cleaned.replace(r"\%", "%").strip()
+
+
+def _count_text_placeholders(text: str, *, is_tex: bool = False) -> int:
+    """Count explicit template placeholders inside a table cell, list item, or slide run.
+
+    Never matches prose em-dashes ``---`` inside normal sentences: ``---`` only
+    counts when it is the entire stripped cell/item value (or immediately follows
+    a trailing label colon like ``Entropy: ---``).
+    """
+    cleaned = _strip_tex_cell_wrappers(text) if is_tex else text.strip()
+    if not cleaned:
+        return 0
+    if _STANDALONE_PLACEHOLDER_RE.fullmatch(cleaned) is not None:
+        return 1
+    inline_hits = len(_INLINE_PLACEHOLDER_RE.findall(cleaned))
+    if inline_hits > 0:
+        return inline_hits
+    if _TRAILING_COLON_PLACEHOLDER_RE.search(cleaned) is not None:
+        return 1
+    return 0
+
+
+def _strip_tex_comments_and_verbatim(content: str) -> str:
+    """Remove unescaped ``%`` comments and verbatim environment bodies from LaTeX text."""
+    out_lines: list[str] = []
+    in_verbatim_env: str | None = None
+    for raw_line in content.splitlines():
+        if in_verbatim_env is not None:
+            end_marker = f"\\end{{{in_verbatim_env}}}"
+            pos = raw_line.find(end_marker)
+            if pos == -1:
+                continue
+            raw_line = raw_line[pos + len(end_marker) :]
+            in_verbatim_env = None
+        i = 0
+        n = len(raw_line)
+        kept: list[str] = []
+        while i < n:
+            if in_verbatim_env is not None:
+                end_marker = f"\\end{{{in_verbatim_env}}}"
+                pos = raw_line.find(end_marker, i)
+                if pos == -1:
+                    break
+                in_verbatim_env = None
+                i = pos + len(end_marker)
+                continue
+            ch = raw_line[i]
+            if ch == "%" and _count_preceding_backslashes(raw_line, i) % 2 == 0:
+                break
+            if ch == "\\":
+                env_match = re.match(r"\\begin\{([^{}]+)\}", raw_line[i:])
+                if env_match is not None and env_match.group(1).strip() in _TEX_VERBATIM_ENVS:
+                    in_verbatim_env = env_match.group(1).strip()
+                    i += env_match.end()
+                    continue
+            kept.append(ch)
+            i += 1
+        out_lines.append("".join(kept))
+    return "\n".join(out_lines)
+
+
+def _split_unescaped_tex(text: str, delim: str) -> list[str]:
+    """Split ``text`` on unescaped single-character ``delim`` (e.g. ``&``)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == delim and _count_preceding_backslashes(text, i) % 2 == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _extract_tex_env_bodies(cleaned_tex: str, target_envs: frozenset[str]) -> list[str]:
+    """Return non-nested inner bodies for all environments whose name is in ``target_envs``."""
+    bodies: list[str] = []
+    token_re = re.compile(r"\\(begin|end)\{([^{}]+)\}")
+    active_env: str | None = None
+    active_depth = 0
+    body_start = 0
+
+    for match in token_re.finditer(cleaned_tex):
+        kind = match.group(1)
+        env_name = match.group(2).strip()
+        if active_env is None:
+            if kind == "begin" and env_name in target_envs:
+                active_env = env_name
+                active_depth = 1
+                body_start = match.end()
+        else:
+            if env_name == active_env:
+                if kind == "begin":
+                    active_depth += 1
+                else:
+                    active_depth -= 1
+                    if active_depth == 0:
+                        bodies.append(cleaned_tex[body_start : match.start()])
+                        active_env = None
+    return bodies
+
+
+def _count_tex_placeholders(cleaned_tex: str) -> int:
+    """Count placeholder markers inside LaTeX table cells and ``\\item`` values only."""
+    count = 0
+
+    # 1. Table cells inside tabular/tabular*/tabularx/longtable environments.
+    for body in _extract_tex_env_bodies(cleaned_tex, _TEX_TABLE_ENV_NAMES):
+        # Skip optional column specifiers at the start of tabular (`{lcc}` / `[t]{lcc}`).
+        trimmed = body.lstrip()
+        while trimmed.startswith(("[", "{")):
+            open_ch = trimmed[0]
+            close_ch = "]" if open_ch == "[" else "}"
+            depth = 0
+            end_idx = -1
+            for idx, ch in enumerate(trimmed):
+                if ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx
+                        break
+            if end_idx == -1:
+                break
+            trimmed = trimmed[end_idx + 1 :].lstrip()
+
+        rows = re.split(r"\\\\(?:\s*\[[^\]]*\])?|\\tabularnewline\b", trimmed)
+        for row in rows:
+            row_clean = _TEX_TABLE_RULE_RE.sub("", row).strip()
+            if not row_clean:
+                continue
+            for cell in _split_unescaped_tex(row_clean, "&"):
+                cell_clean = _TEX_TABLE_RULE_RE.sub("", cell).strip()
+                if cell_clean:
+                    count += _count_text_placeholders(cell_clean, is_tex=True)
+
+    # 2. List items inside itemize/enumerate environments.
+    item_re = re.compile(r"\\item\b")
+    for body in _extract_tex_env_bodies(cleaned_tex, _TEX_LIST_ENV_NAMES):
+        starts = [m.end() for m in item_re.finditer(body)]
+        for idx, start in enumerate(starts):
+            end = starts[idx + 1] - len(r"\item") if idx + 1 < len(starts) else len(body)
+            item_text = body[start:end].strip()
+            # Only strip optional `\item[label]` when immediately attached with no space
+            # and followed by real item text (so `\item [TBD]` stays intact as a placeholder).
+            if body[start : start + 1] == "[":
+                close_pos = item_text.find("]")
+                if close_pos != -1 and item_text[close_pos + 1 :].strip():
+                    item_text = item_text[close_pos + 1 :].strip()
+            if item_text:
+                count += _count_text_placeholders(item_text, is_tex=True)
+
+    return count
+
+
+def _count_pptx_slide_metrics(
+    sp_tree: ET.Element,
+    slide_rels: Sequence[_OoxmlRel],
+) -> tuple[int, int, int, int, int]:
+    """Return ``(shape_count, chart_count, image_count, table_count, placeholder_count)``."""
+    shape_count = 0
+    xml_charts = 0
+    xml_pics = 0
+    table_count = 0
+    placeholder_count = 0
+
+    def _walk(container: ET.Element) -> None:
+        nonlocal shape_count, xml_charts, xml_pics, table_count, placeholder_count
+        for child in container:
+            local = _local_name(child.tag)
+            if local == "sp":
+                shape_count += 1
+                tx_body = next((c for c in child if _local_name(c.tag) == "txBody"), None)
+                if tx_body is not None:
+                    for para in _extract_txbody_paragraphs(tx_body):
+                        placeholder_count += _count_text_placeholders(para)
+            elif local == "cxnSp":
+                shape_count += 1
+            elif local == "pic":
+                shape_count += 1
+                xml_pics += 1
+            elif local == "graphicFrame":
+                shape_count += 1
+                for sub in child.iter():
+                    slocal = _local_name(sub.tag)
+                    if slocal == "chart":
+                        xml_charts += 1
+                    elif slocal == "tbl":
+                        table_count += 1
+                        for row in _extract_pptx_table(sub):
+                            for cell in row:
+                                placeholder_count += _count_text_placeholders(cell)
+            elif local == "grpSp":
+                _walk(child)
+
+    _walk(sp_tree)
+
+    rel_charts = sum(
+        1 for rel in slide_rels if not rel.external and rel.rel_type.lower().endswith("/chart")
+    )
+    rel_images = sum(
+        1
+        for rel in slide_rels
+        if not rel.external
+        and (
+            rel.rel_type.lower().endswith("/image")
+            or rel.resolved_target.lower().startswith("ppt/media/")
+        )
+    )
+    return (
+        shape_count,
+        max(xml_charts, rel_charts),
+        max(xml_pics, rel_images),
+        table_count,
+        placeholder_count,
+    )
+
+
+def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
+    budget = XmlReadBudget()
+    with zipfile.ZipFile(path, "r") as zf:
+        member_map = _validate_zip_archive(zf)
+        pres_info = _lookup_member(member_map, "ppt/presentation.xml")
+        if pres_info is None:
+            return None
+        pres_root = safe_parse_xml_bytes(
+            safe_read_zip_member(zf, pres_info, budget=budget),
+            context="ppt/presentation.xml",
+        )
+        pres_rels = _parse_rels(zf, member_map, "ppt/presentation.xml", budget)
+        rel_by_id = {r.rel_id: r for r in pres_rels if not r.external}
+
+        slide_members: list[str] = []
+        for elem in pres_root.iter():
+            if _local_name(elem.tag) != "sldId":
+                continue
+            rel = rel_by_id.get(_rel_id_attr(elem))
+            if rel is not None:
+                slide_members.append(rel.resolved_target)
+        if not slide_members:
+            slide_members = sorted(
+                (
+                    name
+                    for name in member_map
+                    if re.match(r"^ppt/slides/slide\d+\.xml$", name, re.IGNORECASE)
+                ),
+                key=_natural_sort_key,
+            )
+
+        metrics: list[tuple[int, int, int, int]] = []
+        total_placeholders = 0
+        for slide_member in slide_members:
+            slide_info = _lookup_member(member_map, slide_member)
+            if slide_info is None:
+                metrics.append((0, 0, 0, 0))
+                continue
+            slide_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, slide_info, budget=budget),
+                context=slide_member,
+            )
+            slide_rels = _parse_rels(zf, member_map, slide_member, budget)
+            sp_tree = next((e for e in slide_root.iter() if _local_name(e.tag) == "spTree"), None)
+            if sp_tree is None:
+                metrics.append((0, 0, 0, 0))
+                continue
+            shapes, charts, images, tables, placeholders = _count_pptx_slide_metrics(
+                sp_tree, slide_rels
+            )
+            metrics.append((shapes, charts, images, tables))
+            total_placeholders += placeholders
+
+    return StructuralFingerprint(
+        kind="pptx",
+        slide_count=len(metrics),
+        slide_metrics=tuple(metrics),
+        total_charts=sum(m[1] for m in metrics),
+        image_count=sum(m[2] for m in metrics),
+        table_count=sum(m[3] for m in metrics),
+        placeholder_count=total_placeholders,
+    )
+
+
+def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
+    budget = XmlReadBudget()
+    with zipfile.ZipFile(path, "r") as zf:
+        member_map = _validate_zip_archive(zf)
+        wb_info = _lookup_member(member_map, "xl/workbook.xml")
+        if wb_info is None:
+            return None
+        wb_root = safe_parse_xml_bytes(
+            safe_read_zip_member(zf, wb_info, budget=budget),
+            context="xl/workbook.xml",
+        )
+        sheet_names = tuple(
+            elem.attrib.get("name", "Sheet")
+            for elem in wb_root.iter()
+            if _local_name(elem.tag) == "sheet"
+        )
+        chart_members = sorted(
+            (name for name in member_map if _XLSX_CHART_RE.match(name)),
+            key=_natural_sort_key,
+        )
+        chart_types: list[str] = []
+        for chart_name in chart_members:
+            c_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, member_map[chart_name], budget=budget),
+                context=chart_name,
+            )
+            plot_area = next((e for e in c_root.iter() if _local_name(e.tag) == "plotArea"), None)
+            if plot_area is None:
+                continue
+            for child in plot_area:
+                local = _local_name(child.tag)
+                if local.endswith("Chart"):
+                    chart_types.append(local)
+
+    return StructuralFingerprint(
+        kind="xlsx",
+        sheet_names=sheet_names,
+        total_charts=len(chart_members),
+        chart_types=tuple(chart_types),
+    )
+
+
+def _fingerprint_docx(path: Path) -> StructuralFingerprint | None:
+    budget = XmlReadBudget()
+    with zipfile.ZipFile(path, "r") as zf:
+        member_map = _validate_zip_archive(zf)
+        doc_info = _lookup_member(member_map, "word/document.xml")
+        if doc_info is None:
+            return None
+        doc_root = safe_parse_xml_bytes(
+            safe_read_zip_member(zf, doc_info, budget=budget),
+            context="word/document.xml",
+        )
+
+        table_count = 0
+        heading_count = 0
+        placeholder_count = 0
+        body = next((c for c in doc_root if _local_name(c.tag) == "body"), None)
+        if body is not None:
+            for child in body:
+                local = _local_name(child.tag)
+                if local == "p":
+                    if _docx_heading_level(child) > 0:
+                        heading_count += 1
+                    text = _extract_docx_paragraph_text(child)
+                    if text:
+                        placeholder_count += _count_text_placeholders(text)
+                elif local == "tbl":
+                    table_count += 1
+                    for row in _extract_docx_table(child):
+                        for cell in row:
+                            placeholder_count += _count_text_placeholders(cell)
+
+        xml_images = sum(1 for elem in doc_root.iter() if _local_name(elem.tag) == "blip")
+        rel_images = sum(
+            1
+            for rel in _parse_rels(zf, member_map, "word/document.xml", budget)
+            if not rel.external
+            and (
+                rel.rel_type.lower().endswith("/image")
+                or rel.resolved_target.lower().startswith("word/media/")
+            )
+        )
+
+    return StructuralFingerprint(
+        kind="docx",
+        table_count=table_count,
+        heading_count=heading_count,
+        image_count=max(xml_images, rel_images),
+        placeholder_count=placeholder_count,
+    )
+
+
+def _fingerprint_tex(path: Path, *, max_file_bytes: int) -> StructuralFingerprint | None:
+    limit = min(max_file_bytes, DEFAULT_MAX_TEXT_BYTES)
+    st = path.stat()
+    if st.st_size > limit:
+        return None
+    content = path.read_text(encoding="utf-8", errors="replace")
+    cleaned = _strip_tex_comments_and_verbatim(content)
+    counts: dict[str, int] = {env: 0 for env in _TEX_TRACKED_ENVS}
+    for match in re.finditer(r"\\begin\{([^{}]+)\}", cleaned):
+        canonical = _TEX_ENV_ALIASES.get(match.group(1).strip())
+        if canonical is not None:
+            counts[canonical] += 1
+    placeholder_count = _count_tex_placeholders(cleaned)
+    return StructuralFingerprint(
+        kind="tex",
+        env_counts=tuple((env, counts[env]) for env in _TEX_TRACKED_ENVS),
+        table_count=counts["tabular"],
+        image_count=counts["figure"],
+        placeholder_count=placeholder_count,
+    )
+
+
+def capture_structural_fingerprint(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> StructuralFingerprint | None:
+    """Capture a fast, ZIP-bomb/XXE-safe structural fingerprint for structured deliverables.
+
+    Supports ``.pptx``, ``.xlsx``/``.xlsm``, ``.docx``, and ``.tex``. Returns
+    ``None`` cleanly for unsupported extensions, missing/oversized files, or
+    unreadable/corrupt inputs.
+    """
+    target = Path(path)
+    suffix = target.suffix.lower()
+    if suffix not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+        return None
+    try:
+        st = target.stat()
+        if st.st_size <= 0 or st.st_size > max_file_bytes:
+            return None
+        if suffix == ".pptx":
+            return _fingerprint_pptx(target)
+        if suffix in (".xlsx", ".xlsm"):
+            return _fingerprint_xlsx(target)
+        if suffix == ".docx":
+            return _fingerprint_docx(target)
+        if suffix == ".tex":
+            return _fingerprint_tex(target, max_file_bytes=max_file_bytes)
+    except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError, OoxmlSafetyError):
+        return None
+    return None
+
+
+def check_structural_preservation(
+    path: Path,
+    pre: StructuralFingerprint,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> list[IntegrityFinding]:
+    """Diff a mutated artifact against its pre-mutation :class:`StructuralFingerprint`.
+
+    All rules are strictly differential so untouched drafts, newly created files,
+    and clean in-place text/value edits produce zero false positives.
+    """
+    target = Path(path)
+    path_str = str(target)
+    post = capture_structural_fingerprint(target, max_file_bytes=max_file_bytes)
+    if post is None or post.kind != pre.kind:
+        return []
+
+    findings: list[IntegrityFinding] = []
+
+    # 1. PPTX_TEMPLATE_WIPED (blocking): >= max(2, ceil(0.35 * pre.slide_count))
+    #    slides dropped or lost >=50% non-text visuals (when >=1) or >=60% shapes (when >=5).
+    if pre.kind == "pptx" and pre.slide_count >= 3:
+        min_affected = max(2, math.ceil(0.35 * pre.slide_count))
+        paired = min(len(pre.slide_metrics), len(post.slide_metrics))
+        affected: list[str] = []
+        for idx in range(paired):
+            pre_shapes, pre_charts, pre_imgs, _pre_tables = pre.slide_metrics[idx]
+            post_shapes, post_charts, post_imgs, _post_tables = post.slide_metrics[idx]
+            pre_visuals = pre_charts + pre_imgs
+            post_visuals = post_charts + post_imgs
+            lost_visuals = pre_visuals >= 1 and (post_visuals * 2 <= pre_visuals)
+            lost_shapes = pre_shapes >= 5 and (post_shapes * 5 <= pre_shapes * 2)
+            if lost_visuals or lost_shapes:
+                affected.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} (shapes {pre_shapes}->{post_shapes}, "
+                    f"visuals {pre_visuals}->{post_visuals})"
+                )
+        for dropped_idx in range(paired + 1, pre.slide_count + 1):
+            affected.append(f"Slide {dropped_idx} (dropped)")  # i18n: ignore model-facing prompt
+        if len(affected) >= min_affected:
+            samples = affected[:MAX_FINDING_SAMPLES]
+            findings.append(
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED",
+                    severity="error",
+                    path=path_str,
+                    location="; ".join(samples),
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Presentation template structure was wiped on {len(affected)}/"
+                        f"{pre.slide_count} slide(s): {'; '.join(samples)}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the original presentation template and update slide text/data "
+                        "in place without wiping template shapes, charts, or images."
+                    ),
+                    blocking=True,
+                )
+            )
+
+    # 2. TEX_STRUCTURE_DROPPED (blocking): any tracked structural env went >=1 -> 0.
+    if pre.kind == "tex":
+        pre_env_map = dict(pre.env_counts)
+        post_env_map = dict(post.env_counts)
+        dropped_envs = [
+            f"\\begin{{{env}}} ({pre_env_map[env]}->0)"
+            for env in _TEX_TRACKED_ENVS
+            if env in _TEX_REQUIRED_STRUCTURE_ENVS
+            and pre_env_map.get(env, 0) >= 1
+            and post_env_map.get(env, 0) == 0
+        ]
+        if dropped_envs:
+            findings.append(
+                IntegrityFinding(
+                    code="TEX_STRUCTURE_DROPPED",
+                    severity="error",
+                    path=path_str,
+                    location=", ".join(dropped_envs),
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Existing LaTeX structural environment(s) were completely removed: "
+                        f"{', '.join(dropped_envs)}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the dropped LaTeX environment(s) in place instead of flattening "
+                        "structured lists, tables, or figures into plain prose."
+                    ),
+                    blocking=True,
+                )
+            )
+
+    # 3. TEMPLATE_PLACEHOLDER_REMAINING (blocking, strictly differential zero-FP rule):
+    #    fires ONLY when pre >= 2 AND 0 < post < pre.
+    if pre.placeholder_count >= 2 and 0 < post.placeholder_count < pre.placeholder_count:
+        findings.append(
+            IntegrityFinding(
+                code="TEMPLATE_PLACEHOLDER_REMAINING",
+                severity="error",
+                path=path_str,
+                location=(  # i18n: ignore model-facing prompt
+                    f"{post.placeholder_count} of {pre.placeholder_count} placeholder(s) left"
+                ),
+                message=(  # i18n: ignore model-facing prompt
+                    f"Template was partially filled ({pre.placeholder_count} -> "
+                    f"{post.placeholder_count} placeholder(s)), leaving "
+                    f"{post.placeholder_count} unfilled placeholder(s) behind."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Fill in or remove every remaining template placeholder ('---', 'TBD', "
+                    "'TODO', '[INSERT...]', 'XX%') using verified source data."
+                ),
+                blocking=True,
+            )
+        )
+
+    # 4. XLSX_CHART_DROPPED (blocking when all charts dropped, advisory otherwise).
+    if pre.kind == "xlsx" and pre.total_charts >= 1 and post.total_charts < pre.total_charts:
+        all_dropped = post.total_charts == 0
+        findings.append(
+            IntegrityFinding(
+                code="XLSX_CHART_DROPPED",
+                severity="error" if all_dropped else "warning",
+                path=path_str,
+                location=f"{pre.total_charts} -> {post.total_charts} chart(s)",
+                message=(  # i18n: ignore model-facing prompt
+                    f"Workbook lost {pre.total_charts - post.total_charts} of "
+                    f"{pre.total_charts} embedded chart(s) ({pre.total_charts} -> "
+                    f"{post.total_charts})."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Preserve existing workbook charts when editing spreadsheets in place "
+                    "(avoid saves that silently drop xl/charts/ XML parts)."
+                ),
+                blocking=all_dropped,
+            )
+        )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Git-tracked credential leak scanner (GIT_CREDENTIAL_LEAK)
+# ---------------------------------------------------------------------------
+
+
+def _is_test_fixture_path(path_obj: Path) -> bool:
+    """Return True when ``path_obj`` identifies a test or test-fixture file."""
+    name_lower = path_obj.name.lower()
+    if name_lower.startswith("test_") or name_lower.endswith(
+        ("_test.py", ".test.ts", ".test.js", ".spec.ts", ".spec.js")
+    ):
+        return True
+    lower_parts = [part.lower() for part in path_obj.parts[:-1]]
+    return any(part in _TEST_FIXTURE_DIR_NAMES for part in lower_parts)
+
+
+def _is_env_filename(name: str) -> bool:
+    lower = name.lower()
+    return lower == ".env" or lower.startswith(".env.")
+
+
+def _is_placeholder_secret_value(value: str, line: str, *, label: str = "") -> bool:
+    """Return True when a matched candidate value is clearly a placeholder or env lookup."""
+    stripped = value.strip()
+    if not stripped:
+        return True
+    val_lower = stripped.lower()
+    # Stripe publishable client-side keys (pk_live_/pk_test_) are public by design;
+    # only secret/restricted keys (sk_live_/sk_test_/rk_live_/rk_test_) should block.
+    if val_lower.startswith(("pk_live_", "pk_test_")):
+        return True
+    # Reject filesystem paths and non-webhook HTTP(S) URLs so allowing `/+=` in
+    # base64/AWS secret values never false-positives on paths like `/path/to/file`.
+    if label != "slack-webhook-url" and val_lower.startswith(_NON_SECRET_PATH_OR_URL_PREFIXES):
+        return True
+    # Strip Stripe's own `sk_test_`/`rk_test_` issuer prefix before checking `"test_"`
+    # placeholder markers so real test-mode secret keys are still caught, while
+    # `sk_test_example...` or `WANDB_API_KEY = "test_key_..."` remain exempted.
+    marker_check_val = (
+        val_lower[8:] if val_lower.startswith(("sk_test_", "rk_test_")) else val_lower
+    )
+    if any(marker in marker_check_val for marker in _PLACEHOLDER_SECRET_SUBSTRINGS):
+        return True
+    if _TEMPLATE_VALUE_RE.search(stripped) is not None or stripped.startswith("$"):
+        return True
+    # Single/two-character repeated dummy strings (e.g. ``0000000000000000``, ``abababababababab``).
+    if len(set(val_lower)) <= 2:
+        return True
+    if label in ("dsn-password", "dsn-password-plain") and val_lower in _GENERIC_PLACEHOLDER_VALUES:
+        return True
+    line_lower = line.lower()
+    if ("os.environ" in line_lower or "os.getenv" in line_lower) and (
+        stripped in {"os.environ", "os.getenv"}
+        or (
+            _ENV_VAR_IDENT_RE.fullmatch(stripped) is not None
+            and re.search(
+                r"""os\.(?:getenv|environ(?:\.(?:get|pop|setdefault))?)"""
+                rf"""\s*[\[(]\s*["']{re.escape(stripped)}["']""",
+                line,
+            )
+            is not None
+        )
+    ):
+        return True
+    return False
+
+
+def check_text_for_credential_leaks(
+    path: Path | str,
+    content: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
+    allow_env_file: bool = False,
+) -> list[IntegrityFinding]:
+    """Scan ``content`` for high-confidence hardcoded credentials (zero secret echo).
+
+    Reuses high-precision shapes from :mod:`local_operator.redaction_shapes` plus
+    high-confidence key-assignment patterns while strictly excluding placeholders,
+    test fixtures, and (unless ``allow_env_file=True`` for git-tracked ``.env``
+    files) ``.env``/``.env.*`` filenames. Never prints the raw secret value.
+    """
+    path_obj = Path(path)
+    path_str = str(path_obj)
+    if _is_test_fixture_path(path_obj):
+        return []
+    if not allow_env_file and _is_env_filename(path_obj.name):
+        return []
+    if not content or "\x00" in content:
+        return []
+    if len(content) > max_bytes or len(content.encode("utf-8", errors="ignore")) > max_bytes:
+        return []
+
+    lines = content.splitlines()
+    # Map line number -> best redacted label (one finding sample per line).
+    line_hits: dict[int, str] = {}
+
+    def _line_text(line_no: int) -> str:
+        return lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+
+    # 1. High-precision shapes from redaction_shapes.CREDENTIAL_SHAPES.
+    if redaction_shapes.has_shape_anchor(content):
+        for shape in _HIGH_PRECISION_CREDENTIAL_SHAPES:
+            for match in shape.pattern.finditer(content):
+                if shape.guard is not None and not shape.guard(match):
+                    continue
+                try:
+                    raw_val = (
+                        match.group(shape.secret_group)
+                        if shape.secret_group is not None
+                        else match.group(0)
+                    )
+                except IndexError:
+                    raw_val = match.group(0)
+                if not raw_val:
+                    continue
+                line_no = content.count("\n", 0, match.start()) + 1
+                if _is_placeholder_secret_value(raw_val, _line_text(line_no), label=shape.label):
+                    continue
+                line_hits.setdefault(line_no, shape.label)
+
+    # 2. High-confidence key-assignment patterns (quoted + unquoted .env/shell/YAML).
+    for pattern in (_CREDENTIAL_KEY_ASSIGN_QUOTED_RE, _CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE):
+        for match in pattern.finditer(content):
+            key_name = match.group("key").strip()
+            raw_val = match.group("val")
+            line_no = content.count("\n", 0, match.start()) + 1
+            if _is_placeholder_secret_value(raw_val, _line_text(line_no), label=key_name):
+                continue
+            # Prefer explicit key name (e.g. WANDB_API_KEY) on the line when both match.
+            line_hits[line_no] = key_name
+
+    if not line_hits:
+        return []
+
+    ordered_samples = [
+        f"line {ln} ({label})" for ln, label in sorted(line_hits.items())[:MAX_FINDING_SAMPLES]
+    ]
+    return [
+        IntegrityFinding(
+            code="GIT_CREDENTIAL_LEAK",
+            severity="error",
+            path=path_str,
+            location="; ".join(ordered_samples),
+            message=(  # i18n: ignore model-facing prompt
+                f"Hardcoded credential detected in {path_str} at "
+                f"{'; '.join(ordered_samples)} (values redacted)."
+            ),
+            remediation_hint=_GIT_CREDENTIAL_REMEDIATION_HINT,
+            blocking=True,
+        )
+    ]
+
+
+def _locate_git_root(path: Path) -> Path | None:
+    """Walk upward from ``path`` to locate enclosing ``.git`` without spawning git."""
+    try:
+        current = path.resolve()
+    except OSError:
+        return None
+    if current.is_file():
+        current = current.parent
+    for parent in (current, *current.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def _run_git_text(cwd: Path, args: Sequence[str], *, timeout_s: float = 2.0) -> str | None:
+    """Run one non-interactive git query with ``timeout_s`` and isolated git config."""
+    env = {
+        key: val
+        for key, val in os.environ.items()
+        if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
+    }
+    env["GIT_CONFIG_SYSTEM"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = "/bin/false"
+    try:
+        completed = subprocess.run(
+            ["git", "-c", "core.quotePath=false", *args],
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.decode("utf-8", errors="replace")
+
+
+def _parse_porcelain_tracked_paths(raw: str) -> list[str]:
+    """Parse ``git status --porcelain -z`` returning tracked/staged paths (never ``??``/``!!``)."""
+    paths: list[str] = []
+    tokens = raw.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2]
+        rel_path = entry[3:]
+        if "R" in status or "C" in status:
+            if idx < len(tokens):
+                idx += 1
+        # Skip untracked, ignored, staged-deleted (`D  .env` from `git rm --cached`),
+        # and worktree-deleted (` D .env`) entries.
+        if status in ("??", "!!") or "D" in status:
+            continue
+        if rel_path and not rel_path.endswith("/"):
+            paths.append(rel_path)
+    return paths
+
+
+def _normalize_git_relpath(rel: str) -> str:
+    """Normalize a git-relative POSIX path, returning empty string if invalid/escaping."""
+    norm = posixpath.normpath(rel.replace("\\", "/").lstrip("/"))
+    if not norm or norm == "." or norm.startswith(".."):
+        return ""
+    return norm
+
+
+def check_git_tracked_credentials(
+    repo_root: Path,
+    *,
+    git_start_head: str | None = None,
+    candidate_relpaths: Sequence[str] = (),
+    max_files: int = 64,
+    max_file_bytes: int = DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
+    max_wall_ms: float = 150.0,
+) -> list[IntegrityFinding]:
+    """Scan git-tracked modified/staged/committed files for hardcoded credentials.
+
+    Excludes ``.gitignore``-ignored and untracked ``.env`` files while STILL
+    catching ``.env`` files that were force-staged (``git add -f .env``) or
+    committed into git. When ``git_start_head`` is valid and ``git diff`` succeeds,
+    restricts scanning to modified/staged/committed/candidate files currently in the
+    git index (``git ls-files``) so pre-existing untouched tracked files are not
+    flagged. Bounded by ``max_files``, ``max_file_bytes``, and ``max_wall_ms``.
+    """
+    git_root = _locate_git_root(Path(repo_root))
+    if git_root is None:
+        return []
+
+    ls_raw = _run_git_text(git_root, ("ls-files", "-z"), timeout_s=2.0)
+    tracked_list: list[str] = []
+    tracked_set: set[str] = set()
+    for p in ls_raw.split("\0") if ls_raw else []:
+        if not p:
+            continue
+        norm = _normalize_git_relpath(p)
+        if norm and norm not in tracked_set:
+            tracked_set.add(norm)
+            tracked_list.append(norm)
+
+    status_raw = _run_git_text(git_root, ("status", "--porcelain", "-z"), timeout_s=2.0)
+    status_tracked = _parse_porcelain_tracked_paths(status_raw) if status_raw else []
+
+    diff_committed: list[str] = []
+    diff_ok = False
+    if git_start_head and git_start_head.strip():
+        diff_raw = _run_git_text(
+            git_root,
+            ("diff", "--name-only", "--diff-filter=d", "-z", f"{git_start_head.strip()}..HEAD"),
+            timeout_s=2.0,
+        )
+        if diff_raw is not None:
+            diff_ok = True
+            diff_committed = [p for p in diff_raw.split("\0") if p]
+
+    # Start the file-scan wall budget AFTER the bounded git metadata queries so
+    # subprocess fork latency on loaded hosts never starves scanning changed files.
+    deadline = time.monotonic() + (max(0.0, float(max_wall_ms)) / 1000.0)
+
+    # Gate EVERY enqueued path on ``tracked_set`` (exact current git index from
+    # ``git ls-files -z``) so files removed via ``git rm --cached`` (staged or
+    # committed) while left on disk are never scanned with ``allow_env_file=True``.
+    ordered_relpaths: list[str] = []
+    seen_rel: set[str] = set()
+
+    def _enqueue(rel: str) -> None:
+        norm = _normalize_git_relpath(rel)
+        if not norm or norm not in tracked_set or norm in seen_rel:
+            return
+        seen_rel.add(norm)
+        ordered_relpaths.append(norm)
+
+    for rel in status_tracked:
+        _enqueue(rel)
+    for rel in diff_committed:
+        _enqueue(rel)
+    for rel in candidate_relpaths:
+        _enqueue(str(rel))
+
+    # Only fall back to scanning all tracked files when no valid ``git_start_head``
+    # diff is available (e.g., fresh ``git init``, mid-turn clone, or unborn/invalid ref).
+    if not diff_ok:
+        for rel in tracked_list:
+            if _is_env_filename(posixpath.basename(rel)):
+                _enqueue(rel)
+        for rel in tracked_list:
+            _enqueue(rel)
+
+    findings: list[IntegrityFinding] = []
+    scanned = 0
+    for rel in ordered_relpaths:
+        if scanned >= max_files:
+            break
+        if scanned > 0 and max_wall_ms > 0 and time.monotonic() >= deadline:
+            break
+        rel_path = Path(rel)
+        if _is_test_fixture_path(rel_path):
+            continue
+        if rel_path.suffix.lower() in _NON_TEXT_CREDENTIAL_EXTENSIONS:
+            continue
+        disk_path = git_root / rel_path
+        try:
+            if disk_path.is_symlink() or not disk_path.is_file():
+                continue
+            st = disk_path.stat()
+            if st.st_size <= 0 or st.st_size > max_file_bytes:
+                continue
+            raw = disk_path.read_bytes()
+        except OSError:
+            continue
+        scanned += 1
+        if b"\x00" in raw[:8192]:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        findings.extend(
+            check_text_for_credential_leaks(
+                rel_path,
+                text,
+                max_bytes=max_file_bytes,
+                allow_env_file=True,
+            )
+        )
     return findings

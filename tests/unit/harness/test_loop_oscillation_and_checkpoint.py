@@ -644,3 +644,12 @@ async def test_step35_early_gui_runaway_checkpoint_gates_and_preserves_65_120() 
         isinstance(m, Message) and m.text.startswith("GUI efficiency check (step ")
         for m in end_gui_only.messages
     )
+
+
+def test_gen15_gui_checkpoints_respect_explicit_gui_only_task_rules() -> None:
+    """Step-35 and step-65/120 checkpoints must never override explicit GUI-only task rules."""
+    rule_clause = "respecting any task rule against programmatic/API/DOM bypasses"
+    assert rule_clause in autonomous_gui_early_checkpoint_prompt(35, gui_steps=28)
+    assert rule_clause in autonomous_checkpoint_prompt(65, gui_steps=50)
+    assert rule_clause in autonomous_checkpoint_prompt(65, gui_steps=10)
+    assert rule_clause in autonomous_checkpoint_prompt(120, gui_steps=95)
