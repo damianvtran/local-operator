@@ -21,8 +21,10 @@ filesystem/git delta scans.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
+import shlex
 import stat
 import subprocess
 import time
@@ -329,6 +331,35 @@ SKIP_DIR_NAMES: frozenset[str] = frozenset(
     }
 )
 
+#: Ambient browser/desktop runtime directory prefixes under ``$HOME`` skipped
+#: during ``snapshot_workspace_delta`` directory walking so background app state
+#: never pollutes ``mutated_files``. Explicit worker tool edits to files inside
+#: these paths (e.g. ``write``/``edit`` on editor settings) are still recorded.
+_SKIP_RUNTIME_SUBPATHS: tuple[str, ...] = (
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/Code",
+    ".config/libreoffice",
+    ".config/Kingsoft",
+    ".config/pulse",
+    ".config/dconf",
+    ".local/share/gvfs-metadata",
+    ".local/share/Kingsoft",
+    ".local/state",
+    ".fontconfig",
+    ".ipython",
+    ".matplotlib",
+    ".mesa_shader_cache",
+    ".dbus",
+    ".pki",
+    ".gnupg",
+)
+_SKIP_RUNTIME_SUBPATH_PARTS: tuple[tuple[str, ...], ...] = tuple(
+    tuple(sub.split("/")) for sub in _SKIP_RUNTIME_SUBPATHS
+)
+
 #: Sensitive basenames and suffixes excluded from manifest path listings so the
 #: ledger never directs a verifier toward local credential files.
 _SENSITIVE_BASENAMES: frozenset[str] = frozenset(
@@ -429,6 +460,11 @@ _READ_ONLY_BROWSER_ACTIONS: frozenset[str] = frozenset(
         "inspect",
         "status",
     }
+)
+#: Desktop ``actions`` batch entry ``type`` values that only observe/navigate
+#: without mutating application or document state.
+_READ_ONLY_DESKTOP_ACTION_TYPES: frozenset[str] = frozenset(
+    {"screenshot", "wait", "move", "scroll"}
 )
 
 #: Shell commands that are strictly read-only when used without redirection or
@@ -596,23 +632,260 @@ _GIT_TAG_VALUE_FLAGS: frozenset[str] = frozenset(
     }
 )
 
-#: Eval mutation indicators: file writes, saves, subprocess/shell calls, network
-#: mutations, or SQL writes.
-_EVAL_MUTATING_RE = re.compile(
+#: Narrowed fallback regex used ONLY when ``ast.parse`` fails on ``eval`` code
+#: (e.g. ``SyntaxError``). Excludes bare ``str.replace(...)`` and read-only SQL
+#: ``SELECT``/``EXPLAIN`` while preserving real file/OS/subprocess/HTTP writes.
+_EVAL_MUTATING_FALLBACK_RE = re.compile(
     r"""
     \bopen\s*\(\s*[^,()]+,\s*(?:mode\s*=\s*)?[rbt]?['"][rbtU]*[wax+]
     | \bmode\s*=\s*['"][rbtU]*[wax+]
     | \.(?:write_text|write_bytes|write|writelines|save|savefig|to_csv|to_excel|to_parquet
-           |to_json|to_html|to_markdown|to_pickle|to_sql|unlink|rmdir|touch|mkdir|rename
-           |replace|dump|commit|execute|executemany|executescript)\s*\(
-    | \b(?:os\.(?:remove|unlink|rename|replace|rmdir|removedirs|makedirs|mkdir|chmod|chown
-                  |kill|system|popen)
-           |shutil\.(?:rmtree|move|copy\w*)
-           |subprocess\.(?:run|Popen|call|check_call|check_output)
+           |to_json|to_html|to_markdown|to_pickle|to_sql|write_videofile|write_audiofile
+           |unlink|rmdir|touch|mkdir|rename|chmod|symlink_to|hardlink_to
+           |dump|commit|executemany|executescript)\s*\(
+    | \b(?:os\.(?:remove|unlink|rename|renames|replace|rmdir|removedirs|makedirs|mkdir
+                  |chmod|chown|symlink|link|kill|system|popen)
+           |shutil\.(?:rmtree|move|copy\w*|chown|make_archive|unpack_archive)
+           |subprocess\.(?:run|Popen|call|check_call|check_output|getoutput|getstatusoutput)
            |requests\.(?:post|put|patch|delete)
-           |httpx\.(?:post|put|patch|delete))\b
+           |httpx\.(?:post|put|patch|delete)
+           |urllib\.request\.urlretrieve)\b
     """,
     re.X,
+)
+
+#: Strict Python file-open mode pattern (including ``tarfile`` compression modes)
+#: so filenames like ``Image.open("raw_chart.png")`` are never misread as modes.
+_FILE_MODE_RE = re.compile(r"^[rbtUwax+]+(?::(?:gz|bz2|xz)?)?$")
+#: Read-only curl HTTP methods permitted with ``-X``/``--request``.
+_CURL_READONLY_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
+#: Curl long flags that write local files, upload/send mutating payloads, or
+#: read external option files that can hide mutating flags.
+_CURL_MUTATING_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--data",
+        "--data-ascii",
+        "--data-binary",
+        "--data-raw",
+        "--data-urlencode",
+        "--json",
+        "--form",
+        "--form-string",
+        "--form-escape",
+        "--upload-file",
+        "--output",
+        "--output-dir",
+        "--remote-name",
+        "--remote-name-all",
+        "--remote-header-name",
+        "--cookie-jar",
+        "--dump-header",
+        "--trace",
+        "--trace-ascii",
+        "--config",
+        "--quote",
+    }
+)
+_CURL_MUTATING_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"d", "F", "T", "o", "O", "c", "D", "J", "K", "Q"}
+)
+#: Read-only curl short flags that consume the following argument token.
+_CURL_READONLY_VALUE_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"H", "A", "e", "b", "u", "U", "m", "w", "x", "r", "y", "Y", "z", "E", "t"}
+)
+_CURL_READONLY_VALUE_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--header",
+        "--user-agent",
+        "--referer",
+        "--cookie",
+        "--user",
+        "--proxy-user",
+        "--max-time",
+        "--connect-timeout",
+        "--write-out",
+        "--proxy",
+        "--range",
+        "--resolve",
+        "--cacert",
+        "--capath",
+        "--cert",
+        "--key",
+        "--interface",
+        "--max-redirs",
+        "--retry",
+        "--retry-delay",
+        "--retry-max-time",
+    }
+)
+
+#: Python ``eval`` AST classifier sets.
+_EVAL_MUTATING_METHODS: frozenset[str] = frozenset(
+    {
+        "write_text",
+        "write_bytes",
+        "write",
+        "writelines",
+        "save",
+        "savefig",
+        "to_csv",
+        "to_excel",
+        "to_parquet",
+        "to_json",
+        "to_html",
+        "to_markdown",
+        "to_pickle",
+        "to_sql",
+        "to_feather",
+        "to_hdf",
+        "to_xml",
+        "to_latex",
+        "to_stata",
+        "write_videofile",
+        "write_audiofile",
+        "unlink",
+        "rmdir",
+        "touch",
+        "mkdir",
+        "rename",
+        "chmod",
+        "lchmod",
+        "symlink_to",
+        "hardlink_to",
+        "dump",
+        "commit",
+        "executemany",
+        "executescript",
+        "extract",
+        "extractall",
+        "writestr",
+    }
+)
+_EVAL_NON_MUTATING_WRITE_CALLS: frozenset[str] = frozenset({"sys.stdout.write", "sys.stderr.write"})
+_EVAL_MUTATING_DOTTED_FUNCS: frozenset[str] = frozenset(
+    {
+        "exec",
+        "builtins.exec",
+        "os.remove",
+        "os.unlink",
+        "os.rename",
+        "os.renames",
+        "os.replace",
+        "os.rmdir",
+        "os.removedirs",
+        "os.makedirs",
+        "os.mkdir",
+        "os.chmod",
+        "os.chown",
+        "os.lchmod",
+        "os.lchown",
+        "os.symlink",
+        "os.link",
+        "os.truncate",
+        "os.utime",
+        "os.kill",
+        "os.killpg",
+        "os.system",
+        "os.popen",
+        "os.mkfifo",
+        "os.mknod",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "os.execl",
+        "os.execle",
+        "os.execlp",
+        "os.execlpe",
+        "os.spawnv",
+        "os.spawnve",
+        "os.spawnvp",
+        "os.spawnvpe",
+        "os.spawnl",
+        "os.spawnle",
+        "os.spawnlp",
+        "os.spawnlpe",
+        "pathlib.Path.replace",
+        "Path.replace",
+        "PosixPath.replace",
+        "WindowsPath.replace",
+        "shutil.rmtree",
+        "shutil.move",
+        "shutil.chown",
+        "shutil.make_archive",
+        "shutil.unpack_archive",
+        "requests.post",
+        "requests.put",
+        "requests.patch",
+        "requests.delete",
+        "httpx.post",
+        "httpx.put",
+        "httpx.patch",
+        "httpx.delete",
+        "urllib.request.urlretrieve",
+        "webbrowser.open",
+        "webbrowser.open_new",
+        "webbrowser.open_new_tab",
+    }
+)
+_EVAL_SUBPROCESS_FUNCS: frozenset[str] = frozenset(
+    {
+        "subprocess.run",
+        "subprocess.Popen",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+    }
+)
+_EVAL_PATH_OPEN_FUNCS: frozenset[str] = frozenset(
+    {
+        "open",
+        "builtins.open",
+        "io.open",
+        "codecs.open",
+        "gzip.open",
+        "bz2.open",
+        "lzma.open",
+        "tarfile.open",
+        "wave.open",
+        "shelve.open",
+        "dbm.open",
+        "zipfile.ZipFile",
+        "ZipFile",
+        "tarfile.TarFile",
+        "TarFile",
+    }
+)
+_EVAL_NON_PATH_OPEN_MODULES: frozenset[str] = frozenset(
+    {
+        "Image",
+        "PIL.Image",
+        "fitz",
+        "pdfplumber",
+        "tarfile",
+        "gzip",
+        "bz2",
+        "lzma",
+        "io",
+        "codecs",
+        "wave",
+        "shelve",
+        "dbm",
+        "webbrowser",
+    }
+)
+_EVAL_HTTP_RECEIVER_HINTS: tuple[str, ...] = ("http", "client", "session", "req", "api")
+_SQL_MUTATING_KEYWORD_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|VACUUM|ATTACH|DETACH|MERGE|"
+    r"TRUNCATE|GRANT|REVOKE|REINDEX)\b|\bREPLACE\s+INTO\b",
+    re.IGNORECASE,
+)
+_SQL_MUTATING_PRAGMA_RE = re.compile(
+    r"^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?"
+    r"(?:optimize|incremental_vacuum|wal_checkpoint|shrink_memory)\b",
+    re.IGNORECASE,
 )
 
 #: Exit status extraction patterns from bash/eval tool result text.
@@ -731,6 +1004,16 @@ def _is_trash_dir(path: Path) -> bool:
     parts = path.parts
     if len(parts) >= 3 and parts[-3:] == (".local", "share", "Trash"):
         return True
+    return False
+
+
+def _is_skipped_runtime_dir(path: Path) -> bool:
+    """Return True when ``path`` matches a noisy desktop/browser runtime prefix."""
+    parts = path.parts
+    for seq in _SKIP_RUNTIME_SUBPATH_PARTS:
+        seq_len = len(seq)
+        if len(parts) >= seq_len and parts[-seq_len:] == seq:
+            return True
     return False
 
 
@@ -1190,6 +1473,65 @@ def _git_subcommand_and_args(args: Sequence[str]) -> tuple[str | None, list[str]
     return None, []
 
 
+def _is_mutating_curl_invocation(args: Sequence[str]) -> bool:
+    """Return False only for pure HTTP GET/HEAD ``curl`` calls without local writes."""
+    idx = 0
+    length = len(args)
+    while idx < length:
+        tok = args[idx]
+        if tok == "--":
+            break
+        if tok == "--request":
+            if idx + 1 >= length:
+                return True
+            if args[idx + 1].strip().upper() not in _CURL_READONLY_METHODS:
+                return True
+            idx += 2
+            continue
+        if tok.startswith("--request="):
+            if tok.split("=", 1)[1].strip().upper() not in _CURL_READONLY_METHODS:
+                return True
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            flag_name = tok.split("=", 1)[0]
+            if (
+                flag_name in _CURL_MUTATING_LONG_FLAGS
+                or flag_name.startswith("--data")
+                or flag_name.startswith("--form")
+            ):
+                return True
+            if "=" not in tok and flag_name in _CURL_READONLY_VALUE_LONG_FLAGS:
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            chars = tok[1:]
+            consumed_next = False
+            for pos, ch in enumerate(chars):
+                if ch in _CURL_MUTATING_SHORT_FLAGS:
+                    return True
+                if ch == "X":
+                    method = chars[pos + 1 :]
+                    if not method:
+                        if idx + 1 >= length:
+                            return True
+                        method = args[idx + 1]
+                        consumed_next = True
+                    if method.strip().upper() not in _CURL_READONLY_METHODS:
+                        return True
+                    break
+                if ch in _CURL_READONLY_VALUE_SHORT_FLAGS:
+                    if pos + 1 >= len(chars):
+                        consumed_next = True
+                    break
+            idx += 2 if consumed_next else 1
+            continue
+        idx += 1
+    return False
+
+
 def _is_mutating_shell_command(command: str) -> bool:
     """Conservatively classify whether a shell command may mutate state."""
     stripped = command.strip()
@@ -1216,6 +1558,10 @@ def _is_mutating_shell_command(command: str) -> bool:
         cmd = os.path.basename(words[idx]).lower()
         rest = words[idx + 1 :]
         if cmd in _READ_ONLY_SHELL_BINS:
+            continue
+        if cmd == "curl":
+            if _is_mutating_curl_invocation(rest):
+                return True
             continue
         if cmd in _AWK_BINS:
             if _is_mutating_awk_invocation(rest):
@@ -1305,12 +1651,374 @@ def _extract_git_push_refs(command: str, secrets: Sequence[str] = ()) -> list[st
     return pushed
 
 
+def _is_mutating_file_mode(value: str) -> bool:
+    """Return True when ``value`` is a Python file mode that writes or creates."""
+    return bool(_FILE_MODE_RE.fullmatch(value)) and any(ch in value for ch in "wax+")
+
+
+def _extract_constant_str(node: ast.AST) -> str | None:
+    """Extract a static string literal (including constant ``+`` concatenations)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _extract_constant_str(node.left)
+        right = _extract_constant_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _is_constant_none(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _sanitize_sql_for_classification(sql: str) -> str:
+    """Strip SQL comments and replace quoted literals with spaces for keyword inspection.
+
+    Returns an empty string on unclosed comments or string literals so malformed
+    SQL fails closed as mutating.
+    """
+    out: list[str] = []
+    idx = 0
+    length = len(sql)
+    while idx < length:
+        ch = sql[idx]
+        if ch == "-" and idx + 1 < length and sql[idx + 1] == "-":
+            idx += 2
+            while idx < length and sql[idx] != "\n":
+                idx += 1
+            out.append(" ")
+            continue
+        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
+            end = sql.find("*/", idx + 2)
+            if end == -1:
+                return ""
+            idx = end + 2
+            out.append(" ")
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            idx += 1
+            closed = False
+            while idx < length:
+                if sql[idx] == quote:
+                    if idx + 1 < length and sql[idx + 1] == quote:
+                        idx += 2
+                        continue
+                    idx += 1
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                return ""
+            out.append(" ")
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out).strip().rstrip(" \t\r\n;")
+
+
+def _is_readonly_sql(sql: str) -> bool:
+    """Return True only when ``sql`` is a single clearly read-only SQL statement."""
+    cleaned = _sanitize_sql_for_classification(sql)
+    if not cleaned or ";" in cleaned:
+        return False
+    upper = cleaned.upper()
+    if upper == "SELECT" or upper.startswith(("SELECT ", "SELECT\t", "SELECT\n", "SELECT(")):
+        return True
+    if upper.startswith(("EXPLAIN ", "EXPLAIN\t", "EXPLAIN\n")):
+        # Postgres ``EXPLAIN ANALYZE <DML>`` executes the inner statement; verify
+        # that any ANALYZE-bearing EXPLAIN wraps a read-only query.
+        if re.search(r"\bANALYZE\b", upper):
+            return bool(
+                re.search(r"\bSELECT\b", upper) and _SQL_MUTATING_KEYWORD_RE.search(cleaned) is None
+            )
+        return True
+    if upper.startswith(("PRAGMA ", "PRAGMA\t", "PRAGMA\n")):
+        if "=" in cleaned or _SQL_MUTATING_PRAGMA_RE.match(cleaned) is not None:
+            return False
+        return True
+    if upper.startswith(("WITH ", "WITH\t", "WITH\n")):
+        return bool(
+            re.search(r"\bSELECT\b", upper) and _SQL_MUTATING_KEYWORD_RE.search(cleaned) is None
+        )
+    return False
+
+
+def _collect_eval_imports(tree: ast.AST) -> tuple[dict[str, str], dict[str, str]]:
+    """Collect ``import`` and ``from ... import`` aliases for AST call resolution."""
+    module_aliases: dict[str, str] = {}
+    symbol_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    module_aliases[alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".")[0]
+                    module_aliases[top] = top
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                symbol_aliases[local] = f"{node.module}.{alias.name}"
+    return module_aliases, symbol_aliases
+
+
+def _resolve_ast_dotted_name(
+    node: ast.AST,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> str | None:
+    if isinstance(node, ast.Name):
+        if node.id in symbol_aliases:
+            return symbol_aliases[node.id]
+        return module_aliases.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        base = _resolve_ast_dotted_name(node.value, module_aliases, symbol_aliases)
+        if base:
+            return f"{base}.{node.attr}"
+    return None
+
+
+def _get_call_keyword(call: ast.Call, name: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _is_safe_subprocess_stream(
+    node: ast.expr, module_aliases: Mapping[str, str], symbol_aliases: Mapping[str, str]
+) -> bool:
+    if _is_constant_none(node):
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and node.value < 0:
+        return True
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+    ):
+        return isinstance(node.operand.value, int)
+    resolved = _resolve_ast_dotted_name(node, module_aliases, symbol_aliases) or ""
+    leaf = resolved.rsplit(".", 1)[-1]
+    return leaf in {"PIPE", "DEVNULL", "STDOUT"}
+
+
+def _is_mutating_subprocess_call(
+    call: ast.Call,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> bool:
+    for stream_kw in ("stdout", "stderr"):
+        val = _get_call_keyword(call, stream_kw)
+        if val is not None and not _is_safe_subprocess_stream(val, module_aliases, symbol_aliases):
+            return True
+    cmd_node = call.args[0] if call.args else _get_call_keyword(call, "args")
+    if cmd_node is None:
+        return True
+    shell_kw = _get_call_keyword(call, "shell")
+    shell_is_true = isinstance(shell_kw, ast.Constant) and bool(shell_kw.value)
+    cmd_str = _extract_constant_str(cmd_node)
+    if cmd_str is not None:
+        return _is_mutating_shell_command(cmd_str)
+    if isinstance(cmd_node, (ast.List, ast.Tuple)) and cmd_node.elts:
+        parts: list[str] = []
+        for elt in cmd_node.elts:
+            piece = _extract_constant_str(elt)
+            if piece is None:
+                return True
+            parts.append(piece)
+        if shell_is_true:
+            return _is_mutating_shell_command(parts[0]) if len(parts) == 1 else True
+        return _is_mutating_shell_command(" ".join(shlex.quote(p) for p in parts))
+    return True
+
+
+def _is_mutating_eval_call(
+    call: ast.Call,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> bool:
+    dotted = _resolve_ast_dotted_name(call.func, module_aliases, symbol_aliases) or ""
+    attr = call.func.attr if isinstance(call.func, ast.Attribute) else None
+
+    if dotted in _EVAL_MUTATING_DOTTED_FUNCS:
+        return True
+    if dotted.startswith("shutil.copy"):
+        return True
+
+    # 1) Subprocess invocations: read-only only when the command is static and
+    #    passes ``_is_mutating_shell_command`` with no file stdout/stderr sink.
+    if dotted in _EVAL_SUBPROCESS_FUNCS:
+        return _is_mutating_subprocess_call(call, module_aliases, symbol_aliases)
+
+    # 2) ``open(...)`` / ``Path.open(...)`` / ``ZipFile(...)`` / ``mode=...``.
+    mode_kw = _get_call_keyword(call, "mode")
+    if mode_kw is not None:
+        mode_str = _extract_constant_str(mode_kw)
+        if mode_str is not None and _is_mutating_file_mode(mode_str):
+            return True
+        if mode_str is None and (dotted in _EVAL_PATH_OPEN_FUNCS or attr == "open"):
+            return True
+
+    if dotted in _EVAL_PATH_OPEN_FUNCS:
+        if len(call.args) >= 2:
+            arg_mode = _extract_constant_str(call.args[1])
+            if arg_mode is None or _is_mutating_file_mode(arg_mode):
+                return True
+        return False
+
+    if attr == "open":
+        assert isinstance(call.func, ast.Attribute)
+        receiver_dotted = (
+            _resolve_ast_dotted_name(call.func.value, module_aliases, symbol_aliases) or ""
+        )
+        if receiver_dotted in _EVAL_NON_PATH_OPEN_MODULES:
+            if len(call.args) >= 2:
+                arg_mode = _extract_constant_str(call.args[1])
+                if arg_mode is not None and _is_mutating_file_mode(arg_mode):
+                    return True
+            return False
+        if len(call.args) >= 1:
+            first_str = _extract_constant_str(call.args[0])
+            if first_str is not None and _is_mutating_file_mode(first_str):
+                return True
+        if len(call.args) >= 2:
+            second_str = _extract_constant_str(call.args[1])
+            if second_str is not None and _is_mutating_file_mode(second_str):
+                return True
+        return False
+
+    if dotted == "os.open":
+        if len(call.args) >= 2:
+            flag_name = _resolve_ast_dotted_name(call.args[1], module_aliases, symbol_aliases) or ""
+            if flag_name in {"os.O_RDONLY", "O_RDONLY"}:
+                return False
+        return True
+
+    # 3) ``.replace(...)``: ``os.replace``/``Path.replace`` only — never bare
+    #    ``str.replace(old, new[, count])`` or string-literal ``.replace(...)``.
+    if attr == "replace":
+        assert isinstance(call.func, ast.Attribute)
+        if isinstance(call.func.value, ast.Constant) and isinstance(
+            call.func.value.value, (str, bytes)
+        ):
+            return False
+        if len(call.args) == 1 and not call.keywords:
+            return not isinstance(call.args[0], (ast.Dict, ast.List, ast.Set))
+        if not call.args and len(call.keywords) == 1 and call.keywords[0].arg == "target":
+            return True
+        return False
+
+    # 4) SQLite/DB ``.execute(...)``: allow static read-only SELECT/EXPLAIN/
+    #    read-only PRAGMA/WITH...SELECT; flag DML/DDL and dynamic SQL.
+    if attr == "execute":
+        sql_node = (
+            call.args[0]
+            if call.args
+            else (
+                _get_call_keyword(call, "sql")
+                or _get_call_keyword(call, "statement")
+                or _get_call_keyword(call, "query")
+            )
+        )
+        if sql_node is None:
+            return True
+        sql_str = _extract_constant_str(sql_node)
+        if sql_str is None:
+            return True
+        return not _is_readonly_sql(sql_str)
+
+    # 5) HTTP mutations via ``urllib.request`` or ``requests``/``httpx`` clients.
+    if dotted in {"urllib.request.urlopen", "urlopen"}:
+        if len(call.args) >= 2 and not _is_constant_none(call.args[1]):
+            return True
+        data_kw = _get_call_keyword(call, "data")
+        if data_kw is not None and not _is_constant_none(data_kw):
+            return True
+        return False
+
+    if dotted in {"urllib.request.Request", "Request"}:
+        if len(call.args) >= 2 and not _is_constant_none(call.args[1]):
+            return True
+        data_kw = _get_call_keyword(call, "data")
+        if data_kw is not None and not _is_constant_none(data_kw):
+            return True
+        method_kw = _get_call_keyword(call, "method")
+        if method_kw is not None:
+            method_str = _extract_constant_str(method_kw)
+            if method_str is None or method_str.strip().upper() not in {"GET", "HEAD", "OPTIONS"}:
+                return True
+        return False
+
+    if dotted in {"requests.request", "httpx.request"} or (
+        attr == "request" and any(hint in dotted.lower() for hint in _EVAL_HTTP_RECEIVER_HINTS)
+    ):
+        method_node = call.args[0] if call.args else _get_call_keyword(call, "method")
+        if method_node is None:
+            return True
+        method_str = _extract_constant_str(method_node)
+        return method_str is None or method_str.strip().upper() not in {"GET", "HEAD", "OPTIONS"}
+
+    if attr in {"post", "put", "patch", "delete"}:
+        first_url = _extract_constant_str(call.args[0]) if call.args else None
+        if first_url and first_url.lower().startswith(("http://", "https://")):
+            return True
+        if any(hint in dotted.lower() for hint in _EVAL_HTTP_RECEIVER_HINTS):
+            return True
+
+    # 6) General mutating file/save/export/archive/DB methods.
+    if attr in _EVAL_MUTATING_METHODS:
+        if dotted in _EVAL_NON_MUTATING_WRITE_CALLS:
+            return False
+        return True
+
+    return False
+
+
 def _is_mutating_eval_code(code: str) -> bool:
-    """Return True when ``eval`` code shows state-changing operations."""
+    """Return True when ``eval`` code shows state-changing operations.
+
+    Uses ``ast.parse`` so comments, string literals, bare ``str.replace(...)``,
+    and read-only SQL ``SELECT``/``EXPLAIN``/query-``PRAGMA``/``WITH ... SELECT``
+    queries never inflate ``mutation_count``, falling back to a narrowed regex
+    only on syntax/parse errors.
+    """
     stripped = code.strip()
     if not stripped:
         return False
-    return _EVAL_MUTATING_RE.search(stripped) is not None
+    try:
+        tree = ast.parse(stripped)
+    except (SyntaxError, ValueError):
+        return _EVAL_MUTATING_FALLBACK_RE.search(stripped) is not None
+    module_aliases, symbol_aliases = _collect_eval_imports(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_mutating_eval_call(
+            node, module_aliases, symbol_aliases
+        ):
+            return True
+    return False
+
+
+def _is_readonly_desktop_actions(arguments: Mapping[str, Any]) -> bool:
+    """Return True when ``arguments['actions']`` is a non-empty batch of read-only GUI ops."""
+    actions = arguments.get("actions")
+    if not isinstance(actions, Sequence) or isinstance(actions, (str, bytes, bytearray)):
+        return False
+    if not actions:
+        return False
+    for entry in actions:
+        if not isinstance(entry, Mapping):
+            return False
+        action_type = entry.get("type")
+        if not isinstance(action_type, str):
+            return False
+        if action_type.strip().lower() not in _READ_ONLY_DESKTOP_ACTION_TYPES:
+            return False
+    return True
 
 
 def _is_localhost_url(url: str) -> bool:
@@ -1791,7 +2499,7 @@ class ExecutionArtifactLedger:
         self._guardrail_blocks: list[_StoredGuardrailBlock] = []
         self._git_pushed_refs: dict[str, None] = {}
         self._git_activity: GitActivitySnapshot | None = None
-        self._mutation_count: int = 0
+        self._file_mutation_count: int = 0
         self._gui_tool_calls: int = 0
         self._gui_mutation_count: int = 0
         self._has_gui_app_launch: bool = False
@@ -1799,8 +2507,13 @@ class ExecutionArtifactLedger:
         self._post_mutation_read_checks: int = 0
 
     @property
+    def file_mutation_count(self) -> int:
+        """Non-GUI state-changing executions (file edits, mutating bash/eval, services)."""
+        return self._file_mutation_count
+
+    @property
     def mutation_count(self) -> int:
-        return self._mutation_count
+        return self._file_mutation_count + self._gui_mutation_count
 
     @property
     def gui_tool_calls(self) -> int:
@@ -2048,7 +2761,7 @@ class ExecutionArtifactLedger:
             )
 
     def _note_post_mutation_read_check(self, is_error: bool) -> None:
-        if not is_error and self._mutation_count > 0:
+        if not is_error and self.mutation_count > 0:
             self._post_mutation_read_checks += 1
 
     def record_tool_execution(
@@ -2090,7 +2803,7 @@ class ExecutionArtifactLedger:
         # 2) Explicit file-mutation tools.
         if name in _EXPLICIT_MUTATION_TOOLS:
             if not is_error:
-                self._mutation_count += 1
+                self._file_mutation_count += 1
                 canonical = detail_map.get("path")
                 if isinstance(canonical, str) and canonical.strip():
                     self._add_mutated_file(canonical)
@@ -2123,7 +2836,7 @@ class ExecutionArtifactLedger:
                     from_eval=False,
                 )
             if is_mutating_cmd:
-                self._mutation_count += 1
+                self._file_mutation_count += 1
                 stored = scrub_secrets(_collapse_ws(command), self._secrets)[
                     :_MAX_STORED_COMMAND_CHARS
                 ]
@@ -2154,7 +2867,7 @@ class ExecutionArtifactLedger:
                     from_eval=True,
                 )
             if _is_mutating_eval_code(code):
-                self._mutation_count += 1
+                self._file_mutation_count += 1
                 stored = scrub_secrets(_collapse_ws(code), self._secrets)[
                     :_MAX_STORED_COMMAND_CHARS
                 ]
@@ -2178,7 +2891,7 @@ class ExecutionArtifactLedger:
                 for url in _extract_urls_from_text(svc_cmd):
                     self._add_url(url)
             if not is_error:
-                self._mutation_count += 1
+                self._file_mutation_count += 1
             return
 
         # 5) GUI / desktop / browser action tools (checked before _PURE_READ_TOOLS so
@@ -2196,8 +2909,10 @@ class ExecutionArtifactLedger:
             if action and action in _READ_ONLY_BROWSER_ACTIONS:
                 self._note_post_mutation_read_check(is_error)
                 return
+            if _is_readonly_desktop_actions(arguments):
+                self._note_post_mutation_read_check(is_error)
+                return
             self._gui_mutation_count += 1
-            self._mutation_count += 1
             return
 
         # 6) Pure read-only tools never count as mutations.
@@ -2279,7 +2994,7 @@ class ExecutionArtifactLedger:
                                 continue
                             if entry.is_dir(follow_symlinks=False):
                                 child_dir = Path(entry.path)
-                                if _is_trash_dir(child_dir):
+                                if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
                                     continue
                                 dir_key = str(child_dir)
                                 if dir_key not in visited_dirs:
@@ -2602,7 +3317,7 @@ class ExecutionArtifactLedger:
                 sections.append("\n".join(cmd_lines))
 
             if (
-                self._mutation_count > 0
+                self.mutation_count > 0
                 or self._mutated_files
                 or self._post_mutation_read_checks > 0
             ):

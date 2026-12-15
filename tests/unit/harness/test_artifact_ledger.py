@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from local_operator.harness.artifact_ledger import (
+    _SKIP_RUNTIME_SUBPATHS,
     DEFAULT_MANIFEST_MAX_CHARS,
     DEFAULT_SCAN_MAX_DENTRIES,
     MAX_COMMAND_SUMMARY_CHARS,
@@ -27,6 +28,7 @@ from local_operator.harness.artifact_ledger import (
     ExecutionArtifactLedger,
     _detect_gui_app_launch,
     _extract_git_push_refs,
+    _is_mutating_eval_code,
     _is_mutating_shell_command,
 )
 
@@ -994,3 +996,284 @@ def test_git_diff_stat_filters_sensitive_paths_across_git_renames(tmp_path: Path
     manifest = ledger.render_manifest()
     assert ".env" not in manifest
     assert "old_mod.py => new_mod.py" in manifest
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Bare str.replace / non-Path replace calls must NOT flag as mutations.
+        's = "hello world".replace("world", "python")',
+        'cleaned = text.replace("\\r\\n", "\\n")',
+        'short = text.replace("a", "b", 1)',
+        'out = Path("notes.txt").read_text().replace("old", "new")',
+        'df2 = df.replace({"a": "b"})',
+        "dt2 = dt.replace(year=2026, month=1)",
+        # Read-only SQLite / DB queries (including comments, CTEs, EXPLAIN, query PRAGMA).
+        'conn.execute("SELECT * FROM bookmarks WHERE id = ?", (1,))',
+        'cur.execute("  -- check count\\n/* block */\\nselect count(*) from items;")',
+        "cur.execute(\"SELECT ';' FROM items\")",
+        'cur.execute("EXPLAIN QUERY PLAN SELECT * FROM items")',
+        "cur.execute(\"PRAGMA table_info('bookmarks')\")",
+        'cur.execute("PRAGMA database_list")',
+        (
+            "cur.execute(\"WITH cte AS (SELECT id, replace(url, 'http://', 'https://') "
+            'FROM urls) SELECT * FROM cte")'
+        ),
+        # Mutating tokens inside comments or string literals must NOT match.
+        (
+            '# os.remove("a.txt"); Path("b.txt").write_text("x")\n'
+            "msg = \"shutil.rmtree('tmp') open('a', 'w')\"\n"
+            "print(msg)"
+        ),
+        # Read-only file opens, image opens, read-only subprocess, GET HTTP, stdout.
+        'with open("data.csv", "r") as f:\n    rows = f.read()',
+        'data = open("data.csv").read()',
+        'raw = Path("data.csv").open("rb").read()',
+        'img = Image.open("raw_chart.png")',
+        'subprocess.run(["ls", "-la"], capture_output=True)',
+        'subprocess.check_output(["git", "status"])',
+        'subprocess.run(["curl", "-sS", "http://127.0.0.1:8080/health"])',
+        'urllib.request.urlopen("http://127.0.0.1:8080/api")',
+        'requests.get("https://example.com/data.json")',
+        'sys.stdout.write("hello\\n")',
+        'payload = json.dumps({"ok": True})',
+        # SyntaxError fallback must also avoid false positives on bare str.replace.
+        'def broken(\ns.replace("a", "b")',
+    ],
+)
+def test_gen13_eval_ast_classifier_readonly_cases(code: str) -> None:
+    assert _is_mutating_eval_code(code) is False, code
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # File/Path replace and OS mutations.
+        'os.replace("a.txt", "b.txt")',
+        'from os import replace\nreplace("a.txt", "b.txt")',
+        'import os as _os\n_os.replace("a.txt", "b.txt")',
+        'Path("a.txt").replace("b.txt")',
+        "p.replace(dst)",
+        "p.replace(target=dst)",
+        # SQL DML / DDL / mutating PRAGMA / multi-statement / dynamic SQL.
+        'conn.execute("INSERT INTO items VALUES (1)")',
+        "conn.execute(\"UPDATE items SET name = 'x'\")",
+        'conn.execute("DELETE FROM items WHERE id = 1")',
+        'conn.execute("CREATE TABLE t (id INT)")',
+        'conn.execute("DROP TABLE items")',
+        'conn.execute("ALTER TABLE items ADD COLUMN x INT")',
+        'conn.execute("REPLACE INTO items VALUES (1)")',
+        'conn.execute("VACUUM")',
+        "conn.execute(\"ATTACH DATABASE 'other.db' AS o\")",
+        'conn.execute("PRAGMA foreign_keys = ON")',
+        'conn.execute("SELECT 1; DROP TABLE items")',
+        (
+            'conn.execute("WITH cte AS (SELECT id FROM items) '
+            'DELETE FROM items WHERE id IN (SELECT id FROM cte)")'
+        ),
+        'conn.execute("EXPLAIN ANALYZE DELETE FROM items")',
+        "conn.execute(dynamic_sql)",
+        'conn.execute(f"SELECT * FROM {table_name}")',
+        'conn.executemany("INSERT INTO t VALUES (?)", [(1,)])',
+        'conn.executescript("SELECT 1")',
+        "conn.commit()",
+        # File opens & writes, Path/shutil/os/subprocess/HTTP mutations.
+        'open("out.txt", "w").write("hi")',
+        'open("out.txt", mode="a")',
+        'open("out.txt", "r+")',
+        'Path("out.txt").open("wb")',
+        'Path("out.txt").write_text("hi")',
+        'Path("out.txt").write_bytes(b"hi")',
+        'Path("out.txt").unlink()',
+        'Path("out_dir").mkdir()',
+        'Path("a.txt").rename("b.txt")',
+        'Path("a.txt").touch()',
+        'Path("a.txt").chmod(0o644)',
+        'shutil.copy("a.txt", "b.txt")',
+        'shutil.move("a.txt", "b.txt")',
+        'shutil.rmtree("build")',
+        'os.remove("a.txt")',
+        'os.makedirs("a/b", exist_ok=True)',
+        'os.symlink("a.txt", "b.txt")',
+        'os.system("touch x")',
+        'subprocess.run(["rm", "-f", "a.txt"])',
+        "subprocess.run(dynamic_cmd)",
+        'subprocess.run(["ls"], stdout=out_fp)',
+        'requests.post("http://127.0.0.1:8080/items", json={"a": 1})',
+        'httpx.delete("http://127.0.0.1:8080/items/1")',
+        'urllib.request.urlopen("http://127.0.0.1:8080/items", data=b"x=1")',
+        'urllib.request.urlretrieve("http://127.0.0.1:8080/a.png", "a.png")',
+        'img.save("out.png")',
+        'df.to_csv("out.csv")',
+        'df.to_excel("out.xlsx")',
+        "json.dump(obj, fh)",
+        # SyntaxError fallback still catches real file writes.
+        'def broken(\nPath("out.txt").write_text("x")',
+    ],
+)
+def test_gen13_eval_ast_classifier_mutating_cases(code: str) -> None:
+    assert _is_mutating_eval_code(code) is True, code
+
+
+def test_gen13_desktop_actions_readonly_vs_mutating_and_file_mutation_count(
+    tmp_path: Path,
+) -> None:
+    ledger = ExecutionArtifactLedger(cwd=tmp_path)
+
+    # Pure read-only desktop_actions batches must NOT increment mutation counts.
+    ledger.record_tool_execution(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "screenshot"}]},
+        "ok",
+        False,
+    )
+    ledger.record_tool_execution(
+        "desktop_actions",
+        {
+            "actions": [
+                {"type": "move", "x": 100, "y": 200},
+                {"type": "scroll", "dy": -3},
+                {"type": "wait", "seconds": 0.5},
+                {"type": "SCREENSHOT"},
+            ]
+        },
+        "ok",
+        False,
+    )
+    assert ledger.gui_tool_calls == 2
+    assert ledger.gui_mutation_count == 0
+    assert ledger.file_mutation_count == 0
+    assert ledger.mutation_count == 0
+    assert ledger.post_mutation_read_checks == 0
+
+    # Real file mutation increments file_mutation_count and mutation_count (not gui_mutation_count).
+    ledger.record_tool_execution("write", {"path": "out/report.md"}, "ok", False)
+    assert ledger.file_mutation_count == 1
+    assert ledger.gui_mutation_count == 0
+    assert ledger.mutation_count == 1
+
+    # Read-only desktop_actions after a mutation counts as a post-mutation read check.
+    ledger.record_tool_execution(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "screenshot"}]},
+        "ok",
+        False,
+    )
+    assert ledger.gui_tool_calls == 3
+    assert ledger.gui_mutation_count == 0
+    assert ledger.file_mutation_count == 1
+    assert ledger.mutation_count == 1
+    assert ledger.post_mutation_read_checks == 1
+
+    # Errored read-only batch does NOT count as a post-mutation read check or mutation.
+    ledger.record_tool_execution(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "wait", "seconds": 1}]},
+        "timeout",
+        True,
+    )
+    assert ledger.gui_mutation_count == 0
+    assert ledger.post_mutation_read_checks == 1
+
+    # Mutating, mixed, empty, missing, or malformed actions increment gui_mutation_count only.
+    for args in (
+        {"actions": [{"type": "click", "x": 50, "y": 60}]},
+        {"actions": [{"type": "move", "x": 10, "y": 10}, {"type": "type", "text": "hi"}]},
+        {"actions": []},
+        {},
+        {"actions": ["screenshot"]},
+        {"actions": [{"kind": "click"}]},
+    ):
+        ledger.record_tool_execution("mcp__desktop_actions", args, "ok", False)
+
+    assert ledger.gui_mutation_count == 6
+    assert ledger.file_mutation_count == 1
+    assert ledger.mutation_count == ledger.file_mutation_count + ledger.gui_mutation_count == 7
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl https://example.com/data.json",
+        "curl -sS -L http://127.0.0.1:8080/api/status",
+        'curl -sS -H "Accept: application/json" -X GET http://localhost:3000/items | jq "."',
+        "curl -I https://example.com",
+        "curl --request HEAD https://example.com",
+        "curl --request=GET https://example.com",
+        "curl -sSXGET http://localhost:8000/health",
+    ],
+)
+def test_gen13_curl_get_is_readonly_shell_command(command: str) -> None:
+    assert _is_mutating_shell_command(command) is False, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -X POST http://localhost:8000/items",
+        "curl -XPOST http://localhost:8000/items",
+        "curl --request DELETE http://localhost:8000/items/1",
+        "curl --request=PUT http://localhost:8000/items/1",
+        "curl -d '{\"a\": 1}' http://localhost:8000/items",
+        'curl --data-raw "x=1" http://localhost:8000/items',
+        "curl --json '{\"a\": 1}' http://localhost:8000/items",
+        "curl -F file=@chart.png http://localhost:8000/upload",
+        "curl --form name=demo http://localhost:8000/upload",
+        "curl -T report.pdf http://localhost:8000/upload",
+        "curl --upload-file report.pdf http://localhost:8000/upload",
+        "curl -o out.json https://example.com/data.json",
+        "curl -sSo out.json https://example.com/data.json",
+        "curl --output out.json https://example.com/data.json",
+        "curl -O https://example.com/data.json",
+        "curl --remote-name https://example.com/data.json",
+        "curl https://example.com/data.json > out.json",
+        "curl https://example.com/data.json | tee out.json",
+    ],
+)
+def test_gen13_curl_mutating_flags_and_redirects_stay_mutating(command: str) -> None:
+    assert _is_mutating_shell_command(command) is True, command
+
+
+def test_gen13_skip_runtime_subpaths_in_workspace_delta_preserves_explicit_edits(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    time.sleep(0.02)
+    turn_start_ns = time.time_ns()
+    time.sleep(0.02)
+
+    # Ambient desktop/browser runtime writes across every _SKIP_RUNTIME_SUBPATHS entry.
+    for subpath in _SKIP_RUNTIME_SUBPATHS:
+        target = home / subpath / "ambient_preview.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    # Genuine deliverables and non-skipped config files must still be discovered.
+    real_doc = home / "Desktop" / "quarterly.pdf"
+    real_doc.parent.mkdir(parents=True, exist_ok=True)
+    real_doc.write_bytes(b"%PDF-1.4\n")
+    custom_cfg = home / ".config" / "custom_app" / "settings.ini"
+    custom_cfg.parent.mkdir(parents=True, exist_ok=True)
+    custom_cfg.write_text("[ui]\ntheme=dark\n", encoding="utf-8")
+
+    # Explicit worker edits to real config files (even under .config/Code) remain tracked!
+    vscode_settings = home / ".config" / "Code" / "User" / "settings.json"
+    vscode_settings.parent.mkdir(parents=True, exist_ok=True)
+    vscode_settings.write_text('{"editor.tabSize": 2}\n', encoding="utf-8")
+
+    ledger = ExecutionArtifactLedger(cwd=home, turn_start_ns=turn_start_ns)
+    ledger.record_tool_execution(
+        "edit",
+        {"path": ".config/Code/User/settings.json"},
+        "edited",
+        False,
+    )
+    delta = ledger.snapshot_workspace_delta(home, turn_start_ns=turn_start_ns)
+
+    assert "Desktop/quarterly.pdf" in ledger.mutated_files
+    assert ".config/custom_app/settings.ini" in ledger.mutated_files
+    # Explicit edit survives tool tracking while ambient runtime files are excluded.
+    assert ".config/Code/User/settings.json" in ledger.mutated_files
+    assert not any(p.endswith("ambient_preview.png") for p in delta.discovered_files)
+    assert not any(p.endswith("ambient_preview.png") for p in ledger.mutated_files)

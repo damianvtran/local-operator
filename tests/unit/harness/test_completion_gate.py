@@ -907,6 +907,67 @@ class TestGen12SelfConfessionPatternsAndHelpers:
         assert "never rely on memory" in prompt
         assert "genuinely impossible or intentionally constrained" in prompt
         assert "leave the artifacts unchanged and briefly state why" in prompt
+        assert "uninspected pages, sheets, slides, or events" in prompt
+        assert "borderline calls" in prompt
+        assert "raw sources and exact request wording" in prompt
         lowered = prompt.lower()
         for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
             assert forbidden not in lowered
+
+
+class TestGen13SelfConfessionExpansion:
+    @pytest.mark.parametrize(
+        "draft",
+        [
+            # Exact 4 real missed confession quotes from empirical runs.
+            "I didn't look through the compiled PDF pages.",
+            "I did not open the other sheets in WPS after the save.",
+            "I didn't open individual events in the calendar UI to check them.",
+            "Two notes on borderline calls: ... I passed that too.",
+            # Additional Rule 1a (uninspected) positive variants.
+            "I haven't visually inspected the rendered slides yet.",
+            "I did not actually review the exported charts.",
+            "I didn't preview the final presentation output.",
+            "I have not checked the remaining rows in the workbook.",
+            "I didn't view the generated screenshots.",
+            # Additional Rule 1b (open + completeness/verification cue) positive variants.
+            "I didn't open each tab in the workbook.",
+            "I haven't opened all remaining pages after exporting.",
+            "I didn't open the PDF after compiling.",
+            "I have not opened the output workbook to verify the formulas.",
+            # Additional Rule 2 (borderline) positive variants (including disqualified resolution).
+            "There were two judgment calls in the final categorization.",
+            "A couple of judgement cases remain in the summary.",
+            "Some ambiguous entries were kept in the output.",
+            "Three uncertain matches were included in the report.",
+            "I haven't resolved all borderline calls yet.",
+            "Only some of the borderline cases were resolved.",
+        ],
+    )
+    def test_catches_gen13_uninspected_and_borderline_confessions(self, draft: str) -> None:
+        assert detect_self_reported_caveats(draft), f"expected caveat for: {draft!r}"
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            # Benign non-confession statements must stay clean (zero false positives).
+            "I didn't open Excel; I edited the workbook with openpyxl.",
+            "I didn't touch other sheets.",
+            "There are no borderline cases.",
+            "No borderline cases were found.",
+            "I resolved all borderline calls before finalizing.",
+            "All borderline calls have been resolved.",
+            "Every ambiguous item was resolved and verified.",
+            "I didn't check unrelated temp files.",
+            "I didn't check unrelated temp pages.",
+            "I didn't inspect the optional preview.",
+            "I didn't view stale renders from earlier runs.",
+            "I didn't check extra rows outside the requested range.",
+            "I didn't open the app to check unrelated logs.",
+            "I didn't open the other sheets as requested.",
+            "I didn't check the unrelated log, and all pages look clean.",
+            "I didn't open LibreOffice; I updated the workbook directly with Python.",
+        ],
+    )
+    def test_gen13_non_confessions_have_zero_false_positives(self, clean_summary: str) -> None:
+        assert detect_self_reported_caveats(clean_summary) == []

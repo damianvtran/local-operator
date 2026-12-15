@@ -4917,26 +4917,38 @@ class TestMatchedEvaluationHooks:
 
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`" in kickoff
-        assert "combine independent shell/Python checks into one call" in kickoff
-        assert "contact-sheet grid + one `read`" in kickoff
-        assert "(avoid standalone screenshot-only turns)" in kickoff
-        assert "Keep scripts and printed outputs concise." in kickoff
-        assert "Compare viable candidates before committing on selection/optimization tasks" in (
-            kickoff
-        )
-        assert "update existing target files in place unless a new name is requested" in kickoff
+        assert (
+            "Use native tools (`read`, `edit`, `bash`, persistent `eval`) for local files, "
+            "code, data, and batch checks"
+        ) in kickoff
+        assert (
+            "use the live browser/GUI for interactive or authenticated web/desktop apps"
+        ) in kickoff
+        assert (
+            "do not bypass live UIs or browser sessions with raw HTTP/SVG scripts "
+            "when visual layout or session cookies matter"
+        ) in kickoff
+        assert "Combine independent checks into one call" in kickoff
+        assert "prefer `edit` over rewriting files with `write`" in kickoff
+        assert "contact-sheet grid + `read`" in kickoff
+        assert "batch predictable GUI actions" in kickoff
+        assert (
+            "Before irreversible commits (purchases, bookings, submissions, sends), "
+            "visually verify the live UI and compare viable candidates."
+        ) in kickoff
+        assert "Update existing target files in place unless a new name is requested" in kickoff
         assert (
             "verify final deliverables against raw primary sources and rendered visuals" in kickoff
         )
+        assert "Prefer direct native file/shell/Python tools" not in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
         assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff
         guidance_line = next(
-            line for line in kickoff.splitlines() if line.startswith("Prefer direct native")
+            line for line in kickoff.splitlines() if line.startswith("Use native tools (")
         )
-        assert 70 <= len(guidance_line.split()) <= 95
+        assert 95 <= len(guidance_line.split()) <= 125
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(

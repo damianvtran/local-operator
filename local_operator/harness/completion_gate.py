@@ -354,6 +354,29 @@ _REAL_TRANSACTION_EXEMPTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Deliverable/item nouns and benign-scope exclusions for Rule 1 (``uninspected``)
+# so unviewed outputs stay caught while unrelated/optional/temp checks or soft
+# non-mandatory preference notes stay clean.
+_UNINSPECTED_DELIVERABLE_NOUNS = (
+    r"pages?|slides?|sheets?|tabs?|events?|charts?|images?|screenshots?|visuals?|"
+    r"pdfs?|documents?|workbooks?|presentations?|outputs?|renders?|previews?|"
+    r"entries|items?|records?|rows?|cells?"
+)
+_UNINSPECTED_MULTI_ITEM_NOUNS = r"sheets?|slides?|pages?|tabs?|events?|items?|entries"
+_UNINSPECTED_EXCLUDED_MODIFIER_RE = re.compile(
+    r"\b(?:unrelated|optional|extra|temp|temporary|stale)\b",
+    re.IGNORECASE,
+)
+_UNINSPECTED_SUFFIX_EXCLUDED_OBJ_RE = re.compile(
+    r"^\s+(?:(?:any|the|a|an)\s+)?(?:unrelated|optional|extra|temp|temporary|stale)\b",
+    re.IGNORECASE,
+)
+_UNINSPECTED_SOFT_PURPOSE_RE = re.compile(
+    r"\bfor\s+(?:(?:any|the|a|an)\s+)?(?:optional|soft|best[- ]effort|"
+    r"non[- ]mandatory|unrelated|extra)\b",
+    re.IGNORECASE,
+)
+
 # High-precision, domain-agnostic patterns identifying places where an agent's
 # draft completion summary admits an unresolved fixable defect, unpersisted
 # state, partial completion, or failure to verify. Benign scope-restraint
@@ -754,6 +777,62 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
         False,
         "",
     ),
+    # Rule 1a (``uninspected``): explicit admission of skipping visual or direct
+    # inspection of deliverable pages/slides/sheets/events/outputs in the same clause.
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+"
+            r"(?:yet\s+)?(?:visually\s+|actually\s+)?"
+            r"(?:look(?:ed)?\s+(?:at|through)|inspect(?:ed)?|review(?:ed)?|check(?:ed)?|"
+            r"view(?:ed)?|preview(?:ed)?|render(?:ed)?)\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,64}"
+            rf"\b(?:{_UNINSPECTED_DELIVERABLE_NOUNS})\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        "uninspected",
+    ),
+    # Rule 1b (``uninspected``): ``didn't/haven't open(ed)`` ONLY when paired in
+    # the same clause with a completeness quantifier + multi-item noun OR an
+    # explicit post-save/export/verification cue (never bare "didn't open Excel").
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+(?:yet\s+)?open(?:ed)?\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,40}"
+            r"\b(?:the\s+)?(?:other|remaining|individual|each|all|every)\s+"
+            r"(?:[\w'-]+\s+){0,2}"
+            rf"(?:{_UNINSPECTED_MULTI_ITEM_NOUNS})\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        "uninspected",
+    ),
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+(?:yet\s+)?open(?:ed)?\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,72}"
+            r"\b(?:to\s+(?:check|verify|confirm|inspect)|"
+            r"after\s+(?:the\s+)?(?:save|saving|export\w*|compil\w*))\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        "uninspected",
+    ),
+    # Rule 2 (``borderline``): unresolved borderline/ambiguous/judgment calls
+    # (guarded against negation and resolved-issue prefixes/suffixes).
+    (
+        re.compile(
+            r"\b(?:borderline|ambiguous|uncertain|judg(?:e)?ment)\s+"
+            r"(?:calls?|cases?|items?|entries|matches?|decisions?)\b",
+            re.IGNORECASE,
+        ),
+        True,
+        False,
+        "borderline",
+    ),
     (
         re.compile(
             r"\bto\s+finish[\*_`\"']*\s*:",
@@ -948,6 +1027,30 @@ def detect_self_reported_caveats(text: str) -> list[str]:
                             and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(seam_np) is None
                         ):
                             continue
+            elif tag == "uninspected":
+                if _UNINSPECTED_EXCLUDED_MODIFIER_RE.search(phrase) is not None:
+                    continue
+                if _UNINSPECTED_SUFFIX_EXCLUDED_OBJ_RE.match(clause_suffix) is not None:
+                    continue
+                if _UNINSPECTED_SOFT_PURPOSE_RE.search(exemption_clause) is not None:
+                    continue
+                if _USER_CONSTRAINT_EXEMPTION_RE.search(exemption_clause) is not None:
+                    continue
+            elif tag == "borderline":
+                resolved_borderline_prefix = _RESOLVED_ISSUE_PREFIX_RE.search(clause_prefix)
+                if (
+                    resolved_borderline_prefix is not None
+                    and _RESOLVED_PREFIX_DISQUALIFIER_RE.search(
+                        clause_prefix[: resolved_borderline_prefix.start()]
+                    )
+                    is None
+                ):
+                    continue
+                if (
+                    _RESOLVED_ISSUE_SUFFIX_RE.match(suffix) is not None
+                    and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(clause_prefix) is None
+                ):
+                    continue
             if phrase in {"pending payment", "still pending", "unsubmitted"} and (
                 _RESOLVED_PENDING_PREFIX_RE.search(prefix) is not None
             ):
@@ -1087,9 +1190,11 @@ def build_self_confession_fix_prompt(snippets: Sequence[str]) -> str:
     lines.append(
         "Fix every fixable in-scope gap directly in the workspace/app and verify "
         "the updated saved/rendered state (never rely on memory) before giving "
-        "your final answer. If a noted limitation is genuinely impossible or "
-        "intentionally constrained by the user's request, leave the artifacts "
-        "unchanged and briefly state why."
+        "your final answer. Directly inspect any uninspected pages, sheets, "
+        "slides, or events and resolve any borderline calls against the raw "
+        "sources and exact request wording before finalizing. If a noted "
+        "limitation is genuinely impossible or intentionally constrained by the "
+        "user's request, leave the artifacts unchanged and briefly state why."
     )
     return "\n".join(lines)
 

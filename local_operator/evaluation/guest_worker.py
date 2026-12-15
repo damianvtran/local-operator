@@ -890,14 +890,17 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines.extend(
         [
             (
-                "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
-                "`read`, `edit`) whenever faster or more reliable than GUI driving; combine "
-                "independent shell/Python checks into one call; inspect multiple "
-                "slides/frames/pages via one labeled contact-sheet grid + one `read`; and "
-                "batch predictable GUI action sequences (avoid standalone screenshot-only "
-                "turns). Keep scripts and printed outputs concise. Compare viable candidates "
-                "before committing on selection/optimization tasks, update existing target "
-                "files in place unless a new name is requested, treat the task as explicit "
+                "Use native tools (`read`, `edit`, `bash`, persistent `eval`) for local "
+                "files, code, data, and batch checks, and use the live browser/GUI for "
+                "interactive or authenticated web/desktop apps (do not bypass live UIs or "
+                "browser sessions with raw HTTP/SVG scripts when visual layout or session "
+                "cookies matter). Combine independent checks into one call, keep scripts "
+                "terse (prefer `edit` over rewriting files with `write`), inspect "
+                "multi-page/slide visuals via one labeled contact-sheet grid + `read`, "
+                "and batch predictable GUI actions. Before irreversible commits "
+                "(purchases, bookings, submissions, sends), visually verify the live UI "
+                "and compare viable candidates. Update existing target files in place "
+                "unless a new name is requested, treat the task as explicit "
                 "authorization, and verify final deliverables against raw primary sources "
                 f"and rendered visuals.{ask_guidance}"
             ),

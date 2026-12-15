@@ -7604,3 +7604,103 @@ async def test_gen12_completion_verification_skip_reason_resets_across_turns(
         assert sess.completion_verification_telemetry["skip_reason"] is None
     finally:
         await sess.dispose()
+
+
+def test_gen13_needs_visual_audit_excludes_hidden_dotdirs_and_temp_previews(
+    tmp_path: Path,
+) -> None:
+    """Gen 13 PR 1: hidden dot-directory segments and /tmp / tempdir / scratchpad://
+    preview images must not trigger mandatory visual audit unless explicitly named
+    in ``request_text``, while genuine user deliverables keep returning True."""
+    import tempfile
+
+    from local_operator.session.session import _needs_visual_audit
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+
+    # Create real non-empty files on disk to prove filtering is not just missing-file skipping.
+    dot_chrome = ws / ".config" / "google-chrome" / "Default" / "favicon.png"
+    dot_chrome.parent.mkdir(parents=True, exist_ok=True)
+    dot_chrome.write_bytes(_png_bytes(16, 16))
+    dot_local = ws / ".local" / "share" / "Kingsoft" / "preview.png"
+    dot_local.parent.mkdir(parents=True, exist_ok=True)
+    dot_local.write_bytes(_png_bytes(16, 16))
+    dot_cache = ws / ".cache" / "thumbnails" / "thumb.jpg"
+    dot_cache.parent.mkdir(parents=True, exist_ok=True)
+    dot_cache.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 32)
+
+    outside_tmp = tmp_path / "contact_sheet_preview.png"
+    outside_tmp.write_bytes(_png_bytes(16, 16))
+
+    real_pdf = ws / "deliverables" / "summary.pdf"
+    real_pdf.parent.mkdir(parents=True, exist_ok=True)
+    real_pdf.write_bytes(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n")
+
+    real_pptx = ws / "deck.pptx"
+    real_pptx.write_bytes(b"PK\x03\x04dummy-pptx")
+
+    # Ambient hidden dot-dir paths are excluded unless explicitly named.
+    assert _needs_visual_audit([".config/google-chrome/Default/favicon.png"], cwd=ws) is False
+    assert _needs_visual_audit([".local/share/Kingsoft/preview.png"], cwd=ws) is False
+    assert _needs_visual_audit([".cache/thumbnails/thumb.jpg"], cwd=ws) is False
+    assert (
+        _needs_visual_audit(
+            ["/home/user/.config/libreoffice/4/user/gallery/sg30.png"], request_text="Edit CSV"
+        )
+        is False
+    )
+
+    # /tmp, tempfile.gettempdir(), and scratchpad:// scratch previews are excluded unless named.
+    assert _needs_visual_audit(["/tmp/contact_sheet.png"], request_text="Check slides") is False
+    assert (
+        _needs_visual_audit([str(Path(tempfile.gettempdir()) / "page_1.png")], request_text="Check")
+        is False
+    )
+    assert _needs_visual_audit([str(outside_tmp)], request_text="Verify workbook", cwd=ws) is False
+    assert _needs_visual_audit(["scratchpad://preview/slide_1.png"], request_text="Check") is False
+
+    # Substring basename collision must NOT mistakenly opt in a temp preview.
+    assert (
+        _needs_visual_audit(["/tmp/chart.png"], request_text="Create my_chart.png in Documents")
+        is False
+    )
+
+    # Explicitly named path or basename in request_text overrides exclusion.
+    assert (
+        _needs_visual_audit(
+            ["/tmp/contact_sheet.png"],
+            request_text="Save the rendered grid to /tmp/contact_sheet.png.",
+        )
+        is True
+    )
+    assert (
+        _needs_visual_audit(
+            [str(outside_tmp)],
+            request_text="Export contact_sheet_preview.png for review.",
+            cwd=ws,
+        )
+        is True
+    )
+    assert (
+        _needs_visual_audit(
+            [".config/google-chrome/Default/favicon.png"],
+            request_text="Replace favicon.png in the profile.",
+            cwd=ws,
+        )
+        is True
+    )
+
+    # Genuine deliverables (including relative ./ paths and workspaces under a hidden root)
+    # continue returning True.
+    assert _needs_visual_audit(["deliverables/summary.pdf"], cwd=ws) is True
+    assert _needs_visual_audit(["./deck.pptx"], cwd=ws) is True
+    assert _needs_visual_audit(["/tmp/preview.png", "deliverables/summary.pdf"], cwd=ws) is True
+
+    worktree_ws = tmp_path / ".worktrees" / "pr1"
+    worktree_ws.mkdir(parents=True)
+    wt_chart = worktree_ws / "out" / "chart.png"
+    wt_chart.parent.mkdir(parents=True)
+    wt_chart.write_bytes(_png_bytes(16, 16))
+    assert _needs_visual_audit(["out/chart.png"], cwd=worktree_ws) is True
+    assert _needs_visual_audit([str(wt_chart)], cwd=worktree_ws) is True
