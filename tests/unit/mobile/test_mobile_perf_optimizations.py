@@ -1197,6 +1197,14 @@ def _legacy_projection_to_json(proj: SessionProjection) -> dict[str, Any]:
         return d
 
     data = asdict(proj)
+    # Recursive asdict follows today's TodoItem fields. Freeze the original
+    # three-key wire shape and order for both the session and its children.
+    for owner in [data, *data["subagents"]]:
+        for phase in owner["todos"]:
+            phase["items"] = [
+                {"text": item["text"], "status": item["status"], "reason": item["reason"]}
+                for item in phase["items"]
+            ]
     if not proj.settings_results:
         data.pop("settings_results", None)
     if proj.effective_identity is None:
@@ -1328,7 +1336,20 @@ def test_session_projection_to_json_matches_legacy_asdict_byte_for_byte() -> Non
         settings_results={"model": {"request_id": "r1", "ok": True}},
         effective_identity={"speaker": "coder", "team": "lop", "role_of_speaker": "coder"},
     )
-    assert json.dumps(populated.to_json()) == json.dumps(_legacy_projection_to_json(populated))
+    expected = _legacy_projection_to_json(populated)
+    original = json.dumps(expected)
+    assert json.dumps(populated.to_json()) == original
+
+    # Only the selected pending item gets an extra key. A stale selection on
+    # the resolved parent must not change its bytes, even while the child runs.
+    populated.todos[0].items[0].active = True
+    child = populated.subagents[0].todos[0].items[0]
+    child.active = True
+    expected["subagents"][0]["todos"][0]["items"][0]["active"] = True
+    assert json.dumps(populated.to_json()) == json.dumps(expected)
+    child.active = False
+    assert json.dumps(populated.to_json()) == original
+
     # Sparse defaults projection parity
     minimal = SessionProjection(session_id="s-min", pid=0)
     assert json.dumps(minimal.to_json()) == json.dumps(_legacy_projection_to_json(minimal))
