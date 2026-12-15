@@ -186,6 +186,91 @@ def test_genuine_secret_still_masks_on_every_surface(case_id: str, text: str, va
     assert scrub_shapes(text) != text, f"{case_id}: bare shape pass published a secret"
 
 
+#: Assemble the synthetic source so reading the test itself cannot promote the
+#: fragment it tests into a session-wide mask.
+_PERMISSION_KEY = "id-" + "token"
+_PERMISSION_TAIL = r"\s*" + "write" + r"\s*$"
+_PERMISSION_PATTERN = r"(?m)^\s*" + _PERMISSION_KEY + ":" + _PERMISSION_TAIL
+
+
+def _search_line(pattern: str) -> str:
+    return f'    return bool(re.search(r"{pattern}", workflow))'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _search_line(_PERMISSION_PATTERN),
+        "598 | " + _search_line(_PERMISSION_PATTERN).replace('"', "'"),
+        f'if re.search(r"{_PERMISSION_PATTERN[4:]}", workflow, re.M):',
+        _search_line(r"(?m)\A\s*\b" + _PERMISSION_KEY + r":\s+write\b\s*\Z"),
+        _search_line(_PERMISSION_PATTERN.replace(r"(?m)^\s*", r"\A")),
+        _search_line(_PERMISSION_PATTERN.replace(r"\s*$", r"\b")),
+    ],
+)
+def test_permission_pattern_is_source_not_an_assignment(text: str) -> None:
+    store = VariableStore()
+    redacted, report = store.redact_with_report(text)
+    assert redacted == text and not report.labels
+    assert not store.redaction_values()
+    assert (
+        store.redact_arguments(text)
+        == scrub_shapes(text)
+        == scrub_shapes_for_arguments(text)
+        == text
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(
+            _search_line(_PERMISSION_PATTERN.replace(_PERMISSION_KEY, other))
+            for other in (
+                "token",
+                "secret",
+                "password",
+                "access-token",
+                "id_token",
+                "ID-TOKEN",
+                "Aid-token",
+            )
+        ),
+        *(
+            _search_line(_PERMISSION_PATTERN.replace("write", other))
+            for other in ("read", "writeExtra", "otherValue123", FAKE_GITHUB)
+        ),
+        _search_line(_PERMISSION_PATTERN + "extra"),
+        _search_line(_PERMISSION_PATTERN + '"' + "opaque123"),
+        _search_line(_PERMISSION_PATTERN.replace("(?m)", "(?i)")),
+        _search_line(_PERMISSION_PATTERN.replace("^", "")),
+        _search_line(_PERMISSION_PATTERN).replace('r"', 'fr"'),
+        _search_line(_PERMISSION_PATTERN).replace('r"', 'bar"'),
+        _search_line(_PERMISSION_PATTERN).replace('r"', '"'),
+        _search_line(_PERMISSION_PATTERN).replace('",', "',"),
+        _search_line(_PERMISSION_PATTERN).replace(":", "="),
+        _PERMISSION_KEY + ":" + _PERMISSION_TAIL,
+        _PERMISSION_KEY + "=" + FAKE_GITHUB,
+    ],
+)
+def test_unproven_permission_pattern_still_masks(text: str) -> None:
+    assert scrub_shapes(text) != text
+    assert scrub_shapes_for_arguments(text) != text
+    assert VariableStore().redact(text) != text
+
+
+def test_permission_pattern_cannot_release_a_neighbour_or_a_known_value() -> None:
+    line = _search_line(_PERMISSION_PATTERN)
+    store = VariableStore()
+    adjacent = line + "  # token=" + FAKE_GITHUB
+    masked = store.redact(adjacent)
+    assert line in masked and FAKE_GITHUB not in masked
+    assert _PERMISSION_TAIL not in store.redaction_values()
+    assert store.register_redaction(_PERMISSION_TAIL)
+    assert _PERMISSION_TAIL not in store.redact(line)
+    assert _PERMISSION_TAIL not in store.redact_arguments(line)
+
+
 #: Ordinary words and plain identifiers a name-driven or evidence rule can match as a
 #: VALUE. Assembled from parts (an eight-letter one mirrors the minervaai core-svc
 #: d20e5acb header word) so this source does not register them in a reader's session.
